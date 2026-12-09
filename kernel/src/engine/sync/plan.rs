@@ -38,8 +38,8 @@ use crate::engine::data_file_writer_options;
 use crate::expressions::{ArrayData, ColumnName, PredicateRef, Scalar};
 use crate::object_store::DynObjectStore;
 use crate::plans::ir::nodes::{
-    DynamicScan, FILE_META_SCHEMA, FileType, Operator, Project, RelationId, RelationRef, ScanFile,
-    ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Operator, Project, RelationId, RelationRef,
+    ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult, ScopedPlanExecutor};
@@ -282,11 +282,11 @@ impl SyncPlanExecutor {
     fn eval_write_json<'a>(
         &self,
         write: &WriteJson,
-        input: impl Iterator<Item = &'a RecordBatch> + Clone + Send,
+        input: impl Iterator<Item = &'a RecordBatch>,
     ) -> KernelResult<Vec<RecordBatch>> {
         let WriteJson {
             output_schema,
-            stats_agg,
+            stats_agg: _,
             schema,
             file_path,
             overwrite,
@@ -297,34 +297,24 @@ impl SyncPlanExecutor {
             .as_ref()
             .try_into_arrow()
             .map_err(|err| KernelError::schema(format!("Unsupported write schema: {err}")))?;
-        for batch in input.clone() {
-            if batch.schema().as_ref() != &arrow_schema {
-                return Err(KernelError::schema(
-                    "Write input batch schema does not match the declared schema",
-                ));
-            }
-        }
-        if input.clone().all(|batch| batch.num_rows() == 0) {
-            return Err(KernelError::generic(
-                "Write requires at least one input row",
+        let input = input.cloned().collect_vec();
+        if input
+            .iter()
+            .any(|batch| batch.schema().as_ref() != &arrow_schema)
+        {
+            return Err(KernelError::schema(
+                "Write input batch schema does not match the declared schema",
             ));
         }
-        let stats = if stats_agg.is_empty() {
-            vec![]
-        } else {
-            eval_aggregate(
-                &write.to_aggregate()?,
-                &input.clone().cloned().collect_vec(),
-            )?
+        let encode = |batches: Vec<RecordBatch>| {
+            to_json_bytes(batches.into_iter().map(|batch| {
+                Ok(FilteredEngineData::with_all_rows_selected(Box::new(
+                    ArrowEngineData::new(batch),
+                )))
+            }))
         };
-        let output_schema = Arc::new(output_schema.as_ref().try_into_arrow()?);
-        let bytes = to_json_bytes(input.map(|batch| {
-            Ok(FilteredEngineData::with_all_rows_selected(Box::new(
-                ArrowEngineData::new(batch.clone()),
-            )))
-        }))?;
-        let meta = self.write_file_result(file_path, bytes.into(), *overwrite)?;
-        Ok(vec![append_stats(output_schema, meta, &stats)?])
+        let stats = write.to_aggregate()?;
+        self.eval_file_write(&stats, output_schema, file_path, *overwrite, input, encode)
     }
 
     fn eval_write_parquet<'a>(
@@ -332,27 +322,48 @@ impl SyncPlanExecutor {
         write: &WriteParquet,
         input: impl Iterator<Item = &'a RecordBatch>,
     ) -> KernelResult<Vec<RecordBatch>> {
-        let input = input.cloned().collect::<Vec<_>>();
+        let schema: Arc<ArrowSchema> = Arc::new(write.write_schema.as_ref().try_into_arrow()?);
+        let options = data_file_writer_options(&schema, &write.write_schema)?;
+        let encode = |batches: Vec<RecordBatch>| {
+            // Input order is preserved even when `ordered` is false.
+            let batches = batches.into_iter().map(|batch| {
+                validate_file_values_for_write(&batch, &write.write_schema)?;
+                Ok(batch)
+            });
+            to_parquet_bytes(schema, options, batches)
+        };
+        let stats = write.to_aggregate()?;
+        let input = input.cloned().collect_vec();
+        let (path, overwrite) = (&write.file_path, write.overwrite);
+        self.eval_file_write(&stats, &write.output_schema, path, overwrite, input, encode)
+    }
+
+    /// Runs the steps shared by single-file writes: rejects inputs without rows, computes the
+    /// statistics, encodes and writes the file, then returns its metadata followed by the
+    /// statistics. Validation, statistics, and encoding finish before the destination is created
+    /// or replaced.
+    fn eval_file_write(
+        &self,
+        stats: &Aggregate,
+        output_schema: &SchemaRef,
+        file_path: &url::Url,
+        overwrite: bool,
+        input: Vec<RecordBatch>,
+        encode: impl FnOnce(Vec<RecordBatch>) -> KernelResult<Vec<u8>>,
+    ) -> KernelResult<Vec<RecordBatch>> {
         if input.iter().all(|batch| batch.num_rows() == 0) {
             return Err(KernelError::generic(
                 "Write requires at least one input row",
             ));
         }
-        let stats = if write.stats_agg.is_empty() {
+        let stats = if stats.aggs.is_empty() {
             vec![]
         } else {
-            eval_aggregate(&write.to_aggregate()?, &input)?
+            eval_aggregate(stats, &input)?
         };
-        let output_schema = Arc::new(write.output_schema.as_ref().try_into_arrow()?);
-        let schema: Arc<ArrowSchema> = Arc::new(write.write_schema.as_ref().try_into_arrow()?);
-        let options = data_file_writer_options(&schema, &write.write_schema)?;
-        // Input order is preserved even when `ordered` is false.
-        let batches = input.into_iter().map(|batch| {
-            validate_file_values_for_write(&batch, &write.write_schema)?;
-            Ok(batch)
-        });
-        let bytes = to_parquet_bytes(schema, options, batches)?;
-        let meta = self.write_file_result(&write.file_path, bytes.into(), write.overwrite)?;
+        let output_schema = Arc::new(output_schema.as_ref().try_into_arrow()?);
+        let bytes = encode(input)?;
+        let meta = self.write_file_result(file_path, bytes.into(), overwrite)?;
         Ok(vec![append_stats(output_schema, meta, &stats)?])
     }
 
@@ -1080,6 +1091,34 @@ mod tests {
             "+-------------+----------+-----------+-------------+--------------+",
         ];
         write_and_check_output(&scoped, plan, expected_rows, expected_stats)?;
+        Ok(())
+    }
+
+    #[rstest]
+    fn write_rejects_unresolved_statistics_without_writing(
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> KernelResult<()> {
+        // GIVEN: a write whose statistics were set after the builder resolved its output schema,
+        // so the output schema has no statistics columns
+        let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
+        let path = Url::parse("memory:///output")?;
+        let input =
+            PlanBuilder::values(schema_ref! { not_null "id": LONG }, vec![vec![1i64.into()]])?;
+        let mut plan = write_plan([input], &path, false, false, file_type)?;
+        let stats_agg = vec![StatsAgg::new("count", Agg::CountStar)];
+        match &mut plan.nodes.last_mut().unwrap().op {
+            Operator::WriteJson(write) => write.stats_agg = stats_agg,
+            Operator::WriteParquet(write) => write.stats_agg = stats_agg,
+            _ => panic!("expected a write"),
+        }
+
+        // WHEN: the executor runs the write
+        let result = executor.execute_op(Operation::QueryPlan(plan));
+
+        // THEN: it rejects the inconsistent node before creating the destination
+        assert!(matches!(result, Err(KernelError::Schema(message))
+            if message.contains("followed by its statistics")));
+        assert!(executor.storage.head(&path).is_err());
         Ok(())
     }
 

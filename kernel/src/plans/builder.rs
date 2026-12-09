@@ -51,7 +51,7 @@ use crate::expressions::{
     ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData, col,
 };
 use crate::schema::compare::fields_equal_ignoring_metadata;
-use crate::schema::{DataType, SchemaRef, StructField, ToSchema};
+use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::utils::CollectInto;
 use crate::{KernelError, KernelResult};
@@ -291,7 +291,7 @@ impl PlanBuilder {
     ) -> KernelResult<Self> {
         let mut present = Vec::new();
         for (i, input) in inputs.into_iter().enumerate() {
-            if !input.schema().fields().eq(write.schema.fields()) {
+            if !fields_identical(input.schema(), &write.schema) {
                 return Err(KernelError::schema(format!(
                     "WriteJson input {i} has a schema differing from the declared schema"
                 )));
@@ -800,6 +800,16 @@ fn check_columns_resolve<'a>(
     Ok(())
 }
 
+/// Whether two schemas have identical fields, including metadata and the field order of nested
+/// structs. [`StructType`] equality compares nested fields by name, so it ignores their order.
+fn fields_identical(left: &StructType, right: &StructType) -> bool {
+    left.num_fields() == right.num_fields()
+        && left
+            .fields()
+            .zip(right.fields())
+            .all(|(left, right)| left == right && fields_equal_ignoring_metadata(left, right))
+}
+
 /// Resolves a file write's output schema: [`FILE_META_SCHEMA`] followed by `stats_agg` bound
 /// against the nonempty `present` inputs. Errors on missing operands, duplicate output names, or
 /// statistics whose output fields differ between inputs.
@@ -1164,6 +1174,8 @@ mod tests {
     fn write_resolves_statistics_after_file_metadata(
         #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
+        // GIVEN: two present inputs around an absent one, and statistics whose output nullability
+        // differs: counts are never null, while MAX over a nullable column can be.
         let schema = schema_ref! { nullable "id": STRING, nullable "n": LONG };
         let path = Url::parse("memory:///output")?;
         let stats = [
@@ -1176,6 +1188,8 @@ mod tests {
             absent_over(schema.clone()),
             vals(schema.clone()),
         ];
+
+        // WHEN: the builder resolves the write
         let builder = match file_type {
             FileType::Json => {
                 PlanBuilder::write_json(inputs, WriteJson::new(schema, path).with_stats_agg(stats))
@@ -1185,6 +1199,9 @@ mod tests {
                 WriteParquet::new(schema, path).with_stats_agg(stats),
             ),
         }?;
+
+        // THEN: the relation and the node's output schema are the file metadata followed by the
+        // statistics in list order
         let expected = FILE_META_SCHEMA.add([
             StructField::not_null("rows", DataType::LONG),
             StructField::not_null("ids", DataType::LONG),
@@ -1245,20 +1262,23 @@ mod tests {
         Ok(())
     }
 
+    // Inputs match the write schema, so only statistics resolution can reject the write.
     #[rstest::rstest]
-    #[case::missing_operand(id_schema(), vec![StatsAgg::new("count", Agg::count(column_name!("missing")))])]
-    #[case::unsupported_sum(id_schema(), vec![StatsAgg::new("sum", Agg::sum(column_name!("id")))])]
-    #[case::duplicate_alias(id_schema(), vec![StatsAgg::new("count", Agg::CountStar); 2])]
-    #[case::file_column_collision(id_schema(), vec![StatsAgg::new("SIZE", Agg::CountStar)])]
-    #[case::unwritten_operand(schema_ref! { nullable "id": STRING, nullable "n": LONG },
-        vec![StatsAgg::new("min", Agg::min(column_name!("n")))])]
+    #[case::missing_operand(vec![StatsAgg::new("count", Agg::count(column_name!("missing")))],
+        "Could not resolve column 'missing'")]
+    #[case::unsupported_sum(vec![StatsAgg::new("sum", Agg::sum(column_name!("id")))],
+        "SUM requires a LONG operand")]
+    #[case::duplicate_alias(vec![StatsAgg::new("count", Agg::CountStar); 2],
+        "Duplicate field name (case-insensitive): 'count'")]
+    #[case::file_column_collision(vec![StatsAgg::new("SIZE", Agg::CountStar)],
+        "Duplicate field name (case-insensitive): 'SIZE'")]
     fn write_rejects_invalid_statistics(
-        #[case] input_schema: SchemaRef,
         #[case] stats: Vec<StatsAgg>,
+        #[case] expected: &str,
         #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
         let path = Url::parse("memory:///output")?;
-        let inputs = [vals(input_schema)];
+        let inputs = [vals(id_schema())];
         let result = match file_type {
             FileType::Json => PlanBuilder::write_json(
                 inputs,
@@ -1269,7 +1289,7 @@ mod tests {
                 WriteParquet::new(id_schema(), path).with_stats_agg(stats),
             ),
         };
-        assert!(result.is_err());
+        assert_result_error_with_message(result, expected);
         Ok(())
     }
 
@@ -1279,7 +1299,7 @@ mod tests {
     #[case::array_element(|schema| schema! { nullable "value": (ArrayType::new(schema, true)) })]
     #[case::map_key(|schema| schema! { nullable "value": (MapType::new(schema, DataType::LONG, true)) })]
     #[case::map_value(|schema| schema! { nullable "value": (MapType::new(DataType::STRING, schema, true)) })]
-    fn write_parquet_rejects_incompatible_fields(
+    fn write_rejects_incompatible_fields(
         #[case] wrap: fn(StructType) -> StructType,
         #[values(
             schema! { nullable "b": LONG, nullable "a": LONG },
@@ -1288,15 +1308,20 @@ mod tests {
             schema! { not_null "a": LONG, nullable "b": LONG }
         )]
         target: StructType,
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
         let source = Arc::new(wrap(schema! { nullable "a": LONG, nullable "b": LONG }));
-        let result = PlanBuilder::write_parquet(
+        let (inputs, target, path) = (
             [vals(source)],
-            WriteParquet::new(
-                Arc::new(wrap(target)),
-                Url::parse("memory:///output.parquet")?,
-            ),
+            Arc::new(wrap(target)),
+            Url::parse("memory:///output")?,
         );
+        let result = match file_type {
+            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(target, path)),
+            FileType::Parquet => {
+                PlanBuilder::write_parquet(inputs, WriteParquet::new(target, path))
+            }
+        };
         assert!(matches!(result, Err(KernelError::Schema(_))));
         Ok(())
     }

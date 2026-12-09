@@ -84,8 +84,7 @@ message WriteJsonNode {
   bool overwrite = 3;
   bool ordered = 4;
   repeated StatsAgg stats_agg = 5;
-  // Output schema of the relation containing file descriptors (location, size, last_modified)
-  // and configured aggregate statistics; resolved by PlanBuilder::write_json.
+  // FILE_META_SCHEMA followed by the stats_agg output fields; resolved by PlanBuilder::write_json.
   delta.kernel.schema.StructType output_schema = 6;
 }
 
