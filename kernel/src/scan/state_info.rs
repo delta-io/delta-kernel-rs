@@ -13,7 +13,7 @@ use crate::scan::field_classifiers::TransformFieldClassifier;
 use crate::scan::transform_spec::{FieldTransformSpec, TransformSpec};
 use crate::scan::{PartitionValuesOptions, PhysicalPredicate, StatsOptions, StructStats};
 use crate::schema::{DataType, MetadataColumnSpec, SchemaRef, StructType};
-use crate::table_configuration::TableConfiguration;
+use crate::table_configuration::{TableConfiguration, TableSchemas};
 use crate::table_features::{ColumnMappingMode, TableFeature, get_any_level_column_physical_name};
 use crate::{KernelError, KernelResult, PredicateRef, StructField};
 
@@ -99,13 +99,44 @@ fn validate_stats_output_schema(
     Ok(())
 }
 
+/// A full-table scan can resolve its validated physical fields on first data access.
+#[derive(Clone, Debug)]
+pub(crate) enum PhysicalReadSchema {
+    Table(Arc<TableSchemas>),
+    Projected(SchemaRef),
+}
+
+impl std::ops::Deref for PhysicalReadSchema {
+    type Target = SchemaRef;
+
+    fn deref(&self) -> &SchemaRef {
+        match self {
+            Self::Table(schemas) => schemas.physical_data(),
+            Self::Projected(schema) => schema,
+        }
+    }
+}
+
+impl From<SchemaRef> for PhysicalReadSchema {
+    fn from(schema: SchemaRef) -> Self {
+        Self::Projected(schema)
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for PhysicalReadSchema {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
 /// All the state needed to process a scan.
 #[derive(Debug, Clone)]
 pub(crate) struct StateInfo {
     /// The logical schema for this scan
     pub(crate) logical_schema: SchemaRef,
     /// The physical schema to read from parquet files
-    pub(crate) physical_schema: SchemaRef,
+    pub(crate) physical_schema: PhysicalReadSchema,
     /// The physical predicate for data skipping
     pub(crate) physical_predicate: PhysicalPredicate,
     /// Transform specification for converting physical to logical data
@@ -432,7 +463,7 @@ impl StateInfo {
                 previous_partition = Some(index);
             }
             (
-                table_configuration.physical_data_schema_without_partition_columns(),
+                PhysicalReadSchema::Table(table_configuration.schemas().clone()),
                 transforms,
             )
         } else {
@@ -550,7 +581,7 @@ impl StateInfo {
                 }
             }
 
-            (Arc::new(StructType::try_new(read_fields)?), transform_spec)
+            (Arc::new(StructType::try_new(read_fields)?).into(), transform_spec)
         };
 
         // Logical column names referenced by the predicate. Fed into the stats schema

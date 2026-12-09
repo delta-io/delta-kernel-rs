@@ -160,7 +160,7 @@ pub(crate) fn run_with_validate_callback<T: Clone>(
     let logical_schema = logical_schema.unwrap_or_else(|| schema_ref! {});
     let state_info = Arc::new(StateInfo {
         logical_schema: logical_schema.clone(),
-        physical_schema: logical_schema,
+        physical_schema: logical_schema.into(),
         physical_predicate: PhysicalPredicate::None,
         transform_spec,
         column_mapping_mode: ColumnMappingMode::None,

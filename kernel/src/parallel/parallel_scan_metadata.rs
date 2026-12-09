@@ -312,7 +312,7 @@ mod tests {
         };
         let state_info = Arc::new(StateInfo {
             logical_schema: schema.clone(),
-            physical_schema: schema,
+            physical_schema: schema.into(),
             physical_predicate: PhysicalPredicate::None,
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,
