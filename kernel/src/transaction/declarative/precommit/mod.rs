@@ -3,11 +3,11 @@
 //! The main components of this module are:
 //!
 //! 1. A shared plan builder ([`build_plan`]) which unions staged inputs and feeds them to checks.
-//! 2. Row-level checks ([`StagedDataCheck`]) which read the shared input schema and project errors
-//!    into fixed result slots declared in [`CheckResults`].
-//! 3. Grouped checks ([`GroupedStagedDataCheck`]) which detect row patterns spanning multiple
-//!    staged rows and contribute their own grouped result streams.
-//! 4. A shared validation function ([`validate_result`]) which interprets the typed summary using
+//! 2. Checks ([`StagedDataCheck`]) which read the shared input schema and fill fixed result slots
+//!    declared in [`CheckResults`]. A row-level check returns [`CheckPlan::PerRow`] with one error
+//!    expression per row. A grouped check returns [`CheckPlan::Grouped`] with a stream of errors
+//!    for row patterns spanning multiple staged rows.
+//! 3. A shared validation function ([`validate_result`]) which interprets the typed summary using
 //!    the selected checks.
 //!
 //! ## Core Plan Shape
@@ -16,10 +16,9 @@
 //!
 //! 1. Validate staged schemas and select common input fields plus the table's statistics subtree,
 //!    then UNION staged adds and removes into a single input stream.
-//! 2. PROJECT a nullable error struct for each row-level check, using its `project_error`
-//!    expression. Grouped checks instead contribute their own result streams, each holding one row
-//!    per offending group with a null error struct in every other check's slot. Disabled checks
-//!    retain their result slots with a null error struct.
+//! 2. PROJECT a nullable error struct for each row-level check, using its per-row expression. Each
+//!    grouped check stream is projected into its own slot with a null error struct in every other
+//!    slot. Disabled checks retain their result slots with a null error struct.
 //! 3. UNION the per-row stream with the grouped streams.
 //! 4. AGGREGATE into a single summary row, taking the FIRST_NON_NULL error struct for each check.
 //!
