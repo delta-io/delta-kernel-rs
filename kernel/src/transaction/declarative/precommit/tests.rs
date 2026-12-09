@@ -10,7 +10,7 @@ use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult, Sc
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,
-    fields_input, make_ref, remove,
+    fields_input, make_ref, remove, remove_with_dv,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -224,6 +224,61 @@ fn partition_values_match_partition_columns(
     Ok(())
 }
 
+#[rstest]
+#[case::empty(&[], None)]
+#[case::many_distinct_actions(&[
+    add(Some("a"), Some(1), Some(1)),
+    add(Some("b"), Some(1), Some(1)),
+    add(Some("c"), Some(1), Some(1)),
+    remove(Some("d"), Some(1)),
+    remove(Some("e"), Some(1)),
+], None)]
+#[case::duplicate_adds(&[add(Some("a"), Some(1), Some(1)), add(Some("a"), Some(2), Some(2))],
+    Some("Duplicate AddFile for 'a'"))]
+#[case::duplicate_removes(&[remove(Some("a"), Some(1)), remove(Some("a"), Some(2))],
+    Some("Duplicate RemoveFile for 'a'"))]
+#[case::duplicate_removes_with_dvs(&[
+    remove_with_dv("a", Some(1), ("u", "dv-1", None)),
+    remove_with_dv("a", Some(2), ("u", "dv-2", None)),
+], Some("Duplicate RemoveFile for 'a'"))]
+#[case::duplicate_removes_with_and_without_dv(&[
+    remove(Some("a"), Some(1)),
+    remove_with_dv("a", Some(2), ("u", "dv-1", None)),
+], Some("Duplicate RemoveFile for 'a'"))]
+#[case::add_and_remove_without_dvs(&[add(Some("a"), Some(1), Some(1)), remove(Some("a"), Some(1))],
+    Some("AddFile and RemoveFile for 'a' have the same deletion vector"))]
+#[case::dv_update_passes(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), ("u", "dv-1", None)),
+], None)]
+#[case::dv_update_with_offset_passes(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), ("u", "dv-1", Some(0))),
+], None)]
+#[case::unrelated_add_and_remove(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove(Some("b"), Some(1)),
+    add(Some("c"), Some(1), Some(1)),
+], None)]
+fn file_actions_are_unique(
+    #[case] actions: &[StagedAction],
+    #[case] expected_error: Option<&str>,
+) -> KernelResult<()> {
+    let result = run_checks(vec![Box::new(DuplicateFileActionCheck)], actions);
+    let Some(expected_error) = expected_error else {
+        return result;
+    };
+    let error = result.unwrap_err();
+    let is_duplicate_error = matches!(
+        error.without_backtrace(),
+        KernelError::DuplicateFileAction(_)
+    );
+    assert!(is_duplicate_error, "{error}");
+    let message = error.to_string();
+    assert!(message.contains(expected_error), "{message}");
+    Ok(())
+}
+
 #[test]
 fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
     let executor = SyncPlanExecutor::default().get_scoped();
@@ -377,7 +432,7 @@ fn build_plan_rejects_unknown_check_name() {
             "append_only"
         }
 
-        fn project_error(&self) -> Expression {
+        fn project_error(&self) -> Option<Expression> {
             panic!("unknown checks must be rejected before projection")
         }
 

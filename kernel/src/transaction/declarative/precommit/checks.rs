@@ -1,9 +1,14 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::{CheckResults, StagedDataCheck, invalid_summary};
+use super::{
+    CheckResults, DynStagedDataCheck, GroupedStagedDataCheck, StagedDataCheck, invalid_summary,
+    project_results,
+};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
-use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
-use crate::schema::DataType;
+use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit};
+use crate::plans::PlanBuilder;
+use crate::plans::ir::nodes::Agg;
+use crate::schema::{DataType, schema_ref};
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
@@ -434,6 +439,152 @@ impl StagedDataCheck for PartitionValuesCheck {
             "AddFile {context} has partitionValues that do not match the table's physical \
              partition columns [{expected}]"
         )))
+    }
+}
+
+/// Rejects duplicate file actions staged for one commit: two adds with one path, two removes with
+/// one path, or an add and a remove sharing one path and deletion vector identity. This matches
+/// the duplicate action check of the Delta Spark connector. The materialized error contains the
+/// duplicate `path` and the `kind` of the duplicated actions.
+pub(in crate::transaction::declarative) struct DuplicateFileActionCheck;
+
+/// The duplicated path and the staged action kind that repeats it.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct DuplicateFileActionError {
+    path: Option<String>,
+    kind: String,
+}
+
+impl GroupedStagedDataCheck for DuplicateFileActionCheck {
+    type ErrorInfo = DuplicateFileActionError;
+
+    const NAME: &'static str = "duplicateFileActions";
+
+    fn grouped_results(&self, input: &PlanBuilder) -> KernelResult<Vec<PlanBuilder>> {
+        Ok(vec![
+            self.duplicate_actions(input)?,
+            self.duplicate_deletion_vectors(input)?,
+        ])
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let context = file_context(sample.path.as_deref());
+        let message = match sample.kind.as_str() {
+            "add" => format!("Duplicate AddFile {context}"),
+            "remove" => format!("Duplicate RemoveFile {context}"),
+            "add/remove" => {
+                format!("AddFile and RemoveFile {context} have the same deletion vector")
+            }
+            other => {
+                return Err(invalid_summary(format!(
+                    "Unknown duplicate action kind: {other}"
+                )));
+            }
+        };
+        Ok(KernelError::duplicate_file_action(message))
+    }
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.duplicate_file_actions.as_ref()
+    }
+}
+
+// Grouped checks never fail a single row, so the dyn interface dispatches on the grouped trait
+// instead of the row-level blanket impl.
+impl DynStagedDataCheck for DuplicateFileActionCheck {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn project_error(&self) -> Option<Expression> {
+        None
+    }
+
+    fn grouped_results(&self, input: &PlanBuilder) -> KernelResult<Vec<PlanBuilder>> {
+        GroupedStagedDataCheck::grouped_results(self, input)
+    }
+
+    fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
+        Self::slot(results).map(Self::build_error).transpose()
+    }
+}
+
+impl DuplicateFileActionCheck {
+    /// Streams one result per path staged by two adds or by two removes.
+    fn duplicate_actions(&self, input: &PlanBuilder) -> KernelResult<PlanBuilder> {
+        // Every staged row holds either an add or a remove, so the non-null side names the kind.
+        let kind = Expression::case_when(
+            [(Predicate::is_not_null(col!("add")), lit("add"))],
+            lit("remove"),
+        );
+        let path = Expression::coalesce([col!("add.path"), col!("remove.path")]);
+        let actions = input
+            .clone()
+            .project(
+                Expression::struct_from([path, kind]),
+                schema_ref! {
+                    nullable "path": STRING,
+                    not_null "kind": STRING,
+                },
+            )?
+            .aggregate_by([column_name!("path"), column_name!("kind")], |aggs| {
+                aggs.aggregate_as(Agg::count_star(), "numActions")
+            })?
+            .filter(Predicate::gt(col!("numActions"), lit(1i64)))?;
+        project_results(
+            actions,
+            Self::NAME,
+            Expression::struct_from([col!("path"), col!("kind")]),
+        )
+    }
+
+    /// Streams one result per path and deletion vector identity staged by both an add and a remove.
+    fn duplicate_deletion_vectors(&self, input: &PlanBuilder) -> KernelResult<PlanBuilder> {
+        // Adds never carry a deletion vector, so their identity is all-null and matches only
+        // removes without one, which lets a normal deletion vector update pass. The per-side
+        // path columns are non-null on their own rows, so their per-group counts detect both
+        // kinds sharing one identity.
+        let identities = input
+            .clone()
+            .project(
+                Expression::struct_from([
+                    Expression::coalesce([col!("add.path"), col!("remove.path")]),
+                    col!("add.path"),
+                    col!("remove.path"),
+                    col!("remove.deletionVector.storageType"),
+                    col!("remove.deletionVector.pathOrInlineDv"),
+                    col!("remove.deletionVector.offset"),
+                ]),
+                schema_ref! {
+                    nullable "path": STRING,
+                    nullable "addPath": STRING,
+                    nullable "removePath": STRING,
+                    nullable "storageType": STRING,
+                    nullable "pathOrInlineDv": STRING,
+                    nullable "offset": INTEGER,
+                },
+            )?
+            .aggregate_by(
+                [
+                    column_name!("path"),
+                    column_name!("storageType"),
+                    column_name!("pathOrInlineDv"),
+                    column_name!("offset"),
+                ],
+                |aggs| {
+                    aggs.aggregate_as(Agg::count(column_name!("addPath")), "numAdds")
+                        .aggregate_as(Agg::count(column_name!("removePath")), "numRemoves")
+                },
+            )?
+            .filter(Predicate::and(
+                Predicate::gt(col!("numAdds"), lit(0i64)),
+                Predicate::gt(col!("numRemoves"), lit(0i64)),
+            ))?;
+        project_results(
+            identities,
+            Self::NAME,
+            Expression::struct_from([col!("path"), lit("add/remove")]),
+        )
     }
 }
 

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use precommit::{
-    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
-    PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, DuplicateFileActionCheck,
+    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use prepare::CommitBatches;
 use tracing::instrument;
@@ -206,6 +206,7 @@ impl<S> Transaction<S, Declarative> {
         let mut checks: CheckList = vec![
             Box::new(AddFileFieldsCheck),
             Box::new(RemoveFileFieldsCheck),
+            Box::new(DuplicateFileActionCheck),
             Box::new(PartitionValuesCheck::new(
                 self.effective_table_config.physical_partition_columns(),
             )?),
@@ -633,7 +634,12 @@ mod tests {
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let checks = txn.file_action_checks()?;
-        let mut expected = vec!["addFields", "removeFields", "partitionValues"];
+        let mut expected = vec![
+            "addFields",
+            "removeFields",
+            "duplicateFileActions",
+            "partitionValues",
+        ];
         if append_only && data_change {
             expected.push("appendOnly");
         }
@@ -673,7 +679,12 @@ mod tests {
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
-        let mut expected = vec!["addFields", "removeFields", "partitionValues"];
+        let mut expected = vec![
+            "addFields",
+            "removeFields",
+            "duplicateFileActions",
+            "partitionValues",
+        ];
         if !columns.is_empty() {
             expected.push("clusteringStats");
         }
@@ -758,6 +769,47 @@ mod tests {
             );
             assert!(is_partition_values_error, "{error}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_adds_across_staged_relations_fail_validation() -> Result<()> {
+        // GIVEN: A transaction with two staged add relations carrying one duplicated path.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let mut txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
+        let schema = Arc::new(
+            SchemaStructPatchBuilder::new()
+                .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
+                .build(add_files_schema_with(true, true))?,
+        );
+        let row = json!({
+            "path": "a.parquet",
+            "partitionValues": {},
+            "size": 1,
+            "modificationTime": 1,
+            "stats": {"numRecords": 1},
+        });
+        let executor = SyncPlanExecutor::default().get_scoped();
+        txn.add_files_ref(stage_rows(&executor, schema.clone(), [row.clone()])?)?;
+        txn.add_files_ref(stage_rows(&executor, schema, [row])?)?;
+
+        // WHEN: The transaction validates its staged file actions.
+        let error = txn.validate_file_actions(&executor).unwrap_err();
+
+        // THEN: The duplicate check rejects the path staged by both relations.
+        let is_duplicate_error = matches!(
+            error.without_backtrace(),
+            KernelError::DuplicateFileAction(_)
+        );
+        assert!(is_duplicate_error, "{error}");
+        assert!(error.to_string().contains("a.parquet"), "{error}");
         Ok(())
     }
 

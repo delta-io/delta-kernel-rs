@@ -5,7 +5,9 @@
 //! 1. A shared plan builder ([`build_plan`]) which unions staged inputs and feeds them to checks.
 //! 2. Row-level checks ([`StagedDataCheck`]) which read the shared input schema and project errors
 //!    into fixed result slots declared in [`CheckResults`].
-//! 3. A shared validation function ([`validate_result`]) which interprets the typed summary using
+//! 3. Grouped checks ([`GroupedStagedDataCheck`]) which detect row patterns spanning multiple
+//!    staged rows and contribute their own grouped result streams.
+//! 4. A shared validation function ([`validate_result`]) which interprets the typed summary using
 //!    the selected checks.
 //!
 //! ## Core Plan Shape
@@ -14,9 +16,12 @@
 //!
 //! 1. Validate staged schemas and select common input fields plus the table's statistics subtree,
 //!    then UNION staged adds and removes into a single input stream.
-//! 2. PROJECT a nullable error struct for each check, using its `project_error` expression.
-//!    Disabled checks retain their result slots with a null error struct.
-//! 3. AGGREGATE into a single summary row, taking the FIRST_NON_NULL error struct for each check.
+//! 2. PROJECT a nullable error struct for each row-level check, using its `project_error`
+//!    expression. Grouped checks instead contribute their own result streams, each holding one row
+//!    per offending group with a null error struct in every other check's slot. Disabled checks
+//!    retain their result slots with a null error struct.
+//! 3. UNION the per-row stream with the grouped streams.
+//! 4. AGGREGATE into a single summary row, taking the FIRST_NON_NULL error struct for each check.
 //!
 //! The plan output is decoded into [`CheckResults`]. A null error struct means the check passed;
 //! a present error struct means it failed, even when all its fields are null. [`validate_result`]
@@ -27,12 +32,12 @@ mod checks;
 use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
-    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NumRecordsCheck,
-    PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, DuplicateFileActionCheck,
+    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use checks::{
-    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, NumRecordsError,
-    PartitionValuesError, RemoveFileFieldsError,
+    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, DuplicateFileActionError,
+    NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
@@ -52,6 +57,7 @@ pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 pub(super) struct CheckResults {
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
+    duplicate_file_actions: Option<DuplicateFileActionError>,
     partition_values: Option<PartitionValuesError>,
     append_only: Option<AppendOnlyError>,
     num_records: Option<NumRecordsError>,
@@ -79,13 +85,41 @@ pub(super) trait StagedDataCheck {
     fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo>;
 }
 
+/// Defines a pre-commit rule that fails on row patterns spanning multiple staged rows.
+///
+/// The check contributes grouped result streams ([`GroupedStagedDataCheck::grouped_results`])
+/// instead of a per-row error projection. Each stream holds one [`CheckResults`] row per offending
+/// group, with the check's error struct in its own slot and a null error struct in every other
+/// slot. The summary's FIRST_NON_NULL aggregate materializes one failing sample per check, exactly
+/// as it does for row-level checks.
+///
+/// A check's inputs must be present in [`INPUT_SCHEMA`]. Its [`NAME`](Self::NAME) must match its
+/// camelCase schema field in [`CheckResults`].
+pub(super) trait GroupedStagedDataCheck {
+    /// Typed details from a failing group, with conversion and schema derived from its fields.
+    type ErrorInfo: TryFrom<StructData, Error = KernelError> + ToSchema;
+
+    /// The camelCase schema field name in [`CheckResults`].
+    const NAME: &'static str;
+    /// Builds this check's grouped result streams over the shared input schema.
+    fn grouped_results(&self, input: &PlanBuilder) -> KernelResult<Vec<PlanBuilder>>;
+    /// Constructs an error from this check's typed failure payload.
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
+    /// Selects this check's typed failure payload.
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo>;
+}
+
 /// Provides a dyn-compatible interface for selecting and projecting typed checks.
 pub(super) trait DynStagedDataCheck {
     /// Returns this check's camelCase schema field name in [`CheckResults`].
     fn name(&self) -> &'static str;
-    /// Returns an expression which projects a null error struct if the check passed, or a present
-    /// error struct if the check failed.
-    fn project_error(&self) -> Expression;
+    /// Returns this check's per-row error expression, or `None` when the check reports failures
+    /// through [`GroupedStagedDataCheck::grouped_results`] instead.
+    fn project_error(&self) -> Option<Expression>;
+    /// Returns grouped result streams over the shared input schema, empty for row-level checks.
+    fn grouped_results(&self, _input: &PlanBuilder) -> KernelResult<Vec<PlanBuilder>> {
+        Ok(Vec::new())
+    }
     /// Builds an error from this check's selected payload.
     fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>>;
 }
@@ -95,8 +129,8 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
         C::NAME
     }
 
-    fn project_error(&self) -> Expression {
-        StagedDataCheck::project_error(self)
+    fn project_error(&self) -> Option<Expression> {
+        Some(StagedDataCheck::project_error(self))
     }
 
     fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
@@ -129,10 +163,16 @@ pub(super) fn build_plan(
         checks
             .iter()
             .find(|check| check.name() == field.name())
-            .map(|check| check.project_error())
+            .and_then(|check| check.project_error())
             .unwrap_or_else(|| null_lit(field.data_type().clone()))
     });
-    let input = input.project(Expression::struct_from(expressions), schema.clone())?;
+    let grouped = checks
+        .iter()
+        .map(|check| check.grouped_results(&input))
+        .collect::<KernelResult<Vec<_>>>()?;
+    let mut streams = vec![input.project(Expression::struct_from(expressions), schema.clone())?];
+    streams.extend(grouped.into_iter().flatten());
+    let input = PlanBuilder::union_all(streams)?;
 
     let mut aggregate = Aggregate::ungrouped(schema.clone());
     for field in schema.fields() {
@@ -183,7 +223,15 @@ fn build_input(
     ]);
     let remove_row = Expression::struct_from([
         null_lit(add_type.clone()),
-        Expression::struct_from([col!("path"), col!("size")]),
+        Expression::struct_from([
+            col!("path"),
+            col!("size"),
+            Expression::struct_from([
+                col!("deletionVector.storageType"),
+                col!("deletionVector.pathOrInlineDv"),
+                col!("deletionVector.offset"),
+            ]),
+        ]),
     ]);
     let mut inputs = Vec::new();
     for (relations, row, data_type) in [
@@ -219,6 +267,24 @@ fn build_input(
     }
 }
 
+/// Projects a [`CheckResults`] row that fills `error` into the named check's slot and leaves a
+/// null error struct in every other slot. Grouped checks use this for their result streams.
+fn project_results(
+    input: PlanBuilder,
+    name: &'static str,
+    error: Expression,
+) -> KernelResult<PlanBuilder> {
+    let schema = CheckResults::schema_ref();
+    let expressions = schema.fields().map(|field| {
+        if field.name() == name {
+            error.clone()
+        } else {
+            null_lit(field.data_type().clone())
+        }
+    });
+    input.project(Expression::struct_from(expressions), schema.clone())
+}
+
 fn invalid_summary(message: impl AsRef<str>) -> KernelError {
     KernelError::internal_error(format!(
         "Invalid pre-commit validation result: {}",
@@ -238,6 +304,13 @@ static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "remove": {
         nullable "path": STRING,
         nullable "size": LONG,
+        // The identity fields are nullable because a null deletionVector materializes with null
+        // children, and batch construction rejects nulls under non-nullable fields.
+        nullable "deletionVector": {
+            nullable "storageType": STRING,
+            nullable "pathOrInlineDv": STRING,
+            nullable "offset": INTEGER,
+        },
     },
 };
 

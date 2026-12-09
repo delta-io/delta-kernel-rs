@@ -342,6 +342,13 @@ pub enum KernelError {
     #[error("Invalid partition values: {0}")]
     InvalidPartitionValues(String),
 
+    /// The commit stages duplicate file actions. The Delta protocol requires each action in one
+    /// commit to identify a distinct file: two adds or two removes may not share a path, and an
+    /// add and a remove may not share both a path and a deletion vector identity. This matches
+    /// the duplicate action check of the Delta Spark connector.
+    #[error("Duplicate file action: {0}")]
+    DuplicateFileAction(String),
+
     /// A column was specified with a specific type, but it is not of that type
     #[error("Expected column type: {0}")]
     UnexpectedColumnType(String),
@@ -605,6 +612,9 @@ impl KernelError {
     }
     pub fn invalid_partition_values(msg: impl ToString) -> Self {
         Self::InvalidPartitionValues(msg.to_string())
+    }
+    pub fn duplicate_file_action(msg: impl ToString) -> Self {
+        Self::DuplicateFileAction(msg.to_string())
     }
     pub fn missing_data(name: impl ToString) -> Self {
         Self::MissingData(name.to_string())
