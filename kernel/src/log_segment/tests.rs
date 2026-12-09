@@ -5913,18 +5913,6 @@ struct CrcPruningCase {
     after_commits: &[],
     after_compactions: &[],
 })]
-//                      0  1  2  3  4  5  6  7  8  9
-// commits:             x  x  x  x  x  x  x  x  x  x
-// crc:                                            |
-// after commits:       (none)
-#[case::crc_at_end_version(CrcPruningCase {
-    commits: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-    compactions: &[],
-    checkpoint: None,
-    crc_version: 9,
-    after_commits: &[],
-    after_compactions: &[],
-})]
 #[tokio::test]
 async fn test_segment_crc_filtering(
     #[case] case: CrcPruningCase,

@@ -1557,6 +1557,15 @@ async fn replay_reads_the_files_a_compaction_hides(
     on_both_paths!(assert_replay(&log, None, &expected));
 }
 
+#[tokio::test]
+async fn replay_at_a_checkpoint_version_skips_the_commit_there() {
+    let log = ReplayLog::new(vec![txn_commit(), "not json".to_string()]).with_checkpoint_at(1);
+    let expected = ReplayExpectation::default()
+        .captured(None)
+        .schema(one_column_schema());
+    on_both_paths!(assert_replay(&log, None, &expected));
+}
+
 // A table whose newest commit carries a checkpoint action lagging at v2, a P&M checkpoint at v0,
 // and a compaction of v1..=3 holding `leading_lines` and then v3's newer Metadata.
 fn ranked_compaction_log(leading_lines: String) -> ReplayLog {
