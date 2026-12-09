@@ -100,6 +100,7 @@ pub const SET_TABLE_FEATURE_SUPPORTED_VALUE: &str = "supported";
 #[strum(serialize_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 #[derive(EnumIter)]
+#[non_exhaustive]
 pub enum TableFeature {
     //////////////////////////
     // Writer-only features //
@@ -272,6 +273,7 @@ pub(crate) enum EnablementCheck {
 
 /// Represents the type of operation being performed on a table
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Operation {
     /// Create a [`Snapshot`](crate::Snapshot) on the table.
     SnapshotLoad,

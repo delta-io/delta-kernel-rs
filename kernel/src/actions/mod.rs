@@ -704,27 +704,12 @@ impl ReaderProtocol {
         min_reader_version: i32,
         reader_features: Option<impl IntoIterator<Item = impl Into<TableFeature>>>,
     ) -> KernelResult<Self> {
-        require!(
-            min_reader_version >= MIN_VALID_RW_VERSION,
-            KernelError::InvalidProtocol(format!(
-                "min_reader_version must be >= {MIN_VALID_RW_VERSION}, got {min_reader_version}"
-            ))
-        );
         let reader_features = parse_features(reader_features);
-        require!(
-            reader_features.is_some() == (min_reader_version == TABLE_FEATURES_MIN_READER_VERSION),
-            KernelError::invalid_protocol(if reader_features.is_some() {
-                "Reader features must not be present when minimum reader version != 3"
-            } else {
-                "Reader features must be present when minimum reader version = 3"
-            })
-        );
-        if let Some(offending) = reader_features.iter().flatten().find(|feature| {
-            !matches!(
-                feature.feature_type(),
-                FeatureType::ReaderWriter | FeatureType::Unknown
-            )
-        }) {
+        validate_reader_version_and_features(min_reader_version, reader_features.as_deref())?;
+        if let Some(offending) = reader_features
+            .as_deref()
+            .and_then(|features| first_invalid_reader_feature(features, None))
+        {
             return Err(KernelError::invalid_protocol(format!(
                 "Reader features must contain only ReaderWriter features, but {offending:?} is not \
                  (readerFeatures={reader_features:?}, minReaderVersion={min_reader_version})"
@@ -754,6 +739,44 @@ impl From<&Protocol> for ReaderProtocol {
             reader_features: protocol.reader_features.clone(),
         }
     }
+}
+
+/// Checks the reader half of a protocol: the minimum reader version is at least 1, and reader
+/// features are present exactly when it is 3. Shared by [`Protocol`] and [`ReaderProtocol`].
+fn validate_reader_version_and_features(
+    min_reader_version: i32,
+    reader_features: Option<&[TableFeature]>,
+) -> KernelResult<()> {
+    require!(
+        min_reader_version >= MIN_VALID_RW_VERSION,
+        KernelError::InvalidProtocol(format!(
+            "min_reader_version must be >= {MIN_VALID_RW_VERSION}, got {min_reader_version}"
+        ))
+    );
+    require!(
+        reader_features.is_some() == (min_reader_version == TABLE_FEATURES_MIN_READER_VERSION),
+        KernelError::invalid_protocol(if reader_features.is_some() {
+            "Reader features must not be present when minimum reader version != 3"
+        } else {
+            "Reader features must be present when minimum reader version = 3"
+        })
+    );
+    Ok(())
+}
+
+/// The first reader feature that is neither a reader-writer feature nor one kernel does not know
+/// (which may be a reader-writer feature of a newer protocol), or, given the writer features, that
+/// they do not also list. Shared by [`Protocol`] and [`ReaderProtocol`].
+fn first_invalid_reader_feature<'a>(
+    reader_features: &'a [TableFeature],
+    writer_features: Option<&[TableFeature]>,
+) -> Option<&'a TableFeature> {
+    reader_features.iter().find(|feature| {
+        !matches!(
+            feature.feature_type(),
+            FeatureType::ReaderWriter | FeatureType::Unknown
+        ) || writer_features.is_some_and(|writer| !writer.contains(*feature))
+    })
 }
 
 impl Protocol {
@@ -792,39 +815,15 @@ impl Protocol {
         reader_features: Option<impl IntoIterator<Item = impl Into<TableFeature>>>,
         writer_features: Option<impl IntoIterator<Item = impl Into<TableFeature>>>,
     ) -> KernelResult<Self> {
-        require!(
-            min_reader_version >= MIN_VALID_RW_VERSION,
-            KernelError::InvalidProtocol(format!(
-                "min_reader_version must be >= {MIN_VALID_RW_VERSION}, got {min_reader_version}"
-            ))
-        );
+        let reader_features = parse_features(reader_features);
+        let writer_features = parse_features(writer_features);
+        validate_reader_version_and_features(min_reader_version, reader_features.as_deref())?;
         require!(
             min_writer_version >= MIN_VALID_RW_VERSION,
             KernelError::InvalidProtocol(format!(
                 "min_writer_version must be >= {MIN_VALID_RW_VERSION}, got {min_writer_version}"
             ))
         );
-
-        let reader_features = parse_features(reader_features);
-        let writer_features = parse_features(writer_features);
-
-        // The protocol states that Reader features may be present if and only if the
-        // min_reader_version is 3
-        if min_reader_version == TABLE_FEATURES_MIN_READER_VERSION {
-            require!(
-                reader_features.is_some(),
-                KernelError::invalid_protocol(
-                    "Reader features must be present when minimum reader version = 3"
-                )
-            );
-        } else {
-            require!(
-                reader_features.is_none(),
-                KernelError::invalid_protocol(
-                    "Reader features must not be present when minimum reader version != 3"
-                )
-            );
-        }
 
         // The protocol states that Writer features may be present if and only if the
         // min_writer_version is 7
@@ -850,12 +849,9 @@ impl Protocol {
                 // Check all reader features are ReaderWriter and present in writer features.
                 // Unknown features are treated as potentially ReaderWriter for forward
                 // compatibility.
-                if let Some(offending) = reader_features.iter().find(|feature| {
-                    !matches!(
-                        feature.feature_type(),
-                        FeatureType::ReaderWriter | FeatureType::Unknown
-                    ) || !writer_features.contains(*feature)
-                }) {
+                if let Some(offending) =
+                    first_invalid_reader_feature(reader_features, Some(writer_features.as_slice()))
+                {
                     return Err(KernelError::invalid_protocol(format!(
                         "Reader features must contain only ReaderWriter features that are also \
                          listed in writer features, but {offending:?} is not \
