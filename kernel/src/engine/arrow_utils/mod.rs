@@ -466,6 +466,10 @@ fn _count_cols(dt: &ArrowDataType) -> usize {
     }
 }
 
+/// The unshredded variant type, cached so read planning can compare requested field types against
+/// it without allocating a fresh type for every requested field of every file.
+static UNSHREDDED_VARIANT: LazyLock<DataType> = LazyLock::new(DataType::unshredded_variant);
+
 /// Validate that a given field in a parquet file which is presumed to represent data of the
 /// `VARIANT` type is represented as `STRUCT<metadata: BINARY, value: BINARY>`. This is to make
 /// sure that the default engine does not try to read shredded Variants, which it currently does
@@ -536,7 +540,7 @@ fn get_indices(
             // If the field is a variant, make sure the parquet schema matches the unshredded
             // variant representation. This is to ensure that shredded reads are not
             // performed.
-            if requested_type == &DataType::unshredded_variant() {
+            if requested_type == &*UNSHREDDED_VARIANT {
                 validate_parquet_variant(field)?;
             }
             match field.data_type() {
@@ -2426,6 +2430,41 @@ mod tests {
             get_requested_indices(&requested_schema, &unshredded_parquet_schema);
         let result_shredded = get_requested_indices(&requested_schema, &shredded_parquet_schema);
         assert!(result_unshredded.is_ok());
+        assert!(matches!(result_shredded,
+            Err(e) if e.to_string().contains("The default engine does not support shredded reads")));
+
+        // Variant alongside non-variant fields: the non-variant fields plan normally, and the
+        // variant field still validates against the unshredded representation.
+        let requested_schema = schema_ref! {
+            not_null "id": INTEGER,
+            nullable "name": STRING,
+            nullable "v": unshredded_variant(),
+        };
+        let unshredded_parquet_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int32, false),
+            ArrowField::new("name", ArrowDataType::Utf8, true),
+            unshredded_variant_parquet_schema(),
+        ]));
+        let shredded_parquet_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int32, false),
+            ArrowField::new("name", ArrowDataType::Utf8, true),
+            shredded_variant_parquet_schema(),
+        ]));
+        let (mask_indices, reorder_indices) =
+            get_requested_indices(&requested_schema, &unshredded_parquet_schema).unwrap();
+        assert_eq!(mask_indices, vec![0, 1, 2, 3]);
+        assert_eq!(
+            reorder_indices,
+            vec![
+                ReorderIndex::identity(0),
+                ReorderIndex::identity(1),
+                ReorderIndex::nested(
+                    2,
+                    vec![ReorderIndex::identity(0), ReorderIndex::identity(1)]
+                ),
+            ]
+        );
+        let result_shredded = get_requested_indices(&requested_schema, &shredded_parquet_schema);
         assert!(matches!(result_shredded,
             Err(e) if e.to_string().contains("The default engine does not support shredded reads")));
     }
