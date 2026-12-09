@@ -207,12 +207,16 @@ impl<S> Transaction<S, Declarative> {
         let mut checks: CheckList = vec![
             Box::new(AddFileFieldsCheck),
             Box::new(RemoveFileFieldsCheck),
-            Box::new(DuplicateFileActionCheck),
-            Box::new(AddRemoveDeletionVectorCheck),
-            Box::new(PartitionValuesCheck::new(
-                self.effective_table_config.physical_partition_columns(),
-            )?),
         ];
+
+        if !self.skip_dedup_validation {
+            checks.push(Box::new(DuplicateFileActionCheck));
+            checks.push(Box::new(AddRemoveDeletionVectorCheck));
+        }
+
+        checks.push(Box::new(PartitionValuesCheck::new(
+            self.effective_table_config.physical_partition_columns(),
+        )?));
 
         if self.data_change
             && self
@@ -669,9 +673,10 @@ mod tests {
         #[case] requires_num_records: bool,
         #[values(false, true)] append_only: bool,
         #[values(false, true)] data_change: bool,
+        #[values(false, true)] skip_dedup: bool,
     ) -> Result<()> {
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let txn = create_table(
+        let builder = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
             "test-engine",
@@ -679,16 +684,19 @@ mod tests {
         )
         .with_table_properties(properties.iter().copied())
         .with_table_properties([("delta.appendOnly", append_only.to_string())])
-        .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
+        .with_execution_mode::<Declarative>();
+        let builder = if skip_dedup {
+            builder.without_dedup_validation()
+        } else {
+            builder
+        };
+        let txn = builder.build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let checks = txn.file_action_checks()?;
-        let mut expected = vec![
-            "addFields",
-            "removeFields",
-            "duplicateFileActions",
-            "addRemoveDeletionVectors",
-            "partitionValues",
-        ];
+        let mut expected = vec!["addFields", "removeFields"];
+        if !skip_dedup {
+            expected.extend(["duplicateFileActions", "addRemoveDeletionVectors"]);
+        }
+        expected.push("partitionValues");
         if append_only && data_change {
             expected.push("appendOnly");
         }
@@ -822,18 +830,26 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn duplicate_adds_across_staged_relations_fail_validation() -> Result<()> {
-        // GIVEN: A transaction with two staged add relations carrying one duplicated path.
+    #[rstest]
+    fn duplicate_adds_across_staged_relations_follow_dedup_flag(
+        #[values(false, true)] skip_dedup: bool,
+    ) -> Result<()> {
+        // GIVEN: A transaction with two staged add relations carrying one duplicated path, built
+        // with or without the dedup validation opt-out.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let mut txn = create_table(
+        let builder = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
             "test-engine",
             true,
         )
-        .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
+        .with_execution_mode::<Declarative>();
+        let builder = if skip_dedup {
+            builder.without_dedup_validation()
+        } else {
+            builder
+        };
+        let mut txn = builder.build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let schema = Arc::new(
             SchemaStructPatchBuilder::new()
                 .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
@@ -851,15 +867,20 @@ mod tests {
         txn.add_files_ref(stage_rows(&executor, schema, [row])?)?;
 
         // WHEN: The transaction validates its staged file actions.
-        let error = txn.validate_file_actions(&executor).unwrap_err();
+        let result = txn.validate_file_actions(&executor);
 
-        // THEN: The duplicate check rejects the path staged by both relations.
-        let is_duplicate_error = matches!(
-            error.without_backtrace(),
-            KernelError::InvalidTransactionState(_)
-        );
-        assert!(is_duplicate_error, "{error}");
-        assert!(error.to_string().contains("a.parquet"), "{error}");
+        // THEN: Validation fails on the duplicated path unless dedup validation is skipped.
+        if skip_dedup {
+            result?;
+        } else {
+            let error = result.unwrap_err();
+            let is_duplicate_error = matches!(
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            );
+            assert!(is_duplicate_error, "{error}");
+            assert!(error.to_string().contains("a.parquet"), "{error}");
+        }
         Ok(())
     }
 
