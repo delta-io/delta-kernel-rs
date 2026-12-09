@@ -1655,8 +1655,11 @@ async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hi
     }
     let mut storage = CountingStorageHandler::new(first);
     storage.subsequent = Some(create_storage(second).await.0);
+    let storage = Arc::new(storage);
+    let engine =
+        DelegatingEngine::new(Arc::new(SyncEngine::new())).with_storage_handler(storage.clone());
     let result = LogSegment::for_snapshot(
-        &storage,
+        &engine,
         root,
         vec![],
         None,
@@ -1688,11 +1691,12 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
     files.extend((checkpoint + 1..=tip).map(|i| (i, Commit, CommitSource::Filesystem)));
     let (storage, root) = create_storage(files).await;
     let counted = CountingStorageHandler::new(storage);
-    let LastCheckpointHintListing {
+    #[allow(irrefutable_let_patterns)]
+    let HintListing::Listed(LastCheckpointHintListing {
         files,
         target_version,
         retained_hint,
-    } = LogSegmentFiles::list_with_checkpoint_hint(
+    }) = LogSegmentFiles::list_with_checkpoint_hint(
         LastCheckpointHint {
             version: v,
             ..Default::default()
@@ -1703,7 +1707,10 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
         None,
         &SnapshotLoadMetricContext::for_test(),
     )
-    .unwrap();
+    .unwrap()
+    else {
+        panic!("a conventional hint recovery returns a listed segment");
+    };
     assert!(retained_hint.is_none());
     assert_eq!(target_version, tip);
     assert_eq!(files.checkpoint_parts[0].version, checkpoint);
@@ -1740,11 +1747,12 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
 async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
     let (storage, root) = create_storage(vec![(0, Commit, CommitSource::Filesystem)]).await;
     let counted = CountingStorageHandler::new(storage);
-    let LastCheckpointHintListing {
+    #[allow(irrefutable_let_patterns)]
+    let HintListing::Listed(LastCheckpointHintListing {
         files,
         target_version,
         retained_hint,
-    } = LogSegmentFiles::list_with_checkpoint_hint(
+    }) = LogSegmentFiles::list_with_checkpoint_hint(
         LastCheckpointHint {
             version: 0,
             ..Default::default()
@@ -1755,7 +1763,10 @@ async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
         None,
         &SnapshotLoadMetricContext::for_test(),
     )
-    .unwrap();
+    .unwrap()
+    else {
+        panic!("a conventional hint recovery returns a listed segment");
+    };
     assert!(retained_hint.is_none());
     assert_eq!(counted.call_count(), 2);
     assert_eq!(target_version, 0);
