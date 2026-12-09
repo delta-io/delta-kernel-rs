@@ -13,6 +13,14 @@ pub(super) fn parse(json: &str, recursion_limit: usize) -> Result<StructType> {
     if let Some(result) = compact_schema(json, recursion_limit) {
         return result;
     }
+    // Each shallow type level consumes at most three containers (struct, fields, field).
+    // Six type levels and eight metadata containers fit inside this budget. Smaller
+    // limits use the general decoder to identify the precise depth violation.
+    if recursion_limit >= 64
+        && let Some((DataType::Struct(schema), "")) = shallow_type(json, 0)
+    {
+        return Ok(*schema);
+    }
     let mut deserializer = serde_json::Deserializer::from_str(json);
     deserializer.disable_recursion_limit();
     let exceeded = Cell::new(false);
@@ -46,19 +54,6 @@ fn depth_error(recursion_limit: usize) -> crate::Error {
 /// Decodes Spark's compact primitive and struct fields using an explicit stack. Other layouts
 /// fall back to Serde. A recognized depth violation uses the same error as the general decoder.
 fn compact_schema(json: &str, recursion_limit: usize) -> Option<Result<StructType>> {
-    fn string(input: &str) -> Option<(Cow<'_, str>, &str)> {
-        let contents = input.strip_prefix('"')?;
-        let end = contents
-            .bytes()
-            .position(|b| b == b'"' || b == b'\\' || b < 0x20)?;
-        if let Some(rest) = contents[end..].strip_prefix('"') {
-            return Some((Cow::Borrowed(&contents[..end]), rest));
-        }
-        let mut stream = serde_json::Deserializer::from_str(input).into_iter::<String>();
-        let value = stream.next()?.ok()?;
-        Some((Cow::Owned(value), &input[stream.byte_offset()..]))
-    }
-
     let mut input = json.strip_prefix(r#"{"type":"struct","fields":["#)?;
     let mut fields = Vec::new();
     let mut parents = Vec::new();
@@ -119,6 +114,101 @@ fn finish_field<'a>(
     let rest = rest.strip_prefix(r#","metadata":{}}"#)?;
     fields.push(StructField::new(name.into_owned(), ty, nullable));
     Some(rest)
+}
+
+fn string(input: &str) -> Option<(Cow<'_, str>, &str)> {
+    let contents = input.strip_prefix('"')?;
+    let end = contents
+        .bytes()
+        .position(|b| b == b'"' || b == b'\\' || b < 0x20)?;
+    if let Some(rest) = contents[end..].strip_prefix('"') {
+        return Some((Cow::Borrowed(&contents[..end]), rest));
+    }
+    let mut stream = serde_json::Deserializer::from_str(input).into_iter::<String>();
+    let value = stream.next()?.ok()?;
+    Some((Cow::Owned(value), &input[stream.byte_offset()..]))
+}
+
+fn boolean(input: &str) -> Option<(bool, &str)> {
+    input
+        .strip_prefix("true")
+        .map(|rest| (true, rest))
+        .or_else(|| input.strip_prefix("false").map(|rest| (false, rest)))
+}
+
+// Restrict this path to shallow, regular aggregate types. The general decoder handles
+// deeper schemas, alternate key orders, new type forms and all diagnostics.
+fn shallow_type(input: &str, depth: usize) -> Option<(DataType, &str)> {
+    use crate::schema::{ArrayType, MapType};
+    if depth >= 6 {
+        return None;
+    }
+    if input.starts_with('"') {
+        let (name, rest) = string(input)?;
+        return Some((
+            DataType::from_type_name::<serde_json::Error>(&name).ok()?,
+            rest,
+        ));
+    }
+    if let Some(rest) = input.strip_prefix(r#"{"type":"array","elementType":"#) {
+        let (element, rest) = shallow_type(rest, depth + 1)?;
+        let (nullable, rest) = boolean(rest.strip_prefix(r#","containsNull":"#)?)?;
+        return Some((
+            ArrayType::new(element, nullable).into(),
+            rest.strip_prefix('}')?,
+        ));
+    }
+    if let Some(rest) = input.strip_prefix(r#"{"type":"map","keyType":"#) {
+        let (key, rest) = shallow_type(rest, depth + 1)?;
+        let (value, rest) = shallow_type(rest.strip_prefix(r#","valueType":"#)?, depth + 1)?;
+        let (nullable, rest) = boolean(rest.strip_prefix(r#","valueContainsNull":"#)?)?;
+        return Some((
+            MapType::new(key, value, nullable).into(),
+            rest.strip_prefix('}')?,
+        ));
+    }
+    let mut input = input.strip_prefix(r#"{"type":"struct","fields":["#)?;
+    let mut fields = Vec::new();
+    loop {
+        if let Some(rest) = input.strip_prefix("]}") {
+            return Some((StructType::try_new(fields).ok()?.into(), rest));
+        }
+        let (name, rest) = string(input.strip_prefix(r#"{"name":"#)?)?;
+        let (ty, rest) = shallow_type(rest.strip_prefix(r#","type":"#)?, depth + 1)?;
+        let (nullable, rest) = boolean(rest.strip_prefix(r#","nullable":"#)?)?;
+        let rest = rest.strip_prefix(r#","metadata":"#)?;
+        let mut field = StructField::new(name.into_owned(), ty, nullable);
+        input = if let Some(rest) = rest.strip_prefix("{}") {
+            rest
+        } else {
+            let mut stream =
+                serde_json::Deserializer::from_str(rest).into_iter::<ShallowMetadata>();
+            field.metadata = stream.next()?.ok()?.0;
+            &rest[stream.byte_offset()..]
+        };
+        fields.push(field);
+        input = input.strip_prefix('}')?;
+        if !input.starts_with("]}") {
+            input = input.strip_prefix(',')?;
+            if !input.starts_with('{') {
+                return None;
+            }
+        }
+    }
+}
+
+struct ShallowMetadata(
+    std::collections::HashMap<crate::schema::MetadataKey, crate::schema::MetadataValue>,
+);
+impl<'de> Deserialize<'de> for ShallowMetadata {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> KernelResult<Self, D::Error> {
+        let exceeded = Cell::new(false);
+        let budget = Budget {
+            remaining: 8,
+            exceeded: &exceeded,
+        };
+        Deserialize::deserialize(budget.wrap(deserializer)).map(Self)
+    }
 }
 
 // Copying keeps sibling values at the same depth without restoring a shared counter on exit.
@@ -608,6 +698,28 @@ mod tests {
         assert!(compact_schema(&json, 1000).is_none());
         for limit in 0..=20 {
             assert_matches_general(&json, limit);
+        }
+    }
+
+    #[test]
+    fn compact_annotated_collection_matches_general_decoder() {
+        let key = r#"{"type":"array","elementType":"decimal(18,4)","containsNull":false}"#;
+        let metadata = r#"{"comment":"text","nested":[{"count":42,"tags":[true,null]}],"dup":2,"dup":3,"max":18446744073709551615}"#;
+        let field =
+            format!(r#"{{"name":"child","type":{key},"nullable":false,"metadata":{metadata}}}"#);
+        let value = format!(r#"{{"type":"struct","fields":[{field}]}}"#);
+        let ty = format!(
+            r#"{{"type":"map","keyType":"string","valueType":{value},"valueContainsNull":true}}"#
+        );
+        let json = format!(
+            r#"{{"type":"struct","fields":[{{"name":"map","type":{ty},"nullable":true,"metadata":{metadata}}}]}}"#
+        );
+        assert!(matches!(super::shallow_type(&json, 0), Some((_, ""))));
+        for limit in [8, 63, 64, 1000] {
+            assert_matches_general(&json, limit);
+            assert_matches_general(&json.replace("decimal(18,4)", "invalid"), limit);
+            assert_matches_general(&json.replace("false", "null"), limit);
+            assert_matches_general(&format!("{json} trailing"), limit);
         }
     }
 
