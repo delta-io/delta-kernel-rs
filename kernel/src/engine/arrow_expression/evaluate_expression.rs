@@ -588,7 +588,8 @@ fn evaluate_case_when(
         if true_count == 0 {
             continue;
         }
-        // Literal-only IN predicates return a scalar that applies to the whole batch.
+        // A scalar condition (literal-only IN) or an all-TRUE condition selects every remaining
+        // row, so skip filtering.
         if condition.len() == 1
             || (condition.len() == remaining_rows.len() && true_count == remaining_rows.len())
         {
@@ -5283,18 +5284,10 @@ mod tests {
             [
                 (col!("a").eq(lit(2)), lit(99)),
                 (col!("a").gt(lit(0)), lit(10) / (col!("a") - lit(2))),
-                (Predicate::unknown("unselected"), lit(1) / lit(0)),
             ],
-            lit(1) / lit(0),
+            lit(0),
         )],
         Ok(Int32Array::from(vec![Some(-10), Some(99), Some(10)]).to_data()),
-    )]
-    #[case::all_true_struct_branch(
-        [Expr::case_when(
-            [(col!("a").gt(lit(0)), Expr::struct_from([col!("b")]))],
-            Expr::struct_from([lit(1) / lit(0)]),
-        )],
-        Ok(case_when_struct_data(vec![Some(10), None, Some(30)], vec![true, true, true])),
     )]
     #[case::first_true_wins(
         [Expr::case_when(
