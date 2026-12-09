@@ -2,7 +2,7 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{CheckPlan, CheckResults, StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
-use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit};
+use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit, null_lit};
 use crate::plans::PlanBuilder;
 use crate::plans::ir::nodes::Agg;
 use crate::schema::{DataType, ToSchema as _, schema_ref};
@@ -441,16 +441,15 @@ impl StagedDataCheck for PartitionValuesCheck {
     }
 }
 
-/// Rejects duplicate file actions staged for one commit: two adds with one path, two removes with
-/// one path, or an add and a remove sharing one path and deletion vector identity. This matches
-/// the duplicate action check of the Delta Spark connector.
+/// Rejects staging two adds or two removes with one path for one commit. This matches the
+/// duplicate action check of the Delta Spark connector.
 pub(in crate::transaction::declarative) struct DuplicateFileActionCheck;
 
-/// The duplicated path and the kinds of the conflicting actions.
+/// The duplicated path and whether an add or a remove repeats it.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct DuplicateFileActionError {
     path: Option<String>,
-    kind: String,
+    is_add: bool,
 }
 
 impl StagedDataCheck for DuplicateFileActionCheck {
@@ -459,28 +458,15 @@ impl StagedDataCheck for DuplicateFileActionCheck {
     const NAME: &'static str = "duplicateFileActions";
 
     fn check_plan(&self, input: &PlanBuilder) -> KernelResult<CheckPlan> {
-        let path = action_path();
-        let duplicate_actions = self.duplicate_actions(input, path.clone())?;
-        let duplicate_deletion_vectors = self.duplicate_deletion_vectors(input, path)?;
-        Ok(CheckPlan::Grouped(PlanBuilder::union_all([
-            duplicate_actions,
-            duplicate_deletion_vectors,
-        ])?))
+        Ok(CheckPlan::Grouped(self.duplicate_actions(input)?))
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
-        let message = match sample.kind.as_str() {
-            "add" => format!("Duplicate AddFile {context}"),
-            "remove" => format!("Duplicate RemoveFile {context}"),
-            "add/remove" => {
-                format!("AddFile and RemoveFile {context} have the same deletion vector")
-            }
-            other => {
-                return Err(invalid_summary(format!(
-                    "Unknown duplicate action kind: {other}"
-                )));
-            }
+        let message = if sample.is_add {
+            format!("Duplicate AddFile {context}")
+        } else {
+            format!("Duplicate RemoveFile {context}")
         };
         Ok(KernelError::invalid_transaction_state(message))
     }
@@ -492,55 +478,69 @@ impl StagedDataCheck for DuplicateFileActionCheck {
 
 impl DuplicateFileActionCheck {
     /// Streams one result per path staged by two adds or by two removes.
-    fn duplicate_actions(
-        &self,
-        input: &PlanBuilder,
-        path: Expression,
-    ) -> KernelResult<PlanBuilder> {
-        // Every staged row holds either an add or a remove, so the non-null side names the kind.
-        let kind = Expression::case_when(
-            [(Predicate::is_not_null(col!("add")), lit("add"))],
-            lit("remove"),
-        );
+    fn duplicate_actions(&self, input: &PlanBuilder) -> KernelResult<PlanBuilder> {
+        // Every staged row holds either an add or a remove, so the non-null side marks an add.
+        let is_add = Expression::from(Predicate::is_not_null(col!("add")));
         input
             .clone()
             .project(
-                Expression::struct_from([path, kind]),
+                Expression::struct_from([action_path(), is_add]),
                 schema_ref! {
                     nullable "path": STRING,
-                    not_null "kind": STRING,
+                    not_null "isAdd": BOOLEAN,
                 },
             )?
-            .aggregate_by([column_name!("path"), column_name!("kind")], |aggs| {
+            .aggregate_by([column_name!("path"), column_name!("isAdd")], |aggs| {
                 aggs.aggregate_as(Agg::count_star(), "numActions")
             })?
             .filter(Predicate::gt(col!("numActions"), lit(1i64)))?
             .project(
-                Expression::struct_from([col!("path"), col!("kind")]),
+                Expression::struct_from([col!("path"), col!("isAdd")]),
                 DuplicateFileActionError::to_schema(),
             )
     }
+}
 
-    /// Streams one result per path and deletion vector identity staged by both an add and a remove.
-    fn duplicate_deletion_vectors(
-        &self,
-        input: &PlanBuilder,
-        path: Expression,
-    ) -> KernelResult<PlanBuilder> {
+/// Rejects staging an add and a remove with one path and one deletion vector identity for one
+/// commit. This matches the duplicate action check of the Delta Spark connector, which compares
+/// deletion vectors by their raw descriptor fields and treats adds as having no deletion vector.
+pub(in crate::transaction::declarative) struct AddRemoveDeletionVectorCheck;
+
+/// The path whose add and remove share one deletion vector identity.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct AddRemoveDeletionVectorError {
+    path: Option<String>,
+}
+
+impl StagedDataCheck for AddRemoveDeletionVectorCheck {
+    type ErrorInfo = AddRemoveDeletionVectorError;
+
+    const NAME: &'static str = "addRemoveDeletionVectors";
+
+    fn check_plan(&self, input: &PlanBuilder) -> KernelResult<CheckPlan> {
         // Adds carry no deletion vector, so their identity is the no-DV identity and matches only
-        // removes without one. Counting each side's path gives the adds and removes per identity
+        // removes without one. A NULL storageType means the same, so the other identity fields
+        // read as NULL too. Counting each side's path gives the adds and removes per identity
         // group.
         // TODO: Group on the add side deletion vector fields too when adds can carry them.
-        input
+        let storage_type = col!("remove.deletionVector.storageType");
+        let has_no_dv = Predicate::is_null(storage_type.clone());
+        let identity = input
             .clone()
             .project(
                 Expression::struct_from([
-                    path,
+                    action_path(),
                     col!("add.path"),
                     col!("remove.path"),
-                    col!("remove.deletionVector.storageType"),
-                    col!("remove.deletionVector.pathOrInlineDv"),
-                    col!("remove.deletionVector.offset"),
+                    storage_type,
+                    Expression::case_when(
+                        [(has_no_dv.clone(), null_lit(DataType::STRING))],
+                        col!("remove.deletionVector.pathOrInlineDv"),
+                    ),
+                    Expression::case_when(
+                        [(has_no_dv, null_lit(DataType::INTEGER))],
+                        col!("remove.deletionVector.offset"),
+                    ),
                 ]),
                 schema_ref! {
                     nullable "path": STRING,
@@ -568,9 +568,21 @@ impl DuplicateFileActionCheck {
                 Predicate::gt(col!("numRemoves"), lit(0i64)),
             ))?
             .project(
-                Expression::struct_from([col!("path"), lit("add/remove")]),
-                DuplicateFileActionError::to_schema(),
-            )
+                Expression::struct_from([col!("path")]),
+                AddRemoveDeletionVectorError::to_schema(),
+            )?;
+        Ok(CheckPlan::Grouped(identity))
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "AddFile and RemoveFile {} have the same path and deletion vector identity",
+            file_context(sample.path.as_deref())
+        )))
+    }
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.add_remove_deletion_vectors.as_ref()
     }
 }
 

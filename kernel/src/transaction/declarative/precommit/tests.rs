@@ -238,23 +238,13 @@ fn partition_values_match_partition_columns(
 #[case::duplicate_removes(&[remove(Some("a"), Some(1)), remove(Some("a"), Some(2))],
     Some("Duplicate RemoveFile for 'a'"))]
 #[case::duplicate_removes_with_dvs(&[
-    remove_with_dv("a", Some(1), ("u", "dv-1", None)),
-    remove_with_dv("a", Some(2), ("u", "dv-2", None)),
+    remove_with_dv("a", Some(1), (Some("u"), Some("dv-1"), None)),
+    remove_with_dv("a", Some(2), (Some("u"), Some("dv-2"), None)),
 ], Some("Duplicate RemoveFile for 'a'"))]
 #[case::duplicate_removes_with_and_without_dv(&[
     remove(Some("a"), Some(1)),
-    remove_with_dv("a", Some(2), ("u", "dv-1", None)),
+    remove_with_dv("a", Some(2), (Some("u"), Some("dv-1"), None)),
 ], Some("Duplicate RemoveFile for 'a'"))]
-#[case::add_and_remove_without_dvs(&[add(Some("a"), Some(1), Some(1)), remove(Some("a"), Some(1))],
-    Some("AddFile and RemoveFile for 'a' have the same deletion vector"))]
-#[case::add_without_dv_and_remove_with_dv_passes(&[
-    add(Some("a"), Some(1), Some(1)),
-    remove_with_dv("a", Some(1), ("u", "dv-1", None)),
-], None)]
-#[case::add_without_dv_and_remove_with_dv_offset_passes(&[
-    add(Some("a"), Some(1), Some(1)),
-    remove_with_dv("a", Some(1), ("u", "dv-1", Some(0))),
-], None)]
 #[case::unrelated_add_and_remove(&[
     add(Some("a"), Some(1), Some(1)),
     remove(Some("b"), Some(1)),
@@ -266,6 +256,41 @@ fn file_actions_are_unique(
 ) -> KernelResult<()> {
     assert_result(
         run_checks(vec![Box::new(DuplicateFileActionCheck)], actions),
+        expected_error,
+    )
+}
+
+#[rstest]
+#[case::empty(&[], None)]
+#[case::add_and_remove_without_dvs(&[add(Some("a"), Some(1), Some(1)), remove(Some("a"), Some(1))],
+    Some("AddFile and RemoveFile for 'a' have the same path and deletion vector identity"))]
+#[case::add_without_dv_and_remove_with_dv_passes(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), (Some("u"), Some("dv-1"), None)),
+], None)]
+#[case::add_without_dv_and_remove_with_dv_offset_passes(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), (Some("u"), Some("dv-1"), Some(0))),
+], None)]
+#[case::null_storage_type_with_path_counts_as_no_dv(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), (None, Some("dv-1"), None)),
+], Some("AddFile and RemoveFile for 'a' have the same path and deletion vector identity"))]
+#[case::null_storage_type_with_offset_counts_as_no_dv(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), (None, None, Some(0))),
+], Some("AddFile and RemoveFile for 'a' have the same path and deletion vector identity"))]
+#[case::unrelated_add_and_remove(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove(Some("b"), Some(1)),
+    add(Some("c"), Some(1), Some(1)),
+], None)]
+fn add_and_remove_deletion_vectors(
+    #[case] actions: &[StagedAction],
+    #[case] expected_error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(AddRemoveDeletionVectorCheck)], actions),
         expected_error,
     )
 }

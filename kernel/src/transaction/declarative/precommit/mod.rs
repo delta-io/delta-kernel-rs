@@ -31,12 +31,12 @@ mod checks;
 use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
-    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, DuplicateFileActionCheck,
-    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AddRemoveDeletionVectorCheck, AppendOnlyCheck, ClusteringStatsCheck,
+    DuplicateFileActionCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use checks::{
-    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, DuplicateFileActionError,
-    NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
+    AddFileFieldsError, AddRemoveDeletionVectorError, AppendOnlyError, ClusteringStatsError,
+    DuplicateFileActionError, NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
@@ -57,6 +57,7 @@ pub(super) struct CheckResults {
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
     duplicate_file_actions: Option<DuplicateFileActionError>,
+    add_remove_deletion_vectors: Option<AddRemoveDeletionVectorError>,
     partition_values: Option<PartitionValuesError>,
     append_only: Option<AppendOnlyError>,
     num_records: Option<NumRecordsError>,

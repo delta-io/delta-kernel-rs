@@ -25,8 +25,9 @@ pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// Partition values of an add, where `None` is a null map.
 pub(super) type PartitionValues = Option<&'static [(&'static str, Option<&'static str>)]>;
 
-/// Deletion vector identity staged on a remove: storageType, pathOrInlineDv, and offset.
-pub(super) type DvIdentity = (&'static str, &'static str, Option<i32>);
+/// Deletion vector identity staged on a remove: storageType, pathOrInlineDv, and offset. Each
+/// field is optional so fixtures can stage partial identities.
+pub(super) type DvIdentity = (Option<&'static str>, Option<&'static str>, Option<i32>);
 
 /// Metadata actions accepted by the shared staged-relation fixtures.
 #[derive(Debug, Clone)]

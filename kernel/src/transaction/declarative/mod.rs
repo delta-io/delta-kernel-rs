@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use precommit::{
-    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, DuplicateFileActionCheck,
-    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AddRemoveDeletionVectorCheck, AppendOnlyCheck, CheckList,
+    ClusteringStatsCheck, DuplicateFileActionCheck, NumRecordsCheck, PartitionValuesCheck,
+    RemoveFileFieldsCheck,
 };
 use prepare::CommitBatches;
 use tracing::instrument;
@@ -207,6 +208,7 @@ impl<S> Transaction<S, Declarative> {
             Box::new(AddFileFieldsCheck),
             Box::new(RemoveFileFieldsCheck),
             Box::new(DuplicateFileActionCheck),
+            Box::new(AddRemoveDeletionVectorCheck),
             Box::new(PartitionValuesCheck::new(
                 self.effective_table_config.physical_partition_columns(),
             )?),
@@ -331,7 +333,7 @@ mod tests {
     use super::*;
     use crate::Result;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
-    use crate::arrow::array::RecordBatch;
+    use crate::arrow::array::{Array as _, RecordBatch, StructArray};
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_conversion::{TryIntoArrow, TryIntoKernel};
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -602,6 +604,50 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn staged_scan_removes_with_deletion_vectors_pass_validation() -> Result<()> {
+        // GIVEN: A scan of a table whose files carry deletion vectors.
+        let (engine, snapshot, _tempdir) = load_test_table("table-with-dv-small")?;
+        let scan = snapshot.clone().scan_builder().build()?;
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let executor = SyncPlanExecutor::default().get_scoped();
+
+        // WHEN: The scan output is staged for removal, keeping its deletion vectors.
+        let mut batch_count = 0;
+        let mut populated_dv_count = 0;
+        for metadata in scan.scan_metadata(engine.as_ref())? {
+            let batch = metadata?
+                .scan_files
+                .apply_selection_vector()?
+                .try_into_record_batch()?;
+            let deletion_vectors = batch
+                .column_by_name("deletionVector")
+                .expect("scan rows have a deletionVector column")
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .expect("deletionVector is a struct");
+            let storage_types = deletion_vectors
+                .column_by_name("storageType")
+                .expect("deletionVector has a storageType field");
+            populated_dv_count += storage_types.len() - storage_types.null_count();
+            let schema: StructType = batch
+                .schema()
+                .try_into_kernel()
+                .map_err(KernelError::from)?;
+            txn.remove_files_ref(executor.create_ref("removes", Arc::new(schema), batch)?)?;
+            batch_count += 1;
+        }
+
+        // THEN: The staged removes include populated deletion vectors and validation passes.
+        assert!(batch_count > 0);
+        assert!(populated_dv_count > 0, "expected a staged deletion vector");
+        txn.validate_file_actions(&executor)?;
+        Ok(())
+    }
+
     // This test only validates which checks are selected. The check logic is validated in
     // precommit/tests.rs.
     #[rstest]
@@ -640,6 +686,7 @@ mod tests {
             "addFields",
             "removeFields",
             "duplicateFileActions",
+            "addRemoveDeletionVectors",
             "partitionValues",
         ];
         if append_only && data_change {
@@ -685,6 +732,7 @@ mod tests {
             "addFields",
             "removeFields",
             "duplicateFileActions",
+            "addRemoveDeletionVectors",
             "partitionValues",
         ];
         if !columns.is_empty() {
