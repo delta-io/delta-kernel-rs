@@ -305,7 +305,40 @@ fn commit_info_actions_share_schema_and_preserve_default_json(
             let baseline = std::fs::read(baseline_path).map_err(KernelError::from)?;
             assert_eq!(actual, baseline);
         }
-        _ => assert_eq!(actions[0]["operation"], "CREATE TABLE"),
+        "none" => {
+            let contents = std::fs::read_to_string(
+                tempdir.path().join("_delta_log/00000000000000000000.json"),
+            )
+            .map_err(KernelError::from)?;
+            let rows = contents
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).map_err(KernelError::from)
+                })
+                .collect::<KernelResult<Vec<_>>>()?;
+            let action_names = rows
+                .iter()
+                .map(|row| {
+                    let object = row.as_object().unwrap();
+                    assert_eq!(object.len(), 1);
+                    object.keys().next().unwrap().as_str()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(action_names, ["commitInfo", "protocol", "metaData", "txn"]);
+            let info = &rows[0]["commitInfo"];
+            assert_eq!(info["timestamp"], timestamp);
+            assert_eq!(info["operation"], "CREATE TABLE");
+            assert_eq!(info["operationParameters"], json!({}));
+            assert_eq!(info["engineInfo"], "test-engine");
+            assert_eq!(
+                info["kernelVersion"],
+                format!("v{}", env!("CARGO_PKG_VERSION"))
+            );
+            assert!(uuid::Uuid::parse_str(info["txnId"].as_str().unwrap()).is_ok());
+            assert_eq!(rows[3]["txn"]["appId"], "app");
+            assert_eq!(rows[3]["txn"]["version"], 7);
+        }
+        _ => unreachable!(),
     }
     Ok(())
 }
