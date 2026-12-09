@@ -1,4 +1,4 @@
-# Delta Kernel for Rust
+# Delta Kernel RS
 
 [![Build status][build-badge]][build]
 [![Crate version][version-badge]][crate]
