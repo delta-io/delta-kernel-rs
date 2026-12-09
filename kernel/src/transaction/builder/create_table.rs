@@ -172,6 +172,34 @@ impl ValidatedTableProperties {
     fn is_property_true(&self, key: &str) -> bool {
         self.properties.get(key).map(String::as_str) == Some("true")
     }
+
+    /// Requires `delta.columnMapping.mode` to be one of `allowed` for `feature_name`, and sets it
+    /// to `default` when absent.
+    fn require_column_mapping_mode(
+        &mut self,
+        feature_name: &str,
+        default: ColumnMappingMode,
+        allowed: &[ColumnMappingMode],
+    ) -> KernelResult<()> {
+        let value = self
+            .properties
+            .entry(COLUMN_MAPPING_MODE.to_string())
+            .or_insert_with(|| default.to_string());
+        match value.parse::<ColumnMappingMode>() {
+            Ok(mode) if allowed.contains(&mode) => Ok(()),
+            _ => {
+                let allowed = allowed
+                    .iter()
+                    .map(|mode| format!("'{mode}'"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                Err(KernelError::generic(format!(
+                    "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be {allowed}, got \
+                     '{value}'"
+                )))
+            }
+        }
+    }
 }
 
 /// Test-only helper for clustering support during table creation.
@@ -498,24 +526,9 @@ fn maybe_enable_v2_checkpoint_for_policy(validated: &mut ValidatedTablePropertie
     }
 }
 
-fn require_iceberg_compat_column_mapping(
-    validated: &mut ValidatedTableProperties,
-    feature_name: &str,
-) -> KernelResult<()> {
-    let Some(value) = validated.properties.get(COLUMN_MAPPING_MODE) else {
-        validated.properties.insert(
-            COLUMN_MAPPING_MODE.to_string(),
-            ColumnMappingMode::Name.to_string(),
-        );
-        return Ok(());
-    };
-    match value.parse::<ColumnMappingMode>() {
-        Ok(ColumnMappingMode::Name | ColumnMappingMode::Id) => Ok(()),
-        Ok(ColumnMappingMode::None) | Err(_) => Err(KernelError::generic(format!(
-            "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be 'name' or 'id', got '{value}'"
-        ))),
-    }
-}
+/// Column mapping modes IcebergCompatV2 and IcebergCompatV3 accept.
+const ICEBERG_COMPAT_COLUMN_MAPPING_MODES: &[ColumnMappingMode] =
+    &[ColumnMappingMode::Name, ColumnMappingMode::Id];
 
 /// Adds Column Mapping protocol support whenever IcebergCompatV2 is supported. When
 /// `delta.enableIcebergCompatV2=true`, also enables and validates V2's property dependencies.
@@ -545,7 +558,11 @@ fn maybe_enable_iceberg_compat_v2_dependencies(
         return Ok(());
     }
 
-    require_iceberg_compat_column_mapping(validated, "IcebergCompatV2")?;
+    validated.require_column_mapping_mode(
+        "IcebergCompatV2",
+        ColumnMappingMode::Name,
+        ICEBERG_COMPAT_COLUMN_MAPPING_MODES,
+    )?;
 
     // V1/V3 and deletion vectors must not be active.
     for key in [
@@ -578,7 +595,11 @@ fn maybe_enable_iceberg_compat_v3_dependencies(
         return Ok(());
     }
 
-    require_iceberg_compat_column_mapping(validated, "IcebergCompatV3")?;
+    validated.require_column_mapping_mode(
+        "IcebergCompatV3",
+        ColumnMappingMode::Name,
+        ICEBERG_COMPAT_COLUMN_MAPPING_MODES,
+    )?;
 
     // Row tracking must not be suspended (suspension cannot coexist with row tracking actively
     // enabled, which V3 requires).
@@ -652,17 +673,12 @@ fn maybe_enable_iceberg_native_v4_dependencies(
         }
     }
 
-    // Required table properties. The column mapping mode is parsed like every other reader of
-    // the property, so any casing of `id` is accepted.
-    let mode = validated
-        .properties
-        .entry(COLUMN_MAPPING_MODE.to_string())
-        .or_insert_with(|| ColumnMappingMode::Id.to_string());
-    if mode.parse::<ColumnMappingMode>().ok() != Some(ColumnMappingMode::Id) {
-        return Err(KernelError::generic(format!(
-            "IcebergNativeV4 requires '{COLUMN_MAPPING_MODE}' to be 'id', got '{mode}'"
-        )));
-    }
+    // Required table properties
+    validated.require_column_mapping_mode(
+        "IcebergNativeV4",
+        ColumnMappingMode::Id,
+        &[ColumnMappingMode::Id],
+    )?;
     for (key, required) in [
         (ENABLE_ROW_TRACKING, "true"),
         (ENABLE_DELETION_VECTORS, "true"),
@@ -704,9 +720,6 @@ fn maybe_enable_iceberg_native_v4_dependencies(
 ///
 /// If mode is `none` or not set, returns the original schema unchanged.
 ///
-/// The mode is parsed case-insensitively, and a stored `delta.columnMapping.mode` is rewritten to
-/// its lowercase protocol value.
-///
 /// # Arguments
 ///
 /// * `schema` - The table schema to potentially transform
@@ -720,9 +733,6 @@ fn maybe_apply_column_mapping_for_table_create(
     validated: &mut ValidatedTableProperties,
 ) -> KernelResult<(SchemaRef, ColumnMappingMode)> {
     let column_mapping_mode = get_column_mapping_mode_from_properties(&validated.properties)?;
-    if let Some(stored) = validated.properties.get_mut(COLUMN_MAPPING_MODE) {
-        *stored = column_mapping_mode.to_string();
-    }
 
     let effective_schema = match column_mapping_mode {
         ColumnMappingMode::Name | ColumnMappingMode::Id => {
@@ -764,7 +774,9 @@ fn maybe_apply_column_mapping_for_table_create(
 /// Merges CREATE property batches into canonical properties and explicit protocol features.
 ///
 /// Delta keys match case-insensitively. Duplicates within a batch are rejected; later batches win.
-/// Values and retention compatibility are checked after merging.
+/// Values and retention compatibility are checked after merging. `delta.columnMapping.mode` is
+/// then stored as its lowercase protocol value, so later CREATE steps and the committed metadata
+/// see a single spelling.
 /// Feature signals are omitted from stored properties.
 ///
 /// Note: This function does not auto-set enablement properties. A feature signal like
@@ -812,6 +824,11 @@ fn validate_extract_table_features_and_properties(
 
     validate_property_values_for_create(&normalized)?;
     validate_log_and_deleted_file_retention(&normalized)?;
+    if let Some(mode) = normalized.get_mut(COLUMN_MAPPING_MODE)
+        && let Ok(parsed) = mode.parse::<ColumnMappingMode>()
+    {
+        *mode = parsed.to_string();
+    }
 
     Ok(ValidatedTableProperties {
         properties: normalized,
