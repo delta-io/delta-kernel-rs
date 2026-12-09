@@ -35,15 +35,15 @@ impl CheckpointWriter {
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
         let executor = engine.require_plan_executor()?;
-        self.require_v1_output()?;
-        if let Some(checkpoint) = self.snapshot.log_segment().listed.checkpoint_parts.first()
+        if !self.schema_context.is_v2
+            && let Some(checkpoint) = self.snapshot.log_segment().listed.checkpoint_parts.first()
             && checkpoint.version == self.snapshot.version()
         {
             return Err(
                 KernelError::FileAlreadyExists(checkpoint.location.location.to_string()).into(),
             );
         }
-        let (plan, checkpoint_schema) = self.checkpoint_plan(executor.as_ref())?;
+        let (plan, checkpoint_schema) = self.checkpoint_plan(engine)?;
         let checkpoint_result: CheckpointResult = executor.execute_plan_into(plan)?;
         let statistics =
             checkpoint_result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
@@ -59,13 +59,11 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<Plan> {
-        self.require_v1_output()?;
-        self.checkpoint_actions(engine.require_plan_executor()?.as_ref())?
-            .build()
+        self.checkpoint_actions(engine)?.build()
     }
 
-    fn checkpoint_plan(&self, executor: &dyn PlanExecutor) -> KernelResult<(Plan, SchemaRef)> {
-        let actions = self.checkpoint_actions(executor)?;
+    fn checkpoint_plan(&self, engine: &dyn Engine) -> KernelResult<(Plan, SchemaRef)> {
+        let actions = self.checkpoint_actions(engine)?;
         let checkpoint_schema = actions.schema().clone();
         let write = WriteParquet::new(checkpoint_schema.clone(), self.checkpoint_path()?)
             .with_stats_agg([
@@ -122,17 +120,14 @@ impl CheckpointWriter {
         Ok(())
     }
 
-    fn require_v1_output(&self) -> KernelResult<()> {
+    fn checkpoint_actions(&self, engine: &dyn Engine) -> KernelResult<PlanBuilder> {
         if self.schema_context.is_v2 {
             return Err(KernelError::unsupported(
                 "This plan requires a V1 checkpoint writer",
             ));
         }
-        Ok(())
-    }
-
-    fn checkpoint_actions(&self, executor: &dyn PlanExecutor) -> KernelResult<PlanBuilder> {
-        self.metadata_planner(executor, ActionSet::ALL)?
+        self.metadata_planner(ActionSet::ALL)?
+            .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
             .replay()?
             // Retention follows replay so expired removes and deleted domains still
             // suppress older state.
@@ -144,11 +139,7 @@ impl CheckpointWriter {
     }
 
     /// Configures metadata replay using this writer's output representations and schemas.
-    fn metadata_planner(
-        &self,
-        executor: &dyn PlanExecutor,
-        actions: ActionSet,
-    ) -> KernelResult<MetadataPlanner<'_>> {
+    fn metadata_planner(&self, actions: ActionSet) -> KernelResult<MetadataPlanner<'_>> {
         let context = &self.schema_context;
         let config = self.snapshot.table_configuration();
         let segment = self.snapshot.log_segment();
@@ -171,14 +162,8 @@ impl CheckpointWriter {
         let read_stats_schema = stats
             .json_synthesis_schema(config)?
             .or_else(|| output_stats_schema.clone());
-        let checkpoint = if actions.contains_content_actions() {
-            super::CheckpointInfo::for_reconstruction(executor, segment)?
-        } else {
-            None
-        };
         Ok(
             MetadataPlanner::new(segment, actions, /* use_compactions */ false)
-                .with_checkpoint_input(checkpoint)
                 .with_prefer_reading_json_over_structured_stats()
                 .with_stats_schemas(read_stats_schema, output_stats_schema)
                 .with_read_collations(stats.synthesize_json && config.has_collations_feature())
@@ -370,6 +355,3 @@ mod result_tests;
 
 #[cfg(test)]
 mod hint_tests;
-
-#[cfg(test)]
-mod reconstruction_tests;

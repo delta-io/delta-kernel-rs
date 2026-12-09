@@ -104,7 +104,7 @@ impl Scan {
         let checkpoint = match base {
             MetadataReplayBase::Crc { version, files } => planner.crc_adds(version, files),
             MetadataReplayBase::Checkpoint { info, .. } => {
-                planner.set_checkpoint_info(info);
+                planner.checkpoint_info = info;
                 planner.checkpoint_actions()
             }
         }?;

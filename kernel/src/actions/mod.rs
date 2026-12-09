@@ -2894,48 +2894,6 @@ mod tests {
         assert_eq!(schema, expected);
     }
 
-    #[cfg(feature = "declarative-plans")]
-    #[rstest]
-    #[case::absent("null", None)]
-    #[case::empty("{}", Some(HashMap::new()))]
-    #[case::mixed_null(
-        r#"{"kept":"value","omitted":null}"#,
-        Some([("kept".to_owned(), "value".to_owned())].into())
-    )]
-    #[case::all_null(r#"{"omitted":null}"#, Some(HashMap::new()))]
-    fn checkpoint_actions_typed_decode_preserves_nullable_tags(
-        #[case] tags_json: &str,
-        #[case] expected_tags: Option<HashMap<String, String>>,
-    ) -> KernelResult<()> {
-        let tags: Option<HashMap<String, Option<String>>> = serde_json::from_str(tags_json)?;
-        let tags = match tags {
-            Some(tags) => Scalar::Map(tags.into()),
-            None => Scalar::Null(tags_field().data_type().clone()),
-        };
-        let sidecar_row = StructData::try_new(
-            Sidecar::schema_ref().clone(),
-            vec![
-                "file.parquet".into(),
-                123i64.into(),
-                456i64.into(),
-                tags.clone(),
-            ],
-        )?;
-        let metadata_row = StructData::try_new(
-            CheckpointMetadata::schema_ref().clone(),
-            vec![42i64.into(), tags],
-        )?;
-
-        assert_eq!(
-            Sidecar::try_from(sidecar_row)?,
-            Sidecar::new("file.parquet".to_owned(), 123, 456, expected_tags.clone())
-        );
-        let metadata = CheckpointMetadata::try_from(metadata_row)?;
-        assert_eq!(metadata.version(), 42);
-        assert_eq!(metadata.tags(), expected_tags.as_ref());
-        Ok(())
-    }
-
     #[test]
     fn test_transaction_schema() {
         let schema = get_commit_schema()
