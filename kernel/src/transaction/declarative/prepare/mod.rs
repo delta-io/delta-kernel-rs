@@ -22,7 +22,6 @@ use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 
 /// Ordered commit action relations and the domain changes they contain.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct CommitBatches {
     pub(super) actions: Vec<RelationRef>,
     pub(super) domain_metadata_changes: Vec<DomainMetadata>,
@@ -30,7 +29,6 @@ pub(super) struct CommitBatches {
 
 impl<S> Transaction<S, Declarative> {
     /// Retains the ordered action relations and returns their domain metadata changes.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn assemble_commit_batches(
         &self,
         engine: &dyn Engine,
@@ -214,6 +212,7 @@ fn prepare_add_files(
     let mut adds = PlanBuilder::union_all(inputs)?;
     let (base_row_id, commit_version) = match row_tracking_info {
         Some(info) => {
+            // TODO(#4390): Preserve row-tracking metadata when recommitting an active file.
             adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET, None)?;
             (
                 lit(info.first_row_id) + col!(ROW_OFFSET),

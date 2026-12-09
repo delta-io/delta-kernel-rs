@@ -1,7 +1,7 @@
-//! Resolves a checkpoint's layout and leaf schema for scan planning and metadata access.
+//! Resolves a checkpoint's layout and leaf schema.
 //!
-//! Scan planning and metadata access share snapshot-cached discovery of the complete sidecar list,
-//! leaf schema, and portable hint.
+//! Scans and metadata access share complete, snapshot-cached information. Reconstruction keeps
+//! sidecar descriptors in the engine and reads back only a summary for planning.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -12,20 +12,40 @@ use crate::actions::{
     CheckpointMetadata, SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
 };
 use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, SelectedCheckpointType};
-use crate::expressions::{Predicate, col};
-use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
+use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit, null_lit};
+use crate::last_checkpoint_hint::{
+    HintAction, LAST_CHECKPOINT_SIDECARS_THRESHOLD, LastCheckpointHint, LastCheckpointV2,
+};
 use crate::log_segment::LogSegment;
 use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::path::{LogPathFileType, ParsedLogPath};
-use crate::plans::ir::nodes::FileType;
+use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt as _};
-use crate::schema::{SchemaRef, StructType, schema_ref};
+use crate::schema::{DataType, SchemaRef, StructField, StructType, schema_ref};
 use crate::{FileMeta, KernelError, KernelResult};
 
 /// Checkpoint discovery result and metrics, including work performed before an error.
 pub(crate) struct CheckpointResolveResult {
     pub(crate) result: KernelResult<Arc<CheckpointInfo>>,
     pub(crate) metrics: CheckpointMetrics,
+}
+
+#[derive(Clone)]
+pub(crate) enum CheckpointInput {
+    Resolved(Arc<CheckpointInfo>),
+    Bounded {
+        leaf_schema: SchemaRef,
+        sidecars: Option<PlanBuilder>,
+    },
+}
+
+impl CheckpointInput {
+    pub(crate) fn leaf_schema(&self) -> &StructType {
+        match self {
+            Self::Resolved(info) => info.leaf_schema(),
+            Self::Bounded { leaf_schema, .. } => leaf_schema,
+        }
+    }
 }
 
 impl CheckpointInfo {
@@ -45,7 +65,13 @@ impl CheckpointInfo {
             version: root.version,
             ..Default::default()
         };
-        let result = Self::resolve_inner(exec, segment, root, &mut metrics);
+        let prefetched = segment.checkpoint_hint_sidecars().map(|sidecars| {
+            (
+                sidecars.as_slice(),
+                hint_checkpoint_metadata(segment).next(),
+            )
+        });
+        let result = Self::resolve_inner(exec, segment, root, prefetched, &mut metrics);
         metrics.source = if metrics.root_footer_calls != 0
             || metrics.sidecar_footer_calls != 0
             || metrics.metadata_query_calls != 0
@@ -68,40 +94,18 @@ impl CheckpointInfo {
         exec: &dyn PlanExecutor,
         segment: &LogSegment,
         root: &ParsedLogPath,
+        prefetched: Option<(&[Sidecar], Option<&CheckpointMetadata>)>,
         metrics: &mut CheckpointMetrics,
     ) -> KernelResult<Arc<Self>> {
-        let file_type = if root.is_json() {
-            FileType::Json
-        } else {
-            FileType::Parquet
-        };
-        let hint_metadata = segment
-            .checkpoint_hint()
-            .and_then(|hint| hint.v2_checkpoint.as_ref())
-            .and_then(|v2| v2.non_file_actions.as_ref())
-            .and_then(|actions| {
-                actions.iter().find_map(|action| match action {
-                    HintAction::CheckpointMetadata(metadata) => Some(Cow::Borrowed(metadata)),
-                    _ => None,
-                })
-            });
-        // TODO(#4048): `_last_checkpoint`'s schema can describe an earlier classic-named file that
-        // another writer replaced. Without a `sidecar` column it hides the new file's sidecars and
-        // makes it classify as V1.
         let mut root_schema = segment.checkpoint_hint_schema();
-        let (sidecars, metadata) = match segment.checkpoint_hint_sidecars() {
-            Some(sidecars) => (Cow::Borrowed(sidecars.as_slice()), hint_metadata),
+        let (sidecars, metadata) = match prefetched {
+            Some((sidecars, metadata)) => (Cow::Borrowed(sidecars), metadata.map(Cow::Borrowed)),
             None => {
-                if file_type == FileType::Parquet && root_schema.is_none() {
-                    metrics.root_footer_calls += 1;
-                    root_schema = Some(read_parquet_footer_schema(exec, root.location.clone())?);
+                if !root.is_json() {
+                    parquet_root_schema(exec, root, &mut root_schema, metrics)?;
                 }
-                let needs_root_read = root_schema.as_ref().is_none_or(|schema| {
-                    schema.contains(SIDECAR_NAME) || schema.contains(CHECKPOINT_METADATA_NAME)
-                });
-                if needs_root_read {
-                    let (sidecars, metadata) =
-                        collect_checkpoint_metadata(exec, &root.location, file_type, metrics)?;
+                if root_schema.as_deref().is_none_or(has_v2_actions) {
+                    let (sidecars, metadata) = collect_checkpoint_metadata(exec, root, metrics)?;
                     (Cow::Owned(sidecars), metadata.map(Cow::Owned))
                 } else {
                     (Cow::Borrowed([].as_slice()), None)
@@ -117,6 +121,7 @@ impl CheckpointInfo {
         let leaf_checkpoint_schema = resolve_leaf_schema(
             exec,
             segment,
+            root,
             files.first(),
             metadata.as_deref(),
             &mut root_schema,
@@ -148,10 +153,101 @@ impl CheckpointInfo {
             last_checkpoint,
         }))
     }
+
+    /// Resolves the file-action schema without collecting the full sidecar list in Kernel.
+    pub(crate) fn for_reconstruction(
+        exec: &dyn PlanExecutor,
+        segment: &LogSegment,
+    ) -> KernelResult<Option<CheckpointInput>> {
+        let Some(root) = segment.listed.checkpoint_parts.first() else {
+            return Ok(None);
+        };
+        let mut metrics = CheckpointMetrics::default();
+        if let Some(sidecars) = segment
+            .checkpoint_hint_sidecars()
+            .filter(|sidecars| sidecars.len() <= LAST_CHECKPOINT_SIDECARS_THRESHOLD)
+        {
+            let mut metadata = hint_checkpoint_metadata(segment);
+            if let Some(first) = metadata.next() {
+                if metadata.next().is_some() {
+                    return Err(duplicate_checkpoint_metadata());
+                }
+                if sidecars.iter().any(|sidecar| sidecar.size_in_bytes == 0) {
+                    return Err(KernelError::invalid_checkpoint(
+                        "Sidecar size must be positive",
+                    ));
+                }
+                return Self::resolve_inner(
+                    exec,
+                    segment,
+                    root,
+                    Some((sidecars, Some(first))),
+                    &mut metrics,
+                )
+                .map(CheckpointInput::Resolved)
+                .map(Some);
+            }
+        }
+        let mut root_schema = segment.checkpoint_hint_schema();
+        let (first_file, metadata, sidecars) = if root.is_json()
+            || root.file_type == LogPathFileType::UuidCheckpoint
+            || has_v2_actions(
+                parquet_root_schema(exec, root, &mut root_schema, &mut metrics)?.as_ref(),
+            ) {
+            let actions = checkpoint_root_actions(root)?;
+            let summary = summarize_checkpoint(exec, actions.clone())?;
+            let first_file = summary
+                .sidecar
+                .map(|sidecar| sidecar.to_filemeta(&segment.log_root))
+                .transpose()?;
+            let descriptors = first_file
+                .as_ref()
+                .map(|_| actions.filter(col!(SIDECAR_NAME).is_not_null()))
+                .transpose()?;
+            (first_file, summary.checkpoint_metadata, descriptors)
+        } else {
+            (None, None, None)
+        };
+        validate_checkpoint_metadata(metadata.as_ref(), root)?;
+        let leaf_schema = resolve_leaf_schema(
+            exec,
+            segment,
+            root,
+            first_file.as_ref(),
+            metadata.as_ref(),
+            &mut root_schema,
+            &mut metrics,
+        )?;
+        Ok(Some(CheckpointInput::Bounded {
+            leaf_schema,
+            sidecars,
+        }))
+    }
+}
+
+fn hint_checkpoint_metadata(segment: &LogSegment) -> impl Iterator<Item = &CheckpointMetadata> {
+    segment
+        .checkpoint_hint()
+        .and_then(LastCheckpointHint::v2_checkpoint)
+        .and_then(LastCheckpointV2::non_file_actions)
+        .into_iter()
+        .flatten()
+        .filter_map(|action| match action {
+            HintAction::CheckpointMetadata(metadata) => Some(metadata),
+            _ => None,
+        })
+}
+
+fn duplicate_checkpoint_metadata() -> KernelError {
+    KernelError::invalid_checkpoint("Duplicate checkpointMetadata action")
+}
+
+fn has_v2_actions(schema: &StructType) -> bool {
+    schema.contains(SIDECAR_NAME) || schema.contains(CHECKPOINT_METADATA_NAME)
 }
 
 /// Checks the discovered checkpointMetadata against the selected root.
-pub(super) fn validate_checkpoint_metadata(
+fn validate_checkpoint_metadata(
     metadata: Option<&CheckpointMetadata>,
     root: &ParsedLogPath,
 ) -> KernelResult<()> {
@@ -166,17 +262,15 @@ pub(super) fn validate_checkpoint_metadata(
 }
 
 /// Resolves the shared leaf-schema precedence and records any footer probes.
-pub(super) fn resolve_leaf_schema(
+fn resolve_leaf_schema(
     exec: &dyn PlanExecutor,
     segment: &LogSegment,
+    root: &ParsedLogPath,
     first_sidecar: Option<&FileMeta>,
     metadata: Option<&CheckpointMetadata>,
     root_schema: &mut Option<SchemaRef>,
     metrics: &mut CheckpointMetrics,
 ) -> KernelResult<SchemaRef> {
-    let root = segment.listed.checkpoint_parts.first().ok_or_else(|| {
-        KernelError::internal_error("Leaf schema resolution requires a checkpoint root")
-    })?;
     if let Some(first) = first_sidecar {
         let tagged = segment.checkpoint_hint_sidecar_file_schema().or_else(|| {
             metadata
@@ -195,6 +289,15 @@ pub(super) fn resolve_leaf_schema(
     if root.is_json() {
         return Ok(CHECKPOINT_ACTIONS_SCHEMA_V2.clone());
     }
+    parquet_root_schema(exec, root, root_schema, metrics)
+}
+
+fn parquet_root_schema(
+    exec: &dyn PlanExecutor,
+    root: &ParsedLogPath,
+    root_schema: &mut Option<SchemaRef>,
+    metrics: &mut CheckpointMetrics,
+) -> KernelResult<SchemaRef> {
     if let Some(schema) = root_schema {
         return Ok(schema.clone());
     }
@@ -202,6 +305,67 @@ pub(super) fn resolve_leaf_schema(
     let schema = read_parquet_footer_schema(exec, root.location.clone())?;
     *root_schema = Some(schema.clone());
     Ok(schema)
+}
+
+fn checkpoint_root_actions(root: &ParsedLogPath) -> KernelResult<PlanBuilder> {
+    let schema = schema_ref! { (&SIDECAR_FIELD), (&CHECKPOINT_METADATA_FIELD) };
+    let files = [root.location.clone()];
+    if root.is_json() {
+        PlanBuilder::scan_json(files, &[], schema)
+    } else {
+        PlanBuilder::scan_parquet(files, &[], schema)
+    }
+}
+
+#[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
+struct RootSummary {
+    sidecar: Option<Sidecar>,
+    checkpoint_metadata: Option<CheckpointMetadata>,
+    metadata_count: i64,
+    invalid_count: i64,
+}
+
+fn summarize_checkpoint(
+    exec: &dyn PlanExecutor,
+    actions: PlanBuilder,
+) -> KernelResult<RootSummary> {
+    let malformed = Predicate::and(
+        col!(SIDECAR_NAME).is_not_null(),
+        Predicate::or_from([
+            col!(SIDECAR_NAME, "path").is_null(),
+            col!(SIDECAR_NAME, "sizeInBytes").is_null(),
+            col!(SIDECAR_NAME, "sizeInBytes").le(lit(0i64)),
+            col!(SIDECAR_NAME, "modificationTime").is_null(),
+            col!(CHECKPOINT_METADATA_NAME).is_not_null(),
+        ]),
+    );
+    let summary = actions
+        .project_patch(|patch| {
+            patch.append(
+                StructField::nullable("invalid", DataType::LONG),
+                Expr::case_when([(malformed, lit(1i64))], null_lit(DataType::LONG)),
+            )
+        })?
+        .aggregate_ungrouped(|agg| {
+            agg.first_non_null(column_name!(SIDECAR_NAME))
+                .first_non_null(column_name!(CHECKPOINT_METADATA_NAME))
+                .aggregate_as(
+                    Agg::count(column_name!(CHECKPOINT_METADATA_NAME)),
+                    "metadataCount",
+                )
+                .aggregate_as(Agg::count(column_name!("invalid")), "invalidCount")
+        })?
+        .build()?;
+    let summary: RootSummary = exec.execute_plan_into(summary)?;
+    if summary.metadata_count > 1 {
+        return Err(duplicate_checkpoint_metadata());
+    }
+    if summary.invalid_count != 0 {
+        return Err(KernelError::invalid_checkpoint(
+            "Invalid sidecar descriptor",
+        ));
+    }
+    Ok(summary)
 }
 
 /// Derive a portable hint from complete sidecars, retaining the existing hint's `non_file_actions`.
@@ -286,21 +450,15 @@ fn read_parquet_footer_schema(exec: &dyn PlanExecutor, file: FileMeta) -> Kernel
 )]
 fn collect_checkpoint_metadata(
     exec: &dyn PlanExecutor,
-    file: &FileMeta,
-    file_type: FileType,
+    root: &ParsedLogPath,
     metrics: &mut CheckpointMetrics,
 ) -> KernelResult<(Vec<Sidecar>, Option<CheckpointMetadata>)> {
-    let schema = schema_ref! { (&SIDECAR_FIELD), (&CHECKPOINT_METADATA_FIELD) };
-    let predicate = Predicate::or(
-        col!(SIDECAR_NAME).is_not_null(),
-        col!(CHECKPOINT_METADATA_NAME).is_not_null(),
-    );
-    let plan = match file_type {
-        FileType::Parquet => PlanBuilder::scan_parquet([file.clone()], &[], schema),
-        FileType::Json => PlanBuilder::scan_json([file.clone()], &[], schema),
-    }?
-    .filter(predicate)?
-    .build()?;
+    let plan = checkpoint_root_actions(root)?
+        .filter(Predicate::or(
+            col!(SIDECAR_NAME).is_not_null(),
+            col!(CHECKPOINT_METADATA_NAME).is_not_null(),
+        ))?
+        .build()?;
     #[derive(delta_kernel_derive::TryFromStructRows)]
     struct CheckpointRows {
         sidecar: Vec<Sidecar>,

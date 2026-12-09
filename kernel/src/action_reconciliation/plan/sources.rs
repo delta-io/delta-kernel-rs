@@ -1,16 +1,17 @@
 //! Physical action reads using the caller's requested schema.
 
+use super::VERSION;
 use super::action_set::{ActionSet, ActionSource};
-use super::{CheckpointInput, VERSION};
+use crate::action_reconciliation::checkpoint_info::CheckpointInput;
 use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
-use crate::actions::{ADD_NAME, Add, LOG_ADD_SCHEMA};
+use crate::actions::{ADD_NAME, Add, LOG_ADD_SCHEMA, SIDECAR_NAME};
 use crate::checkpoint::CheckpointKind;
-use crate::expressions::{column_name, lit};
+use crate::expressions::{Expression as Expr, col, column_name, lit};
 use crate::log_segment::LogSegment;
 use crate::metrics::MetadataPlanningReport;
 use crate::path::{LogPathFileType, ParsedLogPath};
-use crate::plans::ir::nodes::{FileType, ScanFile};
-use crate::schema::{DataType, SchemaRef, StructField};
+use crate::plans::ir::nodes::{DynamicScan, FileType, ScanFile};
+use crate::schema::{DataType, SchemaRef, StructField, schema_ref};
 use crate::{KernelError, KernelResult, PlanBuilder, Version};
 
 /// Reads selected checkpoint actions. Non-content metadata reads use the root without sidecar
@@ -48,11 +49,12 @@ pub(crate) fn checkpoint_actions(
         };
     }
     let sidecar_files = match checkpoint_input {
-        Some(CheckpointInput::Bounded(discovery)) => {
-            let Some(sidecars) = discovery.sidecar_actions(segment, schema.clone())? else {
-                return scan(parts, file_type, schema);
-            };
-            sidecars
+        Some(CheckpointInput::Bounded {
+            sidecars: Some(sidecars),
+            ..
+        }) => scan_sidecars(segment, sidecars.clone(), schema.clone())?,
+        Some(CheckpointInput::Bounded { sidecars: None, .. }) => {
+            return scan(parts, file_type, schema);
         }
         Some(CheckpointInput::Resolved(info)) => {
             if info.kind() == CheckpointKind::Inline {
@@ -81,6 +83,40 @@ pub(crate) fn checkpoint_actions(
         sidecar_files.filter(actions.content_predicate(ActionSource::Checkpoint))?,
         scan(parts, file_type, schema)?.filter(actions.non_content_predicate())?,
     ])
+}
+
+fn scan_sidecars(
+    segment: &LogSegment,
+    descriptors: PlanBuilder,
+    schema: SchemaRef,
+) -> KernelResult<PlanBuilder> {
+    let version = segment
+        .checkpoint_version
+        .ok_or_else(|| KernelError::internal_error("Sidecars require a checkpoint version"))?;
+    let descriptors = descriptors.project(
+        Expr::struct_from([
+            col!(SIDECAR_NAME, "path"),
+            col!(SIDECAR_NAME, "sizeInBytes"),
+            col!(SIDECAR_NAME, "modificationTime"),
+            lit(crate::version_as_i64(version)?),
+        ]),
+        schema_ref! {
+            not_null "path": STRING, not_null "size": LONG, not_null "modification_time": LONG,
+            nullable VERSION: LONG,
+        },
+    )?;
+    let scan = DynamicScan::try_new(
+        descriptors.schema(),
+        schema,
+        FileType::Parquet,
+        segment.log_root.join("_sidecars/")?,
+        [VERSION],
+        column_name!("path"),
+        column_name!("size"),
+        column_name!("modification_time"),
+        None,
+    )?;
+    descriptors.dynamic_scan(scan)
 }
 
 /// Builds live-add rows from CRC files with the supplied `version`.

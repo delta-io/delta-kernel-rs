@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use super::action_set::{ACTION_KEY, ActionSet, ActionSource};
-use super::{CheckpointDiscovery, VERSION, sources};
+use super::{VERSION, sources};
+use crate::action_reconciliation::checkpoint_info::CheckpointInput;
 use crate::action_reconciliation::file_metadata::{
     PARTITION_VALUES_FIELD as PARTITION_VALUES,
     PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED, STATS_FIELD as STATS,
@@ -51,13 +52,6 @@ pub(crate) struct MetadataPlanner<'a> {
     pub(crate) read_collations: bool,
     pub(crate) stats_filter: Option<Predicate>,
     report: MetadataPlanningReport,
-}
-
-/// Selects complete static checkpoint reads or engine-owned bounded discovery.
-#[derive(Clone)]
-pub(crate) enum CheckpointInput {
-    Resolved(Arc<CheckpointInfo>),
-    Bounded(CheckpointDiscovery),
 }
 
 /// The statistics representation present in a metadata plan.
@@ -113,9 +107,8 @@ impl<'a> MetadataPlanner<'a> {
         self.checkpoint_input = checkpoint_info.map(CheckpointInput::Resolved);
     }
 
-    /// Uses bounded discovery in place of resolved information, including when `source` is `None`.
-    pub(crate) fn with_checkpoint_source(mut self, source: Option<CheckpointDiscovery>) -> Self {
-        self.checkpoint_input = source.map(CheckpointInput::Bounded);
+    pub(crate) fn with_checkpoint_input(mut self, input: Option<CheckpointInput>) -> Self {
+        self.checkpoint_input = input;
         self
     }
 
@@ -224,10 +217,7 @@ impl<'a> MetadataPlanner<'a> {
         });
         self.report.base_version = self.segment.checkpoint_version;
         let checkpoint_input = self.checkpoint_input.as_ref();
-        let leaf_schema = checkpoint_input.map(|input| match input {
-            CheckpointInput::Resolved(info) => info.leaf_checkpoint_schema.as_ref(),
-            CheckpointInput::Bounded(discovery) => discovery.leaf_schema.as_ref(),
-        });
+        let leaf_schema = checkpoint_input.map(CheckpointInput::leaf_schema);
         let mut report = std::mem::take(&mut self.report);
         let result = self.build_metadata_plan(ActionSource::Checkpoint, leaf_schema, |schema| {
             sources::checkpoint_actions(
