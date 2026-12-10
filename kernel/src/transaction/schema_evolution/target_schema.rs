@@ -1421,9 +1421,10 @@ mod tests {
 
         // THEN Kernel rejects the annotation
         let error = result.unwrap_err();
-        assert!(
-            matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains("not an array"))
-        );
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Schema(m) if m.contains("not an array")
+        ));
     }
 
     #[rstest]
@@ -1501,8 +1502,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::omitted_with_history(Some(json!([old_entry()])), None, Some(json!([old_entry(), new_entry()])))]
-    #[case::current_history(Some(json!([old_entry()])), Some(json!([old_entry()])), Some(json!([old_entry(), new_entry()])))]
+    #[case::omitted_with_history(
+        Some(json!([old_entry()])),
+        None,
+        Some(json!([old_entry(), new_entry()]))
+    )]
+    #[case::current_history(
+        Some(json!([old_entry()])),
+        Some(json!([old_entry()])),
+        Some(json!([old_entry(), new_entry()]))
+    )]
     #[case::current_plus_new(
         Some(json!([old_entry()])),
         Some(json!([old_entry(), new_entry()])),
@@ -1568,7 +1577,10 @@ mod tests {
         // THEN: the widening is rejected
         let error = result.unwrap_err();
         assert!(
-            matches!(error.without_backtrace(), KernelError::Unsupported(m) if m.contains("CHECK constraints")),
+            matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(m) if m.contains("CHECK constraints")
+            ),
             "{error}"
         );
     }
