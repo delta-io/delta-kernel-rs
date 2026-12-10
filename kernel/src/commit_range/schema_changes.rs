@@ -294,6 +294,14 @@ mod tests {
             change_type(&["list", "element"], DataType::INTEGER, DataType::LONG),
         ],
     )]
+    #[case::inner_element_changes_of_nested_arrays_are_at_the_inner_element(
+        schema! { nullable "m": [ nullable [ not_null INTEGER ] ] },
+        schema! { nullable "m": [ nullable [ nullable LONG ] ] },
+        vec![
+            set_nullable(&["m", "element", "element"]),
+            change_type(&["m", "element", "element"], DataType::INTEGER, DataType::LONG),
+        ],
+    )]
     #[case::map_key_and_value_change_at_the_key_and_value(
         map_schema(DataType::INTEGER, DataType::INTEGER, true),
         map_schema(DataType::LONG, DataType::STRING, false),
@@ -419,8 +427,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::before(vec![stored_as("a", 1, "col-1"), stored_as("b", 2, "col-1")], vec![mapped_int("a", 1)])]
-    #[case::after(vec![mapped_int("a", 1)], vec![stored_as("a", 1, "col-1"), stored_as("b", 2, "col-1")])]
+    #[case::before(
+        vec![stored_as("a", 1, "col-1"), stored_as("b", 2, "col-1")],
+        vec![mapped_int("a", 1)],
+    )]
+    #[case::after(
+        vec![mapped_int("a", 1)],
+        vec![stored_as("a", 1, "col-1"), stored_as("b", 2, "col-1")],
+    )]
     fn fields_of_a_struct_that_share_a_physical_name_are_an_error(
         #[case] before: Vec<StructField>,
         #[case] after: Vec<StructField>,
