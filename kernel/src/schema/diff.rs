@@ -53,7 +53,8 @@ pub(crate) struct SchemaDiff {
     breaking_changes: bool,
 }
 
-/// Represents a field change (added or removed) at any nesting level
+/// A field, at any nesting level, that exists in only one of the two schemas: an added or a
+/// removed field.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct UnmatchedField {
     /// The field that was added or removed
@@ -71,7 +72,7 @@ pub(crate) struct UpdatedField {
     pub(crate) after: StructField,
     /// The path to this field (e.g., column_name!("user.address.street"))
     pub(crate) path: ColumnName,
-    /// The types of changes that occurred (can be multiple, e.g. renamed + nullability changed)
+    /// The kinds of changes that occurred (can be multiple, e.g. renamed + nullability changed)
     pub(crate) changes: Vec<FieldChangeKind>,
 }
 
@@ -1002,7 +1003,7 @@ mod tests {
 
     #[test]
     fn test_multiple_changes() {
-        // Test that a field with multiple simultaneous changes produces FieldChangeKind::Multiple
+        // Test that a field with multiple simultaneous changes reports each kind of change
         let before = schema! {
             (create_field_with_id("user_name", DataType::STRING, false, 1)
                 .add_metadata([("custom", MetadataValue::String("old_value".to_string()))])),
@@ -1038,7 +1039,7 @@ mod tests {
 
     #[test]
     fn test_multiple_with_breaking_change() {
-        // Test that Multiple changes are correctly identified as breaking when they contain
+        // Test that multiple changes are correctly identified as breaking when they contain
         // breaking changes
         let before = schema! {
             (create_field_with_id("user_name", DataType::STRING, true, 1)
