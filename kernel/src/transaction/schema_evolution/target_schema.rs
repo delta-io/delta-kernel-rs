@@ -178,8 +178,8 @@ impl<'a> EvolutionContext<'a> {
                 .as_deref()
                 .unwrap_or_default(),
             has_check_constraints: table_config.has_check_constraints(),
-            type_widening_enabled: table_config.is_feature_enabled(&TableFeature::TypeWidening)
-                || table_config.is_feature_enabled(&TableFeature::TypeWideningPreview),
+            // Kernel does not write the `tableVersion` field that `typeWidening-preview` needs.
+            type_widening_enabled: table_config.is_feature_enabled(&TableFeature::TypeWidening),
             iceberg_widenings_only: table_config
                 .is_feature_supported(&TableFeature::IcebergCompatV1)
                 || table_config.is_feature_supported(&TableFeature::IcebergCompatV2),
@@ -489,6 +489,13 @@ fn validate_type_change(
         !context.is_partition_column(path),
         KernelError::unsupported(format!(
             "Cannot widen the type of partition column '{path}'"
+        ))
+    );
+    require!(
+        !context.has_check_constraints,
+        KernelError::unsupported(format!(
+            "Cannot widen the type of column '{path}': type changes are not supported on tables \
+             with CHECK constraints"
         ))
     );
     Ok(widenings)
@@ -1274,13 +1281,17 @@ mod tests {
         #[case] target_history: Option<serde_json::Value>,
         #[case] expected: Option<serde_json::Value>,
     ) {
+        // GIVEN: a field with `current_history` that is widened in this commit
         let current = StructType::try_new([field_with_history(current_history)]).unwrap();
         let target = StructType::try_new([field_with_history(target_history)]).unwrap();
         let mut reconciler =
             AnnotationReconciler::new(&current, TypeChanges::from([(1, vec![new_entry()])]))
                 .unwrap();
 
+        // WHEN: the target is reconciled
         let result = reconciler.transform_struct(&target);
+
+        // THEN: the history has each entry once, or a wrong history is rejected
         match expected {
             Some(history) => {
                 let schema = result.unwrap().into_owned();
@@ -1290,7 +1301,40 @@ mod tests {
                     Some(&MetadataValue::Other(history))
                 );
             }
-            None => assert!(matches!(result, Err(KernelError::Schema(_)))),
+            None => {
+                let error = result.unwrap_err();
+                assert!(matches!(error.without_backtrace(), KernelError::Schema(_)));
+            }
         }
+    }
+
+    #[test]
+    fn widening_is_rejected_on_tables_with_check_constraints() {
+        // GIVEN: a table with type widening and CHECK constraints
+        let mut context = validation_context(&[], true);
+        context.type_widening_enabled = true;
+        let update = FieldUpdate {
+            before: StructField {
+                data_type: DataType::INTEGER,
+                ..field_with_id(1, &[])
+            },
+            after: StructField {
+                data_type: DataType::LONG,
+                ..field_with_id(1, &[])
+            },
+            before_path: column("c"),
+            path: column("c"),
+            change_types: vec![FieldChangeType::TypeChanged],
+        };
+
+        // WHEN: the column is widened
+        let result = validate_type_change(&context, &update);
+
+        // THEN: the widening is rejected
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.without_backtrace(), KernelError::Unsupported(m) if m.contains("CHECK constraints")),
+            "{error}"
+        );
     }
 }

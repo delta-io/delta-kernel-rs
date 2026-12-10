@@ -709,6 +709,7 @@ async fn with_schema_rejects_widening_a_partition_column() -> Result<()> {
 
 #[tokio::test]
 async fn with_schema_widens_clustering_column() -> Result<()> {
+    // GIVEN: a table clustered by `id`, with type widening
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     create_table(&table_path, base_schema(), "Test/1.0", true)
         .with_data_layout(DataLayout::clustered(["id"]))
@@ -720,11 +721,14 @@ async fn with_schema_widens_clustering_column() -> Result<()> {
         .commit(engine.as_ref())?
         .unwrap_committed();
     let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    // WHEN: `id` is widened from int to long
     let target = map_field(&v0.schema(), "id", |field| {
         with_data_type(field, DataType::LONG)
     });
-
     let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: the new snapshot has the wider type
     assert_eq!(
         v1.schema().field("id").map(StructField::data_type),
         Some(&DataType::LONG)

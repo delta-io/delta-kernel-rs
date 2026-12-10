@@ -171,8 +171,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///   structs that contain them.
     /// - Make a field, an array element, or a map value nullable.
     /// - Widen types, if the `typeWidening` feature is enabled: `byte` -> `short` -> `int` ->
-    ///   `long`, `float` -> `double`, `date` -> `timestamp_ntz`, and decimal changes that keep the
-    ///   scale and the integer digits. Not for partition columns. If the table supports
+    ///   `long`, `float` -> `double`, `date` -> `timestamp_ntz` (the table must support
+    ///   `timestampNtz`), and decimal changes that do not decrease the scale or the integer digits.
+    ///   Not for partition columns or on tables with CHECK constraints. If the table supports
     ///   `icebergCompatV1` or `icebergCompatV2`, Iceberg V2 must also allow the widening. Kernel
     ///   records each widening in `delta.typeChanges`.
     /// - Remove `CURRENT_DEFAULT` values, change comments and other metadata that Delta does not
