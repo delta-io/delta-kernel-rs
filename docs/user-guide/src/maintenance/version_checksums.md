@@ -52,11 +52,13 @@ Use the returned `SnapshotRef` for subsequent operations (checkpointing,
 publishing) so that downstream code sees the CRC file.
 
 > [!NOTE]
-> `write_checksum()` currently requires a post-commit snapshot with
-> pre-computed CRC information in memory. Calling it on a snapshot loaded from
-> disk (without a pre-computed CRC) returns an
-> `KernelError::ChecksumWriteUnsupported` error. In practice, this means you call
-> `write_checksum()` on the snapshot returned by
+> `write_checksum()` works on any snapshot. If the snapshot already holds a CRC
+> for its version in memory, as post-commit snapshots usually do, the call only
+> writes the file. Otherwise Kernel computes the CRC from an older CRC file, a
+> checkpoint, or the full log, which costs a log replay. It returns
+> `KernelError::ChecksumWriteUnsupported` when the table state can't be
+> summarized in a CRC, for example after an operation Kernel can't replay. In
+> practice, call `write_checksum()` on the snapshot returned by
 > `CommittedTransaction::post_commit_snapshot()`.
 
 ## Recommended post-commit pattern
