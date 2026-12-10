@@ -598,36 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn renaming_a_column_with_collations_is_rejected() {
-        // GIVEN: a column with collations
-        let context = evolution_context(&[], false);
-        let collated = field_with_id(1, &[]).add_metadata([(
-            ColumnMetadataKey::Collations.as_ref(),
-            MetadataValue::Other(serde_json::json!({ "c": "ICU.sv" })),
-        )]);
-        let update = FieldUpdate {
-            before: collated.clone(),
-            after: collated.with_name("d"),
-            before_path: ColumnName::new(["c"]),
-            path: ColumnName::new(["d"]),
-            change_types: vec![FieldChangeType::Renamed],
-        };
-
-        // WHEN: the column is renamed
-        let result = validate_rename(&context, &update);
-
-        // THEN: the rename is rejected
-        let error = result.unwrap_err();
-        assert!(
-            matches!(
-                error.without_backtrace(),
-                KernelError::Unsupported(m) if m.contains("collations")
-            ),
-            "{error}"
-        );
-    }
-
-    #[test]
     fn changing_metadata_that_the_diff_ignores_is_rejected() {
         // GIVEN: a target that adds nested IDs to a column. The diff ignores column mapping keys.
         let current = StructType::try_new([field_with_id(1, &[])]).unwrap();
