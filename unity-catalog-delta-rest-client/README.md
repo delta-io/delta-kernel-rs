@@ -11,8 +11,9 @@ It provides `UCDeltaTableClient` for the Delta-Tables endpoints:
   creation, and metrics reporting.
 - An implementation of the `UpdateTableClient` trait (from `unity-catalog-delta-client-api`) for
   ratification requests through `update_table`.
+- An implementation of `LoadTableClient` for loading table metadata and catalog-tracked commits.
 
-`delta-kernel-unity-catalog::UCCommitter<C>` calls `update_table` through that trait.
+`delta-kernel-unity-catalog::UCCommitter<C>` calls `update_table` through `UpdateTableClient`.
 
 ```text
 +------------------------------------------------------------+
@@ -60,6 +61,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use the same `UCDeltaTableClient` for table loads and ratification requests through
-`UpdateTableClient::update_table`. Table loads retain their configured retries; ratification
-requests are sent once.
+Use `LoadTableClient::load_table(&client, &target, &expected_table_uuid)` for trait-based table
+loads and `UpdateTableClient::update_table` for ratification requests. The load implementation
+delegates to the concrete method and returns the server response unchanged. See the
+`LoadTableClient` rustdoc for identity validation. Table loads retain their configured retries;
+ratification requests are sent once.

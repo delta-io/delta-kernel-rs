@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::models::{TableIdentifier, UpdateTableRequest};
+use crate::models::{LoadTableResponse, TableIdentifier, UpdateTableRequest};
 
 #[cfg(any(test, feature = "test-utils"))]
 mod in_memory;
@@ -19,4 +19,26 @@ pub trait UpdateTableClient: Send + Sync {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> Result<()>;
+}
+
+/// A client for loading table metadata and commits tracked by UC.
+///
+/// Implementations are responsible for retries on transient failures.
+#[allow(async_fn_in_trait)]
+pub trait LoadTableClient: Send + Sync {
+    /// Loads table metadata and commits tracked by UC.
+    ///
+    /// `target` selects the table by name. `expected_table_uuid` is the identity the caller
+    /// opened. Implementations must return the actual identity in the response metadata rather
+    /// than substitute the expected UUID. Callers must compare the UUIDs and reject a replaced
+    /// table before using its metadata or commits.
+    ///
+    /// For example, a caller opens `catalog.schema.orders` with UUID A. If the table is dropped
+    /// and recreated with UUID B, a load by name returns B. The caller must reject that response
+    /// because it describes a different table.
+    async fn load_table(
+        &self,
+        target: &TableIdentifier,
+        expected_table_uuid: &str,
+    ) -> Result<LoadTableResponse>;
 }
