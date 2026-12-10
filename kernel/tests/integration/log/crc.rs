@@ -1,24 +1,26 @@
 //! Integration tests for CRC (version checksum) file-based APIs on Snapshot.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "internal-api")]
 use delta_kernel::LogPath;
 use delta_kernel::arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray};
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{CheckpointSpec, LastCheckpointHintStats, V2CheckpointConfig};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::crc::{Crc, DomainMetadataState, SetTransactionState};
 use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::engine::arrow_conversion::TryFromKernel;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::metrics::{ChecksumWriteResolutionMode, MetricEvent};
+use delta_kernel::metrics::{ChecksumWriteResolutionMode, MetricEvent, WithMetricsReporterLayer};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::path::ParsedLogPath;
 use delta_kernel::schema::{SchemaRef, schema_ref};
-use delta_kernel::snapshot::{ChecksumWriteResult, IncrementalReplay, Snapshot, SnapshotRef};
+use delta_kernel::snapshot::{
+    CheckpointWriteResult, ChecksumWriteResult, IncrementalReplay, Snapshot, SnapshotRef,
+};
 #[cfg(feature = "internal-api")]
 use delta_kernel::snapshot::{PublicationWatermark, SnapshotHint, SnapshotHintFreshness};
 use delta_kernel::transaction::create_table::create_table;
@@ -29,15 +31,320 @@ use delta_kernel::{
     KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef, Version,
 };
 use rstest::rstest;
+use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
 use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use test_utils::{
     CapturingReporter, CountingEngine, add_commit, assert_result_error_with_message,
-    begin_transaction_with, copy_directory, insert_data, insert_data_with,
-    install_thread_local_metrics_reporter, read_actions_from_commit, read_scan, test_table_setup,
-    test_table_setup_mt,
+    begin_transaction_with, copy_directory, ensure_metrics_compatible_global_subscriber,
+    insert_data, insert_data_with, install_thread_local_metrics_reporter, read_actions_from_commit,
+    read_scan, test_table_setup, test_table_setup_mt,
 };
+use tracing_subscriber::prelude::*;
 use url::Url;
+
+// ============================================================================
+// Checkpoint CRC validation
+// ============================================================================
+
+#[rstest]
+#[case::matching(None, 0)]
+#[case::num_files(Some(("numFiles", json!(0))), 1)]
+#[case::table_size(Some(("tableSizeBytes", json!(0))), 1)]
+#[case::unvalidated_field(Some(("txnId", json!("different"))), 0)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_crc_mismatch_reports_without_blocking_write(
+    #[case] mutation: Option<(&str, Value)>,
+    #[case] expected_failures: usize,
+    #[values(
+        CheckpointSpec::V1,
+        CheckpointSpec::V2(V2CheckpointConfig::NoSidecar),
+        CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+            file_actions_per_sidecar_hint: Some(1),
+        })
+    )]
+    spec: CheckpointSpec,
+) -> delta_kernel::Result<()> {
+    let (_directory, table_path, engine) = test_table_setup_mt()?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let snapshot = create_table_with_crc(&table_path, &engine, &spec).await?;
+    if let Some((field, value)) = mutation {
+        modify_crc_on_disk(&crc_file_path(&table_path, snapshot.version()), |crc| {
+            // Remove the histogram so modified totals reach checkpoint validation.
+            crc.as_object_mut().unwrap().remove("fileSizeHistogram");
+            crc[field] = value;
+        })?;
+    }
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let cached_stats = snapshot.get_file_stats_if_present();
+
+    let (result, checkpointed) = snapshot.checkpoint(engine.as_ref(), Some(&spec))?;
+
+    assert_eq!(result, CheckpointWriteResult::Written);
+    assert_eq!(checkpointed.get_file_stats_if_present(), cached_stats);
+    assert_eq!(crc_validation_failures(&reporter), expected_failures);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_crc_validation_uses_in_memory_crc_after_commit(
+    #[values("numFiles", "tableSizeBytes")] field: &str,
+) -> delta_kernel::Result<()> {
+    let (directory, table_path, engine) = test_table_setup_mt()?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    // === Given a table with a corrupted on-disk CRC at version N ===
+    let snapshot = create_table_with_crc(&table_path, &engine, &CheckpointSpec::V1).await?;
+    let stats = snapshot.get_file_stats_if_present().unwrap();
+    let value = if field == "numFiles" {
+        stats.num_files()
+    } else {
+        stats.table_size_bytes()
+    };
+    modify_crc_on_disk(&crc_file_path(&table_path, snapshot.version()), |crc| {
+        crc.as_object_mut().unwrap().remove("fileSizeHistogram");
+        crc[field] = json!(value + 1);
+    })?;
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    // === When a commit advances to N + 1 without writing a CRC file ===
+    let snapshot = insert_data(snapshot, &engine, vec![Arc::new(Int32Array::from(vec![3]))])
+        .await?
+        .unwrap_post_commit_snapshot();
+    assert!(!crc_file_path(&table_path, snapshot.version()).exists());
+    let expected_bytes = snapshot
+        .get_file_stats_if_present()
+        .unwrap()
+        .table_size_bytes()
+        - i64::from(field == "tableSizeBytes");
+
+    // === Then checkpointing reports the mismatch and writes a readable checkpoint ===
+    let (result, _) = snapshot.checkpoint(engine.as_ref(), None)?;
+
+    assert_eq!(result, CheckpointWriteResult::Written);
+    assert_eq!(crc_validation_failures(&reporter), 1);
+    let hint: Value = serde_json::from_slice(
+        &std::fs::read(directory.path().join("_delta_log/_last_checkpoint"))
+            .map_err(KernelError::from)?,
+    )
+    .map_err(KernelError::from)?;
+    assert_eq!(hint["version"], json!(snapshot.version()));
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let mut files = Vec::new();
+    for batch in reloaded
+        .scan_builder()
+        .build()?
+        .scan_metadata(engine.as_ref())?
+    {
+        files = batch?.visit_scan_files(files, |files, file| files.push(file.size))?;
+    }
+    assert_eq!(files.len(), 3);
+    assert_eq!(files.into_iter().sum::<i64>(), expected_bytes);
+    Ok(())
+}
+
+/// A custom checkpoint writer (i.e., one that does not use [`Snapshot::checkpoint`]) still
+/// validates the CRC at finalization.
+#[rstest]
+#[case::single_writer(None)]
+#[case::prior_partial_replay(Some(1))]
+#[case::prior_full_replay(Some(usize::MAX))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_checkpoint_writer_validates_crc_at_finalize(
+    #[case] prior_replay_batches: Option<usize>,
+    #[values(false, true)] mismatch: bool,
+) -> delta_kernel::Result<()> {
+    let (directory, table_path, engine) = test_table_setup_mt()?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let log_path = directory.path().join("validation.log");
+    ensure_metrics_compatible_global_subscriber();
+    let guard = tracing_subscriber::registry()
+        .with_metrics_reporter_layer(reporter.clone())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(std::fs::File::create(&log_path).map_err(KernelError::from)?)
+                .with_filter(tracing_subscriber::filter::LevelFilter::ERROR),
+        )
+        .set_default();
+    let snapshot = create_table_with_crc(&table_path, &engine, &CheckpointSpec::V1).await?;
+    if mismatch {
+        let stats = snapshot.get_file_stats_if_present().unwrap();
+        let crc_path = crc_file_path(&table_path, snapshot.version());
+        modify_crc_on_disk(&crc_path, |crc| {
+            crc.as_object_mut().unwrap().remove("fileSizeHistogram");
+            crc["numFiles"] = json!(stats.num_files() * 2);
+            crc["tableSizeBytes"] = json!(stats.table_size_bytes() * 2);
+        })?;
+    }
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
+    if let Some(batch_limit) = prior_replay_batches {
+        let prior_data = writer.clone().checkpoint_data(engine.as_ref())?;
+        for batch in prior_data.take(batch_limit) {
+            batch?;
+        }
+    }
+    let data = writer.checkpoint_data(engine.as_ref())?;
+    let state = data.state();
+    let bytes = engine.parquet_handler().write_parquet_file(
+        writer.checkpoint_path()?,
+        Box::new(data.map(|batch| batch?.apply_selection_vector())),
+    )?;
+    assert_eq!(crc_validation_failures(&reporter), 0);
+    let stats = LastCheckpointHintStats::from_reconciliation_state(
+        Arc::into_inner(state).unwrap(),
+        bytes,
+        0, /* num_sidecars */
+    )?;
+
+    writer.finalize(engine.as_ref(), &stats)?;
+    drop(guard);
+
+    assert_eq!(crc_validation_failures(&reporter), usize::from(mismatch));
+    assert_eq!(
+        std::fs::read_to_string(log_path)
+            .map_err(KernelError::from)?
+            .contains("Checkpoint CRC mismatch"),
+        mismatch
+    );
+    assert!(
+        directory
+            .path()
+            .join("_delta_log/_last_checkpoint")
+            .exists()
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::missing(false, IncrementalReplay::Disabled)]
+#[case::stale(true, IncrementalReplay::Disabled)]
+#[case::indeterminate(true, IncrementalReplay::Unlimited)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_crc_validation_skips_unavailable_totals(
+    #[case] write_crc: bool,
+    #[case] replay: IncrementalReplay,
+) -> delta_kernel::Result<()> {
+    let (_directory, table_path, engine) = test_table_setup_mt()?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let snapshot = create_table_with_crc(&table_path, &engine, &CheckpointSpec::V1).await?;
+    let crc_path = crc_file_path(&table_path, snapshot.version());
+    if write_crc {
+        modify_crc_on_disk(&crc_path, |crc| {
+            crc.as_object_mut().unwrap().remove("fileSizeHistogram");
+            crc["numFiles"] = json!(100);
+        })?;
+    } else {
+        std::fs::remove_file(crc_path).map_err(KernelError::from)?;
+    }
+    let table_root = Url::from_directory_path(&table_path).unwrap().to_string();
+    add_commit(
+        &table_root,
+        &LocalFileSystem::new(),
+        snapshot.version() + 1,
+        format!(
+            "{}\n{}",
+            json!({"commitInfo": {"operation": "ANALYZE STATS"}}),
+            json!({"add": {
+                "path": "file.parquet", "size": 17, "partitionValues": {},
+                "modificationTime": 0, "dataChange": true,
+            }}),
+        ),
+    )
+    .await
+    .unwrap();
+    let snapshot = Snapshot::builder_for(&table_root)
+        .with_incremental_crc_replay(replay)
+        .build(engine.as_ref())?;
+    assert!(snapshot.get_file_stats_if_present().is_none());
+
+    let (result, _) = snapshot.checkpoint(engine.as_ref(), None)?;
+
+    assert_eq!(result, CheckpointWriteResult::Written);
+    assert_eq!(crc_validation_failures(&reporter), 0);
+    Ok(())
+}
+
+#[rstest]
+#[case::v1(CheckpointSpec::V1)]
+#[case::v2(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))]
+#[case::sidecars(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+    file_actions_per_sidecar_hint: Some(1),
+}))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_crc_validation_does_not_recount_readd(
+    #[case] spec: CheckpointSpec,
+) -> delta_kernel::Result<()> {
+    let (_directory, table_path, engine) = test_table_setup_mt()?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    // === Given a table with a CRC and one commit after its checkpoint ===
+    let snapshot = create_table_with_crc(&table_path, &engine, &spec).await?;
+    let expected_stats = snapshot.get_file_stats_if_present().unwrap();
+    let mut expected_files = HashMap::new();
+    for batch in Arc::clone(&snapshot)
+        .scan_builder()
+        .build()?
+        .scan_metadata(engine.as_ref())?
+    {
+        expected_files = batch?.visit_scan_files(expected_files, |files, file| {
+            files.insert(file.path, file.size);
+        })?;
+    }
+
+    // === When a stats-only re-add is committed and an at-version CRC exists ===
+    let table_root = Url::from_directory_path(&table_path).unwrap();
+    let mut adds = read_actions_from_commit(&table_root, snapshot.version(), "add")?;
+    assert_eq!(adds.len(), 1);
+    let mut readd = adds.pop().unwrap();
+    readd["dataChange"] = json!(false);
+    readd["stats"] = json!({"numRecords": 1, "nullCount": {"id": 0}})
+        .to_string()
+        .into();
+    let after_commit_version = snapshot.version() + 1;
+    add_commit(
+        &table_root,
+        &LocalFileSystem::new(),
+        after_commit_version,
+        format!(
+            "{}\n{}",
+            json!({"commitInfo": {"operation": "ANALYZE STATS"}}),
+            json!({"add": readd}),
+        ),
+    )
+    .await?;
+    std::fs::copy(
+        crc_file_path(&table_path, snapshot.version()),
+        crc_file_path(&table_path, after_commit_version),
+    )
+    .map_err(KernelError::from)?;
+    let snapshot = Snapshot::builder_for(&table_root).build(engine.as_ref())?;
+    assert_eq!(snapshot.version(), after_commit_version);
+    assert_eq!(snapshot.get_file_stats_if_present(), Some(expected_stats));
+
+    // === Then checkpoint CRC validation passes without recounting Add files ===
+    let (result, _) = snapshot.checkpoint(engine.as_ref(), Some(&spec))?;
+
+    assert_eq!(result, CheckpointWriteResult::Written);
+    assert_eq!(crc_validation_failures(&reporter), 0);
+    let reloaded = Snapshot::builder_for(&table_root).build(engine.as_ref())?;
+    let mut files = Vec::new();
+    for batch in reloaded
+        .scan_builder()
+        .build()?
+        .scan_metadata(engine.as_ref())?
+    {
+        files = batch?.visit_scan_files(files, |files, file| files.push((file.path, file.size)))?;
+    }
+    assert_eq!(files.len(), expected_files.len());
+    assert_eq!(files.into_iter().collect::<HashMap<_, _>>(), expected_files);
+    Ok(())
+}
 
 // ============================================================================
 // File stats from CRC on disk
@@ -1762,10 +2069,10 @@ fn read_crc_json(table_path: &str, version: Version) -> serde_json::Value {
 /// Rewrites the on-disk CRC at `version` to drop the named top-level field, leaving every
 /// other field intact.
 fn strip_field_from_crc(table_path: &str, version: Version, field: &str) {
-    let mut value = read_crc_json(table_path, version);
-    value.as_object_mut().unwrap().remove(field);
-    let path = crc_file_path(table_path, version);
-    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    modify_crc_on_disk(&crc_file_path(table_path, version), |crc| {
+        crc.as_object_mut().unwrap().remove(field);
+    })
+    .unwrap();
 }
 
 #[tokio::test]
@@ -3209,5 +3516,52 @@ async fn test_txn_query_stale_partial_crc_falls_through_to_full_scan() -> delta_
         .is_err()
     );
 
+    Ok(())
+}
+
+async fn create_table_with_crc<E: TaskExecutor>(
+    table_path: &str,
+    engine: &Arc<DefaultEngine<E>>,
+    spec: &CheckpointSpec,
+) -> delta_kernel::Result<SnapshotRef> {
+    let builder = create_table(
+        table_path,
+        schema_ref! { nullable "id": INTEGER },
+        "test",
+        true,
+    );
+    let builder = match spec {
+        CheckpointSpec::V1 => builder,
+        CheckpointSpec::V2(_) => {
+            builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")])
+        }
+    };
+    let snapshot = builder
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    let snapshot = insert_data(snapshot, engine, vec![Arc::new(Int32Array::from(vec![1]))])
+        .await?
+        .unwrap_post_commit_snapshot();
+    let (_, snapshot) = snapshot.checkpoint(engine.as_ref(), Some(spec))?;
+    let snapshot = insert_data(snapshot, engine, vec![Arc::new(Int32Array::from(vec![2]))])
+        .await?
+        .unwrap_post_commit_snapshot();
+    snapshot.write_checksum(engine.as_ref())?;
+    Ok(snapshot)
+}
+
+fn crc_validation_failures(reporter: &CapturingReporter) -> usize {
+    reporter
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event, MetricEvent::CrcValidationFailure { .. }))
+        .count()
+}
+
+fn modify_crc_on_disk(path: &Path, modify: impl FnOnce(&mut Value)) -> KernelResult<()> {
+    let mut crc: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    modify(&mut crc);
+    std::fs::write(path, serde_json::to_vec(&crc)?)?;
     Ok(())
 }

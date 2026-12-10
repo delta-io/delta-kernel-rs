@@ -107,7 +107,7 @@
 use std::sync::{Arc, LazyLock, Mutex};
 
 use itertools::Itertools;
-use tracing::info;
+use tracing::{error, info};
 use url::Url;
 
 use crate::action_reconciliation::file_metadata::{
@@ -124,10 +124,12 @@ use crate::actions::{
     DOMAIN_METADATA_FIELD, METADATA_FIELD, PROTOCOL_FIELD, REMOVE_FIELD, SET_TRANSACTION_FIELD,
     SIDECAR_FIELD,
 };
+use crate::crc::Crc;
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
+use crate::metrics::events::emit_crc_validation_failure;
 use crate::path::{self, ParsedLogPath};
 use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
@@ -160,10 +162,10 @@ pub(crate) mod tests;
 /// [`CheckpointWriter::finalize`] to produce the `_last_checkpoint` hint file.
 ///
 /// Unlike [`LastCheckpointHint`], which is used on the read path and has many optional
-/// fields, this struct focuses on the write path and all fields are required. Note this
-/// is a kernel requirement; the Delta protocol itself marks some of these fields as
-/// optional in the `_last_checkpoint` hint. See the [Last Checkpoint File Schema] for
-/// more details.
+/// fields, this struct focuses on the write path and requires `num_actions`, `size_in_bytes`,
+/// and `num_of_add_files`. Note this is a kernel requirement; the Delta protocol itself marks some
+/// of these fields as optional in the `_last_checkpoint` hint. See the [Last Checkpoint File
+/// Schema] for more details.
 ///
 /// Construct via [`LastCheckpointHintStats::from_reconciliation_state`].
 ///
@@ -184,6 +186,9 @@ pub struct LastCheckpointHintStats {
     pub(crate) size_in_bytes: i64,
     /// The number of Add-file actions in the checkpoint.
     pub(crate) num_of_add_files: i64,
+    /// CRC computed during checkpoint writing to validate the cached in-memory CRC.
+    // TODO(#3672): Track the remaining CRC fields.
+    crc: Option<Arc<Mutex<Crc>>>,
 }
 
 impl LastCheckpointHintStats {
@@ -232,6 +237,7 @@ impl LastCheckpointHintStats {
             num_actions,
             size_in_bytes,
             num_of_add_files: state.add_actions_count(),
+            crc: state.crc,
         })
     }
 }
@@ -482,10 +488,15 @@ impl CheckpointWriter {
         )?;
 
         // Process actions through reconciliation
+        let crc = Arc::new(Mutex::new(Crc {
+            version: self.snapshot.version(),
+            ..Default::default()
+        }));
         let mut processor = ActionReconciliationProcessor::new(
             self.deleted_file_retention_timestamp()?,
             self.get_transaction_expiration_timestamp()?,
             self.snapshot.table_configuration().dv_normalization_root(),
+            Some(Arc::clone(&crc)),
         );
         let reconciliation_metrics = metrics.clone();
         let mut checkpoint_data = actions
@@ -547,12 +558,20 @@ impl CheckpointWriter {
             .then(|| self.create_checkpoint_metadata_batch(engine, &output_schema));
 
         Ok((
-            ActionReconciliationIterator::new(Box::new(transformed.chain(checkpoint_metadata))),
+            ActionReconciliationIterator::new(
+                Box::new(transformed.chain(checkpoint_metadata)),
+                Some(crc),
+            ),
             output_schema,
         ))
     }
 
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
+    ///
+    /// If complete file statistics are available from both reconciliation and the snapshot's
+    /// at-version CRC, compares them. A mismatch emits a
+    /// [`CrcValidationFailure`](crate::metrics::MetricEvent::CrcValidationFailure) metric and an
+    /// error log without failing finalization.
     ///
     /// # Important
     /// This method **must** be called only after:
@@ -568,11 +587,16 @@ impl CheckpointWriter {
     // Internally, this method:
     // 1. Creates the `_last_checkpoint` data with `create_last_checkpoint_data`
     // 2. Writes the `_last_checkpoint` data to the `_last_checkpoint` file in the delta log
+    // TODO(#3672): Validate the remaining CRC fields.
     pub fn finalize(
         self,
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
     ) -> KernelResult<()> {
+        if let Some(crc) = &last_checkpoint_stats.crc {
+            self.report_crc_file_stats_mismatch(crc);
+        }
+
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
         // checkpoint, to avoid regressing the hint.
         let checkpoint_version = self.snapshot.version();
@@ -785,6 +809,43 @@ impl CheckpointWriter {
             add_actions_count: 0,
             remove_actions_count: 0,
         })
+    }
+
+    /// Compares file statistics from `replay_crc` with the snapshot's cached CRC.
+    ///
+    /// Mismatches emit a `CrcValidationFailure` metric and an error log.
+    /// Skips comparison if the cached CRC is absent, either side lacks complete
+    /// file statistics, or the replay CRC mutex is poisoned.
+    fn report_crc_file_stats_mismatch(&self, replay_crc: &Mutex<Crc>) {
+        let Some(in_memory_crc) = self.snapshot.crc_at_version() else {
+            return;
+        };
+        let expected_crc = match replay_crc.lock() {
+            Ok(crc) => crc,
+            Err(error) => {
+                error!(lock_error = %error, "Cannot validate checkpoint CRC: lock poisoned");
+                return;
+            }
+        };
+        let (Some(in_memory_stats), Some(expected_stats)) =
+            (in_memory_crc.file_stats(), expected_crc.file_stats())
+        else {
+            return;
+        };
+        if in_memory_stats.num_files() != expected_stats.num_files()
+            || in_memory_stats.table_size_bytes() != expected_stats.table_size_bytes()
+        {
+            emit_crc_validation_failure();
+            error!(
+                table_root = %self.snapshot.table_root(),
+                version = self.snapshot.version(),
+                expected_num_files = expected_stats.num_files(),
+                actual_num_files = in_memory_stats.num_files(),
+                expected_table_size_bytes = expected_stats.table_size_bytes(),
+                actual_table_size_bytes = in_memory_stats.table_size_bytes(),
+                "Checkpoint CRC mismatch in numFiles or tableSizeBytes"
+            );
+        }
     }
 
     /// Helper for computing the checkpoint schema context from the snapshot and engine.
