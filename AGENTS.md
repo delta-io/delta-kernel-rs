@@ -206,10 +206,15 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
     binding/field, a `[DataType]`/`Vec<DataType>` element, or a `&DataType` argument),
     prefer `DataType::from(ArrayType::new(...))` over
     `DataType::Array(Box::new(ArrayType::new(...)))`.
-- Prefer an applicable `DeltaError` when the affected path has sufficient context. If adoption
-  requires a disproportionate migration of otherwise unaffected public signatures and callers
-  to `Result<T>`, allow a specific `KernelError` and treat Delta error adoption as a non-blocking
-  follow-up.
+- Prefer an applicable Delta catalog error when the affected path has sufficient context, even
+  if it is not yet exposed in Kernel. Select the condition in
+  `kernel/error_catalog/selected-conditions.json`, run `cargo xtask generate-delta-error-conditions`,
+  then add a corresponding constructor in `kernel/src/error/delta_error.rs` and use it on the
+  affected path. Follow the [catalog integration guide](kernel/error_catalog/README.md#adding-a-deltaerror)
+  for parameter mapping, source preservation, and tests. Missing Rust support alone is not a
+  reason to retain a specific `KernelError`. If adoption requires a disproportionate migration
+  of otherwise unaffected public signatures and callers to `Result<T>`, allow a specific
+  `KernelError` and treat Delta error adoption as a non-blocking follow-up.
 - New public fallible Kernel functions and methods should default to `Result<T>`. Concrete API
   contract or caller requirements, or a disproportionate migration of otherwise unaffected
   public APIs and callers, can justify retaining `KernelResult<T>`. Returning only

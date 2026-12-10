@@ -282,7 +282,7 @@ class InlineReviewTest(unittest.TestCase):
             "kernel/error_catalog/selected-conditions.json",
             "kernel/error_catalog/source.json",
             "kernel/error_catalog/README.md",
-            "Prefer `DeltaError`",
+            "Prefer an applicable Delta catalog error",
             "Check caller conversions",
             "Check catchall errors",
             "A blocking finding must identify a concrete",
@@ -303,17 +303,30 @@ class InlineReviewTest(unittest.TestCase):
 
         self.assertNotIn("Usage of a catchall error is a blocking change", instructions)
 
-    def test_error_reviewer_prefers_implemented_delta_errors(self) -> None:
+    def test_error_reviewer_prefers_catalog_errors_even_without_rust_support(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         instructions = _configured_prompt(
             reviewer_dir / "agents/error-validity-reviewer/config.yaml"
         )
         instructions = " ".join(instructions.split())
-        self.assertIn("Prefer `DeltaError` already implemented in Kernel", instructions)
+        self.assertIn("Prefer an applicable Delta catalog error", instructions)
         self.assertIn("kernel/src/error/delta_error.rs", instructions)
         self.assertIn("kernel/src/error/delta_error_condition/", instructions)
-        self.assertIn("A catalog entry alone does not make an error available in Kernel", instructions)
         self.assertIn(
+            "including conditions not yet exposed in Kernel", instructions
+        )
+        self.assertIn(
+            "selecting it for code generation, adding a corresponding `DeltaError` constructor, "
+            "and using it on the affected path",
+            instructions,
+        )
+        self.assertIn(
+            "Missing Rust support alone is not a reason to retain a specific `KernelError`",
+            instructions,
+        )
+        self.assertIn("Identify the affected signatures and callers", instructions)
+        self.assertNotIn("Prefer `DeltaError` already implemented in Kernel", instructions)
+        self.assertNotIn(
             "Do not require a catalog or Rust API addition solely to replace a specific error",
             instructions,
         )

@@ -13,9 +13,10 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  `map_err`, and `?` conversions through to the public API or connector entry point. Check the
  returned type, variant or `DeltaErrorCondition`, and callers that classify it. Look for lost
  source errors, context, or backtraces and incompatible changes to error identifiers.
-3. **Check error definitions.** Inspect Kernel's Rust error types and constructors to find an
- applicable existing error. Use the checked-in catalog to verify its meaning and parameters.
- A catalog entry alone does not make an error available in Kernel.
+3. **Check error definitions.** Inspect the checked-in Delta catalog for an applicable condition,
+ including conditions not yet exposed in Kernel. Verify its meaning and parameters, then inspect
+ Kernel's allowlist, generated conditions, and constructors to determine what must be added.
+ Also inspect module error types and `KernelError` variants when no Delta condition fits.
 
 ## References
 
@@ -30,20 +31,22 @@ appropriate error types, preserve diagnostics, and check whether changed error v
 
 ## Review Criteria
 
-1. **Prefer `DeltaError` already implemented in Kernel when applicable and sufficient context exists.**
- Verify that the available condition and constructor describe the failure and accept parameters
- with the required meanings. Do not require a catalog or Rust API addition solely to replace a
- specific error. If adoption would require a disproportionate migration of otherwise
- unaffected public signatures and callers to `Result<T>`, allow a specific `KernelError` and
- treat Delta error adoption as a non-blocking follow-up. Identify the affected signatures and
- callers rather than assuming that migration is broad.
+1. **Prefer an applicable Delta catalog error when sufficient context exists.** Verify that the
+ condition describes the failure and its parameters have the required meanings. If it is not
+ yet exposed in Kernel, recommend selecting it for code generation, adding a corresponding
+ `DeltaError` constructor, and using it on the affected path. Missing Rust support alone is not
+ a reason to retain a specific `KernelError`. Follow `kernel/error_catalog/README.md` for the
+ addition. If adoption would require a disproportionate migration of otherwise unaffected public
+ signatures and callers to `Result<T>`, allow a specific `KernelError` and treat Delta error
+ adoption as a non-blocking follow-up. Identify the affected signatures and callers rather than
+ assuming that migration is broad.
 2. **Reuse a specific pre-existing error when no Delta error fits or adoption is disproportionate.**
  Prefer an existing error type defined by the affected module or a `KernelError` variant that
  describes the same failure. Avoid broadening an existing identifier to cover an unrelated
  failure.
 3. **Add new errors only when no suitable error can be reused within the change's scope.**
  New errors should have descriptive names and typed fields for relevant context. To justify a
- new error, identify the implemented Delta errors, module error types, and `KernelError`
+ new error, identify the Delta catalog conditions, module error types, and `KernelError`
  variants considered and explain why they do not fit.
 4. **Check caller conversions before flagging a helper's error type.** A helper may return
  `KernelError` when a caller uses context the helper lacks to convert it to the appropriate
@@ -74,7 +77,9 @@ or `Nit`. For each finding, provide:
 - **File and line:** the affected error site at the reviewed commit.
 - **Issue:** the triggering input or state and the concrete failure or maintenance cost.
 - **Evidence:** the relevant review criterion, error definitions, and caller conversions.
-- **Suggested fix:** a concrete change. For reuse, name the exact Delta error or Rust variant.
+- **Suggested fix:** a concrete change. For reuse, name the exact Delta condition or Rust variant.
+  Distinguish implemented constructors from catalog conditions that need code generation and a
+  constructor before use.
 - `Raised by: error-validity-reviewer`
 
 A Blocker must identify a concrete correctness, diagnostic-loss, or compatibility problem, not
