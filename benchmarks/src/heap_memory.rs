@@ -103,7 +103,10 @@ fn measure_iterations<M: Measurement>(
 mod tests {
     use std::cell::Cell;
 
-    use super::{BytesFormatter, Measurement, ValueFormatter, measure_iterations};
+    use criterion::Throughput;
+    use rstest::rstest;
+
+    use super::{BytesFormatter, HeapMemory, Measurement, ValueFormatter, measure_iterations};
 
     struct ScriptedMeasurement {
         samples: [f64; 3],
@@ -157,5 +160,59 @@ mod tests {
         assert_eq!(total / 3.0, 2048.0);
         assert_eq!(measurement.next.get(), 3);
         assert_eq!(executions, 3);
+        let mut normalized = [measurement.to_f64(&total) / 3.0];
+        assert_eq!(
+            measurement
+                .formatter()
+                .scale_values(normalized[0], &mut normalized),
+            "KiB"
+        );
+        assert_eq!(normalized, [2.0]);
+    }
+
+    #[rstest]
+    #[case::bytes(1.0, "B")]
+    #[case::kibibytes(1024.0, "KiB")]
+    #[case::mebibytes(1_048_576.0, "MiB")]
+    #[case::gibibytes(1_073_741_824.0, "GiB")]
+    fn formats_bytes_using_each_binary_unit(#[case] typical: f64, #[case] unit: &str) {
+        let formatter = BytesFormatter;
+        let mut values = [typical, typical * 2.0, 0.0];
+        assert_eq!(formatter.scale_values(typical, &mut values), unit);
+        assert_eq!(values, [1.0, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn formats_throughput_and_machine_values_in_bytes() {
+        let formatter = BytesFormatter;
+        let mut values = [2048.0];
+        assert_eq!(
+            formatter.scale_throughputs(2048.0, &Throughput::Elements(1), &mut values),
+            "KiB"
+        );
+        assert_eq!(values, [2.0]);
+        let mut raw_values = [2048.0, 4096.0];
+        assert_eq!(formatter.scale_for_machines(&mut raw_values), "B");
+        assert_eq!(raw_values, [2048.0, 4096.0]);
+    }
+
+    #[test]
+    fn heap_measurement_combines_values_and_normalizes() {
+        // GIVEN: three workload iterations have different heap peaks in raw bytes.
+        let measurement = HeapMemory;
+        let total = [3072.0, 1024.0, 2048.0]
+            .into_iter()
+            .fold(measurement.zero(), |total, peak| {
+                measurement.add(&total, &peak)
+            });
+        // WHEN: Criterion normalizes the accumulated value and formats it for display.
+        let mut per_iteration = [measurement.to_f64(&total) / 3.0];
+        let unit = measurement
+            .formatter()
+            .scale_values(per_iteration[0], &mut per_iteration);
+        // THEN: the mean is displayed in KiB, and out-of-window baselines cannot underflow.
+        assert_eq!(per_iteration, [2.0]);
+        assert_eq!(unit, "KiB");
+        assert_eq!(measurement.end(u64::MAX), 0.0);
     }
 }
