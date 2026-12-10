@@ -860,7 +860,13 @@ mod tests {
                 inner_field(&result.unwrap()).metadata().get(EXISTS_DEFAULT),
                 Some(&MetadataValue::from("'a'"))
             ),
-            Some(_) => assert!(result.is_err()),
+            Some(_) => {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains(EXISTS_DEFAULT)),
+                    "{error}"
+                );
+            }
         }
     }
 
@@ -1034,7 +1040,10 @@ mod tests {
             }
             Err(error) => {
                 assert!(!accepted, "{error}");
-                assert!(matches!(error.without_backtrace(), KernelError::Schema(_)));
+                assert!(
+                    matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains("__COLLATIONS")),
+                    "{error}"
+                );
             }
         }
     }
