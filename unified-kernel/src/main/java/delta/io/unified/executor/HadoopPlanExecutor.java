@@ -8,11 +8,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.function.Function;
 
 import delta.io.unified.CloseableIterator;
 import delta.io.unified.engine.PlanExecutor;
@@ -45,7 +45,15 @@ public final class HadoopPlanExecutor implements PlanExecutor {
     private static final String FILE_PATH_SPEC = "_file";
     private static final int GENERATED_FILE_PATH_COLUMN = -1;
 
-    /** Reads one scan file and returns Arrow batches for its physical schema. */
+    /** A batch and the scan file it came from. The caller owns the batch. */
+    public record ScanFileBatch(ScanFile file, VectorSchemaRoot batch) {
+        public ScanFileBatch {
+            Objects.requireNonNull(file, "file");
+            Objects.requireNonNull(batch, "batch");
+        }
+    }
+
+    /** Reads scan files and returns Arrow batches for their physical schema. */
     public interface ScanFileReader {
         /** Reads one JSON file using the supplied physical schema. */
         CloseableIterator<VectorSchemaRoot> readJson(
@@ -54,6 +62,80 @@ public final class HadoopPlanExecutor implements PlanExecutor {
         /** Reads one Parquet file using the supplied physical schema. */
         CloseableIterator<VectorSchemaRoot> readParquet(
                 ScanFile file, Schema.StructType physicalSchema, BufferAllocator allocator);
+
+        /**
+         * Reads files lazily. A reader may read ahead, but must emit all batches for each file
+         * in row order before emitting any for the next file, as required by Kernel's Parquet
+         * handler. Each batch must be tagged with a scan file equal to its originating input.
+         * Closing the iterator releases unread resources; the caller owns each returned batch.
+         */
+        default CloseableIterator<ScanFileBatch> readParquetFiles(
+                List<ScanFile> files, Schema.StructType physicalSchema, BufferAllocator allocator) {
+            return readFilesSerially(files, file -> readParquet(file, physicalSchema, allocator));
+        }
+    }
+
+    private static CloseableIterator<ScanFileBatch> readFilesSerially(
+            List<ScanFile> files,
+            Function<ScanFile, CloseableIterator<VectorSchemaRoot>> readFile) {
+        var remaining = files.iterator();
+        return new CloseableIterator<>() {
+            private CloseableIterator<VectorSchemaRoot> current;
+            private ScanFile file;
+            private boolean closed;
+
+            @Override
+            public boolean hasNext() {
+                if (closed) return false;
+                try {
+                    while (current == null || !current.hasNext()) {
+                        if (current != null) {
+                            var finished = current;
+                            current = null;
+                            finished.close();
+                        }
+                        if (!remaining.hasNext()) {
+                            close();
+                            return false;
+                        }
+                        file = remaining.next();
+                        current = Objects.requireNonNull(
+                            readFile.apply(file), "scan reader returned null");
+                    }
+                    return true;
+                } catch (RuntimeException | Error failure) {
+                    closeSuppressing(failure);
+                    throw failure;
+                }
+            }
+
+            @Override
+            public ScanFileBatch next() {
+                if (!hasNext()) throw new NoSuchElementException();
+                try {
+                    return new ScanFileBatch(file, current.next());
+                } catch (RuntimeException | Error failure) {
+                    closeSuppressing(failure);
+                    throw failure;
+                }
+            }
+
+            @Override
+            public void close() {
+                if (!closed) {
+                    closed = true;
+                    if (current != null) current.close();
+                }
+            }
+
+            private void closeSuppressing(Throwable failure) {
+                try {
+                    close();
+                } catch (RuntimeException | Error closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+        };
     }
 
     private final BufferAllocator allocator;
@@ -236,19 +318,20 @@ public final class HadoopPlanExecutor implements PlanExecutor {
     }
 
     private final class ArrowBatches implements CloseableIterator<VectorSchemaRoot> {
-        private final Iterator<ScanFile> scanFiles;
+        private final List<ScanFile> scanFiles;
         private final Schema.StructType schema;
         // For each column in the requested scan schema, stores its zero-based reader column index,
         // or GENERATED_FILE_PATH_COLUMN to generate its value from the current file URL.
         private final int[] sourceColumns;
         private final Schema.StructType physicalSchema;
         private final boolean parquet;
-        private CloseableIterator<VectorSchemaRoot> input;
+        private CloseableIterator<ScanFileBatch> input;
+        private int fileIndex;
         private String filePath;
         private boolean done;
 
         private ArrowBatches(List<ScanFile> scanFiles, Schema.StructType schema, boolean parquet) {
-            this.scanFiles = scanFiles.iterator();
+            this.scanFiles = List.copyOf(scanFiles);
             this.schema = schema;
             this.parquet = parquet;
             var physical = schema.toBuilder().clearFields();
@@ -284,21 +367,16 @@ public final class HadoopPlanExecutor implements PlanExecutor {
                 return false;
             }
             try {
-                while (input == null || !input.hasNext()) {
-                    closeInput();
-                    if (!scanFiles.hasNext()) {
-                        close();
-                        return false;
-                    }
-                    ScanFile file = scanFiles.next();
-                    filePath = file.getMeta().getLocation();
-                    // Read one file at a time so generated FilePath values match each batch.
+                if (input == null) {
                     input = Objects.requireNonNull(parquet
-                        ? scanFileReader.readParquet(file, physicalSchema, allocator)
-                        : scanFileReader.readJson(file, physicalSchema, allocator),
+                        ? scanFileReader.readParquetFiles(scanFiles, physicalSchema, allocator)
+                        : readFilesSerially(scanFiles,
+                            file -> scanFileReader.readJson(file, physicalSchema, allocator)),
                         "scan reader returned null");
                 }
-                return true;
+                if (input.hasNext()) return true;
+                close();
+                return false;
             } catch (RuntimeException | Error failure) {
                 closeSuppressing(failure);
                 throw failure;
@@ -311,7 +389,18 @@ public final class HadoopPlanExecutor implements PlanExecutor {
                 throw new NoSuchElementException();
             }
             try {
-                return toArrow(input.next());
+                ScanFileBatch tagged = input.next();
+                while (fileIndex < scanFiles.size()
+                        && !scanFiles.get(fileIndex).equals(tagged.file())) {
+                    fileIndex++;
+                }
+                if (fileIndex == scanFiles.size()) {
+                    tagged.batch().close();
+                    throw new IllegalStateException(
+                        "Scan reader returned a file out of input order or not in the scan");
+                }
+                filePath = tagged.file().getMeta().getLocation();
+                return toArrow(tagged.batch());
             } catch (RuntimeException | Error failure) {
                 closeSuppressing(failure);
                 throw failure;

@@ -13,7 +13,7 @@ use delta_kernel::snapshot::{
     CheckpointWriteResult, ChecksumWriteResult, IncrementalReplay, SnapshotBuilder,
 };
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{KernelError, KernelResult, Snapshot, Version};
+use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, Version};
 use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
@@ -244,21 +244,31 @@ async fn snapshot_schema_without_field_metadata(
     writer_features: &["deletionVectors", "identityColumns"],
     expected_error: None,
 })]
+#[case::iceberg_native_v4_writer_only(SnapshotLoadProtocolCase {
+    min_reader_version: 3,
+    reader_features: &["deletionVectors"],
+    writer_features: &["deletionVectors", "icebergNativeV4"],
+    expected_error: None,
+})]
+#[case::iceberg_native_v4_dev_writer_only(SnapshotLoadProtocolCase {
+    min_reader_version: 3,
+    reader_features: &["deletionVectors"],
+    writer_features: &["deletionVectors", "icebergNativeV4-dev"],
+    expected_error: None,
+})]
 #[case::future_reader_version(SnapshotLoadProtocolCase {
     min_reader_version: 4,
     reader_features: &[],
     writer_features: &[],
     expected_error: Some("Unsupported minimum reader version 4"),
 })]
-#[cfg_attr(
-    not(feature = "adaptive-metadata-in-dev"),
-    case::adaptive_metadata(SnapshotLoadProtocolCase {
-        min_reader_version: 3,
-        reader_features: &["adaptiveMetadata-preview"],
-        writer_features: &["adaptiveMetadata-preview"],
-        expected_error: Some("Feature 'adaptiveMetadata-preview' is not supported"),
-    })
-)]
+// Adaptive metadata tables load, so a bare declaration fails the feature's requirements instead.
+#[case::adaptive_metadata(SnapshotLoadProtocolCase {
+    min_reader_version: 3,
+    reader_features: &["adaptiveMetadata"],
+    writer_features: &["adaptiveMetadata"],
+    expected_error: Some("Feature 'adaptiveMetadata' requires 'columnMapping' to be enabled"),
+})]
 #[tokio::test]
 async fn snapshot_load_validates_reader_protocol(
     #[case] case: SnapshotLoadProtocolCase,
@@ -309,6 +319,97 @@ async fn snapshot_load_validates_reader_protocol(
         .at_version(0)
         .build(&engine)?;
     assert_eq!(original.version(), 0);
+    Ok(())
+}
+
+/// Builds a snapshot at v1 that advanced the complete CRC written at v0 across a protocol-only
+/// commit listing `writer_features`. `create_table` cannot enable writer-only load-only
+/// features, so the raw v1 commit adds them.
+async fn snapshot_with_advanced_crc(
+    writer_features: &[&str],
+) -> delta_kernel::Result<(Arc<dyn Engine>, Arc<Snapshot>)> {
+    let (store, engine, table_url) = engine_store_setup("advanced_crc_snapshot", None);
+    let created = create_table(
+        table_url.as_str(),
+        schema_ref! { nullable "id": INTEGER },
+        "test_engine",
+        true,
+    )
+    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .commit(&engine)?
+    .unwrap_post_commit_snapshot();
+    created.write_checksum(&engine)?;
+    let commit = json!({
+        "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": ["deletionVectors"],
+            "writerFeatures": writer_features,
+        }
+    });
+    add_commit(table_url.as_str(), store.as_ref(), 1, commit.to_string()).await?;
+    let snapshot = Snapshot::builder_for(table_url.as_str())
+        .with_incremental_crc_replay(IncrementalReplay::Unlimited)
+        .build(&engine)?;
+    Ok((Arc::new(engine), snapshot))
+}
+
+#[tokio::test]
+async fn advanced_crc_without_load_only_feature_keeps_file_stats() -> delta_kernel::Result<()> {
+    let (_engine, snapshot) = snapshot_with_advanced_crc(&["deletionVectors"]).await?;
+
+    assert!(snapshot.get_file_stats_if_present().is_some());
+    assert!(snapshot.to_snapshot_hint()?.crc().is_some());
+    Ok(())
+}
+
+#[rstest]
+#[case::iceberg_native_v4("icebergNativeV4")]
+#[case::iceberg_native_v4_dev("icebergNativeV4-dev")]
+#[tokio::test]
+async fn load_only_snapshot_rejects_metadata_reads_and_log_maintenance(
+    #[case] feature: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a table whose v0 CRC advances across a v1 commit that adds the load-only feature.
+    // WHEN: the snapshot is built with incremental CRC replay.
+    let (engine, snapshot) = snapshot_with_advanced_crc(&["deletionVectors", feature]).await?;
+
+    // THEN: file stats and hints drop that CRC, and the getters and log maintenance reject the
+    // table. A writer-only load-only feature still allows scans. `checkpoint` and
+    // `write_checksum` go through the write checks, so they report "for writes".
+    assert!(snapshot.get_file_stats_if_present().is_none());
+    assert!(snapshot.to_snapshot_hint()?.crc().is_none());
+    let rows = snapshot
+        .clone()
+        .scan_builder()
+        .build()?
+        .execute(engine.clone())?
+        .count();
+    assert_eq!(rows, 0);
+    let unsupported = format!("Feature '{feature}' is not supported");
+    let reader = snapshot.reader();
+    assert_result_error_with_message(
+        reader.get_domain_metadata("app.domain", engine.as_ref()),
+        &unsupported,
+    );
+    assert_result_error_with_message(
+        reader.get_app_id_version("app", engine.as_ref()),
+        &unsupported,
+    );
+    assert_result_error_with_message(reader.get_timestamp(engine.as_ref()), &unsupported);
+    assert_result_error_with_message(
+        snapshot.publish(engine.as_ref(), &FileSystemCommitter::new()),
+        &unsupported,
+    );
+    assert_result_error_with_message(snapshot.clone().log_compaction_writer(0, 1), &unsupported);
+    assert_result_error_with_message(
+        snapshot.checkpoint(engine.as_ref(), None),
+        &format!("{unsupported} for writes"),
+    );
+    assert_result_error_with_message(
+        snapshot.write_checksum(engine.as_ref()),
+        &format!("{unsupported} for writes"),
+    );
     Ok(())
 }
 
