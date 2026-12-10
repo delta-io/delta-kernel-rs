@@ -8,6 +8,7 @@ use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+use delta_kernel::expressions::ColumnName;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue, SchemaRef,
     StructField, StructType, schema_ref,
@@ -727,25 +728,34 @@ async fn with_schema_rejects_invalid_target(
     "Cannot rename partition column"
 )]
 #[case::drop_clustering_column(DataLayout::clustered(["name"]), None, "clustering column")]
+#[case::drop_struct_with_clustering_column(
+    DataLayout::Clustered { columns: vec![ColumnName::new(["s", "a"])] },
+    None,
+    "clustering column"
+)]
 #[tokio::test]
 async fn with_schema_rejects_dropping_or_renaming_a_layout_column(
     #[case] layout: DataLayout,
     #[case] rename_to: Option<&str>,
     #[case] error_contains: &str,
 ) -> Result<()> {
-    // GIVEN: a table partitioned or clustered by `name`
+    // GIVEN: a table partitioned or clustered by `name` or by `s.a`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     create_table(&table_path, base_schema(), "Test/1.0", true)
-        .with_data_layout(layout)
+        .with_data_layout(layout.clone())
         .with_table_properties([("delta.columnMapping.mode", "name")])
         .build(engine.as_ref(), committer())?
         .commit(engine.as_ref())?
         .unwrap_committed();
     let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
-    // WHEN: the target schema drops or renames `name`
+    // WHEN: the target schema drops or renames the top-level column of the layout column
+    let (DataLayout::Clustered { columns } | DataLayout::Partitioned { columns }) = &layout else {
+        panic!("unexpected layout")
+    };
+    let top_level = columns[0].path()[0].clone();
     let target = map_fields(&v0.schema(), |field| {
-        if field.name() != "name" {
+        if *field.name() != top_level {
             return Some(field.clone());
         }
         rename_to.map(|name| field.with_name(name))
@@ -772,8 +782,10 @@ async fn with_schema_renames_a_clustering_column() -> Result<()> {
     let target = map_field(&v0.schema(), "name", |field| field.with_name("full_name"));
     let v1 = alter_to(&v0, target, engine.as_ref())?;
 
-    // THEN: the rename commits. The clustering columns use physical names, so they do not change.
+    // THEN: the rename commits without a new clustering domain. The clustering columns use
+    // physical names, so they do not change.
     assert!(v1.schema().contains("full_name"));
+    assert!(read_actions_from_commit(v1.table_root(), 1, "domainMetadata")?.is_empty());
     Ok(())
 }
 
