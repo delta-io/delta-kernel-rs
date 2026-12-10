@@ -161,8 +161,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Kernel matches each field of `schema` to the current schema by its column mapping ID, not
     /// by its name. By name, a rename looks the same as a drop and an add. So the table must use
-    /// column mapping, in `name` or `id` mode. Both modes give each field an ID. Each field of the
-    /// current schema must also be in `schema`, with the same ID.
+    /// column mapping, in `name` or `id` mode. Both modes give each field an ID. A field of the
+    /// current schema whose ID is not in `schema` is dropped.
     ///
     /// [`build`](Self::build) validates the target, and the commit writes the new schema in the
     /// Metadata action. For a data operation, [`Transaction::write_state`] uses the new schema. A
@@ -174,6 +174,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// # Supported changes
     ///
     /// - Add nullable columns.
+    /// - Drop and rename columns, except protected columns. A rename keeps the physical name, so
+    ///   old data files still read.
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
@@ -192,9 +194,19 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// A new field, and each field nested in it, cannot have defaults, generation expressions,
     /// identity, invariants, nested IDs, or `delta.typeChanges`.
     ///
+    /// # Protected columns
+    ///
+    /// Kernel rejects a drop of a partition column, a clustering column, a column in
+    /// `delta.dataSkippingStatsColumns`, or a struct that contains one of them. It rejects a rename
+    /// of a partition column, a column in `delta.dataSkippingStatsColumns`, or a struct that
+    /// contains one of them.
+    ///
     /// # Temporary limitations
     ///
-    /// Drops, renames, and type changes are rejected.
+    /// - Type changes are rejected.
+    /// - A column with collations cannot be renamed.
+    /// - Drops and renames are rejected on tables with CHECK constraints, because Kernel cannot
+    ///   check the constraint expressions.
     ///
     /// # Table feature limitations
     ///
@@ -558,7 +570,11 @@ fn try_new_update_table<MODE: ExecutionMode>(
     let effective_table_config = match target_schema {
         Some(schema) => {
             validate_schema_change_supported(&effective_table_config)?;
-            let evolved = evolve_to_target_schema(&effective_table_config, &schema)?;
+            let evolved = evolve_to_target_schema(
+                &effective_table_config,
+                &schema,
+                clustering_columns.as_deref(),
+            )?;
             has_target_schema_changes = is_alter
                 || !schemas_identical(
                     &read_snapshot.table_configuration().logical_schema(),

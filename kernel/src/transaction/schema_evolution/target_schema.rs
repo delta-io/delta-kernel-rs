@@ -22,13 +22,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::build_evolved_table_config;
+use crate::expressions::ColumnName;
 use crate::schema::diff::{FieldChangeKind, SchemaDiff, UnmatchedField, UpdatedField};
 use crate::schema::validation::validate_schema;
 use crate::schema::{ColumnMetadataKey, EXISTS_DEFAULT, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
-    validate_column_mapping_id,
+    physical_to_logical_column_name_and_type, validate_column_mapping_id,
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
@@ -51,12 +52,15 @@ const REJECTED_ON_ADD: &[ColumnMetadataKey] = &[
 ];
 
 /// Changes the schema of `table_config` to `target` and returns the new table configuration.
+/// `physical_clustering_columns` are the physical paths of the clustering columns, if the table
+/// has any.
 pub(crate) fn evolve_to_target_schema(
     table_config: &TableConfiguration,
     target: &StructType,
+    physical_clustering_columns: Option<&[ColumnName]>,
 ) -> Result<TableConfiguration> {
     let current_schema = table_config.logical_schema_ref();
-    let context = EvolutionContext::try_new(table_config)?;
+    let context = EvolutionContext::try_new(table_config, physical_clustering_columns)?;
     let (evolved_schema, new_max_column_id) = evolve_schema(current_schema, target, &context)?;
     let evolved = build_evolved_table_config(table_config, evolved_schema, new_max_column_id)?;
     evolved.ensure_operation_supported(Operation::Write)?;
@@ -70,6 +74,12 @@ struct EvolutionContext<'a> {
     /// The value of `delta.columnMapping.maxColumnId`.
     stored_max_column_id: i64,
     /// The larger of `stored_max_column_id` and the largest ID in the current schema.
+    /// Lowercase names of the partition columns.
+    partition_columns: HashSet<String>,
+    /// Logical paths of the clustering columns in the current schema.
+    clustering_columns: Vec<ColumnName>,
+    stats_columns: &'a [ColumnName],
+    has_check_constraints: bool,
     current_max_column_id: i64,
     /// The physical names that an added field cannot use: all physical names in the current
     /// schema, at all levels, and the materialized row tracking column names.
@@ -77,7 +87,10 @@ struct EvolutionContext<'a> {
 }
 
 impl<'a> EvolutionContext<'a> {
-    fn try_new(table_config: &'a TableConfiguration) -> Result<Self> {
+    fn try_new(
+        table_config: &'a TableConfiguration,
+        physical_clustering_columns: Option<&[ColumnName]>,
+    ) -> Result<Self> {
         let current_schema = table_config.logical_schema_ref();
         let column_mapping_mode = table_config.column_mapping_mode();
         require!(
@@ -103,6 +116,18 @@ impl<'a> EvolutionContext<'a> {
         // the schema. Use the larger value.
         let current_max_column_id =
             stored_max_column_id.max(find_max_column_id_in_schema(current_schema).unwrap_or(0));
+        let clustering_columns = physical_clustering_columns
+            .unwrap_or_default()
+            .iter()
+            .map(|physical| {
+                physical_to_logical_column_name_and_type(
+                    current_schema,
+                    physical,
+                    column_mapping_mode,
+                )
+                .map(|(logical, _)| logical)
+            })
+            .collect::<KernelResult<_>>()?;
         let mut current_physical_names = HashSet::new();
         try_for_each_schema_field(current_schema, &mut |field| {
             current_physical_names.insert(field.physical_name(column_mapping_mode));
@@ -123,9 +148,43 @@ impl<'a> EvolutionContext<'a> {
             change_data_feed_enabled: table_config
                 .is_feature_enabled(&TableFeature::ChangeDataFeed),
             stored_max_column_id,
+            partition_columns: table_config
+                .logical_partition_columns()
+                .iter()
+                .map(|name| name.to_lowercase())
+                .collect(),
+            clustering_columns,
+            stats_columns: table_config
+                .table_properties()
+                .data_skipping_stats_columns
+                .as_deref()
+                .unwrap_or_default(),
+            has_check_constraints: table_config.has_check_constraints(),
             current_max_column_id,
             current_physical_names,
         })
+    }
+
+    fn is_partition_column(&self, path: &ColumnName) -> bool {
+        match path.path() {
+            [name] => self.partition_columns.contains(&name.to_lowercase()),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `path` is a clustering column or contains one.
+    fn contains_clustering_column(&self, path: &ColumnName) -> bool {
+        self.clustering_columns
+            .iter()
+            .any(|column| is_prefix_ignoring_case(path, column))
+    }
+
+    /// Returns `true` if `path` is in `delta.dataSkippingStatsColumns` or contains a column that
+    /// is in it.
+    fn contains_stats_column(&self, path: &ColumnName) -> bool {
+        self.stats_columns
+            .iter()
+            .any(|column| is_prefix_ignoring_case(path, column))
     }
 }
 
@@ -179,13 +238,10 @@ fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Ke
     added.sort_by(|a, b| a.path.cmp(&b.path));
 
     for update in updated {
-        validate_updated_field(update)?;
+        validate_updated_field(context, update)?;
     }
-    if let Some(removed) = removed.first() {
-        return Err(KernelError::unsupported(format!(
-            "Cannot drop column '{}': dropping columns is not supported",
-            removed.path
-        )));
+    for removed in removed {
+        validate_removed_field(context, removed)?;
     }
     for added in added {
         validate_added_field(context, added)?;
@@ -256,7 +312,42 @@ fn validate_added_field_annotations(
     Ok(())
 }
 
-fn validate_updated_field(update: &UpdatedField) -> KernelResult<()> {
+fn validate_removed_field(
+    context: &EvolutionContext<'_>,
+    removed: &UnmatchedField,
+) -> KernelResult<()> {
+    let path = &removed.path;
+    require!(
+        !context.is_partition_column(path),
+        KernelError::schema(format!("Cannot drop partition column '{path}'"))
+    );
+    require!(
+        !context.contains_clustering_column(path),
+        KernelError::schema(format!(
+            "Cannot drop column '{path}': it is or contains a clustering column"
+        ))
+    );
+    require!(
+        !context.contains_stats_column(path),
+        KernelError::schema(format!(
+            "Cannot drop column '{path}': it is or contains a column named by \
+             delta.dataSkippingStatsColumns"
+        ))
+    );
+    require!(
+        !context.has_check_constraints,
+        KernelError::unsupported(format!(
+            "Cannot drop column '{path}': dropping columns is not supported on tables with \
+             CHECK constraints"
+        ))
+    );
+    Ok(())
+}
+
+fn validate_updated_field(
+    context: &EvolutionContext<'_>,
+    update: &UpdatedField,
+) -> KernelResult<()> {
     let path = &update.path;
     for change in &update.changes {
         match change {
@@ -265,12 +356,7 @@ fn validate_updated_field(update: &UpdatedField) -> KernelResult<()> {
                     "Cannot move column '{path}' to a different parent field"
                 )));
             }
-            FieldChangeKind::Renamed => {
-                return Err(KernelError::unsupported(format!(
-                    "Cannot rename column '{path}' to '{}': renaming columns is not supported",
-                    update.after.name()
-                )));
-            }
+            FieldChangeKind::Renamed => validate_rename(context, update)?,
             FieldChangeKind::NullabilityTightened => {
                 return Err(KernelError::schema(format!(
                     "Cannot change column '{path}' from nullable to non-nullable"
@@ -294,6 +380,49 @@ fn validate_updated_field(update: &UpdatedField) -> KernelResult<()> {
             | FieldChangeKind::ContainerNullabilityLoosened => {}
         }
     }
+    Ok(())
+}
+
+fn validate_rename(context: &EvolutionContext<'_>, update: &UpdatedField) -> KernelResult<()> {
+    let before = update.before.name();
+    let after = update.after.name();
+    // `update.path` has the new name. Table properties use the current name.
+    let before_path = match update.path.parent() {
+        Some(parent) => parent.join(&ColumnName::new([before])),
+        None => ColumnName::new([before]),
+    };
+    require!(
+        !context.is_partition_column(&before_path),
+        KernelError::schema(format!(
+            "Cannot rename partition column '{before_path}' to '{after}'"
+        ))
+    );
+    require!(
+        !context.contains_stats_column(&before_path),
+        KernelError::schema(format!(
+            "Cannot rename column '{before_path}' to '{after}': it is or contains a column named \
+             by delta.dataSkippingStatsColumns"
+        ))
+    );
+    require!(
+        !context.has_check_constraints,
+        KernelError::unsupported(format!(
+            "Cannot rename column '{before_path}' to '{after}': renaming columns is not \
+             supported on tables with CHECK constraints"
+        ))
+    );
+    // The collation paths start with the field name, and the metadata of the field cannot
+    // change, so a rename would leave the paths stale.
+    require!(
+        update
+            .before
+            .get_config_value(&ColumnMetadataKey::Collations)
+            .is_none(),
+        KernelError::unsupported(format!(
+            "Cannot rename column '{before_path}' to '{after}': renaming columns with collations \
+             is not supported"
+        ))
+    );
     Ok(())
 }
 
@@ -369,8 +498,21 @@ impl<'a, F: FnMut(&'a StructField) -> KernelResult<()>> SchemaTransform<'a> for 
     }
 }
 
+/// Returns `true` if `prefix` is equal to `path` or is an ancestor of `path`. The comparison
+/// ignores case.
+fn is_prefix_ignoring_case(prefix: &ColumnName, path: &ColumnName) -> bool {
+    prefix.path().len() <= path.path().len()
+        && prefix
+            .path()
+            .iter()
+            .zip(path.path())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::schema::{DataType, MetadataValue};
 
@@ -387,6 +529,110 @@ mod tests {
                 ),
             ])
             .add_metadata(annotations.iter().copied())
+    }
+
+    fn evolution_context(
+        stats_columns: &[ColumnName],
+        has_check_constraints: bool,
+    ) -> EvolutionContext<'_> {
+        EvolutionContext {
+            column_mapping_mode: ColumnMappingMode::Name,
+            change_data_feed_enabled: false,
+            stored_max_column_id: 1,
+            partition_columns: HashSet::new(),
+            clustering_columns: Vec::new(),
+            stats_columns,
+            has_check_constraints,
+            current_max_column_id: 1,
+            current_physical_names: HashSet::new(),
+        }
+    }
+
+    #[rstest]
+    #[case::stats_column(true, false, "delta.dataSkippingStatsColumns")]
+    #[case::check_constraints(false, true, "CHECK constraints")]
+    fn dropping_a_protected_column_is_rejected(
+        #[case] in_stats_columns: bool,
+        #[case] has_check_constraints: bool,
+        #[case] error_contains: &str,
+    ) {
+        // GIVEN a table that names column `c` in its stats columns, or has CHECK constraints
+        let stats_columns = if in_stats_columns {
+            vec![ColumnName::new(["c"])]
+        } else {
+            Vec::new()
+        };
+        let context = evolution_context(&stats_columns, has_check_constraints);
+        let removed = UnmatchedField {
+            field: field_with_id(1, &[]),
+            path: ColumnName::new(["c"]),
+        };
+
+        // WHEN the column is dropped
+        let result = validate_removed_field(&context, &removed);
+
+        // THEN the drop is rejected
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(error_contains), "{error}");
+    }
+
+    #[rstest]
+    #[case::stats_column(true, false, "delta.dataSkippingStatsColumns")]
+    #[case::check_constraints(false, true, "CHECK constraints")]
+    fn renaming_a_protected_column_is_rejected(
+        #[case] in_stats_columns: bool,
+        #[case] has_check_constraints: bool,
+        #[case] error_contains: &str,
+    ) {
+        // GIVEN a table that names column `c` in its stats columns, or has CHECK constraints
+        let stats_columns = if in_stats_columns {
+            vec![ColumnName::new(["c"])]
+        } else {
+            Vec::new()
+        };
+        let context = evolution_context(&stats_columns, has_check_constraints);
+        let update = UpdatedField {
+            before: field_with_id(1, &[]),
+            after: field_with_id(1, &[]).with_name("d"),
+            path: ColumnName::new(["d"]),
+            changes: vec![FieldChangeKind::Renamed],
+        };
+
+        // WHEN the column is renamed
+        let result = validate_rename(&context, &update);
+
+        // THEN the rename is rejected
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(error_contains), "{error}");
+    }
+
+    #[test]
+    fn renaming_a_column_with_collations_is_rejected() {
+        // GIVEN: a column with collations
+        let context = evolution_context(&[], false);
+        let collated = field_with_id(1, &[]).add_metadata([(
+            ColumnMetadataKey::Collations.as_ref(),
+            MetadataValue::Other(serde_json::json!({ "c": "ICU.sv" })),
+        )]);
+        let update = UpdatedField {
+            before: collated.clone(),
+            after: collated.with_name("d"),
+            path: ColumnName::new(["d"]),
+            changes: vec![FieldChangeKind::Renamed],
+        };
+
+        // WHEN: the column is renamed
+        let result = validate_rename(&context, &update);
+
+        // THEN: the rename is rejected
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(m) if m.contains("collations")
+            ),
+            "{error}"
+        );
     }
 
     #[test]
