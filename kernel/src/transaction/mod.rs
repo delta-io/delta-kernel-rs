@@ -3814,12 +3814,13 @@ mod tests {
     #[case::commit("00000000000000000042.json", Some(42))]
     #[case::invalid_path("invalid.json", None)]
     #[case::checkpoint("00000000000000000042.checkpoint.parquet", None)]
-    fn commits_without_file_stats_use_committer_metadata(
+    fn writes_without_file_stats_use_committer_metadata(
         #[case] filename: &str,
         #[case] expected_version: Option<Version>,
     ) -> Result<()> {
         // GIVEN: A committer returns metadata without file statistics for a post-commit snapshot.
-        let (_engine, txn, _tempdir) = create_existing_table_txn()?;
+        let (engine, txn, _tempdir) = create_existing_table_txn()?;
+        let actions = txn.prepare_nonfile_actions(engine.as_ref())?;
         let file_meta = FileMeta {
             location: txn
                 .effective_table_config
@@ -3831,20 +3832,28 @@ mod tests {
         };
 
         // WHEN: Commit metadata is translated without constructing a snapshot.
-        let result = txn.into_post_commit_snapshot(
-            file_meta,
-            None,
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            None,
+        let result = txn.translate_commit_result(
+            Ok(CommitResponse::Committed { file_meta }),
+            PostCommitInputs {
+                commit_version: actions.commit_version,
+                commit_info: actions.kernel_commit_info,
+                dm_changes: Vec::new(),
+                num_dv_updates: 0,
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                checkpoint_action: None,
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+            |_| Ok(None),
         );
 
         // THEN: Valid commit paths determine the version; invalid or non-commit paths fail.
         if let Some(expected_version) = expected_version {
-            let (version, snapshot) = result?;
-            assert_eq!(version, expected_version);
-            assert!(snapshot.is_none());
+            let receipt = result?.unwrap_committed();
+            assert_eq!(receipt.commit_version(), expected_version);
+            assert!(receipt.post_commit_snapshot().is_none());
         } else {
-            assert!(result.is_err());
+            assert_result_error_with_message(result, filename);
         }
         Ok(())
     }
