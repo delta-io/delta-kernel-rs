@@ -45,6 +45,10 @@ For a rewrite that preserves logical data, select the data operation, such as
 > The supported operations are adding columns and making columns nullable. Other schema operations
 > (drop column, rename, type changes) are not yet available through the
 > transaction builder.
+>
+> On a column mapping table, you can instead give the complete target schema to
+> `with_schema`. It cannot be combined with `add_column` or other incremental schema changes. See
+> its rustdoc for the changes that it accepts.
 
 ## Adding a column
 

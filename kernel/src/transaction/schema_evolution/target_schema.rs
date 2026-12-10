@@ -206,11 +206,7 @@ fn validate_added_field_annotations(
              already used by the table schema"
         ))
     );
-    if let Some(key) = field
-        .metadata()
-        .keys()
-        .find(|key| is_rejected_on_add(key.as_str()))
-    {
+    if let Some(key) = rejected_on_add_keys().find(|key| field.metadata().contains_key(*key)) {
         return Err(KernelError::schema(format!(
             "Cannot add column '{name}' under '{path}': metadata annotation '{key}' is not \
              supported on added columns"
@@ -287,11 +283,12 @@ fn validate_unchanged_metadata(current: &StructType, target: &StructType) -> Ker
 // === Helpers ===
 
 /// Returns `true` if an added field cannot have the annotation `key`.
-fn is_rejected_on_add(key: &str) -> bool {
-    key == EXISTS_DEFAULT
-        || REJECTED_ON_ADD
-            .iter()
-            .any(|rejected| rejected.as_ref() == key)
+/// Returns the keys of the annotations that an added field cannot have, in a fixed order.
+fn rejected_on_add_keys() -> impl Iterator<Item = &'static str> {
+    REJECTED_ON_ADD
+        .iter()
+        .map(|key| key.as_ref())
+        .chain([EXISTS_DEFAULT])
 }
 
 /// Returns the column mapping ID of `field`. [`SchemaDiff::new`] makes sure that each field has

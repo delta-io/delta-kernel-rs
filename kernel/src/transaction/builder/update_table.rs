@@ -168,6 +168,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Drops and renames are rejected. A field that stays must have the same metadata as in the
     /// current schema, for example the same comment, default value, and `delta.typeChanges`.
     ///
+    /// Tables that reject schema changes, such as tables with `icebergCompatV2`, enabled column
+    /// defaults, or generated columns, also reject `with_schema`, even with the current schema.
+    ///
     /// A second call replaces the first target. This method cannot be combined with incremental
     /// schema changes such as [`add_column`](Self::add_column). [`build`](Self::build) validates
     /// the target, so for a data operation [`Transaction::write_state`] uses the new schema.
