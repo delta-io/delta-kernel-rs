@@ -1336,7 +1336,7 @@ async fn with_schema_rejects_non_nullable_additions(
 #[case::add_with_default(add_with_default, "CURRENT_DEFAULT")]
 #[case::add_with_exists_default(add_with_exists_default, "EXISTS_DEFAULT")]
 #[case::add_with_only_id(add_with_only_id, "both a column mapping ID and a physical name")]
-#[case::add_with_empty_physical_name(add_with_empty_physical_name, "physical")]
+#[case::add_with_empty_physical_name(add_with_empty_physical_name, "has an empty")]
 #[case::add_with_only_physical_name(
     add_with_only_physical_name,
     "both a column mapping ID and a physical name"
