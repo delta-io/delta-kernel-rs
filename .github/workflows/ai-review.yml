@@ -3,7 +3,7 @@
 #
 # Setup as repository secrets:
 #   LLM_API_KEY       Bearer token for the LLM gateway.
-#   GATEWAY_BASE_URL  Gateway base URL, e.g. https://<host>/serving-endpoints
+#   GATEWAY_BASE_URL  Workspace URL ending in /ai-gateway or /serving-endpoints.
 # Required repository variables:
 #   GATEWAY_HOST      Bare hostname of GATEWAY_BASE_URL, for the egress allowlist.
 #   MODEL                    Default Claude model.
@@ -802,6 +802,8 @@ jobs:
           python3 -c "
           import json, os, pathlib
           gw = os.environ['GATEWAY_BASE_URL'].rstrip('/')
+          anthropic_url = gw + '/anthropic'
+          openai_url = gw + '/openai/v1' if gw.endswith('/ai-gateway') else gw
           model = os.environ['MODEL']
           claude_maintainer_model = os.environ['CLAUDE_MAINTAINER_MODEL']
           codex_maintainer_model = os.environ['CODEX_MAINTAINER_MODEL']
@@ -812,7 +814,7 @@ jobs:
                       'kind': 'gateway',
                       'default': ['anthropic', 'openai'],
                       'anthropic': {
-                          'base_url': gw + '/anthropic',
+                          'base_url': anthropic_url,
                           'api_key_ref': 'env:LLM_API_KEY',
                           'models': {
                               'default': model,
@@ -820,7 +822,7 @@ jobs:
                           },
                       },
                       'openai': {
-                          'base_url': gw,
+                          'base_url': openai_url,
                           'api_key_ref': 'env:LLM_API_KEY',
                           'wire_api': 'responses',
                           'models': {
@@ -831,6 +833,9 @@ jobs:
                   }
               }
           }
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print(f'ANTHROPIC_BASE_URL={anthropic_url}', file=env)
+              print(f'OPENAI_BASE_URL={openai_url}', file=env)
           pathlib.Path.home().joinpath('.omnigent', 'config.yaml').write_text(json.dumps(cfg, indent=2))
           "
 
@@ -1151,7 +1156,6 @@ jobs:
         id: run_review
         env:
           DELTA_SOURCE_ROOT: ${{ github.workspace }}/.delta-oss
-          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           MODEL: ${{ vars.MODEL }}
           PR_SOURCE_ROOT: ${{ github.workspace }}/pr
@@ -1162,13 +1166,11 @@ jobs:
           model="$MODEL"
 
           export ANTHROPIC_AUTH_TOKEN="$LLM_API_KEY"
-          export ANTHROPIC_BASE_URL="${GATEWAY_BASE_URL%/}/anthropic"
           export ANTHROPIC_MODEL="$model"
           export ANTHROPIC_DEFAULT_MODEL="$model"
           export ANTHROPIC_DEFAULT_OPUS_MODEL="$model"
           export ANTHROPIC_DEFAULT_SONNET_MODEL="$model"
           export OPENAI_API_KEY="$LLM_API_KEY"
-          export OPENAI_BASE_URL="${GATEWAY_BASE_URL%/}"
 
           set +e
           # Load the task in-process to avoid the OS command-line argument size limit.

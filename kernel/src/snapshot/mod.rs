@@ -37,6 +37,8 @@ use crate::checkpoint::{
     SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
+#[cfg(feature = "declarative-cdf-in-dev")]
+use crate::commit_range::TableState;
 use crate::committer::{Committer, PublishMetadata};
 use crate::crc::{
     Crc, CrcDelta, DomainMetadataState, FileSizeHistogram, FileStats, SetTransactionState,
@@ -48,7 +50,7 @@ use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::log_segment::LastManifestCommitResolution;
+use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
 use crate::log_segment::{
     DomainMetadataMap, LogSegment, PmResolution, scan_domain_metadata_actions,
 };
@@ -64,7 +66,7 @@ use crate::metrics::{
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{Operation as PlanOperation, PlanBuilder, file_meta_from_batches};
+use crate::plans::{PlanBuilder, PlanExecutorExt};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::ScanBuilder;
 #[cfg(feature = "declarative-plans")]
@@ -314,11 +316,21 @@ impl Snapshot {
                 || log_segment.has_complete_original_commits(),
             KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
         );
-        Ok(SnapshotCrc::try_new(
+        let validated = SnapshotCrc::try_new(
             crc,
             table_configuration.version(),
             log_segment.checkpoint_version,
-        )?)
+        )?;
+        // CRC replay cannot see file changes that a commit records only in the adaptive metadata
+        // tree, so a load-only table never keeps a CRC.
+        if table_configuration.ensure_no_load_only_features().is_err() {
+            return Ok(SnapshotCrc::try_new(
+                None,
+                table_configuration.version(),
+                log_segment.checkpoint_version,
+            )?);
+        }
+        Ok(validated)
     }
 
     /// `captured_checkpoint_action` is the latest checkpoint action when the build already has it
@@ -499,7 +511,7 @@ impl Snapshot {
                 self.table_root(),
                 schema.clone(),
                 schema,
-                None,
+                CheckpointReadOptions::default(),
                 None,
             )?;
             return Ok(result.actions);
@@ -519,6 +531,11 @@ impl Snapshot {
         incremental_replay: IncrementalReplay,
         built_as_latest: bool,
     ) -> Result<Self> {
+        let first_without_base = log_segment.first_commit_without_replay_base();
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        if first_without_base.is_some() {
+            return Err(KernelError::MissingVersion(0).into());
+        }
         let PreparedSnapshot {
             table_configuration,
             crc,
@@ -535,7 +552,7 @@ impl Snapshot {
             built_as_latest,
         )?;
 
-        Ok(Self::new_with_validated_crc(
+        let snapshot = Self::new_with_validated_crc(
             log_segment,
             table_configuration,
             crc,
@@ -545,7 +562,20 @@ impl Snapshot {
             captured_checkpoint_action,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit,
-        ))
+        );
+        // A manifest commit can contain the checkpoint even when there is no checkpoint file.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(first) = first_without_base
+            && !snapshot
+                .latest_checkpoint_action(engine)?
+                .is_some_and(|action| {
+                    Version::try_from(action.version())
+                        .is_ok_and(|v| (first - 1..=snapshot.version()).contains(&v))
+                })
+        {
+            return Err(KernelError::MissingVersion(0).into());
+        }
+        Ok(snapshot)
     }
 
     #[instrument(name = "try_new_from_log_segment", skip_all, fields(path = %location, enable_call_frame, version = log_segment.end_version, operation_id = %metric_context.operation_id, correlation_id = metric_context.correlation_id.as_deref().unwrap_or(""), incremental_replay = ?incremental_replay, built_as_latest = built_as_latest))]
@@ -639,6 +669,9 @@ impl Snapshot {
         };
         let (metadata, protocol) = match (metadata, protocol) {
             (Some(metadata), Some(protocol)) => (metadata, protocol),
+            _ if log_segment.first_commit_without_replay_base().is_some() => {
+                return fail(KernelError::MissingVersion(0));
+            }
             (None, Some(_)) => return fail(KernelError::MissingMetadata),
             (Some(_), None) => return fail(KernelError::MissingProtocol),
             (None, None) => return fail(KernelError::MissingMetadataAndProtocol),
@@ -975,6 +1008,14 @@ impl Snapshot {
         self.table_configuration().generated_columns()
     }
 
+    /// The state of this snapshot's table as of the snapshot's version, which
+    /// [`CommitRange::commit_summaries`](crate::commit_range::CommitRange::commit_summaries)
+    /// takes as the state before a range.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub fn table_state(&self) -> TableState {
+        TableState::new(self.version(), Arc::new(self.table_configuration().clone()))
+    }
+
     /// Returns the protocol-derived table properties as a map of key-value pairs.
     ///
     /// This includes:
@@ -1042,7 +1083,7 @@ impl Snapshot {
         name = SET_TRANSACTION_LOADED_SPAN,
         skip_all,
         err,
-        fields(report, from_cache, found)
+        fields(report, operation_id = %MetricId::new(), from_cache, found)
     )]
     fn get_app_id_version(
         &self,
@@ -1401,7 +1442,8 @@ impl Snapshot {
 
     /// Returns file-level statistics, or `None` if this snapshot has no CRC at its version (none
     /// resolved, or the resolved CRC is stale), or its CRC does not have `Complete` file stats.
-    /// Performs no I/O.
+    /// Also returns `None` for adaptive metadata and Iceberg-native V4 tables, whose CRC can miss
+    /// file changes. Performs no I/O.
     pub fn get_file_stats_if_present(&self) -> Option<FileStats> {
         self.crc_at_version()
             .and_then(|crc| crc.file_stats().cloned())
@@ -1683,6 +1725,7 @@ impl Snapshot {
         start_version: Version,
         end_version: Version,
     ) -> KernelResult<LogCompactionWriter> {
+        self.table_configuration().ensure_no_load_only_features()?;
         LogCompactionWriter::try_new(self, start_version, end_version)
     }
 
@@ -1730,11 +1773,10 @@ impl Snapshot {
             })?;
         let path =
             ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
-        let plan = PlanBuilder::write_json([actions], path.location, false, false)?.build()?;
-        match executor
-            .execute_op(PlanOperation::QueryPlan(plan))
-            .and_then(|result| file_meta_from_batches(result.into_data()?))
-        {
+        let plan = PlanBuilder::write_json([actions], path.location, false, false)?
+            .project_file_meta()?
+            .build()?;
+        match executor.execute_plan_into::<FileMeta>(plan) {
             Ok(file_meta) => Ok(file_meta),
             Err(error) => match error.without_backtrace() {
                 KernelError::FileNotFound(path) => {
@@ -1785,7 +1827,7 @@ impl Snapshot {
     ///   read from the commit file.
     /// - I/O errors from the engine's storage handler if the write fails.
     #[instrument(parent = &self.span, name = CHECKSUM_WRITE_SPAN, skip_all, err,
-        fields(report, outcome, resolution_mode, bytes_written))]
+        fields(report, operation_id = %MetricId::new(), outcome, resolution_mode, bytes_written))]
     pub fn write_checksum(
         self: &SnapshotRef,
         engine: &dyn Engine,
@@ -2204,6 +2246,7 @@ impl Snapshot {
         committer: &dyn Committer,
     ) -> Result<SnapshotRef> {
         // TODO(#3929): Emit metrics for commits submitted, metadata lookups, duration, and outcome.
+        self.table_configuration().ensure_no_load_only_features()?;
         let unpublished_catalog_commits = self.log_segment().get_unpublished_catalog_commits()?;
 
         let max_published_version = if unpublished_catalog_commits.is_empty() {
@@ -2297,7 +2340,7 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
     use crate::committer::{CommitMetadata, CommitResponse, FileSystemCommitter};
-    use crate::engine::PanicEngine;
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -2525,7 +2568,8 @@ mod tests {
         assert_eq!(source.log_segment(), &original_segment);
 
         // Publishing the returned snapshot again must neither copy files nor create a new snapshot.
-        let repeated = published.publish(&PanicEngine, &committer).unwrap();
+        let counting = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+        let repeated = published.publish(&counting, &committer).unwrap();
         assert!(Arc::ptr_eq(&published, &repeated));
         assert_eq!(*committer.calls.borrow(), expected_calls);
     }
@@ -2558,16 +2602,15 @@ mod tests {
             .unwrap(),
         );
         let original_segment = source.log_segment().clone();
+        let engine = CountingEngine::new(Arc::new(engine));
 
         // WHEN: publish with nothing left in ascending_commit_files to copy.
-        let publish_engine: &dyn Engine = if published_through == Some(2) {
-            &engine
-        } else {
-            &PanicEngine
-        };
         let result = source
-            .publish(publish_engine, &FileSystemCommitter::new())
+            .publish(&engine, &FileSystemCommitter::new())
             .unwrap();
+        if published_through != Some(2) {
+            engine.assert_no_io();
+        }
 
         // THEN: replace latest_commit_file only if version 2 is known to be published.
         assert!(
@@ -2602,7 +2645,7 @@ mod tests {
     fn test_publish_retry_after_committer_failure() {
         // GIVEN: commit 1 is published, and the committer fails its first attempt to publish 2.
         let source = snapshot_with_staged_commits(Some(1), Some(0), true);
-        let engine = engine_with_published_commits();
+        let engine = CountingEngine::new(Arc::new(engine_with_published_commits()));
         let original_segment = source.log_segment().clone();
         let committer = RecordingPublishCommitter {
             fail_once: Cell::new(true),
@@ -2610,11 +2653,12 @@ mod tests {
         };
 
         // WHEN: publication fails.
-        let result = source.publish(&PanicEngine, &committer);
+        let result = source.publish(&engine, &committer);
 
         // THEN: report the failure and leave the input snapshot unchanged.
         assert_result_error_with_message(result, "injected publication failure");
         assert_eq!(source.log_segment(), &original_segment);
+        engine.assert_no_io();
 
         // WHEN: retry publication from the same input snapshot.
         let result = source.publish(&engine, &committer).unwrap();
@@ -2694,9 +2738,10 @@ mod tests {
         } else {
             &filesystem
         };
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: attempt to publish the snapshot.
-        let result = source.publish(&PanicEngine, committer);
+        let result = source.publish(&engine, committer);
 
         // THEN: reject the unsupported table or committer before copying any files.
         assert_result_error_with_message(result, error);
@@ -2723,9 +2768,10 @@ mod tests {
             files.pop();
         }
         let committer = RecordingPublishCommitter::default();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: attempt to publish with a missing version or missing final commit.
-        let result = source.publish(&PanicEngine, &committer);
+        let result = source.publish(&engine, &committer);
 
         // THEN: reject the incomplete commit list before calling the committer.
         assert_result_error_with_message(result, error);
@@ -2747,10 +2793,11 @@ mod tests {
             .new_as_published(&engine, Some(2))
             .unwrap()
             .unwrap();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: call publish without any catalog commits to copy.
         let result = source
-            .publish(&PanicEngine, &FileSystemCommitter::new())
+            .publish(&engine, &FileSystemCommitter::new())
             .unwrap();
 
         // THEN: return the original snapshot.

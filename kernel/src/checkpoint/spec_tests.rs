@@ -9,7 +9,7 @@ use rstest::rstest;
 
 use crate::arrow::array::StringArray;
 use crate::checkpoint::SelectedCheckpointType::{self, V1, V2};
-use crate::engine::PanicEngine;
+use crate::engine::CountingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::json::SyncJsonHandler;
@@ -253,9 +253,10 @@ fn valid_checkpoint_is_classified_by_its_contents(
         .unwrap()
         .unwrap();
     // Then it is classified by its contents, and scans still see every file.
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     assert_eq!(info.checkpoint_type(), expected);
     assert_eq!(
-        snapshot.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        snapshot.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(expected)
     );
     assert_eq!(scanned_files(&snapshot, &engine), 2);
@@ -292,9 +293,10 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
         .get_checkpoint_info(&engine)
         .unwrap()
         .unwrap();
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     assert_eq!(info.checkpoint_type(), discovered);
     assert_eq!(
-        snapshot.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        snapshot.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(discovered)
     );
     assert_eq!(scanned_files(&snapshot, &engine), 2);
@@ -302,7 +304,7 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
 
 #[rstest]
 #[case::metadata_version_mismatch(Contents::MetadataVersionMismatch, "version mismatch")]
-#[case::duplicate_metadata(Contents::DuplicateMetadata, "Duplicate checkpointMetadata")]
+#[case::duplicate_metadata(Contents::DuplicateMetadata, "at most one row")]
 fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     #[case] contents: Contents,
     #[case] message: &str,
@@ -315,33 +317,24 @@ fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     // Then discovery reports the error, and the snapshot caches nothing.
     assert!(
         matches!(error.without_backtrace(), KernelError::InvalidCheckpoint(m) if m.contains(message)),
-        "expected {message:?} in {error}"
+        "{error}"
     );
     assert!(snapshot.cached_checkpoint_info().is_none());
 }
 
-// TODO(#4048): Kernel trusts a stale `_last_checkpoint` schema for a replaced classic-named
-// checkpoint, so it hides the sidecars and reports V1. Remove the `ignore` once that is fixed.
 #[rstest]
-#[case::classic_v2_sidecars(Naming::Classic, Contents::V2Sidecars, V2, 2)]
-#[case::classic_v2_inline(Naming::Classic, Contents::V2Inline, V2, 2)]
-#[ignore = "TODO(#4048): stale `_last_checkpoint` schema hides a replaced checkpoint's sidecars"]
-fn stale_last_checkpoint_schema_is_ignored(
-    #[case] naming: Naming,
-    #[case] contents: Contents,
-    #[case] expected: SelectedCheckpointType,
-    #[case] files: usize,
-) {
-    // Given a `_last_checkpoint` schema that omits checkpointMetadata and sidecar, as an earlier
-    // V1 file with the same name would have had.
-    let v2_feature = naming != Naming::MultiPart;
-    let store = write_table(v2_feature, naming, contents, true);
+#[case::sidecars(Contents::V2Sidecars)]
+#[case::inline(Contents::V2Inline)]
+fn classic_v2_checkpoint_with_stale_v1_schema_scans_all_files(#[case] contents: Contents) {
+    // GIVEN: Two live files and a V1 hint for the same version and filename as the V2 checkpoint.
+    let store = write_table(true, Naming::Classic, contents, true);
     let (engine, snapshot) = load(&store);
-    // When the type is looked up and the table is scanned.
+    // WHEN: An ordinary scan runs before checkpoint type discovery.
+    let files = scanned_files(&snapshot, &engine);
     let checkpoint_type = snapshot.reader().get_checkpoint_type(&engine).unwrap();
-    // Then the checkpoint's own contents decide, and no sidecar files are skipped.
-    assert_eq!(checkpoint_type, Some(expected));
-    assert_eq!(scanned_files(&snapshot, &engine), files);
+    // THEN: Replay finds both files and discovery recognizes the V2 layout.
+    assert_eq!(files, 2);
+    assert_eq!(checkpoint_type, Some(V2));
 }
 
 #[test]
@@ -353,14 +346,15 @@ fn snapshot_hint_type_is_used_until_the_checkpoint_is_read() {
         .to_snapshot_hint()
         .unwrap()
         .with_checkpoint_type(Some(V1));
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     let hinted = Snapshot::builder_for(ROOT)
         .with_snapshot_hint(hint)
-        .build(&PanicEngine)
+        .build(&no_io)
         .unwrap();
     // When the type is looked up before anything reads the checkpoint, the snapshot hint's
     // type is reported without I/O.
     assert_eq!(
-        hinted.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        hinted.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(V1)
     );
     // When discovery reads the checkpoint, its contents win without an error.
@@ -371,7 +365,7 @@ fn snapshot_hint_type_is_used_until_the_checkpoint_is_read() {
         .unwrap();
     assert_eq!(info.checkpoint_type(), V2);
     assert_eq!(
-        hinted.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        hinted.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(V2)
     );
 }
@@ -395,13 +389,14 @@ fn snapshot_hint_type_is_ignored_when_naming_or_protocol_decide(
         .unwrap()
         .with_checkpoint_type(Some(hinted_type));
     // When the snapshot is built from it.
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     let hinted = Snapshot::builder_for(ROOT)
         .with_snapshot_hint(hint)
-        .build(&PanicEngine)
+        .build(&no_io)
         .unwrap();
     // Then naming and protocol decide, without I/O or an error.
     assert_eq!(
-        hinted.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        hinted.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(expected)
     );
 }

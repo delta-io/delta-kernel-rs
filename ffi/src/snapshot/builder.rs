@@ -540,17 +540,17 @@ mod tests {
                 MetricEvent::SnapshotBuildSuccess(event) => {
                     completions += 1;
                     assert!(!fail);
-                    event.correlation_id
+                    event.ctx.correlation_id
                 }
                 MetricEvent::SnapshotBuildFailure(event) => {
                     completions += 1;
                     assert!(fail);
-                    event.correlation_id
+                    event.ctx.correlation_id
                 }
-                MetricEvent::LogSegmentLoadSuccess(event) => event.correlation_id,
-                MetricEvent::LogSegmentLoadFailure(event) => event.correlation_id,
-                MetricEvent::ProtocolMetadataLoadSuccess(event) => event.correlation_id,
-                MetricEvent::ProtocolMetadataLoadFailure(event) => event.correlation_id,
+                MetricEvent::LogSegmentLoadSuccess(event) => event.ctx.correlation_id,
+                MetricEvent::LogSegmentLoadFailure(event) => event.ctx.correlation_id,
+                MetricEvent::ProtocolMetadataLoadSuccess(event) => event.ctx.correlation_id,
+                MetricEvent::ProtocolMetadataLoadFailure(event) => event.ctx.correlation_id,
                 _ => continue,
             };
             assert_eq!(correlation_id.as_deref(), Some("snapshot-request"));
