@@ -83,14 +83,12 @@ pub struct DeclarativeCheckpointWriteReport {
     pub duration_ns: u64,
     pub planning_duration_ns: u64,
     pub execution_duration_ns: u64,
-    pub validation_duration_ns: u64,
     pub num_plan_nodes: u64,
     /// Selected input bytes, not measured reads.
     pub total_json_bytes: u64,
     pub total_parquet_bytes: u64,
     pub commit_start_version: OptionalValue<u64>,
     pub commit_end_version: OptionalValue<u64>,
-    pub commit_total_size_bytes: u64,
     /// Input checkpoint discovery, including partial lookup state.
     pub checkpoint: *const FfiCheckpointMetrics,
     /// Validated output, retained on hint failure or skip.
@@ -133,13 +131,11 @@ pub(super) fn with_event(
             duration_ns: event.duration_ns,
             planning_duration_ns: event.planning_duration_ns,
             execution_duration_ns: event.execution_duration_ns,
-            validation_duration_ns: event.validation_duration_ns,
             num_plan_nodes: event.num_plan_nodes,
             total_json_bytes: event.total_json_bytes,
             total_parquet_bytes: event.total_parquet_bytes,
             commit_start_version: event.commit_start_version.into(),
             commit_end_version: event.commit_end_version.into(),
-            commit_total_size_bytes: event.commit_total_size_bytes,
             checkpoint: checkpoint
                 .as_ref()
                 .map_or(std::ptr::null(), std::ptr::from_ref),
@@ -187,7 +183,6 @@ mod tests {
             duration_ns: 19,
             planning_duration_ns: if present { 3 } else { 0 },
             execution_duration_ns: if present { 5 } else { 0 },
-            validation_duration_ns: if present { 7 } else { 0 },
             num_plan_nodes: if present { 13 } else { 0 },
             checkpoint: present.then_some(kernel::CheckpointMetrics {
                 version: 0,
@@ -200,7 +195,6 @@ mod tests {
             total_parquet_bytes: if present { 47 } else { 0 },
             commit_start_version: present.then_some(0),
             commit_end_version: present.then_some(2),
-            commit_total_size_bytes: if present { 29 } else { 0 },
             num_actions: if present { 2 } else { 0 },
             num_add_files: if present { 1 } else { 0 },
             size_in_bytes: if present { 17 } else { 0 },
@@ -301,17 +295,12 @@ mod tests {
                 report.commit_start_version.into()
             );
             assert_eq!(record.commit_end_version, report.commit_end_version.into());
-            assert_eq!(
-                record.commit_total_size_bytes,
-                report.commit_total_size_bytes
-            );
             assert_eq!(record.duration_ns, 19);
             assert_eq!(record.num_plan_nodes, report.num_plan_nodes);
             assert_eq!(record.outcome, outcome.1);
             assert_eq!(record.hint_outcome, hint_outcome.1);
             assert_eq!(record.execution_duration_ns, report.execution_duration_ns);
             assert_eq!(record.planning_duration_ns, report.planning_duration_ns);
-            assert_eq!(record.validation_duration_ns, report.validation_duration_ns);
             assert_eq!(record.hint_duration_ns, report.hint_duration_ns);
             assert_eq!(
                 record.hint_serialized_size_bytes,

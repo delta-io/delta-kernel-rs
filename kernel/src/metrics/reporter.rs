@@ -547,13 +547,11 @@ mod tests {
             report = DeclarativeCheckpointWriteReport {
                 planning_duration_ns: 3,
                 execution_duration_ns: 5,
-                validation_duration_ns: 7,
                 num_plan_nodes: 13,
                 total_json_bytes: 19,
                 total_parquet_bytes: 30,
                 commit_start_version: Some(0),
                 commit_end_version: Some(2),
-                commit_total_size_bytes: 29,
                 checkpoint: Some(CheckpointMetrics {
                     version: 0,
                     root_footer_calls: 1,
@@ -596,8 +594,8 @@ mod tests {
             ctx.operation_id, ctx.table_id, ctx.table_path, ctx.correlation_id
         )));
         assert!(display.contains(&format!(
-            "commit_start_version={:?}, commit_end_version={:?}, commit_total_size_bytes={}",
-            report.commit_start_version, report.commit_end_version, report.commit_total_size_bytes
+            "commit_start_version={:?}, commit_end_version={:?}",
+            report.commit_start_version, report.commit_end_version
         )));
         if let Some(checkpoint) = &report.checkpoint {
             assert!(display.contains(&format!(

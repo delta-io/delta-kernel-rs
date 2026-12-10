@@ -281,10 +281,7 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged(
             DeclarativeCheckpointWriteOutcome::ValidationError
         }
     );
-    assert!(report.duration_ns >= report.execution_duration_ns + report.validation_duration_ns);
-    if late_stream_error {
-        assert_eq!(report.validation_duration_ns, 0);
-    }
+    assert!(report.duration_ns >= report.execution_duration_ns);
 
     assert_no_validated_output(report);
     Ok(())

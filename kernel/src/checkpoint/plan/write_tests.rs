@@ -254,7 +254,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     let stage_duration_ns = [
         report.planning_duration_ns,
         report.execution_duration_ns,
-        report.validation_duration_ns,
         report.hint_duration_ns,
     ]
     .into_iter()
@@ -263,7 +262,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert!(report.num_plan_nodes > 0);
     assert_eq!(report.total_json_bytes, expected_commit_bytes);
     assert_eq!(report.total_parquet_bytes, expected_checkpoint_bytes);
-    assert_eq!(report.commit_total_size_bytes, expected_commit_bytes);
     assert_eq!(report.commit_start_version, Some(expected_first_commit));
     assert_eq!(report.commit_end_version, Some(expected_last_commit));
     assert_eq!(report.checkpoint.is_some(), state == "predecessor");
@@ -283,7 +281,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         DeclarativeCheckpointWriteOutcome::FileAlreadyExists
     );
     assert!(retry.duration_ns >= retry.execution_duration_ns);
-    assert_eq!(retry.validation_duration_ns, 0);
     assert_no_validated_output(retry);
 
     // Retain the target commit for timestamp lookup; older history cannot mask the checkpoint.
@@ -345,12 +342,8 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         assert_eq!(report.num_plan_nodes, 0);
         assert!(report.checkpoint.is_none());
         assert_eq!(
-            (
-                report.total_json_bytes,
-                report.total_parquet_bytes,
-                report.commit_total_size_bytes
-            ),
-            (0, 0, 0)
+            (report.total_json_bytes, report.total_parquet_bytes),
+            (0, 0)
         );
         assert_eq!(
             (report.commit_start_version, report.commit_end_version),
@@ -360,7 +353,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
             [
                 report.planning_duration_ns,
                 report.execution_duration_ns,
-                report.validation_duration_ns,
                 report.hint_duration_ns
             ]
             .into_iter()
@@ -475,9 +467,7 @@ fn checkpoint_rejects_v2_output_without_io(
         assert_eq!(report.checkpoint_type, SelectedCheckpointType::V2);
         assert_eq!(report.total_json_bytes, 0);
         assert_eq!(report.total_parquet_bytes, 0);
-        assert_eq!(report.commit_total_size_bytes, 0);
         assert_eq!(report.execution_duration_ns, 0);
-        assert_eq!(report.validation_duration_ns, 0);
         assert_no_validated_output(report);
     }
     // THEN: none of these failures creates or changes files.
@@ -532,7 +522,6 @@ async fn checkpoint_report_retains_failed_input_checkpoint_lookup()
     assert_eq!(report.execution_duration_ns, 0);
     assert_eq!(report.total_json_bytes, 0);
     assert_eq!(report.total_parquet_bytes, 0);
-    assert_eq!(report.commit_total_size_bytes, 0);
     let checkpoint = report.checkpoint.as_ref().unwrap();
     assert_eq!(checkpoint.version, 1);
     assert!(checkpoint.root_footer_calls + checkpoint.metadata_query_calls > 0);

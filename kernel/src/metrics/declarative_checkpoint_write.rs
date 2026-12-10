@@ -73,8 +73,6 @@ pub struct DeclarativeCheckpointWriteReport {
     pub planning_duration_ns: u64,
     /// Execution and typed result collection.
     pub execution_duration_ns: u64,
-    /// Returned-count and descriptor validation, without additional storage reads.
-    pub validation_duration_ns: u64,
     /// Nodes in the complete write plan, or zero if no plan was produced.
     pub num_plan_nodes: u64,
     /// Input-checkpoint discovery, including partial state on failure. Its time is within
@@ -88,8 +86,6 @@ pub struct DeclarativeCheckpointWriteReport {
     pub commit_start_version: Option<Version>,
     /// Last selected commit version, absent when no commits are selected.
     pub commit_end_version: Option<Version>,
-    /// Selected commit bytes.
-    pub commit_total_size_bytes: u64,
     /// Validated action rows, including protocol and metadata.
     pub num_actions: u64,
     /// Validated active Add actions.
@@ -122,14 +118,12 @@ impl DeclarativeCheckpointWriteReport {
             duration_ns: 0,
             planning_duration_ns: 0,
             execution_duration_ns: 0,
-            validation_duration_ns: 0,
             num_plan_nodes: 0,
             checkpoint: None,
             total_json_bytes: 0,
             total_parquet_bytes: 0,
             commit_start_version: None,
             commit_end_version: None,
-            commit_total_size_bytes: 0,
             num_actions: 0,
             num_add_files: 0,
             size_in_bytes: 0,
@@ -171,13 +165,11 @@ pub(crate) fn emit_declarative_checkpoint_write_completed(
         duration_ns = report.duration_ns,
         planning_duration_ns = report.planning_duration_ns,
         execution_duration_ns = report.execution_duration_ns,
-        validation_duration_ns = report.validation_duration_ns,
         num_plan_nodes = report.num_plan_nodes,
         total_json_bytes = report.total_json_bytes,
         total_parquet_bytes = report.total_parquet_bytes,
         commit_start_version = report.commit_start_version,
         commit_end_version = report.commit_end_version,
-        commit_total_size_bytes = report.commit_total_size_bytes,
         checkpoint_version = checkpoint.map(|m| m.version),
         checkpoint_source = checkpoint.and_then(|m| m.source).map(<&'static str>::from),
         root_footer_calls = checkpoint.map(|m| m.root_footer_calls),
@@ -205,7 +197,6 @@ impl Visit for DeclarativeCheckpointWriteReport {
             "duration_ns" => self.duration_ns = value,
             "planning_duration_ns" => self.planning_duration_ns = value,
             "execution_duration_ns" => self.execution_duration_ns = value,
-            "validation_duration_ns" => self.validation_duration_ns = value,
             "hint_duration_ns" => self.hint_duration_ns = value,
             "hint_serialized_size_bytes" => self.hint_serialized_size_bytes = value,
             "num_plan_nodes" => self.num_plan_nodes = value,
@@ -213,7 +204,6 @@ impl Visit for DeclarativeCheckpointWriteReport {
             "total_parquet_bytes" => self.total_parquet_bytes = value,
             "commit_start_version" => self.commit_start_version = Some(value),
             "commit_end_version" => self.commit_end_version = Some(value),
-            "commit_total_size_bytes" => self.commit_total_size_bytes = value,
             "num_actions" => self.num_actions = value,
             "num_add_files" => self.num_add_files = value,
             "size_in_bytes" => self.size_in_bytes = value,
@@ -279,9 +269,9 @@ impl fmt::Display for DeclarativeCheckpointWriteReport {
             f,
             "DeclarativeCheckpointWriteReport(operation_id={}, table_id={:?}, table_path={:?}, \
              correlation_id={:?}, version={}, checkpoint_type={:?}, outcome={}, duration_ns={}, \
-             planning_duration_ns={}, execution_duration_ns={}, validation_duration_ns={}, \
+             planning_duration_ns={}, execution_duration_ns={}, \
              num_plan_nodes={}, total_json_bytes={}, total_parquet_bytes={}, \
-             commit_start_version={:?}, commit_end_version={:?}, commit_total_size_bytes={}, \
+             commit_start_version={:?}, commit_end_version={:?}, \
              num_actions={}, num_add_files={}, size_in_bytes={}, \
              hint_outcome={}, hint_duration_ns={}, hint_serialized_size_bytes={}",
             self.ctx.operation_id,
@@ -294,13 +284,11 @@ impl fmt::Display for DeclarativeCheckpointWriteReport {
             self.duration_ns,
             self.planning_duration_ns,
             self.execution_duration_ns,
-            self.validation_duration_ns,
             self.num_plan_nodes,
             self.total_json_bytes,
             self.total_parquet_bytes,
             self.commit_start_version,
             self.commit_end_version,
-            self.commit_total_size_bytes,
             self.num_actions,
             self.num_add_files,
             self.size_in_bytes,

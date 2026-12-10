@@ -179,16 +179,11 @@ impl CheckpointWriter {
         report: &mut DeclarativeCheckpointWriteReport,
     ) -> Result<CheckpointStatistics> {
         report.outcome = DeclarativeCheckpointWriteOutcome::ValidationError;
-        let stage = Instant::now();
-        let validated = (|| {
-            let statistics = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
-            report.num_actions = statistics.num_actions as u64;
-            report.num_add_files = statistics.num_of_add_files as u64;
-            report.size_in_bytes = statistics.size_in_bytes as u64;
-            Ok(statistics)
-        })();
-        report.validation_duration_ns = elapsed_ns(stage);
-        validated
+        let statistics = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
+        report.num_actions = statistics.num_actions as u64;
+        report.num_add_files = statistics.num_of_add_files as u64;
+        report.size_in_bytes = statistics.size_in_bytes as u64;
+        Ok(statistics)
     }
 
     /// Publishes the hint unless this snapshot records a newer checkpoint.
@@ -255,7 +250,6 @@ impl CheckpointWriter {
         report.total_parquet_bytes = metrics.total_parquet_bytes;
         report.commit_start_version = metrics.commit_start_version;
         report.commit_end_version = metrics.commit_end_version;
-        report.commit_total_size_bytes = metrics.commit_total_size_bytes;
         result?
             // Retention follows replay so expired removes and deleted domains still
             // suppress older state.
