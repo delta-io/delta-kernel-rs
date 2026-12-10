@@ -31,13 +31,12 @@ use delta_kernel::parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use delta_kernel::parquet::arrow::async_writer::AsyncArrowWriter;
 #[allow(deprecated)]
 use delta_kernel::parquet::arrow::async_writer::ParquetObjectWriter;
-use delta_kernel::parquet::errors::ParquetError;
 use delta_kernel::schema::{SchemaRef, StructType};
 use delta_kernel::transaction::BoundWriteContext;
 use delta_kernel::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
     FoldWithOption as _, KernelError, KernelResult, KernelResultIterator, ParquetFooter,
-    ParquetHandler, ParquetReadOptions, PredicateRef,
+    ParquetHandler, PredicateRef,
 };
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
@@ -48,8 +47,11 @@ use crate::executor::TaskExecutor;
 use crate::file_stream::{FileOpenFuture, FileOpener, FileStream};
 use crate::stats::collect_stats;
 
-// Limit the number of whole files retained by one read stream.
-const MAX_WHOLE_FILE_READS: usize = 32;
+/// Files of at most this many bytes are fetched with one GET and decoded from memory.
+const WHOLE_FILE_READ_MAX_SIZE: FileSize = 1024 * 1024;
+/// Caps readahead for reads that include whole-file opens, since each such open holds its
+/// file's bytes until that file is consumed.
+const MAX_WHOLE_FILE_READAHEAD: usize = 32;
 
 #[derive(Debug)]
 pub struct DefaultParquetHandler<E: TaskExecutor> {
@@ -174,8 +176,12 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
     /// presigned URL (`https://...`), reads bypass the object store and this value has no effect;
     /// use [`Self::with_batch_size`] to tune RecordBatch chunking in that path.
     ///
-    /// Lowering the buffer or batch size can reduce memory usage. Reads with a whole-file hint may
-    /// retain entire files until their batches are consumed.
+    /// Memory constraints can be imposed by constraining the buffer size and batch size. Note that
+    /// overall memory usage is proportional to the product of these two values.
+    /// 1. Batch size governs the size of RecordBatches yielded in each iteration of the stream.
+    /// 2. Buffer size governs the number of concurrent file reads (which equals the size of the
+    ///    readahead buffer). Small files are read whole, so readahead is capped for reads that
+    ///    include them to bound the memory they hold.
     pub fn with_buffer_size(mut self, buffer_size: NonZero<usize>) -> Self {
         self.buffer_size = buffer_size;
         self
@@ -278,7 +284,6 @@ async fn read_parquet_files_impl(
     predicate: Option<PredicateRef>,
     buffer_size: usize,
     batch_size: usize,
-    read_whole_file: bool,
 ) -> KernelResult<BoxStream<'static, KernelResult<Box<dyn EngineData>>>> {
     if files.is_empty() {
         return Ok(Box::pin(stream::empty()));
@@ -306,25 +311,26 @@ async fn read_parquet_files_impl(
         return Ok(Box::pin(stream));
     }
 
+    // Whole-file opens keep their bytes in memory until consumed, so cap readahead for them.
+    let buffer_size = if files.iter().any(|file| reads_whole_file(file.size)) {
+        buffer_size.min(MAX_WHOLE_FILE_READAHEAD)
+    } else {
+        buffer_size
+    };
     // an iterator of futures that open each file
     let file_futures = files.into_iter().map(move |file| {
         let store = store.clone();
         let schema = physical_schema.clone();
         let predicate = predicate.clone();
         async move {
-            if read_whole_file {
-                open_parquet_file_whole(store, schema, predicate, None, batch_size, file).await
+            if reads_whole_file(file.size) {
+                open_parquet_file_whole(store, schema, predicate, batch_size, file).await
             } else {
                 open_parquet_file(store, schema, predicate, None, batch_size, file).await
             }
         }
     });
-    // Whole-file readers retain the input bytes until each stream is consumed.
-    let buffer_size = if read_whole_file {
-        buffer_size.min(MAX_WHOLE_FILE_READS)
-    } else {
-        buffer_size
-    };
+    // create a stream from that iterator which buffers up to `buffer_size` futures at a time
     let result_stream = stream::iter(file_futures)
         .buffered(buffer_size)
         .try_flatten()
@@ -352,18 +358,6 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
         predicate: Option<PredicateRef>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        let mut options = ParquetReadOptions::default();
-        options.cancellation_token = cancellation_token;
-        self.read_parquet_files_with_options(files, physical_schema, predicate, options)
-    }
-
-    fn read_parquet_files_with_options(
-        &self,
-        files: &[FileMeta],
-        physical_schema: SchemaRef,
-        predicate: Option<PredicateRef>,
-        options: ParquetReadOptions,
-    ) -> KernelResult<FileDataReadResultIterator> {
         let future = read_parquet_files_impl(
             self.store.clone(),
             files.to_vec(),
@@ -371,12 +365,11 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
             predicate,
             self.buffer_size.get(),
             self.batch_size.get(),
-            options.read_whole_file,
         );
         super::stream_future_to_cancellable_iter(
             self.task_executor.clone(),
             future,
-            options.cancellation_token,
+            cancellation_token,
         )
     }
 
@@ -546,36 +539,28 @@ async fn open_parquet_file(
     Ok(stream.boxed())
 }
 
+/// Reads a small file with one GET and decodes it from memory.
 async fn open_parquet_file_whole(
     store: Arc<DynObjectStore>,
     table_schema: SchemaRef,
     predicate: Option<PredicateRef>,
-    limit: Option<usize>,
     batch_size: usize,
     file_meta: FileMeta,
 ) -> KernelResult<BoxStream<'static, KernelResult<RecordBatch>>> {
+    let file_location = file_meta.location.to_string();
     let path = Path::from_url_path(file_meta.location.path())?;
-    let bytes = if file_meta.size == 0 {
-        store
-            .get(&path)
-            .await
-            .map_err(ParquetError::from)?
-            .bytes()
-            .await
-    } else {
-        store.get_range(&path, 0..file_meta.size).await
-    }
-    .map_err(ParquetError::from)?;
+    let bytes = store.get_range(&path, 0..file_meta.size).await?;
     open_parquet_bytes(
         bytes,
         table_schema,
         predicate,
-        limit,
+        None,
         batch_size,
-        file_meta.location.to_string(),
+        file_location,
     )
 }
 
+/// Decodes a parquet file held entirely in memory. Shared by presigned-URL and whole-file reads.
 fn open_parquet_bytes(
     bytes: Bytes,
     table_schema: SchemaRef,
@@ -586,8 +571,10 @@ fn open_parquet_bytes(
 ) -> KernelResult<BoxStream<'static, KernelResult<RecordBatch>>> {
     let metadata = ArrowReaderMetadata::load(&bytes, reader_options())?;
     let (requested_ordering, mask) = parquet_read_plan(&table_schema, &metadata)?;
+
     let mut row_indexes = ordering_needs_row_indexes(&requested_ordering)
         .then(|| RowIndexBuilder::new(metadata.metadata().row_groups()));
+
     let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata)
         .fold_with(mask, ParquetRecordBatchReaderBuilder::with_projection)
         .fold_with(predicate, |builder, predicate| {
@@ -596,6 +583,7 @@ fn open_parquet_bytes(
         .fold_with(limit, ParquetRecordBatchReaderBuilder::with_limit)
         .with_batch_size(batch_size)
         .build()?;
+
     let mut row_indexes = row_indexes.map(|rb| rb.build()).transpose()?;
     let stream = stream::iter(reader).map(move |rbr| {
         fixup_parquet_read(
@@ -608,6 +596,12 @@ fn open_parquet_bytes(
         .map(Into::into)
     });
     Ok(stream.boxed())
+}
+
+/// Whether a file of this size is read with one GET. Size 0 means unknown, which cannot bound
+/// memory, so those files stay on the footer-then-ranges path.
+fn reads_whole_file(size: FileSize) -> bool {
+    size != 0 && size <= WHOLE_FILE_READ_MAX_SIZE
 }
 
 /// Implements [`FileOpener`] for a opening a parquet file from a presigned URL
@@ -692,10 +686,8 @@ mod tests {
         PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
     };
     use delta_kernel::parquet::arrow::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY};
-    use delta_kernel::parquet::file::properties::WriterProperties;
     use delta_kernel::schema::{
-        ColumnMetadataKey, DataType, MetadataColumnSpec, MetadataValue, StructField, StructType,
-        schema, schema_ref,
+        ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema, schema_ref,
     };
     use delta_kernel_default_engine_test_utils::{
         assert_result_error_with_message, current_time_ms,
@@ -722,7 +714,8 @@ mod tests {
         schema! { nullable (name): LONG }
     }
 
-    /// Counts footer or whole-file GETs separately from column-chunk range reads.
+    /// Test `ObjectStore` that counts `get_opts` calls (footer or whole-file GETs) and
+    /// `get_ranges` calls (column-chunk reads) separately.
     #[derive(Debug)]
     struct GetOptsCountingStore<T: ObjectStore> {
         inner: T,
@@ -756,7 +749,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl<T: ObjectStore> delta_kernel::object_store::ObjectStore for GetOptsCountingStore<T> {
-        // ===== Count footer and whole-file GETs =====
+        // ===== The method we instrument: count footer-fetch GETs =====
         async fn get_opts(
             &self,
             location: &Path,
@@ -766,6 +759,7 @@ mod tests {
             self.inner.get_opts(location, options).await
         }
 
+        // ===== Everything else: behavior unchanged, delegate to inner =====
         // Overridden (not inherited) so column-chunk data reads delegate straight to inner and
         // stay off the get_opts counter.
         async fn get_ranges(
@@ -777,7 +771,6 @@ mod tests {
             self.inner.get_ranges(location, ranges).await
         }
 
-        // ===== Everything else: behavior unchanged, delegate to inner =====
         async fn put_opts(
             &self,
             location: &Path,
@@ -884,110 +877,6 @@ mod tests {
         assert_eq!(data[0].num_rows(), 10);
     }
 
-    #[rstest::rstest]
-    #[case::known_size(true)]
-    #[case::unknown_size(false)]
-    #[tokio::test]
-    async fn test_whole_file_hint_fetches_once(#[case] known_size: bool) {
-        let path = std::fs::canonicalize(PathBuf::from(
-            "../kernel/tests/data/table-with-dv-small/part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet"
-        )).unwrap();
-        let size = std::fs::metadata(&path).unwrap().len();
-        let file = FileMeta::new(Url::from_file_path(path).unwrap(), 0, size);
-        let expected = read_all_rows_helper(file.clone()).await.unwrap();
-        let schema = Arc::new(expected[0].schema().try_into_kernel().unwrap());
-        let file = FileMeta {
-            size: if known_size { size } else { 0 },
-            ..file
-        };
-        let store = Arc::new(GetOptsCountingStore::new(LocalFileSystem::new()));
-        let handler =
-            DefaultParquetHandler::new(store.clone(), Arc::new(TokioBackgroundExecutor::new()));
-        let mut options = ParquetReadOptions::default();
-        options.read_whole_file = true;
-        let actual: Vec<RecordBatch> = handler
-            .read_parquet_files_with_options(&[file], schema, None, options)
-            .unwrap()
-            .map(into_record_batch)
-            .try_collect()
-            .unwrap();
-        assert_eq!(actual, expected);
-        assert_eq!(store.get_opts_count(), 1);
-        assert_eq!(store.get_ranges_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_small_parquet_projection_skipping_limit_and_metadata() {
-        // GIVEN: two row groups, only the second of which can satisfy the predicate.
-        let input_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("value", ArrowDataType::Int64, true),
-            Field::new("unused", ArrowDataType::Int64, true),
-        ]));
-        let values = Arc::new(Int64Array::from(vec![1, 2, 3, 11, 12, 13]));
-        let batch = RecordBatch::try_new(input_schema, vec![values.clone(), values]).unwrap();
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(3))
-            .build();
-        let bytes = test_utils::record_batch_to_bytes_with_props(&batch, props);
-        let size = bytes.len() as u64;
-        let store = Arc::new(InMemory::new());
-        store
-            .put(&Path::from("groups.parquet"), bytes.into())
-            .await
-            .unwrap();
-        let location = Url::parse("memory:///groups.parquet").unwrap();
-        let schema = Arc::new(
-            StructType::try_new([
-                StructField::create_metadata_column("row", MetadataColumnSpec::RowIndex),
-                StructField::nullable("value", DataType::LONG),
-                StructField::create_metadata_column("_file", MetadataColumnSpec::FilePath),
-            ])
-            .unwrap(),
-        );
-        let predicate = Arc::new(Predicate::from_expr(expr!(col("value") > lit(10_i64))));
-
-        // WHEN: read the file normally and with the hint, with and without a known size.
-        let mut results = Vec::new();
-        for (whole, file_size) in [(false, size), (true, size), (true, 0)] {
-            let file = FileMeta::new(location.clone(), 0, file_size);
-            let stream = if whole {
-                open_parquet_file_whole(
-                    store.clone(),
-                    schema.clone(),
-                    Some(predicate.clone()),
-                    Some(2),
-                    1,
-                    file,
-                )
-                .await
-            } else {
-                open_parquet_file(
-                    store.clone(),
-                    schema.clone(),
-                    Some(predicate.clone()),
-                    Some(2),
-                    1,
-                    file,
-                )
-                .await
-            }
-            .unwrap();
-            results.push(stream.try_collect::<Vec<RecordBatch>>().await.unwrap());
-        }
-
-        // THEN: projection, row positions, path, limit, and batch size agree across all reads.
-        assert_eq!(results[0], results[1]);
-        assert_eq!(results[0], results[2]);
-        assert_eq!(results[0].len(), 2);
-        assert_eq!(
-            results[0][0]
-                .column(0)
-                .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-                .value(0),
-            3
-        );
-    }
-
     #[tokio::test]
     async fn test_open_parquet_file_fetches_footer_once() {
         let path = std::fs::canonicalize(PathBuf::from(
@@ -1038,6 +927,87 @@ mod tests {
             footer_load_gets,
             "footer should be fetched once, not re-fetched when constructing the reader"
         );
+    }
+
+    #[tokio::test]
+    async fn test_small_parquet_file_is_read_with_one_get() {
+        let batch = RecordBatch::try_from_iter(vec![(
+            "x",
+            Arc::new(Int64Array::from((0..10).collect::<Vec<i64>>())) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        let bytes = record_batch_to_bytes(&batch);
+        let size = bytes.len() as u64;
+        let store = Arc::new(GetOptsCountingStore::new(InMemory::new()));
+        store
+            .put(&Path::from("small.parquet"), bytes.into())
+            .await
+            .unwrap();
+        let file = FileMeta::new(Url::parse("memory:///small.parquet").unwrap(), 0, size);
+        let schema: SchemaRef = Arc::new(batch.schema().try_into_kernel().unwrap());
+
+        let handler =
+            DefaultParquetHandler::new(store.clone(), Arc::new(TokioBackgroundExecutor::new()))
+                .with_batch_size(NonZero::new(3).unwrap());
+        let whole: Vec<RecordBatch> = handler
+            .read_parquet_files(slice::from_ref(&file), schema.clone(), None)
+            .unwrap()
+            .map(into_record_batch)
+            .try_collect()
+            .unwrap();
+        assert_eq!((store.get_opts_count(), store.get_ranges_count()), (1, 0));
+
+        // The footer-then-ranges path must decode the same rows with the same batch split.
+        let expected: Vec<RecordBatch> =
+            open_parquet_file(store.clone(), schema, None, None, 3, file)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+        assert_eq!(whole, expected);
+        assert_eq!(whole.iter().map(|b| b.num_rows()).sum::<usize>(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_large_parquet_file_is_read_on_footer_then_ranges_path() {
+        // Multiplicative hashing keeps the values high-entropy so the file exceeds the threshold.
+        const MULTIPLIER: i64 = 0x9E37_79B9_7F4A_7C15_u64 as i64;
+        let values: Vec<i64> = (0..200_000_i64)
+            .map(|i| i.wrapping_mul(MULTIPLIER))
+            .collect();
+        let batch = RecordBatch::try_from_iter(vec![(
+            "x",
+            Arc::new(Int64Array::from(values)) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        let bytes = record_batch_to_bytes(&batch);
+        let size = bytes.len() as u64;
+        assert!(
+            size > WHOLE_FILE_READ_MAX_SIZE,
+            "fixture must exceed the whole-file threshold"
+        );
+        let store = Arc::new(GetOptsCountingStore::new(InMemory::new()));
+        store
+            .put(&Path::from("large.parquet"), bytes.into())
+            .await
+            .unwrap();
+        let file = FileMeta::new(Url::parse("memory:///large.parquet").unwrap(), 0, size);
+        let schema: SchemaRef = Arc::new(batch.schema().try_into_kernel().unwrap());
+
+        let handler =
+            DefaultParquetHandler::new(store.clone(), Arc::new(TokioBackgroundExecutor::new()));
+        let data: Vec<RecordBatch> = handler
+            .read_parquet_files(slice::from_ref(&file), schema, None)
+            .unwrap()
+            .map(into_record_batch)
+            .try_collect()
+            .unwrap();
+
+        assert_eq!(data.iter().map(|b| b.num_rows()).sum::<usize>(), 200_000);
+        // Column chunks are fetched by range; whole-file reads issue no ranges.
+        assert!(store.get_ranges_count() > 0);
+        assert!(store.get_opts_count() >= 1);
     }
 
     #[tokio::test]

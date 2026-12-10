@@ -975,20 +975,6 @@ pub struct ParquetFooter {
     pub schema: SchemaRef,
 }
 
-/// Optional hints and cancellation for Parquet reads.
-///
-/// Construct with [`Default`] and update the desired fields.
-#[derive(Clone, Default)]
-#[non_exhaustive]
-pub struct ParquetReadOptions {
-    /// Hints that the files are small, such as metadata manifests, and may be fetched whole.
-    /// Engines may ignore this hint, which must not change the result.
-    pub read_whole_file: bool,
-    /// Cancels the read under the [engine operation
-    /// contract](crate::cancellation#engine-operation-contract).
-    pub cancellation_token: Option<CancellationTokenRef>,
-}
-
 /// Provides Parquet file related functionalities to Delta Kernel.
 ///
 /// Connectors can leverage this trait to provide their own custom
@@ -1176,26 +1162,6 @@ pub trait ParquetHandler: AsAny {
         check_cancelled(cancellation_token.as_ref())?;
         let iter = self.read_parquet_files(files, physical_schema, predicate)?;
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
-    }
-
-    /// Reads Parquet files with optional hints and cancellation.
-    ///
-    /// The provided implementation ignores the hints and delegates to
-    /// [`Self::read_parquet_files_with_cancellation`]. The read has the same contract as
-    /// [`Self::read_parquet_files`].
-    fn read_parquet_files_with_options(
-        &self,
-        files: &[FileMeta],
-        physical_schema: SchemaRef,
-        predicate: Option<PredicateRef>,
-        options: ParquetReadOptions,
-    ) -> KernelResult<FileDataReadResultIterator> {
-        self.read_parquet_files_with_cancellation(
-            files,
-            physical_schema,
-            predicate,
-            options.cancellation_token,
-        )
     }
 
     /// Write data to a Parquet file at the specified URL.

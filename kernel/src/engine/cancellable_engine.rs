@@ -17,8 +17,7 @@ use crate::plans::PlanExecutor;
 use crate::{
     CancellationTokenRef, Engine, EngineData, EvaluationHandler, FileDataReadResultIterator,
     FileMeta, FileSize, FileSlice, FilteredEngineData, JsonHandler, KernelResult,
-    KernelResultIterator, ParquetFooter, ParquetHandler, ParquetReadOptions, PredicateRef,
-    SchemaRef, StorageHandler,
+    KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef, SchemaRef, StorageHandler,
 };
 
 /// An engine adapter that supplies a default cancellation token to storage, JSON, and
@@ -217,20 +216,6 @@ impl ParquetHandler for ReadHandler<dyn ParquetHandler> {
         fn read_parquet_files, read_parquet_files_with_cancellation(
             files: &[FileMeta], schema: SchemaRef, predicate: Option<PredicateRef>,
         ) -> KernelResult<FileDataReadResultIterator>;
-    }
-
-    fn read_parquet_files_with_options(
-        &self,
-        files: &[FileMeta],
-        schema: SchemaRef,
-        predicate: Option<PredicateRef>,
-        mut options: ParquetReadOptions,
-    ) -> KernelResult<FileDataReadResultIterator> {
-        options
-            .cancellation_token
-            .get_or_insert_with(|| self.cancellation_token.clone());
-        self.inner
-            .read_parquet_files_with_options(files, schema, predicate, options)
     }
 
     cancellable_read_pair! {
