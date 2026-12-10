@@ -1,11 +1,14 @@
+use std::ffi::c_void;
 use std::panic::panic_any;
 use std::sync::Arc;
 
 use delta_kernel::{KernelError, KernelResult};
+use delta_kernel_ffi_macros::catch_panics;
 use rstest::rstest;
 
 use super::catch_panic;
-use crate::error::{ExternResult, FFIKernelError, IntoExternResult};
+use crate::error::allocation::{DeltaErrorInfo, KernelErrorInfo};
+use crate::error::{ErrorAllocators, ExternResult, FFIKernelError, IntoExternResult};
 use crate::ffi_test_utils::{
     TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains as assert_error,
     error_only_engine_handle, ok_or_panic, recover_error,
@@ -60,6 +63,151 @@ fn preserves_results(#[case] input: KernelResult<usize>) {
     }
 }
 
+#[catch_panics]
+fn rust_macro_result(outcome: u8) -> KernelResult<usize> {
+    match outcome {
+        0 => Ok(42),
+        1 => Err(KernelError::MissingVersion(7)),
+        _ => panic!("Rust macro panic"),
+    }
+}
+
+#[test]
+fn rust_macro_preserves_results_and_catches_panics() {
+    assert_eq!(rust_macro_result(0).unwrap(), 42);
+    assert!(matches!(
+        rust_macro_result(1),
+        Err(KernelError::MissingVersion(7))
+    ));
+    let Err(KernelError::InternalError(message)) = rust_macro_result(2) else {
+        panic!("expected an internal error");
+    };
+    assert!(message.contains("Rust macro panic"));
+}
+
+#[test]
+fn rust_macro_catches_drop_inside_the_body() {
+    #[catch_panics]
+    fn operation(guard: PanicOnDrop) -> KernelResult<()> {
+        let _guard = guard;
+        Ok(())
+    }
+
+    assert!(matches!(
+        operation(PanicOnDrop),
+        Err(KernelError::InternalError(_))
+    ));
+}
+
+#[test]
+fn rust_macro_does_not_catch_unused_parameter_drop() {
+    #[catch_panics]
+    fn operation(_guard: PanicOnDrop) -> KernelResult<()> {
+        Ok(())
+    }
+
+    let result = catch_panic::<_, KernelError>(|| Ok(operation(PanicOnDrop)));
+    assert!(matches!(result, Err(KernelError::InternalError(_))));
+}
+
+type MacroEvents = Vec<&'static str>;
+
+unsafe fn acquire_allocator(
+    table: *mut ErrorAllocators,
+    events: *mut c_void,
+) -> *const ErrorAllocators {
+    unsafe { (*events.cast::<MacroEvents>()).push("acquire") };
+    table.cast_const()
+}
+
+unsafe extern "C" fn track_kernel_allocation(
+    context: *mut c_void,
+    info: *const KernelErrorInfo,
+) -> *mut c_void {
+    unsafe { (*context.cast::<MacroEvents>()).push("allocate kernel error") };
+    unsafe { (TEST_ERROR_ALLOCATORS.allocate_kernel_error)(context, info) }
+}
+
+unsafe extern "C" fn track_delta_allocation(
+    context: *mut c_void,
+    info: *const DeltaErrorInfo,
+) -> *mut c_void {
+    unsafe { (*context.cast::<MacroEvents>()).push("allocate delta error") };
+    unsafe { (TEST_ERROR_ALLOCATORS.allocate_delta_error)(context, info) }
+}
+
+const EXPORT_LINE: u32 = line!() + 3;
+
+#[catch_panics(error_allocator = unsafe { acquire_allocator(table, events) })]
+unsafe extern "C" fn macro_result(
+    outcome: u8,
+    table: *mut ErrorAllocators,
+    events: *mut c_void,
+) -> ExternResult<usize> {
+    unsafe {
+        (*events.cast::<MacroEvents>()).push("body");
+        table.write(ErrorAllocators {
+            context: events,
+            allocate_kernel_error: track_kernel_allocation,
+            allocate_delta_error: track_delta_allocation,
+        });
+    }
+    match outcome {
+        0 => Ok(42),
+        1 => Err(KernelError::MissingVersion(7).into()),
+        2 => Err(delta_kernel::Error::from(
+            delta_kernel::DeltaError::for_test(
+                delta_kernel::DeltaErrorCondition::DeltaVersionsNotContiguous,
+                &["10,12", "10", "12", "12"],
+                None,
+            )
+            .unwrap(),
+        )),
+        _ => panic!("macro panic"),
+    }
+}
+
+#[rstest]
+#[case::success(0, &["acquire", "body"])]
+#[case::kernel_error(1, &["acquire", "body", "allocate kernel error"])]
+#[case::delta_error(2, &["acquire", "body", "allocate delta error"])]
+#[case::panic(3, &["acquire", "body", "allocate kernel error"])]
+fn macro_resolves_allocator_after_body_and_preserves_error_channels(
+    #[case] outcome: u8,
+    #[case] expected_events: &[&str],
+) {
+    let mut events = MacroEvents::new();
+    let mut table = TEST_ERROR_ALLOCATORS;
+    let result = unsafe { macro_result(outcome, &raw mut table, (&raw mut events).cast()) };
+    assert_eq!(events, expected_events);
+    if outcome == 0 {
+        assert_eq!(ok_or_panic(result), 42);
+        return;
+    }
+    let ExternResult::Err(error) = result else {
+        panic!("expected error");
+    };
+    let error = unsafe { recover_error(error) };
+    match outcome {
+        1 => assert_eq!(error.etype, FFIKernelError::MissingVersionError),
+        2 => assert_eq!(
+            error.condition.as_deref(),
+            Some("DELTA_VERSIONS_NOT_CONTIGUOUS")
+        ),
+        _ => {
+            assert_eq!(error.etype, FFIKernelError::InternalError);
+            assert!(
+                error
+                    .message
+                    .contains(&format!("{}:{EXPORT_LINE}:", file!())),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("macro panic"));
+        }
+    }
+}
+
 #[test]
 fn snapshot_builder_keeps_allocator_alive_during_unwind() {
     let root = "memory:///";
@@ -101,6 +249,10 @@ mod plan_based {
     use crate::scan::{
         free_scan, scan_builder, scan_builder_build, scan_declarative_metadata_plan,
     };
+    use crate::transaction::{
+        KernelUpdateTableOperation, free_update_table_txn, new_update_table_txn_builder,
+        update_table_txn_builder_build,
+    };
     use crate::{
         ExternEngine, OptionalValue, SharedExternEngine, free_engine, free_snapshot,
         get_snapshot_builder, kernel_string_slice, snapshot_builder_build,
@@ -125,6 +277,7 @@ mod plan_based {
     #[rstest]
     #[case::snapshot(0, "builder.rs:")]
     #[case::scan_plan(1, "scan.rs:")]
+    #[case::transaction_build(2, "update_table.rs:")]
     #[tokio::test]
     async fn planning_succeeds_after_panic(#[case] panic_stage: u8, #[case] expected: &str) {
         let store = Arc::new(InMemory::new());
@@ -171,7 +324,22 @@ mod plan_based {
         let bytes = unsafe { bytes.into_vec() };
         let op = proto::Operation::decode(bytes.as_slice()).unwrap();
         assert!(matches!(op.op, Some(proto::operation::Op::QueryPlan(_))));
-
+        if panic_stage == 2 {
+            let engine_info = "panic-test/1.0";
+            let transaction = || unsafe {
+                let builder = ok_or_panic(new_update_table_txn_builder(
+                    snapshot.shallow_copy(),
+                    KernelUpdateTableOperation::Write,
+                    kernel_string_slice!(engine_info),
+                    true,
+                    engine.shallow_copy(),
+                ));
+                update_table_txn_builder_build(builder, engine.shallow_copy())
+            };
+            external.fail_next.store(true, Ordering::SeqCst);
+            assert_error(transaction(), FFIKernelError::InternalError, expected);
+            unsafe { free_update_table_txn(ok_or_panic(transaction())) };
+        }
         unsafe {
             free_scan(scan);
             free_snapshot(snapshot);
