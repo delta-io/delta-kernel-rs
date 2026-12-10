@@ -73,7 +73,7 @@ pub(crate) struct UpdatedField {
     /// The path to this field (e.g., column_name!("user.address.street"))
     pub(crate) path: ColumnName,
     /// The changes to the field, in this order: `Renamed`, a change of the field's nullability,
-    /// `ParentChanged`, the changes inside its type (see [`FieldChangeKind::TypeChanged`]),
+    /// `ParentChanged`, the changes inside its type (see [`FieldChangeKind`]),
     /// `MetadataChanged`.
     pub(crate) changes: Vec<FieldChangeKind>,
 }
@@ -3202,11 +3202,11 @@ mod tests {
     }
 
     fn array(element: impl Into<DataType>, contains_null: bool) -> DataType {
-        ArrayType::new(element.into(), contains_null).into()
+        ArrayType::new(element, contains_null).into()
     }
 
     fn map(key: impl Into<DataType>, value: impl Into<DataType>, contains_null: bool) -> DataType {
-        MapType::new(key.into(), value.into(), contains_null).into()
+        MapType::new(key, value, contains_null).into()
     }
 
     /// The content of a diff: the paths of the added fields (names after), of the removed fields
@@ -3304,6 +3304,15 @@ mod tests {
             container_tightened(&["key", "element"]),
             type_changed(&["value"], DataType::INTEGER, DataType::STRING),
             container_loosened(&["value"]),
+        ],
+        true,
+    )]
+    #[case::located_map_inside_array_then_element_nullability(
+        field("f", array(map(DataType::STRING, DataType::INTEGER, true), true), 1),
+        field("f", array(map(DataType::STRING, DataType::LONG, true), false), 1),
+        vec![
+            type_changed(&["element", "value"], DataType::INTEGER, DataType::LONG),
+            container_tightened(&["element"]),
         ],
         true,
     )]
