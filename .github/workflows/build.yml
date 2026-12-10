@@ -400,10 +400,9 @@ jobs:
         run: cargo test --locked -p feature_tests --features default-engine-rustls
   # Runs the test suite under two feature configurations, one per matrix leg, so they build and
   # run in parallel: `all-features` is the full workspace suite; `no-declarative-plans` runs
-  # kernel + acceptance with every kernel feature except declarative-plans, to exercise the
-  # cfg(not(feature = "declarative-plans")) paths and the feature-off build. The job `name`
-  # keeps the all-features leg reporting as `test (<os>)` so it stays the same required status
-  # check, and the cache `key` keeps each configuration's target dir in its own cache entry.
+  # imperative paths with declarative plans disabled, including the feature-off benchmark build.
+  # The job `name` keeps the all-features leg reporting as `test (<os>)` to preserve the required
+  # status check, and the cache `key` keeps each configuration's target dir in its own cache entry.
   test:
     needs: ci-reuse
     if: ${{ !cancelled() }}
@@ -494,8 +493,13 @@ jobs:
         if: ${{ steps.reused.outcome != 'success' && matrix.config == 'no-declarative-plans' }}
         shell: bash
         run: |
-          cargo nextest run --locked -p delta_kernel_benchmarks
-          cargo nextest run --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base -E 'not test(read_table_version_hdfs) and not test(invalid_handle_code)'
+          cargo nextest run --locked \
+            -p delta_kernel -p acceptance -p delta_kernel_benchmarks \
+            --no-default-features \
+            --features internal-api,prettyprint,test-utils,integration-test \
+            --features arrow,arrow-conversion,arrow-expression,schema-diff \
+            --features check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base \
+            -E 'not test(read_table_version_hdfs) and not test(invalid_handle_code)'
           cargo test --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base --doc
       - name: Check test timing report
         if: *run-fresh

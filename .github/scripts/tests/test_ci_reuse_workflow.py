@@ -125,16 +125,22 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('--require-ffi-selection', guard['run'])
         self.assertIn('--ffi-changed "$FFI_CHANGED"', guard['run'])
 
-    def test_no_declarative_matrix_runs_default_benchmark_tests(self):
+    def test_no_declarative_matrix_keeps_benchmark_timings(self):
         # GIVEN: The native test matrix has a feature-off configuration.
         steps = JOBS['test']['steps']
         # WHEN: That configuration runs its tests and restores DAT workloads.
         tests = next(step for step in steps if step.get('name') == 'no-declarative-plans tests')
         cache = next(step for step in steps
                      if step.get('uses') == './.github/actions/cache-dat-workloads')
-        # THEN: Default benchmark tests run without enabling declarative, with their corpus cached.
-        self.assertEqual(tests['run'].splitlines()[0],
-                         'cargo nextest run --locked -p delta_kernel_benchmarks')
+        # THEN: One nextest invocation includes feature-off benchmarks and preserves their timings.
+        commands = tests['run'].replace('\\\n', '').splitlines()
+        nextest = [command.strip() for command in commands
+                   if command.lstrip().startswith('cargo nextest ')]
+        self.assertEqual(len(nextest), 1)
+        self.assertIn('-p delta_kernel_benchmarks', nextest[0])
+        self.assertIn('--no-default-features', nextest[0])
+        self.assertIn('--features arrow,', nextest[0])
+        self.assertNotIn('declarative', nextest[0])
         self.assertEqual(cache.get('with', {}).get('benchmarks', 'true'), 'true')
 
 

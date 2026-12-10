@@ -21,8 +21,8 @@ const REGISTRY_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench-registry
 
 // Loads all workloads and sets up a shared runtime, then registers each as a top-level benchmark.
 // For each workload, builds a runner that encapsulates the state (table info, engine, config, etc.)
-// and execution logic. After each Criterion timing pass, runs one IO-profiling iteration and
-// prints per-call storage and log-replay counts.
+// and execution logic. For runners supporting IO profiles, follows each Criterion timing pass
+// with one profiling iteration and prints per-call storage and log-replay counts.
 fn workload_benchmarks(c: &mut Criterion) {
     let workloads = match load_all_workloads() {
         Ok(workloads) if !workloads.is_empty() => workloads,
@@ -49,7 +49,7 @@ fn workload_benchmarks(c: &mut Criterion) {
             Spec::Read(read_spec) => {
                 let configs = registry
                     .read_configs(workload)
-                    .expect("loaded workload must have a registry table key");
+                    .expect("Failed to select read configs");
                 for operation in [ReadOperation::ReadMetadata] {
                     for config in &configs {
                         let name = configured_benchmark_name(
@@ -86,9 +86,9 @@ fn workload_benchmarks(c: &mut Criterion) {
 }
 
 // Registers a workload with Criterion and benchmarks its `execute()` function.
-// After timing completes, runs one IO-profiling iteration and prints per-call storage and
-// log-replay counts. The IO profile is skipped entirely when Criterion filters out the benchmark,
-// since Criterion never calls the closure for filtered benchmarks.
+// After timing completes, runs one profiling iteration for runners supporting IO profiles and
+// prints per-call storage and log-replay counts. Profiling is also skipped when Criterion filters
+// out the benchmark, since Criterion never calls the closure for filtered benchmarks.
 fn run_benchmark(c: &mut Criterion, runner: &dyn WorkloadRunner, reporter: &CountingReporter) {
     let bench_ran = AtomicBool::new(false);
     c.bench_function(runner.name(), |b| {
