@@ -1374,10 +1374,9 @@ pub unsafe extern "C" fn checkpoint_snapshot(
 /// CRC is resolved and which tables cannot get one.
 ///
 /// Writers should call this on the post-commit snapshot after every commit
-/// (`committed_transaction_post_commit_snapshot`). If the transaction's read snapshot had a CRC at
-/// its version (it was loaded at a version with a CRC file, or was itself a post-commit snapshot
-/// holding one), the post-commit snapshot holds the new CRC in memory and the call only writes the
-/// file. Otherwise the kernel replays part or all of the log to compute it.
+/// (`committed_transaction_post_commit_snapshot`). If the snapshot already holds a CRC for its
+/// version in memory, as post-commit snapshots usually do, the call only writes the file.
+/// Otherwise the kernel replays part or all of the log to compute it.
 ///
 /// Returns [`FfiChecksumWriteResult::Written`] with a snapshot that records the new CRC file, or
 /// [`FfiChecksumWriteResult::AlreadyExists`] with the input snapshot when a CRC file at this
