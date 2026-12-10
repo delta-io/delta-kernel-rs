@@ -4,9 +4,10 @@ pub(crate) mod apply_schema;
 pub(crate) mod file_type_validation;
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
 use derive_more::Constructor;
@@ -18,14 +19,14 @@ use self::file_type_validation::validate_file_values_for_read;
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::{
     Array as ArrowArray, ArrayRef as ArrowArrayRef, GenericListArray, GenericListViewArray,
-    MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StringArray, StructArray, make_array,
+    Int64Array, MapArray, OffsetSizeTrait, RecordBatch, StringArray, StructArray, make_array,
     new_empty_array, new_null_array,
 };
 use crate::arrow::buffer::NullBuffer;
 use crate::arrow::compute::{CastOptions, cast_with_options};
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
-    Fields as ArrowFields, Int64Type, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+    Fields as ArrowFields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use crate::arrow::json::writer::{LineDelimited, NullableEncoder, make_encoder};
 use crate::arrow::json::{Encoder, EncoderFactory, EncoderOptions, ReaderBuilder, WriterBuilder};
@@ -105,34 +106,7 @@ pub(crate) fn list_type_with_element(
     }
 }
 
-type FieldIndex = usize;
 type FlattenedRangeIterator<T> = std::iter::Flatten<std::vec::IntoIter<Range<T>>>;
-
-/// contains information about a StructField matched to a parquet struct field
-///
-/// # Lifetime Parameters
-/// * `'k` - The lifetime of the referenced kernel StructField
-struct KernelFieldInfo<'k> {
-    /// The index of the struct field in its parent struct
-    parquet_index: FieldIndex,
-    /// A reference to the struct field
-    field: &'k StructField,
-}
-
-/// Contains a information about a parquet field and the matching `KernelFieldInfo` if one
-/// exists. Parquet struct fields are matched to Kernel fields in [`match_parquet_fields`].
-///
-/// # Lifetime Parameters
-/// * `'k` - The lifetime of the referenced kernel StructField
-/// * `'p` - The lifetime of the referenced parquet ArrowField
-struct MatchedParquetField<'p, 'k> {
-    /// The index of the parquet field
-    parquet_index: FieldIndex,
-    /// A reference to the parquet field in the arrow schema
-    parquet_field: &'p ArrowField,
-    /// If present, this is a `KernelFieldInfo` belonging to a matching kernel `StructField`
-    kernel_field_info: Option<KernelFieldInfo<'k>>,
-}
 
 /// Create a [`KernelError::Arrow`] with a backtrace from the given message.
 #[internal_api]
@@ -214,7 +188,7 @@ impl RowIndexBuilder {
 /// Applies post-processing to data read from parquet files. This includes `reorder_struct_array` to
 /// ensure schema compatibility, as well as `fix_nested_null_masks` to ensure that leaf columns have
 /// accurate null masks that row visitors rely on for correctness.
-/// `row_indexes` are passed through to `reorder_struct_array`.
+/// `row_indexes` are passed through to `reorder_struct_array` and must match the batch row count.
 /// `file_location` is used to populate file metadata columns if requested.
 ///
 /// If `target_schema` is provided, rewrites the batch's schema wrappers to match the kernel
@@ -249,7 +223,7 @@ impl RowIndexBuilder {
 pub(crate) fn fixup_parquet_read(
     batch: RecordBatch,
     requested_ordering: &[ReorderIndex],
-    row_indexes: Option<&mut FlattenedRangeIterator<i64>>,
+    row_indexes: Option<Int64Array>,
     file_location: Option<&str>,
     target_schema: Option<&SchemaRef>,
 ) -> KernelResult<ArrowEngineData> {
@@ -448,6 +422,43 @@ impl ReorderIndex {
     }
 }
 
+/// Produce parquet column projection and post-decode reordering for a file read.
+///
+/// Returns `(reorder_indices, mask)` where `mask` is `None` when every file leaf is selected.
+/// Uses [`ArrowReaderMetadata::schema`] for logical column matching and
+/// [`ArrowReaderMetadata::parquet_schema`] for the physical [`ProjectionMask`].
+#[internal_api]
+pub(crate) fn parquet_read_plan(
+    requested_schema: &SchemaRef,
+    file_metadata: &ArrowReaderMetadata,
+) -> KernelResult<(Vec<ReorderIndex>, Option<ProjectionMask>)> {
+    ParquetSchemaBinding::new(requested_schema, file_metadata).project(requested_schema)
+}
+
+/// Binds file columns to the complete read schema for reuse across decoder projections.
+pub(super) struct ParquetSchemaBinding<'a> {
+    fields: Vec<BoundParquetField<'a>>,
+    descriptor: &'a SchemaDescriptor,
+}
+
+impl<'a> ParquetSchemaBinding<'a> {
+    pub(super) fn new(schema: &'a StructType, metadata: &'a ArrowReaderMetadata) -> Self {
+        Self {
+            fields: bind_parquet_fields(schema, metadata.schema().fields(), &mut 0),
+            descriptor: metadata.parquet_schema(),
+        }
+    }
+
+    pub(super) fn project(
+        &self,
+        schema: &StructType,
+    ) -> KernelResult<(Vec<ReorderIndex>, Option<ProjectionMask>)> {
+        let mut leaves = Vec::new();
+        let ordering = get_indices(schema, &self.fields, &mut leaves)?;
+        Ok((ordering, generate_mask(self.descriptor, &leaves)))
+    }
+}
+
 // count the number of physical columns, including nested ones in an `ArrowField`
 fn count_cols(field: &ArrowField) -> usize {
     _count_cols(field.data_type())
@@ -459,6 +470,8 @@ fn _count_cols(dt: &ArrowDataType) -> usize {
         ArrowDataType::Union(fields, _) => fields.iter().map(|(_, f)| count_cols(f)).sum(),
         ArrowDataType::List(field)
         | ArrowDataType::LargeList(field)
+        | ArrowDataType::ListView(field)
+        | ArrowDataType::LargeListView(field)
         | ArrowDataType::FixedSizeList(field, _)
         | ArrowDataType::Map(field, _) => count_cols(field),
         ArrowDataType::Dictionary(_, value_field) => _count_cols(value_field.as_ref()),
@@ -495,256 +508,207 @@ fn validate_parquet_variant(field: &ArrowField) -> KernelResult<()> {
     }
 }
 
-/// helper function, does the same as `get_requested_indices` but at an offset. used to recurse into
-/// structs, lists, and maps. `parquet_offset` is how many parquet fields exist before processing
-/// this potentially nested schema. returns the number of parquet fields in `fields` (regardless of
-/// if they are selected or not) and reordering information for the requested fields.
+/// Projects already-bound fields into a decoder leaf mask and post-decode ordering.
 fn get_indices(
-    start_parquet_offset: usize,
     requested_schema: &Schema,
-    fields: &ArrowFields,
+    fields: &[BoundParquetField<'_>],
     mask_indices: &mut Vec<usize>,
-) -> KernelResult<(usize, Vec<ReorderIndex>)> {
+) -> KernelResult<Vec<ReorderIndex>> {
     let mut found_fields = HashSet::with_capacity(requested_schema.num_fields());
     let mut reorder_indices = Vec::with_capacity(requested_schema.num_fields());
     // Missing entries for structs found in parquet but with no selected leaves. These must
     // be appended after all input-consuming entries (Identity/Nested/Cast) because
     // `reorder_struct_array` uses vec position as the index into the parquet reader output.
     let mut deferred_missing = Vec::new();
-    let mut parquet_offset = start_parquet_offset;
-    // for each field, get its position in the parquet (via enumerate), a reference to the arrow
-    // field, and info about where it appears in the requested_schema, or None if the field is not
-    // requested
-    let matched_parquet_fields = match_parquet_fields(requested_schema, fields);
-    for MatchedParquetField {
-        parquet_index,
-        parquet_field: field,
-        kernel_field_info,
-    } in matched_parquet_fields
-    {
-        trace!(
-            "Getting indices for field {} with offset {parquet_offset}, with index {parquet_index}",
-            field.name()
-        );
-        if let Some(KernelFieldInfo {
-            parquet_index: index,
-            field: requested_field,
-            ..
-        }) = kernel_field_info
-        {
-            let requested_type = requested_field.data_type().physical_type();
-            // If the field is a variant, make sure the parquet schema matches the unshredded
-            // variant representation. This is to ensure that shredded reads are not
-            // performed.
-            if requested_type == &DataType::unshredded_variant() {
-                validate_parquet_variant(field)?;
+    for bound in fields {
+        let Some((index, requested_field)) = bound
+            .name
+            .and_then(|name| requested_schema.field_with_index(name))
+        else {
+            continue;
+        };
+        found_fields.insert(requested_field.name());
+        let field = bound.field;
+        let requested_type = requested_field.data_type().physical_type();
+        // If the field is a variant, make sure the parquet schema matches the unshredded
+        // variant representation. This is to ensure that shredded reads are not
+        // performed.
+        if requested_type == &DataType::unshredded_variant() {
+            validate_parquet_variant(field)?;
+        }
+        match field.data_type() {
+            ArrowDataType::Struct(_) => {
+                if let DataType::Struct(requested_schema)
+                | DataType::Variant(requested_schema)
+                | DataType::File(requested_schema) = requested_type
+                {
+                    let mask_before = mask_indices.len();
+                    let children = get_indices(requested_schema, &bound.children, mask_indices)?;
+                    if mask_indices.len() == mask_before && requested_schema.num_fields() > 0 {
+                        // One complete child carries the stored parent's definition levels.
+                        // A partial map, for example, cannot be decoded without its keys.
+                        let carrier = bound
+                            .children
+                            .iter()
+                            .map(|child| &child.leaves)
+                            .filter(|leaves| !leaves.is_empty())
+                            .min_by_key(|leaves| leaves.len())
+                            .ok_or_else(|| {
+                                KernelError::unsupported(format!(
+                                    "No physical leaf can supply validity for struct {}",
+                                    field.name()
+                                ))
+                            })?;
+                        mask_indices.extend(carrier.clone());
+                    }
+                    if mask_indices.len() > mask_before {
+                        reorder_indices.push(ReorderIndex::nested(index, children));
+                    } else {
+                        // The legacy reader can request an empty struct.
+                        deferred_missing.push(ReorderIndex::missing(
+                            index,
+                            Arc::new(requested_field.try_into_arrow()?),
+                        ));
+                    }
+                } else {
+                    return Err(KernelError::unexpected_column_type(field.name()));
+                }
             }
-            match field.data_type() {
-                ArrowDataType::Struct(fields) => {
-                    if let DataType::Struct(requested_schema)
-                    | DataType::Variant(requested_schema)
-                    | DataType::File(requested_schema) = requested_type
-                    {
+            ArrowDataType::List(list_field)
+            | ArrowDataType::LargeList(list_field)
+            | ArrowDataType::ListView(list_field)
+            | ArrowDataType::LargeListView(list_field) => {
+                // we just want to transparently recurse into lists, need to transform the
+                // kernel list data type into a schema
+                if let DataType::Array(array_type) = requested_type {
+                    let requested_schema = schema! {
+                        (StructField::new(
+                            list_field.name().clone(), // so we find it in the inner call
+                            array_type.element_type.clone(),
+                            array_type.contains_null,
+                        )),
+                    };
+                    let mask_before = mask_indices.len();
+                    let mut children =
+                        get_indices(&requested_schema, &bound.children, mask_indices)?;
+                    if mask_indices.len() == mask_before {
+                        // No leaves selected inside this list. Defer a Missing entry.
+                        deferred_missing.push(ReorderIndex::missing(
+                            index,
+                            Arc::new(requested_field.try_into_arrow()?),
+                        ));
+                    } else if children.len() != 1 {
+                        return Err(KernelError::generic(
+                            "List call should not have generated more than one reorder index",
+                        ));
+                    } else {
+                        // safety, checked that we have 1 element
+                        let mut child = children.swap_remove(0);
+                        if let ReorderIndexTransform::Cast(element_target) = &child.transform {
+                            // The recursive plan targets the element type, but this reorder
+                            // entry consumes the outer list column. Cast the complete list so
+                            // Arrow applies the element conversion recursively while retaining
+                            // the physical list wrapper at each nesting level.
+                            let target_field: ArrowField = requested_field.try_into_arrow()?;
+                            let ArrowDataType::List(target_element_field) =
+                                target_field.data_type()
+                            else {
+                                return Err(KernelError::internal_error(
+                                    "Kernel array converted to a non-list Arrow type.",
+                                ));
+                            };
+                            let target_element_field = Arc::new(
+                                target_element_field
+                                    .as_ref()
+                                    .clone()
+                                    .with_data_type(element_target.clone()),
+                            );
+                            let target =
+                                list_type_with_element(field.data_type(), target_element_field)?;
+                            child.transform = ReorderIndexTransform::Cast(target);
+                        }
+                        // the index is wrong, as it's the index from the inner schema.
+                        // Adjust it to be our index
+                        child.index = index;
+                        reorder_indices.push(child);
+                    }
+                } else {
+                    return Err(KernelError::unexpected_column_type(list_field.name()));
+                }
+            }
+            ArrowDataType::Map(key_val_field, _) => {
+                match (key_val_field.data_type(), requested_type) {
+                    (ArrowDataType::Struct(inner_fields), DataType::Map(map_type)) => {
+                        let mut key_val_names = inner_fields.iter().map(|f| f.name().to_string());
+                        let key_name = key_val_names.next().ok_or_else(|| {
+                            KernelError::generic("map fields didn't include a key col")
+                        })?;
+                        let val_name = key_val_names.next().ok_or_else(|| {
+                            KernelError::generic("map fields didn't include a val col")
+                        })?;
+                        if key_val_names.next().is_some() {
+                            return Err(KernelError::generic("map fields had more than 2 members"));
+                        }
+                        let inner_schema = map_type.as_struct_schema(key_name, val_name);
                         let mask_before = mask_indices.len();
-                        let (parquet_advance, children) = get_indices(
-                            parquet_index + parquet_offset,
-                            requested_schema.as_ref(),
-                            fields,
-                            mask_indices,
-                        )?;
-                        // advance the number of parquet fields, but subtract 1 because the
-                        // struct will be counted by the `enumerate` call but doesn't count as
-                        // an actual index. Use saturating_sub to handle empty structs (0 fields).
-                        parquet_offset += parquet_advance.saturating_sub(1);
-                        // If no leaf columns were selected (mask unchanged), the parquet
-                        // reader will omit this struct entirely. We cannot create a Nested
-                        // entry because it would index into a column that doesn't exist.
-                        // The recursive call is still needed for the correct
-                        // `parquet_advance` value.
-                        found_fields.insert(requested_field.name());
-                        if mask_indices.len() > mask_before {
-                            reorder_indices.push(ReorderIndex::nested(index, children));
-                        } else {
-                            // The recursive call resolved all children (as nullable/missing
-                            // or the struct is empty), but no parquet leaves were selected.
-                            // Defer the Missing entry so it appears after all entries that
-                            // consume parquet input columns.
-                            debug_assert_eq!(children.len(), requested_schema.num_fields());
+                        let mut children =
+                            get_indices(&inner_schema, &bound.children, mask_indices)?;
+                        if mask_indices.len() == mask_before {
+                            // No leaves selected inside this map. Defer a Missing entry.
                             deferred_missing.push(ReorderIndex::missing(
                                 index,
                                 Arc::new(requested_field.try_into_arrow()?),
                             ));
+                        } else if children.len() != 2 {
+                            return Err(KernelError::generic(
+                                "Map call should have generated exactly two reorder indices",
+                            ));
+                        } else {
+                            // vec indexing is safe, we checked len above
+                            let mut num_identity_transforms = 0;
+                            if !children[0].needs_transform() {
+                                children[0] = ReorderIndex::identity(0);
+                                num_identity_transforms += 1;
+                            }
+                            if !children[1].needs_transform() {
+                                children[1] = ReorderIndex::identity(1);
+                                num_identity_transforms += 1;
+                            }
+                            let transform = match num_identity_transforms {
+                                2 => ReorderIndex::identity(index),
+                                _ => ReorderIndex::nested(index, children),
+                            };
+                            reorder_indices.push(transform);
                         }
-                    } else {
+                    }
+                    _ => {
                         return Err(KernelError::unexpected_column_type(field.name()));
                     }
                 }
-                ArrowDataType::List(list_field)
-                | ArrowDataType::LargeList(list_field)
-                | ArrowDataType::ListView(list_field)
-                | ArrowDataType::LargeListView(list_field) => {
-                    // we just want to transparently recurse into lists, need to transform the
-                    // kernel list data type into a schema
-                    if let DataType::Array(array_type) = requested_type {
-                        let requested_schema = schema! {
-                            (StructField::new(
-                                list_field.name().clone(), // so we find it in the inner call
-                                array_type.element_type.clone(),
-                                array_type.contains_null,
-                            )),
-                        };
-                        let mask_before = mask_indices.len();
-                        let (parquet_advance, mut children) = get_indices(
-                            parquet_index + parquet_offset,
-                            &requested_schema,
-                            &[list_field.clone()].into(),
-                            mask_indices,
-                        )?;
-                        // see comment above in struct match arm
-                        parquet_offset += parquet_advance - 1;
-                        found_fields.insert(requested_field.name());
-                        if mask_indices.len() <= mask_before {
-                            // No leaves selected inside this list. Defer a Missing entry.
-                            deferred_missing.push(ReorderIndex::missing(
-                                index,
-                                Arc::new(requested_field.try_into_arrow()?),
-                            ));
-                        } else if children.len() != 1 {
-                            return Err(KernelError::generic(
-                                "List call should not have generated more than one reorder index",
-                            ));
-                        } else {
-                            // safety, checked that we have 1 element
-                            let mut child = children.swap_remove(0);
-                            if let ReorderIndexTransform::Cast(element_target) = &child.transform {
-                                // The recursive plan targets the element type, but this reorder
-                                // entry consumes the outer list column. Cast the complete list so
-                                // Arrow applies the element conversion recursively while retaining
-                                // the physical list wrapper at each nesting level.
-                                let target_field: ArrowField = requested_field.try_into_arrow()?;
-                                let ArrowDataType::List(target_element_field) =
-                                    target_field.data_type()
-                                else {
-                                    return Err(KernelError::internal_error(
-                                        "Kernel array converted to a non-list Arrow type.",
-                                    ));
-                                };
-                                let target_element_field = Arc::new(
-                                    target_element_field
-                                        .as_ref()
-                                        .clone()
-                                        .with_data_type(element_target.clone()),
-                                );
-                                let target = list_type_with_element(
-                                    field.data_type(),
-                                    target_element_field,
-                                )?;
-                                child.transform = ReorderIndexTransform::Cast(target);
-                            }
-                            // the index is wrong, as it's the index from the inner schema.
-                            // Adjust it to be our index
-                            child.index = index;
-                            reorder_indices.push(child);
-                        }
-                    } else {
-                        return Err(KernelError::unexpected_column_type(list_field.name()));
-                    }
-                }
-                ArrowDataType::Map(key_val_field, _) => {
-                    match (key_val_field.data_type(), requested_type) {
-                        (ArrowDataType::Struct(inner_fields), DataType::Map(map_type)) => {
-                            let mut key_val_names =
-                                inner_fields.iter().map(|f| f.name().to_string());
-                            let key_name = key_val_names.next().ok_or_else(|| {
-                                KernelError::generic("map fields didn't include a key col")
-                            })?;
-                            let val_name = key_val_names.next().ok_or_else(|| {
-                                KernelError::generic("map fields didn't include a val col")
-                            })?;
-                            if key_val_names.next().is_some() {
-                                return Err(KernelError::generic(
-                                    "map fields had more than 2 members",
-                                ));
-                            }
-                            let inner_schema = map_type.as_struct_schema(key_name, val_name);
-                            let mask_before = mask_indices.len();
-                            let (parquet_advance, mut children) = get_indices(
-                                parquet_index + parquet_offset,
-                                &inner_schema,
-                                inner_fields,
-                                mask_indices,
-                            )?;
-
-                            // advance the number of parquet fields, but subtract 1 because the
-                            // map will be counted by the `enumerate` call but doesn't count as
-                            // an actual index.
-                            parquet_offset += parquet_advance - 1;
-                            found_fields.insert(requested_field.name());
-                            if mask_indices.len() <= mask_before {
-                                // No leaves selected inside this map. Defer a Missing entry.
-                                deferred_missing.push(ReorderIndex::missing(
-                                    index,
-                                    Arc::new(requested_field.try_into_arrow()?),
-                                ));
-                            } else if children.len() != 2 {
-                                return Err(KernelError::generic(
-                                    "Map call should have generated exactly two reorder indices",
-                                ));
-                            } else {
-                                // vec indexing is safe, we checked len above
-                                let mut num_identity_transforms = 0;
-                                if !children[0].needs_transform() {
-                                    children[0] = ReorderIndex::identity(0);
-                                    num_identity_transforms += 1;
-                                }
-                                if !children[1].needs_transform() {
-                                    children[1] = ReorderIndex::identity(1);
-                                    num_identity_transforms += 1;
-                                }
-                                let transform = match num_identity_transforms {
-                                    2 => ReorderIndex::identity(index),
-                                    _ => ReorderIndex::nested(index, children),
-                                };
-                                reorder_indices.push(transform);
-                            }
-                        }
-                        _ => {
-                            return Err(KernelError::unexpected_column_type(field.name()));
-                        }
-                    }
-                }
-                _ => {
-                    // We don't care about matching on nullability or metadata here. These can
-                    // differ between the delta schema and the parquet schema without causing
-                    // issues in reading the data. We fix them up in expression evaluation later.
-                    match super::ensure_data_types::ensure_data_types(
-                        &requested_field.data_type,
-                        field.data_type(),
-                        super::ensure_data_types::ValidationMode::TypesAndNames,
-                    )? {
-                        DataTypeCompat::Identical => {
-                            reorder_indices.push(ReorderIndex::identity(index))
-                        }
-                        DataTypeCompat::NeedsCast(target) => {
-                            reorder_indices.push(ReorderIndex::cast(index, target))
-                        }
-                        DataTypeCompat::Nested => {
-                            return Err(KernelError::internal_error(
-                                "Comparing nested types in get_indices",
-                            ));
-                        }
-                    }
-                    found_fields.insert(requested_field.name());
-                    mask_indices.push(parquet_offset + parquet_index);
-                }
             }
-        } else {
-            // We're NOT selecting this field, but we still need to track how many leaf columns we
-            // skipped over
-            trace!("Skipping over un-selected field: {}", field.name());
-            // offset by number of inner fields. subtract one, because the enumerate still
-            // counts this logical "parent" field
-            parquet_offset += count_cols(field).saturating_sub(1);
+            _ => {
+                // We don't care about matching on nullability or metadata here. These can
+                // differ between the delta schema and the parquet schema without causing
+                // issues in reading the data. We fix them up in expression evaluation later.
+                match super::ensure_data_types::ensure_data_types(
+                    &requested_field.data_type,
+                    field.data_type(),
+                    super::ensure_data_types::ValidationMode::TypesAndNames,
+                )? {
+                    DataTypeCompat::Identical => {
+                        reorder_indices.push(ReorderIndex::identity(index))
+                    }
+                    DataTypeCompat::NeedsCast(target) => {
+                        reorder_indices.push(ReorderIndex::cast(index, target))
+                    }
+                    DataTypeCompat::Nested => {
+                        return Err(KernelError::internal_error(
+                            "Comparing nested types in get_indices",
+                        ));
+                    }
+                }
+                mask_indices.push(bound.leaves.start);
+            }
         }
     }
 
@@ -793,107 +757,96 @@ fn get_indices(
             }
         }
     }
-    Ok((
-        parquet_offset + fields.len() - start_parquet_offset,
-        reorder_indices,
-    ))
+    Ok(reorder_indices)
 }
 
-/// Constructs an iterator where each parquet Field in `fields` is matched
-/// with a a kernel `KernelFieldInfo` representing a StructField.
-///
-/// The iterator returned has a [`MatchedParquetField`] for each element in `parquet_fields`.
-fn match_parquet_fields<'k, 'p>(
-    kernel_schema: &'k StructType,
-    parquet_fields: &'p ArrowFields,
-) -> impl Iterator<Item = MatchedParquetField<'p, 'k>> {
-    type FieldId = i64;
+/// A physical field's identity and leaf range are fixed before either decoder projection.
+struct BoundParquetField<'a> {
+    field: &'a ArrowField,
+    name: Option<&'a str>,
+    leaves: Range<usize>,
+    children: Vec<Self>,
+}
 
-    // Lazily construct a map from the field id to its StructField name.
-    let field_id_to_name: OnceLock<HashMap<FieldId, &String>> = OnceLock::new();
-    let init_field_map = || {
-        kernel_schema
+impl<'a> BoundParquetField<'a> {
+    fn new(
+        field: &'a ArrowField,
+        binding: Option<(&'a str, &'a DataType)>,
+        next_leaf: &mut usize,
+    ) -> Self {
+        let start = *next_leaf;
+        let children = match (field.data_type(), binding.map(|(_, ty)| ty.physical_type())) {
+            (
+                ArrowDataType::Struct(fields),
+                Some(DataType::Struct(schema) | DataType::Variant(schema) | DataType::File(schema)),
+            ) => bind_parquet_fields(schema, fields, next_leaf),
+            (
+                ArrowDataType::List(child)
+                | ArrowDataType::LargeList(child)
+                | ArrowDataType::ListView(child)
+                | ArrowDataType::LargeListView(child),
+                Some(DataType::Array(array)),
+            ) => {
+                vec![Self::new(
+                    child,
+                    Some((child.name(), array.element_type())),
+                    next_leaf,
+                )]
+            }
+            (ArrowDataType::Map(entries, _), Some(DataType::Map(map))) => {
+                match entries.data_type() {
+                    ArrowDataType::Struct(fields) if fields.len() == 2 => fields
+                        .iter()
+                        .zip([map.key_type(), map.value_type()])
+                        .map(|(child, ty)| Self::new(child, Some((child.name(), ty)), next_leaf))
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        if children.is_empty() {
+            *next_leaf += count_cols(field);
+        }
+        Self {
+            field,
+            name: binding.map(|(name, _)| name),
+            leaves: start..*next_leaf,
+            children,
+        }
+    }
+}
+
+fn bind_parquet_fields<'a>(
+    schema: &'a StructType,
+    fields: &'a ArrowFields,
+    next_leaf: &mut usize,
+) -> Vec<BoundParquetField<'a>> {
+    let fields_by_id = LazyCell::new(|| {
+        schema
             .fields()
             .filter_map(
                 |field| match field.get_config_value(&ColumnMetadataKey::ParquetFieldId) {
-                    Some(MetadataValue::Number(fid)) => Some((*fid, field.name())),
+                    Some(MetadataValue::Number(id)) => Some((*id, field)),
                     _ => None,
                 },
             )
-            .collect()
-    };
-
-    parquet_fields
+            .collect::<HashMap<_, _>>()
+    });
+    fields
         .iter()
-        .enumerate()
-        // move is used to take ownership of the `get_matching_kernel_field` closure so that the
-        // iterator can be returned
-        .map(move |(parquet_index, parquet_field)| {
-            // Get the parquet field id
-            let parquet_field_id = parquet_field
+        .map(|field| {
+            let binding = field
                 .metadata()
                 .get(PARQUET_FIELD_ID_META_KEY)
-                .and_then(|x| x.parse::<FieldId>().ok());
-
-            // Get kernel field name by parquet field id if present. Otherwise fallback to using
-            // parquet name.
-            let field_name = parquet_field_id
-                .and_then(|field_id| {
-                    // If the fid to name map hasn't been initialized, construct it and get the
-                    // field name
-                    field_id_to_name
-                        .get_or_init(init_field_map)
-                        .get(&field_id)
-                        .copied()
-                })
-                .unwrap_or_else(|| parquet_field.name());
-
-            // Map the parquet ArrowField to the matching kernel KernelFieldInfo if present.
-            let kernel_field_info =
-                kernel_schema
-                    .field_with_index(field_name)
-                    .and_then(|(idx, field)| {
-                        (!field.is_metadata_column()).then_some(KernelFieldInfo {
-                            parquet_index: idx,
-                            field,
-                        })
-                    });
-
-            MatchedParquetField {
-                parquet_index,
-                parquet_field,
-                kernel_field_info,
-            }
+                .and_then(|id| id.parse::<i64>().ok())
+                .and_then(|id| fields_by_id.get(&id).copied())
+                .or_else(|| schema.field(field.name()))
+                .filter(|f| !f.is_metadata_column())
+                .map(|f| (f.name().as_str(), f.data_type()));
+            BoundParquetField::new(field, binding, next_leaf)
         })
-}
-
-/// Produce parquet column projection and post-decode reordering for a file read.
-///
-/// Returns `(reorder_indices, mask)` where `mask` is `None` when every file leaf is selected.
-/// Uses [`ArrowReaderMetadata::schema`] for logical column matching and
-/// [`ArrowReaderMetadata::parquet_schema`] for the physical [`ProjectionMask`].
-#[internal_api]
-pub(crate) fn parquet_read_plan(
-    requested_schema: &SchemaRef,
-    file_metadata: &ArrowReaderMetadata,
-) -> KernelResult<(Vec<ReorderIndex>, Option<ProjectionMask>)> {
-    let (indices, reorder) = get_requested_indices(requested_schema, file_metadata.schema())?;
-    let mask = generate_mask(file_metadata.parquet_schema(), &indices);
-    Ok((reorder, mask))
-}
-
-fn get_requested_indices(
-    requested_schema: &SchemaRef,
-    file_arrow_schema: &ArrowSchemaRef,
-) -> KernelResult<(Vec<usize>, Vec<ReorderIndex>)> {
-    let mut mask_indices = vec![];
-    let (_, reorder_indexes) = get_indices(
-        0,
-        requested_schema,
-        file_arrow_schema.fields(),
-        &mut mask_indices,
-    )?;
-    Ok((mask_indices, reorder_indexes))
+        .collect()
 }
 
 fn generate_mask(
@@ -965,7 +918,7 @@ fn new_missing_array(field: &ArrowField, num_rows: usize) -> Arc<dyn ArrowArray>
 pub(crate) fn reorder_struct_array(
     input_data: StructArray,
     requested_ordering: &[ReorderIndex],
-    mut row_indexes: Option<&mut FlattenedRangeIterator<i64>>,
+    row_indexes: Option<Int64Array>,
     file_location: Option<&str>,
 ) -> KernelResult<StructArray> {
     trace!("Reordering {input_data:?} with ordering: {requested_ordering:?}");
@@ -1078,21 +1031,19 @@ pub(crate) fn reorder_struct_array(
                     final_fields_cols[reorder_index.index] = Some((field.clone(), array));
                 }
                 ReorderIndexTransform::RowIndex(field) => {
-                    let Some(ref mut row_index_iter) = row_indexes else {
+                    let Some(row_index_array) = &row_indexes else {
                         return Err(KernelError::generic(
-                            "Row index column requested but row index iterator not provided",
+                            "Row index column requested but row index array not provided",
                         ));
                     };
-                    let row_index_array: PrimitiveArray<Int64Type> =
-                        row_index_iter.take(num_rows).collect();
                     require!(
                         row_index_array.len() == num_rows,
                         KernelError::internal_error(
-                            "Row index iterator exhausted before reaching the end of the file"
+                            "Row index array length does not match the batch row count"
                         )
                     );
                     final_fields_cols[reorder_index.index] =
-                        Some((Arc::clone(field), Arc::new(row_index_array)));
+                        Some((Arc::clone(field), Arc::new(row_index_array.clone())));
                 }
                 ReorderIndexTransform::FilePath(field) => {
                     let Some(file_path) = file_location else {
@@ -1769,7 +1720,7 @@ mod tests {
     use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields, Int32Type,
-        Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+        Int64Type, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
     };
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
@@ -1828,6 +1779,16 @@ mod tests {
     /// Generates metadata for a parquet field with id `field_id`.
     fn arrow_fid(field_id: i64) -> HashMap<String, String> {
         HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string())])
+    }
+
+    fn get_requested_indices(
+        schema: &SchemaRef,
+        file_schema: &ArrowSchemaRef,
+    ) -> KernelResult<(Vec<usize>, Vec<ReorderIndex>)> {
+        let fields = bind_parquet_fields(schema, file_schema.fields(), &mut 0);
+        let mut leaves = Vec::new();
+        let ordering = get_indices(schema, &fields, &mut leaves)?;
+        Ok((leaves, ordering))
     }
 
     /// Generates appropriate column mapping metadata for a kernel struct field with column mapping
@@ -2675,7 +2636,7 @@ mod tests {
     }
 
     #[test]
-    fn test_match_parquet_fields_filters_metadata_columns() {
+    fn bind_parquet_fields_skips_metadata_columns() {
         let kernel_schema = schema! {
             not_null "regular_field": INTEGER,
             (StructField::create_metadata_column(
@@ -2692,22 +2653,12 @@ mod tests {
         ]
         .into();
 
-        let matched_fields: Vec<_> =
-            match_parquet_fields(&kernel_schema, &parquet_fields).collect();
+        let matched_fields = bind_parquet_fields(&kernel_schema, &parquet_fields, &mut 0);
 
-        assert_eq!(matched_fields.len(), 3);
-
-        // First field (regular_field) should have kernel_field_info
-        assert!(matched_fields[0].kernel_field_info.is_some());
-        assert_eq!(matched_fields[0].parquet_field.name(), "regular_field");
-
-        // Second field (row_index metadata column) should have None for kernel_field_info
-        assert!(matched_fields[1].kernel_field_info.is_none());
-        assert_eq!(matched_fields[1].parquet_field.name(), "row_index");
-
-        // Third field (another_field) should have kernel_field_info
-        assert!(matched_fields[2].kernel_field_info.is_some());
-        assert_eq!(matched_fields[2].parquet_field.name(), "another_field");
+        assert_eq!(
+            matched_fields.iter().map(|f| f.name).collect::<Vec<_>>(),
+            [Some("regular_field"), None, Some("another_field")]
+        );
     }
 
     #[test]
@@ -2752,7 +2703,7 @@ mod tests {
         let result = reorder_struct_array(arry, &reorder, None, None);
         assert_result_error_with_message(
             result,
-            "Row index column requested but row index iterator not provided",
+            "Row index column requested but row index array not provided",
         );
     }
 
@@ -2768,11 +2719,9 @@ mod tests {
             ),
         ];
 
-        // Create a mock row index iterator
-        #[allow(clippy::single_range_in_vec_init)]
-        let mut row_indexes = vec![(0..4)].into_iter().flatten();
+        let row_indexes: Int64Array = (0..4).collect();
 
-        let ordered = reorder_struct_array(arry, &reorder, Some(&mut row_indexes), None).unwrap();
+        let ordered = reorder_struct_array(arry, &reorder, Some(row_indexes), None).unwrap();
         assert_eq!(ordered.column_names(), vec!["b", "row_idx"]);
 
         // Verify the row index column contains the expected values
@@ -3090,18 +3039,16 @@ mod tests {
         })
     }
 
-    #[test]
-    fn unmatched_struct_before_selected_leaf_ordering() {
-        // Regression: when a struct with no matching children appears BEFORE a selected
-        // leaf in parquet order, the Missing entry must be deferred so the leaf's
-        // Identity entry gets the correct parquet_position in reorder_struct_array.
-        let requested_schema: SchemaRef = schema_ref! {
-            nullable "a": LONG,
-            nullable "stats": {
-                nullable "age": LONG,
-            },
+    #[rstest]
+    fn struct_before_reordered_leaf_uses_projected_input_positions(
+        #[values(false, true)] empty: bool,
+    ) {
+        let children = if empty {
+            schema! {}
+        } else {
+            schema! { nullable "age": LONG }
         };
-        // Parquet has stats BEFORE a
+        let requested_schema = schema_ref! { nullable "a": LONG, nullable "stats": (children) };
         let parquet_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new(
                 "stats",
@@ -3114,23 +3061,34 @@ mod tests {
         ]));
         let (mask_indices, reorder_indices) =
             get_requested_indices(&requested_schema, &parquet_schema).unwrap();
-        // Only "a" should be in the mask (leaf index 1, after stats.id at index 0)
-        assert_eq!(mask_indices, vec![1]);
-        let expected_stats_field = Arc::new(
-            requested_schema
+        if empty {
+            // The legacy reader synthesizes an empty struct without consuming an input column.
+            let stats = requested_schema
                 .field("stats")
                 .unwrap()
                 .try_into_arrow()
-                .unwrap(),
-        );
-        // Identity for "a" must come FIRST (parquet_position 0), then Missing for stats
-        assert_eq!(
-            reorder_indices,
-            vec![
-                ReorderIndex::identity(0),
-                ReorderIndex::missing(1, expected_stats_field),
-            ]
-        );
+                .unwrap();
+            assert_eq!(mask_indices, [1]);
+            assert_eq!(
+                reorder_indices,
+                [
+                    ReorderIndex::identity(0),
+                    ReorderIndex::missing(1, Arc::new(stats))
+                ]
+            );
+        } else {
+            let age = (&StructField::nullable("age", DataType::LONG))
+                .try_into_arrow()
+                .unwrap();
+            assert_eq!(mask_indices, [0, 1]);
+            assert_eq!(
+                reorder_indices,
+                [
+                    ReorderIndex::nested(1, vec![ReorderIndex::missing(0, Arc::new(age))]),
+                    ReorderIndex::identity(0),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -4523,11 +4481,9 @@ mod tests {
     }
 
     #[rstest]
-    fn struct_with_all_nullable_children_unmatched_is_missing(
+    fn struct_with_unmatched_children_selects_one_physical_child(
         #[values(true, false)] struct_nullable: bool,
     ) {
-        // When a struct exists in parquet but none of its children match the requested
-        // schema, the struct should be treated as missing regardless of its nullability.
         let info_field = if struct_nullable {
             StructField::nullable("info", schema! { nullable "z": LONG })
         } else {
@@ -4553,19 +4509,15 @@ mod tests {
         ]));
         let (mask_indices, reorder_indices) =
             get_requested_indices(&requested_schema, &parquet_schema).unwrap();
-        assert_eq!(mask_indices, vec![0]);
-        let expected_info_field = Arc::new(
-            requested_schema
-                .field("info")
-                .unwrap()
-                .try_into_arrow()
-                .unwrap(),
-        );
+        assert_eq!(mask_indices, vec![0, 1]);
+        let missing = (&StructField::nullable("z", DataType::LONG))
+            .try_into_arrow()
+            .unwrap();
         assert_eq!(
             reorder_indices,
             vec![
                 ReorderIndex::identity(0),
-                ReorderIndex::missing(1, expected_info_field),
+                ReorderIndex::nested(1, vec![ReorderIndex::missing(0, Arc::new(missing))]),
             ]
         );
     }

@@ -907,6 +907,15 @@ pub fn evaluate_predicate(
 
                     let right = evaluate_expression(right, batch, None)?;
                     let right = arrow_convert_to_non_view_type(right)?;
+                    if let ArrowDataType::List(element) = right.data_type()
+                        && element.data_type() != left.data_type()
+                    {
+                        return Err(KernelError::invalid_expression(format!(
+                            "IN needle type {} does not match list element type {}",
+                            left.data_type(),
+                            element.data_type()
+                        )));
+                    }
                     if let Some(string_arr) = left.as_string_opt::<i32>()
                         && let Some(list_arr) = right.as_list_opt::<i32>()
                         && list_arr.value_type() == ArrowDataType::Utf8
@@ -2502,6 +2511,17 @@ mod tests {
             assert_eq!(result.null_count(), 0);
             assert_eq!(result.value(0), !expected);
         }
+    }
+
+    #[rstest]
+    fn test_in_rejects_mismatched_list_element_type(#[values(0, 1)] rows: usize) {
+        let (_, list, batch) = in_element_sources(&[Some(1)]);
+        let pred = Pred::binary(BinaryPredicateOp::In, lit(1i64), list);
+        let error = evaluate_predicate(&pred, &batch.slice(0, rows), false).unwrap_err();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::InvalidExpressionEvaluation(_)
+        ));
     }
 
     /// Nested elements (struct, array, map) have no logical comparison, See
