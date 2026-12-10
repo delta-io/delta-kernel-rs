@@ -277,7 +277,8 @@ pub struct TableProperties {
     /// [CHECK constraints]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#check-constraints
     pub check_constraints: Vec<CheckConstraint>,
 
-    /// any unrecognized properties are passed through and ignored by the parser
+    /// Properties with unrecognized keys, or recognized keys whose values fail to parse, are
+    /// passed through unparsed.
     pub unknown_properties: HashMap<String, String>,
 }
 
@@ -621,6 +622,30 @@ mod tests {
                     .contains_key(COLUMN_MAPPING_MAX_COLUMN_ID)
             );
         }
+    }
+
+    #[rstest]
+    #[case::name_lower("name", ColumnMappingMode::Name)]
+    #[case::name_capitalized("Name", ColumnMappingMode::Name)]
+    #[case::name_upper("NAME", ColumnMappingMode::Name)]
+    #[case::id_capitalized("Id", ColumnMappingMode::Id)]
+    #[case::none_upper("NONE", ColumnMappingMode::None)]
+    fn column_mapping_mode_parses_case_insensitively(
+        #[case] value: &str,
+        #[case] expected: ColumnMappingMode,
+    ) {
+        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), value.to_string())]);
+        let parsed = TableProperties::from(properties.iter());
+        assert_eq!(parsed.column_mapping_mode, Some(expected));
+        assert!(parsed.unknown_properties.is_empty());
+    }
+
+    #[test]
+    fn column_mapping_mode_invalid_falls_through_to_unknown() {
+        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), "custom".to_string())]);
+        let parsed = TableProperties::from(properties.iter());
+        assert_eq!(parsed.column_mapping_mode, None);
+        assert_eq!(parsed.unknown_properties, properties);
     }
 
     #[test]
