@@ -28,13 +28,15 @@ impl RootManifestFile {
     }
 
     /// Builds the self-contained `checkpoint` action committing this root manifest at
-    /// `commit_version`. A reader restores from it without replaying earlier commits, so it carries
-    /// the table's protocol and metadata plus every active domain metadata and set transaction
-    /// (this transaction's `dm_changes` and `set_transactions` merged in, newest wins).
+    /// `commit_version`, whose In-Commit Timestamp is `in_commit_timestamp`. A reader restores from
+    /// it without replaying earlier commits, so it carries the table's protocol and metadata plus
+    /// every active domain metadata and set transaction (this transaction's `dm_changes` and
+    /// `set_transactions` merged in, newest wins).
     pub(super) fn compute_checkpoint_action(
         &self,
         engine: &dyn Engine,
         commit_version: Version,
+        in_commit_timestamp: i64,
         table_config: &TableConfiguration,
         dm_changes: &[DomainMetadata],
         set_transactions: &[SetTransaction],
@@ -63,7 +65,12 @@ impl RootManifestFile {
         let version = version_as_i64(commit_version)?;
         let size = i64::try_from(self.file.size)
             .map_err(|_| KernelError::generic("root manifest file size exceeds i64::MAX"))?;
-        let content_root = ContentRoot::new(self.file.location.to_string(), size, version);
+        let content_root = ContentRoot::new(
+            self.file.location.to_string(),
+            size,
+            version,
+            in_commit_timestamp,
+        );
 
         Ok(CheckpointAction::new(
             version,
@@ -118,6 +125,9 @@ mod tests {
     };
     use crate::{KernelResult, Result, create_row};
 
+    /// The In-Commit Timestamp the tests commit their root manifests at.
+    const COMMIT_TIMESTAMP: i64 = 1_000;
+
     fn manifest_file(location: &str, size: u64) -> KernelResult<FileMeta> {
         Ok(FileMeta {
             location: url::Url::parse(location)?,
@@ -161,6 +171,7 @@ mod tests {
         let checkpoint = manifest.compute_checkpoint_action(
             &engine,
             1,
+            COMMIT_TIMESTAMP,
             snapshot.table_configuration(),
             &dm_changes,
             &set_transactions,
@@ -200,6 +211,7 @@ mod tests {
         let checkpoint = manifest.compute_checkpoint_action(
             &engine,
             2,
+            COMMIT_TIMESTAMP,
             snapshot.table_configuration(),
             &[],
             &[],
@@ -243,6 +255,7 @@ mod tests {
         Ok(manifest.compute_checkpoint_action(
             engine,
             snapshot.version() + 1,
+            COMMIT_TIMESTAMP,
             snapshot.table_configuration(),
             &[],
             &[],
@@ -383,7 +396,14 @@ mod tests {
             )])
             .build();
 
-        let checkpoint = manifest.compute_checkpoint_action(&engine, 2, &table_config, &[], &[])?;
+        let checkpoint = manifest.compute_checkpoint_action(
+            &engine,
+            2,
+            COMMIT_TIMESTAMP,
+            &table_config,
+            &[],
+            &[],
+        )?;
         assert!(checkpoint.transactions.is_empty());
         Ok(())
     }
@@ -421,6 +441,7 @@ mod tests {
         let checkpoint = manifest.compute_checkpoint_action(
             &engine,
             3,
+            COMMIT_TIMESTAMP,
             snapshot.table_configuration(),
             std::slice::from_ref(&new_domain_metadata),
             std::slice::from_ref(&new_transaction),
@@ -465,7 +486,12 @@ mod tests {
         let (protocol, metadata) = adaptive_metadata_protocol_and_metadata();
         let checkpoint = CheckpointAction::new(
             3,
-            ContentRoot::new("metadata/root-v3.parquet".to_string(), 1024, 3),
+            ContentRoot::new(
+                "metadata/root-v3.parquet".to_string(),
+                1024,
+                3,
+                COMMIT_TIMESTAMP,
+            ),
             protocol,
             metadata,
             vec![SetTransaction::new("ckpt-app".to_string(), 1, None)],
@@ -520,6 +546,7 @@ mod tests {
         let checkpoint = manifest.compute_checkpoint_action(
             &engine,
             4,
+            COMMIT_TIMESTAMP,
             snapshot.table_configuration(),
             &[],
             &[],
@@ -537,7 +564,12 @@ mod tests {
         let (protocol, metadata) = adaptive_metadata_protocol_and_metadata();
         let mut existing = CheckpointAction::new(
             1,
-            ContentRoot::new("metadata/root-v1.parquet".to_string(), 1024, 1),
+            ContentRoot::new(
+                "metadata/root-v1.parquet".to_string(),
+                1024,
+                1,
+                COMMIT_TIMESTAMP,
+            ),
             protocol,
             metadata,
             vec![],
@@ -572,6 +604,7 @@ mod tests {
         let checkpoint = manifest.compute_checkpoint_action(
             &engine,
             2,
+            COMMIT_TIMESTAMP,
             snapshot.table_configuration(),
             &[],
             &[],
@@ -693,7 +726,12 @@ mod tests {
         let (protocol, metadata) = adaptive_metadata_protocol_and_metadata();
         let existing = CheckpointAction::new(
             1,
-            ContentRoot::new("metadata/root-v1.parquet".to_string(), 1024, 1),
+            ContentRoot::new(
+                "metadata/root-v1.parquet".to_string(),
+                1024,
+                1,
+                COMMIT_TIMESTAMP,
+            ),
             protocol,
             metadata,
             vec![SetTransaction::new("app-1".to_string(), 5, None)],
@@ -716,6 +754,7 @@ mod tests {
         let checkpoint = manifest.compute_checkpoint_action(
             &engine,
             2,
+            COMMIT_TIMESTAMP,
             snapshot.table_configuration(),
             &dm_changes,
             &[],
