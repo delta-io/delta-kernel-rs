@@ -125,6 +125,10 @@ pub(crate) enum SchemaDiffError {
         side: SchemaSide,
         source: KernelError,
     },
+    /// A field has no column mapping ID. The validation exempts only metadata columns, which a
+    /// table schema does not hold.
+    #[error("Field at path '{path}' is missing column mapping ID")]
+    MissingFieldId { path: ColumnName },
     #[error(
         "Field with ID {field_id} at path '{path}' has inconsistent physical names: '{before}' -> '{after}'. Physical names must not change for the same field ID."
     )]
@@ -139,6 +143,11 @@ pub(crate) enum SchemaDiffError {
 impl From<SchemaDiffError> for KernelError {
     /// An invalid schema yields the validator's error unchanged; every other error becomes a
     /// schema error with its message.
+    ///
+    /// The conversion drops which schema is invalid on purpose. It serves callers whose schema
+    /// before the change has already passed validation, so the invalid schema is the one after,
+    /// and the validator's message reaches the user as it is. A caller that needs the side reads
+    /// it from [`SchemaDiffError::InvalidSchema`].
     fn from(error: SchemaDiffError) -> Self {
         match error {
             SchemaDiffError::InvalidSchema { source, .. } => source,
@@ -162,7 +171,8 @@ impl SchemaDiff {
     /// Each schema is first checked with the same validation that the schema of every table
     /// version passes: every field has a field ID and a physical name, no field ID occurs twice,
     /// and the fields of a struct have distinct physical names. Errors come in this order: the
-    /// schema before is invalid, the schema after is invalid, then physical name changes.
+    /// schema before is invalid, the schema after is invalid, a field without a field ID, then
+    /// physical name changes.
     pub(crate) fn try_new(
         before: &StructType,
         after: &StructType,
@@ -282,25 +292,21 @@ impl FieldParent {
 
 /// Computes the difference between two schemas using field IDs for identification
 ///
-/// Both schemas have passed validation for column mapping, so every field has a field ID and a
-/// physical name, and no field ID occurs twice. Fields are matched by their field ID rather than
-/// name,
-/// allowing detection of renames at any nesting level within structs, arrays, and maps.
+/// Fields are matched by their field ID rather than name, allowing detection of renames at any
+/// nesting level within structs, arrays, and maps.
 ///
-/// # Note
-/// It's recommended to use `SchemaDiff::try_new()` instead of calling this function directly:
-///
-/// ```rust,ignore
-/// let diff = SchemaDiff::try_new(&old_schema, &new_schema)?;
-/// ```
+/// Both schemas must have passed the validation that [`SchemaDiff::try_new`] runs first. That
+/// validation guarantees physical names and unique field IDs; on other schemas the result can be
+/// wrong without an error.
 ///
 /// # Arguments
 /// * `before` - The before/original schema
 /// * `after` - The after/new schema to compare against
 ///
 /// # Returns
-/// A `SchemaDiff` describing all changes including nested fields, or an error if the schemas are
-/// invalid
+/// A `SchemaDiff` describing all changes including nested fields, or
+/// [`SchemaDiffError::MissingFieldId`] for a field without a field ID, or
+/// [`SchemaDiffError::PhysicalNameChanged`] for a field ID whose physical name changes
 fn compute_schema_diff(
     before: &StructType,
     after: &StructType,
@@ -309,9 +315,9 @@ fn compute_schema_diff(
     let root = ColumnName::default();
     let root_parent = FieldParent::default();
     let mut before_fields = Vec::new();
-    collect_all_fields_with_paths(before, &root, &root_parent, &mut before_fields);
+    collect_all_fields_with_paths(before, &root, &root_parent, &mut before_fields)?;
     let mut after_fields = Vec::new();
-    collect_all_fields_with_paths(after, &root, &root_parent, &mut after_fields);
+    collect_all_fields_with_paths(after, &root, &root_parent, &mut after_fields)?;
 
     // Build maps by field ID
     let before_by_id = build_field_map_by_id(&before_fields);
@@ -492,11 +498,11 @@ fn collect_fields_from_datatype(
     parent_path: &ColumnName,
     parent: &FieldParent,
     out: &mut Vec<FieldWithPath>,
-) {
+) -> Result<(), SchemaDiffError> {
     match data_type {
         DataType::Struct(struct_type) => {
             // Collect fields from this struct
-            collect_all_fields_with_paths(struct_type, parent_path, parent, out);
+            collect_all_fields_with_paths(struct_type, parent_path, parent, out)?;
         }
         DataType::Array(array_type) => {
             // TODO: Add IcebergCompatV2 support - check that array nested field IDs remain stable
@@ -511,7 +517,7 @@ fn collect_fields_from_datatype(
                 &element_path,
                 &parent.with_segment("element"),
                 out,
-            );
+            )?;
         }
         DataType::Map(map_type) => {
             // TODO: Add IcebergCompatV2 support - check that map nested field IDs remain stable
@@ -526,7 +532,7 @@ fn collect_fields_from_datatype(
                 &key_path,
                 &parent.with_segment("key"),
                 out,
-            );
+            )?;
 
             let value_path = joined_column_name!(parent_path, "value");
             collect_fields_from_datatype(
@@ -534,27 +540,27 @@ fn collect_fields_from_datatype(
                 &value_path,
                 &parent.with_segment("value"),
                 out,
-            );
+            )?;
         }
         _ => {
             // Primitive types don't have nested fields
         }
     }
+    Ok(())
 }
 
-/// Recursively collects all struct fields with their paths from a schema. After validation,
-/// only metadata columns have no field ID; they are skipped.
+/// Recursively collects all struct fields with their paths from a schema
 fn collect_all_fields_with_paths(
     schema: &StructType,
     parent_path: &ColumnName,
     parent: &FieldParent,
     out: &mut Vec<FieldWithPath>,
-) {
+) -> Result<(), SchemaDiffError> {
     for field in schema.fields() {
         let field_path = parent_path.join(&ColumnName::new([field.name()]));
 
         let Some(field_id) = field.column_mapping_id() else {
-            continue;
+            return Err(SchemaDiffError::MissingFieldId { path: field_path });
         };
 
         out.push(FieldWithPath {
@@ -569,8 +575,9 @@ fn collect_all_fields_with_paths(
             field_id: Some(field_id),
             container_segments: Vec::new(),
         };
-        collect_fields_from_datatype(field.data_type(), &field_path, &child_parent, out);
+        collect_fields_from_datatype(field.data_type(), &field_path, &child_parent, out)?;
     }
+    Ok(())
 }
 
 /// Builds a map from field ID to FieldWithPath. After validation, a field ID occurs at most once.
@@ -3477,6 +3484,22 @@ mod tests {
         SchemaSide::After,
         "lacks the delta.columnMapping.physicalName annotation",
     )]
+    #[case::field_without_a_physical_name_inside_an_array_element(
+        schema! { (field("a", array(int_struct("x", 2), true), 1)) },
+        schema! { (field("a", array(schema! { (with_only_id("x", 2)) }, true), 1)) },
+        SchemaSide::After,
+        "lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::field_without_an_id_inside_a_map_value(
+        schema! {
+            (field("m", map(DataType::STRING, schema! {
+                (stored_as("v", DataType::INTEGER, "col_2")),
+            }, true), 1)),
+        },
+        schema! { (field("m", map(DataType::STRING, int_struct("v", 2), true), 1)) },
+        SchemaSide::Before,
+        "lacks the delta.columnMapping.id annotation",
+    )]
     #[case::removed_field_without_a_physical_name(
         schema! { (with_only_id("a", 1)) },
         schema! {},
@@ -3511,5 +3534,50 @@ mod tests {
 
         // THEN: the validator rejects that schema
         assert_invalid_schema(result, side, message);
+    }
+
+    #[test]
+    fn test_a_field_without_a_field_id_is_an_error() {
+        // GIVEN: an added field with a malformed `delta.metadataSpec`, which exempts it from the
+        // column mapping validation, and without a field ID
+        let lost = StructField::nullable("lost", DataType::INTEGER)
+            .add_metadata([("delta.metadataSpec", MetadataValue::Boolean(false))]);
+        let before = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) };
+        let after = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)), (lost) };
+
+        // WHEN: the schemas are diffed
+        let result = SchemaDiff::try_new(&before, &after);
+
+        // THEN: the field is reported instead of being left out of the diff
+        let Err(SchemaDiffError::MissingFieldId { path }) = &result else {
+            panic!("expected an error for the field without an ID, got {result:?}");
+        };
+        assert_eq!(*path, column_name!("lost"));
+    }
+
+    #[test]
+    fn test_conversion_to_kernel_error_does_not_wrap_the_validator_error() {
+        // GIVEN: an invalid schema, and a field ID that gets a new physical name
+        let invalid = schema! { (with_only_id("a", 1)) };
+        let valid = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) };
+        let new_physical_name = schema! { (mapped_as("a", DataType::INTEGER, 1, "col_2")) };
+
+        // WHEN: the errors are converted into `KernelError`s
+        let invalid_error = KernelError::from(SchemaDiff::try_new(&invalid, &valid).unwrap_err());
+        let name_error =
+            KernelError::from(SchemaDiff::try_new(&valid, &new_physical_name).unwrap_err());
+
+        // THEN: the validator's error is passed on as it is, and the other error becomes a
+        // schema error with its message
+        assert_eq!(
+            invalid_error.to_string(),
+            "Schema error: Column mapping is enabled but field 'a' lacks the \
+             delta.columnMapping.physicalName annotation"
+        );
+        assert_eq!(
+            name_error.to_string(),
+            "Schema error: Field with ID 1 at path 'a' has inconsistent physical names: 'col_1' -> \
+             'col_2'. Physical names must not change for the same field ID."
+        );
     }
 }
