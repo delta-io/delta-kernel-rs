@@ -92,7 +92,6 @@ use crate::{
     SnapshotRef, Version,
 };
 
-mod collation_stats;
 pub(crate) mod data_skipping;
 pub(crate) mod field_classifiers;
 pub mod log_replay;

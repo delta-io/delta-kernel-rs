@@ -44,6 +44,7 @@ use crate::{
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 mod adaptive_metadata;
+mod collation_stats;
 #[cfg(feature = "geo-type-in-dev")]
 mod geometry_stats;
 mod variant_stats;
