@@ -588,8 +588,8 @@ fn evaluate_case_when(
         if true_count == 0 {
             continue;
         }
-        // A scalar condition (literal-only IN) or an all-TRUE condition selects every remaining
-        // row, so skip filtering.
+        // Every remaining row is TRUE, so skip filtering: either a full-length all-TRUE mask or a
+        // scalar TRUE from a literal-only IN predicate (FALSE and NULL scalars were skipped above).
         if condition.len() == 1
             || (condition.len() == remaining_rows.len() && true_count == remaining_rows.len())
         {
