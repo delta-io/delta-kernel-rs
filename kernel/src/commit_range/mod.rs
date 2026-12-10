@@ -306,11 +306,12 @@ impl CommitActionsIterator {
     }
 }
 
-/// Adds commit-version context to `error`, whichever kind it is.
+/// Adds commit-version context to Kernel and Delta errors, leaving engine failures unchanged.
 fn add_version_context(version: Version, error: Error) -> Error {
     match error {
         Error::Kernel(error) => Error::Kernel(with_version_context(version, error)),
         Error::Delta(error) => Error::Delta(error.with_context(format!("commit v={version}"))),
+        Error::Engine(error) => Error::Engine(error),
     }
 }
 
@@ -422,7 +423,10 @@ mod tests {
     use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
     use crate::unit_test_utils::TestCancellationToken;
     use crate::utils::FoldWithOption as _;
-    use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot};
+    use crate::{
+        DeltaError, DeltaErrorCondition, EngineError, EngineErrorCondition, Error, LogPath,
+        Snapshot,
+    };
 
     /// Open a `CommitRange` over `table-with-dv-small` with a matching anchor snapshot.
     /// `start_version` drives both the range's start version and the snapshot's version.
@@ -440,6 +444,26 @@ mod tests {
             .build(engine.as_ref())
             .unwrap();
         (range, engine, anchor_snapshot)
+    }
+
+    #[test]
+    fn version_context_preserves_engine_error() {
+        let engine_error = EngineError::new(
+            EngineErrorCondition::Cancelled,
+            Some(Box::new(KernelError::generic("native failure"))),
+        );
+        let expected_backtrace = format!("{:?}", engine_error.backtrace());
+        let error = add_version_context(7, engine_error.into());
+        let Error::Engine(error) = error else {
+            panic!("expected an engine error");
+        };
+        assert_eq!(error.condition(), &EngineErrorCondition::Cancelled);
+        assert_eq!(error.to_string(), "operation cancelled");
+        assert_eq!(format!("{:?}", error.backtrace()), expected_backtrace);
+        assert!(matches!(
+            std::error::Error::source(&error).unwrap().downcast_ref::<KernelError>(),
+            Some(KernelError::Generic(message)) if message == "native failure"
+        ));
     }
 
     #[test]
