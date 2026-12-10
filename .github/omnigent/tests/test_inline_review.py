@@ -299,6 +299,22 @@ class InlineReviewTest(unittest.TestCase):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
 
+    def test_error_reviewer_prefers_implemented_delta_errors(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = _configured_prompt(
+            reviewer_dir / "agents/error-validity-reviewer/config.yaml"
+        )
+        instructions = " ".join(instructions.split())
+        self.assertIn("Prefer `DeltaError` already implemented in Kernel", instructions)
+        self.assertIn("kernel/src/error/delta_error.rs", instructions)
+        self.assertIn("kernel/src/error/delta_error_condition/", instructions)
+        self.assertIn("A catalog entry alone does not make an error available in Kernel", instructions)
+        self.assertIn(
+            "Do not require a catalog or Rust API addition solely to replace a specific error",
+            instructions,
+        )
+        self.assertNotIn("allowed and encouraged", instructions)
+
     def test_error_reviewer_omits_legacy_audit_format(self) -> None:
         repository = Path(__file__).parents[3]
         instructions = (

@@ -13,27 +13,27 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  `map_err`, and `?` conversions through to the public API or connector entry point. Check the
  returned type, variant or `DeltaErrorCondition`, and callers that classify it. Look for lost
  source errors, context, or backtraces and incompatible changes to error identifiers.
-3. **Check error definitions.** Use Kernel's checked-in catalog and Rust error types to evaluate
- the error choice. A Delta error may fit even if Kernel has not implemented it. Verify that
- proposed replacements exist, or explicitly propose adding them.
+3. **Check error definitions.** Inspect Kernel's Rust error types and constructors to find an
+ applicable existing error. Use the checked-in catalog to verify its meaning and parameters.
+ A catalog entry alone does not make an error available in Kernel.
 
 ## References
 
 - **Error policy:** governing project guidance and the result-alias rustdoc in `kernel/src/error.rs`.
+- **Implemented Delta errors:** constructors in `kernel/src/error/delta_error.rs` and conditions
+  in `kernel/src/error/delta_error_condition/`, re-exported by `kernel/src/error.rs`.
 - **Delta error definitions:** Kernel's checked-in `kernel/error_catalog/delta-error-classes.json`.
   Use `kernel/error_catalog/selected-conditions.json`
   for Kernel's allowlist, `kernel/error_catalog/source.json` for the catalog revision, and
-  `kernel/error_catalog/README.md` for generation instructions when a fix needs a catalog addition.
+  `kernel/error_catalog/README.md` when reviewing a catalog addition.
 - **Rust error types:** enums, constructors, wrappers, and conversions on the affected paths.
 
 ## Review Criteria
 
-1. **Prefer `DeltaError` when applicable and sufficient context exists.** Check the Delta error
- catalog for an entry that describes when the failure occurs and has parameters with the
- required meanings. An existing Delta error is an entry already defined in that catalog, even
- if it is not yet in Kernel's allowlist or implemented in Rust. Adding a matching Delta error
- to the allowlist in `kernel/error_catalog/` and adding the Rust support needed to use it is
- allowed and encouraged. If adoption would require a disproportionate migration of otherwise
+1. **Prefer `DeltaError` already implemented in Kernel when applicable and sufficient context exists.**
+ Verify that the available condition and constructor describe the failure and accept parameters
+ with the required meanings. Do not require a catalog or Rust API addition solely to replace a
+ specific error. If adoption would require a disproportionate migration of otherwise
  unaffected public signatures and callers to `Result<T>`, allow a specific `KernelError` and
  treat Delta error adoption as a non-blocking follow-up. Identify the affected signatures and
  callers rather than assuming that migration is broad.
@@ -43,7 +43,7 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  failure.
 3. **Add new errors only when no suitable error can be reused within the change's scope.**
  New errors should have descriptive names and typed fields for relevant context. To justify a
- new error, identify the Delta error definitions, module error types, and `KernelError`
+ new error, identify the implemented Delta errors, module error types, and `KernelError`
  variants considered and explain why they do not fit.
 4. **Check caller conversions before flagging a helper's error type.** A helper may return
  `KernelError` when a caller uses context the helper lacks to convert it to the appropriate
