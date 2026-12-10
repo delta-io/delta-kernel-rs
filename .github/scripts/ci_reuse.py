@@ -310,13 +310,30 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: di
             "checkout_sha": checkout, "queue_sha": candidate, "jobs": markers}
 
 
-def read_command(command: list[str], directory: str) -> str:
-    return subprocess.run(command, cwd=directory, check=True, capture_output=True,
-                          encoding="utf-8", timeout=TIMEOUT_SECONDS).stdout.strip()
+def read_checkout_head(directory: str) -> str:
+    """Return the checkout's HEAD commit using a fixed Git query."""
+    return subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=directory,
+                          check=True, capture_output=True, encoding="utf-8",
+                          timeout=TIMEOUT_SECONDS).stdout.strip()
+
+
+def read_rust_tool_version(tool: str, toolchain: str, directory: str) -> str:
+    """Read a supported Rust tool's version from the stable or nightly toolchain."""
+    commands = {"rustc": ["rustc", "-Vv"],
+                "rustdoc": ["rustdoc", "-Vv"],
+                "cargo": ["cargo", "-Vv"],
+                "clippy": ["clippy-driver", "--version"],
+                "miri": ["cargo", "miri", "--version"],
+                "nextest": ["cargo", "nextest", "--version"]}
+    require(tool in commands, "Rust tool is unsupported")
+    require(toolchain in ("stable", "nightly"), "Rust toolchain is unsupported")
+    return subprocess.run(["rustup", "run", toolchain, *commands[tool]], cwd=directory,
+                          check=True, capture_output=True, encoding="utf-8",
+                          timeout=TIMEOUT_SECONDS).stdout.strip()
 
 
 def runtime_inputs(env: dict, toolchain: str, components: list[str], nextest: bool,
-                   ffi_changed: str | None, probe=read_command) -> dict:
+                   ffi_changed: str | None, read_version=read_rust_tool_version) -> dict:
     """Read the hosted image and probe Rust tools outside the checkout."""
     require(env.get("RUSTUP_TOOLCHAIN") == toolchain,
             "job does not retain the fingerprinted Rust toolchain")
@@ -333,19 +350,15 @@ def runtime_inputs(env: dict, toolchain: str, components: list[str], nextest: bo
     directory = env.get("RUNNER_TEMP")
     require(bool(directory) and Path(directory).is_dir(),
             "runner temporary directory is unavailable")
-    commands = [("rustc", ["rustc", "-Vv"], "rustc "),
-                ("rustdoc", ["rustdoc", "-Vv"], "rustdoc "),
-                ("cargo", ["cargo", "-Vv"], "cargo ")]
+    tools = [("rustc", "rustc "), ("rustdoc", "rustdoc "), ("cargo", "cargo ")]
     for component in sorted(set(components)):
-        command = (["clippy-driver", "--version"] if component == "clippy"
-                   else ["cargo", "miri", "--version"])
         expected = "clippy " if component == "clippy" else "miri "
-        commands.append((component, command, expected))
+        tools.append((component, expected))
     if nextest:
-        commands.append(("nextest", ["cargo", "nextest", "--version"], "cargo-nextest "))
+        tools.append(("nextest", "cargo-nextest "))
     versions = {}
-    for name, command, expected in commands:
-        output = probe(["rustup", "run", toolchain, *command], directory).strip()
+    for name, expected in tools:
+        output = read_version(name, toolchain, directory).strip()
         require(output.startswith(expected) and len(output) <= 16 * 1024,
                 name + " version is unavailable")
         versions[name] = output
@@ -365,7 +378,7 @@ def runtime_fingerprint(inputs: dict) -> str:
 
 
 def job_result(event: dict, env: dict, args: argparse.Namespace, details: dict, api=None,
-               probe=read_command) -> dict:
+               read_head=read_checkout_head, read_version=read_rust_tool_version) -> dict:
     """Publish a PR identity or report whether this queue worker matches its source job."""
     result = {"reuse": "false"}
     event_name = env.get("GITHUB_EVENT_NAME")
@@ -409,10 +422,10 @@ def job_result(event: dict, env: dict, args: argparse.Namespace, details: dict, 
         checkout = checked_sha(env.get("GITHUB_SHA"), "PR merge checkout")
     # A workflow can set a checkout ref independently of the event SHA. Both the producer and
     # the consumer must be on the commit they claim to validate.
-    require(probe(["git", "rev-parse", "--verify", "HEAD"], env["GITHUB_WORKSPACE"]) == checkout,
+    require(read_head(env["GITHUB_WORKSPACE"]) == checkout,
             "checked-out HEAD differs from the event SHA", "checkout_mismatch")
     inputs = runtime_inputs(env, args.toolchain, args.component, args.nextest,
-                            args.ffi_changed, probe)
+                            args.ffi_changed, read_version)
     details["inputs"] = inputs
     fingerprint = runtime_fingerprint(inputs)
     result["identity"] = ":".join(("v2", checkout, base, head, fingerprint))
@@ -448,7 +461,8 @@ def write_outputs(outputs: dict, env: dict) -> None:
             output.write(name + "=" + value + "\n")
 
 
-def main(argv=None, env=None, api=None, probe=read_command) -> int:
+def main(argv=None, env=None, api=None, read_head=read_checkout_head,
+         read_version=read_rust_tool_version) -> int:
     """Write verified reuse outputs, or request fresh CI when evidence is unavailable."""
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -478,7 +492,7 @@ def main(argv=None, env=None, api=None, probe=read_command) -> int:
             outputs["source"] = serialized
             details.update(decision="source_verified", reason="matching_pr_build")
         elif args.command == "job" and event_name in ("pull_request", "merge_group"):
-            outputs = job_result(read_event(env), env, args, details, api, probe)
+            outputs = job_result(read_event(env), env, args, details, api, read_head, read_version)
             if outputs["reuse"] == "true":
                 details.update(decision="would_reuse", reason="matching_inputs")
             else:
