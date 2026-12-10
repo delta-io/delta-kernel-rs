@@ -51,6 +51,7 @@ use handle::Handle;
 extern crate self as delta_kernel_ffi;
 
 mod alloc_stats;
+pub use alloc_stats::{HeapMemoryStats, get_heap_memory_stats, reset_heap_memory_stats};
 mod panic;
 
 pub mod checkpoint;

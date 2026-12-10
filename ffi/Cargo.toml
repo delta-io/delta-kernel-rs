@@ -96,7 +96,6 @@ adaptive-metadata-in-dev = ["delta_kernel/adaptive-metadata-in-dev"]
 # Tracking global allocator for process-wide Rust heap current/maximum bytes, readable via
 # `*_heap_bytes`, `get_heap_memory_stats`, and `reset_heap_memory_stats`;
 # `alloc_tracking_enabled` reports whether tracking is enabled. Off by default.
-# Only enable when building the cdylib:
-# this crate is also an rlib, so `#[global_allocator]` applies to any Rust binary that
-# links it and conflicts with a binary that installs its own (jemalloc, dhat, ...).
+# When linked as an rlib, this installs the allocator in the final Rust binary, which
+# must not install another global allocator (jemalloc, dhat, ...).
 alloc-tracking = []
