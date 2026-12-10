@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use super::{
     ColumnMetadataKey, ColumnName, DataType, MakePhysical, MetadataKey, StructField, StructType,
 };
-use crate::KernelError;
 use crate::table_features::ColumnMappingMode;
+use crate::{KernelError, KernelResult};
 
 /// The difference between two schemas of a table: the fields that were added, removed, or
 /// changed.
@@ -110,10 +110,6 @@ pub(crate) enum SchemaDiffError {
         side: SchemaSide,
         source: KernelError,
     },
-    /// A field has no column mapping ID. The validation exempts only metadata columns, which a
-    /// table schema does not hold.
-    #[error("Field at path '{path}' is missing column mapping ID")]
-    MissingFieldId { path: ColumnName },
     /// A field ID has two physical names.
     #[error(
         "Field with ID {field_id} at path '{path}' has inconsistent physical names: '{before}' -> '{after}'. Physical names must not change for the same field ID."
@@ -126,7 +122,8 @@ pub(crate) enum SchemaDiffError {
     },
     /// The field at the same physical path has a different field ID.
     #[error(
-        "Field at path '{path}' keeps its physical name but changes its column mapping ID from {before} to {after}"
+        "Field at path '{path}' keeps its physical name but changes its column mapping ID from \
+         {before} to {after}"
     )]
     FieldIdChanged {
         path: ColumnName,
@@ -183,8 +180,9 @@ impl SchemaDiff {
             MakePhysical::validate_read_column_mapping(mode, schema)
                 .map_err(|source| SchemaDiffError::InvalidSchema { side, source })?;
         }
-        check_field_ids(before, after, mode)?;
-        Ok(SchemaWalk::run(before, mode, after, mode))
+        let diff = SchemaWalk::run(before, mode, after, mode)?;
+        check_physical_names(before, after, mode)?;
+        Ok(diff)
     }
 
     /// Returns true if there are no differences between the schemas
@@ -200,7 +198,9 @@ impl SchemaDiff {
     }
 
     /// Returns true if the diff has an added non-nullable field, or an update with a breaking
-    /// change (see `is_breaking_change`).
+    /// change (see `is_breaking_change`). A field that moves to another parent and keeps its
+    /// field ID is a removed and an added field, and counts as breaking only through the added
+    /// field.
     pub(crate) fn has_breaking_changes(&self) -> bool {
         self.breaking_changes
     }
@@ -268,7 +268,9 @@ impl SchemaDiff {
 }
 
 /// One recursive walk over two schemas in parallel. A pair of structs matches its fields by
-/// physical name; unmatched fields are removed or added, and their subtrees are not visited.
+/// physical name; unmatched fields are removed or added, and their subtrees are not visited. The
+/// walk fails on the first matched pair, in the order of the schema before, whose field IDs
+/// differ.
 struct SchemaWalk {
     before_mode: ColumnMappingMode,
     after_mode: ColumnMappingMode,
@@ -283,7 +285,7 @@ impl SchemaWalk {
         before_mode: ColumnMappingMode,
         after: &StructType,
         after_mode: ColumnMappingMode,
-    ) -> SchemaDiff {
+    ) -> KernelResult<SchemaDiff, SchemaDiffError> {
         let mut walk = Self {
             before_mode,
             after_mode,
@@ -292,15 +294,15 @@ impl SchemaWalk {
             updated_fields: Vec::new(),
         };
         let root = ColumnName::default();
-        walk.compare_structs(before, after, &root, &root);
+        walk.compare_structs(before, after, &root, &root)?;
         let breaking_changes =
             compute_has_breaking_changes(&walk.added_fields, &walk.updated_fields);
-        SchemaDiff {
+        Ok(SchemaDiff {
             added_fields: walk.added_fields,
             removed_fields: walk.removed_fields,
             updated_fields: walk.updated_fields,
             breaking_changes,
-        }
+        })
     }
 
     /// Compares the fields of two structs. `before_path` and `after_path` are the paths of the
@@ -311,7 +313,7 @@ impl SchemaWalk {
         after: &'a StructType,
         before_path: &ColumnName,
         after_path: &ColumnName,
-    ) {
+    ) -> KernelResult<(), SchemaDiffError> {
         // The differ relies on the schema validation for unique physical names within a struct, and
         // a table schema does not contain metadata columns.
         let mut unmatched: HashMap<_, _> = after
@@ -323,12 +325,13 @@ impl SchemaWalk {
             match unmatched.remove(before_field.physical_name(self.before_mode)) {
                 Some(after_field) => {
                     let field_after_path = child_path(after_path, after_field.name());
+                    check_field_id(before_field, after_field, &field_after_path)?;
                     self.compare_fields(
                         before_field,
                         after_field,
                         field_before_path,
                         field_after_path,
-                    )
+                    )?
                 }
                 None => self.removed_fields.push(UnmatchedField {
                     field: before_field.clone(),
@@ -346,6 +349,7 @@ impl SchemaWalk {
                 });
             }
         }
+        Ok(())
     }
 
     /// Compares two matched fields, then the structs nested in their types.
@@ -355,7 +359,7 @@ impl SchemaWalk {
         after: &'a StructField,
         before_path: ColumnName,
         after_path: ColumnName,
-    ) {
+    ) -> KernelResult<(), SchemaDiffError> {
         let mut changes = Vec::new();
         if before.name() != after.name() {
             changes.push(FieldChangeKind::Renamed);
@@ -389,8 +393,9 @@ impl SchemaWalk {
                 after_struct,
                 &position_path(&before_path, &position),
                 &position_path(&after_path, &position),
-            );
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -559,51 +564,52 @@ fn position_path(parent: &ColumnName, position: &[&str]) -> ColumnName {
     parent.join(&ColumnName::new(position.iter().copied()))
 }
 
-/// One step of a physical path: a field by its physical name, or a position inside an array or a
-/// map. Two fields are matched by the walk exactly if their physical paths are equal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PhysicalStep<'a> {
-    Field(&'a str),
-    Container(&'static str),
+/// Checks that two fields matched at the same physical path have the same field ID. A field
+/// without a field ID is a metadata column, which the validation exempts.
+fn check_field_id(
+    before: &StructField,
+    after: &StructField,
+    after_path: &ColumnName,
+) -> KernelResult<(), SchemaDiffError> {
+    if let (Some(before_id), Some(after_id)) =
+        (before.column_mapping_id(), after.column_mapping_id())
+        && before_id != after_id
+    {
+        return Err(SchemaDiffError::FieldIdChanged {
+            path: after_path.clone(),
+            before: before_id,
+            after: after_id,
+        });
+    }
+    Ok(())
 }
 
-/// A field of a schema in mode `name` or `id`, as the field ID checks see it.
+/// A field of a schema in mode `name` or `id`, as the physical name check sees it.
 struct IndexedField<'a> {
     field_id: i64,
     physical_name: &'a str,
-    physical_path: Vec<PhysicalStep<'a>>,
     path: ColumnName,
 }
 
-/// Checks the field IDs of two schemas in the same mode `name` or `id` against the matching by
-/// physical name: the field at a physical path keeps its field ID, then a field ID keeps its
-/// physical name. Both schemas have passed validation for `mode`.
-fn check_field_ids(
+/// Checks that a field ID keeps its physical name between two schemas in the same mode `name` or
+/// `id`, wherever the field is in either schema, and reports the first field in the schema
+/// before that does not. Both schemas have passed validation for `mode`.
+fn check_physical_names(
     before: &StructType,
     after: &StructType,
     mode: ColumnMappingMode,
-) -> Result<(), SchemaDiffError> {
-    let before = index_field_ids(before, mode);
-    let after = index_field_ids(after, mode);
-    let after_by_path: HashMap<_, _> = after
-        .iter()
-        .map(|field| (field.physical_path.as_slice(), field))
+) -> KernelResult<(), SchemaDiffError> {
+    let after_by_id: HashMap<_, _> = index_field_ids(after, mode)
+        .into_iter()
+        .map(|field| (field.field_id, field))
         .collect();
-    if let Some((before, after)) = before.iter().find_map(|before| {
-        let after = after_by_path.get(before.physical_path.as_slice())?;
-        (after.field_id != before.field_id).then_some((before, after))
-    }) {
-        return Err(SchemaDiffError::FieldIdChanged {
-            path: after.path.clone(),
-            before: before.field_id,
-            after: after.field_id,
+    let changed = index_field_ids(before, mode)
+        .into_iter()
+        .find_map(|before| {
+            let after = after_by_id.get(&before.field_id)?;
+            (after.physical_name != before.physical_name).then_some((before, after))
         });
-    }
-    let after_by_id: HashMap<_, _> = after.iter().map(|field| (field.field_id, field)).collect();
-    if let Some((before, after)) = before.iter().find_map(|before| {
-        let after = after_by_id.get(&before.field_id)?;
-        (after.physical_name != before.physical_name).then_some((before, after))
-    }) {
+    if let Some((before, after)) = changed {
         return Err(SchemaDiffError::PhysicalNameChanged {
             field_id: before.field_id,
             path: after.path.clone(),
@@ -619,14 +625,13 @@ fn check_field_ids(
 /// have none; the fields inside variant and file types are not visited.
 fn index_field_ids(schema: &StructType, mode: ColumnMappingMode) -> Vec<IndexedField<'_>> {
     let mut fields = Vec::new();
-    index_struct(schema, mode, &[], &ColumnName::default(), &mut fields);
+    index_struct(schema, mode, &ColumnName::default(), &mut fields);
     fields
 }
 
 fn index_struct<'a>(
     schema: &'a StructType,
     mode: ColumnMappingMode,
-    physical_parent: &[PhysicalStep<'a>],
     parent: &ColumnName,
     out: &mut Vec<IndexedField<'a>>,
 ) {
@@ -635,50 +640,35 @@ fn index_struct<'a>(
             continue;
         };
         let path = child_path(parent, field.name());
-        let physical_name = field.physical_name(mode);
-        let physical_path = with_step(physical_parent, PhysicalStep::Field(physical_name));
         out.push(IndexedField {
             field_id,
-            physical_name,
-            physical_path: physical_path.clone(),
+            physical_name: field.physical_name(mode),
             path: path.clone(),
         });
-        index_type(field.data_type(), mode, &physical_path, &path, out);
+        index_type(field.data_type(), mode, &path, out);
     }
 }
 
 fn index_type<'a>(
     data_type: &'a DataType,
     mode: ColumnMappingMode,
-    physical_path: &[PhysicalStep<'a>],
     path: &ColumnName,
     out: &mut Vec<IndexedField<'a>>,
 ) {
-    let container = |step: &'static str, data_type: &'a DataType, out: &mut Vec<_>| {
-        let physical_path = with_step(physical_path, PhysicalStep::Container(step));
-        index_type(
-            data_type,
-            mode,
-            &physical_path,
-            &child_path(path, step),
-            out,
-        )
-    };
     match data_type {
-        DataType::Struct(fields) => index_struct(fields, mode, physical_path, path, out),
-        DataType::Array(array) => container("element", array.element_type(), out),
+        DataType::Struct(fields) => index_struct(fields, mode, path, out),
+        DataType::Array(array) => index_type(
+            array.element_type(),
+            mode,
+            &child_path(path, "element"),
+            out,
+        ),
         DataType::Map(map) => {
-            container("key", map.key_type(), out);
-            container("value", map.value_type(), out);
+            index_type(map.key_type(), mode, &child_path(path, "key"), out);
+            index_type(map.value_type(), mode, &child_path(path, "value"), out);
         }
         _ => {}
     }
-}
-
-fn with_step<'a>(path: &[PhysicalStep<'a>], step: PhysicalStep<'a>) -> Vec<PhysicalStep<'a>> {
-    let mut path = path.to_vec();
-    path.push(step);
-    path
 }
 
 #[cfg(test)]
@@ -3551,22 +3541,20 @@ mod tests {
     }
 
     #[test]
-    fn test_a_field_without_a_field_id_is_an_error() {
+    fn test_a_field_without_a_field_id_is_matched_by_its_name() {
         // GIVEN: an added field with a malformed `delta.metadataSpec`, which exempts it from the
-        // column mapping validation, and without a field ID
+        // column mapping validation, and without a field ID or physical name
         let lost = StructField::nullable("lost", DataType::INTEGER)
             .add_metadata([("delta.metadataSpec", MetadataValue::Boolean(false))]);
         let before = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) };
         let after = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)), (lost) };
 
         // WHEN: the schemas are diffed
-        let result = SchemaDiff::try_new(&before, &after);
+        let diff = diff_in_id_mode(&before, &after).unwrap();
 
-        // THEN: the field is reported instead of being left out of the diff
-        let Err(SchemaDiffError::MissingFieldId { path }) = &result else {
-            panic!("expected an error for the field without an ID, got {result:?}");
-        };
-        assert_eq!(*path, column_name!("lost"));
+        // THEN: the field is stored under its name and is an added field instead of being left
+        // out of the diff
+        assert_diff(&diff, &expect(&["lost"], &[], vec![], false));
     }
 
     fn columns(paths: &[&str]) -> Vec<ColumnName> {
@@ -3683,7 +3671,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::only_the_field_whose_own_parent_changed(
+    #[case::struct_moved_into_another_struct(
         // `s` and its child `x` keep their IDs; `s` moves into `t`, and `x` stays inside `s`.
         schema! {
             (create_field_with_id("s", int_struct("x", 2), true, 1)),
@@ -3705,8 +3693,8 @@ mod tests {
         // WHEN: the schemas are compared
         let diff = SchemaDiff::try_new(&before, &after).unwrap();
 
-        // THEN: the field keeps no identity across parents: it, or the struct that holds it, is
-        // removed and added, or its parent changes its type
+        // THEN: the field keeps no identity across parents: it is removed and added with its
+        // subtree
         assert_diff(&diff, &expected);
     }
 
@@ -3815,6 +3803,47 @@ mod tests {
             ),
             "{result:?}"
         );
+    }
+
+    /// A map whose key struct holds `k` with ID 2 and whose value struct holds `v` with ID
+    /// `value_id`, both stored as `p`.
+    fn map_of_fields_stored_as_p(value_id: i64) -> StructType {
+        let key = schema! { (mapped_as("k", DataType::INTEGER, 2, "p")) };
+        let value = schema! { (mapped_as("v", DataType::INTEGER, value_id, "p")) };
+        schema! { (field("m", map(key, value, true), 1)) }
+    }
+
+    #[rstest]
+    #[case::unchanged_ids(3, None)]
+    #[case::new_id_for_the_value_child(4, Some(("m.value.v", 3, 4)))]
+    fn test_a_field_id_below_a_map_is_checked_at_its_own_position(
+        #[case] value_id_after: i64,
+        #[case] expected_error: Option<(&str, i64, i64)>,
+    ) {
+        // GIVEN: a map whose key and value structs each hold a field stored as `p`; only the
+        // value's field may get a new ID
+        let before = map_of_fields_stored_as_p(3);
+        let after = map_of_fields_stored_as_p(value_id_after);
+
+        // WHEN: the schemas are diffed
+        let result = diff_in_id_mode(&before, &after);
+
+        // THEN: each field is compared with the field at its own position: unchanged IDs give an
+        // empty diff, and the new ID is reported at the value's field
+        match (result, expected_error) {
+            (Ok(diff), None) => assert!(diff.is_empty(), "{diff:?}"),
+            (
+                Err(SchemaDiffError::FieldIdChanged {
+                    path,
+                    before,
+                    after,
+                }),
+                Some(expected),
+            ) => {
+                assert_eq!((path.to_string().as_str(), before, after), expected)
+            }
+            (result, expected) => panic!("expected {expected:?}, got {result:?}"),
+        }
     }
 
     #[rstest]
