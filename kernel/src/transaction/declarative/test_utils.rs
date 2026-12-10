@@ -7,9 +7,9 @@ use crate::arrow::array::RecordBatch;
 use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_conversion::TryIntoArrow;
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
-use crate::engine::sync::plan::ScopedSyncPlanExecutor;
+use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{Expression, MapData, Scalar, col, lit};
-use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
+use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef};
 use crate::scan::log_replay::TAGS_NAME;
 use crate::schema::{DataType, MapType, SchemaRef, StructField, lazy_schema_ref, schema_ref};
 
@@ -171,7 +171,7 @@ pub(super) fn remove(path: Option<&'static str>, size: Option<i64>) -> StagedAct
 
 /// Materializes a nonempty batch of actions with matching schemas as one retained relation.
 pub(super) fn make_ref(
-    executor: &ScopedSyncPlanExecutor,
+    executor: &SyncPlanExecutor,
     actions: &[StagedAction],
 ) -> KernelResult<RelationRef> {
     let first = actions
@@ -313,7 +313,7 @@ fn partition_values_scalar(
 
 /// Parses JSON rows into a retained relation with the supplied action schema.
 pub(super) fn stage_rows(
-    executor: &ScopedSyncPlanExecutor,
+    executor: &SyncPlanExecutor,
     schema: SchemaRef,
     rows: impl IntoIterator<Item = Value>,
 ) -> KernelResult<RelationRef> {

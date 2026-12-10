@@ -22,7 +22,7 @@ use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::committer::{CommitMetadata, CommitResponse};
 use crate::crc::FileStatsDelta;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
-use crate::plans::{PlanExecutorExt as _, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanExecutor, PlanExecutorExt as _, RelationRef};
 use crate::scan::log_replay::{
     CLUSTERING_PROVIDER_NAME, PARTITION_VALUES_PARSED_NAME, STATS_NAME, STATS_PARSED_NAME,
     TAGS_NAME, scan_row_schema_with_parsed_columns,
@@ -37,9 +37,9 @@ impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
     ///
     /// See [`Transaction::commit`] for result semantics and validation requirements.
-    /// The executor runs plans against staged relations, which must remain available in its scope.
-    /// Keep that scope alive to reuse staged relations after a recoverable failure. `engine`
-    /// reads table metadata needed to prepare the commit.
+    /// The executor runs plans against retained relations, which must remain valid for the duration
+    /// of the transaction (see [`Declarative`]). `engine` reads the table metadata needed to
+    /// prepare the commit.
     ///
     /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
     /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
@@ -72,7 +72,7 @@ impl<S> Transaction<S, Declarative> {
     pub(crate) fn commit_declarative(
         self,
         engine: &dyn Engine,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
     ) -> Result<CommitResult<S, Declarative>> {
         let commit_start = Instant::now();
 
@@ -136,8 +136,8 @@ impl<S> Transaction<S, Declarative> {
     /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
     /// the table's physical partition column names.
     ///
-    /// The relation must remain available in the executor passed to `commit_declarative` until
-    /// commit completes. Staging does not execute the relation or validate its rows.
+    /// Staging does not execute the relation or validate its rows. See [`Declarative`] for
+    /// relation lifetime requirements.
     pub fn add_files_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
         let actual = add_metadata.schema();
         let expected = SchemaStructPatchBuilder::new()
@@ -157,7 +157,7 @@ impl<S> Transaction<S, Declarative> {
     /// Submits actions and returns the committer's response with its elapsed time.
     fn perform_commit(
         &self,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         actions: Vec<RelationRef>,
         commit_metadata: CommitMetadata,
     ) -> (KernelResult<CommitResponse>, Duration) {
@@ -172,7 +172,7 @@ impl<S> Transaction<S, Declarative> {
 
     fn compute_file_stats(
         &self,
-        _executor: &dyn ScopedPlanExecutor,
+        _executor: &dyn PlanExecutor,
     ) -> KernelResult<Option<FileStatsDelta>> {
         // TODO: Compute declarative file statistics for CRC updates and enable the report field
         // on the commit span. A post-commit snapshot requires these statistics.
@@ -182,7 +182,7 @@ impl<S> Transaction<S, Declarative> {
     /// Performs validation against this transaction's staged file actions by executing a
     /// declarative plan (containing the needed set of validations). See `precommit` module for
     /// plan-based check logic.
-    fn validate_file_actions(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<()> {
+    fn validate_file_actions(&self, executor: &dyn PlanExecutor) -> KernelResult<()> {
         // TODO: DV updates is not yet supported
         if !self.staged_data_changes.dv_updates.is_empty() {
             return Err(KernelError::unsupported(
@@ -256,9 +256,8 @@ impl Transaction<UpdateTable, Declarative> {
     /// nullable `stats_parsed` and `partitionValues_parsed` structs emitted by the scan. Their
     /// struct schemas depend on the scan options. Field order is ignored, including within nested
     /// structs. Schema errors leave the staged relations unchanged.
-    /// The relation must contain only the rows selected for removal and remain
-    /// available in the executor passed to `commit_declarative` until commit completes. Staging
-    /// does not execute the relation or validate its rows.
+    /// The relation must contain only the rows selected for removal. Staging does not execute
+    /// the relation or validate its rows. See [`Declarative`] for relation lifetime requirements.
     pub fn remove_files_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
         let actual = remove_metadata.schema();
         let expected = scan_row_schema_with_parsed_columns(
@@ -284,8 +283,7 @@ impl Transaction<UpdateTable, Declarative> {
     ///   in `new_dv_descriptors`. Every row in `existing_data_files` must have an accurate
     ///   `stats.numRecords` value.
     ///
-    /// Both relations must remain available in the executor passed to `commit_declarative` until
-    /// commit completes.
+    /// See [`Declarative`] for the lifetime requirements of both relations.
     pub fn update_deletion_vectors_ref(
         &mut self,
         new_dv_descriptors: RelationRef,
@@ -571,7 +569,7 @@ mod tests {
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-        let executor = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
 
         // WHEN: Scan metadata batches are retained and staged directly for removal.
         let mut batch_count = 0;
@@ -740,7 +738,7 @@ mod tests {
             "size": 1,
             "modificationTime": 1,
         });
-        let executor = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
         let adds = stage_rows(&executor, schema, [row])?;
         txn.add_files_ref(adds)?;
 
@@ -807,7 +805,7 @@ mod tests {
         // GIVEN: A declarative create-table transaction with no staged data files.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
         let txn = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
@@ -875,7 +873,7 @@ mod tests {
         // format.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
         let committer = FailingCommitter::terminal();
         let calls = committer.calls.clone();
         let mut txn = create_table(
@@ -897,8 +895,8 @@ mod tests {
         });
         match failure {
             "relation" => {
-                let other_scope = SyncPlanExecutor::default().get_scoped();
-                txn.add_files_ref(stage_rows(&other_scope, schema, [row])?)?;
+                let other_executor = SyncPlanExecutor::default();
+                txn.add_files_ref(stage_rows(&other_executor, schema, [row])?)?;
             }
             "commit_info" => {
                 let schema = schema_ref! { nullable "custom": STRING };
