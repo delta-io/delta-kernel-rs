@@ -97,15 +97,14 @@ pub trait Committer: Send {
 
     /// Fetches winning commits starting at a confirmed conflict's rejected version.
     ///
-    /// Returns nonempty, ascending, contiguous individual commits through an observed latest
-    /// version. For a catalog-managed table, the connector's committer fetches the latest ratified
-    /// version and ratified commit paths from the same catalog response or view, then combines
-    /// those paths with published individual commit files. Catalog paths take precedence over
-    /// published files for the same version. The returned range ends at the catalog's latest
-    /// version, even when the catalog tail is empty or a subsequent listing finds newer files.
-    /// A filesystem-only implementation should end at the last published individual commit.
+    /// The returned commits must form a nonempty, ascending, contiguous range of individual commits
+    /// through an observed latest version. For a catalog-managed table, the latest ratified version
+    /// and ratified commit paths must come from the same catalog response or view. Catalog paths
+    /// must take precedence over published files for the same version. The returned range must end
+    /// at the catalog's latest version, even when the catalog tail is empty or a subsequent listing
+    /// finds newer files. A filesystem-only range must end at the last published individual commit.
     ///
-    /// Do not include staged commits that the catalog has not ratified. Missing history is an
+    /// Staged commits that the catalog has not ratified must be excluded. Missing history is an
     /// error, including history covered only by a checkpoint. This call does not submit or retry a
     /// commit.
     ///

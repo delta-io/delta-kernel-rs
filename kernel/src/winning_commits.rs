@@ -6,7 +6,7 @@ use crate::log_segment::{
     validate_commit_file_types, validate_commit_files_contiguous, validate_commit_files_sorted,
     validate_start_version_available,
 };
-use crate::path::{LogRoot, ParsedLogPath};
+use crate::path::{LogPathFileType, LogRoot, ParsedLogPath};
 use crate::{FileMeta, KernelError, KernelResult, LogPath, Version};
 
 /// Accepted commit files covering an inclusive version range without gaps.
@@ -29,34 +29,35 @@ pub struct WinningCommits {
 /// An accepted commit and its published or catalog-ratified staged file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinningCommit {
-    log_path: LogPath,
+    path: LogPath,
 }
 
 impl WinningCommit {
-    /// Creates an entry for a commit at `log_path`.
+    /// Creates an entry for a commit at `path`.
     ///
     /// [`WinningCommits::try_new`] validates the version and file location against the table.
-    pub fn new(log_path: LogPath) -> Self {
-        Self { log_path }
+    pub fn new(path: LogPath) -> Self {
+        Self { path }
     }
 
     /// Returns the commit version.
     pub fn version(&self) -> Version {
-        self.log_path.version()
+        self.path.version()
     }
 
     /// Borrows the supplied file metadata for reading the commit's actions.
     pub fn file_meta(&self) -> &FileMeta {
-        self.log_path.file_meta()
+        self.path.file_meta()
     }
 }
 
 impl WinningCommits {
     /// Validates accepted commit descriptors covering the requested inclusive version range.
     ///
-    /// Entries must belong to this table and already be in ascending order. Every version in the
-    /// inclusive range must have an individual published or ratified staged commit file. Missing
-    /// history, duplicate versions, reversed bounds, and non-commit paths are errors.
+    /// Entries must belong to this table and already be in ascending order. Published commits must
+    /// precede staged commits. Every version in the inclusive range must have an individual
+    /// published or ratified staged commit file. Missing history, duplicate versions, reversed
+    /// bounds, and non-commit paths are errors.
     pub fn try_new(
         table_root: &Url,
         start_version: Version,
@@ -91,6 +92,16 @@ impl WinningCommits {
         }
         // Defense in depth: require commit files even after validating table/path membership.
         validate_commit_file_types(&commit_files)?;
+        let mut has_staged_commit = false;
+        for commit in &commit_files {
+            if commit.file_type == LogPathFileType::StagedCommit {
+                has_staged_commit = true;
+            } else if has_staged_commit {
+                return Err(KernelError::invalid_log_segment(
+                    "Published commits must precede staged commits",
+                ));
+            }
+        }
         validate_start_version_available(start_version, commit_files.first())?;
         validate_commit_files_contiguous(&commit_files)?;
         let last_version = commit_files.last().ok_or(KernelError::EmptyLog)?.version;
@@ -155,7 +166,7 @@ fn validate_commit_paths(
     commits
         .iter()
         .map(|commit| {
-            let commit_path: ParsedLogPath = commit.log_path.clone().into();
+            let commit_path: ParsedLogPath = commit.path.clone().into();
             log_root.validate_commit_path(&commit_path, commit_path.version)?;
             Ok(commit_path)
         })
@@ -239,6 +250,51 @@ mod tests {
             error.without_backtrace(),
             KernelError::InvalidLogPath(_)
         ));
+    }
+
+    #[rstest]
+    #[case::published_only(&[false, false], true)]
+    #[case::staged_only(&[true, true], true)]
+    #[case::published_then_staged(&[false, false, true, true], true)]
+    #[case::staged_then_published(&[true, false], false)]
+    #[case::published_staged_published(&[false, true, false], false)]
+    #[case::alternating(&[false, true, false, true], false)]
+    fn requires_published_commits_before_staged_commits(
+        #[case] staged: &[bool],
+        #[case] valid: bool,
+    ) {
+        // GIVEN: contiguous commit versions with published or ratified staged paths.
+        let root = Url::parse("memory:///table/").unwrap();
+        let commits = staged
+            .iter()
+            .zip(11..)
+            .map(|(staged, version)| {
+                let filename = if *staged {
+                    format!("{version:020}.00000000-0000-4000-8000-{version:012}.json")
+                } else {
+                    format!("{version:020}.json")
+                };
+                WinningCommit::new(
+                    LogPath::from_commit_filename(root.clone(), version, &filename, 0, 1).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let end_version = commits.last().unwrap().version();
+        // WHEN: the descriptors are validated as winning commits.
+        let result = WinningCommits::try_new(&root, 11, end_version, commits.clone());
+        // THEN: published commits after a staged commit are rejected without changing valid paths.
+        if valid {
+            assert_eq!(result.unwrap().commits(), commits);
+        } else {
+            assert!(matches!(
+                result.as_ref().unwrap_err().without_backtrace(),
+                KernelError::InvalidLogSegment(_)
+            ));
+            assert_result_error_with_message(
+                result,
+                "Published commits must precede staged commits",
+            );
+        }
     }
 
     #[rstest]
