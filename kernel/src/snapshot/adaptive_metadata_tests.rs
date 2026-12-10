@@ -15,8 +15,8 @@ use crate::engine::sync::SyncEngine;
 use crate::metrics::MeteredDeltaEngine;
 use crate::snapshot::builder::tests::measuring_reporter;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
-    checkpoint_line, domain, domain_metadata_line, setup_adaptive_metadata_table, txn_line,
-    write_ict_commit, write_sidecar,
+    ROOT_COMMIT_TIMESTAMP, checkpoint_line, domain, domain_metadata_line,
+    setup_adaptive_metadata_table, txn_line, write_ict_commit, write_sidecar,
 };
 use crate::unit_test_utils::is_io_event;
 use crate::{Snapshot, SnapshotRef, Version};
@@ -90,7 +90,12 @@ fn checkpoint_action(snapshot: &Snapshot) -> CheckpointAction {
     let version = CHECKPOINT_VERSION as i64;
     CheckpointAction::new(
         version,
-        ContentRoot::new("metadata/root.parquet".to_string(), 1, version),
+        ContentRoot::new(
+            "metadata/root.parquet".to_string(),
+            1,
+            version,
+            ROOT_COMMIT_TIMESTAMP,
+        ),
         config.protocol().clone(),
         config.metadata().clone(),
         vec![],
