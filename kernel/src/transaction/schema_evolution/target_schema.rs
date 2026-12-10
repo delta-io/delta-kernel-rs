@@ -744,7 +744,19 @@ mod tests {
             path: column("c"),
             changes: vec![FieldChangeKind::MetadataChanged],
         };
-        assert_eq!(validate_current_default(&update).is_ok(), accepted);
+        let result = validate_current_default(&update);
+        if accepted {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    error.without_backtrace(),
+                    KernelError::Schema(m) if m.contains("allowColumnDefaults")
+                ),
+                "{error}"
+            );
+        }
     }
 
     #[test]
