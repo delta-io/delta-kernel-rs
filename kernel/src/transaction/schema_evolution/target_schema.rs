@@ -1,9 +1,11 @@
 //! Changes the schema of a table to a target schema that the caller supplies.
 //!
 //! Kernel matches the fields of the two schemas by column mapping ID, so the table must
-//! use column mapping. [`SchemaDiff`] finds the changes and [`validate_schema_diff`] checks
-//! them. A field that stays must keep its metadata.
+//! use column mapping. [`SchemaDiff`] finds the changes, [`validate_schema_diff`] checks
+//! them, and [`AnnotationReconciler`] keeps the Delta-managed annotations of fields that
+//! stay.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ use super::build_evolved_table_config;
 use crate::expressions::ColumnName;
 use crate::schema::diff::{FieldChange, FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
-use crate::schema::{ColumnMetadataKey, SchemaRef, StructField, StructType};
+use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
@@ -20,6 +22,24 @@ use crate::table_features::{
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
 use crate::{KernelError, KernelResult, Result};
+
+/// Column annotations that Delta manages. A field that stays can omit them or repeat the
+/// current values. The ID and physical name are not here, because the diff handles them.
+const PROTECTED_ANNOTATIONS: &[ColumnMetadataKey] = &[
+    ColumnMetadataKey::ColumnMappingNestedIds,
+    ColumnMetadataKey::ParquetFieldId,
+    ColumnMetadataKey::ParquetFieldNestedIds,
+    ColumnMetadataKey::GenerationExpression,
+    ColumnMetadataKey::IdentityStart,
+    ColumnMetadataKey::IdentityStep,
+    ColumnMetadataKey::IdentityHighWaterMark,
+    ColumnMetadataKey::IdentityAllowExplicitInsert,
+    ColumnMetadataKey::InternalColumn,
+    ColumnMetadataKey::Invariants,
+    ColumnMetadataKey::MetadataSpec,
+    ColumnMetadataKey::TypeChanges,
+    ColumnMetadataKey::Collations,
+];
 
 /// Column annotations that an added field cannot have.
 const REJECTED_ON_ADD: &[ColumnMetadataKey] = &[
@@ -38,7 +58,7 @@ const REJECTED_ON_ADD: &[ColumnMetadataKey] = &[
 ];
 
 /// The Spark existence-default annotation. [`ColumnMetadataKey`] does not include it. Kernel
-/// rejects it on an added field.
+/// protects it on a field that stays and rejects it on an added field.
 const EXISTS_DEFAULT: &str = "EXISTS_DEFAULT";
 
 /// Changes the schema of `table_config` to `target` and returns the new table configuration.
@@ -194,9 +214,9 @@ fn evolve_schema(
     let diff = SchemaDiff::new(current, target)
         .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
     validate_schema_diff(context, &diff)?;
-    validate_unchanged_metadata(current, target)?;
 
-    let evolved_schema = Arc::new(target.clone());
+    let mut reconciler = AnnotationReconciler::new(current)?;
+    let evolved_schema = Arc::new(reconciler.transform_struct(target)?.into_owned());
     validate_schema(
         &evolved_schema,
         context.column_mapping_mode,
@@ -356,13 +376,29 @@ fn validate_updated_field(
                     "Cannot change the type of column '{path}': type changes are not supported"
                 )));
             }
-            // `validate_unchanged_metadata` examines the metadata of all fields that stay,
-            // including changes that the diff does not show.
-            FieldChangeType::MetadataChanged
-            | FieldChangeType::NullabilityLoosened
+            // `AnnotationReconciler` examines the annotations of all fields that stay, including
+            // changes that the diff does not show.
+            FieldChangeType::MetadataChanged => validate_current_default(update)?,
+            FieldChangeType::NullabilityLoosened
             | FieldChangeType::ContainerNullabilityLoosened => {}
         }
     }
+    Ok(())
+}
+
+/// Rejects a new or changed default. Tables with `allowColumnDefaults` do not reach this code,
+/// because they do not support schema changes yet. Removing a default is allowed.
+fn validate_current_default(update: &FieldUpdate) -> KernelResult<()> {
+    let key = ColumnMetadataKey::CurrentDefault;
+    let after = update.after.get_config_value(&key);
+    require!(
+        after.is_none() || after == update.before.get_config_value(&key),
+        KernelError::schema(format!(
+            "Cannot set a default value on column '{}': the table does not support \
+             allowColumnDefaults",
+            update.path
+        ))
+    );
     Ok(())
 }
 
@@ -389,46 +425,129 @@ fn validate_rename(context: &EvolutionContext<'_>, update: &FieldUpdate) -> Kern
              supported on tables with CHECK constraints"
         ))
     );
-    // The collation paths start with the field name, and the metadata of the field cannot
-    // change, so a rename would leave the paths stale.
-    require!(
-        update
-            .before
-            .get_config_value(&ColumnMetadataKey::Collations)
-            .is_none(),
-        KernelError::unsupported(format!(
-            "Cannot rename column '{before_path}' to '{after}': renaming columns with collations \
-             is not supported"
-        ))
-    );
     Ok(())
 }
 
-/// Rejects a change to the metadata of a field that stays. The diff does not report all
-/// metadata changes, for example changes to nested IDs, so this examines every field.
-fn validate_unchanged_metadata(current: &StructType, target: &StructType) -> KernelResult<()> {
-    let mut current_by_id = HashMap::new();
-    try_for_each_schema_field(current, &mut |field| {
-        current_by_id.insert(column_mapping_id(field)?, field);
-        Ok(())
-    })?;
-    try_for_each_schema_field(target, &mut |field| {
-        let Some(current) = current_by_id.get(&column_mapping_id(field)?) else {
-            return Ok(());
+// === Schema construction ===
+
+/// Makes the new schema from the target schema. On each field that stays, it keeps the current
+/// protected annotations.
+struct AnnotationReconciler<'c> {
+    current_by_id: HashMap<i64, &'c StructField>,
+}
+
+impl<'c> AnnotationReconciler<'c> {
+    fn new(current: &'c StructType) -> KernelResult<Self> {
+        let mut current_by_id = HashMap::new();
+        try_for_each_schema_field(current, &mut |field| {
+            current_by_id.insert(column_mapping_id(field)?, field);
+            Ok(())
+        })?;
+        Ok(Self { current_by_id })
+    }
+
+    /// Returns `target` with the protected annotations resolved, or `None` if nothing changes.
+    /// The target can omit an annotation or give its current value.
+    fn reconcile(&mut self, target: &StructField) -> KernelResult<Option<StructField>> {
+        let id = column_mapping_id(target)?;
+        let Some(current) = self.current_by_id.get(&id) else {
+            // This is an added field. Validation examined its annotations.
+            return Ok(None);
         };
-        require!(
-            field.metadata() == current.metadata(),
-            KernelError::schema(format!(
-                "Cannot change the metadata of column '{}': a column that stays must keep its \
-                 metadata",
-                field.name()
-            ))
-        );
-        Ok(())
-    })
+        let mut metadata = target.metadata().clone();
+        for key in protected_annotation_keys() {
+            // The collation paths start with the name of the field, so a rename changes them.
+            let current_value = if key == ColumnMetadataKey::Collations.as_ref() {
+                rename_collation_paths(current.metadata().get(key), current.name(), target.name())
+            } else {
+                current.metadata().get(key).cloned()
+            };
+            let target_value = target.metadata().get(key);
+            require!(
+                target_value.is_none() || target_value == current_value.as_ref(),
+                protected_annotation_error(target, key)
+            );
+            match current_value {
+                Some(value) => metadata.insert(key.into(), value),
+                None => metadata.remove(key),
+            };
+        }
+        Ok((metadata != *target.metadata()).then(|| StructField {
+            metadata,
+            ..target.clone()
+        }))
+    }
+}
+
+impl<'a> SchemaTransform<'a> for AnnotationReconciler<'_> {
+    transform_output_type!(|'a, T| KernelResult<Cow<'a, T>>);
+
+    fn transform_struct_field(
+        &mut self,
+        field: &'a StructField,
+    ) -> KernelResult<Cow<'a, StructField>> {
+        let reconciled = self.reconcile(field)?;
+        // `reconcile` changes only the metadata, so the nested fields come from `field`.
+        let data_type = self.transform(field.data_type())?;
+        Ok(match (reconciled, data_type) {
+            (None, Cow::Borrowed(_)) => Cow::Borrowed(field),
+            (reconciled, data_type) => Cow::Owned(StructField {
+                data_type: data_type.into_owned(),
+                ..reconciled.unwrap_or_else(|| field.clone())
+            }),
+        })
+    }
+
+    fn transform_variant(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        // The fields in a variant do not have column mapping annotations.
+        Ok(Cow::Borrowed(stype))
+    }
+
+    fn transform_file(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        // The fields in a file type do not have column mapping annotations.
+        Ok(Cow::Borrowed(stype))
+    }
+}
+
+/// Returns the `__COLLATIONS` annotation with the field name `from` replaced by `to` at the start
+/// of each path.
+fn rename_collation_paths(
+    collations: Option<&MetadataValue>,
+    from: &str,
+    to: &str,
+) -> Option<MetadataValue> {
+    let Some(MetadataValue::Other(serde_json::Value::Object(paths))) = collations else {
+        return collations.cloned();
+    };
+    let renamed = paths
+        .iter()
+        .map(|(path, identifier)| {
+            let path = path
+                .strip_prefix(from)
+                .map_or_else(|| path.clone(), |suffix| format!("{to}{suffix}"));
+            (path, identifier.clone())
+        })
+        .collect();
+    Some(MetadataValue::Other(serde_json::Value::Object(renamed)))
+}
+
+fn protected_annotation_error(field: &StructField, key: &str) -> KernelError {
+    KernelError::schema(format!(
+        "Cannot change column annotation '{key}' on column '{}': the annotation is managed by \
+         Delta and must be omitted or match its current value",
+        field.name()
+    ))
 }
 
 // === Helpers ===
+
+/// Returns the keys of all protected annotations.
+fn protected_annotation_keys() -> impl Iterator<Item = &'static str> {
+    PROTECTED_ANNOTATIONS
+        .iter()
+        .map(|key| key.as_ref())
+        .chain([EXISTS_DEFAULT])
+}
 
 /// Returns the keys of the annotations that an added field cannot have, in a fixed order.
 fn rejected_on_add_keys() -> impl Iterator<Item = &'static str> {
@@ -498,9 +617,10 @@ fn is_prefix_ignoring_case(prefix: &ColumnName, path: &ColumnName) -> bool {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
-    use crate::schema::{DataType, MetadataValue};
+    use crate::schema::DataType;
 
     fn field_with_id(id: i64, annotations: &[(&str, &str)]) -> StructField {
         StructField::nullable("c", DataType::STRING)
@@ -515,6 +635,46 @@ mod tests {
                 ),
             ])
             .add_metadata(annotations.iter().copied())
+    }
+
+    fn reconcile(current: &[(&str, &str)], target: &[(&str, &str)]) -> KernelResult<StructField> {
+        let current = StructType::try_new([field_with_id(1, current)]).unwrap();
+        let target = StructType::try_new([field_with_id(1, target)]).unwrap();
+        let mut reconciler = AnnotationReconciler::new(&current)?;
+        let schema = reconciler.transform_struct(&target)?.into_owned();
+        Ok(schema.field("c").unwrap().clone())
+    }
+
+    #[rstest]
+    #[case::omitted_default_is_removed(&[], None)]
+    #[case::same_default_is_kept(&[("CURRENT_DEFAULT", "'a'")], Some("'a'"))]
+    #[case::changed_default_is_used(&[("CURRENT_DEFAULT", "'b'")], Some("'b'"))]
+    fn current_default_comes_from_target(
+        #[case] target: &[(&str, &str)],
+        #[case] expected: Option<&str>,
+    ) {
+        let field = reconcile(&[("CURRENT_DEFAULT", "'a'")], target).unwrap();
+        assert_eq!(
+            field.metadata().get("CURRENT_DEFAULT"),
+            expected.map(MetadataValue::from).as_ref()
+        );
+    }
+
+    #[test]
+    fn omitted_exists_default_is_kept() {
+        let field = reconcile(&[(EXISTS_DEFAULT, "'a'")], &[]).unwrap();
+        assert_eq!(
+            field.metadata().get(EXISTS_DEFAULT),
+            Some(&MetadataValue::from("'a'"))
+        );
+    }
+
+    #[test]
+    fn changed_exists_default_is_rejected() {
+        let error = reconcile(&[(EXISTS_DEFAULT, "'a'")], &[(EXISTS_DEFAULT, "'b'")]).unwrap_err();
+        assert!(
+            matches!(error.without_backtrace(), KernelError::Schema(message) if message.contains(EXISTS_DEFAULT))
+        );
     }
 
     fn evolution_context(
@@ -604,27 +764,56 @@ mod tests {
         assert!(error.contains(error_contains), "{error}");
     }
 
-    #[test]
-    fn changing_metadata_that_the_diff_ignores_is_rejected() {
-        // GIVEN: a target that adds nested IDs to a column. The diff ignores column mapping keys.
-        let current = StructType::try_new([field_with_id(1, &[])]).unwrap();
-        let target = StructType::try_new([field_with_id(1, &[]).add_metadata([(
-            ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
-            MetadataValue::Other(serde_json::json!({ "col-1.element": 2 })),
-        )])])
-        .unwrap();
+    fn collated_field(name: &str, collations: serde_json::Value) -> StructField {
+        field_with_id(1, &[]).with_name(name).add_metadata([(
+            ColumnMetadataKey::Collations.as_ref(),
+            MetadataValue::Other(collations),
+        )])
+    }
 
-        // WHEN: the metadata of the fields that stay is checked
-        let result = validate_unchanged_metadata(&current, &target);
+    fn reconcile_collations(
+        current: StructField,
+        target: StructField,
+    ) -> KernelResult<Option<MetadataValue>> {
+        let current = StructType::try_new([current]).unwrap();
+        let target = StructType::try_new([target]).unwrap();
+        let mut reconciler = AnnotationReconciler::new(&current)?;
+        let schema = reconciler.transform_struct(&target)?.into_owned();
+        Ok(schema
+            .fields()
+            .next()
+            .unwrap()
+            .get_config_value(&ColumnMetadataKey::Collations)
+            .cloned())
+    }
 
-        // THEN: the change is rejected
-        let error = result.unwrap_err();
-        assert!(
-            matches!(
-                error.without_backtrace(),
-                KernelError::Schema(m) if m.contains("Cannot change the metadata")
-            ),
-            "{error}"
-        );
+    #[rstest]
+    #[case::paths_have_the_new_name(json!({ "d": "ICU.sv", "d.element": "ICU.de" }), true)]
+    #[case::omitted(serde_json::Value::Null, true)]
+    #[case::paths_have_the_old_name(json!({ "c": "ICU.sv", "c.element": "ICU.de" }), false)]
+    #[case::changed_collation(json!({ "d": "ICU.fr", "d.element": "ICU.de" }), false)]
+    fn renaming_a_field_renames_its_collation_paths(
+        #[case] target_collations: serde_json::Value,
+        #[case] accepted: bool,
+    ) {
+        let current = collated_field("c", json!({ "c": "ICU.sv", "c.element": "ICU.de" }));
+        let target = if target_collations.is_null() {
+            field_with_id(1, &[]).with_name("d")
+        } else {
+            collated_field("d", target_collations)
+        };
+
+        let result = reconcile_collations(current, target);
+        if accepted {
+            assert_eq!(
+                result.unwrap(),
+                Some(MetadataValue::Other(
+                    json!({ "d": "ICU.sv", "d.element": "ICU.de" })
+                ))
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error.without_backtrace(), KernelError::Schema(_)));
+        }
     }
 }

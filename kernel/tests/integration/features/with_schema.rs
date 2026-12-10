@@ -179,11 +179,12 @@ async fn with_schema_adds_drops_and_renames_in_one_commit(
     let v1 = write_ids(&v0, &engine, vec![1, 2]).await?;
     let old_max = max_column_id(&v1);
 
-    // WHEN: one commit renames `name` to `full_name`, drops `extra`, and adds a top-level column, a
-    // column inside the struct `s`, and a struct column `t` with two children
+    // WHEN: one commit renames `name` to `full_name`, drops `extra`, adds a top-level column, a
+    // column inside the struct `s`, and a struct column `t` with two children, and adds a comment
     let target = map_fields(&v1.schema(), |field| match field.name().as_str() {
         "extra" => None,
         "name" => Some(field.with_name("full_name")),
+        "id" => Some(field.clone().add_metadata([("comment", "row id")])),
         "s" => {
             let DataType::Struct(inner) = field.data_type() else {
                 panic!("s is a struct")
@@ -701,8 +702,8 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::change_string_to_int(change_string_to_int, "type changes are not supported")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
 #[case::wrap_existing_column_in_new_struct(wrap_existing_column_in_new_struct, "different parent")]
-#[case::add_current_default(add_current_default, "Cannot change the metadata")]
-#[case::add_identity_annotation(add_identity_annotation, "Cannot change the metadata")]
+#[case::add_current_default(add_current_default, "does not support allowColumnDefaults")]
+#[case::add_identity_annotation(add_identity_annotation, "delta.identity.start")]
 #[case::change_physical_name(change_physical_name, "inconsistent physical names")]
 #[tokio::test]
 async fn with_schema_rejects_invalid_target(
