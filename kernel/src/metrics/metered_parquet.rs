@@ -10,7 +10,7 @@ use crate::metrics::{MetricId, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelResult,
-    KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef,
+    KernelResultIterator, ParquetFooter, ParquetHandler, ParquetReadOptions, PredicateRef,
 };
 
 /// Decorator over an engine-provided `Arc<dyn ParquetHandler>` that emits a
@@ -87,6 +87,23 @@ impl ParquetHandler for MeteredParquetHandler {
             physical_schema,
             predicate,
             cancellation_token,
+        )?;
+        Ok(Self::meter(operation_id, files, inner))
+    }
+
+    fn read_parquet_files_with_options(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+        options: ParquetReadOptions,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        let operation_id = MetricId::new();
+        let inner = self.inner.read_parquet_files_with_options(
+            files,
+            physical_schema,
+            predicate,
+            options,
         )?;
         Ok(Self::meter(operation_id, files, inner))
     }
@@ -259,16 +276,29 @@ mod tests {
 
     // The metered wrapper's cancellation-aware read must forward to the inner handler's
     // cancellation-aware read (not the plain one) AND still emit the metrics span.
-    #[test]
-    fn metered_wrapper_forwards_cancellation_read_and_emits_metrics() {
+    #[rstest::rstest]
+    fn metered_wrapper_forwards_cancellation_read_and_emits_metrics(
+        #[values(false, true)] with_options: bool,
+    ) {
         let (reporter, _guard) = install_capture();
         let stub = Arc::new(StubParquetHandler::default());
         let handler = MeteredParquetHandler::new(stub.clone() as Arc<dyn ParquetHandler>);
 
         let files = vec![fake_file("a.parquet", 256), fake_file("b.parquet", 1024)];
-        let iter = handler
-            .read_parquet_files_with_cancellation(&files, delta_schema(), None, None)
-            .unwrap();
+        let iter = if with_options {
+            handler.read_parquet_files_with_options(
+                &files,
+                delta_schema(),
+                None,
+                ParquetReadOptions {
+                    read_whole_file: true,
+                    cancellation_token: None,
+                },
+            )
+        } else {
+            handler.read_parquet_files_with_cancellation(&files, delta_schema(), None, None)
+        }
+        .unwrap();
         let _: Vec<_> = iter.collect();
 
         assert!(

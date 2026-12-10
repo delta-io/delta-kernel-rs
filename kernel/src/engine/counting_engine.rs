@@ -15,8 +15,8 @@ use crate::schema::{DataType, SchemaRef};
 use crate::{
     CancellationTokenRef, Engine, EngineData, EvaluationHandler, ExpressionEvaluator,
     FileDataReadResultIterator, FileMeta, FileSize, FileSlice, FilteredEngineData, JsonHandler,
-    KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateEvaluator,
-    StorageHandler,
+    KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, ParquetReadOptions,
+    PredicateEvaluator, StorageHandler,
 };
 
 /// A handler decorator that counts each dereference to its inner handler.
@@ -281,6 +281,12 @@ impl<T: ?Sized + ParquetHandler> ParquetHandler for CountingHandler<T> {
             physical_schema: SchemaRef,
             predicate: Option<PredicateRef>,
             cancellation_token: Option<CancellationTokenRef>,
+        ) -> KernelResult<FileDataReadResultIterator>;
+        fn read_parquet_files_with_options(
+            files: &[FileMeta],
+            physical_schema: SchemaRef,
+            predicate: Option<PredicateRef>,
+            options: ParquetReadOptions,
         ) -> KernelResult<FileDataReadResultIterator>;
         fn write_parquet_file(
             location: Url,

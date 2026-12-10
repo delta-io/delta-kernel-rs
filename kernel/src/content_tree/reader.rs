@@ -55,7 +55,7 @@ use crate::table_features::column_mapping_mode;
 use crate::utils::require;
 use crate::{
     Engine, ExpressionEvaluator, FileDataReadResultIterator, FileMeta, KernelError, KernelResult,
-    KernelResultIterator, Result,
+    KernelResultIterator, ParquetReadOptions, Result,
 };
 
 /// Reads the `Add` actions for every live data file in an AMT checkpoint's content tree.
@@ -96,14 +96,15 @@ pub(crate) fn read_add_actions_from_amt(
         .and_then(|stats| stats.leaf_filter(engine, schemas.root.clone()));
     let mut root_actions = Vec::new();
     let mut leaves = LeafRefVisitor::new(table_root);
-    let batches = engine
-        .parquet_handler()
-        .read_parquet_files_with_cancellation(
-            slice::from_ref(&root),
-            schemas.root.clone(),
-            None,
-            cancellation_token.cloned(),
-        )?;
+    let batches = engine.parquet_handler().read_parquet_files_with_options(
+        slice::from_ref(&root),
+        schemas.root.clone(),
+        None,
+        ParquetReadOptions {
+            read_whole_file: true,
+            cancellation_token: cancellation_token.cloned(),
+        },
+    )?;
     for batch in batches {
         let batch = batch?;
         let keep = match &leaf_filter {
@@ -764,16 +765,15 @@ impl LeafToAddActions {
         let batches = if files.is_empty() {
             None
         } else {
-            Some(
-                engine
-                    .parquet_handler()
-                    .read_parquet_files_with_cancellation(
-                        &files,
-                        read_schema,
-                        None,
-                        cancellation_token.cloned(),
-                    )?,
-            )
+            Some(engine.parquet_handler().read_parquet_files_with_options(
+                &files,
+                read_schema,
+                None,
+                ParquetReadOptions {
+                    read_whole_file: true,
+                    cancellation_token: cancellation_token.cloned(),
+                },
+            )?)
         };
         Ok(Self { pending, batches })
     }
@@ -1416,14 +1416,16 @@ mod tests {
         DeletionVectorInfo, LOWER_BOUND, ManifestInfo, NAN_VALUE_COUNT, NULL_VALUE_COUNT,
         UPPER_BOUND, VALUE_COUNT,
     };
-    use crate::engine::DelegatingEngine;
     use crate::engine::arrow_conversion::TryFromArrow as _;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
+    use crate::engine::{CancellableEngine, CountingEngine, DelegatingEngine};
     use crate::expressions::{Predicate as Pred, StructData, col};
+    use crate::metrics::MeteredParquetHandler;
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
     use crate::unit_test_utils::adaptive_metadata_fixtures::checkpoint_action_with_root;
+    use crate::unit_test_utils::recording_reads::RecordingReads;
     use crate::unit_test_utils::{TestCancellationToken, assert_result_error_with_message};
     use crate::{Error, FileSize, ParquetFooter, ParquetHandler, PredicateRef};
 
@@ -1846,6 +1848,59 @@ mod tests {
         expected_batch(engine, &rows)
             .try_into_record_batch()
             .unwrap()
+    }
+
+    #[rstest]
+    fn manifest_reads_forward_whole_file_hint_and_cancellation(
+        #[values(false, true)] explicit: bool,
+    ) {
+        // GIVEN: a root manifest referring to one leaf, read through the engine wrappers.
+        let sync = Arc::new(SyncEngine::in_memory());
+        let leaf = write_leaf(
+            sync.as_ref(),
+            "metadata/leaf.parquet",
+            &[leaf_entry("data.parquet", 100, 10, None, None, None)],
+            5,
+            0,
+        );
+        let checkpoint = write_root(sync.as_ref(), &[leaf]);
+        let mut reads = RecordingReads::new(None);
+        let token: CancellationTokenRef = Arc::new(TestCancellationToken::default());
+        let per_call: CancellationTokenRef = Arc::new(TestCancellationToken::default());
+        let recorder = Arc::get_mut(&mut reads).unwrap();
+        recorder.inner = sync;
+        recorder.expected_token = Some(if explicit {
+            per_call.clone()
+        } else {
+            token.clone()
+        });
+        let delegated = reads.engine();
+        let metered = Arc::new(MeteredParquetHandler::new(delegated.parquet_handler()));
+        let counted = CountingEngine::new(Arc::new(delegated.with_parquet_handler(metered)));
+        let engine = CancellableEngine::new(&counted, token);
+
+        // WHEN: the tree is read with the default or an explicit per-call token.
+        let batches: Vec<_> = read_add_actions_from_amt(
+            &engine,
+            &checkpoint,
+            &read_ctx(),
+            explicit.then_some(&per_call),
+        )
+        .unwrap()
+        .map(|batch| {
+            filtered_to_batch(batch.unwrap())
+                .try_into_record_batch()
+                .unwrap()
+        })
+        .collect();
+
+        // THEN: both manifest reads carry the hint and the selected token.
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(
+            *reads.parquet_whole_file_hints.lock().unwrap(),
+            [true, true]
+        );
+        assert_eq!(counted.parquet.op_count(), 2);
     }
 
     #[test]

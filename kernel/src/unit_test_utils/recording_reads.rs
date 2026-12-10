@@ -12,7 +12,7 @@ use crate::engine::sync::SyncEngine;
 use crate::{
     CancellationTokenRef, Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
     FileSlice, FilteredEngineData, JsonHandler, KernelError, KernelResult, KernelResultIterator,
-    ParquetFooter, ParquetHandler, PredicateRef, SchemaRef, StorageHandler,
+    ParquetFooter, ParquetHandler, ParquetReadOptions, PredicateRef, SchemaRef, StorageHandler,
 };
 
 /// Read boundary observed by the recording handlers.
@@ -46,6 +46,8 @@ pub(crate) struct RecordingReads {
     pub(crate) transform_json_batches: Option<Box<JsonBatchTransform>>,
     /// Read boundaries observed in call order.
     pub(crate) events: Mutex<Vec<Read>>,
+    /// Whole-file hints observed on Parquet reads.
+    pub(crate) parquet_whole_file_hints: Mutex<Vec<bool>>,
 }
 
 type ByteReadOverride =
@@ -69,6 +71,7 @@ impl RecordingReads {
             override_byte_reads: None,
             transform_json_batches: None,
             events: Mutex::new(Vec::new()),
+            parquet_whole_file_hints: Mutex::new(Vec::new()),
         })
     }
 
@@ -271,6 +274,23 @@ impl ParquetHandler for RecordingReads {
         self.inner
             .parquet_handler()
             .read_parquet_files_with_cancellation(files, schema, predicate, token)
+    }
+
+    fn read_parquet_files_with_options(
+        &self,
+        files: &[FileMeta],
+        schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+        options: ParquetReadOptions,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        self.record(Read::Parquet, &options.cancellation_token)?;
+        self.parquet_whole_file_hints
+            .lock()
+            .unwrap()
+            .push(options.read_whole_file);
+        self.inner
+            .parquet_handler()
+            .read_parquet_files_with_options(files, schema, predicate, options)
     }
 
     fn read_parquet_footer_with_cancellation(
