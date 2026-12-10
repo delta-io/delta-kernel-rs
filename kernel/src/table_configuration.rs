@@ -255,7 +255,8 @@ impl<'a> StatsSchemaBuilder<'a> {
                 })
                 .cloned()
                 .collect();
-            // An empty column list would select every column instead of none.
+            // Skip a collation with no STRING columns: `expected_stats_schema` treats an empty
+            // requested list as no filter, which would add the bounds of every column.
             if columns.is_empty() {
                 continue;
             }
