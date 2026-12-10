@@ -450,6 +450,66 @@ async fn with_schema_relaxes_nullability_and_rejects_tightening() -> Result<()> 
     Ok(())
 }
 
+#[rstest]
+#[case::paths_omitted(None, None)]
+#[case::paths_with_the_new_name(Some("d"), None)]
+#[case::paths_with_the_old_name(Some("c"), Some("__COLLATIONS"))]
+#[tokio::test]
+async fn with_schema_renames_a_collated_column(
+    #[case] target_path: Option<&str>,
+    #[case] error_contains: Option<&str>,
+) -> Result<()> {
+    // GIVEN: a table with a collated string column `c`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let collated = StructField::nullable("c", DataType::STRING).add_metadata([(
+        ColumnMetadataKey::Collations.as_ref(),
+        MetadataValue::Other(json!({ "c": "icu.UNICODE_CI" })),
+    )]);
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("id", DataType::INTEGER),
+        collated,
+    ])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+
+    // WHEN: `c` is renamed to `d`, and the target omits the collation paths or gives them with
+    // the new or the old name
+    let target = map_field(&v0.schema(), "c", |field| {
+        let mut renamed = field.with_name("d");
+        renamed
+            .metadata
+            .retain(|key, _| key.as_str() != ColumnMetadataKey::Collations.as_ref());
+        match target_path {
+            Some(path) => renamed.add_metadata([(
+                ColumnMetadataKey::Collations.as_ref(),
+                MetadataValue::Other(json!({ path: "icu.UNICODE_CI" })),
+            )]),
+            None => renamed,
+        }
+    });
+    let result = build_alter(&v0, target, engine.as_ref());
+
+    // THEN: the paths use the new name in a fresh snapshot, or the old name is rejected
+    if let Some(message) = error_contains {
+        assert_result_error_with_message(result, message);
+        return Ok(());
+    }
+    result?.commit(engine.as_ref())?.unwrap_committed();
+    let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        fresh
+            .schema()
+            .field("d")
+            .and_then(|field| field.get_config_value(&ColumnMetadataKey::Collations)),
+        Some(&MetadataValue::Other(json!({ "d": "icu.UNICODE_CI" })))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn with_schema_keeps_variant_column_and_adds_a_field() -> Result<()> {
     // GIVEN: a table with a variant column
