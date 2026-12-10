@@ -17,6 +17,7 @@ use crate::expressions::FfiOpaquePredicateOp;
 use crate::expressions::opaque_eval::{COpaqueEvalCallbacks, FfiOpaqueEvalCallbacks};
 use crate::expressions::{FfiMapToStructOptions, SharedExpression, SharedPredicate};
 use crate::handle::Handle;
+use crate::panic::catch_panic;
 use crate::scan::{EngineExpression, EnginePredicate};
 use crate::{
     EngineIterator, ErrorAllocators, ExternResult, IntoExternResult, KernelStringSlice,
@@ -241,7 +242,7 @@ pub unsafe extern "C" fn visit_expression_column(
     parts_len: usize,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let result = unsafe { visit_expression_column_impl(state, parts, parts_len) };
+    let result = catch_panic(|| unsafe { visit_expression_column_impl(state, parts, parts_len) });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 /// # Safety
@@ -301,8 +302,10 @@ pub unsafe extern "C" fn visit_expression_literal_string(
     value: KernelStringSlice,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let value = unsafe { String::try_from_slice(&value) };
-    let result = visit_expression_literal_string_impl(state, value);
+    let result = catch_panic(|| {
+        let value = unsafe { String::try_from_slice(&value) };
+        visit_expression_literal_string_impl(state, value)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 fn visit_expression_literal_string_impl(
@@ -447,7 +450,9 @@ pub unsafe extern "C" fn visit_expression_literal_decimal(
     scale: u8,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let result = visit_expression_literal_decimal_impl(state, value_hi, value_lo, precision, scale);
+    let result = catch_panic(|| {
+        visit_expression_literal_decimal_impl(state, value_hi, value_lo, precision, scale)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -643,7 +648,8 @@ pub unsafe extern "C" fn visit_expression_literal_null(
     scale: u8,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let result = visit_expression_literal_null_impl(state, type_tag, precision, scale);
+    let result =
+        catch_panic(|| visit_expression_literal_null_impl(state, type_tag, precision, scale));
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -741,7 +747,7 @@ pub unsafe extern "C" fn visit_engine_expression(
     engine_expression: &mut EngineExpression,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<SharedExpression>> {
-    let result = visit_engine_expression_impl(engine_expression);
+    let result = catch_panic(|| visit_engine_expression_impl(engine_expression));
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -776,7 +782,7 @@ pub unsafe extern "C" fn visit_engine_predicate(
     engine_predicate: &mut EnginePredicate,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<SharedPredicate>> {
-    let result = visit_engine_predicate_impl(engine_predicate);
+    let result = catch_panic(|| visit_engine_predicate_impl(engine_predicate));
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -835,8 +841,10 @@ pub unsafe extern "C" fn visit_predicate_opaque(
     children: &mut EngineIterator,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name = unsafe { String::try_from_slice(&name) };
-    let result = visit_predicate_opaque_impl(state, name, children);
+    let result = catch_panic(|| {
+        let name = unsafe { String::try_from_slice(&name) };
+        visit_predicate_opaque_impl(state, name, children)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -884,10 +892,12 @@ pub unsafe extern "C" fn visit_predicate_opaque_with_eval(
     callbacks: COpaqueEvalCallbacks,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name = unsafe { String::try_from_slice(&name) };
-    // Wrap immediately so free_state fires exactly once on every exit path.
-    let callbacks = Arc::new(FfiOpaqueEvalCallbacks::new(callbacks));
-    let result = visit_predicate_opaque_with_eval_impl(state, name, children, callbacks);
+    let result = catch_panic(|| {
+        // Wrap immediately so free_state fires exactly once on every exit path.
+        let callbacks = Arc::new(FfiOpaqueEvalCallbacks::new(callbacks));
+        let name = unsafe { String::try_from_slice(&name) };
+        visit_predicate_opaque_with_eval_impl(state, name, children, callbacks)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
