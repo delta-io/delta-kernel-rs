@@ -377,6 +377,34 @@ async fn with_schema_relaxes_nullability_and_rejects_tightening() -> Result<()> 
 }
 
 #[tokio::test]
+async fn with_schema_keeps_variant_column_and_adds_a_field() -> Result<()> {
+    // GIVEN: a table with a variant column
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("id", DataType::INTEGER),
+        StructField::nullable("v", DataType::unshredded_variant()),
+    ])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+
+    // WHEN: the target schema has the same variant column and a new field
+    let target = with_field_appended(
+        &v0.schema(),
+        new_field("c", DataType::STRING, true, max_column_id(&v0) + 1),
+    );
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: the variant column does not change and the new field exists
+    assert_eq!(v1.schema().field("v"), v0.schema().field("v"));
+    assert!(v1.schema().contains("c"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn with_schema_keeps_file_column_and_adds_a_field() -> Result<()> {
     // GIVEN: a table with a file column
     let (_temp_dir, table_path, engine) = test_table_setup()?;
