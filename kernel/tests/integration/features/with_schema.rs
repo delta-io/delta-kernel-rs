@@ -1074,6 +1074,15 @@ fn move_nested_field_to_root(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(&schema, moved.with_name("a"))
 }
 
+fn wrap_existing_column_in_bare_struct(schema: &StructType, _max_id: i64) -> StructType {
+    let wrapped = schema.field("id").unwrap().clone();
+    let wrapper = StructField::nullable("w", StructType::try_new([wrapped]).unwrap());
+    let without_id = map_fields(schema, |field| {
+        (field.name() != "id").then(|| field.clone())
+    });
+    with_field_appended(&without_id, wrapper)
+}
+
 fn wrap_existing_column_in_new_struct(schema: &StructType, max_id: i64) -> StructType {
     let wrapped = schema.field("id").unwrap().clone();
     let wrapper = new_field(
@@ -1144,6 +1153,10 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::widen_without_feature(widen_without_feature, "typeWidening")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
 #[case::wrap_existing_column_in_new_struct(wrap_existing_column_in_new_struct, "different parent")]
+#[case::wrap_existing_column_in_bare_struct(
+    wrap_existing_column_in_bare_struct,
+    "different parent"
+)]
 #[case::add_current_default(add_current_default, "does not support allowColumnDefaults")]
 #[case::add_identity_annotation(add_identity_annotation, "delta.identity.start")]
 #[case::add_varchar_type(add_varchar_type, "__CHAR_VARCHAR_TYPE_STRING")]

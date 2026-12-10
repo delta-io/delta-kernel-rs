@@ -156,8 +156,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Metadata action. A field whose ID is not in `schema` is dropped.
     ///
     /// A field must have a column mapping ID and a physical name, or neither. A field with
-    /// neither is a new column, even if a current column has the same name. Kernel gives it the
-    /// next ID and a `col-<uuid>` physical name. A new field can also have its own ID, which
+    /// neither is a new column, even if a current column has the same name. In that case the
+    /// current column is dropped, and its data cannot be read through the new column. Kernel gives
+    /// the new field an unused ID larger than every ID in the table and in `schema`, and a
+    /// `col-<uuid>` physical name. A new field can also have its own ID, which
     /// must be larger than `delta.columnMapping.maxColumnId`, and its own physical name. The
     /// caller must make sure that no version of the table used that physical name. Kernel
     /// rejects only the names in the current schema. If a new field reuses the name of a dropped

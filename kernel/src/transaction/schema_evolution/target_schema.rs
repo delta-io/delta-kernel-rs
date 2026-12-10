@@ -3,7 +3,8 @@
 //! Kernel matches the fields of the two schemas by column mapping ID, so the table must
 //! use column mapping. [`SchemaDiff`] finds the changes, [`validate_schema_diff`] checks
 //! them, and [`AnnotationReconciler`] keeps the Delta-managed annotations of fields that
-//! stay. [`ColumnMappingAssigner`] first gives IDs to fields that have none.
+//! stay. Before the diff, [`ColumnMappingAssigner`] gives an ID and a physical name to each
+//! field that has neither, and rejects a field that has only one.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -133,8 +134,8 @@ impl<'a> SchemaTransform<'a> for ColumnMappingAssigner {
     }
 
     fn transform_file(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
-        // The fields in a file type do not have column mapping annotations.
-        // `try_assign_flat_column_mapping_info` reserves the IDs of these fields.
+        // The starting `max_id` covers the reserved sub-field IDs of a supplied `file` column.
+        // A new `file` column reserves its IDs in `try_assign_flat_column_mapping_info`.
         Ok(Cow::Borrowed(stype))
     }
 }
