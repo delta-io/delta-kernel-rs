@@ -166,6 +166,7 @@ mod tests {
 
     use super::*;
     use crate::TryFromStringSlice;
+    use crate::checkpoint::FfiCheckpointSource;
     #[cfg(feature = "declarative-plans")]
     use crate::checkpoint::checkpoint_handles;
     use crate::ffi_metrics::with_ffi_event;
@@ -190,6 +191,8 @@ mod tests {
                 input_checkpoint: present.then_some(kernel::CheckpointMetrics {
                     version: 0,
                     root_footer_calls: 2,
+                    sidecar_footer_calls: 5,
+                    metadata_query_calls: 7,
                     duration_ns: 3,
                     source: Some(kernel::CheckpointSource::Resolved),
                     ..Default::default()
@@ -332,6 +335,12 @@ mod tests {
                     ),
                     (0, 2, 3)
                 );
+                assert_eq!(
+                    checkpoint.source,
+                    OptionalValue::Some(FfiCheckpointSource::Resolved)
+                );
+                assert_eq!(checkpoint.sidecar_footer_calls, 5);
+                assert_eq!(checkpoint.metadata_query_calls, 7);
                 assert!(checkpoint.info.is_null());
             }
         });

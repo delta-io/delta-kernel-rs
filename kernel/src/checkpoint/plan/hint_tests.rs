@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use ::test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder};
 use rstest::rstest;
 use serde_json::{Value, json};
 
@@ -8,21 +9,20 @@ use super::write_tests::{checkpoint_table, file_bytes};
 use super::{CHECKPOINT_SCHEMA_THRESHOLD, CheckpointResult};
 use crate::arrow::array::StringArray;
 use crate::checkpoint::{CheckpointWriter, SelectedCheckpointType};
-use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
+use crate::engine::sync::SyncEngine;
+use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{
-    DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome, MetricEvent,
+    CheckpointSource, DeclarativeCheckpointHintWriteOutcome as HintOutcome,
+    DeclarativeCheckpointWriteOutcome as WriteOutcome, MetricEvent, MetricId,
 };
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
-use crate::unit_test_utils::{
-    CapturingReporter, assert_no_validated_output, declarative_checkpoint_write_events,
-    install_thread_local_metrics_reporter,
-};
-use crate::{Engine, EngineData, Error, KernelError, KernelResult, Version};
+use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+use crate::{Engine, EngineData, Error, KernelError, KernelResult, Snapshot, Version};
 
 /// Asserts the condition, version and diagnostic details of a checkpoint integrity failure.
 pub(super) fn assert_checkpoint_integrity_error(error: Error, version: Version, message: &str) {
@@ -216,74 +216,32 @@ fn checkpoint_schema_respects_length_limit(
     Ok(())
 }
 
-#[rstest]
-#[case::invalid_counts(false, None, "received protocol=2")]
-#[case::null_protocol(false, Some("protocol"), "protocol payload present=false")]
-#[case::null_metadata(false, Some("metaData"), "metadata payload present=false")]
-#[case::late_stream_error(true, None, "")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_invalid_result_leaves_hint_unchanged(
-    #[case] late_stream_error: bool,
-    #[case] null_payload: Option<&str>,
-    #[case] expected_integrity_error: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: an existing hint and an executor with invalid payloads or a late result-stream error.
+async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn std::error::Error>>
+{
+    // GIVEN: an existing hint and an executor returning duplicate protocol counts after writing.
     let (_table, snapshot, inner) = checkpoint_table("predecessor", None)?;
     let writer = snapshot.create_checkpoint_writer(&inner)?;
     let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
     let previous = file_bytes(&inner, &hint_path)?;
     let mut rows = result_rows(&writer)?;
-    if let Some(field) = null_payload {
-        rows[0][field] = Value::Null;
-    } else if !late_stream_error {
-        rows[0]["numProtocols"] = json!(2);
-    }
+    rows[0]["numProtocols"] = json!(2);
     let executor = Arc::new(InvalidCheckpointResult {
         inner: inner.require_plan_executor()?,
         rows,
-        late_stream_error,
+        late_stream_error: false,
         hint_writes: AtomicUsize::new(0),
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor.clone());
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
-    // WHEN: the public write API collects the completed batch and any following stream error.
+    // WHEN: the public write API receives the inconsistent completed result.
     let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
 
-    // THEN: the original error is preserved and the data remains without any hint write.
-    if late_stream_error {
-        assert!(
-            matches!(error, Error::Kernel(ref error)
-            if matches!(error.without_backtrace(), KernelError::Generic(message)
-                if message == "late result failure")),
-            "{error}"
-        );
-    } else {
-        assert_checkpoint_integrity_error(
-            error,
-            writer.snapshot.version(),
-            expected_integrity_error,
-        );
-    }
+    // THEN: the data remains, but validation prevents any hint write.
+    assert_checkpoint_integrity_error(error, writer.snapshot.version(), "received protocol=2");
     assert_eq!(executor.hint_writes.load(Ordering::SeqCst), 0);
     assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
-    let events = declarative_checkpoint_write_events(&reporter);
-    let [MetricEvent::DeclarativeCheckpointWriteFailed(report)] = events.as_slice() else {
-        panic!("expected one failed write report: {events:?}")
-    };
-    assert_eq!(
-        report.outcome,
-        if late_stream_error {
-            DeclarativeCheckpointWriteOutcome::ExecutionError
-        } else {
-            DeclarativeCheckpointWriteOutcome::ValidationError
-        }
-    );
-    assert!(report.duration_ns >= report.write.duration_ns);
-
-    assert_no_validated_output(report);
     Ok(())
 }
 
@@ -349,8 +307,6 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
         inner: inner.require_plan_executor()?,
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
     // WHEN: hint publication fails after the checkpoint data has completed.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
@@ -364,36 +320,6 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
-    // THEN: the reports retain validated output for hint failure and no output for retry failure.
-    let events = declarative_checkpoint_write_events(&reporter);
-    let [
-        MetricEvent::DeclarativeCheckpointWriteFailed(report),
-        MetricEvent::DeclarativeCheckpointWriteFailed(retry),
-    ] = events.as_slice()
-    else {
-        panic!("expected hint failure followed by an existing-file failure: {events:?}")
-    };
-    assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
-    assert_eq!(report.outcome, DeclarativeCheckpointWriteOutcome::HintError);
-    assert_eq!(
-        (report.write.num_actions, report.write.num_add_files),
-        (6, 1)
-    );
-    assert_eq!(
-        report.write.size_in_bytes,
-        u64::try_from(data.len()).unwrap()
-    );
-    assert_eq!(
-        report.hint.outcome,
-        DeclarativeCheckpointHintWriteOutcome::Error
-    );
-    assert!(report.duration_ns >= report.hint.duration_ns);
-    assert!(report.hint.serialized_size_bytes > 0);
-    assert_eq!(
-        retry.outcome,
-        DeclarativeCheckpointWriteOutcome::FileAlreadyExists
-    );
-    assert_no_validated_output(retry);
     // THEN: the old hint is unchanged, or no hint was created.
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);
@@ -401,5 +327,349 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
         assert!(engine.storage_handler().head(&hint_path).is_err());
     }
 
+    Ok(())
+}
+
+#[rstest]
+#[case::empty("empty", WriteOutcome::Success, HintOutcome::Written)]
+#[case::mixed("mixed", WriteOutcome::Success, HintOutcome::Written)]
+#[case::predecessor("predecessor", WriteOutcome::Success, HintOutcome::Written)]
+#[case::no_executor("no_executor", WriteOutcome::PlanningError, HintOutcome::NotAttempted)]
+#[case::known("known", WriteOutcome::FileAlreadyExists, HintOutcome::NotAttempted)]
+#[case::known_no_executor(
+    "known_no_executor",
+    WriteOutcome::PlanningError,
+    HintOutcome::NotAttempted
+)]
+#[case::v2("v2", WriteOutcome::PlanningError, HintOutcome::NotAttempted)]
+#[case::v2_known("v2_known", WriteOutcome::PlanningError, HintOutcome::NotAttempted)]
+#[case::v2_no_executor(
+    "v2_no_executor",
+    WriteOutcome::PlanningError,
+    HintOutcome::NotAttempted
+)]
+#[case::lookup("lookup", WriteOutcome::PlanningError, HintOutcome::NotAttempted)]
+#[case::invalid_counts(
+    "invalid_counts",
+    WriteOutcome::ValidationError,
+    HintOutcome::NotAttempted
+)]
+#[case::null_protocol(
+    "null_protocol",
+    WriteOutcome::ValidationError,
+    HintOutcome::NotAttempted
+)]
+#[case::null_metadata(
+    "null_metadata",
+    WriteOutcome::ValidationError,
+    HintOutcome::NotAttempted
+)]
+#[case::late_stream("late_stream", WriteOutcome::ExecutionError, HintOutcome::NotAttempted)]
+#[case::hint_failure("hint_failure", WriteOutcome::HintError, HintOutcome::Error)]
+#[case::hint_failure_existing("hint_failure_existing", WriteOutcome::HintError, HintOutcome::Error)]
+#[case::newer_hint("newer_hint", WriteOutcome::Success, HintOutcome::SkippedNewer)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_reports_real_write_and_retry(
+    #[case] scenario: &str,
+    #[case] first_outcome: WriteOutcome,
+    #[case] first_hint: HintOutcome,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: real checkpoint inputs, with only the selected operation boundary made to fail.
+    let state = match scenario {
+        "predecessor"
+        | "lookup"
+        | "invalid_counts"
+        | "null_protocol"
+        | "null_metadata"
+        | "late_stream"
+        | "hint_failure_existing" => "predecessor",
+        "empty" | "no_executor" | "known" | "known_no_executor" => "empty",
+        _ => "mixed",
+    };
+    let v2 = scenario.starts_with("v2");
+    let no_executor = scenario.ends_with("no_executor");
+    let (table, mut snapshot, inner) = if v2 {
+        let table = TestTableBuilder::new()
+            .with_features(FeatureSet::new().v2_checkpoint())
+            .with_log_state(
+                LogState::with_latest_version(0)
+                    .maybe_with_checkpoint_at((scenario != "v2").then_some(0)),
+            )
+            .build()?;
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        (table, snapshot, engine)
+    } else {
+        checkpoint_table(state, None)?
+    };
+    let log = snapshot.log_segment().log_root.clone();
+    let hint_path = LastCheckpointHint::path(&log)?;
+    if matches!(scenario, "known" | "known_no_executor" | "newer_hint") {
+        snapshot
+            .clone()
+            .create_checkpoint_writer(&inner)?
+            .write_declarative_checkpoint(&inner)?;
+        let builder = Snapshot::builder_for(table.table_root());
+        snapshot = if scenario == "newer_hint" {
+            builder.at_version(1).build(&inner)?
+        } else {
+            builder.build(&inner)?
+        };
+    }
+    let mut missing_path = None;
+    if scenario == "lookup" {
+        inner.storage_handler().delete(&hint_path)?;
+        snapshot = Snapshot::builder_for(table.table_root()).build(&inner)?;
+        let input = &snapshot.log_segment().listed.checkpoint_parts[0]
+            .location
+            .location;
+        missing_path =
+            Some(crate::object_store::path::Path::from_url_path(input.path())?.to_string());
+        inner.storage_handler().delete(input)?;
+    }
+    let mut expected_hint = inner
+        .storage_handler()
+        .head(&hint_path)
+        .ok()
+        .map(|_| file_bytes(&inner, &hint_path))
+        .transpose()?;
+    let planned = first_outcome != WriteOutcome::PlanningError && scenario != "known";
+    let start_version = if state == "predecessor" { 2 } else { 0 };
+    let mut json_bytes = 0;
+    if planned {
+        for version in start_version..=snapshot.version() {
+            json_bytes += inner
+                .storage_handler()
+                .head(&log.join(&format!("{version:020}.json"))?)?
+                .size;
+        }
+    }
+    let parquet_bytes = if planned && state == "predecessor" {
+        inner
+            .storage_handler()
+            .head(&log.join("00000000000000000001.checkpoint.parquet")?)?
+            .size
+    } else {
+        0
+    };
+    if state == "predecessor" && scenario != "lookup" {
+        snapshot.checkpoint_info(&inner)?;
+    }
+    let writer = snapshot.clone().create_checkpoint_writer(&inner)?;
+    let counted = Arc::new(CountingEngine::new(Arc::new(inner)));
+    let mut engine = DelegatingEngine::new(counted.clone());
+    let invalid = match scenario {
+        "invalid_counts" | "null_protocol" | "null_metadata" | "late_stream" => {
+            let mut rows = result_rows(&writer)?;
+            match scenario {
+                "invalid_counts" => rows[0]["numProtocols"] = json!(2),
+                "null_protocol" => rows[0]["protocol"] = Value::Null,
+                "null_metadata" => rows[0]["metaData"] = Value::Null,
+                _ => {}
+            }
+            let executor = Arc::new(InvalidCheckpointResult {
+                inner: counted.require_plan_executor()?,
+                rows,
+                late_stream_error: scenario == "late_stream",
+                hint_writes: AtomicUsize::new(0),
+            });
+            engine = engine.with_plan_executor(executor.clone());
+            Some(executor)
+        }
+        "hint_failure" | "hint_failure_existing" => {
+            engine = engine.with_plan_executor(Arc::new(FailHintWrite {
+                inner: counted.require_plan_executor()?,
+            }));
+            None
+        }
+        _ => None,
+    };
+    if no_executor {
+        engine = engine.without_plan_executor();
+    }
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let mut previous_id = None;
+    let mut checkpoint_bytes = None;
+
+    for attempt in 0..2 {
+        // WHEN: the same writer is called twice, including collisions after a completed data write.
+        let outcome = if attempt == 0 {
+            first_outcome
+        } else if first_outcome == WriteOutcome::PlanningError {
+            WriteOutcome::PlanningError
+        } else {
+            WriteOutcome::FileAlreadyExists
+        };
+        let result = writer.write_declarative_checkpoint(&engine);
+        // THEN: failures retain their original error, rather than an error inferred from metrics.
+        match outcome {
+            WriteOutcome::Success => result?,
+            WriteOutcome::FileAlreadyExists => {
+                assert!(matches!(result.unwrap_err(), Error::Kernel(error)
+                    if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
+            }
+            WriteOutcome::ValidationError => assert_checkpoint_integrity_error(
+                result.unwrap_err(),
+                snapshot.version(),
+                match scenario {
+                    "null_protocol" => "protocol payload present=false",
+                    "null_metadata" => "metadata payload present=false",
+                    _ => "received protocol=2",
+                },
+            ),
+            WriteOutcome::ExecutionError | WriteOutcome::HintError => {
+                let message = if outcome == WriteOutcome::ExecutionError {
+                    "late result failure"
+                } else {
+                    "hint publication failure"
+                };
+                assert!(matches!(result.unwrap_err(), Error::Kernel(error)
+                    if matches!(error.without_backtrace(), KernelError::Generic(actual)
+                        if actual == message)));
+            }
+            WriteOutcome::PlanningError if scenario == "lookup" => {
+                assert!(matches!(result.unwrap_err(), Error::Kernel(error)
+                    if matches!(error.without_backtrace(), KernelError::FileNotFound(path)
+                        if Some(path) == missing_path.as_ref())));
+            }
+            WriteOutcome::PlanningError => {
+                ::test_utils::assert_result_error_with_message(
+                    result,
+                    if no_executor {
+                        "does not provide a PlanExecutor"
+                    } else {
+                        "This plan requires a V1 checkpoint writer"
+                    },
+                );
+            }
+        }
+        let reports: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                MetricEvent::DeclarativeCheckpointWriteCompleted(report) => Some((true, report)),
+                MetricEvent::DeclarativeCheckpointWriteFailed(report) => Some((false, report)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), attempt + 1, "one report per public call");
+        let (completed, report) = reports.last().unwrap();
+        let (ctx, planning, write, hint) =
+            (&report.ctx, &report.planning, &report.write, &report.hint);
+        assert_eq!(*completed, outcome == WriteOutcome::Success);
+        assert_eq!(report.outcome, outcome);
+        assert_ne!(ctx.operation_id, MetricId::nil());
+        assert_ne!(Some(ctx.operation_id), previous_id);
+        previous_id = Some(ctx.operation_id);
+        assert_eq!(
+            ctx.table_id.as_deref(),
+            Some(snapshot.table_configuration().metadata().id())
+        );
+        assert_eq!(
+            ctx.table_path.as_deref(),
+            Some(snapshot.table_root().as_str())
+        );
+        assert!(ctx.correlation_id.is_none());
+        assert_eq!(report.version, snapshot.version());
+        assert_eq!(
+            report.checkpoint_type,
+            if v2 {
+                SelectedCheckpointType::V2
+            } else {
+                SelectedCheckpointType::V1
+            }
+        );
+        assert!(report.duration_ns >= planning.duration_ns + write.duration_ns + hint.duration_ns);
+        assert_eq!(planning.num_plan_nodes > 0, planned);
+        assert_eq!(
+            (planning.total_json_bytes, planning.total_parquet_bytes),
+            (json_bytes, parquet_bytes)
+        );
+        assert_eq!(
+            (planning.commit_start_version, planning.commit_end_version),
+            (
+                planned.then_some(start_version),
+                planned.then_some(snapshot.version())
+            )
+        );
+        if state == "predecessor" {
+            let checkpoint = planning.input_checkpoint.as_ref().unwrap();
+            assert_eq!(checkpoint.version, 1);
+            assert!(planning.duration_ns >= checkpoint.duration_ns);
+            assert_eq!(checkpoint.sidecar_footer_calls, 0);
+            if scenario == "lookup" {
+                assert_eq!(checkpoint.source, Some(CheckpointSource::Resolved));
+                assert!(checkpoint.info.is_none());
+                assert!(checkpoint.root_footer_calls + checkpoint.metadata_query_calls > 0);
+            } else {
+                assert_eq!(checkpoint.source, Some(CheckpointSource::SnapshotCache));
+                assert!(checkpoint.info.is_some());
+                assert_eq!(
+                    checkpoint.root_footer_calls + checkpoint.metadata_query_calls,
+                    0
+                );
+            }
+        } else {
+            assert!(planning.input_checkpoint.is_none());
+        }
+        if !planned {
+            assert_eq!(write.duration_ns, 0);
+            if scenario != "lookup" {
+                counted.assert_no_io();
+                if !v2 || no_executor {
+                    assert_eq!(planning.duration_ns, 0);
+                }
+            }
+        }
+        let validated =
+            attempt == 0 && matches!(outcome, WriteOutcome::Success | WriteOutcome::HintError);
+        if validated {
+            let stored = file_bytes(&engine, &writer.checkpoint_path()?)?;
+            assert!(!stored.is_empty());
+            checkpoint_bytes = Some(stored.clone());
+            let counts = match scenario {
+                "empty" => (2, 0),
+                "newer_hint" => (3, 1),
+                _ => (6, 1),
+            };
+            assert_eq!((write.num_actions, write.num_add_files), counts);
+            assert_eq!(write.size_in_bytes, stored.len() as u64);
+            assert_eq!(hint.outcome, first_hint);
+            match first_hint {
+                HintOutcome::Written => {
+                    let bytes = file_bytes(&engine, &hint_path)?;
+                    assert_eq!(hint.serialized_size_bytes, bytes.len() as u64);
+                    expected_hint = Some(bytes);
+                }
+                HintOutcome::Error => assert!(hint.serialized_size_bytes > 0),
+                HintOutcome::SkippedNewer => assert_eq!(hint.serialized_size_bytes, 0),
+                HintOutcome::NotAttempted => panic!("validated profiles must reach hint handling"),
+            }
+        } else {
+            assert_eq!(
+                (write.num_actions, write.num_add_files, write.size_in_bytes),
+                (0, 0, 0)
+            );
+            assert_eq!(hint.outcome, HintOutcome::NotAttempted);
+            assert_eq!((hint.duration_ns, hint.serialized_size_bytes), (0, 0));
+        }
+        if planned && checkpoint_bytes.is_none() {
+            checkpoint_bytes = Some(file_bytes(&engine, &writer.checkpoint_path()?)?);
+        }
+    }
+    // THEN: failed validation, publication and retries preserve data and any previous hint.
+    if let Some(executor) = invalid {
+        assert_eq!(executor.hint_writes.load(Ordering::SeqCst), 0);
+    }
+    if let Some(bytes) = checkpoint_bytes {
+        assert!(!bytes.is_empty());
+        assert_eq!(file_bytes(&engine, &writer.checkpoint_path()?)?, bytes);
+    }
+    if let Some(expected) = expected_hint {
+        assert_eq!(file_bytes(&engine, &hint_path)?, expected);
+    } else {
+        assert!(engine.storage_handler().head(&hint_path).is_err());
+    }
     Ok(())
 }

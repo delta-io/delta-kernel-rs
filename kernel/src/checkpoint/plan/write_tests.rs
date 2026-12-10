@@ -6,24 +6,15 @@ use rstest::rstest;
 use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
-use crate::checkpoint::SelectedCheckpointType;
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::metrics::{
-    CheckpointSource, DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
-    MetricEvent,
-};
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
-use crate::unit_test_utils::{
-    CapturingReporter, assert_no_validated_output, declarative_checkpoint_write_events,
-    install_thread_local_metrics_reporter,
-};
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
 
 pub(super) fn checkpoint_table(
@@ -116,19 +107,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     let log = snapshot.log_segment().log_root.clone();
     let hint_path = log.join("_last_checkpoint")?;
     let storage = engine.storage_handler();
-    let expected_first_commit = if state == "predecessor" { 2 } else { 0 };
-    let expected_last_commit = snapshot.version();
-    let mut expected_commit_bytes = 0;
-    for version in expected_first_commit..=expected_last_commit {
-        let path = log.join(&format!("{version:020}.json"))?;
-        expected_commit_bytes += storage.head(&path)?.size;
-    }
-    let expected_checkpoint_bytes = if state == "predecessor" {
-        let path = log.join("00000000000000000001.checkpoint.parquet")?;
-        storage.head(&path)?.size
-    } else {
-        0
-    };
     let expected = json_rows(
         &execute(&engine, writer.declarative_checkpoint_data_plan(&engine)?)?,
         false,
@@ -146,8 +124,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .filter(|row| row.get("add").is_some())
         .count();
 
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     // WHEN: the explicit plan API writes the checkpoint and its hint together.
     writer.write_declarative_checkpoint(&engine)?;
     let descriptor = storage.head(&writer.checkpoint_path()?)?;
@@ -220,86 +196,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &stored.location)?, checkpoint_bytes);
     assert_eq!(file_bytes(&engine, &hint_path)?, bytes);
-    let events = declarative_checkpoint_write_events(&reporter);
-    let [
-        MetricEvent::DeclarativeCheckpointWriteCompleted(report),
-        MetricEvent::DeclarativeCheckpointWriteFailed(retry),
-    ] = events.as_slice()
-    else {
-        panic!("expected a successful write and failed retry: {events:?}")
-    };
-    assert_eq!(report.version, snapshot.version());
-    assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
-    assert_eq!(report.outcome, DeclarativeCheckpointWriteOutcome::Success);
-    assert_eq!(
-        report.write.num_actions,
-        u64::try_from(expected.len()).unwrap()
-    );
-    assert_eq!(
-        report.write.num_add_files,
-        u64::try_from(expected_adds).unwrap()
-    );
-    assert_eq!(report.write.size_in_bytes, stored.size);
-    assert_eq!(
-        report.hint.outcome,
-        DeclarativeCheckpointHintWriteOutcome::Written
-    );
-    assert_eq!(
-        report.hint.serialized_size_bytes,
-        u64::try_from(bytes.len()).unwrap()
-    );
-    assert_eq!(
-        report.ctx.table_id.as_deref(),
-        Some(snapshot.table_configuration().metadata().id())
-    );
-    assert_eq!(
-        report.ctx.table_path.as_deref(),
-        Some(snapshot.table_root().as_str())
-    );
-    assert!(report.ctx.correlation_id.is_none());
-    let stage_duration_ns = [
-        report.planning.duration_ns,
-        report.write.duration_ns,
-        report.hint.duration_ns,
-    ]
-    .into_iter()
-    .sum::<u64>();
-    assert!(report.duration_ns >= stage_duration_ns);
-    assert!(report.planning.num_plan_nodes > 0);
-    assert_eq!(report.planning.total_json_bytes, expected_commit_bytes);
-    assert_eq!(
-        report.planning.total_parquet_bytes,
-        expected_checkpoint_bytes
-    );
-    assert_eq!(
-        report.planning.commit_start_version,
-        Some(expected_first_commit)
-    );
-    assert_eq!(
-        report.planning.commit_end_version,
-        Some(expected_last_commit)
-    );
-    assert_eq!(
-        report.planning.input_checkpoint.is_some(),
-        state == "predecessor"
-    );
-    if let Some(checkpoint) = &report.planning.input_checkpoint {
-        assert_eq!(checkpoint.source, Some(CheckpointSource::SnapshotCache));
-        assert!(checkpoint.info.is_some());
-        assert_eq!(
-            checkpoint.root_footer_calls
-                + checkpoint.sidecar_footer_calls
-                + checkpoint.metadata_query_calls,
-            0
-        );
-    }
-    assert_ne!(retry.ctx.operation_id, report.ctx.operation_id);
-    assert_eq!(
-        retry.outcome,
-        DeclarativeCheckpointWriteOutcome::FileAlreadyExists
-    );
-    assert!(retry.duration_ns >= retry.write.duration_ns);
-    assert_no_validated_output(retry);
 
     // Retain the target commit for timestamp lookup; older history cannot mask the checkpoint.
     for file in storage.list_from(&log, None)? {
@@ -332,58 +228,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     counted.assert_no_io();
-    let events = declarative_checkpoint_write_events(&reporter);
-    let [
-        MetricEvent::DeclarativeCheckpointWriteCompleted(_),
-        MetricEvent::DeclarativeCheckpointWriteFailed(_),
-        MetricEvent::DeclarativeCheckpointWriteFailed(no_executor),
-        MetricEvent::DeclarativeCheckpointWriteFailed(known_checkpoint),
-    ] = events.as_slice()
-    else {
-        panic!("expected one report for each of four write attempts: {events:?}")
-    };
-    assert_ne!(
-        no_executor.ctx.operation_id,
-        known_checkpoint.ctx.operation_id
-    );
-    assert_eq!(
-        no_executor.outcome,
-        DeclarativeCheckpointWriteOutcome::PlanningError
-    );
-    assert_eq!(
-        known_checkpoint.outcome,
-        DeclarativeCheckpointWriteOutcome::FileAlreadyExists
-    );
-    for report in [no_executor, known_checkpoint] {
-        assert_eq!(report.version, snapshot.version());
-        assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
-        assert_eq!(report.planning.num_plan_nodes, 0);
-        assert!(report.planning.input_checkpoint.is_none());
-        assert_eq!(
-            (
-                report.planning.total_json_bytes,
-                report.planning.total_parquet_bytes
-            ),
-            (0, 0)
-        );
-        assert_eq!(
-            (
-                report.planning.commit_start_version,
-                report.planning.commit_end_version
-            ),
-            (None, None)
-        );
-        assert!(
-            [
-                report.planning.duration_ns,
-                report.write.duration_ns,
-                report.hint.duration_ns
-            ]
-            .into_iter()
-            .all(|duration| duration == 0)
-        );
-        assert_no_validated_output(report);
-    }
 
     storage.delete(&hint_path)?;
     let reloaded = Snapshot::builder_for(snapshot.table_root()).build(&engine)?;
@@ -450,8 +294,6 @@ fn checkpoint_rejects_v2_output_without_io(
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let no_io = Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::new())));
     let no_executor = DelegatingEngine::new(no_io.clone()).without_plan_executor();
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     // WHEN: data planning rejects V2 without I/O.
     ::test_utils::assert_result_error_with_message(
         writer.declarative_checkpoint_data_plan(&no_executor),
@@ -469,31 +311,6 @@ fn checkpoint_rejects_v2_output_without_io(
         writer.write_declarative_checkpoint(&plan_only),
         "This plan requires a V1 checkpoint writer",
     );
-    let events = declarative_checkpoint_write_events(&reporter);
-    let [
-        MetricEvent::DeclarativeCheckpointWriteFailed(executor),
-        MetricEvent::DeclarativeCheckpointWriteFailed(planning),
-    ] = events.as_slice()
-    else {
-        panic!("expected two failed write reports: {events:?}")
-    };
-    assert_eq!(
-        executor.outcome,
-        DeclarativeCheckpointWriteOutcome::PlanningError
-    );
-    assert_eq!(executor.planning.duration_ns, 0);
-    assert_eq!(
-        planning.outcome,
-        DeclarativeCheckpointWriteOutcome::PlanningError
-    );
-    assert!(planning.duration_ns >= planning.planning.duration_ns);
-    for report in [executor, planning] {
-        assert_eq!(report.checkpoint_type, SelectedCheckpointType::V2);
-        assert_eq!(report.planning.total_json_bytes, 0);
-        assert_eq!(report.planning.total_parquet_bytes, 0);
-        assert_eq!(report.write.duration_ns, 0);
-        assert_no_validated_output(report);
-    }
     // THEN: none of these failures creates or changes files.
     assert_eq!(
         engine
@@ -502,54 +319,5 @@ fn checkpoint_rejects_v2_output_without_io(
             .collect::<KernelResult<Vec<_>>>()?,
         before
     );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_report_retains_failed_input_checkpoint_lookup()
--> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: a snapshot whose previously selected checkpoint disappears before write planning.
-    let (table, snapshot, engine) = checkpoint_table("predecessor", None)?;
-    let hint_path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
-    engine.storage_handler().delete(&hint_path)?;
-    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
-    let input = snapshot
-        .log_segment()
-        .listed
-        .checkpoint_parts
-        .first()
-        .unwrap();
-    let expected_path =
-        crate::object_store::path::Path::from_url_path(input.location.location.path())?.to_string();
-    engine.storage_handler().delete(&input.location.location)?;
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
-    // WHEN: discovery cannot resolve the missing input checkpoint.
-    let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
-    assert!(
-        matches!(&error, Error::Kernel(error)
-            if matches!(error.without_backtrace(), KernelError::FileNotFound(path)
-                if path == &expected_path)),
-        "expected missing input checkpoint {expected_path}, got {error}"
-    );
-    // THEN: lookup metrics survive without constructing a planner or attempting execution.
-    let events = declarative_checkpoint_write_events(&reporter);
-    let [MetricEvent::DeclarativeCheckpointWriteFailed(report)] = events.as_slice() else {
-        panic!("expected one failed write report: {events:?}")
-    };
-    assert_eq!(
-        report.outcome,
-        DeclarativeCheckpointWriteOutcome::PlanningError
-    );
-    assert!(report.duration_ns >= report.planning.duration_ns);
-    assert_eq!(report.write.duration_ns, 0);
-    assert_eq!(report.planning.total_json_bytes, 0);
-    assert_eq!(report.planning.total_parquet_bytes, 0);
-    let checkpoint = report.planning.input_checkpoint.as_ref().unwrap();
-    assert_eq!(checkpoint.version, 1);
-    assert!(checkpoint.root_footer_calls + checkpoint.metadata_query_calls > 0);
-    assert!(checkpoint.info.is_none());
-    assert_no_validated_output(report);
     Ok(())
 }
