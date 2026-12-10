@@ -382,9 +382,9 @@ the original snapshot is returned unchanged. Per the Delta protocol, writers mus
 overwrite existing checksum files.
 
 > [!NOTE]
-> `write_checksum()` requires in-memory CRC information, which is only available on
-> post-commit snapshots. Calling it on a snapshot loaded from disk (without a pre-computed
-> CRC) returns a `ChecksumWriteUnsupported` error.
+> On a post-commit snapshot, `write_checksum()` usually finds the new CRC in memory and only
+> writes the file. On other snapshots, Kernel computes the CRC by replaying part or all of the
+> log. See [Version checksums](../maintenance/version_checksums.md).
 
 The post-commit snapshot is the entry point for maintenance operations that should happen
 after a successful write. See [Checkpointing](../maintenance/checkpointing.md) and
