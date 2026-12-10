@@ -675,10 +675,11 @@ impl PlanBuilder {
         let probe_keys = Vec::from_iter(probe_keys);
         let build_keys = Vec::from_iter(build_keys);
         // Resolve the keys first so a missing column names its side and lists that side's schema;
-        // `JoinKey::try_new_pairs` then checks the key counts and types.
+        // `JoinKey::try_new_from_pairs` then checks the key counts and types.
         check_columns_resolve(self.schema(), &probe_keys, "join probe")?;
         check_columns_resolve(build.schema(), &build_keys, "join build")?;
-        let keys = JoinKey::try_new_pairs(probe_keys, build_keys, self.schema(), build.schema())?;
+        let keys =
+            JoinKey::try_new_from_pairs(probe_keys, build_keys, self.schema(), build.schema())?;
         // An uninhabited probe always produces an uninhabited result; forward it unchanged.
         let PlanBuilderRoot::Present(probe) = self.0 else {
             return Ok(self);

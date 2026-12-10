@@ -1458,7 +1458,7 @@ impl JoinKey {
     /// Pairs `probe_keys[i]` with `build_keys[i]` into one [`JoinKey`] each.
     ///
     /// Produces an error when the key counts differ or a pair does not form a [`JoinKey`].
-    pub(crate) fn try_new_pairs(
+    pub(crate) fn try_new_from_pairs(
         probe_keys: Vec<ColumnName>,
         build_keys: Vec<ColumnName>,
         probe_schema: &StructType,
@@ -1553,8 +1553,8 @@ impl JoinKeyType {
 ///
 /// Each input has at most one row per key, so the output never has more rows than either input.
 /// The plan producer guarantees this. NULL is a key value, so each side has at most one row with a
-/// NULL key. A duplicate key on either side is a contract violation. Executors should return an
-/// error for it, as the reference executor does.
+/// NULL key. A duplicate key on either side is undefined behavior. Executors may handle it in any
+/// way, such as returning an error or emitting any one of the matching rows.
 ///
 /// # Example
 ///
@@ -1598,7 +1598,7 @@ impl InnerJoin {
             return Err(KernelError::schema("inner join: requires at least one key"));
         }
         let build_keys = Vec::from_iter(build_keys);
-        let keys = JoinKey::try_new_pairs(probe_keys, build_keys, probe_schema, build_schema)?;
+        let keys = JoinKey::try_new_from_pairs(probe_keys, build_keys, probe_schema, build_schema)?;
         let schema = Arc::new(probe_schema.add(build_schema.fields().cloned())?);
         Ok(Self { keys, schema })
     }
