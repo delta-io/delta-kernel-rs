@@ -443,27 +443,26 @@ impl SyncPlanExecutor {
         Ok(batches)
     }
 
-    /// Recursively lists files beneath `base_url` through the engine's storage handler.
+    /// Recursively lists files and directory entries beneath `base_url` through the sync handler.
     fn eval_list_files(&self, list_files: ListFiles) -> KernelResult<Vec<RecordBatch>> {
-        let metas: Vec<FileMeta> = self
-            .storage
-            .list_from(&list_files.base_url, None)?
-            .collect::<KernelResult<_>>()?;
-        let rows = metas
+        let entries = self.storage.list_entries_recursive(&list_files.base_url)?;
+        let rows = entries
             .into_iter()
-            .map(|meta| {
+            .map(|entry| {
+                let meta = entry.meta;
+                let is_dir = entry.is_dir;
                 let relative_url_path = list_files
                     .base_url
                     .make_relative(&meta.location)
                     .ok_or_else(|| {
                         KernelError::generic(format!(
-                            "Listed file {} is outside base URL {}",
+                            "Listed entry {} is outside base URL {}",
                             meta.location, list_files.base_url
                         ))
                     })?;
                 let raw_relative_path = uri_decode_path(&relative_url_path).ok_or_else(|| {
                     KernelError::generic(format!(
-                        "Listed file {} has a non-UTF-8 URL path",
+                        "Listed entry {} has a non-UTF-8 URL path",
                         meta.location
                     ))
                 })?;
@@ -474,12 +473,10 @@ impl SyncPlanExecutor {
                         .any(|segment| segment == "." || segment == "..")
                 {
                     return Err(KernelError::generic(format!(
-                        "Listed file {} is not a valid child of base URL {}",
+                        "Listed entry {} is not a valid child of base URL {}",
                         meta.location, list_files.base_url
                     )));
                 }
-                // The storage handler's list_from contract returns files, not directories.
-                let is_dir = false;
                 // Match Delta action-path encoding so listing and log paths join consistently.
                 let relative_path = uri_encode_path(&raw_relative_path).into_owned();
                 let absolute_path = list_files
@@ -948,6 +945,8 @@ mod tests {
         let root = Url::parse("memory:///table/")?;
         let file = Url::parse("memory:///table/part=one/a%20b%25.parquet")?;
         let unicode_file = Url::parse("memory:///table/M%C3%BCnchen/file.parquet")?;
+        let reserved_file =
+            Url::parse("memory:///table/hash%23question%3F/file%23question%3F.parquet")?;
         let log_file = Url::parse("memory:///table/_delta_log/00000000000000000000.json")?;
         executor
             .storage
@@ -955,6 +954,9 @@ mod tests {
         executor
             .storage
             .put(&unicode_file, Bytes::from_static(b"unicode"), false)?;
+        executor
+            .storage
+            .put(&reserved_file, Bytes::from_static(b"reserved"), false)?;
         executor
             .storage
             .put(&log_file, Bytes::from_static(b"{}"), false)?;
@@ -987,8 +989,13 @@ mod tests {
         assert_eq!(
             actual_absolute_paths,
             [
+                "memory:///table/M%C3%BCnchen/",
                 "memory:///table/M%C3%BCnchen/file.parquet",
+                "memory:///table/_delta_log/",
                 "memory:///table/_delta_log/00000000000000000000.json",
+                "memory:///table/hash%23question%3F/",
+                "memory:///table/hash%23question%3F/file%23question%3F.parquet",
+                "memory:///table/part=one/",
                 "memory:///table/part=one/a%20b%25.parquet",
             ]
         );
@@ -1009,8 +1016,13 @@ mod tests {
         assert_eq!(
             actual,
             [
+                "M%C3%BCnchen/",
                 "M%C3%BCnchen/file.parquet",
+                "_delta_log/",
                 "_delta_log/00000000000000000000.json",
+                "hash%23question%3F/",
+                "hash%23question%3F/file%23question%3F.parquet",
+                "part=one/",
                 "part=one/a%20b%25.parquet",
             ]
         );
@@ -1027,7 +1039,107 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect();
-        assert_eq!(actual_is_dir, vec![false, false, false]);
+        assert_eq!(
+            actual_is_dir,
+            vec![true, false, true, false, true, false, true, false]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn list_files_marks_local_directories() -> KernelResult<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path();
+        std::fs::create_dir(root_path.join("empty dir"))?;
+        std::fs::create_dir_all(root_path.join("partition=one/nested"))?;
+        std::fs::write(root_path.join("partition=one/nested/data.parquet"), b"data")?;
+        let root = Url::from_directory_path(root_path)
+            .expect("temporary directory should convert to a file URL");
+        let executor = SyncPlanExecutor::new(None);
+        let plan = PlanBuilder::list_files(root)?.build()?;
+        let batches = executor
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        let mut actual = Vec::new();
+        for batch in batches {
+            let paths = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("relative_path is STRING");
+            let is_dir = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .expect("is_dir is BOOLEAN");
+            for row in 0..paths.len() {
+                actual.push((paths.value(row).to_owned(), is_dir.value(row)));
+            }
+        }
+        actual.sort();
+        assert_eq!(
+            actual,
+            vec![
+                ("empty%20dir/".to_owned(), true),
+                ("partition=one/".to_owned(), true),
+                ("partition=one/nested/".to_owned(), true),
+                ("partition=one/nested/data.parquet".to_owned(), false),
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_files_does_not_recurse_through_local_directory_symlinks() -> KernelResult<()> {
+        let temp = tempfile::tempdir()?;
+        let external = tempfile::tempdir()?;
+        let root_path = temp.path();
+        std::fs::write(root_path.join("file.parquet"), b"data")?;
+        std::fs::write(external.path().join("outside.parquet"), b"outside")?;
+        std::os::unix::fs::symlink(external.path(), root_path.join("external-dir"))?;
+        let root = Url::from_directory_path(root_path)
+            .expect("temporary directory should convert to a file URL");
+        let executor = SyncPlanExecutor::new(None);
+        let plan = PlanBuilder::list_files(root)?.build()?;
+        let batches = executor
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        let relative_paths: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let paths = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("relative_path is STRING");
+                (0..paths.len())
+                    .map(|row| paths.value(row).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            !relative_paths
+                .iter()
+                .any(|path| { path == "external-dir/" || path == "external-dir/outside.parquet" })
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_files_fails_closed_on_local_symlink_cycles() -> KernelResult<()> {
+        let temp = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(temp.path(), temp.path().join("loop"))?;
+        let root = Url::from_directory_path(temp.path())
+            .expect("temporary directory should convert to a file URL");
+        let executor = SyncPlanExecutor::new(None);
+        let plan = PlanBuilder::list_files(root)?.build()?;
+        assert!(executor.execute_op(Operation::QueryPlan(plan)).is_err());
         Ok(())
     }
 

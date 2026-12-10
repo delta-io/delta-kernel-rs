@@ -17,7 +17,7 @@ use crate::{KernelOwnedBytes, OptionalValue, SharedExternEngine, SharedSnapshot}
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfiDataFilesToDeleteMode {
-    /// Discover old files by listing the table root.
+    /// Discover old files and listed directories by listing the table root.
     Full,
     /// Discover candidates by scanning log actions after `anchor_version`.
     Lite,
@@ -27,8 +27,13 @@ pub enum FfiDataFilesToDeleteMode {
 ///
 /// Pass a fresh latest snapshot. Explicitly version-pinned snapshots are rejected, but Kernel
 /// cannot detect commits or catalog updates after the snapshot was built. For catalog-managed
-/// tables, use the latest catalog-ratified log tail. Returned paths are absolute URLs. Kernel does
-/// not delete files; the caller applies connector-specific protection and path filters. Remove
+/// tables, use the latest catalog-ratified log tail. Returned paths are absolute URLs. FULL may
+/// include files and directory paths whose `last_modified` is before the cutoff. Directory paths
+/// end in `/`, may be non-empty, and are unordered. Connectors must delete paths non-recursively
+/// (prefer deepest-first or retry non-empty parents). A concurrent writer may create an empty
+/// directory after listing. Kernel does
+/// not delete files or directories; the caller applies
+/// connector-specific protection and path filters. Remove
 /// protection uses retained checkpoint tombstones plus available commit actions newer than
 /// `V_cut`. LITE anchors are exclusive and the candidate range includes `V_cut`; its candidate
 /// Removes come from commit JSON and are kept only when `deletionTimestamp` is before the

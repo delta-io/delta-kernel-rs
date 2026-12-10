@@ -59,7 +59,9 @@ static DATA_FILES_TO_DELETE_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataFilesToDeleteMode {
-    /// Recursively list the table root and retain old, unprotected files.
+    /// Recursively list the table root; return old, unprotected files and listed directories whose
+    /// mtime is before the cutoff. Directory paths may be non-empty, so connectors must use
+    /// non-recursive deletion.
     Full,
     /// Derive candidates from commits in `(anchor_version, V_cut]`. `None` means to start at
     /// version 0. The anchor is exclusive and the cut version is inclusive; CDC at the cut is
@@ -94,10 +96,16 @@ impl DataFilesToDeleteOptions {
 }
 
 impl Snapshot {
-    /// Builds a plan of absolute file URLs that Delta-level VACUUM may delete.
+    /// Builds a plan of absolute paths that Delta-level VACUUM may delete. FULL may include
+    /// directory paths as well as old files. Directory paths end in `/`, may be non-empty, and are
+    /// returned in unspecified order; connectors must use non-recursive deletion and may process
+    /// them deepest-first or retry non-empty parents later. A concurrent writer can create an empty
+    /// directory after listing, so connectors must account for in-flight writers. LITE remains
+    /// file/action based.
     ///
-    /// FULL lists the table root and protects recent or reachable files. LITE derives candidates
-    /// from Remove, deletion-vector, and CDC actions in the raw commit range after the supplied
+    /// FULL returns old unprotected files and listed directories whose `last_modified < cutoff`.
+    /// LITE derives file candidates from
+    /// Remove, deletion-vector, and CDC actions in the raw commit range after the supplied
     /// anchor version; it keeps Removes only when `deletionTimestamp < cutoff`, where a missing
     /// timestamp counts as 0. Anchored LITE assumes that timestamp does not exceed its commit time;
     /// otherwise, a Remove deferred as recent could fall behind the next anchor. Reachability
@@ -111,9 +119,11 @@ impl Snapshot {
     /// rejects explicitly version-pinned snapshots but cannot detect later commits after the
     /// snapshot was built. For catalog-managed tables, use the latest catalog-ratified log tail.
     /// LITE may return absolute paths outside the table root; it does not classify shallow-clone
-    /// references. A present plan has one non-null STRING `path` column; `None` denotes an empty
-    /// LITE candidate range. Connectors must apply their own hidden-path, table-kind, clone, and
-    /// other policy filters before deleting the returned paths.
+    /// references. A present plan has one non-null STRING `path` column; FULL may include files and
+    /// directories, while LITE is file/action based. `None` denotes an empty LITE candidate range.
+    /// Connectors must apply their own hidden-path, table-kind, and clone filters, then delete
+    /// every returned path non-recursively. Directory paths end in `/`, may be non-empty, and are
+    /// unordered; a concurrent writer can also create an empty directory after listing.
     ///
     /// # Errors
     ///
@@ -144,11 +154,12 @@ impl Snapshot {
             .unwrap_or(DEFAULT_DELETED_FILE_RETENTION);
         let cutoff_ms = retention_cutoff_ms(options.now_ms, retention)?;
         let cut_version = resolve_cut_version(self, engine, cutoff_ms)?;
-        let candidates = match options.mode {
+        let (candidates, directories) = match options.mode {
             DataFilesToDeleteMode::Full => full_candidates(self.table_root().clone(), cutoff_ms)?,
-            DataFilesToDeleteMode::Lite { anchor_version } => {
-                lite_candidates(self, engine, anchor_version, cut_version, cutoff_ms)?
-            }
+            DataFilesToDeleteMode::Lite { anchor_version } => (
+                lite_candidates(self, engine, anchor_version, cut_version, cutoff_ms)?,
+                empty_candidate_plan()?,
+            ),
         };
         let reachable = self.get_reachable_data_files_with_cutoff(engine, cutoff_ms)?;
         let table_relative = candidates
@@ -171,7 +182,7 @@ impl Snapshot {
                 [column_name!(ABSOLUTE_PATH)],
                 [column_name!(ABSOLUTE_PATH)],
             )?;
-        let eligible = PlanBuilder::union_all([table_relative, external])?;
+        let eligible = PlanBuilder::union_all([table_relative, external, directories])?;
         let distinct = eligible.aggregate_by([column_name!(ABSOLUTE_PATH)], |aggs| {
             aggs.aggregate_as(Agg::count_star(), "candidate_count")
         })?;
@@ -295,24 +306,54 @@ fn resolve_cut_version(
     }
 }
 
-fn full_candidates(base_url: Url, cutoff_ms: i64) -> KernelResult<PlanBuilder> {
+fn full_candidates(base_url: Url, cutoff_ms: i64) -> KernelResult<(PlanBuilder, PlanBuilder)> {
+    full_candidates_from_listing(PlanBuilder::list_files(base_url)?, cutoff_ms)
+}
+
+fn full_candidates_from_listing(
+    listing: PlanBuilder,
+    cutoff_ms: i64,
+) -> KernelResult<(PlanBuilder, PlanBuilder)> {
     let relative_path = Expr::column([RELATIVE_PATH]);
-    let in_delta_log = Predicate::and(
-        relative_path.clone().ge(lit(DELTA_LOG_PREFIX)),
-        relative_path.lt(lit(DELTA_LOG_PREFIX_END)),
-    );
-    PlanBuilder::list_files(base_url)?
+    let projected_paths = Expr::struct_from([Expr::column([ABSOLUTE_PATH]), relative_path.clone()]);
+
+    let files = listing
+        .clone()
         .filter(Predicate::and(
-            Expr::column([LAST_MODIFIED]).lt(lit(cutoff_ms)),
+            Expr::column([IS_DIR]).eq(lit(false)),
             Predicate::and(
-                Expr::column([IS_DIR]).eq(lit(false)),
-                Predicate::not(in_delta_log),
+                Expr::column([LAST_MODIFIED]).lt(lit(cutoff_ms)),
+                Predicate::not(in_delta_log_path(relative_path.clone())),
             ),
         ))?
-        .project(
-            Expr::struct_from([Expr::column([ABSOLUTE_PATH]), Expr::column([RELATIVE_PATH])]),
-            CANDIDATE_SCHEMA.clone(),
-        )
+        .project(projected_paths.clone(), CANDIDATE_SCHEMA.clone())?;
+
+    // Directory rows use backend-reported mtime too. A backend without directory mtime must use
+    // a conservative value so unknown-age directories are not treated as old.
+    let directories = listing
+        .filter(Predicate::and(
+            Expr::column([IS_DIR]).eq(lit(true)),
+            Predicate::and(
+                Expr::column([LAST_MODIFIED]).lt(lit(cutoff_ms)),
+                Predicate::and(
+                    relative_path.clone().ne(lit("")),
+                    Predicate::not(in_delta_log_path(relative_path)),
+                ),
+            ),
+        ))?
+        .project(projected_paths, CANDIDATE_SCHEMA.clone())?;
+
+    Ok((files, directories))
+}
+
+fn in_delta_log_path(relative_path: Expr) -> Predicate {
+    Predicate::or(
+        relative_path.clone().eq(lit("_delta_log")),
+        Predicate::and(
+            relative_path.clone().ge(lit(DELTA_LOG_PREFIX)),
+            relative_path.lt(lit(DELTA_LOG_PREFIX_END)),
+        ),
+    )
 }
 
 fn lite_candidates(
@@ -543,6 +584,128 @@ mod tests {
             + 60_000
     }
 
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn vacuum_plans_reject_adaptive_metadata_tables() -> crate::Result<()> {
+        let (engine, table_root) =
+            crate::unit_test_utils::adaptive_metadata_fixtures::setup_adaptive_metadata_table();
+        let snapshot = Snapshot::builder_for(table_root.as_str()).build(&engine)?;
+        let now_ms = future_now_ms();
+
+        for mode in [
+            DataFilesToDeleteMode::Full,
+            DataFilesToDeleteMode::Lite {
+                anchor_version: None,
+            },
+        ] {
+            let options = DataFilesToDeleteOptions::new(now_ms, mode);
+            test_utils::assert_result_error_with_message(
+                snapshot.get_data_files_to_delete(&engine, &options),
+                "do not support adaptive-metadata tables",
+            );
+        }
+        test_utils::assert_result_error_with_message(
+            snapshot.get_reachable_data_files(&engine, now_ms, Duration::ZERO),
+            "do not support adaptive-metadata tables",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_listing_applies_mtime_cutoff_to_files_and_directories() -> crate::Result<()> {
+        let cutoff_ms = 100;
+        let listing = PlanBuilder::values(
+            crate::plans::ir::nodes::LIST_FILES_SCHEMA.clone(),
+            vec![
+                vec![
+                    "memory:///table/old.parquet".into(),
+                    "old.parquet".into(),
+                    10_i64.into(),
+                    false.into(),
+                    (cutoff_ms - 1).into(),
+                ],
+                vec![
+                    "memory:///table/at-cutoff.parquet".into(),
+                    "at-cutoff.parquet".into(),
+                    10_i64.into(),
+                    false.into(),
+                    cutoff_ms.into(),
+                ],
+                vec![
+                    "memory:///table/recent.parquet".into(),
+                    "recent.parquet".into(),
+                    10_i64.into(),
+                    false.into(),
+                    (cutoff_ms + 1).into(),
+                ],
+                vec![
+                    "memory:///table/fresh-dir/recent.parquet".into(),
+                    "fresh-dir/recent.parquet".into(),
+                    10_i64.into(),
+                    false.into(),
+                    (cutoff_ms + 1).into(),
+                ],
+                vec![
+                    "memory:///table/fresh-dir/".into(),
+                    "fresh-dir/".into(),
+                    0_i64.into(),
+                    true.into(),
+                    (cutoff_ms + 1_000).into(),
+                ],
+                vec![
+                    "memory:///table/old-dir/".into(),
+                    "old-dir/".into(),
+                    0_i64.into(),
+                    true.into(),
+                    (cutoff_ms - 1).into(),
+                ],
+                vec![
+                    "memory:///table/_delta_log/".into(),
+                    "_delta_log/".into(),
+                    0_i64.into(),
+                    true.into(),
+                    0_i64.into(),
+                ],
+                vec![
+                    "memory:///table/_delta_log/_commits/".into(),
+                    "_delta_log/_commits/".into(),
+                    0_i64.into(),
+                    true.into(),
+                    0_i64.into(),
+                ],
+                vec![
+                    "memory:///table/_delta_log0/".into(),
+                    "_delta_log0/".into(),
+                    0_i64.into(),
+                    true.into(),
+                    0_i64.into(),
+                ],
+                vec![
+                    "memory:///table/".into(),
+                    "".into(),
+                    0_i64.into(),
+                    true.into(),
+                    0_i64.into(),
+                ],
+            ],
+        )?;
+        let (files, directories) = full_candidates_from_listing(listing, cutoff_ms)?;
+        let engine = SyncEngine::new();
+
+        assert_eq!(
+            execute_paths(&engine, Some(files.build()?))?,
+            vec!["memory:///table/old.parquet".to_owned()]
+        );
+        assert_eq!(
+            sorted(execute_paths(&engine, Some(directories.build()?))?),
+            sorted(vec![
+                "memory:///table/_delta_log0/".to_owned(),
+                "memory:///table/old-dir/".to_owned(),
+            ])
+        );
+        Ok(())
+    }
+
     #[test]
     fn full_candidates_obey_mtime_cutoff_and_protect_live_files() -> crate::Result<()> {
         let table = TestTableBuilder::new()
@@ -556,31 +719,38 @@ mod tests {
         engine
             .storage_handler()
             .put(&orphan, Bytes::from_static(b"orphan"), false)?;
+        let nested_file = Url::parse("memory:///empty-dir/child.parquet")
+            .expect("nested file URL should be valid");
+        engine
+            .storage_handler()
+            .put(&nested_file, Bytes::from_static(b"nested"), false)?;
         let orphan_mtime = engine.storage_handler().head(&orphan)?.last_modified;
+        let nested_mtime = engine.storage_handler().head(&nested_file)?.last_modified;
         let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
         let retention = Duration::ZERO;
+        let cutoff_at_files = orphan_mtime.min(nested_mtime);
 
-        let at_cutoff = DataFilesToDeleteOptions::new(orphan_mtime, DataFilesToDeleteMode::Full)
+        let at_cutoff = DataFilesToDeleteOptions::new(cutoff_at_files, DataFilesToDeleteMode::Full)
             .with_deleted_file_retention(retention);
-        assert!(
+        assert_eq!(
             execute_paths(
                 &engine,
                 snapshot.get_data_files_to_delete(&engine, &at_cutoff)?,
-            )?
-            .is_empty()
+            )?,
+            Vec::<String>::new()
         );
 
         let after_cutoff = DataFilesToDeleteOptions::new(
-            orphan_mtime.saturating_add(1),
+            orphan_mtime.max(nested_mtime).saturating_add(1),
             DataFilesToDeleteMode::Full,
         )
         .with_deleted_file_retention(retention);
         assert_eq!(
-            execute_paths(
+            sorted(execute_paths(
                 &engine,
                 snapshot.get_data_files_to_delete(&engine, &after_cutoff)?,
-            )?,
-            vec![orphan.to_string()]
+            )?),
+            sorted(vec![orphan.to_string(), nested_file.to_string(),])
         );
 
         let historical = Snapshot::builder_for(table.table_root())

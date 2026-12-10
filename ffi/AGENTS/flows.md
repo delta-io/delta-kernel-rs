@@ -116,8 +116,11 @@ Free the returned bytes with `free_kernel_bytes`.
 
 `snapshot_data_files_to_delete_plan(snapshot, engine, mode, now_ms, retention_ms, anchor_version)`
 returns `OptionalValue<KernelOwnedBytes>` containing a serialized `Operation::QueryPlan`, or `None`
-when the LITE range is statically empty; a present plan can still yield zero rows. `Full` requires
-`anchor_version=None`; `Lite` accepts an exclusive anchor and includes `V_cut` in its candidates.
+when the LITE range is statically empty; a present plan can still yield zero rows. FULL returns old
+files and listed directories whose `last_modified` is before the cutoff (directory URLs end in `/`,
+order unspecified). Callers must
+use non-recursive deletion and tolerate non-empty directories. `Full` requires
+`anchor_version=None`; `Lite` accepts an exclusive anchor and includes `V_cut` in its file candidates.
 An anchor at or after V_cut produces an empty range.
 The caller must supply a fresh latest snapshot and, for catalog-managed tables, its latest
 catalog-ratified tail. Kernel rejects explicitly pinned snapshots but cannot observe later commits.

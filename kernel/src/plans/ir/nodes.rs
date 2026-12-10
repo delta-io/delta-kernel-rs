@@ -81,12 +81,12 @@ pub static LIST_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "last_modified": LONG,
 };
 
-/// Recursively lists files beneath a hierarchical table-root URL.
+/// Recursively lists files and directory entries beneath a hierarchical table-root URL.
 ///
-/// The engine performs the listing. Each row has an absolute URL, a `base_url`-relative URI-encoded
-/// path, and an `is_dir` flag. Directory entries are marked true; files are false. The default sync
-/// executor uses the file-only [`crate::StorageHandler::list_from`] contract, so it emits false and
-/// does not synthesize empty directories. Ordering is unspecified; filtering is applied downstream.
+/// Each row has absolute and `base_url`-relative URI-encoded paths plus an `is_dir` flag. Directory
+/// paths have a trailing `/`; `last_modified` is their backend mtime, or `i64::MAX` if unavailable
+/// so Vacuum treats them conservatively. Empty directories are included when reported. Ordering is
+/// unspecified, and downstream filtering is caller-owned.
 #[derive(Debug, Clone)]
 pub struct ListFiles {
     /// Hierarchical directory URL ending in `/`.
