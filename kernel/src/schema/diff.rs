@@ -767,8 +767,6 @@ fn index_type<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use rstest::rstest;
 
     use super::FieldChangeKind::{
@@ -1776,13 +1774,6 @@ mod tests {
         assert_eq!(nested_updated[0].after_path, column_name!("user.full_name"));
     }
 
-    fn paths(changes: &[UnmatchedField]) -> HashSet<ColumnName> {
-        changes
-            .iter()
-            .map(|change| change.after_path.clone())
-            .collect()
-    }
-
     fn int_struct(name: &str, id: i64) -> StructType {
         schema! { (create_field_with_id(name, DataType::INTEGER, true, id)) }
     }
@@ -1900,8 +1891,8 @@ mod tests {
         // WHEN: the schemas are compared
         let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
 
-        // THEN: the field keeps no identity across parents: it is removed and added with its
-        // subtree
+        // THEN: the field keeps no identity across parents: it, or the struct that holds it, is
+        // removed and added, or its parent changes its type
         assert_diff(&diff, &expected);
     }
 
