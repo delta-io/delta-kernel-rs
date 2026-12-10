@@ -789,6 +789,7 @@ mod tests {
     use crate::plans::ir::nodes::{Agg, StatsAgg};
     use crate::plans::{PlanBuilder, PlanExecutorExt};
     use crate::schema::{MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref};
+    use crate::unit_test_utils::assert_result_error_with_message;
 
     fn write_plan(
         inputs: impl IntoIterator<Item = PlanBuilder>,
@@ -1464,6 +1465,237 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(values.iter().collect::<Vec<_>>(), [Some(7)]);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_map_projects_aggregate_counts_and_bytes_as_strings() -> KernelResult<()> {
+        // GIVEN: two file sizes whose aggregate values are computed during execution.
+        let source = PlanBuilder::values(
+            schema_ref! { not_null "size": LONG },
+            vec![vec![3_i64.into()], vec![8_i64.into()]],
+        )?
+        .aggregate_ungrouped(|a| {
+            a.aggregate_as(Agg::count_star(), "count")
+                .aggregate_as(Agg::sum(column_name!("size")), "bytes")
+        })?;
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
+        // WHEN: the aggregate columns become string values in a typed map.
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(
+                    map_type.clone(),
+                    [
+                        (
+                            lit("numFiles"),
+                            Expression::cast(col!("count"), DataType::STRING),
+                        ),
+                        (
+                            lit("sizeInBytes"),
+                            Expression::cast(col!("bytes"), DataType::STRING),
+                        ),
+                    ],
+                )]),
+                schema_ref! { not_null "tags": (map_type) },
+            )?
+            .build()?;
+        let batches = SyncPlanExecutor::default()
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        // THEN: one present map holds the actual count and byte total, without type coercion.
+        assert_eq!(batches.len(), 1);
+        let map = batches[0].column(0).as_map();
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.value_offsets(), &[0, 2]);
+        assert_eq!(
+            map.keys().as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("numFiles"), Some("sizeInBytes")]
+        );
+        assert_eq!(
+            map.values().as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("2"), Some("11")]
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    fn typed_map_projects_present_runtime_entries(
+        #[values(false, true)] nullable: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: keys and values vary per row, with a numeric value requiring an explicit cast.
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, nullable);
+        let source = PlanBuilder::values(
+            schema_ref! { not_null "key": STRING, not_null "count": LONG },
+            vec![
+                vec!["first".into(), 3i64.into()],
+                vec!["second".into(), 8i64.into()],
+            ],
+        )?;
+        // WHEN: the sync executor projects a typed MAP without inferring its type from operands.
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(
+                    map_type.clone(),
+                    [(
+                        col!("key"),
+                        Expression::cast(col!("count"), DataType::STRING),
+                    )],
+                )]),
+                schema_ref! { not_null "tags": (map_type.clone()) },
+            )?
+            .build()?;
+        let batches = SyncPlanExecutor::default()
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        // THEN: maps are present, retain declared nullability, and contain the runtime values.
+        let map = batches[0].column(0).as_map();
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.value_offsets(), &[0, 1, 2]);
+        assert_eq!(
+            map.keys().as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("first"), Some("second")]
+        );
+        assert_eq!(
+            map.values().as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("3"), Some("8")]
+        );
+        assert_eq!(map.entries().fields()[1].is_nullable(), nullable);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty_nonnullable(false, true)]
+    #[case::empty_nullable(true, true)]
+    #[case::nullable_values(true, false)]
+    fn typed_map_preserves_empty_and_nullable_values(
+        #[case] nullable: bool,
+        #[case] empty: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: nullable runtime values, including a typed NULL, and an explicit MAP type.
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, nullable);
+        let source = PlanBuilder::values(
+            schema_ref! { not_null "key": STRING, nullable "value": STRING },
+            vec![
+                vec!["first".into(), Scalar::null(DataType::STRING)],
+                vec!["second".into(), "present".into()],
+            ],
+        )?;
+        let entries = if empty {
+            vec![]
+        } else {
+            vec![(col!("key"), col!("value"))]
+        };
+        // WHEN: an empty or nullable MAP is projected for each row.
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(map_type.clone(), entries)]),
+                schema_ref! { not_null "tags": (map_type) },
+            )?
+            .build()?;
+        let batches = SyncPlanExecutor::default()
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        // THEN: empty and nullable maps are present and retain their declared value nullability.
+        let map = batches[0].column(0).as_map();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.entries().fields()[1].is_nullable(), nullable);
+        assert_eq!(
+            map.value_offsets(),
+            if empty { &[0, 0, 0] } else { &[0, 1, 2] }
+        );
+        if !empty {
+            assert_eq!(
+                map.values().as_string::<i32>().iter().collect::<Vec<_>>(),
+                [None, Some("present")]
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::wrong_key_type(lit(1), lit("value"), false, "Incorrect datatype")]
+    #[case::wrong_value_type(lit("key"), col!("number"), false, "Incorrect datatype")]
+    #[case::null_key(col!("null"), lit("value"), false, "declares non-nullable elements")]
+    #[case::null_literal_key(
+        null_lit(DataType::STRING),
+        lit("value"),
+        false,
+        "declares non-nullable elements"
+    )]
+    #[case::literal_duplicate(
+        lit("fixed"),
+        lit("value"),
+        true,
+        "Map expression contains duplicate keys"
+    )]
+    #[case::runtime_duplicate(col!("key"), lit("value"), true, "Map expression contains duplicate keys")]
+    #[case::forbidden_null_value(lit("key"), col!("null"), false, "declares non-nullable elements")]
+    fn typed_map_rejects_invalid_runtime_entries(
+        #[case] key: Expression,
+        #[case] value: Expression,
+        #[case] extra: bool,
+        #[case] expected_error: &str,
+    ) -> KernelResult<()> {
+        // GIVEN: invalid producer input with a strict string-to-string declaration.
+        let source = PlanBuilder::values(
+            schema_ref! { not_null "key": STRING, nullable "null": STRING, not_null "number": LONG },
+            vec![
+                vec!["other".into(), Scalar::null(DataType::STRING), 3i64.into()],
+                vec!["fixed".into(), Scalar::null(DataType::STRING), 8i64.into()],
+            ],
+        )?;
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, false);
+        let mut entries = vec![(key, value)];
+        if extra {
+            entries.push((lit("fixed"), lit("second")));
+        }
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(map_type.clone(), entries)]),
+                schema_ref! { not_null "tags": (map_type) },
+            )?
+            .build()?;
+        // WHEN: the reference executor evaluates the invalid MAP.
+        let result = SyncPlanExecutor::default().execute_op(Operation::QueryPlan(plan));
+        // THEN: invalid construction fails instead of producing corrupt tags or coercing input.
+        assert_result_error_with_message(result, expected_error);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::non_map(DataType::STRING)]
+    #[case::wrong_declared_key(MapType::new(DataType::LONG, DataType::STRING, true).into())]
+    #[case::wrong_declared_value(MapType::new(DataType::STRING, DataType::LONG, true).into())]
+    #[case::wrong_declared_nullability(MapType::new(DataType::STRING, DataType::STRING, false).into())]
+    fn typed_map_rejects_incompatible_projection_type(
+        #[case] output: DataType,
+    ) -> KernelResult<()> {
+        // GIVEN: the requested projection type disagrees with the MAP declaration.
+        let source =
+            PlanBuilder::values(schema_ref! { not_null "id": LONG }, vec![vec![1i64.into()]])?;
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(
+                    MapType::new(DataType::STRING, DataType::STRING, true),
+                    [(lit("key"), lit("value"))],
+                )]),
+                schema_ref! { not_null "tags": (output) },
+            )?
+            .build()?;
+        // WHEN: the reference executor evaluates the projection.
+        let result = SyncPlanExecutor::default().execute_op(Operation::QueryPlan(plan));
+        // THEN: it rejects the incompatible type rather than silently changing the declaration.
+        assert_result_error_with_message(
+            result,
+            "Map result type does not match its declared map type",
+        );
         Ok(())
     }
 

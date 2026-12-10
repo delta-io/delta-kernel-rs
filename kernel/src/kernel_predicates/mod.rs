@@ -213,6 +213,7 @@ pub trait KernelPredicateEvaluator {
             | Expr::StructPatch(_)
             | Expr::Unary(_)
             | Expr::Binary(_)
+            | Expr::Map(_)
             | Expr::Variadic(_)
             | Expr::ParseJson(_)
             | Expr::MapToStruct(_)
@@ -246,6 +247,7 @@ pub trait KernelPredicateEvaluator {
                 | Expr::StructPatch(_)
                 | Expr::Unary(_)
                 | Expr::Binary(_)
+                | Expr::Map(_)
                 | Expr::Variadic(_)
                 | Expr::Opaque(_)
                 | Expr::ParseJson { .. }
@@ -714,6 +716,8 @@ impl<R: ResolveColumnAsScalar> DefaultKernelPredicateEvaluator<R> {
             }
             Expr::CaseWhen(case_when) => self.eval_expr(self.select_case_when_branch(case_when)?),
             Expr::Variadic(_) => None, // TODO
+            // Scalar MAP evaluation is unsupported.
+            Expr::Map(_) => None,
             Expr::Opaque(OpaqueExpression { op, exprs }) => op
                 .eval_expr_scalar(&|expr| self.eval_expr(expr), exprs)
                 .inspect_err(|err| {
