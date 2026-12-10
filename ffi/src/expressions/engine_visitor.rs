@@ -302,8 +302,10 @@ pub struct EngineExpressionVisitor {
         op: Handle<SharedOpaquePredicateOp>,
         child_list_id: usize,
     ),
-    /// Visits the name of an `Expression::Unknown` or `Predicate::Unknown` belonging to the
-    /// list identified by `sibling_list_id`.
+    /// Visits only an expression or predicate name in the list identified by `sibling_list_id`.
+    /// Kernel MAP and CAST expressions also use this callback, without operands or structured type
+    /// information, so they cannot be reconstructed from it. Engines must reject names they do not
+    /// support.
     pub visit_unknown:
         extern "C" fn(data: *mut c_void, sibling_list_id: usize, name: KernelStringSlice),
     /// Visits a CASE WHEN expression belonging to the list identified by `sibling_list_id`.
@@ -788,6 +790,7 @@ fn visit_expression_impl(
                 &raw const options
             );
         }
+        Expression::Map(_) => visit_unknown(visitor, sibling_list_id, "map"),
         // TODO(#2975): Add a dedicated visitor callback for cast expressions.
         Expression::Cast(cast) => visit_unknown(visitor, sibling_list_id, &cast.unknown_name()),
         Expression::Unknown(name) => visit_unknown(visitor, sibling_list_id, name),
@@ -860,7 +863,9 @@ fn visit_predicate_internal(predicate: &Predicate, visitor: &mut EngineExpressio
 #[cfg(test)]
 mod tests {
     use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, col, lit};
-    use delta_kernel::schema::{IntervalDayToSecondType, IntervalYearToMonthType};
+    use delta_kernel::schema::{
+        DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType,
+    };
     use rstest::rstest;
 
     use super::*;
@@ -1063,6 +1068,24 @@ mod tests {
             visit_unknown: visit_unknown_name,
             visit_case_when: ignore_case_when,
         }
+    }
+
+    #[test]
+    fn typed_map_uses_existing_unknown_callback() {
+        let expression = Expression::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, true),
+            [],
+        );
+        let mut builder = TestExpressionBuilder::default();
+        let mut visitor = test_visitor(&mut builder);
+        visit_expression_internal(&expression, &mut visitor);
+        assert_eq!(
+            builder.events,
+            vec![LiteralEvent::Unknown {
+                sibling_list_id: 0,
+                name: "map".into()
+            }]
+        );
     }
 
     #[test]
