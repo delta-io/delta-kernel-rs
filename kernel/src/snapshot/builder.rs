@@ -1287,6 +1287,8 @@ pub(super) mod tests {
         use super::*;
         use crate::FileMeta;
         use crate::actions::Protocol;
+        use crate::committer::FileSystemCommitter;
+        use crate::engine::CountingEngine;
         use crate::log_path::LogPath;
         use crate::metrics::MeteredDeltaEngine;
         use crate::path::ParsedLogPath;
@@ -1723,6 +1725,65 @@ pub(super) mod tests {
                     ["downgrade.parquet", "retained.parquet"]
                 );
             }
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn checkpoint_rebuild_retains_listed_metadata_for_publication()
+        -> KernelResult<(), Box<dyn std::error::Error>> {
+            // GIVEN: snapshot 0 predates checkpoint 1. Both catalog commits have published copies.
+            let (engine, store, table_root) = setup_catalog_managed_test().await;
+            let base = Snapshot::builder_for(&table_root)
+                .with_max_catalog_version(0)
+                .build(engine.as_ref())?;
+            let mut tail = Vec::new();
+            for version in 1..=2 {
+                let timestamp = 1_587_968_586_154_u64 + version;
+                let actions = json!({"commitInfo": {
+                    "timestamp": timestamp,
+                    "inCommitTimestamp": timestamp,
+                    "txnId": format!("test-txn-{version}"),
+                    "operation": "WRITE",
+                }})
+                .to_string();
+                add_commit(&table_root, store.as_ref(), version, actions.clone()).await?;
+                let staged =
+                    add_staged_commit(&table_root, store.as_ref(), version, actions).await?;
+                tail.push(create_log_path(&table_root, staged));
+            }
+            Snapshot::builder_for(&table_root)
+                .at_version(1)
+                .build(engine.as_ref())?
+                .checkpoint(engine.as_ref(), None)?;
+            let destination = base
+                .table_root()
+                .join(test_utils::delta_path_for_version(2, "json").as_ref())?;
+            let expected = engine.storage_handler().head(&destination)?;
+
+            // WHEN: the incremental update rebuilds from the checkpoint.
+            let updated = Snapshot::builder_from(base)
+                .with_log_tail(tail)
+                .with_max_catalog_version(2)
+                .build(engine.as_ref())?;
+
+            // THEN: only staged commit 2 survives, and publishing it uses the listed metadata.
+            assert_eq!(updated.log_segment().checkpoint_version, Some(1));
+            assert!(
+                updated
+                    .log_segment()
+                    .listed
+                    .published_commits
+                    .by_version
+                    .keys()
+                    .copied()
+                    .eq([2])
+            );
+            let counting = CountingEngine::new_no_io(engine);
+            let published = updated.publish(&counting, &FileSystemCommitter::new())?;
+            assert_eq!(
+                published.log_segment().listed.ascending_commit_files[0].location,
+                expected
+            );
             Ok(())
         }
 

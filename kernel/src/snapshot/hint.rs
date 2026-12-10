@@ -160,6 +160,7 @@ impl SnapshotHint {
             .sort_unstable_by(|a, b| (a.version, &a.filename).cmp(&(b.version, &b.filename)));
         let parsed_paths = parsed_paths.into_iter().map(Ok);
         let mut log_segment_files = LogSegmentFiles::build_log_segment_files(
+            &log_root,
             parsed_paths,
             Vec::new(),
             0,
@@ -361,7 +362,7 @@ impl SnapshotHint {
         // Construction validates every path against one root, and grouping preserves locations.
         // One retained path suffices to reject a hint attached to a different table's builder.
         // LogSegment::try_new below rejects empty replay history.
-        validate_snapshot_hint_paths(log_segment_files.iter_all_paths().take(1), &log_root)?;
+        validate_snapshot_hint_paths(log_segment_files.segment_paths().take(1), &log_root)?;
         let log_segment = LogSegment::try_new(
             log_segment_files,
             log_root,
@@ -1356,7 +1357,7 @@ mod tests {
         .unwrap();
         let first_retained_path = hint
             .log_segment_files
-            .iter_all_paths()
+            .segment_paths()
             .next()
             .unwrap()
             .location
@@ -1501,7 +1502,7 @@ mod tests {
         }
 
         let result = validate_snapshot_hint_paths(
-            files.iter_all_paths(),
+            files.segment_paths(),
             &url::Url::parse(LOG_ROOT).unwrap(),
         );
         if expected_valid {
@@ -1520,7 +1521,7 @@ mod tests {
         }
         assert_eq!(
             files
-                .iter_all_paths()
+                .segment_paths()
                 .next()
                 .unwrap()
                 .location
@@ -2413,12 +2414,46 @@ mod tests {
         })
         .to_string();
         add_commit(&table_root, store.as_ref(), 2, upgrade).await?;
+        // A connector can retain the replay paths and watermark without the listed destinations.
+        let portable_hint = SnapshotHint::try_new(
+            &table_root,
+            hint.version,
+            hint.publication_watermark(),
+            hint.log_segment_files
+                .segment_paths()
+                .unique_by(|file| &file.location.location)
+                .map(|file| LogPath::try_new(file.location.clone()))
+                .try_collect()?,
+            hint.protocol.clone(),
+            hint.metadata.clone(),
+            hint.last_checkpoint_hint.clone(),
+            hint.crc.clone(),
+            hint.freshness,
+            hint.checkpoint_type,
+        )?;
         let historical = SnapshotBuilder::new_for(&table_root)
             .at_version(1)
             .with_max_catalog_version(2)
-            .with_snapshot_hint(hint.clone())
+            .with_snapshot_hint(portable_hint)
             .build(engine.as_ref())?;
-        assert_eq!(historical.log_segment().listed, source.log_segment().listed);
+        assert_eq!(
+            source
+                .log_segment()
+                .listed
+                .published_commits
+                .by_version
+                .contains_key(&1),
+            published
+        );
+        assert!(
+            historical
+                .log_segment()
+                .listed
+                .published_commits
+                .by_version
+                .is_empty()
+        );
+        assert_eq!(historical, source);
         assert!(!historical.is_built_as_latest());
         let hinted = SnapshotBuilder::new_for(table_root)
             .with_max_catalog_version(1)
@@ -2432,6 +2467,10 @@ mod tests {
             !downgrade
         );
         assert_eq!(hinted.log_segment().listed, source.log_segment().listed);
+        assert_eq!(
+            hinted.log_segment().listed.published_commits,
+            source.log_segment().listed.published_commits
+        );
         assert!(!reporter.events().iter().any(is_io_event));
         Ok(())
     }

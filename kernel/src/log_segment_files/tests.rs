@@ -5,14 +5,14 @@ use url::Url;
 
 use super::*;
 use crate::engine::sync::SyncEngine;
-use crate::engine::{CancellableEngine, DelegatingEngine, RelaxedCounter};
+use crate::engine::{CancellableEngine, CountingEngine, DelegatingEngine, RelaxedCounter};
 use crate::log_segment::LogSegment;
 use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path as ObjectPath;
 use crate::path::tests::multipart_checkpoint_name;
-use crate::unit_test_utils::TestCancellationToken;
+use crate::unit_test_utils::{TestCancellationToken, create_log_path};
 use crate::{Engine as _, FileMeta, KernelResultIterator, StorageHandler};
 
 // size markers used to identify commit sources in tests
@@ -147,6 +147,7 @@ struct CountingStorageHandler {
     subsequent: Option<Arc<dyn StorageHandler>>,
     ranges: Mutex<Vec<(Url, Option<Url>)>>,
     items_listed: Arc<RelaxedCounter>,
+    head_batches: Mutex<Vec<Vec<Url>>>,
 }
 
 impl CountingStorageHandler {
@@ -156,6 +157,7 @@ impl CountingStorageHandler {
             subsequent: None,
             ranges: Mutex::default(),
             items_listed: Arc::new(RelaxedCounter::default()),
+            head_batches: Default::default(),
         }
     }
 
@@ -213,6 +215,14 @@ impl StorageHandler for CountingStorageHandler {
         panic!("head should not be called during listing");
     }
 
+    fn head_files<'a>(
+        &'a self,
+        paths: &'a [Url],
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta> + 'a>> {
+        self.head_batches.lock().unwrap().push(paths.to_vec());
+        self.inner.head_files(paths)
+    }
+
     fn delete(&self, _path: &Url) -> KernelResult<()> {
         panic!("delete should not be called during listing");
     }
@@ -248,6 +258,86 @@ fn list_and_destructure(
 }
 
 // ===== list() tests =====
+
+#[tokio::test]
+async fn publish_batches_only_paths_missing_from_the_listing() {
+    // GIVEN: the listing has published copies of 0 and 2, and a different table's path for 1.
+    let (storage, root) = create_storage(vec![
+        (1, Commit, CommitSource::Filesystem),
+        (3, Commit, CommitSource::Filesystem),
+    ])
+    .await;
+    let paths: Vec<_> = (0..4)
+        .map(|v| root.join(&format!("{v:020}.json")).unwrap())
+        .collect();
+    let listed_meta = |url, size| FileMeta::new(url, 1234, size);
+    let expected = [
+        listed_meta(paths[0].clone(), 100),
+        storage.head(&paths[1]).unwrap(),
+        listed_meta(paths[2].clone(), 102),
+        storage.head(&paths[3]).unwrap(),
+    ];
+    let listed = [
+        expected[0].clone(),
+        listed_meta(
+            Url::parse("memory:///other/_delta_log/00000000000000000001.json").unwrap(),
+            101,
+        ),
+        expected[2].clone(),
+    ]
+    .into_iter()
+    .map(|meta| Ok(ParsedLogPath::new(meta).unwrap()));
+    let tail = (0..4)
+        .map(|v| {
+            let path = format!("memory:///{}", log_path_for_file_type(v, &StagedCommit));
+            ParsedLogPath::new(FileMeta::new(Url::parse(&path).unwrap(), 0, 7)).unwrap()
+        })
+        .collect();
+    let files = LogSegmentFiles::build_log_segment_files(
+        &root,
+        listed,
+        tail,
+        0,
+        None,
+        CheckpointHandling::Adopt,
+    )
+    .unwrap();
+    let segment = LogSegment::try_new_for_snapshot(files, root, None, None).unwrap();
+    let counter = Arc::new(CountingStorageHandler::new(storage));
+    let engine = DelegatingEngine::new(Arc::new(SyncEngine::in_memory()))
+        .with_storage_handler(counter.clone());
+    let engine = CountingEngine::new_only_storage_io(Arc::new(engine));
+
+    // WHEN: publication replaces the catalog paths, including the latest timestamp reference.
+    let result = segment.new_as_published(&engine, Some(3)).unwrap().unwrap();
+
+    // THEN: both missing URLs share one ordered batch. Every reference has its own destination
+    // metadata.
+    assert_eq!(engine.storage.op_count(), 1);
+    assert_eq!(
+        *counter.head_batches.lock().unwrap(),
+        [vec![paths[1].clone(), paths[3].clone()]]
+    );
+    assert!(
+        result
+            .listed
+            .ascending_commit_files
+            .iter()
+            .map(|p| &p.location)
+            .eq(&expected)
+    );
+    assert_eq!(
+        result.listed.latest_commit_file.unwrap().location,
+        expected[3]
+    );
+    assert!(
+        segment
+            .listed
+            .ascending_commit_files
+            .iter()
+            .all(|p| p.file_type == StagedCommit)
+    );
+}
 
 #[tokio::test]
 async fn test_empty_log_tail() {
@@ -1673,6 +1763,59 @@ async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hi
             matches!(result, Err(crate::Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::MissingVersion(4)))
         );
     }
+}
+
+#[tokio::test]
+async fn missing_checkpoint_recovery_uses_published_metadata_from_the_recovery_listing() {
+    // GIVEN: the catalog supplies staged commits 2 and 3. The first list sees published commit 2.
+    let (first, root) = create_storage(vec![(2, Commit, CommitSource::Filesystem)]).await;
+    let hint = LastCheckpointHint {
+        version: 2,
+        ..Default::default()
+    };
+    first
+        .put(
+            &LastCheckpointHint::path(&root).unwrap(),
+            hint.to_json_bytes().into(),
+            false,
+        )
+        .unwrap();
+    let tail = (2..=3)
+        .map(|v| {
+            create_log_path(&format!(
+                "memory:///{}",
+                log_path_for_file_type(v, &StagedCommit)
+            ))
+        })
+        .collect();
+    let (recovered, _) = create_storage(vec![
+        (1, ClassicCheckpoint, CommitSource::Filesystem),
+        (3, Commit, CommitSource::Filesystem),
+    ])
+    .await;
+    let published = recovered
+        .head(&root.join("00000000000000000003.json").unwrap())
+        .unwrap();
+    let mut storage = CountingStorageHandler::new(first);
+    storage.subsequent = Some(recovered);
+
+    // WHEN: checkpoint 2 is missing. Recovery finds checkpoint 1 and lists the suffix again.
+    let segment = LogSegment::for_snapshot(
+        &storage,
+        root,
+        tail,
+        None,
+        SnapshotLoadMetricContext::for_test(),
+    )
+    .unwrap();
+
+    // THEN: only commit 3 has a published copy in the listing used for replay.
+    assert_eq!(segment.listed.max_published_version, Some(3));
+    assert_eq!(segment.listed.published_commits.by_version.len(), 1);
+    assert_eq!(
+        segment.listed.published_commits.by_version[&3].location,
+        published
+    );
 }
 
 /// Recovery searches below the hint and stops at the first window with a complete checkpoint.

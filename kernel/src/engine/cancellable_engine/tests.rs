@@ -339,6 +339,37 @@ fn nested_reads_override_tokens_but_head_checks_each_wrapper_and_writes_stay_uns
     cancelled_engine.storage_handler().delete(&path).unwrap();
 }
 
+#[test]
+fn batched_heads_stop_at_cancellation() -> KernelResult<()> {
+    // GIVEN: the first path exists and the second path is missing.
+    let engine = SyncEngine::in_memory();
+    let token = Arc::new(TestCancellationToken::default());
+    let scoped = CancellableEngine::new(&engine, token.clone());
+    let storage = MeteredDeltaEngine::new(Arc::new(scoped)).storage_handler();
+    let paths = [
+        Url::parse("memory:///present")?,
+        Url::parse("memory:///missing")?,
+    ];
+    storage.put(&paths[0], Bytes::from_static(b"data"), false)?;
+
+    // WHEN: the caller cancels after reading the first result.
+    let mut heads = storage.head_files(&paths)?;
+    assert_eq!(
+        heads.next().unwrap()?,
+        engine.storage_handler().head(&paths[0])?
+    );
+    token.cancel();
+
+    // THEN: the batch ends with Cancelled and a new batch fails immediately.
+    assert!(matches!(heads.next(), Some(Err(KernelError::Cancelled))));
+    assert!(heads.next().is_none());
+    assert!(matches!(
+        storage.head_files(&paths),
+        Err(KernelError::Cancelled)
+    ));
+    Ok(())
+}
+
 #[rstest]
 fn copy_atomic_forwards_arguments_and_result(
     #[values(false, true)] cancelled: bool,

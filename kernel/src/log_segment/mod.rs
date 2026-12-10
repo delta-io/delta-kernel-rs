@@ -605,7 +605,7 @@ impl LogSegment {
         end_version: Option<Version>,
         metric_context: &SnapshotLoadMetricContext,
     ) -> Result<Self> {
-        let (listed_files, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
+        let (files, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
             // Cases 1 and 2: list from the hint through the requested version, or to the tip.
             (Some(hint), bound) if bound.is_none_or(|v| hint.version <= v) => {
                 let listing = LogSegmentFiles::list_with_checkpoint_hint(
@@ -638,7 +638,7 @@ impl LogSegment {
             ),
         };
 
-        Self::try_new_for_snapshot(listed_files, log_root, target_version, checkpoint_hint)
+        Self::try_new_for_snapshot(files, log_root, target_version, checkpoint_hint)
     }
 
     /// Validates a snapshot's replay files with its selected checkpoint and target version.
@@ -848,6 +848,15 @@ impl LogSegment {
             _ => self.listed.max_published_version,
         };
 
+        // Appending can displace a timestamp reference that was absent from replay.
+        if self
+            .listed
+            .ascending_commit_files
+            .last()
+            .is_none_or(|file| file.version != self.end_version)
+        {
+            new_log_segment.listed.prune_published_commits();
+        }
         Ok(new_log_segment)
     }
 
@@ -887,6 +896,7 @@ impl LogSegment {
         // so a checkpoint at N covers everything and we can clear them entirely.
         new_log_segment.listed.ascending_commit_files.clear();
         new_log_segment.listed.ascending_compaction_files.clear();
+        new_log_segment.listed.prune_published_commits();
         // Preserve the LogSegmentFiles invariant that `latest_crc_file.version >= checkpoint
         // version`. A stale CRC is worse than missing: downstream P&M fallbacks (see
         // `read_protocol_metadata_opt`) would load an older P&M and overwrite the current one.
@@ -945,8 +955,8 @@ impl LogSegment {
     /// Replaces retained staged commit references through `max_published_version` with published
     /// paths and their storage metadata.
     ///
-    /// The caller establishes which commits have been published. This method reads each replacement
-    /// file's metadata with HEAD because publication can change its modification time.
+    /// The caller establishes which commits have been published. Their modification times can
+    /// differ from the staged files, so use the published metadata from listing or HEAD.
     /// `max_published_version` cannot exceed `self.end_version` or be less than
     /// `self.listed.max_published_version`.
     ///
@@ -991,40 +1001,58 @@ impl LogSegment {
             return Ok(None);
         }
 
-        let replace_staged = |file: &mut ParsedLogPath| -> KernelResult<()> {
-            if needs_published_path(file) {
-                let location = self
-                    .log_root
-                    .join(&published_commit_file_name(file.version))?;
-                // We expect publication to need one file, so prefer HEAD for the common case.
-                // Use publication counts and timings (#3929) to evaluate HEAD versus LIST.
-                let metadata = engine.storage_handler().head(&location)?;
-                *file = ParsedLogPath::new(metadata)
-                    .ok_or_else(|| KernelError::invalid_log_path(location))?;
-            }
-            Ok(())
-        };
-
         let mut new_log_segment = self.clone();
-        new_log_segment.listed.max_published_version = max_published_version;
-        for file in &mut new_log_segment.listed.ascending_commit_files {
-            replace_staged(file)?;
-        }
-        if let Some(file) = &mut new_log_segment.listed.latest_commit_file
-            && needs_published_path(file)
-        {
-            // Reuse the replay commit's metadata to avoid a second HEAD. A checkpoint can leave
-            // only latest_commit_file, which timestamp reads still need.
-            if let Some(commit) = new_log_segment
-                .listed
-                .ascending_commit_files
-                .last()
-                .filter(|commit| commit.version == file.version)
+        let listed = &mut new_log_segment.listed;
+        listed.max_published_version = max_published_version;
+        // The timestamp reference often duplicates the final replay commit. A checkpoint can
+        // leave it as the only reference that needs replacement.
+        let reuse_last = match (
+            &listed.latest_commit_file,
+            listed.ascending_commit_files.last(),
+        ) {
+            (Some(latest), Some(last))
+                if needs_published_path(latest) && last.version == latest.version =>
             {
-                file.clone_from(commit);
-            } else {
-                replace_staged(file)?;
+                needs_published_path(last) || last.is_published_commit_at(&self.log_root)
             }
+            _ => false,
+        };
+        let mut missing_files = Vec::new();
+        let mut missing_paths = Vec::new();
+        for file in listed
+            .ascending_commit_files
+            .iter_mut()
+            .chain(listed.latest_commit_file.iter_mut().filter(|_| !reuse_last))
+            .filter(|file| needs_published_path(file))
+        {
+            let path = self
+                .log_root
+                .join(&published_commit_file_name(file.version))?;
+            if let Some(published) = listed
+                .published_commits
+                .by_version
+                .remove(&file.version)
+                .filter(|published| published.location.location == path)
+            {
+                *file = published;
+            } else {
+                missing_files.push(file);
+                missing_paths.push(path);
+            }
+        }
+        if !missing_paths.is_empty() {
+            let storage = engine.storage_handler();
+            let mut heads = storage.head_files(&missing_paths)?;
+            for (file, path) in missing_files.into_iter().zip(&missing_paths) {
+                let metadata = heads.next().transpose()?.ok_or_else(|| {
+                    KernelError::internal_error(format!("Missing HEAD result for {path}"))
+                })?;
+                *file = ParsedLogPath::new(metadata)
+                    .ok_or_else(|| KernelError::invalid_log_path(path.as_str()))?;
+            }
+        }
+        if reuse_last {
+            listed.latest_commit_file = listed.ascending_commit_files.last().cloned();
         }
         Ok(Some(new_log_segment))
     }
@@ -1895,10 +1923,7 @@ impl LogSegment {
             listed: LogSegmentFiles {
                 ascending_commit_files: commits,
                 ascending_compaction_files: compactions,
-                checkpoint_parts: vec![],
-                latest_crc_file: None,
-                latest_commit_file: None,
-                max_published_version: None,
+                ..Default::default()
             },
         })
     }
@@ -2321,6 +2346,7 @@ impl LogSegment {
             checkpoint_version,
             effective_version,
         )?;
+        listed_files.prune_published_commits();
 
         let log_segment = LogSegment {
             end_version: effective_version,
@@ -2423,7 +2449,7 @@ fn validate_compaction_files(compactions: &[ParsedLogPath]) -> KernelResult<()> 
 }
 
 fn validate_log_path_fields(listed_files: &LogSegmentFiles) -> KernelResult<()> {
-    for path in listed_files.iter_all_paths() {
+    for path in listed_files.segment_paths() {
         let reparsed = ParsedLogPath::new(path.location.clone())
             .ok_or_else(|| KernelError::invalid_log_path(path.location.location.as_str()))?;
         require!(

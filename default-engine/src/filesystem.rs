@@ -31,7 +31,7 @@ impl<E: TaskExecutor> ObjectStoreStorageHandler<E> {
         }
     }
 
-    /// Set the maximum number of files to read in parallel.
+    /// Sets the readahead for file reads and batched HEAD requests.
     pub fn with_readahead(mut self, readahead: usize) -> Self {
         self.readahead = readahead;
         self
@@ -281,6 +281,24 @@ impl<E: TaskExecutor> StorageHandler for ObjectStoreStorageHandler<E> {
     fn head(&self, path: &Url) -> KernelResult<FileMeta> {
         let future = head_impl(self.inner.clone(), path.clone());
         self.task_executor.block_on(future)
+    }
+
+    fn head_files<'a>(
+        &'a self,
+        paths: &'a [Url],
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta> + 'a>> {
+        if let [path] = paths {
+            return Ok(Box::new(std::iter::once_with(|| self.head(path))));
+        }
+        let store = self.inner.clone();
+        let heads = stream::iter(paths.to_vec())
+            .map(move |path| head_impl(store.clone(), path))
+            .buffered(self.readahead.max(1));
+        super::stream_future_to_cancellable_iter(
+            self.task_executor.clone(),
+            ready(Ok(heads.boxed())),
+            None,
+        )
     }
 
     fn delete(&self, path: &Url) -> KernelResult<()> {
@@ -799,6 +817,33 @@ mod tests {
         let result = handler.head(&missing_url);
 
         assert!(matches!(result, Err(KernelError::FileNotFound(_))));
+    }
+
+    #[test]
+    fn head_files_preserves_request_and_error_order() {
+        let (tmp, _, handler) = setup_test();
+        let url = |name| Url::from_file_path(tmp.path().join(name)).unwrap();
+        let paths = [url("z"), url("a"), url("missing")];
+        handler
+            .put(&paths[0], Bytes::from_static(b"longer"), false)
+            .unwrap();
+        handler
+            .put(&paths[1], Bytes::from_static(b"a"), false)
+            .unwrap();
+
+        let mut results = handler.head_files(&paths).unwrap();
+        assert_eq!(
+            results.next().unwrap().unwrap(),
+            handler.head(&paths[0]).unwrap()
+        );
+        assert_eq!(
+            results.next().unwrap().unwrap(),
+            handler.head(&paths[1]).unwrap()
+        );
+        assert!(matches!(
+            results.next(),
+            Some(Err(KernelError::FileNotFound(_)))
+        ));
     }
 
     #[test]

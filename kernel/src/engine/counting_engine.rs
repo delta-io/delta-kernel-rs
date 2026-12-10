@@ -242,6 +242,13 @@ impl<T: ?Sized + StorageHandler> StorageHandler for CountingHandler<T> {
         fn head(path: &Url) -> KernelResult<FileMeta>;
         fn delete(path: &Url) -> KernelResult<()>;
     }
+
+    fn head_files<'a>(
+        &'a self,
+        paths: &'a [Url],
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta> + 'a>> {
+        Deref::deref(self).head_files(paths)
+    }
 }
 
 impl<T: ?Sized + JsonHandler> JsonHandler for CountingHandler<T> {

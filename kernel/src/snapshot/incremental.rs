@@ -394,7 +394,8 @@ impl Snapshot {
             // No version can follow Version::MAX.
             return Ok(NewSegment::Unchanged);
         };
-        let new_listed_files = LogSegmentFiles::list_with_checkpoint_handling(
+        let tail_start = log_tail.first().map(|file| file.version);
+        let mut new_listed_files = LogSegmentFiles::list_with_checkpoint_handling(
             storage.as_ref(),
             &log_root,
             log_tail,
@@ -448,6 +449,27 @@ impl Snapshot {
             return Ok(NewSegment::Unchanged);
         }
 
+        // A relisting can observe the published copy of a cached staged commit when the new
+        // catalog tail omits it. The combined segment keeps the cached replay path.
+        let mut published_commits = existing_log_segment.listed.published_commits.clone();
+        published_commits
+            .by_version
+            .append(&mut new_listed_files.published_commits.by_version);
+        let relisted = &new_listed_files.ascending_commit_files;
+        for staged in existing_log_segment
+            .listed
+            .staged_commits()
+            .take_while(|file| tail_start.is_none_or(|start| file.version < start))
+        {
+            if let Ok(i) = relisted.binary_search_by_key(&staged.version, |file| file.version)
+                && relisted[i].is_published_commit_at(&log_root)
+            {
+                published_commits
+                    .by_version
+                    .insert(staged.version, relisted[i].clone());
+            }
+        }
+
         // Cases 6 and 8. Keep the existing segment's commit entries after the checkpoint,
         // then append commits above the snapshot version. Validate the merged sequence. For
         // example, a refresh from v4 to v6 can omit v2 from the listing, but must find v5
@@ -495,6 +517,7 @@ impl Snapshot {
                 checkpoint_parts: new_checkpoint_parts,
                 latest_crc_file: crc_file,
                 latest_commit_file: new_listed_files.latest_commit_file,
+                published_commits,
                 max_published_version: new_listed_files
                     .max_published_version
                     .max(existing_log_segment.listed.max_published_version),
@@ -564,7 +587,9 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
     use test_utils::table_builder::TestTableBuilder;
-    use test_utils::{LoggingTest, add_commit, delta_path_for_version};
+    use test_utils::{
+        LoggingTest, add_commit, delta_path_for_version, staged_commit_path_for_version,
+    };
     use url::Url;
 
     use super::*;
@@ -572,6 +597,7 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
     use crate::commit_range::CommitRange;
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::metrics::{
@@ -585,10 +611,80 @@ mod tests {
     use crate::schema::schema;
     use crate::snapshot::{CheckpointWriteResult, commit};
     use crate::unit_test_utils::{
-        Action, CapturingReporter, install_thread_local_metrics_reporter, serialize_actions,
-        string_array_to_engine_data,
+        Action, CapturingReporter, create_log_path, install_thread_local_metrics_reporter,
+        serialize_actions, string_array_to_engine_data,
     };
     use crate::{DeltaErrorCondition, Engine, Error, KernelResult, Result};
+
+    #[rstest]
+    #[case::storage_only(true, false)]
+    #[case::storage_and_catalog(true, true)]
+    #[case::catalog_only(false, true)]
+    fn incremental_publish_uses_only_observed_destination_metadata(
+        #[case] listed: bool,
+        #[case] in_catalog_tail: bool,
+    ) -> Result<()> {
+        // GIVEN: the cached snapshot retains staged commit 1. The next catalog response may
+        // name its published path with a different size and modification time.
+        let engine = SyncEngine::in_memory();
+        let storage = engine.storage_handler();
+        let log_root = Url::parse("memory:///_delta_log/").unwrap();
+        let staged =
+            |v| create_log_path(&format!("memory:///{}", staged_commit_path_for_version(v)));
+        let published =
+            |v| create_log_path(&format!("memory:///{}", delta_path_for_version(v, "json")));
+        let first = published(0);
+        storage.put(&first.location.location, "zero".into(), false)?;
+        let base = LogSegment::for_snapshot(
+            storage.as_ref(),
+            log_root,
+            vec![staged(1)],
+            None,
+            SnapshotLoadMetricContext::for_test(),
+        )?;
+        let one = published(1);
+        let destination = one.location.location.clone();
+        if listed {
+            storage.put(&destination, "published".into(), false)?;
+        }
+        let tail = in_catalog_tail
+            .then_some(one)
+            .into_iter()
+            .chain([staged(2)])
+            .collect();
+
+        // WHEN: the update keeps the cached staged path and publication replaces it.
+        let NewSegment::Combined(segment) = Snapshot::build_new_segment(
+            &engine,
+            &base,
+            1,
+            tail,
+            Some(2),
+            CheckpointHandling::Adopt,
+        )?
+        else {
+            panic!("expected an incremental update")
+        };
+        let engine = if listed {
+            CountingEngine::new_no_io(Arc::new(engine))
+        } else {
+            CountingEngine::new_only_storage_io(Arc::new(engine))
+        };
+        let result = segment.new_as_published(&engine, Some(1));
+
+        // THEN: a real listing supplies the destination metadata without HEAD. A catalog path
+        // alone still requires a lookup and exposes the missing destination.
+        if listed {
+            let updated = result?.unwrap();
+            assert_eq!(
+                updated.listed.ascending_commit_files[1].location,
+                storage.head(&destination)?
+            );
+        } else {
+            assert!(matches!(result, Err(KernelError::FileNotFound(_))));
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "declarative-plans")]
     #[rstest]

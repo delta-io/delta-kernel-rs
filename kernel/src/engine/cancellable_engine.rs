@@ -11,7 +11,7 @@ use bytes::Bytes;
 use derive_more::Constructor;
 use url::Url;
 
-use crate::cancellation::check_cancelled;
+use crate::cancellation::{CancellableIterator, check_cancelled};
 #[cfg(feature = "declarative-plans")]
 use crate::plans::PlanExecutor;
 use crate::{
@@ -175,6 +175,18 @@ impl StorageHandler for ReadHandler<dyn StorageHandler> {
     fn head(&self, path: &Url) -> KernelResult<FileMeta> {
         check_cancelled(Some(&self.cancellation_token))?;
         self.inner.head(path)
+    }
+
+    fn head_files<'a>(
+        &'a self,
+        paths: &'a [Url],
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta> + 'a>> {
+        check_cancelled(Some(&self.cancellation_token))?;
+        let iter = self.inner.head_files(paths)?;
+        Ok(Box::new(CancellableIterator::new(
+            iter,
+            Some(self.cancellation_token.clone()),
+        )))
     }
 
     forward_methods! {
