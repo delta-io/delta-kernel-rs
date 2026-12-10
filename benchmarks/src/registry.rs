@@ -140,7 +140,8 @@ impl BenchRegistry {
             .collect();
         if configs.is_empty() {
             return Err(format!(
-                "no enabled benchmark configurations for '{table}/{}'; enable the declarative feature",
+                "no enabled benchmark configurations for '{table}/{}'; \
+                 enable the declarative feature",
                 workload.case_name
             )
             .into());
@@ -323,14 +324,23 @@ mod tests {
 
     #[test]
     fn exclusively_declarative_configuration_requires_feature() {
+        // GIVEN: a valid registry entry containing only a declarative configuration.
         let registry = registry_from_str(
             r#"{"t":{"read":[{"name":"plan","parallelScan":"disabled",
                 "metadataExecution":"declarativePlan"}]}}"#,
         );
-        assert_eq!(
-            registry.read_configs(&read_workload("t", "read")).is_ok(),
-            cfg!(feature = "declarative")
-        );
+        // WHEN: the workload's configurations are selected for the enabled features.
+        let configs = registry.read_configs(&read_workload("t", "read"));
+        // THEN: the entry is available or reports the specific missing-feature failure.
+        if cfg!(feature = "declarative") {
+            assert_eq!(configs.unwrap().len(), 1);
+        } else {
+            let error = configs.unwrap_err().to_string();
+            assert!(
+                error.contains("no enabled benchmark configurations"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

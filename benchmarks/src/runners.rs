@@ -4,9 +4,11 @@
 //! pre-built snapshots and a config) so that `execute` measures only the operation itself.
 //! Results are discarded for benchmarking purposes.
 //!
-//! Engine and snapshot construction is handled based on `TableInfo`:
-//! - S3 tables (`table_path` with s3://): credentials from `AWS_*` env vars
-//! - Local tables: local filesystem engine
+//! Engine selection uses `TableInfo` and the metadata execution configuration:
+//! - Default-engine S3 tables: credentials from `AWS_*` env vars.
+//! - Default-engine local tables: local filesystem storage.
+//! - Synchronous metadata configurations: [`SyncEngine`], local `file://` tables only;
+//!   catalog-managed tables are rejected.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -609,16 +611,28 @@ mod tests {
 
     #[cfg(feature = "declarative")]
     #[rstest]
-    #[case(None, None)]
-    #[case(Some("letter = 'a'"), None)]
-    #[case(Some("number > 3"), None)]
-    #[case(Some("FALSE"), None)]
-    #[case(None, Some(0))]
+    #[case::full_scan("basic_partitioned", None, None)]
+    #[case::partition_predicate("basic_partitioned", Some("letter = 'a'"), None)]
+    #[case::data_skipping("basic_partitioned", Some("number > 3"), None)]
+    #[case::empty_scan("basic_partitioned", Some("FALSE"), None)]
+    #[case::historical_scan("basic_partitioned", None, Some(0))]
+    #[case::checkpoint_only("with_checkpoint_no_last_checkpoint", None, Some(2))]
+    #[case::checkpoint_with_remove("with_checkpoint_no_last_checkpoint", None, None)]
     fn synchronous_metadata_paths_match_imperative_files(
+        #[case] table_name: &str,
         #[case] predicate: Option<&str>,
         #[case] version: Option<i64>,
     ) {
         // GIVEN: the same table version, predicate, and stats options for both metadata APIs.
+        let mut table_info = test_table_info();
+        table_info.name = table_name.into();
+        table_info.table_path = Some(
+            Url::from_directory_path(format!(
+                "{}/../kernel/tests/data/{table_name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        );
         let spec = ReadSpec {
             predicate: predicate.map(str::to_owned),
             time_travel: version.map(|version| TimeTravel::Version { version }),
@@ -631,7 +645,7 @@ mod tests {
                 metadata_execution: MetadataExecution::DeclarativeSync,
                 ..serial_config()
             },
-            &test_table_info(),
+            &table_info,
             test_runtime(),
         )
         .unwrap();
@@ -706,7 +720,7 @@ mod tests {
                     metadata_execution: execution,
                     ..serial_config()
                 },
-                &test_table_info(),
+                &table_info,
                 test_runtime(),
             )
             .unwrap();
