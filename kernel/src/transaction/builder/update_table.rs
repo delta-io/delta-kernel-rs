@@ -177,10 +177,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Drop and rename columns, except protected columns. A rename keeps the physical name, so
     ///   old data files still read.
     /// - Make a field, an array element, or a map value nullable.
+    /// - Change comments and other metadata that Delta does not manage, and remove
+    ///   `CURRENT_DEFAULT` values.
     /// - Reorder fields.
-    ///
-    /// A field that stays must have the same metadata as in the current schema, for example the
-    /// same comment, default value, and `delta.typeChanges`.
     ///
     /// # New fields
     ///
@@ -193,6 +192,14 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// A new field, and each field nested in it, cannot have defaults, generation expressions,
     /// identity, invariants, nested IDs, or `delta.typeChanges`.
+    ///
+    /// # Delta-managed metadata
+    ///
+    /// On a field that stays, the target can omit Delta-managed metadata or give the current
+    /// value. Examples are `delta.typeChanges`, identity, `EXISTS_DEFAULT`, and
+    /// `__CHAR_VARCHAR_TYPE_STRING`. Kernel keeps the current value, and a different value fails.
+    /// On a renamed field, the `__COLLATIONS` paths use the new name, so omit them or give them
+    /// with the new name.
     ///
     /// # Protected columns
     ///
@@ -207,7 +214,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// # Temporary limitations
     ///
     /// - Type changes are rejected.
-    /// - A column with collations cannot be renamed.
+    /// - New or changed default values are rejected, because tables with `allowColumnDefaults` do
+    ///   not support schema changes yet.
     /// - Drops and renames are rejected on tables with CHECK constraints, because Kernel cannot
     ///   check the constraint expressions.
     ///
