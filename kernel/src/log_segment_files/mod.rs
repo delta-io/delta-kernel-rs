@@ -697,8 +697,7 @@ impl LogSegmentFiles {
     ) -> KernelResult<LastCheckpointHintListing> {
         let start = checkpoint_metadata.version;
         // Recovery may need catalog commits on either side of the hint.
-        #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_mut))]
-        let mut listed_files = Self::list_with_checkpoint_handling(
+        let listed_files = Self::list_with_checkpoint_handling(
             storage,
             log_root,
             log_tail.clone(),
@@ -708,13 +707,13 @@ impl LogSegmentFiles {
         )?;
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if let Some(manifest_commit_version) = checkpoint_metadata.amt_manifest_commit_version() {
-            listed_files.validate_and_trim_amt_listing(
+            let trimmed_files = listed_files.validate_and_trim_amt_listing(
                 checkpoint_metadata.version,
                 manifest_commit_version,
                 end_version,
             )?;
             return LastCheckpointHintListing::listed(
-                listed_files,
+                trimmed_files,
                 end_version,
                 checkpoint_metadata,
             );
@@ -775,14 +774,14 @@ impl LogSegmentFiles {
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
     fn validate_and_trim_amt_listing(
-        &mut self,
+        mut self,
         checkpoint_version: Version,
         manifest_commit_version: Version,
         end_version: Option<Version>,
-    ) -> KernelResult<()> {
+    ) -> KernelResult<Self> {
         if self.checkpoint_parts.is_empty() {
             validate_amt_listing(
-                self,
+                &self,
                 checkpoint_version,
                 manifest_commit_version,
                 end_version,
@@ -792,7 +791,7 @@ impl LogSegmentFiles {
                 manifest_commit_version,
             );
         }
-        Ok(())
+        Ok(self)
     }
 
     /// Drops commits through the content root and compactions starting at or before it when the
@@ -834,19 +833,18 @@ impl LogSegmentFiles {
                 "commit {end_version} has a lastManifestCommit that names later commit {manifest_commit_version}"
             )));
         }
-        let mut listed_files = Self::list(
+        Self::list(
             storage,
             log_root,
             log_tail,
             Some(checkpoint_version),
             Some(end_version),
-        )?;
-        listed_files.validate_and_trim_amt_listing(
+        )?
+        .validate_and_trim_amt_listing(
             checkpoint_version,
             manifest_commit_version,
             Some(end_version),
-        )?;
-        Ok(listed_files)
+        )
     }
 
     /// Lists files through `end_version` back to the most recent complete checkpoint, version

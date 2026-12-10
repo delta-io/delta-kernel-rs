@@ -130,12 +130,7 @@ impl LogSegment {
         // replay starts. Without one, P&M may come from a manifest commit or the hint's action.
         let candidate = match self.checkpoint_version {
             Some(_) => self.replay_for_pm(engine)?,
-            None => {
-                let candidate = self.replay_for_pm_with_unbounded_segment(engine)?;
-                #[cfg(feature = "adaptive-metadata-in-dev")]
-                let candidate = self.seed_with_amt_base(candidate);
-                candidate
-            }
+            None => self.seed_with_amt_base(self.replay_for_pm_with_unbounded_segment(engine)?),
         };
         #[cfg(feature = "adaptive-metadata-in-dev")]
         let newest_commit_info_read = self.replay_read_newest_commit_info(&candidate)?;
@@ -179,6 +174,11 @@ impl LogSegment {
         candidate
     }
 
+    #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+    fn seed_with_amt_base(&self, candidate: PmCandidate) -> PmCandidate {
+        candidate
+    }
+
     /// [`Self::replay_for_pm`] for a segment that no CRC or checkpoint file bounds, whose P&M may
     /// be only in the checkpoint action pointed to by `lastManifestCommit` or embedded in the hint.
     fn replay_for_pm_with_unbounded_segment(
@@ -200,6 +200,10 @@ impl LogSegment {
                 }
                 let Some(older) = PmReplaySegment::older_commits(self, &newest_pm_candidate)?
                 else {
+                    // Nothing older to read: the segment has no older commits, or the newest
+                    // commit's own checkpoint action has the P&M as of the commit before it. A P
+                    // or M that is still missing is reported upstream, by the snapshot build that
+                    // consumes this resolution.
                     return Ok(newest_pm_candidate);
                 };
                 return reader.replay(engine, self, older, newest_pm_candidate);

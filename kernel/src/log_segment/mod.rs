@@ -647,6 +647,7 @@ impl LogSegment {
     ) -> Result<Self> {
         let storage = engine.storage_handler();
         let (listed_files, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
+            // Cases 1 and 2: list from the hint through the requested version, or to the tip.
             (Some(hint), bound) if bound.is_none_or(|v| hint.version <= v) => {
                 let listing = LogSegmentFiles::list_with_checkpoint_hint(
                     hint,
@@ -665,6 +666,7 @@ impl LogSegment {
                     listing.retained_hint,
                 )
             }
+            // Case 3: no usable hint and a requested version. Search backward for a checkpoint.
             (hint, Some(end)) => (
                 LogSegmentFiles::list_with_backward_checkpoint_scan(
                     storage.as_ref(),
@@ -675,6 +677,7 @@ impl LogSegment {
                 Some(end),
                 hint,
             ),
+            // Case 4: no hint and no version bound. List the log from version zero.
             (hint, None) => (
                 LogSegmentFiles::list(storage.as_ref(), &log_root, log_tail, None, None)?,
                 None,
