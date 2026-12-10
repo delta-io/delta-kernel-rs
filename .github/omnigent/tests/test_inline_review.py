@@ -284,7 +284,9 @@ class InlineReviewTest(unittest.TestCase):
             "kernel/error_catalog/README.md",
             "Prefer `DeltaError`",
             "Check caller conversions",
-            "Reject catchall errors",
+            "Check catchall errors",
+            "A blocking finding must identify a concrete",
+            "Keep error-type preferences non-blocking",
             "Prefer `Result<T>` for new public fallible APIs",
             "Suggest `Result<T>` when modifying an existing public API",
             "allow a specific `KernelError`",
@@ -298,6 +300,8 @@ class InlineReviewTest(unittest.TestCase):
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
+
+        self.assertNotIn("Usage of a catchall error is a blocking change", instructions)
 
     def test_error_reviewer_prefers_implemented_delta_errors(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"

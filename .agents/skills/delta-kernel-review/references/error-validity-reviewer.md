@@ -49,8 +49,9 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  `KernelError` when a caller uses context the helper lacks to convert it to the appropriate
  `DeltaError`. Verify that conversion on the affected call paths rather than requiring the
  helper itself to return `DeltaError`.
-5. **Reject catchall errors.** Flag `Generic`, `Other`, arbitrary strings, or renamed equivalents
- used instead of a specific failure type. Usage of a catchall error is a blocking change.
+5. **Check catchall errors.** Flag `Generic`, `Other`, arbitrary strings, or renamed equivalents
+ used instead of a specific failure type. A blocking finding must identify a concrete
+ correctness, diagnostic-loss, or compatibility problem. Keep error-type preferences non-blocking.
 6. **Prefer `Result<T>` for new public fallible APIs.** New public Kernel functions and methods
  should default to Kernel's `Result<T>` alias rather than `KernelResult<T>`. Concrete API
  contract or caller requirements, or a disproportionate migration of otherwise unaffected
