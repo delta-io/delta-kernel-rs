@@ -59,9 +59,9 @@ impl LogSegment {
     /// The `crc` parameter is the CRC eagerly resolved by the caller; it is used to
     /// short-circuit or seed the replay.
     ///
-    /// Under `adaptive-metadata-in-dev`, the result's `captured_checkpoint_action` is the latest
-    /// AMT checkpoint action when replay captured it, for the caller to store on the
-    /// [`Snapshot`](crate::Snapshot).
+    /// Under `adaptive-metadata-in-dev`, the result's `captured_checkpoint_action` is the
+    /// checkpoint action that `lastManifestCommit` names, when replay read it, for the caller
+    /// to store on the [`Snapshot`](crate::Snapshot).
     #[instrument(name = "log_seg.load_p_m", skip_all, fields(enable_call_frame), err)]
     pub(crate) fn read_protocol_metadata_opt(
         &self,
@@ -180,7 +180,7 @@ impl LogSegment {
     }
 
     /// [`Self::replay_for_pm`] for a segment that no CRC or checkpoint file bounds, whose P&M may
-    /// be only in the checkpoint action pointed to by `lastManifestCommit` or embedded in the hint.
+    /// be only in the checkpoint action the newest commit's `lastManifestCommit` points at.
     fn replay_for_pm_with_unbounded_segment(
         &self,
         engine: &dyn Engine,
@@ -725,7 +725,8 @@ pub(crate) struct PmResolution {
     /// How the Protocol and Metadata were resolved.
     pub(crate) source: ProtocolMetadataSource,
     /// The AMT `checkpoint` action that `lastManifestCommit` names, if replay read it. This only
-    /// saves a read: when it is `None`, the snapshot follows `lastManifestCommit` to the action.
+    /// saves a read: when it is `None`, the snapshot resolves the action in
+    /// [`Snapshot::latest_checkpoint_action`](crate::Snapshot::latest_checkpoint_action).
     #[cfg(feature = "adaptive-metadata-in-dev")]
     pub(crate) captured_checkpoint_action: Option<Arc<CheckpointAction>>,
     /// How the segment's `lastManifestCommit` was resolved. See [`LastManifestCommitResolution`].
