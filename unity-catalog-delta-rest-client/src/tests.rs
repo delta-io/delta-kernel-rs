@@ -182,7 +182,10 @@ async fn update_table_reports_full_commit_queue() {
     )
     .await;
 
-    assert!(matches!(error, ApiError::MaxUnpublishedCommitsExceeded(None)));
+    assert!(matches!(
+        error,
+        ApiError::MaxUnpublishedCommitsExceeded(None)
+    ));
 }
 
 #[rstest]
@@ -423,4 +426,3 @@ async fn table_loads_retry_but_ratification_requests_do_not(
         ApiError::Generic(message) if message == "HTTP error (status 503): "
     ));
 }
-
