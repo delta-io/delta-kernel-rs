@@ -1,21 +1,24 @@
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::thread;
 
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::committer::write_commit_json_declarative;
 use delta_kernel::committer::{
-    CommitMetadata, CommitResponse, CommitType, Committer, PublishMetadata,
+    CommitMetadata, CommitResponse, CommitType, Committer, PublishMetadata, list_published_commits,
+    merge_published_commits_and_ratified_tail,
 };
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::plans::{RelationRef, ScopedPlanExecutor};
 use delta_kernel::{
     Engine, FileMeta, FilteredEngineData, KernelError as DeltaError, KernelResult,
-    KernelResultIterator,
+    KernelResultIterator, WinningCommits,
 };
 use tracing::{debug, info};
 use unity_catalog_delta_client_api::{
-    Commit, DeltaTableRequirement, DeltaTableUpdate, Error as ClientError, TableIdentifier,
-    UpdateTableClient, UpdateTableRequest,
+    Commit, DeltaTableRequirement, DeltaTableUpdate, Error as ClientError, LoadTableClient,
+    TableIdentifier, UpdateTableClient, UpdateTableRequest,
 };
 
 use crate::constants::{
@@ -47,25 +50,48 @@ macro_rules! require {
 /// but must ensure that the multi-threaded runtime is used. This applies to both `commit` and
 /// `commit_declarative`.
 #[derive(Debug, Clone)]
-pub struct UCCommitter<C: UpdateTableClient> {
-    update_table_client: Arc<C>,
+pub struct UCCommitter<C: UpdateTableClient + LoadTableClient> {
+    table_client: Arc<C>,
     table_id: String,
     table: TableIdentifier,
 }
 
-impl<C: UpdateTableClient> UCCommitter<C> {
+impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
     /// Build a committer that issues commits for the UC-managed table `table` via
-    /// `update_table_client`.
-    pub fn new(
-        update_table_client: Arc<C>,
-        table_id: impl Into<String>,
-        table: TableIdentifier,
-    ) -> Self {
+    /// `table_client`.
+    pub fn new(table_client: Arc<C>, table_id: impl Into<String>, table: TableIdentifier) -> Self {
         UCCommitter {
-            update_table_client,
+            table_client,
             table_id: table_id.into(),
             table,
         }
+    }
+
+    async fn fetch_ratified_commits(
+        &self,
+        table_root: &url::Url,
+    ) -> delta_kernel::Result<(Vec<delta_kernel::LogPath>, delta_kernel::Version)> {
+        let loaded_table = self
+            .table_client
+            .load_table(&self.table, &self.table_id)
+            .await
+            .map_err(|error| match error {
+                ClientError::UnsupportedOperation(message) => DeltaError::unsupported(message),
+                error => DeltaError::generic(format!("UC commit-history read failed: {error}")),
+            })?;
+        require!(
+            loaded_table.metadata.table_uuid == self.table_id,
+            DeltaError::generic("Catalog commit-history response identifies a different table")
+                .into()
+        );
+        let latest_table_version = loaded_table.latest_table_version.ok_or_else(|| {
+            DeltaError::generic("Catalog table-load response omitted latest-table-version")
+        })?;
+        let max_catalog_version = u64::try_from(latest_table_version)
+            .map_err(|_| DeltaError::generic("Catalog returned a negative ratified version"))?;
+        let ratified_commit_tail =
+            crate::log_tail_from_commits(&loaded_table.commits, table_root.clone())?;
+        Ok((ratified_commit_tail, max_catalog_version))
     }
 
     /// Returns true if the commit metadata has the `catalogManaged` feature in both reader and
@@ -209,33 +235,10 @@ impl<C: UpdateTableClient> UCCommitter<C> {
             updates,
         )
         .map_err(|e| DeltaError::generic(format!("invalid UC update_table request: {e}")))?;
-        let target = self.table.clone();
-
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-            DeltaError::generic("UCCommitter may only be used within a tokio runtime")
-        })?;
-        // `block_in_place` panics if the current runtime isn't multi-threaded. We can't check for
-        // that up front: `runtime_flavor()` can't tell a real single-threaded runtime (where this
-        // panics) apart from the FFI case (single-threaded on top of multi-threaded, where it's
-        // fine). So we let it run and catch the panic.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            tokio::task::block_in_place(|| {
-                handle.block_on(async move {
-                    self.update_table_client
-                        .update_table(&target, update_req)
-                        .await
-                })
-            })
-        }))
-        .map_err(|panic| {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            DeltaError::generic(format!(
-                "UCCommitter commit panicked (requires a multi-threaded tokio runtime): {msg}"
-            ))
+        let result = block_on_catching_panics(async {
+            self.table_client
+                .update_table(&self.table, update_req)
+                .await
         })?;
         match result {
             Ok(_) => Ok(CommitResponse::Committed {
@@ -253,7 +256,7 @@ impl<C: UpdateTableClient> UCCommitter<C> {
     }
 }
 
-impl<C: UpdateTableClient + 'static> Committer for UCCommitter<C> {
+impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter<C> {
     /// Commit the given `actions` to the delta table in UC.
     ///
     /// For version 0 (table creation), the committer writes `000.json` directly to the published
@@ -304,6 +307,83 @@ impl<C: UpdateTableClient + 'static> Committer for UCCommitter<C> {
         })
     }
 
+    /// Loads winning history from published files and catalog-ratified staged commits.
+    /// Requires [`LoadTableClient::load_table`] support; otherwise returns Unsupported.
+    /// Call this method from within a multi-threaded Tokio runtime.
+    ///
+    /// Starts LIST alongside the catalog read and waits for both, including on catalog errors.
+    /// LIST also runs when the catalog covers the requested range. If backfill leaves a gap,
+    /// performs one recovery LIST from the first missing version.
+    ///
+    /// Discovery for a version 0 conflict is unsupported because it would load another table's
+    /// history after a failed create.
+    fn get_winning_commits(
+        &self,
+        engine: &dyn Engine,
+        table_root: &url::Url,
+        conflict_version: delta_kernel::Version,
+    ) -> delta_kernel::Result<WinningCommits> {
+        require!(
+            conflict_version != 0,
+            DeltaError::unsupported("A create-table conflict cannot be rebased onto another table")
+                .into()
+        );
+        let storage = engine.storage_handler();
+        with_tokio_blocking_context(|handle| {
+            thread::scope(|scope| {
+                let storage = storage.as_ref();
+                let span = tracing::Span::current();
+                // The caller can already occupy Tokio's last blocking-pool slot.
+                let listing = thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let _entered = handle.enter();
+                        span.in_scope(|| {
+                            list_published_commits(storage, table_root, conflict_version, None)
+                        })
+                    })
+                    .map_err(|error| {
+                        DeltaError::generic(format!("Failed to start commit LIST worker: {error}"))
+                    })?;
+                let catalog = catch_committer_panic(|| {
+                    handle.block_on(self.fetch_ratified_commits(table_root))
+                });
+                let published = listing
+                    .join()
+                    .map_err(|_| DeltaError::join_failure("Published-commit LIST worker panicked"))
+                    .and_then(|files| files);
+                let (tail, latest) = catalog??;
+                let first_missing = match merge_published_commits_and_ratified_tail(
+                    table_root,
+                    conflict_version,
+                    published.as_deref().unwrap_or(&[]),
+                    &tail,
+                    latest,
+                ) {
+                    Ok(history) => return Ok(history),
+                    Err(error) => match error.without_backtrace() {
+                        DeltaError::MissingVersion(version) => *version,
+                        DeltaError::EmptyLog | DeltaError::StartVersionNotFound { .. } => {
+                            conflict_version
+                        }
+                        _ => return Err(error.into()),
+                    },
+                };
+                let mut published = published?;
+                let recovered =
+                    list_published_commits(storage, table_root, first_missing, Some(latest))?;
+                published.retain(|entry| entry.version() < first_missing);
+                published.extend(recovered);
+                Ok(merge_published_commits_and_ratified_tail(
+                    table_root,
+                    conflict_version,
+                    &published,
+                    &tail,
+                    latest,
+                )?)
+            })
+        })?
+    }
+
     fn is_catalog_committer(&self) -> bool {
         true
     }
@@ -327,6 +407,33 @@ impl<C: UpdateTableClient + 'static> Committer for UCCommitter<C> {
     }
 }
 
+fn block_on_catching_panics<F: Future>(future: F) -> KernelResult<F::Output> {
+    with_tokio_blocking_context(|handle| handle.block_on(future))
+}
+
+fn with_tokio_blocking_context<T>(
+    operation: impl FnOnce(&tokio::runtime::Handle) -> T,
+) -> KernelResult<T> {
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| DeltaError::generic("UCCommitter may only be used within a tokio runtime"))?;
+    // The FFI runtime can appear single-threaded even when block_in_place is supported, so
+    // runtime_flavor cannot reliably replace catching this runtime precondition failure.
+    catch_committer_panic(|| tokio::task::block_in_place(|| operation(&handle)))
+}
+
+fn catch_committer_panic<T>(request: impl FnOnce() -> T) -> KernelResult<T> {
+    catch_unwind(AssertUnwindSafe(request)).map_err(|panic| {
+        let msg = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        DeltaError::generic(format!(
+            "UCCommitter operation panicked (requires a multi-threaded tokio runtime): {msg}"
+        ))
+    })
+}
+
 /// Convert a `u64` to the `i64` the UC wire types use, erroring if it does not fit.
 fn u64_to_wire_i64(value: u64, field: &str) -> KernelResult<i64> {
     value
@@ -346,22 +453,32 @@ fn staged_commit_file_name(path: &url::Url) -> KernelResult<String> {
 mod tests {
     use std::collections::HashMap;
     use std::fs;
+    use std::rc::Rc;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
 
+    use bytes::Bytes;
     use delta_kernel::arrow::array::{Array, RecordBatch, StringArray};
     use delta_kernel::committer::{CatalogCommit, CommitMetadata};
     use delta_kernel::engine::arrow_data::ArrowEngineData;
+    use delta_kernel::engine::sync::SyncEngine;
     #[cfg(feature = "declarative-plans")]
     use delta_kernel::engine::sync::plan::SyncPlanExecutor;
+    use delta_kernel::engine::{DelegatingEngine, PanicEngine};
     use delta_kernel::object_store::local::LocalFileSystem;
     #[cfg(feature = "declarative-plans")]
     use delta_kernel::plans::{PlanBuilder, ScopedPlanExecutor};
     #[cfg(feature = "declarative-plans")]
     use delta_kernel::schema::schema_ref;
-    use delta_kernel::{EngineData, FilteredEngineData, Version};
+    use delta_kernel::{EngineData, FileSlice, FilteredEngineData, StorageHandler, Version};
     use delta_kernel_default_engine::DefaultEngine;
+    use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
     use rstest::rstest;
     use unity_catalog_delta_client_api::error::Result;
+    use unity_catalog_delta_client_api::{InMemoryUpdateTableClient, LoadTableResponse, TableData};
+    use url::Url;
 
     use super::*;
 
@@ -377,6 +494,43 @@ mod tests {
     struct MockUpdateTableClient {
         requests: Mutex<Vec<UpdateTableRequest>>,
         response: MockResponse,
+        history: Mutex<Option<LoadTableResponse>>,
+        history_error: Mutex<Option<ClientError>>,
+        history_panic: AtomicBool,
+        history_completion: Mutex<Option<mpsc::Sender<()>>>,
+        history_calls: AtomicUsize,
+        history_gate: Mutex<Option<(Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>)>>,
+    }
+
+    impl LoadTableClient for MockUpdateTableClient {
+        async fn load_table(&self, _: &TableIdentifier, _: &str) -> Result<LoadTableResponse> {
+            self.history_calls.fetch_add(1, Ordering::SeqCst);
+            // Dropping the sole sender signals completion on both return and unwind.
+            let _completion = self.history_completion.lock().unwrap().take();
+            // Preserve the client's non-Send future contract across a guaranteed pending poll.
+            let not_send = Rc::new(());
+            tokio::task::yield_now().await;
+            {
+                let gate = self.history_gate.lock().unwrap().take();
+                if let Some((started, release)) = gate {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+                        .await
+                        .unwrap();
+                    release.send(()).unwrap();
+                }
+            }
+            drop(not_send);
+            assert!(
+                !self.history_panic.load(Ordering::SeqCst),
+                "Catalog polling panicked"
+            );
+            if let Some(error) = self.history_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            self.history.lock().unwrap().clone().ok_or_else(|| {
+                ClientError::UnsupportedOperation("Commit history unavailable".into())
+            })
+        }
     }
 
     impl UpdateTableClient for MockUpdateTableClient {
@@ -396,6 +550,491 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct ConstructorPanicClient {
+        panic_during_construction: bool,
+    }
+
+    impl UpdateTableClient for ConstructorPanicClient {
+        fn update_table(
+            &self,
+            _: &TableIdentifier,
+            _: UpdateTableRequest,
+        ) -> impl Future<Output = Result<()>> {
+            assert!(
+                !self.panic_during_construction,
+                "Catalog future construction panicked"
+            );
+            std::future::ready(Ok(()))
+        }
+    }
+
+    impl LoadTableClient for ConstructorPanicClient {
+        fn load_table(
+            &self,
+            _: &TableIdentifier,
+            _: &str,
+        ) -> impl Future<Output = Result<LoadTableResponse>> {
+            assert!(
+                !self.panic_during_construction,
+                "Catalog future construction panicked"
+            );
+            std::future::ready(Err(ClientError::UnsupportedOperation(
+                "History unavailable".into(),
+            )))
+        }
+    }
+
+    #[derive(Default)]
+    struct DiscoveryStorage {
+        listings: Mutex<std::vec::IntoIter<Vec<KernelResult<FileMeta>>>>,
+        requests: Mutex<Vec<(Url, Option<Url>)>>,
+        gate: Mutex<Option<(Arc<tokio::sync::Notify>, std::sync::mpsc::Receiver<()>)>>,
+        panic_on_list: Option<usize>,
+        completed: Arc<AtomicUsize>,
+    }
+
+    impl StorageHandler for DiscoveryStorage {
+        fn list_from(
+            &self,
+            path: &Url,
+            end: Option<&Url>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+            let list_number = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push((path.clone(), end.cloned()));
+                requests.len()
+            };
+            let mut files = self
+                .listings
+                .lock()
+                .unwrap()
+                .next()
+                .expect("Unexpected extra LIST")
+                .into_iter();
+            let mut gate = self.gate.lock().unwrap().take();
+            let panic_on_list = self.panic_on_list;
+            let completed = self.completed.clone();
+            Ok(Box::new(std::iter::from_fn(move || {
+                if let Some((started, release)) = gate.take() {
+                    started.notify_one();
+                    release
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+                assert_ne!(panic_on_list, Some(list_number), "LIST iterator panicked");
+                let file = files.next();
+                if file.is_none() {
+                    completed.fetch_add(1, Ordering::SeqCst);
+                }
+                file
+            })))
+        }
+
+        fn read_files(
+            &self,
+            _: Vec<FileSlice>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+            panic!("Unexpected read")
+        }
+        fn copy_atomic(&self, _: &Url, _: &Url) -> KernelResult<()> {
+            panic!("Unexpected copy")
+        }
+        fn put(&self, _: &Url, _: Bytes, _: bool) -> KernelResult<()> {
+            panic!("Unexpected write")
+        }
+        fn head(&self, _: &Url) -> KernelResult<FileMeta> {
+            panic!("Unexpected HEAD")
+        }
+        fn delete(&self, _: &Url) -> KernelResult<()> {
+            panic!("Unexpected delete")
+        }
+    }
+
+    #[rstest]
+    #[case::complete(&[1, 2, 3], &[], &[3], 3, false, None)]
+    #[case::middle_gap(&[1, 3], &[2, 3, 4], &[4], 4, false, None)]
+    #[case::empty_tail(&[1], &[2, 3], &[], 3, false, None)]
+    #[case::empty_listing(&[], &[1, 2, 3], &[], 3, false, None)]
+    #[case::missing_start(&[3], &[1, 2, 3], &[], 3, false, None)]
+    #[case::still_missing(&[1], &[3], &[], 3, false, Some("Table version 2 is missing"))]
+    #[case::invalid_catalog(&[1], &[], &[2], 3, false, Some("does not match max catalog version"))]
+    #[case::unused_list_failure(&[], &[], &[1, 2, 3], 3, true, None)]
+    #[case::required_list_failure(&[], &[], &[3], 3, true, Some("LIST failed"))]
+    #[case::invalid_catalog_list_failure(&[], &[], &[2], 3, true, Some("does not match max catalog version"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn discovery_overlaps_list_and_retries_only_missing_published_history(
+        #[case] initial: &[Version],
+        #[case] recovered: &[Version],
+        #[case] catalog: &[Version],
+        #[case] latest: Version,
+        #[case] list_error: bool,
+        #[case] expected_error: Option<&str>,
+    ) {
+        // GIVEN: LIST iteration waits for the catalog future, which waits for LIST to be pulled.
+        let root = Url::parse("memory:///table/").unwrap();
+        let files = |versions: &[Version]| -> Vec<KernelResult<FileMeta>> {
+            versions
+                .iter()
+                .map(|version| Ok(FileMeta::new(published_commit_url(&root, *version), 0, 1)))
+                .collect()
+        };
+        let (release, wait) = std::sync::mpsc::channel();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let storage = Arc::new(DiscoveryStorage {
+            listings: Mutex::new(
+                vec![
+                    if list_error {
+                        vec![Err(DeltaError::generic("LIST failed"))]
+                    } else {
+                        files(initial)
+                    },
+                    files(recovered),
+                ]
+                .into_iter(),
+            ),
+            gate: Mutex::new(Some((started.clone(), wait))),
+            ..Default::default()
+        });
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::in_memory()))
+            .with_storage_handler(storage.clone());
+        let committer = test_committer();
+        *committer.table_client.history_gate.lock().unwrap() = Some((started, release));
+        *committer.table_client.history.lock().unwrap() = Some(catalog_table_response(
+            "test-table-id",
+            Some(latest as i64),
+            catalog
+                .iter()
+                .map(|version| {
+                    Commit::new(
+                        *version as i64,
+                        0,
+                        format!("{version:020}.00000000-0000-4000-8000-{version:012}.json"),
+                        1,
+                        42,
+                    )
+                })
+                .collect(),
+        ));
+
+        // WHEN: discovery overlaps both reads on a one-worker runtime.
+        let result = committer.get_winning_commits(&engine, &root, 1);
+
+        // THEN: one catalog response pins the bound; only gaps trigger a recovery LIST.
+        if let Some(message) = expected_error {
+            test_utils::assert_result_error_with_message(result, message);
+        } else {
+            let winners = result.unwrap();
+            assert_eq!(winners.end_version(), latest);
+            assert_eq!(winners.commits().len() as u64, latest);
+            for entry in winners.commits() {
+                assert_eq!(
+                    entry.file_meta().last_modified,
+                    if catalog.contains(&entry.version()) {
+                        42
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            committer.table_client.history_calls.load(Ordering::SeqCst),
+            1
+        );
+        let requests = storage.requests.lock().unwrap();
+        let needs_recovery = !recovered.is_empty();
+        assert_eq!(requests.len(), if needs_recovery { 2 } else { 1 });
+        if needs_recovery {
+            let first_missing = (1..=latest)
+                .find(|version| !initial.contains(version))
+                .unwrap();
+            assert_eq!(
+                requests[1].0,
+                root.join(&format!("_delta_log/{first_missing:020}"))
+                    .unwrap()
+            );
+            assert_eq!(
+                requests[1].1,
+                Some(
+                    root.join(&format!("_delta_log/{:020}", latest + 1))
+                        .unwrap()
+                )
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::recovery_io_error(2, false, false)]
+    #[case::recovery_panic(2, true, false)]
+    #[case::required_initial_panic(1, true, false)]
+    #[case::unused_initial_panic(1, true, true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn discovery_list_failures_do_not_start_another_list(
+        #[case] failed_list: usize,
+        #[case] panics: bool,
+        #[case] catalog_covers_range: bool,
+    ) {
+        // GIVEN: LIST fails initially or while recovering version 2 under the same catalog bound.
+        let root = Url::parse("memory:///table/").unwrap();
+        let storage = Arc::new(DiscoveryStorage {
+            listings: Mutex::new(
+                vec![
+                    vec![Ok(FileMeta::new(published_commit_url(&root, 1), 0, 1))],
+                    vec![Err(DeltaError::generic("Recovery LIST failed"))],
+                ]
+                .into_iter(),
+            ),
+            panic_on_list: panics.then_some(failed_list),
+            ..Default::default()
+        });
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::in_memory()))
+            .with_storage_handler(storage.clone());
+        let committer = test_committer();
+        *committer.table_client.history.lock().unwrap() = Some(catalog_table_response(
+            "test-table-id",
+            Some(3),
+            (if catalog_covers_range { 1..=3 } else { 3..=3 })
+                .map(|version| {
+                    Commit::new(
+                        version,
+                        0,
+                        format!("{version:020}.00000000-0000-4000-8000-{version:012}.json"),
+                        1,
+                        42,
+                    )
+                })
+                .collect(),
+        ));
+
+        // WHEN: discovery consumes the failing iterator.
+        let result = committer.get_winning_commits(&engine, &root, 1);
+
+        // THEN: an unused panic is ignored; required failures return without another LIST.
+        if catalog_covers_range {
+            let winners = result.unwrap();
+            assert_eq!(winners.end_version(), 3);
+            assert_eq!(
+                winners
+                    .commits()
+                    .iter()
+                    .map(|entry| entry.version())
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3],
+            );
+        } else if failed_list == 1 {
+            assert!(matches!(
+                result,
+                Err(delta_kernel::Error::Kernel(error))
+                    if matches!(error.without_backtrace(), DeltaError::JoinFailure(_))
+            ));
+        } else {
+            test_utils::assert_result_error_with_message(
+                result,
+                if panics {
+                    "operation panicked"
+                } else {
+                    "Recovery LIST failed"
+                },
+            );
+        }
+        assert_eq!(storage.requests.lock().unwrap().len(), failed_list);
+        assert_eq!(
+            committer.table_client.history_calls.load(Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[rstest]
+    #[case::catalog_error(false)]
+    #[case::catalog_panic(true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn catalog_failure_waits_for_active_list_before_return(#[case] panics: bool) {
+        // GIVEN: a non-Send catalog future yields, then fails while LIST is blocked in next().
+        let root = Url::parse("memory:///table/").unwrap();
+        let (release, wait) = mpsc::channel();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let storage = Arc::new(DiscoveryStorage {
+            listings: Mutex::new(vec![vec![]].into_iter()),
+            gate: Mutex::new(Some((started.clone(), wait))),
+            ..Default::default()
+        });
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::in_memory()))
+            .with_storage_handler(storage.clone());
+        let committer = test_committer();
+        let (catalog_ready, ready) = mpsc::channel();
+        let (catalog_completion, completion) = mpsc::channel();
+        *committer.table_client.history_gate.lock().unwrap() = Some((started, catalog_ready));
+        *committer.table_client.history_completion.lock().unwrap() = Some(catalog_completion);
+        *committer.table_client.history_error.lock().unwrap() =
+            Some(ClientError::Generic("Catalog history failed".into()));
+        committer
+            .table_client
+            .history_panic
+            .store(panics, Ordering::SeqCst);
+        let controller = std::thread::spawn(move || {
+            let catalog_ready = ready.recv_timeout(Duration::from_secs(5));
+            let catalog_finished = completion.recv_timeout(Duration::from_secs(5));
+            // Release on timeout too, so a failed assertion cannot strand the storage worker.
+            let _ = release.send(());
+            (catalog_ready, catalog_finished)
+        });
+
+        // WHEN: the catalog fails and discovery returns, record completion before any cleanup.
+        let result = committer.get_winning_commits(&engine, &root, 1);
+        let completed_at_return = storage.completed.load(Ordering::SeqCst);
+        let (catalog_ready, catalog_finished) = controller.join().unwrap();
+
+        // THEN: the started LIST has completed before the catalog failure reaches the caller.
+        assert!(catalog_ready.is_ok());
+        assert!(matches!(
+            catalog_finished,
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        assert_eq!(completed_at_return, 1);
+        assert_eq!(storage.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            committer.table_client.history_calls.load(Ordering::SeqCst),
+            1
+        );
+        test_utils::assert_result_error_with_message(
+            result,
+            if panics {
+                "Catalog polling panicked"
+            } else {
+                "Catalog history failed"
+            },
+        );
+    }
+
+    #[test]
+    fn discovery_in_blocking_pool_does_not_wait_for_another_blocking_slot() {
+        // GIVEN: discovery's caller occupies the runtime's only blocking slot.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = Url::parse("memory:///table/").unwrap();
+        let storage = Arc::new(DiscoveryStorage {
+            listings: Mutex::new(vec![vec![]].into_iter()),
+            ..Default::default()
+        });
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::in_memory()))
+            .with_storage_handler(storage.clone());
+        let committer = test_committer();
+        let client = committer.table_client.clone();
+        let (send, receive) = mpsc::channel();
+
+        // WHEN: an unsupported catalog is queried from a blocking-pool caller.
+        let _task = runtime.spawn_blocking(move || {
+            let _ = send.send(committer.get_winning_commits(&engine, &root, 1));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        runtime.shutdown_background();
+
+        // THEN: shutdown cannot hang even on failure, and discovery returns the catalog error.
+        assert!(matches!(
+            result.expect("discovery stalled in the single-slot blocking pool"),
+            Err(delta_kernel::Error::Kernel(error))
+                if matches!(error.without_backtrace(), DeltaError::Unsupported(_))
+        ));
+        assert_eq!(storage.requests.lock().unwrap().len(), 1);
+        assert_eq!(client.history_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn discovery_with_local_storage_on_shared_runtime_completes() {
+        // GIVEN: real filesystem I/O and catalog discovery share a runtime with blocking capacity.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        fs::create_dir(tmp_dir.path().join("_delta_log")).unwrap();
+        fs::write(
+            published_commit_url(&root, 1).to_file_path().unwrap(),
+            "published",
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let executor = Arc::new(TokioMultiThreadExecutor::new(runtime.handle().clone()));
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new()))
+            .with_task_executor(executor)
+            .build();
+        let committer = test_committer();
+        let client = committer.table_client.clone();
+        *client.history.lock().unwrap() =
+            Some(catalog_table_response("test-table-id", Some(1), vec![]));
+        let (send, receive) = mpsc::channel();
+
+        // WHEN: an async worker calls discovery and storage drives nested work on this runtime.
+        let _task = runtime.spawn(async move {
+            let _ = send.send(committer.get_winning_commits(&engine, &root, 1));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        runtime.shutdown_background();
+
+        // THEN: the published winner is returned without requiring another storage runtime.
+        let winners = result
+            .expect("discovery stalled with shared-runtime storage")
+            .unwrap();
+        assert_eq!(winners.start_version(), 1);
+        assert_eq!(winners.end_version(), 1);
+        assert_eq!(winners.commits().len(), 1);
+        assert_eq!(winners.commits()[0].version(), 1);
+        assert_eq!(client.history_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Default)]
+    struct CountingCatalogClient {
+        inner: InMemoryUpdateTableClient,
+        history_calls: AtomicUsize,
+    }
+
+    impl UpdateTableClient for CountingCatalogClient {
+        async fn update_table(
+            &self,
+            target: &TableIdentifier,
+            request: UpdateTableRequest,
+        ) -> Result<()> {
+            self.inner.update_table(target, request).await
+        }
+    }
+
+    impl LoadTableClient for CountingCatalogClient {
+        async fn load_table(
+            &self,
+            target: &TableIdentifier,
+            table_uuid: &str,
+        ) -> Result<LoadTableResponse> {
+            self.history_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.load_table(target, table_uuid).await
+        }
+    }
+
+    fn catalog_table_response(
+        table_uuid: &str,
+        latest_version: Option<i64>,
+        commits: Vec<Commit>,
+    ) -> LoadTableResponse {
+        let client = InMemoryUpdateTableClient::new();
+        client.insert_table(
+            table_uuid,
+            TableData {
+                max_ratified_version: latest_version.unwrap_or(0),
+                catalog_commits: commits,
+            },
+        );
+        let mut response = client
+            .load_table_response(table_uuid, "memory:///")
+            .unwrap();
+        response.latest_table_version = latest_version;
+        response
     }
 
     fn test_committer() -> UCCommitter<MockUpdateTableClient> {
@@ -441,7 +1080,7 @@ mod tests {
         Declarative,
     }
 
-    fn commit_with_style<C: UpdateTableClient + 'static>(
+    fn commit_with_style<C: UpdateTableClient + LoadTableClient + 'static>(
         committer: &UCCommitter<C>,
         engine: &dyn Engine,
         style: CommitStyle,
@@ -450,7 +1089,7 @@ mod tests {
         commit_with_values(committer, engine, style, commit_metadata, &["value"])
     }
 
-    fn commit_with_values<C: UpdateTableClient + 'static>(
+    fn commit_with_values<C: UpdateTableClient + LoadTableClient + 'static>(
         committer: &UCCommitter<C>,
         engine: &dyn Engine,
         style: CommitStyle,
@@ -543,6 +1182,356 @@ mod tests {
         feature = "declarative-plans",
         case::declarative(CommitStyle::Declarative)
     )]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn catalog_conflict_defers_discovery_and_merges_published_and_staged_winners(
+        #[case] style: CommitStyle,
+        #[values(0, 2, 3)] published_until: u64,
+    ) {
+        // GIVEN: a catalog-managed table with accepted staged winners.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+        fs::create_dir_all(tmp_dir.path().join("_delta_log/_staged_commits")).unwrap();
+        let client = Arc::new(CountingCatalogClient::default());
+        client.inner.create_table("test-table-id").unwrap();
+        let table = TableIdentifier::new("test_catalog", "test_schema", "test_table");
+        client
+            .inner
+            .register_table_name(table.clone(), "test-table-id")
+            .unwrap();
+        let committer = UCCommitter::new(client.clone(), "test-table-id", table);
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
+        let mut ratified_paths = Vec::new();
+        for version in 1..=3 {
+            let result = commit_with_style(
+                &committer,
+                &engine,
+                style,
+                catalog_managed_commit_metadata(table_root.clone(), version),
+            )
+            .unwrap();
+            let CommitResponse::Committed { file_meta } = result else {
+                panic!("expected a ratified commit");
+            };
+            ratified_paths.push(file_meta);
+        }
+        // WHEN: another proposal conflicts before the caller requests history.
+        let result = commit_with_style(
+            &committer,
+            &engine,
+            style,
+            catalog_managed_commit_metadata(table_root.clone(), 1),
+        )
+        .unwrap();
+        let CommitResponse::Conflict { version } = result else {
+            panic!("expected a confirmed version conflict");
+        };
+        // THEN: conflict reporting has not fetched catalog history.
+        assert_eq!(version, 1);
+        assert_eq!(client.history_calls.load(Ordering::SeqCst), 0);
+        // The losing proposal also exists on disk, but only the catalog identifies winners.
+        let staged_count = fs::read_dir(tmp_dir.path().join("_delta_log/_staged_commits"))
+            .unwrap()
+            .count();
+        assert_eq!(staged_count, 4);
+        let state = committer
+            .table_client
+            .inner
+            .load_table_response(&committer.table_id, "memory:///")
+            .unwrap();
+        // WHEN: a prefix is published and those descriptors leave the catalog tail.
+        if published_until > 0 {
+            let commits = state
+                .commits
+                .iter()
+                .filter(|commit| commit.version <= published_until as i64)
+                .map(|commit| {
+                    let src = table_root
+                        .join(&format!("_delta_log/_staged_commits/{}", commit.file_name))
+                        .unwrap();
+                    let dest = table_root
+                        .join(&format!("_delta_log/{:020}.json", commit.version))
+                        .unwrap();
+                    CatalogCommit::new_unchecked(commit.version as u64, src, dest)
+                })
+                .collect();
+            committer
+                .publish(
+                    &engine,
+                    PublishMetadata::try_new(published_until, commits).unwrap(),
+                )
+                .unwrap();
+            client.inner.insert_table(
+                "test-table-id",
+                unity_catalog_delta_client_api::TableData {
+                    max_ratified_version: state.latest_table_version.unwrap(),
+                    catalog_commits: state
+                        .commits
+                        .into_iter()
+                        .filter(|commit| commit.version > published_until as i64)
+                        .collect(),
+                },
+            );
+        }
+        // Versions newer than the catalog read are outside the pinned history.
+        fs::write(
+            tmp_dir.path().join("_delta_log/00000000000000000004.json"),
+            "not ratified",
+        )
+        .unwrap();
+        // WHEN: the caller explicitly requests history after the confirmed conflict.
+        let winners = committer
+            .get_winning_commits(&engine, &table_root, version)
+            .unwrap();
+        // THEN: discovery returns only ratified commits through the observed catalog bound.
+        assert_eq!(client.history_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(winners.commits().len(), 3);
+        for (winner, ratified) in winners.commits().iter().zip(ratified_paths) {
+            let expected_path = if winner.version() <= published_until {
+                published_commit_url(&table_root, winner.version())
+            } else {
+                ratified.location
+            };
+            assert_eq!(
+                winner.file_meta(),
+                &engine.storage_handler().head(&expected_path).unwrap(),
+            );
+            assert_eq!(
+                fs::read_to_string(expected_path.to_file_path().unwrap()).unwrap(),
+                "{\"test\":\"value\"}\n",
+            );
+        }
+        assert_eq!(
+            winners
+                .commits()
+                .iter()
+                .map(|winner| winner.version())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3],
+        );
+    }
+
+    #[rstest]
+    #[case::wrong_table("different-table-id", Some(1), "different table")]
+    #[case::negative_bound("test-table-id", Some(-1), "negative ratified version")]
+    #[case::missing_bound("test-table-id", None, "omitted latest-table-version")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn winning_history_rejects_invalid_catalog_state(
+        #[case] actual_table_uuid: &str,
+        #[case] latest_version: Option<i64>,
+        #[case] expected_message: &str,
+    ) {
+        let committer = test_committer();
+        *committer.table_client.history.lock().unwrap() = Some(catalog_table_response(
+            actual_table_uuid,
+            latest_version,
+            vec![],
+        ));
+        let table_root = url::Url::parse("file:///table/").unwrap();
+        let engine = DelegatingEngine::new(Arc::new(PanicEngine))
+            .with_storage_handler(SyncEngine::in_memory().storage_handler());
+        let error = committer
+            .get_winning_commits(&engine, &table_root, 1)
+            .unwrap_err();
+        assert!(error.to_string().contains(expected_message));
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn catalog_future_construction_panics_return_errors(
+        #[values(false, true)] read_history: bool,
+    ) {
+        // GIVEN: an allowed client implementation panics before it returns its future.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+        fs::create_dir_all(tmp_dir.path().join("_delta_log/_staged_commits")).unwrap();
+        let committer = UCCommitter::new(
+            Arc::new(ConstructorPanicClient {
+                panic_during_construction: true,
+            }),
+            "test-table-id",
+            TableIdentifier::new("catalog", "schema", "table"),
+        );
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
+
+        // WHEN: the committer constructs a client future during submission or history discovery.
+        let error = if read_history {
+            committer
+                .get_winning_commits(&engine, &root, 1)
+                .unwrap_err()
+                .to_string()
+        } else {
+            commit_with_style(
+                &committer,
+                &engine,
+                CommitStyle::Imperative,
+                catalog_managed_commit_metadata(root, 1),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        // THEN: construction stays inside the same panic boundary as polling the future.
+        assert!(error.contains("Catalog future construction panicked"));
+    }
+
+    #[test]
+    fn create_conflict_does_not_fetch_another_tables_history() {
+        let committer = test_committer();
+        let root = url::Url::parse("file:///table/").unwrap();
+        let engine = PanicEngine;
+        assert!(matches!(
+            committer.get_winning_commits(&engine, &root, 0),
+            Err(delta_kernel::Error::Kernel(DeltaError::Unsupported(_)))
+        ));
+        assert_eq!(
+            committer.table_client.history_calls.load(Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unavailable_catalog_capability_remains_unsupported() {
+        let committer = test_committer();
+        let root = url::Url::parse("file:///table/").unwrap();
+        let engine = DelegatingEngine::new(Arc::new(PanicEngine))
+            .with_storage_handler(SyncEngine::in_memory().storage_handler());
+        assert!(matches!(
+            committer.get_winning_commits(&engine, &root, 1),
+            Err(delta_kernel::Error::Kernel(DeltaError::Unsupported(_)))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_discovery_can_be_retried_without_resubmitting_the_commit() {
+        // GIVEN: a complete published history and a catalog read that fails once.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+        fs::create_dir(tmp_dir.path().join("_delta_log")).unwrap();
+        fs::write(
+            published_commit_url(&root, 1).to_file_path().unwrap(),
+            "not JSON",
+        )
+        .unwrap();
+        let committer = test_committer();
+        *committer.table_client.history.lock().unwrap() =
+            Some(catalog_table_response("test-table-id", Some(1), vec![]));
+        *committer.table_client.history_error.lock().unwrap() =
+            Some(ClientError::Generic("Read failed".into()));
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
+
+        // WHEN: the caller retries fetching, then explicitly refreshes the history again.
+        assert!(committer.get_winning_commits(&engine, &root, 1).is_err());
+        let first = committer.get_winning_commits(&engine, &root, 1).unwrap();
+
+        // GIVEN: the catalog advances after the first successful fetch.
+        fs::write(
+            published_commit_url(&root, 2).to_file_path().unwrap(),
+            "not JSON",
+        )
+        .unwrap();
+        committer
+            .table_client
+            .history
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .latest_table_version = Some(2);
+
+        // WHEN: the caller explicitly refreshes its winning history.
+        let refreshed = committer.get_winning_commits(&engine, &root, 1).unwrap();
+
+        // THEN: each fetch reaches the catalog and none submits transaction actions.
+        assert_eq!(first.end_version(), 1);
+        assert_eq!(refreshed.end_version(), 2);
+        assert_eq!(
+            committer.table_client.history_calls.load(Ordering::SeqCst),
+            3
+        );
+        assert!(committer.table_client.requests.lock().unwrap().is_empty());
+    }
+
+    #[rstest]
+    #[case::absolute_location("file:///other-table/_delta_log/00000000000000000001.json")]
+    #[case::parent_location("../00000000000000000001.json")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn winning_history_rejects_invalid_locations(#[case] file_name: &str) {
+        let committer = test_committer();
+        *committer.table_client.history.lock().unwrap() = Some(catalog_table_response(
+            "test-table-id",
+            Some(1),
+            vec![Commit::new(1, 0, file_name, 1, 0)],
+        ));
+        let table_root = url::Url::parse("file:///table/").unwrap();
+        let engine = DelegatingEngine::new(Arc::new(PanicEngine))
+            .with_storage_handler(SyncEngine::in_memory().storage_handler());
+        assert!(matches!(
+            committer.get_winning_commits(&engine, &table_root, 1),
+            Err(delta_kernel::Error::Kernel(DeltaError::InvalidLogPath(_))),
+        ));
+    }
+
+    #[rstest]
+    #[case::empty(&[], &[], |error: &DeltaError| matches!(error, DeltaError::EmptyLog))]
+    #[case::missing_start(&[2, 3], &[], |error: &DeltaError| matches!(error, DeltaError::StartVersionNotFound { .. }))]
+    #[case::missing_published_prefix(&[], &[3], |error: &DeltaError| matches!(error, DeltaError::StartVersionNotFound { .. }))]
+    #[case::gapped_published(&[1, 3], &[], |error: &DeltaError| matches!(error, DeltaError::MissingVersion(2)))]
+    #[case::gapped_catalog(&[], &[1, 3], |error: &DeltaError| matches!(error, DeltaError::LogTailVersionsNotContiguous { .. }))]
+    #[case::missing_catalog_end(&[1], &[2], |error: &DeltaError| matches!(error, DeltaError::MaxCatalogVersion(_)))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn winning_history_rejects_missing_or_gapped_commits(
+        #[case] published_versions: &[Version],
+        #[case] staged_versions: &[Version],
+        #[case] expected_error: fn(&DeltaError) -> bool,
+    ) {
+        // GIVEN: published files and a catalog tail with incomplete accepted history.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+        fs::create_dir_all(tmp_dir.path().join("_delta_log")).unwrap();
+        for version in published_versions {
+            fs::write(
+                published_commit_url(&table_root, *version)
+                    .to_file_path()
+                    .unwrap(),
+                "published",
+            )
+            .unwrap();
+        }
+        let committer = test_committer();
+        *committer.table_client.history.lock().unwrap() = Some(catalog_table_response(
+            "test-table-id",
+            Some(3),
+            staged_versions
+                .iter()
+                .map(|version| {
+                    Commit::new(
+                        *version as i64,
+                        0,
+                        format!("{version:020}.4cb9708e-b478-44de-b203-53f9ba9b2876.json"),
+                        1,
+                        0,
+                    )
+                })
+                .collect(),
+        ));
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
+        // WHEN: the caller requests every winner from version 1 through the catalog bound.
+        let error = committer
+            .get_winning_commits(&engine, &table_root, 1)
+            .unwrap_err();
+        // THEN: the fetch reports the missing history instead of returning a partial range.
+        assert!(
+            matches!(error, delta_kernel::Error::Kernel(ref inner) if expected_error(inner)),
+            "unexpected history error: {error}"
+        );
+    }
+
+    #[rstest]
+    #[case::imperative(CommitStyle::Imperative)]
+    #[cfg_attr(
+        feature = "declarative-plans",
+        case::declarative(CommitStyle::Declarative)
+    )]
     fn commit_version_0_writes_published_commit(#[case] style: CommitStyle) {
         let tmp_dir = tempfile::tempdir().unwrap();
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
@@ -576,14 +1565,7 @@ mod tests {
                 panic!("expected Committed for version 0, got Conflict")
             }
         }
-        assert!(
-            committer
-                .update_table_client
-                .requests
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(committer.table_client.requests.lock().unwrap().is_empty());
     }
 
     #[rstest]
@@ -622,7 +1604,7 @@ mod tests {
                 .len()
         );
 
-        let requests = committer.update_table_client.requests.lock().unwrap();
+        let requests = committer.table_client.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(request.table_uuid(), Some("test-table-id"));

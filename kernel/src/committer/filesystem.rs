@@ -99,6 +99,21 @@ impl Committer for FileSystemCommitter {
         Self::commit_response(result, version)
     }
 
+    fn get_winning_commits(
+        &self,
+        engine: &dyn Engine,
+        table_root: &url::Url,
+        conflict_version: crate::Version,
+    ) -> crate::Result<crate::WinningCommits> {
+        Ok(super::util::list_published_commits_and_merge_ratified_tail(
+            engine,
+            table_root,
+            conflict_version,
+            vec![],
+            None,
+        )?)
+    }
+
     fn is_catalog_committer(&self) -> bool {
         false
     }

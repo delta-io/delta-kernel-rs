@@ -566,13 +566,28 @@ impl LogSegmentFiles {
         let end = end_version.unwrap_or(Version::MAX);
         let fs_iter = list_delta_log_from_storage(storage, log_root, start, end)?;
 
+        Self::merge_commits(fs_iter, log_tail, start_version, end_version)
+    }
+
+    /// Merges published observations with a catalog tail, which takes precedence from its start.
+    pub(crate) fn merge_commits(
+        fs_iter: impl IntoIterator<Item = KernelResult<ParsedLogPath>>,
+        log_tail: Vec<ParsedLogPath>,
+        start_version: Option<Version>,
+        end_version: Option<Version>,
+    ) -> KernelResult<Self> {
+        let start = start_version.unwrap_or(0);
+        let end = end_version.unwrap_or(Version::MAX);
         let log_tail_start_version = log_tail.first().map(|f| f.version);
         let mut listed_commits = Vec::new();
         let mut max_published_version: Option<Version> = None;
         // Filesystem commits, skipping any covered by the log_tail.
         for file_result in fs_iter {
             let file = file_result?;
-            if file.file_type != LogPathFileType::Commit {
+            if file.file_type != LogPathFileType::Commit
+                || file.version < start
+                || file.version > end
+            {
                 continue;
             }
             max_published_version = max_published_version.max(Some(file.version));
