@@ -169,7 +169,7 @@ fn cm_table(
 
 #[rstest]
 #[tokio::test]
-async fn with_schema_adds_drops_renames_and_relaxes_in_one_commit(
+async fn with_schema_adds_drops_and_renames_in_one_commit(
     #[values("name", "id")] cm_mode: &str,
 ) -> Result<()> {
     // GIVEN: a table with data. The data file has null values in `extra` and `s`.
@@ -716,17 +716,23 @@ async fn with_schema_rejects_invalid_target(
 }
 
 #[rstest]
-#[case::drop(None, "Cannot drop partition column")]
-#[case::rename(Some("renamed"), "Cannot rename partition column")]
+#[case::drop_partition_column(DataLayout::partitioned(["name"]), None, "Cannot drop partition column")]
+#[case::rename_partition_column(
+    DataLayout::partitioned(["name"]),
+    Some("renamed"),
+    "Cannot rename partition column"
+)]
+#[case::drop_clustering_column(DataLayout::clustered(["name"]), None, "clustering column")]
 #[tokio::test]
-async fn with_schema_rejects_dropping_or_renaming_partition_column(
+async fn with_schema_rejects_dropping_or_renaming_a_layout_column(
+    #[case] layout: DataLayout,
     #[case] rename_to: Option<&str>,
     #[case] error_contains: &str,
 ) -> Result<()> {
-    // GIVEN: a table partitioned by `name`
+    // GIVEN: a table partitioned or clustered by `name`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     create_table(&table_path, base_schema(), "Test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(["name"]))
+        .with_data_layout(layout)
         .with_table_properties([("delta.columnMapping.mode", "name")])
         .build(engine.as_ref(), committer())?
         .commit(engine.as_ref())?
@@ -743,31 +749,6 @@ async fn with_schema_rejects_dropping_or_renaming_partition_column(
 
     // THEN: the change is rejected
     assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
-    Ok(())
-}
-
-#[tokio::test]
-async fn with_schema_rejects_dropping_clustering_column() -> Result<()> {
-    // GIVEN: a table clustered by `name`
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    create_table(&table_path, base_schema(), "Test/1.0", true)
-        .with_data_layout(DataLayout::clustered(["name"]))
-        .with_table_properties([("delta.columnMapping.mode", "name")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-    let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-
-    // WHEN: the target schema drops `name`
-    let target = map_fields(&v0.schema(), |field| {
-        (field.name() != "name").then(|| field.clone())
-    });
-
-    // THEN: the drop is rejected
-    assert_result_error_with_message(
-        build_alter(&v0, target, engine.as_ref()),
-        "clustering column",
-    );
     Ok(())
 }
 

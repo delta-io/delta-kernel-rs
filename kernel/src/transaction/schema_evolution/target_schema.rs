@@ -367,21 +367,16 @@ fn validate_updated_field(
 }
 
 fn validate_rename(context: &EvolutionContext<'_>, update: &FieldUpdate) -> KernelResult<()> {
-    let before = update.before.name();
+    let before_path = &update.before_path;
     let after = update.after.name();
-    // `update.path` has the new name. Table properties use the current name.
-    let before_path = match update.path.parent() {
-        Some(parent) => parent.join(&ColumnName::new([before])),
-        None => ColumnName::new([before]),
-    };
     require!(
-        !context.is_partition_column(&before_path),
+        !context.is_partition_column(before_path),
         KernelError::schema(format!(
             "Cannot rename partition column '{before_path}' to '{after}'"
         ))
     );
     require!(
-        !context.contains_stats_column(&before_path),
+        !context.contains_stats_column(before_path),
         KernelError::schema(format!(
             "Cannot rename column '{before_path}' to '{after}': it is or contains a column named \
              by delta.dataSkippingStatsColumns"
@@ -539,60 +534,65 @@ mod tests {
         }
     }
 
+    fn column(path: &str) -> ColumnName {
+        ColumnName::new(path.split('.'))
+    }
+
     #[rstest]
-    #[case::stats_column(true, false, "delta.dataSkippingStatsColumns")]
-    #[case::check_constraints(false, true, "CHECK constraints")]
+    #[case::stats_column(&["c"], false, "c", "delta.dataSkippingStatsColumns")]
+    #[case::struct_with_a_stats_column(&["S.A"], false, "s", "delta.dataSkippingStatsColumns")]
+    #[case::check_constraints(&[], true, "c", "CHECK constraints")]
     fn dropping_a_protected_column_is_rejected(
-        #[case] in_stats_columns: bool,
+        #[case] stats_columns: &[&str],
         #[case] has_check_constraints: bool,
+        #[case] path: &str,
         #[case] error_contains: &str,
     ) {
-        // GIVEN a table that names column `c` in its stats columns, or has CHECK constraints
-        let stats_columns = if in_stats_columns {
-            vec![ColumnName::new(["c"])]
-        } else {
-            Vec::new()
-        };
+        // GIVEN: a table with these stats columns and CHECK constraints
+        let stats_columns: Vec<_> = stats_columns.iter().map(|c| column(c)).collect();
         let context = evolution_context(&stats_columns, has_check_constraints);
         let removed = FieldChange {
             field: field_with_id(1, &[]),
-            path: ColumnName::new(["c"]),
+            path: column(path),
         };
 
-        // WHEN the column is dropped
+        // WHEN: the column is dropped
         let result = validate_removed_field(&context, &removed);
 
-        // THEN the drop is rejected
+        // THEN: the drop is rejected
         let error = result.unwrap_err().to_string();
         assert!(error.contains(error_contains), "{error}");
     }
 
     #[rstest]
-    #[case::stats_column(true, false, "delta.dataSkippingStatsColumns")]
-    #[case::check_constraints(false, true, "CHECK constraints")]
+    #[case::stats_column(&["c"], false, "c", "d", "delta.dataSkippingStatsColumns")]
+    #[case::struct_with_a_stats_column(&["S.A"], false, "s", "t", "delta.dataSkippingStatsColumns")]
+    #[case::nested_stats_column(&["s.a"], false, "s.a", "s.b", "delta.dataSkippingStatsColumns")]
+    #[case::renamed_parent_and_child(&["s.a"], false, "s.a", "t.b", "delta.dataSkippingStatsColumns")]
+    #[case::check_constraints(&[], true, "c", "d", "CHECK constraints")]
     fn renaming_a_protected_column_is_rejected(
-        #[case] in_stats_columns: bool,
+        #[case] stats_columns: &[&str],
         #[case] has_check_constraints: bool,
+        #[case] before: &str,
+        #[case] after: &str,
         #[case] error_contains: &str,
     ) {
-        // GIVEN a table that names column `c` in its stats columns, or has CHECK constraints
-        let stats_columns = if in_stats_columns {
-            vec![ColumnName::new(["c"])]
-        } else {
-            Vec::new()
-        };
+        // GIVEN: a table with these stats columns and CHECK constraints
+        let stats_columns: Vec<_> = stats_columns.iter().map(|c| column(c)).collect();
         let context = evolution_context(&stats_columns, has_check_constraints);
+        let (before, after) = (column(before), column(after));
         let update = FieldUpdate {
-            before: field_with_id(1, &[]),
-            after: field_with_id(1, &[]).with_name("d"),
-            path: ColumnName::new(["d"]),
+            before: field_with_id(1, &[]).with_name(before.path().last().unwrap()),
+            after: field_with_id(1, &[]).with_name(after.path().last().unwrap()),
+            before_path: before,
+            path: after,
             change_types: vec![FieldChangeType::Renamed],
         };
 
-        // WHEN the column is renamed
+        // WHEN: the column is renamed
         let result = validate_rename(&context, &update);
 
-        // THEN the rename is rejected
+        // THEN: the rename is rejected
         let error = result.unwrap_err().to_string();
         assert!(error.contains(error_contains), "{error}");
     }
@@ -608,6 +608,7 @@ mod tests {
         let update = FieldUpdate {
             before: collated.clone(),
             after: collated.with_name("d"),
+            before_path: ColumnName::new(["c"]),
             path: ColumnName::new(["d"]),
             change_types: vec![FieldChangeType::Renamed],
         };
