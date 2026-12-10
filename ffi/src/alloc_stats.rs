@@ -1,14 +1,15 @@
-//! FFI access to process-wide Rust allocation counters.
+//! FFI access to process-wide Rust heap allocation counters.
 //!
 //! # Scope
 //!
-//! Counters record logical requested Rust allocation sizes, not process RSS. C/`mmap` allocations,
-//! allocator overhead, and temporary storage inside `System.realloc` are not included. Allocations
-//! are counted after success; explicit `dealloc` stops counting a block before releasing it.
+//! Counters record logical requested Rust heap allocation sizes. Stack memory, process RSS,
+//! C/`mmap` allocations, allocator overhead, and temporary storage inside `System.realloc` are not
+//! included. Allocations are counted after success; explicit `dealloc` stops counting a block
+//! before releasing it.
 //! Realloc size changes are counted only after `System.realloc` returns successfully. A shrinking
 //! realloc can release memory before the decrement, so concurrent reuse can inflate the reported
 //! maximum. Values are process-global and advisory, not per-operation. Counters use
-//! relaxed atomics and do not form a coherent snapshot. See [`reset_native_memory_stats`] for the
+//! relaxed atomics and do not form a coherent snapshot. See [`reset_heap_memory_stats`] for the
 //! concurrent-reset contract.
 
 #[cfg(all(feature = "alloc-tracking", not(target_has_atomic = "64")))]
@@ -25,31 +26,31 @@ static GLOBAL_ALLOC: TrackingAlloc = TrackingAlloc::new();
 
 /// Whether this library was built with allocation tracking.
 ///
-/// Native-memory getters return zero when this is false.
+/// Heap-memory getters return zero when this is false.
 #[unsafe(no_mangle)]
 pub extern "C" fn alloc_tracking_enabled() -> bool {
     cfg!(feature = "alloc-tracking")
 }
 
-/// Independently sampled allocation statistics.
+/// Independently sampled Rust heap allocation statistics.
 ///
 /// The fields need not describe a single point in time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
-pub struct NativeMemoryStats {
-    /// Sampled live native bytes.
+pub struct HeapMemoryStats {
+    /// Sampled live Rust heap bytes.
     pub current_bytes: u64,
-    /// Reported maximum native bytes, no less than sampled current usage.
+    /// Reported maximum Rust heap bytes, no less than sampled current usage.
     pub max_bytes: u64,
 }
 
-/// Reported maximum simultaneously live native bytes since the library was loaded or reset.
+/// Reported maximum simultaneously live Rust heap bytes since the library was loaded or reset.
 ///
 /// The value is process-wide, not per-operation, and counts requested Rust allocation sizes only.
-/// Its relationship to the current total is advisory; see [`reset_native_memory_stats`].
+/// Its relationship to the current total is advisory; see [`reset_heap_memory_stats`].
 /// Returns zero when built without `alloc-tracking`.
 #[unsafe(no_mangle)]
-pub extern "C" fn max_native_bytes() -> u64 {
+pub extern "C" fn max_heap_bytes() -> u64 {
     #[cfg(feature = "alloc-tracking")]
     {
         GLOBAL_ALLOC.max_usage()
@@ -60,12 +61,12 @@ pub extern "C" fn max_native_bytes() -> u64 {
     }
 }
 
-/// Advisory current requested Rust allocation bytes.
+/// Advisory current requested Rust heap allocation bytes.
 ///
 /// The value is process-wide and counts requested Rust allocation sizes only. Returns zero when
 /// built without `alloc-tracking`.
 #[unsafe(no_mangle)]
-pub extern "C" fn current_native_bytes() -> u64 {
+pub extern "C" fn current_heap_bytes() -> u64 {
     #[cfg(feature = "alloc-tracking")]
     {
         GLOBAL_ALLOC.current_usage()
@@ -85,32 +86,32 @@ pub extern "C" fn current_native_bytes() -> u64 {
 ///
 /// All fields are zero when built without `alloc-tracking`.
 #[unsafe(no_mangle)]
-pub extern "C" fn reset_native_memory_stats() -> NativeMemoryStats {
+pub extern "C" fn reset_heap_memory_stats() -> HeapMemoryStats {
     #[cfg(feature = "alloc-tracking")]
     {
         GLOBAL_ALLOC.reset_stats()
     }
     #[cfg(not(feature = "alloc-tracking"))]
     {
-        NativeMemoryStats::default()
+        HeapMemoryStats::default()
     }
 }
 
-/// Returns sampled native-memory counters without resetting the measurement window.
+/// Returns sampled heap-memory counters without resetting the measurement window.
 ///
 /// Concurrent allocation or reset can still lose extrema or mix windows, so the fields do not form
 /// a coherent snapshot.
 ///
 /// All fields are zero when built without `alloc-tracking`.
 #[unsafe(no_mangle)]
-pub extern "C" fn get_native_memory_stats() -> NativeMemoryStats {
+pub extern "C" fn get_heap_memory_stats() -> HeapMemoryStats {
     #[cfg(feature = "alloc-tracking")]
     {
         GLOBAL_ALLOC.stats()
     }
     #[cfg(not(feature = "alloc-tracking"))]
     {
-        NativeMemoryStats::default()
+        HeapMemoryStats::default()
     }
 }
 
@@ -137,17 +138,17 @@ impl TrackingAlloc {
         self.current.load(Ordering::Relaxed)
     }
 
-    fn stats(&self) -> NativeMemoryStats {
+    fn stats(&self) -> HeapMemoryStats {
         let current_bytes = self.current_usage();
-        NativeMemoryStats {
+        HeapMemoryStats {
             current_bytes,
             max_bytes: self.max_usage().max(current_bytes),
         }
     }
 
-    fn reset_stats(&self) -> NativeMemoryStats {
+    fn reset_stats(&self) -> HeapMemoryStats {
         let current_bytes = self.current_usage();
-        NativeMemoryStats {
+        HeapMemoryStats {
             current_bytes,
             max_bytes: self
                 .max
@@ -224,21 +225,21 @@ mod disabled_tests {
     use rstest::rstest;
 
     use super::{
-        NativeMemoryStats, alloc_tracking_enabled, current_native_bytes, get_native_memory_stats,
-        max_native_bytes, reset_native_memory_stats,
+        HeapMemoryStats, alloc_tracking_enabled, current_heap_bytes, get_heap_memory_stats,
+        max_heap_bytes, reset_heap_memory_stats,
     };
 
     #[rstest]
     fn getters_report_disabled_tracking(#[values(false, true)] reset: bool) {
         assert!(!alloc_tracking_enabled());
-        assert_eq!(max_native_bytes(), 0);
-        assert_eq!(current_native_bytes(), 0);
+        assert_eq!(max_heap_bytes(), 0);
+        assert_eq!(current_heap_bytes(), 0);
         let stats = if reset {
-            reset_native_memory_stats()
+            reset_heap_memory_stats()
         } else {
-            get_native_memory_stats()
+            get_heap_memory_stats()
         };
-        assert_eq!(stats, NativeMemoryStats::default());
+        assert_eq!(stats, HeapMemoryStats::default());
     }
 }
 
@@ -252,18 +253,18 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{NativeMemoryStats, TrackingAlloc};
+    use super::{HeapMemoryStats, TrackingAlloc};
     #[cfg(feature = "alloc-tracking")]
     use super::{
-        alloc_tracking_enabled, current_native_bytes, get_native_memory_stats, max_native_bytes,
-        reset_native_memory_stats,
+        alloc_tracking_enabled, current_heap_bytes, get_heap_memory_stats, max_heap_bytes,
+        reset_heap_memory_stats,
     };
 
     const _: () = {
-        assert!(size_of::<NativeMemoryStats>() == 16);
-        assert!(align_of::<NativeMemoryStats>() == align_of::<u64>());
-        assert!(offset_of!(NativeMemoryStats, current_bytes) == 0);
-        assert!(offset_of!(NativeMemoryStats, max_bytes) == 8);
+        assert!(size_of::<HeapMemoryStats>() == 16);
+        assert!(align_of::<HeapMemoryStats>() == align_of::<u64>());
+        assert!(offset_of!(HeapMemoryStats, current_bytes) == 0);
+        assert!(offset_of!(HeapMemoryStats, max_bytes) == 8);
     };
 
     #[cfg(feature = "alloc-tracking")]
@@ -277,14 +278,14 @@ mod tests {
         assert!(alloc_tracking_enabled());
 
         let buf = vec![0u8; N];
-        assert!(current_native_bytes() >= N as u64);
-        assert!(max_native_bytes() >= N as u64);
+        assert!(current_heap_bytes() >= N as u64);
+        assert!(max_heap_bytes() >= N as u64);
 
         for reset in [false, true] {
             let stats = if reset {
-                reset_native_memory_stats()
+                reset_heap_memory_stats()
             } else {
-                get_native_memory_stats()
+                get_heap_memory_stats()
             };
             assert!(stats.current_bytes >= N as u64);
             assert!(stats.max_bytes >= N as u64);
@@ -311,7 +312,7 @@ mod tests {
             assert_eq!(allocator.max_usage(), 64);
             assert_eq!(
                 allocator.reset_stats(),
-                NativeMemoryStats {
+                HeapMemoryStats {
                     current_bytes: 64,
                     max_bytes: 64,
                 }
@@ -352,7 +353,7 @@ mod tests {
 
         assert_eq!(
             allocator.reset_stats(),
-            NativeMemoryStats {
+            HeapMemoryStats {
                 current_bytes: 64,
                 max_bytes: 160,
             }
@@ -361,7 +362,7 @@ mod tests {
         assert_eq!(allocator.max_usage(), 64);
         assert_eq!(
             allocator.reset_stats(),
-            NativeMemoryStats {
+            HeapMemoryStats {
                 current_bytes: 64,
                 max_bytes: 64,
             }
@@ -432,7 +433,7 @@ mod tests {
         };
         assert_eq!(
             stats,
-            NativeMemoryStats {
+            HeapMemoryStats {
                 current_bytes: current,
                 max_bytes: expected_max,
             }
@@ -513,7 +514,7 @@ mod tests {
         barrier.wait();
         assert_eq!(
             allocator.reset_stats(),
-            NativeMemoryStats {
+            HeapMemoryStats {
                 current_bytes: 256,
                 max_bytes: 256,
             }
