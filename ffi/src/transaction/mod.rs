@@ -149,7 +149,8 @@ mod tests {
     use delta_kernel_ffi::ffi_test_utils::{
         TEST_ERROR_ALLOCATORS, allocate_bytes, allocate_str, assert_extern_result_error_contains,
         assert_extern_result_error_with_message, build_snapshot, build_update_table_txn,
-        engine_handle_for_store, ok_or_panic, recover_bytes, recover_error, recover_string,
+        engine_handle_for_store, error_only_engine_handle, ok_or_panic, recover_bytes,
+        recover_error, recover_string,
     };
     use delta_kernel_ffi::tests::get_default_engine;
     use itertools::Itertools;
@@ -2119,6 +2120,38 @@ mod tests {
         let version = unsafe { version_and_free(committed) };
         assert_eq!(version, 0);
         version
+    }
+
+    #[test]
+    fn create_table_build_panic_drops_consumed_builder_and_committer() {
+        // GIVEN: owned builder and committer handles and an engine that panics when accessed.
+        let engine = error_only_engine_handle();
+        let schema = Arc::new(
+            StructType::try_new([StructField::nullable("id", DataType::INTEGER)]).unwrap(),
+        );
+        let schema_weak = Arc::downgrade(&schema);
+        let builder = create_table("memory:///", schema, "test-engine/1.0", false);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let committer: Box<dyn Committer> = Box::new(DropTrackingCommitter(Arc::clone(&drops)));
+
+        // WHEN: the caller transfers both handles to the builder export.
+        let result = unsafe {
+            create_table_txn_builder_build_with_committer(
+                Box::new(builder).into(),
+                engine.shallow_copy(),
+                committer.into(),
+            )
+        };
+
+        // THEN: the caller gets an internal error and Rust drops both transferred inputs.
+        assert_extern_result_error_contains(
+            result,
+            FFIKernelError::InternalError,
+            "error-only test engine",
+        );
+        assert!(schema_weak.upgrade().is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        unsafe { free_engine(engine) };
     }
 
     #[rstest]
