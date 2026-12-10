@@ -26,7 +26,7 @@
 //! `s.x`, `a.element` and `m.value`. This is the same meaning as in [`ColumnName`]. It is not
 //! related to a log segment.
 
-// Nothing outside this module uses it yet. Suppress unused-code warnings.
+// Only tests use some parts of the diff API.
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
