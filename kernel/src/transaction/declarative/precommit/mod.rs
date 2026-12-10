@@ -9,7 +9,7 @@
 //! [`validate_result`] returns the first failure in the transaction's selected-check order.
 
 mod checks;
-
+mod dv;
 use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
@@ -21,6 +21,7 @@ use checks::{
     FileActionUniquenessError, NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
+pub(super) use dv::{DvInput, DvUpdateCheck};
 
 use crate::expressions::{ColumnName, Expression, StructData, col, column_name, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate};
@@ -36,6 +37,8 @@ pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 /// One optional failure per check; several checks may fail in the same summary.
 #[derive(ToSchema, TryFromStructData)]
 pub(super) struct CheckResults {
+    dv_issue: Option<dv::DvIssue>,
+    pub(super) num_dv_updates: i64,
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
     partition_values: Option<PartitionValuesError>,
@@ -109,6 +112,7 @@ pub(super) fn build_plan(
     removes: &[RelationRef],
     checks: &[Box<dyn DynStagedDataCheck>],
     stats_schema: &StructType,
+    dvs: Option<DvInput<'_>>,
 ) -> KernelResult<Plan> {
     if checks.is_empty() {
         return Err(KernelError::internal_error(
@@ -116,6 +120,11 @@ pub(super) fn build_plan(
         ));
     }
     let input = build_input(adds, removes, stats_schema)?;
+    let input = if let Some(dvs) = dvs {
+        dvs.extend_input(input, adds, removes)?
+    } else {
+        input
+    };
 
     let schema = CheckResults::schema_ref();
     for check in checks {
@@ -127,6 +136,10 @@ pub(super) fn build_plan(
     let mut path_aggregates = Vec::new();
     let mut summary_fields = Vec::new();
     for field in schema.fields() {
+        if field.name() == "numDvUpdates" {
+            summary_fields.push(col!("dvMarker"));
+            continue;
+        }
         let Some(check) = checks.iter().find(|check| check.name() == field.name()) else {
             summary_fields.push(null_lit(field.data_type().clone()));
             continue;
@@ -154,6 +167,8 @@ pub(super) fn build_plan(
             )
         })?;
         input = input.aggregate_by([column_name!("path")], |mut aggregate| {
+            // A valid path has at most one replacement when duplicate checks are enabled.
+            aggregate = aggregate.first_non_null(column_name!("dvMarker"));
             for (field, _) in &row_errors {
                 aggregate = aggregate.first_non_null(ColumnName::new([field.name()]));
             }
@@ -163,12 +178,27 @@ pub(super) fn build_plan(
             aggregate
         })?;
     }
-    let input = input.project(Expression::struct_from(summary_fields), schema.clone())?;
+    let project_schema = crate::schema::SchemaStructPatchBuilder::new()
+        .replace(
+            "numDvUpdates",
+            StructField::nullable("numDvUpdates", DataType::LONG),
+        )
+        .build(schema)?;
+    let input = input.project(
+        Expression::struct_from(summary_fields),
+        Arc::new(project_schema),
+    )?;
 
-    let mut aggregate = Aggregate::ungrouped(schema.clone());
+    let mut aggregate = Aggregate::ungrouped(input.schema().clone());
     for field in schema.fields() {
         let name = field.name();
-        aggregate = aggregate.aggregate_as(Agg::first_non_null(ColumnName::new([name])), name);
+        let column = ColumnName::new([name]);
+        let agg = if name == "numDvUpdates" {
+            Agg::count(column)
+        } else {
+            Agg::first_non_null(column)
+        };
+        aggregate = aggregate.aggregate_as(agg, name);
     }
     input.aggregate(aggregate)?.build()
 }
@@ -238,6 +268,8 @@ fn build_input(
                     } else {
                         null_lit(DataType::STRING)
                     },
+                    null_lit(DataType::STRING),
+                    null_lit(DataType::LONG),
                 ])
             } else {
                 let dv_has_path = if relation.schema().contains("deletionVector") {
@@ -253,6 +285,8 @@ fn build_input(
                     remove_values.clone(),
                     dv_has_path,
                     null_lit(DataType::STRING),
+                    null_lit(DataType::STRING),
+                    null_lit(DataType::LONG),
                 ])
             };
             inputs
@@ -299,6 +333,8 @@ static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     },
     nullable "removeDvHasPath": BOOLEAN,
     nullable "clusteringProvider": STRING,
+    nullable "dvMessage": STRING,
+    nullable "dvMarker": LONG,
 };
 
 #[cfg(test)]

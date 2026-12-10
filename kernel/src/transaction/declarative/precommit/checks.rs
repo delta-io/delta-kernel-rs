@@ -181,11 +181,12 @@ impl StagedDataCheck for FileActionUniquenessCheck {
     }
 
     fn project_error(&self) -> Expression {
-        // Plain staged adds have no deletion vector. They can replace a remove with a DV.
+        // DV replacements validate their old and new identities in DvUpdateCheck.
         let same_identity = Predicate::and_from([
             col!("adds").gt(lit(0i64)),
             col!("removes").gt(lit(0i64)),
             col!("removeDvHasPath").is_null(),
+            col!("dvMarker").is_null(),
         ]);
         let failed = Predicate::or_from([
             col!("adds").gt(lit(1i64)),
@@ -487,6 +488,23 @@ impl PartitionValuesCheck {
         );
         Ok(Self { columns })
     }
+
+    pub(in crate::transaction::declarative) fn mismatch(&self, values: Expression) -> Predicate {
+        // `new` checks that the column count fits in an i32.
+        let num_columns = self.columns.len() as i32;
+        let mut mismatches = vec![
+            // `MAP_LEN` and `MAP_HAS_KEY` return NULL for a NULL map.
+            Predicate::is_null(values.clone()),
+            Predicate::ne(values.clone().map_len(), lit(num_columns)),
+        ];
+        for column in &self.columns {
+            mismatches.push(Predicate::not(Predicate::map_has_key(
+                values.clone(),
+                lit(column.as_str()),
+            )));
+        }
+        Predicate::or_from(mismatches)
+    }
 }
 
 impl StagedDataCheck for PartitionValuesCheck {
@@ -511,23 +529,9 @@ impl StagedDataCheck for PartitionValuesCheck {
     /// A map with exactly N entries that contains all N columns has no other keys, so this also
     /// rejects extra and duplicate keys.
     fn project_error(&self) -> Expression {
-        let partition_values = || col!("add.partitionValues");
-        // `new` checks that the column count fits in an i32.
-        let num_columns = self.columns.len() as i32;
-        let mut mismatches = vec![
-            // `MAP_LEN` and `MAP_HAS_KEY` return NULL for a NULL map.
-            Predicate::is_null(partition_values()),
-            Predicate::ne(partition_values().map_len(), lit(num_columns)),
-        ];
-        for column in &self.columns {
-            mismatches.push(Predicate::not(Predicate::map_has_key(
-                partition_values(),
-                lit(column.as_str()),
-            )));
-        }
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("add")),
-            Predicate::or_from(mismatches),
+            self.mismatch(col!("add.partitionValues")),
         );
         Expression::struct_with_nullability_from(
             [col!("add.path"), lit(self.columns.join(", "))],

@@ -1,5 +1,7 @@
 //! Prepares commit action relations for declarative transactions.
 
+mod dv;
+
 #[cfg(test)]
 mod tests;
 
@@ -37,10 +39,8 @@ impl<S> Transaction<S, Declarative> {
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         nonfile: &NonfileCommitActions,
+        dvs: Option<&RelationRef>,
     ) -> KernelResult<CommitBatches> {
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported("Declarative DV update actions"));
-        }
         if self.is_adaptive_metadata_enabled() {
             return Err(KernelError::unsupported(
                 "Declarative adaptive metadata actions",
@@ -58,6 +58,17 @@ impl<S> Transaction<S, Declarative> {
 
         // Convert all staged changes into action relations
         let mut action_plans = Vec::new();
+        if let Some(dvs) = dvs {
+            let pairs =
+                PlanBuilder::relation_source(dvs.clone()).filter(col!("add").is_not_null())?;
+            for name in [ADD_NAME, REMOVE_NAME] {
+                action_plans.push(project_to_actions(
+                    pairs.clone(),
+                    name,
+                    Expression::column([name]),
+                )?);
+            }
+        }
         let staged_adds = &self.staged_data_changes.add_files;
         if !staged_adds.is_empty() {
             action_plans.push(prepare_add_files(
