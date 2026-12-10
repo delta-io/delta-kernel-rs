@@ -153,8 +153,8 @@ impl BenchRegistry {
     ///
     /// Only registry entries matching a workload in `workloads` receive workload-type validation,
     /// allowing callers to validate a tag-filtered workload set. Returns an error for empty config
-    /// lists, duplicate config names, invalid workload registry keys, or read configs targeting a
-    /// non-read workload.
+    /// lists, duplicate config names, invalid workload registry keys, read configs targeting a
+    /// non-read workload, or synchronous or planning metadata configs with `parallelScan` enabled.
     pub fn validate(&self, workloads: &[Workload]) -> RegistryResult<()> {
         for (table, cases) in &self.tables {
             for (case, configs) in cases {

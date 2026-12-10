@@ -469,8 +469,6 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/cache-dat-workloads
         if: *run-fresh
-        with:
-          benchmarks: ${{ matrix.config == 'all-features' }}
       - name: Record test runner
         if: *run-fresh
         continue-on-error: true
@@ -496,6 +494,7 @@ jobs:
         if: ${{ steps.reused.outcome != 'success' && matrix.config == 'no-declarative-plans' }}
         shell: bash
         run: |
+          cargo nextest run --locked -p delta_kernel_benchmarks
           cargo nextest run --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base -E 'not test(read_table_version_hdfs) and not test(invalid_handle_code)'
           cargo test --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base --doc
       - name: Check test timing report

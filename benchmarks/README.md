@@ -8,6 +8,12 @@ The registry can also select `imperativeSync`, `declarativeSync`, or `declarativ
 through `metadataExecution`. These local-only configurations compare the imperative
 API with the eager synchronous test executor and isolate plan construction.
 
+Each runner reuses a snapshot created outside timing. After Criterion warm-up, declarative modes
+measure warm planning: for checkpoint-backed plans, checkpoint layout, leaf schema, and sidecar
+discovery metadata is cached on that snapshot. The imperative scan path resolves checkpoint schema
+and sidecar references per iteration, so the comparison includes that API-level caching difference.
+Snapshot construction and cold-start checkpoint discovery are outside these metadata timings.
+
 ## Running benchmarks
 
 Metadata plan benchmarks require the opt-in `declarative` feature. Add `--features declarative`
