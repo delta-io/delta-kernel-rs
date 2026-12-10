@@ -5,10 +5,9 @@ use delta_kernel::schema::{DataType, PrimitiveType};
 
 /// C-compatible descriptor for data types passed across FFI boundaries without a full schema.
 ///
-/// It is used by typed-null and clustering-column APIs. `Decimal` carries precision and scale;
-/// interval variants identify their family; `NonPrimitive` marks types that need a schema visitor
-/// or opaque expression for their full structure. In C, this is a tagged union and only the payload
-/// selected by the tag is active.
+/// It is used by typed-null and clustering-column APIs. `Decimal` carries precision and scale.
+/// `NonPrimitive` marks types that need a schema visitor or opaque expression for their full
+/// structure. In C, this is a tagged union and only the payload selected by the tag is active.
 ///
 /// Variant order, tag values, and payload layout are part of the C ABI. Changing them is a breaking
 /// change.

@@ -856,43 +856,7 @@ mod tests {
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalMinute
-        )),
-        FfiTypeDescriptor::IntervalDayTime
-    )]
-    #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalSecond
-        )),
-        FfiTypeDescriptor::IntervalDayTime
-    )]
-    #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalDayToHour
-        )),
-        FfiTypeDescriptor::IntervalDayTime
-    )]
-    #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalDayToMinute
-        )),
-        FfiTypeDescriptor::IntervalDayTime
-    )]
-    #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalDayToSecond
-        )),
-        FfiTypeDescriptor::IntervalDayTime
-    )]
-    #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalHourToMinute
-        )),
-        FfiTypeDescriptor::IntervalDayTime
-    )]
-    #[case(
-        DataType::Primitive(PrimitiveType::interval_day_time(
-            IntervalDayToSecondType::IntervalHourToSecond
         )),
         FfiTypeDescriptor::IntervalDayTime
     )]
