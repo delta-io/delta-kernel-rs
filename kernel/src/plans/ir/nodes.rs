@@ -1553,8 +1553,8 @@ impl JoinKeyType {
 ///
 /// Each input has at most one row per key, so the output never has more rows than either input.
 /// The plan producer guarantees this. NULL is a key value, so each side has at most one row with a
-/// NULL key. A duplicate key on either side is undefined behavior. Executors may handle it in any
-/// way, such as returning an error or emitting any one of the matching rows.
+/// NULL key. The result for a duplicate key on either side is unspecified. Executors may handle it
+/// in any way, such as returning an error or emitting any one of the matching rows.
 ///
 /// # Example
 ///
