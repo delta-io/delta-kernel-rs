@@ -1,9 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(not(feature = "native-memory"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use delta_kernel::metrics::WithMetricsReporterLayer;
+#[cfg(feature = "native-memory")]
+use delta_kernel_benchmarks::native_memory::NativeMemory;
 use delta_kernel_benchmarks::registry::BenchRegistry;
 use delta_kernel_benchmarks::runners::{
     SnapshotConstructionRunner, WorkloadRunner, benchmark_name, configured_benchmark_name,
@@ -14,6 +17,11 @@ use delta_kernel_workloads::models::{ReadOperation, Spec};
 use test_utils::CountingReporter;
 use tracing_subscriber::util::SubscriberInitExt;
 
+#[cfg(feature = "native-memory")]
+type BenchCriterion = Criterion<NativeMemory>;
+#[cfg(not(feature = "native-memory"))]
+type BenchCriterion = Criterion;
+
 // Checked-in registry mapping each benchmark to its harness configs. Lives under the crate root
 // (not the gitignored, downloaded `workloads/` dir), so it is loaded relative to
 // CARGO_MANIFEST_DIR.
@@ -21,9 +29,8 @@ const REGISTRY_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench-registry
 
 // Loads all workloads and sets up a shared runtime, then registers each as a top-level benchmark.
 // For each workload, builds a runner that encapsulates the state (table info, engine, config, etc.)
-// and execution logic. After each Criterion timing pass, runs one IO-profiling iteration and
-// prints per-call storage and log-replay counts.
-fn workload_benchmarks(c: &mut Criterion) {
+// and execution logic. Timing runs also print an IO profile after each selected benchmark.
+fn workload_benchmarks(c: &mut BenchCriterion) {
     let workloads = match load_all_workloads() {
         Ok(workloads) if !workloads.is_empty() => workloads,
         Ok(_) => panic!("No workloads found"),
@@ -87,9 +94,9 @@ fn workload_benchmarks(c: &mut Criterion) {
 
 // Registers a workload with Criterion and benchmarks its `execute()` function.
 // After timing completes, runs one IO-profiling iteration and prints per-call storage and
-// log-replay counts. The IO profile is skipped entirely when Criterion filters out the benchmark,
-// since Criterion never calls the closure for filtered benchmarks.
-fn run_benchmark(c: &mut Criterion, runner: &dyn WorkloadRunner, reporter: &CountingReporter) {
+// log-replay counts. The IO profile is skipped when Criterion filters out the benchmark.
+#[cfg(not(feature = "native-memory"))]
+fn run_benchmark(c: &mut BenchCriterion, runner: &dyn WorkloadRunner, reporter: &CountingReporter) {
     let bench_ran = AtomicBool::new(false);
     c.bench_function(runner.name(), |b| {
         bench_ran.store(true, Ordering::Relaxed);
@@ -102,5 +109,27 @@ fn run_benchmark(c: &mut Criterion, runner: &dyn WorkloadRunner, reporter: &Coun
     }
 }
 
+#[cfg(feature = "native-memory")]
+fn run_benchmark(
+    c: &mut BenchCriterion,
+    runner: &dyn WorkloadRunner,
+    _reporter: &CountingReporter,
+) {
+    c.bench_function(&format!("{}/native_peak_bytes", runner.name()), |b| {
+        b.iter_custom(|iterations| {
+            NativeMemory.measure_iterations(iterations, || {
+                runner.execute().expect("Benchmark execution failed");
+            })
+        });
+    });
+}
+
+#[cfg(not(feature = "native-memory"))]
 criterion_group!(benches, workload_benchmarks);
+#[cfg(feature = "native-memory")]
+criterion_group! {
+    name = benches;
+    config = Criterion::default().with_measurement(NativeMemory);
+    targets = workload_benchmarks
+}
 criterion_main!(benches);
