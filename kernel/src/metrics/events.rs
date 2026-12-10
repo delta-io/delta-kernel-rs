@@ -1779,6 +1779,9 @@ pub enum PublishPhaseOutcome {
 }
 
 /// Elapsed time and result of one entered publish phase, retained if a later phase fails.
+///
+/// The committer phase publishes catalog commits to the Delta log. The reference-update phase
+/// replaces staged commit paths with published paths in the returned snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishPhaseMetrics {
     /// Wall-clock time spent in this phase, including engine work and waits.
