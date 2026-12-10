@@ -97,11 +97,11 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              | Protocol instructions include its assigned rules.                 |
              +-------------------------------------------------------------------+
                                                | task message for each selected role
-        (4) AVAILABLE REVIEWER SUBAGENTS: DOCS + OTHER SELECTED RELEVANT ROLES
                                                |
              +-------------------------------------------------------------------+
+             | (4) REVIEWER SUBAGENTS                                            |
              | Architecture | Delta protocol | Error validity                    |
-             | Claude maintainer | Codex maintainer | Test coverage               |
+             | Claude maintainer | Codex maintainer | Test coverage              |
              | Docs (required)                                                   |
              +-------------------------------------------------------------------+
                                                | candidate findings (optional Rule: rule_NN) or none
