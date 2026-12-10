@@ -635,8 +635,8 @@ async fn commit_that_breaks_a_column_mapping_invariant_fails_and_names_its_versi
 ) {
     // GIVEN: a column-mapped table whose version 1 keeps the physical name of `value` but gives
     // it a new column mapping ID
-    let before = StructType::try_new([mapped_int("id", 1), mapped_int("value", 2)]).unwrap();
-    let after = StructType::try_new([mapped_int("id", 1), stored_as("value", 3, "col-2")]).unwrap();
+    let before = schema! { (mapped_int("id", 1)), (mapped_int("value", 2)) };
+    let after = schema! { (mapped_int("id", 1)), (stored_as("value", 3, "col-2")) };
     let create = [
         COLUMN_MAPPING_PROTOCOL_LINE,
         &column_mapping_metadata_line(&before),
