@@ -198,6 +198,7 @@ define_sweeps! {
 use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use counting_reporter::{
     CapturingReporter, CountingReporter, RelaxedCounter, SnapshotCompletionStatus,
@@ -1349,6 +1350,24 @@ pub fn begin_transaction_with(
 ) -> Result<Transaction> {
     configure(snapshot.update_table(operation, engine_info, data_change))
         .build(engine, Box::new(FileSystemCommitter::new()))
+}
+
+/// Returns an In-Commit Timestamp that a commit on top of `snapshot` may provide: the later of now
+/// and one millisecond after the snapshot's In-Commit Timestamp. Call it after building the
+/// transaction so the value is not earlier than the commit attempt.
+pub fn next_in_commit_timestamp(snapshot: &Snapshot, engine: &dyn Engine) -> i64 {
+    let previous = snapshot
+        .reader()
+        .get_in_commit_timestamp(engine)
+        .expect("read the In-Commit Timestamp")
+        .expect("table has In-Commit Timestamps");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is after the Unix epoch")
+        .as_millis();
+    i64::try_from(now)
+        .expect("now fits in i64")
+        .max(previous + 1)
 }
 
 /// A catalog [`Committer`] for tests: writes every commit directly to the published Delta log

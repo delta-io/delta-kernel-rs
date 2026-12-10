@@ -677,7 +677,13 @@ fn with_row_tracking_high_water_mark_impl(
     Ok(Box::new(txn.with_row_tracking_high_water_mark(high_water_mark)?).into())
 }
 
-/// Stages `file` to be committed as this transaction's root manifest.
+/// Stages `file` to be committed as this transaction's root manifest. `in_commit_timestamp_ms` is
+/// the In-Commit Timestamp, in milliseconds since the Unix epoch, that the root manifest was
+/// written for. The commit uses it unchanged, and its `checkpoint` action records it as the
+/// content root's commit timestamp. The caller must not pass a value earlier than its commit
+/// attempt; kernel does not check this. The commit fails if the value is not later than the read
+/// snapshot's In-Commit Timestamp. `commitInfo.timestamp` and set-transaction `lastUpdated` use
+/// kernel's clock.
 ///
 /// # Safety
 ///
@@ -688,12 +694,13 @@ fn with_row_tracking_high_water_mark_impl(
 pub unsafe extern "C" fn update_table_txn_with_root_manifest_file(
     txn: Handle<ExclusiveUpdateTableTransaction>,
     file: &FileMeta,
+    in_commit_timestamp_ms: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let engine = unsafe { engine.as_ref() };
     let result = catch_panic(|| {
         let txn = unsafe { txn.into_inner() };
-        with_root_manifest_file_impl(*txn, file)
+        with_root_manifest_file_impl(*txn, file, in_commit_timestamp_ms)
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -702,6 +709,7 @@ pub unsafe extern "C" fn update_table_txn_with_root_manifest_file(
 fn with_root_manifest_file_impl(
     txn: Transaction,
     file: &FileMeta,
+    in_commit_timestamp_ms: i64,
 ) -> KernelResult<Handle<ExclusiveUpdateTableTransaction>> {
     let path: &str = unsafe { TryFromStringSlice::try_from_slice(&file.path) }?;
     let location = Url::parse(path)?;
@@ -714,7 +722,7 @@ fn with_root_manifest_file_impl(
         last_modified: file.last_modified,
         size,
     };
-    Ok(Box::new(txn.with_root_manifest_file(delta_file)?).into())
+    Ok(Box::new(txn.with_root_manifest_file(delta_file, in_commit_timestamp_ms)?).into())
 }
 
 /// Add file metadata to the transaction for files that have been written. The metadata contains

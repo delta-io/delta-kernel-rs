@@ -10,7 +10,7 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
-use test_utils::{read_actions_from_commit, test_table_setup};
+use test_utils::{next_in_commit_timestamp, read_actions_from_commit, test_table_setup};
 use url::Url;
 
 #[test]
@@ -82,9 +82,13 @@ fn test_create_table_iceberg_native_v4_then_commit_root_manifest_only()
         size: 1024,
     };
     let committed = snapshot
+        .clone()
         .update_table(UpdateTableOperation::Write, "Test/1.0", true)
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .with_root_manifest_file(root_manifest.clone())?
+        .with_root_manifest_file(
+            root_manifest.clone(),
+            next_in_commit_timestamp(&snapshot, engine.as_ref()),
+        )?
         .commit(engine.as_ref())?
         .unwrap_committed();
     assert_eq!(committed.commit_version(), 1);
