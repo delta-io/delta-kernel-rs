@@ -1082,14 +1082,12 @@ impl TableConfiguration {
                         && *dep == TableFeature::ColumnMapping
                         && self.is_feature_supported(dep)
                         && !self.is_feature_enabled(dep)
-                        && let Some(mode) = self
-                            .metadata
-                            .configuration()
-                            .get(COLUMN_MAPPING_MODE)
-                            .filter(|mode| mode.as_str() != "id")
+                        && let Some(mode) = self.metadata.configuration().get(COLUMN_MAPPING_MODE)
                     {
-                        // The dependency check runs before the mode check. Read the stored value
-                        // here because property parsing omits unrecognized mode strings.
+                        // The dependency check runs before the mode check. Only a disabled or
+                        // unrecognized mode reaches this point, because any casing of `id`
+                        // enables ColumnMapping. Read the stored value here because property
+                        // parsing leaves unrecognized mode strings unset.
                         return Err(DeltaError::adaptive_metadata_mapping_mode(
                             mode,
                             Some(Box::new(KernelError::invalid_protocol(format!(
@@ -4208,6 +4206,20 @@ mod test {
         all_adaptive_metadata_deps(),
         None
     )]
+    // A raw mode in `props` overrides the lowercase value `cm_mode` stores, while `cm_mode` still
+    // picks the schema annotations.
+    #[case::mixed_case_id_mode(
+        all_adaptive_metadata_props().into_iter().chain([("delta.columnMapping.mode", "Id")]).collect(),
+        Some(ColumnMappingMode::Id),
+        all_adaptive_metadata_deps(),
+        None
+    )]
+    #[case::mixed_case_none_mode_rejected(
+        all_adaptive_metadata_props().into_iter().chain([("delta.columnMapping.mode", "None")]).collect(),
+        Some(ColumnMappingMode::None),
+        all_adaptive_metadata_deps(),
+        None
+    )]
     fn test_adaptive_metadata_feature_requirements(
         #[case] props: Vec<(&str, &str)>,
         #[case] cm_mode: Option<ColumnMappingMode>,
@@ -4230,8 +4242,8 @@ mod test {
                 .collect();
         let config = MockTableConfigurationBuilder::new()
             .with_schema(test_schema_for_column_mapping(cm_mode))
-            .with_properties(&props)
             .with_column_mapping(cm_mode)
+            .with_properties(&props)
             .with_protocol(
                 MockProtocolBuilder::new()
                     .with_reader_features(&reader_features)
@@ -4240,18 +4252,17 @@ mod test {
             )
             .build();
         let result = config.validate_feature_requirements(&TableFeature::AdaptiveMetadataPreview);
-        let stored_mode = cm_mode
-            .map(|mode| match mode {
-                ColumnMappingMode::None => "none",
-                ColumnMappingMode::Name => "name",
-                ColumnMappingMode::Id => "id",
-            })
+        let stored_mode = props
+            .iter()
+            .find_map(|(key, value)| (*key == "delta.columnMapping.mode").then_some(*value))
             .or_else(|| {
-                props
-                    .iter()
-                    .find_map(|(key, value)| (*key == "delta.columnMapping.mode").then_some(*value))
+                cm_mode.map(|mode| match mode {
+                    ColumnMappingMode::None => "none",
+                    ColumnMappingMode::Name => "name",
+                    ColumnMappingMode::Id => "id",
+                })
             });
-        if stored_mode.is_some_and(|mode| mode != "id")
+        if stored_mode.is_some_and(|mode| !mode.eq_ignore_ascii_case("id"))
             && deps.contains(&TableFeature::ColumnMapping)
         {
             let Error::Delta(error) = result.unwrap_err() else {
