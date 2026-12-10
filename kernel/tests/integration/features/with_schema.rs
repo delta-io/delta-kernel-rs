@@ -8,8 +8,8 @@ use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::schema::{
-    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
-    StructType, schema_ref,
+    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue, SchemaRef,
+    StructField, StructType, schema_ref,
 };
 use delta_kernel::snapshot::{Snapshot, SnapshotRef};
 use delta_kernel::transaction::{Transaction, UpdateTable, UpdateTableOperation};
@@ -450,6 +450,20 @@ fn rename_column(schema: &StructType, _max_id: i64) -> StructType {
     map_field(schema, "extra", |field| field.with_name("renamed"))
 }
 
+fn add_metadata_column(schema: &StructType, _max_id: i64) -> StructType {
+    with_field_appended(
+        schema,
+        StructField::create_metadata_column("row_index", MetadataColumnSpec::RowIndex),
+    )
+}
+
+fn add_timestamp_ntz_without_feature(schema: &StructType, max_id: i64) -> StructType {
+    with_field_appended(
+        schema,
+        new_field("ts", DataType::TIMESTAMP_NTZ, true, max_id + 1),
+    )
+}
+
 fn add_not_null(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(schema, new_field("c", DataType::STRING, false, max_id + 1))
 }
@@ -564,6 +578,8 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[rstest]
 #[case::drop_column(drop_column, "dropping columns is not supported")]
 #[case::rename_column(rename_column, "renaming columns is not supported")]
+#[case::add_metadata_column(add_metadata_column, "Metadata columns")]
+#[case::add_timestamp_ntz_without_feature(add_timestamp_ntz_without_feature, "timestampNtz")]
 #[case::add_not_null(add_not_null, "non-nullable")]
 #[case::add_id_not_above_max(add_id_not_above_max, "must be greater than")]
 #[case::add_reusing_physical_name(add_reusing_physical_name, "already used")]
@@ -587,6 +603,36 @@ async fn with_schema_rejects_invalid_target(
     let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
     let target = make_target(&v0.schema(), max_column_id(&v0));
     assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_rejects_a_column_name_reserved_for_change_data_feed() -> Result<()> {
+    // GIVEN: a table with Change Data Feed enabled
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(
+        &table_path,
+        engine.as_ref(),
+        "name",
+        &[("delta.enableChangeDataFeed", "true")],
+    )?;
+
+    // WHEN: the target adds a column named `_change_type`
+    let target = with_field_appended(
+        &v0.schema(),
+        new_field(
+            "_change_type",
+            DataType::STRING,
+            true,
+            max_column_id(&v0) + 1,
+        ),
+    );
+
+    // THEN: the name is rejected
+    assert_result_error_with_message(
+        build_alter(&v0, target, engine.as_ref()),
+        "reserved for Change Data Feed",
+    );
     Ok(())
 }
 
