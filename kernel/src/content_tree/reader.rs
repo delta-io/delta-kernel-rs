@@ -643,7 +643,7 @@ impl LeafReadContext {
         // Only update `self` once the whole batch succeeds, so a failed batch leaves the cursor
         // unchanged.
         let (first_row_ids, next_first_row_id) =
-            validate_and_assign_first_row_ids(entries, self.next_first_row_id, removed)?;
+            validate_and_assign_first_row_ids(entries, self.next_first_row_id)?;
 
         let augmented = append_helper_column(
             entries,
@@ -900,18 +900,21 @@ fn make_entry_converter(
 /// Validates each leaf entry and resolves its `firstRowId`, starting from `seed`. Returns the
 /// per-row values and the next unassigned row ID.
 ///
-/// An entry with a `firstRowId` keeps it. An `Added` entry without one gets the next unassigned
-/// ID, which then advances by the entry's `recordCount`. Entries in `removed` are assigned IDs
-/// the same way, and may have a null `firstRowId` whatever their status.
+/// An entry with a `firstRowId` keeps it. A live entry without one, including one the manifest
+/// deletion vector removes, gets the next unassigned ID, which then advances by the entry's
+/// `recordCount`. A non-live entry without one keeps a null `firstRowId` and does not advance it.
+/// This is Iceberg V4's [first row ID inheritance]: an assigned `firstRowId` is the manifest's
+/// `firstRowId` plus the `recordCount` of every earlier entry assigned one.
 ///
 /// # Errors
 /// See [`LeafEntryVisitor`].
+///
+/// [first row ID inheritance]: https://iceberg.apache.org/spec/#first-row-id-inheritance
 fn validate_and_assign_first_row_ids(
     entries: &dyn EngineData,
     seed: i64,
-    removed: RemovedEntries<'_>,
 ) -> KernelResult<(Vec<Scalar>, i64)> {
-    let mut visitor = LeafEntryVisitor::new(seed, removed);
+    let mut visitor = LeafEntryVisitor::new(seed);
     visitor.visit_rows_of(entries)?;
     Ok((visitor.first_row_ids, visitor.next_first_row_id))
 }
@@ -1271,28 +1274,25 @@ impl RowVisitor for ColumnFileCounter {
 /// Visitor behind [`validate_and_assign_first_row_ids`].
 ///
 /// Errors if a leaf entry is not `Data`, has an unknown status, is live and non-`Added` with a null
-/// `sequenceNumber`, or needs a `firstRowId` but has a negative `recordCount`, or if assignment
-/// overflows `i64`. An entry the manifest deletion vector does not remove also errors if it is live
-/// and non-`Added` with a null `firstRowId`.
-struct LeafEntryVisitor<'r> {
+/// `sequenceNumber`, or is live with a null `firstRowId` and a negative `recordCount`, or if
+/// assignment overflows `i64`.
+struct LeafEntryVisitor {
     /// Next unassigned `firstRowId`.
     next_first_row_id: i64,
     /// Resolved `firstRowId` per row, in entry order.
     first_row_ids: Vec<Scalar>,
-    removed: RemovedEntries<'r>,
 }
 
-impl<'r> LeafEntryVisitor<'r> {
-    fn new(next_first_row_id: i64, removed: RemovedEntries<'r>) -> Self {
+impl LeafEntryVisitor {
+    fn new(next_first_row_id: i64) -> Self {
         Self {
             next_first_row_id,
             first_row_ids: Vec::new(),
-            removed,
         }
     }
 }
 
-impl RowVisitor for LeafEntryVisitor<'_> {
+impl RowVisitor for LeafEntryVisitor {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
             (
@@ -1321,9 +1321,6 @@ impl RowVisitor for LeafEntryVisitor<'_> {
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         self.first_row_ids.reserve(row_count);
         for row in 0..row_count {
-            // `first_row_ids` holds one value per row visited so far, so its length is this row's
-            // index.
-            let removed = self.removed.contains(self.first_row_ids.len());
             // A leaf manifest holds only data file entries.
             let content_type = DataContentType::try_from_repr(getters[4].get(row, CONTENT_TYPE)?)?;
             if content_type != DataContentType::Data {
@@ -1334,23 +1331,25 @@ impl RowVisitor for LeafEntryVisitor<'_> {
                 )));
             }
             let status = TrackingStatus::try_from_repr(getters[2].get(row, TRACKING_STATUS)?)?;
-            // Only `Added` entries may inherit `sequenceNumber`. Dropped entries never become an
-            // `Add`, so they are not checked.
+            // Only `Added` entries inherit `sequenceNumber`, so a live non-`Added` entry without
+            // one is malformed even if the manifest deletion vector removes it.
+            // Non-live entries never become an `Add`, so they are not checked.
             let sequence_number: Option<i64> = getters[3].get_opt(row, SEQUENCE_NUMBER)?;
             if status.is_live() && status != TrackingStatus::Added && sequence_number.is_none() {
                 return Err(KernelError::missing_data(format!(
                     "AMT content-tree live non-Added leaf entry has a null '{SEQUENCE_NUMBER}'"
                 )));
             }
-            // Unlike the `sequenceNumber` check above, which validates the leaf entry itself, a
-            // missing `firstRowId` only matters for the `baseRowId` of the `Add` the entry becomes.
-            // A removed entry never becomes one, so it may lack a `firstRowId`.
-            let needs_first_row_id = status.is_live() && !removed;
+            // Unlike `sequenceNumber`, a null `firstRowId` is inherited by every live entry, so an
+            // `Existing` file of an upgraded table is assigned row IDs. Assignment runs before the
+            // manifest deletion vector is applied, so removing an entry never shifts the IDs of
+            // later entries.
             let assigned = match getters[1].get_opt(row, FIRST_ROW_ID)? {
                 // An already-materialized `firstRowId` is kept and does not consume row IDs.
                 Some(existing) => Scalar::Long(existing),
-                // Only `Added` entries are assigned a fresh range of `recordCount` row IDs.
-                None if status == TrackingStatus::Added => {
+                // A non-live entry never becomes an `Add`, so it is not assigned row IDs.
+                None if !status.is_live() => Scalar::Null(DataType::LONG),
+                None => {
                     let record_count: i64 = getters[0].get(row, RECORD_COUNT)?;
                     if record_count < 0 {
                         return Err(KernelError::generic(format!(
@@ -1368,13 +1367,6 @@ impl RowVisitor for LeafEntryVisitor<'_> {
                         })?;
                     Scalar::Long(assigned)
                 }
-                None if needs_first_row_id => {
-                    return Err(KernelError::missing_data(format!(
-                        "AMT content-tree live non-Added leaf entry has a null '{FIRST_ROW_ID}'"
-                    )));
-                }
-                // Entries that are not live, or are removed, never become an `Add`.
-                None => Scalar::Null(DataType::LONG),
             };
             self.first_row_ids.push(assigned);
         }
@@ -2375,10 +2367,6 @@ mod tests {
     #[case::modified_snapshot_id(
         |e: &mut ContentTreeNodeEntry| e.tracking.modified_snapshot_id = Some(3)
     )]
-    #[case::existing_null_first_row_id(|e: &mut ContentTreeNodeEntry| {
-        e.tracking.status = TrackingStatus::Existing;
-        e.tracking.sequence_number = Some(1);
-    })]
     fn read_add_actions_from_amt_does_not_validate_manifest_dv_removed_entry(
         #[case] edit_removed: fn(&mut ContentTreeNodeEntry),
     ) {
@@ -3058,6 +3046,45 @@ mod tests {
         );
     }
 
+    /// `p.parquet` takes the parent's seed 100, so `a.parquet` starts after its 7 rows. A
+    /// `p.parquet` the manifest deletion vector removes still consumes its row IDs but is not an
+    /// `Add`.
+    #[rstest]
+    fn leaf_live_entry_with_null_first_row_id_is_assigned_and_advances_next_row_id(
+        #[values(
+            TrackingStatus::Added,
+            TrackingStatus::Existing,
+            TrackingStatus::Modified
+        )]
+        status: TrackingStatus,
+        #[values(false, true)] removed: bool,
+    ) {
+        let engine = SyncEngine::new();
+        let entries = [
+            with_status(
+                leaf_entry("p.parquet", 1, 7, Some(3), Some(9), None),
+                status,
+            ),
+            leaf_entry("a.parquet", 1, 10, None, None, None),
+        ];
+        let dv = removed.then(|| MumblingBitmap::deserialize(mumbling_bitmap(&[0])).unwrap());
+        let mut ctx = LeafReadContext::new(&engine, &valid_parent(), dv, &read_ctx()).unwrap();
+        let out = filtered_to_batch(
+            ctx.convert_leaf_entries_to_add_actions(entry_batch(&engine, &entries).as_ref())
+                .unwrap(),
+        );
+        let preceding = (!removed).then(|| expected_add_row("p.parquet", 1, 100, 9));
+        let expected_rows: Vec<_> = preceding
+            .into_iter()
+            .chain([expected_add_row("a.parquet", 1, 107, 5)])
+            .collect();
+        let expected = expected_batch(&engine, &expected_rows);
+        assert_eq!(
+            out.try_into_record_batch().unwrap(),
+            expected.try_into_record_batch().unwrap()
+        );
+    }
+
     #[test]
     fn first_row_id_assignment_continues_across_batches() {
         let engine = SyncEngine::new();
@@ -3152,41 +3179,55 @@ mod tests {
     }
 
     #[rstest]
-    #[case::null_first_row_id(None, Some(9), FIRST_ROW_ID)]
-    #[case::null_sequence(Some(500), None, SEQUENCE_NUMBER)]
-    fn leaf_live_non_added_entry_with_null_inherited_field_errors(
-        #[case] first_row_id: Option<i64>,
-        #[case] sequence_number: Option<i64>,
-        #[case] expected_field: &str,
+    fn leaf_live_non_added_entry_with_null_sequence_number_errors(
         #[values(TrackingStatus::Existing, TrackingStatus::Modified)] status: TrackingStatus,
     ) {
-        // Only Added entries inherit, so a live non-Added entry with a null field is rejected.
+        // Only Added entries inherit `sequenceNumber`, so a live non-Added entry without one is
+        // rejected.
         let engine = SyncEngine::new();
         let entry = with_status(
-            leaf_entry("e.parquet", 1, 7, Some(3), sequence_number, first_row_id),
+            leaf_entry("e.parquet", 1, 7, Some(3), None, Some(500)),
             status,
         );
         let mut ctx = LeafReadContext::new(&engine, &valid_parent(), None, &read_ctx()).unwrap();
         let result =
             ctx.convert_leaf_entries_to_add_actions(entry_batch(&engine, &[entry]).as_ref());
-        assert_result_error_with_message(result, expected_field);
+        assert_result_error_with_message(result, SEQUENCE_NUMBER);
     }
 
     #[rstest]
     #[case::negative(-1, "negative")]
     #[case::overflow(i64::MAX, "overflow")]
-    fn leaf_added_entry_bad_record_count_errors(
+    fn leaf_null_first_row_id_entry_bad_record_count_errors_only_when_live(
         #[case] record_count: i64,
         #[case] expected_message: &str,
+        #[values(
+            TrackingStatus::Added,
+            TrackingStatus::Existing,
+            TrackingStatus::Modified,
+            TrackingStatus::Deleted,
+            TrackingStatus::Replaced
+        )]
+        status: TrackingStatus,
+        #[values(false, true)] removed: bool,
     ) {
-        // An Added entry needing firstRowId assignment rejects a negative recordCount and a row-ID
-        // overflow (seed 100 + i64::MAX).
+        // A live entry with a null firstRowId is assigned row IDs even when the manifest deletion
+        // vector removes it, so it rejects a negative recordCount and a row-ID overflow (seed 100 +
+        // i64::MAX). A non-live entry is not assigned any, so its recordCount is not used.
         let engine = SyncEngine::new();
-        let entry = leaf_entry("a.parquet", 1, record_count, None, None, None);
-        let mut ctx = LeafReadContext::new(&engine, &valid_parent(), None, &read_ctx()).unwrap();
+        let entry = with_status(
+            leaf_entry("a.parquet", 1, record_count, Some(3), Some(9), None),
+            status,
+        );
+        let dv = removed.then(|| MumblingBitmap::deserialize(mumbling_bitmap(&[0])).unwrap());
+        let mut ctx = LeafReadContext::new(&engine, &valid_parent(), dv, &read_ctx()).unwrap();
         let result =
             ctx.convert_leaf_entries_to_add_actions(entry_batch(&engine, &[entry]).as_ref());
-        assert_result_error_with_message(result, expected_message);
+        if status.is_live() {
+            assert_result_error_with_message(result, expected_message);
+        } else {
+            assert_eq!(filtered_to_batch(result.unwrap()).len(), 0);
+        }
     }
 
     #[rstest]
