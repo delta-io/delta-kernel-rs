@@ -1,0 +1,130 @@
+name: sccache experiment
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/sccache-experiment.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  SCCACHE_CACHE_SIZE: 1G
+
+jobs:
+  cold:
+    name: Cold / ${{ matrix.cache }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy: &cache-strategy
+      fail-fast: false
+      matrix:
+        cache: [rust-cache, sccache]
+    steps: &compile-steps
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
+        with:
+          cache: false
+          toolchain: stable
+      - uses: taiki-e/install-action@98ec31d284eb962f41c14065e9391a955aa810cf # nextest
+        with:
+          tool: cargo-nextest@0.9.132
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: rust-cache
+        with:
+          prefix-key: sccache-experiment-${{ github.run_id }}-${{ github.run_attempt }}
+          shared-key: ${{ matrix.cache }}
+          cache-bin: false
+          cache-targets: ${{ matrix.cache == 'rust-cache' }}
+          cache-directories: >-
+            ${{ matrix.cache == 'sccache' && format('{0}/sccache-experiment', runner.temp) || '' }}
+          save-if: ${{ github.job == 'cold' }}
+      - name: Verify the warm cache was restored
+        if: github.job == 'warm' && steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          echo '::error::The cold job did not seed an exact cache match. Rerun all jobs.'
+          exit 1
+      - uses: ./.github/actions/cache-dat-workloads
+      - name: Record runner and toolchain
+        run: bash .github/scripts/runner-info.sh
+      - name: Set up sccache and enable its job summary
+        if: matrix.cache == 'sccache'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0
+      - name: Compile workspace tests
+        env:
+          RUSTC_WRAPPER: ${{ matrix.cache == 'sccache' && 'sccache' || '' }}
+          SCCACHE_DIR: ${{ runner.temp }}/sccache-experiment
+        run: cargo nextest run --locked --workspace --all-features --no-run
+
+  warm:
+    name: Warm / ${{ matrix.cache }}
+    needs: cold
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy: *cache-strategy
+    steps: *compile-steps
+
+  report:
+    name: Compare cache strategies
+    needs: [cold, warm]
+    if: ${{ !cancelled() }}
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write timing summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          jobs_file="$RUNNER_TEMP/sccache-experiment-jobs.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" > "$jobs_file"
+          python3 - "$jobs_file" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          import sys
+          from datetime import datetime
+
+          def seconds(record):
+              start, end = record.get("started_at"), record.get("completed_at")
+              if not (start and end) or record.get("conclusion") == "skipped":
+                  return "—"
+              start_time = datetime.fromisoformat(start.replace("Z", "+00:00"))
+              end_time = datetime.fromisoformat(end.replace("Z", "+00:00"))
+              return f"{(end_time - start_time).total_seconds():.1f}"
+
+          with open(sys.argv[1]) as jobs_file:
+              jobs = json.load(jobs_file)["jobs"]
+
+          print("## Rust compiler cache experiment\n")
+          print(f"Commit: `{os.environ['GITHUB_SHA']}`\n")
+          print("| Job | Result | Compile (s) | Total (s) |")
+          print("| --- | --- | ---: | ---: |")
+          for job in sorted(jobs, key=lambda entry: entry["name"]):
+              if not job["name"].startswith(("Cold / ", "Warm / ")):
+                  continue
+              compile_step = next(
+                  (step for step in job["steps"] if step["name"] == "Compile workspace tests"),
+                  {},
+              )
+              print(
+                  f"| [{job['name']}]({job['html_url']}) | {job['conclusion']} | "
+                  f"{seconds(compile_step)} | {seconds(job)} |"
+              )
+
+          print("\nBoth strategies cache Cargo downloads. The baseline caches dependency build "
+                "outputs; the trial caches up to 1 GiB of compiler results instead.")
+          print("Total includes tool setup, cache restore/save, and compilation, but not queue "
+                "time. Tests are compiled, not run. See each sccache job summary for cache stats.")
+          PY
