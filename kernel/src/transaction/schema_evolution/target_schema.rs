@@ -28,7 +28,8 @@ use crate::utils::require;
 use crate::{KernelError, KernelResult, Result};
 
 /// Column annotations that Delta manages. A field that stays can omit them or repeat the
-/// current values. The ID and physical name are not here, because the diff handles them.
+/// current values. On a widened field, `delta.typeChanges` can also have the new entries at the
+/// end. The ID and physical name are not here, because the diff handles them.
 const PROTECTED_ANNOTATIONS: &[ColumnMetadataKey] = &[
     ColumnMetadataKey::ColumnMappingNestedIds,
     ColumnMetadataKey::ParquetFieldId,
@@ -1182,7 +1183,10 @@ mod tests {
         let result = append_type_changes(Some(&current), &[json!({"fromType": "integer"})]);
 
         // THEN Kernel rejects the annotation
-        assert!(matches!(result, Err(KernelError::Schema(m)) if m.contains("not an array")));
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains("not an array"))
+        );
     }
 
     #[rstest]
