@@ -168,9 +168,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// identity, invariants, nested IDs, or `delta.typeChanges`. Kernel raises
     /// `delta.columnMapping.maxColumnId` to cover the new IDs.
     ///
-    /// On `icebergCompatV2`, `icebergCompatV3`, and `icebergNativeV4` tables, a new array or map
-    /// field also needs nested IDs in `delta.columnMapping.nested.ids`. Kernel gives them to a
-    /// field without annotations. The Iceberg compatibility checks for writes also apply.
+    /// On `icebergCompatV2`, `icebergCompatV3`, and `icebergNativeV4-preview` tables, a new array
+    /// or map field also needs nested IDs in `delta.columnMapping.nested.ids`. Kernel gives them to
+    /// a field without annotations. The Iceberg compatibility checks for writes also apply.
     ///
     /// Kernel accepts these changes:
     /// - Add nullable columns.
@@ -183,8 +183,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///   `long`, `float` -> `double`, `date` -> `timestamp_ntz` (the table must support
     ///   `timestampNtz`), and decimal changes that do not decrease the scale or the integer digits.
     ///   Not for partition columns or on tables with CHECK constraints. If the table supports
-    ///   `icebergCompatV1` or `icebergCompatV2`, Iceberg V2 must also allow the widening. Kernel
-    ///   records each widening in `delta.typeChanges`.
+    ///   `icebergCompatV1`, `icebergCompatV2`, or `icebergCompatV3`, Iceberg must also allow the
+    ///   widening. Kernel records each widening in `delta.typeChanges`.
     /// - Remove `CURRENT_DEFAULT` values, change comments and other metadata that Delta does not
     ///   manage, and reorder fields. Kernel rejects new or changed default values, because tables
     ///   with `allowColumnDefaults` do not support schema changes yet.

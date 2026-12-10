@@ -54,6 +54,7 @@ const PROTECTED_ANNOTATIONS: &[ColumnMetadataKey] = &[
 
 /// Column annotations that an added field cannot have.
 const REJECTED_ON_ADD: &[ColumnMetadataKey] = &[
+    ColumnMetadataKey::ParquetFieldNestedIds,
     ColumnMetadataKey::GenerationExpression,
     ColumnMetadataKey::CurrentDefault,
     ColumnMetadataKey::IdentityStart,
@@ -73,12 +74,6 @@ const EXISTS_DEFAULT: &str = "EXISTS_DEFAULT";
 /// The Spark annotation for `char` and `varchar` types. A change to it changes the column type
 /// for Spark, so Kernel protects it on a field that stays.
 const CHAR_VARCHAR_TYPE_STRING: &str = "__CHAR_VARCHAR_TYPE_STRING";
-
-/// The column annotations that hold nested IDs for array elements, map keys, and map values.
-const NESTED_ID_ANNOTATIONS: &[ColumnMetadataKey] = &[
-    ColumnMetadataKey::ColumnMappingNestedIds,
-    ColumnMetadataKey::ParquetFieldNestedIds,
-];
 
 /// Changes the schema of `table_config` to `target` and returns the new table configuration.
 /// `physical_clustering_columns` are the physical paths of the clustering columns, if the table
@@ -419,6 +414,8 @@ fn validate_added_field_annotations(
         .into_iter()
         .chain(nested_ids(field)?)
     {
+        validate_column_mapping_id(id)
+            .map_err(|e| KernelError::schema(format!("Cannot add column {column}: {e}")))?;
         require!(
             id > context.current_max_column_id,
             KernelError::schema(format!(
@@ -434,20 +431,27 @@ fn validate_added_field_annotations(
             ))
         );
     }
+    // `ColumnMappingAssigner` makes sure that the field has a physical name.
+    let physical = field.physical_name(context.column_mapping_mode);
     if context.requires_nested_ids {
-        let expected = nested_id_slot_count(field.data_type());
-        let found = nested_id_entries(field, &ColumnMetadataKey::ColumnMappingNestedIds)?.len();
+        let mut expected = Vec::new();
+        nested_id_paths(physical, field.data_type(), &mut expected);
+        let found = match field.get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds) {
+            Some(MetadataValue::Other(serde_json::Value::Object(entries))) => {
+                entries.keys().cloned().collect()
+            }
+            _ => HashSet::new(),
+        };
         require!(
-            found == expected,
+            found == expected.iter().cloned().collect::<HashSet<_>>(),
             KernelError::schema(format!(
-                "Cannot add column {column}: the table requires nested IDs in `{}`. \
-                 Expected {expected} entries, found {found}",
-                ColumnMetadataKey::ColumnMappingNestedIds.as_ref()
+                "Cannot add column {column}: the table requires `{}` with the keys \
+                 [{}]",
+                ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
+                expected.join(", ")
             ))
         );
     }
-    // `ColumnMappingAssigner` makes sure that the field has a physical name.
-    let physical = field.physical_name(context.column_mapping_mode);
     require!(
         !context.current_physical_names.contains(physical),
         KernelError::schema(format!(
@@ -871,25 +875,29 @@ fn requires_nested_ids(table_config: &TableConfiguration) -> bool {
     .any(|feature| table_config.is_feature_enabled(feature))
 }
 
-/// Returns the number of nested IDs that a field of type `data_type` needs: one for each array
-/// element, map key, and map value, down to the next struct.
-fn nested_id_slot_count(data_type: &DataType) -> usize {
+/// Adds the nested-ID key of each array element, map key, and map value in `data_type` to `out`,
+/// down to the next struct. `prefix` is the physical name of the field.
+fn nested_id_paths(prefix: &str, data_type: &DataType, out: &mut Vec<String>) {
     match data_type {
-        DataType::Array(array) => 1 + nested_id_slot_count(array.element_type()),
-        DataType::Map(map) => {
-            2 + nested_id_slot_count(map.key_type()) + nested_id_slot_count(map.value_type())
+        DataType::Array(array) => {
+            let path = format!("{prefix}.element");
+            nested_id_paths(&path, array.element_type(), out);
+            out.push(path);
         }
-        _ => 0,
+        DataType::Map(map) => {
+            for (slot, slot_type) in [("key", map.key_type()), ("value", map.value_type())] {
+                let path = format!("{prefix}.{slot}");
+                nested_id_paths(&path, slot_type, out);
+                out.push(path);
+            }
+        }
+        _ => {}
     }
 }
 
-/// Returns the nested IDs of `field`, from all nested-ID annotations.
+/// Returns the IDs in `delta.columnMapping.nested.ids` on `field`.
 fn nested_ids(field: &StructField) -> KernelResult<Vec<i64>> {
-    let mut ids = Vec::new();
-    for key in NESTED_ID_ANNOTATIONS {
-        ids.extend(nested_id_entries(field, key)?);
-    }
-    Ok(ids)
+    nested_id_entries(field, &ColumnMetadataKey::ColumnMappingNestedIds)
 }
 
 /// Returns the IDs in the nested-ID annotation `key` of `field`. Returns no IDs if `field` does

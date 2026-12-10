@@ -966,6 +966,7 @@ fn nested_id_entries(field: &StructField) -> Vec<i64> {
 /// Adds an array column and a map column without annotations. Kernel must give them IDs and
 /// nested IDs.
 async fn assert_bare_containers_get_nested_ids(feature_property: &str) -> Result<()> {
+    // GIVEN: a table with `feature_property`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(
         &table_path,
@@ -974,6 +975,8 @@ async fn assert_bare_containers_get_nested_ids(feature_property: &str) -> Result
         &[(feature_property, "true")],
     )?;
     let old_max = max_column_id(&v0);
+
+    // WHEN: an array and a map column without annotations are added
     let target = [
         StructField::nullable("arr", ArrayType::new(DataType::INTEGER, true)),
         StructField::nullable(
@@ -991,6 +994,9 @@ async fn assert_bare_containers_get_nested_ids(feature_property: &str) -> Result
     });
 
     let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: each container gets unique nested IDs above the old maximum, and `maxColumnId` covers
+    // them
     let schema = v1.schema();
     let mut new_ids = Vec::new();
     for (name, expected_nested) in [("arr", 1), ("m", 3)] {
@@ -1042,9 +1048,11 @@ async fn with_schema_does_not_add_nested_ids_without_iceberg_compat() -> Result<
 
 #[rstest]
 #[tokio::test]
-async fn with_schema_rejects_supplied_container_without_nested_ids_on_iceberg_compat_tables(
+async fn with_schema_rejects_missing_or_wrong_nested_ids_on_iceberg_compat_tables(
     #[values("delta.enableIcebergCompatV2", "delta.enableIcebergCompatV3")] feature_property: &str,
+    #[values(None, Some("wrong.element"))] nested_id_key: Option<&str>,
 ) -> Result<()> {
+    // GIVEN: an Iceberg compatibility table
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(
         &table_path,
@@ -1052,16 +1060,22 @@ async fn with_schema_rejects_supplied_container_without_nested_ids_on_iceberg_co
         "id",
         &[(feature_property, "true")],
     )?;
-    let field = new_field(
-        "arr",
-        ArrayType::new(DataType::INTEGER, true),
-        true,
-        max_column_id(&v0) + 1,
-    );
+
+    // WHEN: an added array column has no nested IDs, or a nested ID with the wrong key
+    let id = max_column_id(&v0) + 1;
+    let mut field = new_field("arr", ArrayType::new(DataType::INTEGER, true), true, id);
+    if let Some(key) = nested_id_key {
+        field = field.add_metadata([(
+            ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
+            MetadataValue::Other(json!({ key: id + 1 })),
+        )]);
+    }
     let target = with_field_appended(&v0.schema(), field);
+
+    // THEN: the target is rejected
     assert_result_error_with_message(
         build_alter(&v0, target, engine.as_ref()),
-        "Expected 1 entries, found 0",
+        "with the keys [col-new-",
     );
     Ok(())
 }
@@ -1090,8 +1104,9 @@ async fn with_schema_applies_iceberg_compat_type_widening_rules(
     #[case] to: DataType,
     #[case] error_contains: Option<&str>,
 ) -> Result<()> {
+    // GIVEN: an Iceberg compatibility table with type widening. The `created_at` column makes the
+    // table support `timestamp_ntz`.
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    // The `created_at` column makes the table support `timestamp_ntz`.
     let schema = Arc::new(StructType::try_new([
         StructField::nullable("c", from),
         StructField::nullable("created_at", DataType::TIMESTAMP_NTZ),
@@ -1105,8 +1120,12 @@ async fn with_schema_applies_iceberg_compat_type_widening_rules(
             ("delta.enableTypeWidening", "true"),
         ],
     )?;
+
+    // WHEN: `c` changes from `from` to `to`
     let target = map_field(&v0.schema(), "c", |field| with_data_type(field, to.clone()));
     let result = build_alter(&v0, target, engine.as_ref());
+
+    // THEN: the change succeeds, or fails with `error_contains`
     match error_contains {
         None => {
             result?;
@@ -1243,6 +1262,27 @@ fn add_nested_id_not_above_max(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(schema, array_field_with_nested_id(max_id + 1, max_id))
 }
 
+fn add_nested_id_above_32_bits(schema: &StructType, max_id: i64) -> StructType {
+    with_field_appended(
+        schema,
+        array_field_with_nested_id(max_id + 1, i64::from(i32::MAX) + 1),
+    )
+}
+
+fn add_legacy_nested_ids(schema: &StructType, max_id: i64) -> StructType {
+    let field = new_field(
+        "arr",
+        ArrayType::new(DataType::INTEGER, true),
+        true,
+        max_id + 1,
+    )
+    .add_metadata([(
+        ColumnMetadataKey::ParquetFieldNestedIds.as_ref(),
+        MetadataValue::Other(json!({ format!("col-new-{}.element", max_id + 1): max_id + 2 })),
+    )]);
+    with_field_appended(schema, field)
+}
+
 fn add_nested_id_equal_to_field_id(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(schema, array_field_with_nested_id(max_id + 1, max_id + 1))
 }
@@ -1352,6 +1392,8 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 )]
 #[case::add_nested_id_not_above_max(add_nested_id_not_above_max, "must be greater than")]
 #[case::add_nested_id_equal_to_field_id(add_nested_id_equal_to_field_id, "used more than once")]
+#[case::add_nested_id_above_32_bits(add_nested_id_above_32_bits, "32-bit")]
+#[case::add_legacy_nested_ids(add_legacy_nested_ids, "parquet.field.nested.ids")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
 #[case::change_string_to_int(change_string_to_int, "does not allow this type change")]
 #[case::widen_without_feature(widen_without_feature, "typeWidening")]
