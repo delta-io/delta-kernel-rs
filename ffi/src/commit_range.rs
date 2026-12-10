@@ -88,9 +88,11 @@ pub unsafe extern "C" fn commit_range_builder_for(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveCommitRangeBuilder>> {
     let engine_ref = unsafe { engine.as_ref() };
-    let engine_arc = unsafe { engine.clone_as_arc() };
-    let url = unsafe { unwrap_and_parse_path_as_url(path) };
-    let result = url.map(|url| make_commit_range_builder(url, start_version, engine_arc));
+    let result = catch_panic(|| {
+        let engine_arc = unsafe { engine.clone_as_arc() };
+        let url = unsafe { unwrap_and_parse_path_as_url(path) };
+        url.map(|url| make_commit_range_builder(url, start_version, engine_arc))
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 
@@ -129,12 +131,14 @@ pub unsafe extern "C" fn commit_range_builder_with_log_tail(
     log_tail: LogPathArray,
     max_catalog_version: Version,
 ) -> ExternResult<Handle<ExclusiveCommitRangeBuilder>> {
-    let mut builder = unsafe { builder.into_inner() };
-    let engine = builder.engine.clone();
-    let result = unsafe { log_tail.log_paths() }.map(|paths| {
-        builder.log_tail = paths;
-        builder.max_catalog_version = Some(max_catalog_version);
-        builder.into()
+    let engine = unsafe { builder.as_ref() }.engine.clone();
+    let result = catch_panic(|| {
+        let mut builder = unsafe { builder.into_inner() };
+        unsafe { log_tail.log_paths() }.map(|paths| {
+            builder.log_tail = paths;
+            builder.max_catalog_version = Some(max_catalog_version);
+            builder.into()
+        })
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
@@ -402,9 +406,11 @@ pub unsafe extern "C" fn commit_action_get_actions(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveFileReadResultIterator>> {
     let engine_ref = unsafe { engine.as_ref() };
-    let commit_action = unsafe { commit_action.as_ref() };
-    let engine_arc = unsafe { engine.clone_as_arc() };
-    let result = commit_action_get_actions_impl(commit_action, engine_arc);
+    let result = catch_panic(|| {
+        let commit_action = unsafe { commit_action.as_ref() };
+        let engine_arc = unsafe { engine.clone_as_arc() };
+        commit_action_get_actions_impl(commit_action, engine_arc)
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 
@@ -468,10 +474,12 @@ pub unsafe extern "C" fn commit_range_commits(
     actions_len: usize,
 ) -> ExternResult<Handle<SharedCommitActionsIterator>> {
     let engine_ref = unsafe { engine.as_ref() };
-    let commit_range = unsafe { commit_range.as_ref() };
-    let engine_arc = unsafe { engine.clone_as_arc() };
-    let actions = unsafe { parse_actions(actions, actions_len) };
-    let result = commit_range_commits_impl(commit_range, engine_arc, None, actions);
+    let result = catch_panic(|| {
+        let commit_range = unsafe { commit_range.as_ref() };
+        let engine_arc = unsafe { engine.clone_as_arc() };
+        let actions = unsafe { parse_actions(actions, actions_len) };
+        commit_range_commits_impl(commit_range, engine_arc, None, actions)
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 
@@ -499,11 +507,13 @@ pub unsafe extern "C" fn commit_range_commits_with_snapshot(
     actions_len: usize,
 ) -> ExternResult<Handle<SharedCommitActionsIterator>> {
     let engine_ref = unsafe { engine.as_ref() };
-    let commit_range = unsafe { commit_range.as_ref() };
-    let engine_arc = unsafe { engine.clone_as_arc() };
-    let start_snapshot = unsafe { start_snapshot.clone_as_arc() };
-    let actions = unsafe { parse_actions(actions, actions_len) };
-    let result = commit_range_commits_impl(commit_range, engine_arc, Some(start_snapshot), actions);
+    let result = catch_panic(|| {
+        let commit_range = unsafe { commit_range.as_ref() };
+        let engine_arc = unsafe { engine.clone_as_arc() };
+        let start_snapshot = unsafe { start_snapshot.clone_as_arc() };
+        let actions = unsafe { parse_actions(actions, actions_len) };
+        commit_range_commits_impl(commit_range, engine_arc, Some(start_snapshot), actions)
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 
@@ -527,6 +537,9 @@ fn commit_range_commits_impl(
 /// [`SharedCommitAction`] must free via [`free_commit_action`]. Per-commit protocol validation
 /// runs here, so a malformed commit surfaces as an error from this call.
 ///
+/// A panic while advancing the iterator makes it unusable. Free it with
+/// [`free_commit_actions_iter`] rather than retrying.
+///
 /// # Safety
 ///
 /// The iterator must be valid (returned by [`commit_range_commits`]) and not yet freed by
@@ -541,7 +554,8 @@ pub unsafe extern "C" fn commit_range_commits_next(
     ),
 ) -> ExternResult<bool> {
     let data = unsafe { data.as_ref() };
-    let result = commit_range_commits_next_impl(data, engine_context, engine_visitor);
+    let result =
+        catch_panic(|| commit_range_commits_next_impl(data, engine_context, engine_visitor));
     unsafe { result.into_extern_result(&data.engine.as_ref()) }
 }
 
@@ -1383,6 +1397,44 @@ mod tests {
         );
         assert_eq!(Arc::strong_count(&engine_ref), initial_refs);
         unsafe { free_engine(engine) }
+    }
+
+    #[test]
+    fn commit_actions_next_reports_panic_and_poisons_iterator() {
+        // GIVEN: an iterator that panics before yielding a commit action.
+        let engine = unsafe { error_only_engine_handle().into_inner() };
+        let actions = std::iter::from_fn(|| panic!("commit action iterator panicked"));
+        let iter: Handle<SharedCommitActionsIterator> = Arc::new(FfiCommitActionsIterator {
+            data: Mutex::new(Box::new(actions)),
+            engine,
+        })
+        .into();
+        let mut versions = Vec::<u64>::new();
+        let ctx = Some(NonNull::from_mut(&mut versions).cast());
+        let next = || unsafe {
+            commit_range_commits_next(
+                iter.shallow_copy(),
+                ctx,
+                collect_versions_and_assert_timestamp,
+            )
+        };
+
+        // WHEN: the caller advances the iterator across the FFI boundary.
+        let result = next();
+
+        // THEN: it receives the panic error and can release the iterator without resuming it.
+        assert_extern_result_error_contains(
+            result,
+            FFIKernelError::InternalError,
+            "commit action iterator panicked",
+        );
+        assert_extern_result_error_contains(
+            next(),
+            FFIKernelError::GenericError,
+            "poisoned commit-actions iterator mutex",
+        );
+        assert!(versions.is_empty());
+        unsafe { free_commit_actions_iter(iter) };
     }
 
     #[test]

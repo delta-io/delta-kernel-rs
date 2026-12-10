@@ -18,6 +18,7 @@ use delta_kernel::transaction::Transaction;
 
 use crate::error::{ExternResult, IntoExternResult};
 use crate::handle::Handle;
+use crate::panic::catch_panic;
 use crate::transaction::ExclusiveUpdateTableTransaction;
 use crate::{KernelStringSlice, NullableCvoid, SharedExternEngine, kernel_string_slice};
 
@@ -75,8 +76,10 @@ pub unsafe extern "C" fn update_table_txn_visit_top_level_column_defaults(
     visitor: ColumnDefaultVisitor,
 ) -> ExternResult<usize> {
     let engine = unsafe { engine.as_ref() };
-    let txn = unsafe { txn.as_ref() };
-    let result = visit_top_level_column_defaults_impl(txn, engine_context, visitor);
+    let result = catch_panic(|| {
+        let txn = unsafe { txn.as_ref() };
+        visit_top_level_column_defaults_impl(txn, engine_context, visitor)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
