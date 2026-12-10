@@ -2,8 +2,7 @@
 # /merge command: lets a trusted PR author add their own approved PR to the merge queue.
 #
 # Comment exactly `/merge` on your PR. The workflow adds the PR to the `main` merge queue when:
-#   - the commenter is the PR author and a repository collaborator, organization member, or owner
-#     (the comment's `author_association`, set by GitHub);
+#   - the commenter is the PR author and has the triage role or higher on this repository;
 #   - the PR is open, not a draft, targets the default branch, and is not already queued;
 #   - the PR's review decision is APPROVED.
 # Branch protection still applies on top of these checks: required approvals, required status
@@ -11,8 +10,8 @@
 # replies with the reason.
 #
 # Required setup (Settings -> Secrets and variables -> Actions):
-#   vars.MERGE_BOT_APP_ID      Client ID of a GitHub App installed on this repository with
-#                              Contents: write and Pull requests: write.
+#   vars.MERGE_BOT_CLIENT_ID   Client ID (not the numeric App ID) of a GitHub App installed on
+#                              this repository with Contents: write and Pull requests: write.
 #   secrets.MERGE_BOT_APP_KEY  That App's private key.
 # Do NOT add the App to any branch protection or ruleset bypass list: the protection rules must
 # keep applying to its merges.
@@ -28,6 +27,9 @@
 #     token, scoped to the two permissions it needs.
 #   - Enqueueing passes the checked head SHA as `expectedHeadOid`, so a push that races the checks
 #     makes the enqueue fail instead of queueing commits the checks did not see.
+#   - The role comes from the collaborator permission API, like the check in ai-review.yml, but
+#     this workflow reads `role_name`: the legacy `permission` field reports triage as `read`, and
+#     triage collaborators are the users this command is for. Org membership alone does not count.
 #   - Comment fields reach shell only through `env:` (see ../CLAUDE.md, "Action safety").
 # =============================================================================
 name: Merge command
@@ -42,10 +44,11 @@ permissions: {}
 jobs:
   merge:
     name: Handle /merge
-    # Cheap pre-filter; the command step below requires the whole comment to be `/merge`.
+    # Cheap pre-filter; the command step below requires the whole comment to be `/merge`, so a
+    # comment that only mentions it exits quietly.
     if: >-
       github.event.issue.pull_request != null &&
-      startsWith(github.event.comment.body, '/merge') &&
+      contains(github.event.comment.body, '/merge') &&
       !endsWith(github.actor, '[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -54,6 +57,8 @@ jobs:
       group: merge-command-${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
+      # Read the commenter's repository role.
+      contents: read
       # Read the PR and its reviews, react to the comment, and reply on the PR.
       pull-requests: write
     steps:
@@ -69,7 +74,7 @@ jobs:
           if [[ "$trimmed" =~ ^[[:space:]]*/merge[[:space:]]*$ ]]; then
             echo "is_command=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Comment starts with '/merge' but is not exactly the command; skipping."
+            echo "::notice::Comment mentions '/merge' but is not the command; skipping."
             echo "is_command=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -88,8 +93,8 @@ jobs:
         id: check
         if: steps.command.outputs.is_command == 'true'
         env:
-          APP_ID: ${{ vars.MERGE_BOT_APP_ID }}
-          AUTHOR_ASSOCIATION: ${{ github.event.comment.author_association }}
+          CLIENT_ID: ${{ vars.MERGE_BOT_CLIENT_ID }}
+          COMMENTER: ${{ github.event.comment.user.login }}
           COMMENTER_ID: ${{ github.event.comment.user.id }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
@@ -110,13 +115,23 @@ jobs:
           [[ "$COMMENTER_ID" =~ ^[1-9][0-9]*$ ]] \
             || { echo "::error::Invalid commenter ID: $COMMENTER_ID" >&2; exit 1; }
 
-          case "$AUTHOR_ASSOCIATION" in
-            OWNER|MEMBER|COLLABORATOR) ;;
-            *) reject "only repository collaborators and organization members can use /merge." ;;
+          [[ "$COMMENTER" =~ ^[A-Za-z0-9_-]+$ ]] \
+            || { echo "::error::Invalid commenter login: $COMMENTER" >&2; exit 1; }
+
+          # On an API error gh prints the error body to stdout, so treat a failed lookup as an
+          # unconfirmed role instead of parsing its output.
+          role_denied="only users with the triage role or higher on this repository can use /merge."
+          if ! role="$(gh api "repos/${REPO}/collaborators/${COMMENTER}/permission" \
+                --jq '.role_name' 2>/dev/null)"; then
+            reject "$role_denied"
+          fi
+          case "$role" in
+            admin|maintain|write|triage) ;;
+            *) reject "$role_denied" ;;
           esac
 
-          if [[ -z "$APP_ID" ]]; then
-            reject "the merge bot is not configured for this repository (MERGE_BOT_APP_ID is unset)."
+          if [[ -z "$CLIENT_ID" ]]; then
+            reject "the merge bot is not set up for this repository (MERGE_BOT_CLIENT_ID is unset)."
           fi
 
           pr_json="$(gh api graphql \
@@ -169,7 +184,7 @@ jobs:
         if: steps.check.outputs.ready == 'true'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
         with:
-          client-id: ${{ vars.MERGE_BOT_APP_ID }}
+          client-id: ${{ vars.MERGE_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MERGE_BOT_APP_KEY }}
           permission-contents: write
           permission-pull-requests: write
