@@ -226,7 +226,9 @@ pub type RelationId = String;
 /// [`PlanExecutor`](crate::plans::PlanExecutor). See [`Operator::RelationSource`].
 ///
 /// Kernel holds only the [`RelationId`] and the output schema. The connector is responsible for
-/// ensuring that a retained relation stays valid for as long as a consuming API may need it. See
+/// ensuring that a retained relation stays valid for as long as a consuming API may need it.
+/// If a plan reads a handle that the executor cannot resolve to the original retained relation,
+/// the executor should return an error. See
 /// [`PlanExecutor::execute_and_retain`](crate::plans::PlanExecutor::execute_and_retain).
 #[derive(Debug, Clone)]
 pub struct RelationRef {

@@ -44,10 +44,13 @@ pub struct Imperative {
 
 /// Transaction mode that stages data-file changes as [relation handles](RelationRef).
 ///
-/// A transaction can create additional relation handles while preparing a commit. The connector's
-/// executor must keep both staged and internally created relations available for as long as the
-/// transaction is in use. The connector is also responsible for cleaning up these relations after
-/// the transaction is complete.
+/// The executor must implement
+/// [`PlanExecutor::execute_and_retain`](crate::plans::PlanExecutor::execute_and_retain) because
+/// commit preparation retains intermediate relations.
+///
+/// The connector's executor must keep both staged and internally created relations available for
+/// as long as the transaction is in use. The connector is also responsible for cleaning up these
+/// relations after the transaction is complete.
 #[cfg(feature = "declarative-plans")]
 #[derive(Debug, Default)]
 pub struct Declarative {
