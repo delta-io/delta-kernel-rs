@@ -445,7 +445,7 @@ mod tests {
             }
             #[cfg(feature = "declarative-plans")]
             CommitStyle::Declarative => {
-                let executor = SyncPlanExecutor::default().get_scoped();
+                let executor = SyncPlanExecutor::default();
                 let actions = values
                     .iter()
                     .enumerate()

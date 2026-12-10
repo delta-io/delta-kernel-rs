@@ -166,11 +166,11 @@ mod tests {
             #[cfg(feature = "declarative-plans")]
             CommitStyle::Declarative => {
                 let batch = ArrowEngineData::try_from_engine_data(action)?.into();
-                let scoped = SyncPlanExecutor::new(Some(storage)).get_scoped();
+                let executor = SyncPlanExecutor::new(Some(storage));
                 let actions =
-                    scoped.create_ref("commit-actions", LOG_METADATA_SCHEMA.clone(), batch)?;
+                    executor.create_ref("commit-actions", LOG_METADATA_SCHEMA.clone(), batch)?;
                 committer.commit_declarative(
-                    &scoped,
+                    &executor,
                     Box::new(std::iter::once(actions)),
                     commit_metadata,
                 )

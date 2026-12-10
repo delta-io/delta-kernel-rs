@@ -569,7 +569,7 @@ mod tests {
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-        let executor = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
 
         // WHEN: Scan metadata batches are retained and staged directly for removal.
         let mut batch_count = 0;
@@ -738,7 +738,7 @@ mod tests {
             "size": 1,
             "modificationTime": 1,
         });
-        let executor = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
         let adds = stage_rows(&executor, schema, [row])?;
         txn.add_files_ref(adds)?;
 
@@ -805,7 +805,7 @@ mod tests {
         // GIVEN: A declarative create-table transaction with no staged data files.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
         let txn = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
@@ -873,7 +873,7 @@ mod tests {
         // format.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
         let committer = FailingCommitter::terminal();
         let calls = committer.calls.clone();
         let mut txn = create_table(
@@ -895,8 +895,8 @@ mod tests {
         });
         match failure {
             "relation" => {
-                let other_scope = SyncPlanExecutor::default().get_scoped();
-                txn.add_files_ref(stage_rows(&other_scope, schema, [row])?)?;
+                let other_executor = SyncPlanExecutor::default();
+                txn.add_files_ref(stage_rows(&other_executor, schema, [row])?)?;
             }
             "commit_info" => {
                 let schema = schema_ref! { nullable "custom": STRING };
