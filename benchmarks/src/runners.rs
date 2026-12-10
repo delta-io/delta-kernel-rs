@@ -29,7 +29,9 @@ use unity_catalog_delta_client_api::Operation;
 use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
 use url::Url;
 
-use crate::registry::{MetadataExecution, ParallelScan, ReadConfig};
+#[cfg(feature = "declarative")]
+use crate::registry::MetadataExecution;
+use crate::registry::{ParallelScan, ReadConfig};
 
 pub trait WorkloadRunner {
     fn execute(&self) -> Result<(), Box<dyn std::error::Error>>;
@@ -235,31 +237,26 @@ impl ReadMetadataRunner {
         table_info: &TableInfo,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        if config.metadata_execution != MetadataExecution::Imperative
+        if config.metadata_execution.uses_sync_engine()
             && config.parallel_scan != ParallelScan::Disabled
         {
             return Err("synchronous metadata benchmarks require parallelScan disabled".into());
         }
-        let (engine, strategy) = match config.metadata_execution {
-            MetadataExecution::Imperative => {
-                resolve_snapshot_strategy(table_info, runtime.clone())?
+        let (engine, strategy) = if config.metadata_execution.uses_sync_engine() {
+            // The eager test executor cannot drive cloud stores that require a Tokio reactor.
+            if table_info.catalog_info.is_some()
+                || table_info.resolved_table_root().scheme() != "file"
+            {
+                return Err("synchronous metadata benchmarks require a local file:// table".into());
             }
-            _ => {
-                // The eager test executor cannot drive cloud stores that require a Tokio reactor.
-                if table_info.catalog_info.is_some()
-                    || table_info.resolved_table_root().scheme() != "file"
-                {
-                    return Err(
-                        "synchronous metadata benchmarks require a local file:// table".into(),
-                    );
-                }
-                (
-                    Arc::new(SyncEngine::new()) as Arc<dyn Engine>,
-                    SnapshotStrategy::Standard {
-                        url: table_info.resolved_table_root(),
-                    },
-                )
-            }
+            (
+                Arc::new(SyncEngine::new()) as Arc<dyn Engine>,
+                SnapshotStrategy::Standard {
+                    url: table_info.resolved_table_root(),
+                },
+            )
+        } else {
+            resolve_snapshot_strategy(table_info, runtime.clone())?
         };
         let snapshot =
             strategy.load_snapshot(engine.as_ref(), &runtime, read_spec.time_travel.as_ref())?;
@@ -393,10 +390,7 @@ impl ReadMetadataRunner {
 
 impl WorkloadRunner for ReadMetadataRunner {
     fn execute(&self) -> Result<(), Box<dyn std::error::Error>> {
-        if matches!(
-            self.config.metadata_execution,
-            MetadataExecution::DeclarativeSync | MetadataExecution::DeclarativePlan
-        ) {
+        if self.config.metadata_execution.is_declarative() {
             #[cfg(feature = "declarative")]
             return self.execute_declarative();
             #[cfg(not(feature = "declarative"))]
@@ -413,7 +407,7 @@ impl WorkloadRunner for ReadMetadataRunner {
     }
 
     fn supports_io_profile(&self) -> bool {
-        self.config.metadata_execution == MetadataExecution::Imperative
+        !self.config.metadata_execution.uses_sync_engine()
     }
 }
 
@@ -503,7 +497,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::registry::BenchRegistry;
+    use crate::registry::{BenchRegistry, MetadataExecution};
     use crate::utils::load_all_workloads;
 
     fn test_runtime() -> Arc<tokio::runtime::Runtime> {
@@ -760,6 +754,7 @@ mod tests {
         execution: MetadataExecution,
         #[values(false, true)] catalog_managed: bool,
     ) {
+        // GIVEN: a catalog-managed or remote table for a synchronous metadata configuration.
         let mut table_info = test_table_info();
         if catalog_managed {
             table_info.table_path = None;
@@ -769,6 +764,7 @@ mod tests {
         } else {
             table_info.table_path = Some(Url::parse("s3://bucket/table").unwrap());
         }
+        // WHEN: the runner is initialized without resolving remote credentials.
         let result = ReadMetadataRunner::setup(
             "remote".into(),
             &test_read_spec(),
@@ -779,6 +775,7 @@ mod tests {
             &table_info,
             test_runtime(),
         );
+        // THEN: it rejects the table before attempting remote access.
         let error = result
             .err()
             .expect("remote tables must be rejected")

@@ -10,12 +10,11 @@ API with the eager synchronous test executor and isolate plan construction.
 
 ## Running benchmarks
 
-The default `declarative` feature enables metadata plan benchmarks. Supply `protoc` on
-`PATH` or set `PROTOC` to your compiler. To use the prebuilt compiler, add
-`--features delta_kernel/vendored-protoc` to the commands below; CI selects it explicitly.
-For imperative benchmarks without plan IR or protobuf generation, use
-`--no-default-features --features arrow`. Configurations requiring declarative support
-are omitted when that feature is disabled.
+Metadata plan benchmarks require the opt-in `declarative` feature. Add `--features declarative`
+to the commands below and supply `protoc` on `PATH` or set `PROTOC` to your compiler. To use
+the prebuilt compiler instead, add `--features declarative,delta_kernel/vendored-protoc`;
+CI selects these features explicitly. Default builds run imperative benchmarks without
+plan IR or protobuf generation and omit configurations requiring declarative support.
 
 ```bash
 # run all benchmarks

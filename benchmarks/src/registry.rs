@@ -40,9 +40,20 @@ pub enum MetadataExecution {
 
 impl MetadataExecution {
     pub(crate) fn is_enabled(self) -> bool {
+        !self.is_declarative() || cfg!(feature = "declarative")
+    }
+
+    pub(crate) fn uses_sync_engine(self) -> bool {
         match self {
-            Self::DeclarativeSync | Self::DeclarativePlan => cfg!(feature = "declarative"),
-            Self::Imperative | Self::ImperativeSync => true,
+            Self::Imperative => false,
+            Self::ImperativeSync | Self::DeclarativeSync | Self::DeclarativePlan => true,
+        }
+    }
+
+    pub(crate) fn is_declarative(self) -> bool {
+        match self {
+            Self::Imperative | Self::ImperativeSync => false,
+            Self::DeclarativeSync | Self::DeclarativePlan => true,
         }
     }
 }
@@ -151,7 +162,7 @@ impl BenchRegistry {
                     return Err(format!("registry entry '{key}' has an empty config list").into());
                 }
                 for config in configs {
-                    if config.metadata_execution != MetadataExecution::Imperative
+                    if config.metadata_execution.uses_sync_engine()
                         && config.parallel_scan != ParallelScan::Disabled
                     {
                         return Err(format!(
@@ -214,6 +225,7 @@ mod tests {
     use std::path::PathBuf;
 
     use delta_kernel_workloads::models::{Spec, TableInfo, Workload};
+    use rstest::rstest;
 
     use super::*;
 
@@ -251,6 +263,24 @@ mod tests {
             ]
         }
     }"#;
+
+    #[rstest]
+    #[case(MetadataExecution::Imperative, false, false)]
+    #[case(MetadataExecution::ImperativeSync, true, false)]
+    #[case(MetadataExecution::DeclarativeSync, true, true)]
+    #[case(MetadataExecution::DeclarativePlan, true, true)]
+    fn metadata_execution_classification(
+        #[case] execution: MetadataExecution,
+        #[case] uses_sync_engine: bool,
+        #[case] is_declarative: bool,
+    ) {
+        assert_eq!(execution.uses_sync_engine(), uses_sync_engine);
+        assert_eq!(execution.is_declarative(), is_declarative);
+        assert_eq!(
+            execution.is_enabled(),
+            !is_declarative || cfg!(feature = "declarative")
+        );
+    }
 
     #[test]
     fn parses_full_registry() {

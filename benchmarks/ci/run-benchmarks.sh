@@ -89,6 +89,25 @@ echo "loadavg: $(cat /proc/loadavg)"
 echo "mem: $(free -m | awk '/^Mem:/ {print $2 " MB total, " $7 " MB available"}')"
 echo "==========================="
 
+run_benchmark() {
+  local phase="$1"
+  local features
+  features=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c '
+import json
+import sys
+
+package = next(package for package in json.load(sys.stdin)["packages"]
+               if package["name"] == "delta_kernel_benchmarks")
+features = ["delta_kernel/vendored-protoc"]
+if "declarative" in package["features"]:
+    features.insert(0, "declarative")
+print(",".join(features))
+')
+  (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/$phase/criterion" \
+    cargo bench --locked --features "$features" \
+      --bench workload_bench -- --save-baseline "$phase" "$FILTER")
+}
+
 # ---------------------------------------------------------------------------
 # 3. Benchmark the integration commit (PR head merged into base)
 # ---------------------------------------------------------------------------
@@ -101,9 +120,7 @@ fi
 BENCH_COMPARISON_DIR=$(mktemp -d "$RUNNER_TEMP/bench-comparison.XXXXXX")
 MERGE_SHA=$(git rev-parse HEAD)
 printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
-(cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/changes/criterion" \
-  cargo bench --locked --features delta_kernel/vendored-protoc \
-    --bench workload_bench -- --save-baseline changes "$FILTER")
+run_benchmark changes
 
 # ---------------------------------------------------------------------------
 # 4. Switch to the base branch and benchmark it
@@ -112,9 +129,7 @@ printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
 git fetch origin -- "$BASE_REF"
 git checkout FETCH_HEAD
 printf 'Benchmark phase: base, commit: %s\n' "$(git rev-parse HEAD)"
-(cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
-  cargo bench --locked --features delta_kernel/vendored-protoc \
-    --bench workload_bench -- --save-baseline base "$FILTER")
+run_benchmark base
 
 # ---------------------------------------------------------------------------
 # 5. Compare baselines with critcmp and format as a markdown comment
