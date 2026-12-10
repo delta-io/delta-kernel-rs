@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use crate::actions::DomainMetadata;
 use crate::schema::SchemaRef;
+use crate::transaction::ExecutionMode;
+use crate::transaction::commit_info::require_single_commit_info_row;
 use crate::transaction::domain_metadata::validate_unique_domains;
-use crate::utils::require;
 use crate::{EngineData, KernelError, KernelResult};
 
 /// Shared transaction configuration collected before build.
@@ -48,14 +49,10 @@ impl TransactionBuilderState {
         }
     }
 
-    pub(super) fn validate(&self) -> KernelResult<()> {
+    pub(super) fn validate<MODE: ExecutionMode>(&self) -> KernelResult<()> {
+        MODE::validate_engine_commit_info(self.engine_commit_info.is_some())?;
         if let Some((commit_info, _)) = &self.engine_commit_info {
-            require!(
-                commit_info.len() == 1,
-                KernelError::invalid_transaction_state(
-                    "Connector commit info must contain exactly one row"
-                )
-            );
+            require_single_commit_info_row(commit_info.len())?;
         }
 
         let mut app_ids = HashSet::with_capacity(self.transaction_ids.len());

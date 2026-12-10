@@ -393,7 +393,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
             }
         }
         // Duplicate additions are validated by the shared builder state.
-        self.common_state.validate()?;
+        self.common_state.validate::<MODE>()?;
         // Retention checks do not need the engine; reject before I/O. Retention is checked only
         // when a retention key is being set (Spark parity).
         validate_retention_for_property_adds(

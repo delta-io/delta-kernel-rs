@@ -42,8 +42,9 @@ impl<S> Transaction<S, Declarative> {
     /// reads table metadata needed to prepare the commit.
     ///
     /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
-    /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
-    /// and connector-supplied `EngineData` commit info are unsupported.
+    /// Load a new snapshot to read the committed table. Deletion-vector updates and adaptive
+    /// metadata are unsupported. Declarative builds reject builder `with_commit_info`.
+    /// Stage commit info with [`Self::commit_info_ref`].
     // TODO: Make this public once all required pre-commit validations are implemented.
     #[cfg_attr(not(test), allow(dead_code))] // No production callers until validation is complete.
     #[instrument(
@@ -122,6 +123,38 @@ impl<S> Transaction<S, Declarative> {
             committer_duration,
             |txn| txn.compute_file_stats(executor),
         )
+    }
+
+    /// Stages a relation with one connector-provided commitInfo row.
+    ///
+    /// The relation must remain available in the executor passed to `commit_declarative` until
+    /// commit completes. Commit reads it more than once, so it must return the same row on every
+    /// read. Commit requires exactly one row. Calling this method again returns an error and
+    /// preserves the staged relation. Declarative builds reject builder `with_commit_info`.
+    ///
+    /// Kernel overrides these fields with its own values:
+    ///
+    /// - `timestamp`
+    /// - `inCommitTimestamp`
+    /// - `operation`
+    /// - `operationParameters`
+    /// - `operationMetrics`
+    /// - `kernelVersion`
+    /// - `isBlindAppend`
+    /// - `engineInfo`
+    /// - `txnId`
+    /// - `dataChange` and `lastManifestCommit` (only with the `adaptive-metadata-in-dev` feature)
+    ///
+    /// Kernel merges `tags`, a string map that may contain null values, with its own tags. Kernel's
+    /// value takes precedence for matching keys.
+    pub fn commit_info_ref(&mut self, commit_info: RelationRef) -> KernelResult<()> {
+        if self.staged_data_changes.commit_info.is_some() {
+            return Err(KernelError::invalid_transaction_state(
+                "Commit info has already been staged",
+            ));
+        }
+        self.staged_data_changes.commit_info = Some(commit_info);
+        Ok(())
     }
 
     /// Add files to include in this transaction. This API generally enables the engine to
@@ -324,8 +357,10 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    use ::test_utils::read_actions_from_commit;
     use rstest::rstest;
     use serde_json::json;
+    use url::Url;
 
     use super::*;
     use crate::Result;
@@ -336,8 +371,10 @@ mod tests {
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
+    use crate::expressions::{Expression, Predicate, col};
+    use crate::plans::{PlanBuilder, PlanExecutor};
     use crate::scan::{PartitionValuesOptions, StatsOptions, scan_row_schema};
-    use crate::schema::{ColumnName, DataType, MapType, ToSchema, schema_ref};
+    use crate::schema::{ArrayType, ColumnName, DataType, MapType, ToSchema, schema_ref};
     use crate::transaction::UpdateTableOperation;
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
@@ -865,14 +902,591 @@ mod tests {
     }
 
     #[rstest]
-    #[case::relation("relation", "relation")]
-    #[case::commit_info("commit_info", "EngineData commit info")]
-    fn preparation_errors_never_submit(
-        #[case] failure: &str,
-        #[case] expected: &str,
+    fn commit_info_preserves_engine_fields_and_kernel_values(
+        #[values(false, true)] declarative: bool,
+        #[values("populated", "nonnullable_values", "null", "missing")] tags_case: &str,
     ) -> Result<()> {
-        // GIVEN: A transaction with an unavailable input relation or unsupported commit-info
-        // format.
+        // GIVEN: A row-tracking table and connector fields that conflict with Kernel fields.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let table_url = Url::from_directory_path(tempdir.path()).unwrap();
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let snapshot = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_table_properties([
+            ("delta.enableRowTracking", "true"),
+            ("delta.enableInCommitTimestamps", "true"),
+        ])
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&engine)?
+        .unwrap_post_commit_snapshot();
+        let schema = schema_ref! {
+            nullable "customApp": STRING,
+            nullable "complex": (schema_ref! {
+                nullable "numbers": (ArrayType::new(DataType::INTEGER, true)),
+            }),
+            nullable "timestamp": STRING,
+            nullable "inCommitTimestamp": LONG,
+            nullable "operation": LONG,
+            nullable "operationParameters": { STRING => nullable STRING },
+            nullable "operationMetrics": { STRING => nullable STRING },
+            nullable "kernelVersion": STRING,
+            nullable "isBlindAppend": BOOLEAN,
+            nullable "engineInfo": STRING,
+            nullable "txnId": STRING,
+            nullable "tags": { STRING => nullable STRING },
+        };
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let schema = Arc::new(
+            SchemaStructPatchBuilder::new()
+                .append(StructField::nullable("dataChange", DataType::BOOLEAN))
+                .append(StructField::nullable(
+                    "lastManifestCommit",
+                    DataType::STRING,
+                ))
+                .build(&schema)?,
+        );
+        let schema = match tags_case {
+            "missing" => Arc::new(
+                SchemaStructPatchBuilder::new()
+                    .drop("tags")
+                    .build(&schema)?,
+            ),
+            "nonnullable_values" => Arc::new(
+                SchemaStructPatchBuilder::new()
+                    .replace(
+                        "tags",
+                        StructField::nullable(
+                            "tags",
+                            MapType::new(DataType::STRING, DataType::STRING, false),
+                        ),
+                    )
+                    .build(&schema)?,
+            ),
+            _ => schema,
+        };
+        let tags = match tags_case {
+            "populated" => {
+                json!({"delta.rowTracking.preserved": "false", "custom": "value", "nullTag": null})
+            }
+            "nonnullable_values" => {
+                json!({"delta.rowTracking.preserved": "false", "custom": "value"})
+            }
+            _ => serde_json::Value::Null,
+        };
+        let row = json!({
+            "customApp": "connector",
+            "complex": {"numbers": [1, null, 3]},
+            "timestamp": "stale",
+            "inCommitTimestamp": 2,
+            "operation": 1,
+            "operationParameters": {"stale": "parameter"},
+            "operationMetrics": {"stale": "metric"},
+            "kernelVersion": "stale",
+            "isBlindAppend": true,
+            "engineInfo": "stale",
+            "txnId": "stale",
+            "tags": tags,
+            "dataChange": true,
+            "lastManifestCommit": "stale",
+        });
+        let relation = stage_rows(&executor, schema.clone(), [row])?;
+        if tags_case == "nonnullable_values" {
+            let tags_type = relation.schema().field("tags").unwrap().data_type();
+            let expected = DataType::from(MapType::new(DataType::STRING, DataType::STRING, false));
+            assert_eq!(tags_type, &expected);
+        }
+        let expected_version = snapshot.version() + 1;
+        let expected_checkpoint_count = snapshot.log_segment().commits_since_checkpoint() + 1;
+        let expected_compaction_count = snapshot
+            .log_segment()
+            .commits_since_log_compaction_or_checkpoint()
+            + 1;
+        let builder = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_operation_parameters([("mode", Some("Append"))])
+            .with_operation_metrics([("numFiles", Some("3"))]);
+
+        // WHEN: Either transaction mode commits the supplied row.
+        let (committed, timestamp, ict) = if declarative {
+            let mut txn = builder
+                .with_execution_mode::<Declarative>()
+                .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            let timestamp = txn.commit_timestamp;
+            let ict = txn.get_in_commit_timestamp(&engine)?;
+            txn.commit_info_ref(relation)?;
+            let committed = txn
+                .commit_declarative(&engine, &executor)?
+                .unwrap_committed();
+            assert!(committed.post_commit_snapshot().is_none());
+            let reloaded = crate::Snapshot::builder_for(table_url.as_str()).build(&engine)?;
+            assert_eq!(reloaded.version(), committed.commit_version());
+            assert_eq!(reloaded.reader().get_timestamp(&engine)?, ict.unwrap());
+            (committed, timestamp, ict)
+        } else {
+            let mut batches = executor
+                .execute_plan(PlanBuilder::relation_source(relation).build()?)?
+                .into_data()?;
+            let data = batches.next().unwrap()?;
+            let txn = builder
+                .build(&engine, Box::new(FileSystemCommitter::new()))?
+                .with_commit_info(data, schema);
+            let timestamp = txn.commit_timestamp;
+            let ict = txn.get_in_commit_timestamp(&engine)?;
+            let committed = txn.commit(&engine)?.unwrap_committed();
+            assert!(committed.post_commit_snapshot().is_some());
+            (committed, timestamp, ict)
+        };
+
+        // THEN: The result and action preserve Kernel state and connector fields.
+        assert_eq!(committed.commit_version(), expected_version);
+        assert_eq!(
+            committed.post_commit_stats().commits_since_checkpoint,
+            expected_checkpoint_count
+        );
+        assert_eq!(
+            committed.post_commit_stats().commits_since_log_compaction,
+            expected_compaction_count
+        );
+        let actions =
+            read_actions_from_commit(&table_url, committed.commit_version(), "commitInfo").unwrap();
+        assert_eq!(actions.len(), 1);
+        let info = &actions[0];
+        assert_eq!(info["customApp"], "connector");
+        assert_eq!(info["complex"], json!({"numbers": [1, null, 3]}));
+        assert_eq!(info["timestamp"], timestamp);
+        assert_eq!(info["inCommitTimestamp"], ict.unwrap());
+        assert_eq!(info["operation"], "WRITE");
+        assert_eq!(info["operationParameters"], json!({"mode": "Append"}));
+        assert_eq!(info["operationMetrics"], json!({"numFiles": "3"}));
+        assert_eq!(
+            info["kernelVersion"],
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(info["isBlindAppend"].is_null());
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        {
+            assert!(info["dataChange"].is_null());
+            assert!(info["lastManifestCommit"].is_null());
+        }
+        assert_eq!(info["engineInfo"], "test-engine");
+        assert!(uuid::Uuid::parse_str(info["txnId"].as_str().unwrap()).is_ok());
+        assert_eq!(info["tags"]["delta.rowTracking.preserved"], "true");
+        let commit_path = tempdir.path().join(format!(
+            "_delta_log/{:020}.json",
+            committed.commit_version()
+        ));
+        let contents = std::fs::read_to_string(commit_path).map_err(KernelError::from)?;
+        let first: serde_json::Value =
+            serde_json::from_str(contents.lines().next().unwrap()).map_err(KernelError::from)?;
+        assert_eq!(first["commitInfo"], *info);
+        if tags_case == "populated" || tags_case == "nonnullable_values" {
+            assert_eq!(info["tags"]["custom"], "value");
+        }
+        if tags_case == "nonnullable_values" {
+            let expected_tags = json!({"delta.rowTracking.preserved": "true", "custom": "value"});
+            assert_eq!(info["tags"], expected_tags);
+        }
+        if tags_case == "populated" {
+            assert!(info["tags"].as_object().unwrap().contains_key("nullTag"));
+            assert!(info["tags"]["nullTag"].is_null());
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ExpectedCommitInfoError {
+        RowCount,
+        TagType,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CommitInfoTags {
+        Missing,
+        Invalid,
+        Valid,
+    }
+
+    #[rstest]
+    #[case::zero_imperative(
+        0,
+        false,
+        false,
+        CommitInfoTags::Missing,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::zero_declarative(
+        0,
+        false,
+        true,
+        CommitInfoTags::Missing,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::zero_bad_tags_imperative(
+        0,
+        false,
+        false,
+        CommitInfoTags::Invalid,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::zero_bad_tags_declarative(
+        0,
+        false,
+        true,
+        CommitInfoTags::Invalid,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::two_imperative(
+        2,
+        false,
+        false,
+        CommitInfoTags::Missing,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::two_declarative(
+        2,
+        false,
+        true,
+        CommitInfoTags::Missing,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::two_bad_tags_imperative(
+        2,
+        false,
+        false,
+        CommitInfoTags::Invalid,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::two_bad_tags_declarative(
+        2,
+        false,
+        true,
+        CommitInfoTags::Invalid,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::two_batches_declarative(
+        2,
+        true,
+        true,
+        CommitInfoTags::Missing,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::two_batches_bad_tags(
+        2,
+        true,
+        true,
+        CommitInfoTags::Invalid,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::mistyped_tags_imperative(
+        1,
+        false,
+        false,
+        CommitInfoTags::Invalid,
+        ExpectedCommitInfoError::TagType
+    )]
+    #[case::mistyped_tags_declarative(
+        1,
+        false,
+        true,
+        CommitInfoTags::Invalid,
+        ExpectedCommitInfoError::TagType
+    )]
+    #[case::zero_valid_tags_declarative(
+        0,
+        false,
+        true,
+        CommitInfoTags::Valid,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::two_valid_tags_declarative(
+        2,
+        false,
+        true,
+        CommitInfoTags::Valid,
+        ExpectedCommitInfoError::RowCount
+    )]
+    #[case::two_batches_valid_tags_declarative(
+        2,
+        true,
+        true,
+        CommitInfoTags::Valid,
+        ExpectedCommitInfoError::RowCount
+    )]
+    fn commit_info_rejects_invalid_rows_and_tags(
+        #[case] row_count: usize,
+        #[case] split_batches: bool,
+        #[case] declarative: bool,
+        #[case] tags: CommitInfoTags,
+        #[case] expected: ExpectedCommitInfoError,
+    ) -> Result<()> {
+        // GIVEN: Commit info with an invalid row count or tags type.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let (schema, row) = match tags {
+            CommitInfoTags::Missing => (
+                schema_ref! { nullable "custom": STRING },
+                json!({"custom": "value"}),
+            ),
+            CommitInfoTags::Invalid => (
+                schema_ref! { nullable "tags": STRING },
+                json!({"tags": "value"}),
+            ),
+            CommitInfoTags::Valid => (
+                schema_ref! { nullable "tags": { STRING => nullable STRING } },
+                json!({"tags": {"key": "value"}}),
+            ),
+        };
+        let relation = if split_batches {
+            let first = stage_rows(&executor, schema.clone(), [row.clone()])?;
+            let second = stage_rows(&executor, schema.clone(), [row])?;
+            let plan = PlanBuilder::union_all([
+                PlanBuilder::relation_source(first),
+                PlanBuilder::relation_source(second),
+            ])?
+            .build()?;
+            executor.execute_and_retain("split", plan)?
+        } else if row_count == 0 {
+            let input = stage_rows(&executor, schema.clone(), [row])?;
+            let plan = PlanBuilder::relation_source(input)
+                .filter(Predicate::FALSE)?
+                .build()?;
+            executor.execute_and_retain("empty", plan)?
+        } else {
+            stage_rows(&executor, schema.clone(), vec![row; row_count])?
+        };
+        let builder = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        );
+
+        // WHEN: A transaction attempts to commit the input.
+        let error = if declarative {
+            let mut txn = builder
+                .with_execution_mode::<Declarative>()
+                .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            txn.commit_info_ref(relation)?;
+            txn.commit_declarative(&engine, &executor).unwrap_err()
+        } else {
+            let data: Box<dyn crate::EngineData> = if row_count == 0 {
+                let arrow_schema = Arc::new(
+                    schema
+                        .as_ref()
+                        .try_into_arrow()
+                        .map_err(KernelError::from)?,
+                );
+                Box::new(ArrowEngineData::new(RecordBatch::new_empty(arrow_schema)))
+            } else {
+                let mut batches = executor
+                    .execute_plan(PlanBuilder::relation_source(relation).build()?)?
+                    .into_data()?;
+                batches.next().unwrap()?
+            };
+            let txn = builder
+                .build(&engine, Box::new(FileSystemCommitter::new()))?
+                .with_commit_info(data, schema);
+            txn.commit(&engine).unwrap_err()
+        };
+
+        // THEN: Both modes return the expected error before writing a commit.
+        let crate::Error::Kernel(error) = error else {
+            panic!("Expected a kernel error");
+        };
+        let matches_expected = match expected {
+            ExpectedCommitInfoError::RowCount => matches!(
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            ),
+            ExpectedCommitInfoError::TagType => matches!(
+                error.without_backtrace(),
+                KernelError::UnexpectedColumnType(_)
+            ),
+        };
+        assert!(matches_expected, "{error}");
+        assert!(
+            !tempdir
+                .path()
+                .join("_delta_log/00000000000000000000.json")
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn commit_info_ref_reads_tag_after_empty_batch() -> Result<()> {
+        // GIVEN: A retained tags relation with an empty batch before its single row.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let table_url = Url::from_directory_path(tempdir.path()).unwrap();
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let schema = schema_ref! { nullable "tags": { STRING => nullable STRING } };
+        let row = stage_rows(
+            &executor,
+            schema.clone(),
+            [json!({"tags": {"key": "value"}})],
+        )?;
+        let empty_plan = PlanBuilder::relation_source(row.clone())
+            .filter(Predicate::FALSE)?
+            .build()?;
+        let empty = executor.execute_and_retain("empty", empty_plan)?;
+        let plan = PlanBuilder::union_all([
+            PlanBuilder::relation_source(empty),
+            PlanBuilder::relation_source(row),
+        ])?
+        .build()?;
+        let relation = executor.execute_and_retain("commit_info", plan)?;
+        let projection = PlanBuilder::relation_source(relation.clone())
+            .project(Expression::struct_from([col!("tags")]), schema)?
+            .build()?;
+        let batch_sizes = executor
+            .execute_plan(projection)?
+            .into_data()?
+            .map(|batch| batch.map(|batch| batch.len()))
+            .collect::<KernelResult<Vec<_>>>()?;
+        assert_eq!(batch_sizes, [0, 1]);
+        let mut txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+
+        // WHEN: The relation is staged and committed.
+        txn.commit_info_ref(relation)?;
+        let committed = txn
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+
+        // THEN: The committed action contains the tag from the single row.
+        let actions =
+            read_actions_from_commit(&table_url, committed.commit_version(), "commitInfo").unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["tags"], json!({"key": "value"}));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_info_ref_rejects_second_relation_and_keeps_first() -> Result<()> {
+        // GIVEN: Two commit info relations for one transaction.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let table_url = Url::from_directory_path(tempdir.path()).unwrap();
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let schema = schema_ref! { nullable "custom": STRING };
+        let first = stage_rows(&executor, schema.clone(), [json!({"custom": "first"})])?;
+        let second = stage_rows(&executor, schema, [json!({"custom": "second"})])?;
+        let mut txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+
+        // WHEN: The transaction attempts to stage both relations.
+        txn.commit_info_ref(first)?;
+        let error = txn.commit_info_ref(second).unwrap_err();
+
+        // THEN: The second staging fails and the commit uses the first relation.
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::InvalidTransactionState(_)
+        ));
+        let committed = txn
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+        let actions =
+            read_actions_from_commit(&table_url, committed.commit_version(), "commitInfo").unwrap();
+        assert_eq!(actions[0]["custom"], "first");
+        Ok(())
+    }
+
+    #[rstest]
+    fn declarative_build_rejects_engine_commit_info(
+        #[values(false, true)] create: bool,
+        #[values(0, 1, 2)] row_count: usize,
+    ) -> Result<()> {
+        // GIVEN: Engine commit info for a create or update builder.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let schema = schema_ref! { nullable "custom": STRING };
+        let data: Box<dyn crate::EngineData> = if row_count == 0 {
+            let arrow_schema = Arc::new(
+                schema
+                    .as_ref()
+                    .try_into_arrow()
+                    .map_err(KernelError::from)?,
+            );
+            Box::new(ArrowEngineData::new(RecordBatch::new_empty(arrow_schema)))
+        } else {
+            let rows = vec![json!({"custom": "value"}); row_count];
+            let relation = stage_rows(&executor, schema.clone(), rows)?;
+            let mut batches = executor
+                .execute_plan(PlanBuilder::relation_source(relation).build()?)?
+                .into_data()?;
+            batches.next().unwrap()?
+        };
+
+        // WHEN: The builder selects declarative execution and supplies engine commit info.
+        let error = if create {
+            create_table(
+                tempdir.path().to_string_lossy(),
+                schema_ref! { nullable "id": LONG },
+                "test-engine",
+                true,
+            )
+            .with_execution_mode::<Declarative>()
+            .with_commit_info(data, schema)
+            .build(&engine, Box::new(FileSystemCommitter::new()))
+            .unwrap_err()
+        } else {
+            let snapshot = create_table(
+                tempdir.path().to_string_lossy(),
+                schema_ref! { nullable "id": LONG },
+                "test-engine",
+                true,
+            )
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+            snapshot
+                .update_table(UpdateTableOperation::Write, "test-engine", true)
+                .with_execution_mode::<Declarative>()
+                .with_commit_info(data, schema)
+                .build(&engine, Box::new(FileSystemCommitter::new()))
+                .unwrap_err()
+        };
+
+        // THEN: Build returns an unsupported error before writing the transaction.
+        let crate::Error::Kernel(error) = error else {
+            panic!("Expected a kernel error");
+        };
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        let version = u64::from(!create);
+        let commit_path = tempdir
+            .path()
+            .join(format!("_delta_log/{version:020}.json"));
+        assert!(!commit_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_errors_never_submit() -> Result<()> {
+        // GIVEN: A transaction with an unavailable input relation.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default().get_scoped();
@@ -895,29 +1509,17 @@ mod tests {
             "size": 10,
             "modificationTime": 100, "stats": {"numRecords": 1},
         });
-        match failure {
-            "relation" => {
-                let other_scope = SyncPlanExecutor::default().get_scoped();
-                txn.add_files_ref(stage_rows(&other_scope, schema, [row])?)?;
-            }
-            "commit_info" => {
-                let schema = schema_ref! { nullable "custom": STRING };
-                let data = RecordBatch::new_empty(Arc::new(
-                    schema
-                        .as_ref()
-                        .try_into_arrow()
-                        .map_err(KernelError::from)?,
-                ));
-                txn.engine_commit_info = Some((Arc::new(ArrowEngineData::new(data)), schema));
-            }
-            _ => unreachable!(),
-        }
+        let other_scope = SyncPlanExecutor::default().get_scoped();
+        txn.add_files_ref(stage_rows(&other_scope, schema, [row])?)?;
 
-        // WHEN: Commit preparation encounters the error.
+        // WHEN: Commit preparation reads the unavailable relation.
         let error = txn.commit_declarative(&engine, &executor).unwrap_err();
 
-        // THEN: The committer is never called and no commit file is created.
-        assert!(error.to_string().contains(expected), "{error}");
+        // THEN: The executor returns an error before submission.
+        let crate::Error::Kernel(error) = error else {
+            panic!("Expected a kernel error");
+        };
+        assert!(matches!(error.without_backtrace(), KernelError::Generic(_)));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(
             !tempdir

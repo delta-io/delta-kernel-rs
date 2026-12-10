@@ -1,11 +1,12 @@
 use rstest::rstest;
 use serde_json::json;
-use test_utils::assert_batches_sorted_eq;
+use test_utils::{assert_batches_sorted_eq, read_actions_from_commit};
+use url::Url;
 
 use super::*;
 use crate::Result;
 use crate::arrow::array::RecordBatch;
-use crate::committer::FileSystemCommitter;
+use crate::committer::{FileSystemCommitter, write_commit_json_declarative};
 use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
@@ -209,6 +210,269 @@ fn assembles_create_actions_with_commit_info_first(
             &["minReaderVersion", "minWriterVersion"],
         )?
     );
+    Ok(())
+}
+
+#[rstest]
+fn commit_info_actions_share_schema_and_preserve_default_json(
+    #[values("none", "custom", "reordered", "empty")] info_case: &str,
+) -> Result<()> {
+    // GIVEN: A create transaction with protocol, metadata, and optional connector fields.
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let table_url = Url::from_directory_path(tempdir.path()).unwrap();
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = create_table(
+        tempdir.path().to_string_lossy(),
+        schema_ref! { nullable "id": LONG },
+        "test-engine",
+        true,
+    )
+    .with_transaction_id("app", 7)
+    .with_execution_mode::<Declarative>()
+    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let timestamp = txn.commit_timestamp;
+    let nonfile = txn.prepare_nonfile_actions(&engine)?;
+    let baseline_path = tempdir.path().join("baseline.json");
+    let baseline = if info_case == "none" || info_case == "empty" {
+        let batches = txn.assemble_commit_batches(&engine, &executor, &nonfile)?;
+        for action in &batches.actions {
+            assert_eq!(action.schema(), get_commit_schema());
+        }
+        if info_case == "empty" {
+            let baseline_url = table_url.join("baseline.json").map_err(KernelError::from)?;
+            write_commit_json_declarative(&executor, batches.actions.clone(), baseline_url)?;
+        }
+        Some(batches)
+    } else {
+        None
+    };
+    let info = match info_case {
+        "custom" => Some(stage_rows(
+            &executor,
+            schema_ref! { not_null "custom": STRING },
+            [json!({"custom": "value"})],
+        )?),
+        "reordered" => Some(stage_rows(
+            &executor,
+            schema_ref! { nullable "operation": STRING, nullable "timestamp": LONG },
+            [json!({"operation": "stale", "timestamp": 1})],
+        )?),
+        "empty" => Some(stage_rows(&executor, schema_ref! {}, [json!({})])?),
+        _ => None,
+    };
+    if let Some(info) = info {
+        txn.commit_info_ref(info)?;
+    }
+    let batches = if info_case == "none" {
+        baseline.unwrap()
+    } else {
+        txn.assemble_commit_batches(&engine, &executor, &nonfile)?
+    };
+
+    // WHEN: The assembled relations are committed together.
+    assert_eq!(batches.actions.len(), 2);
+    assert_eq!(batches.actions[0].schema(), batches.actions[1].schema());
+    let metadata = txn.create_commit_metadata(
+        nonfile.commit_version,
+        nonfile.kernel_commit_info.in_commit_timestamp,
+        nonfile.protocol,
+        nonfile.metadata,
+        batches.domain_metadata_changes,
+    )?;
+    let response = txn.committer.commit_declarative(
+        &executor,
+        Box::new(batches.actions.into_iter()),
+        metadata,
+    )?;
+    assert!(matches!(
+        response,
+        crate::committer::CommitResponse::Committed { .. }
+    ));
+
+    // THEN: The committed JSON contains the connector field or matches the baseline bytes.
+    let actions = read_actions_from_commit(&table_url, 0, "commitInfo").unwrap();
+    assert_eq!(actions.len(), 1);
+    match info_case {
+        "custom" => assert_eq!(actions[0]["custom"], "value"),
+        "reordered" => {
+            assert_eq!(actions[0]["operation"], "CREATE TABLE");
+            assert_eq!(actions[0]["timestamp"], timestamp);
+        }
+        "empty" => {
+            let actual = std::fs::read(tempdir.path().join("_delta_log/00000000000000000000.json"))
+                .map_err(KernelError::from)?;
+            let baseline = std::fs::read(baseline_path).map_err(KernelError::from)?;
+            assert_eq!(actual, baseline);
+        }
+        "none" => {
+            let contents = std::fs::read_to_string(
+                tempdir.path().join("_delta_log/00000000000000000000.json"),
+            )
+            .map_err(KernelError::from)?;
+            let rows = contents
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).map_err(KernelError::from)
+                })
+                .collect::<KernelResult<Vec<_>>>()?;
+            let action_names = rows
+                .iter()
+                .map(|row| {
+                    let object = row.as_object().unwrap();
+                    assert_eq!(object.len(), 1);
+                    object.keys().next().unwrap().as_str()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(action_names, ["commitInfo", "protocol", "metaData", "txn"]);
+            let info = &rows[0]["commitInfo"];
+            assert_eq!(info["timestamp"], timestamp);
+            assert_eq!(info["operation"], "CREATE TABLE");
+            assert_eq!(info["operationParameters"], json!({}));
+            assert_eq!(info["engineInfo"], "test-engine");
+            assert_eq!(
+                info["kernelVersion"],
+                format!("v{}", env!("CARGO_PKG_VERSION"))
+            );
+            assert!(uuid::Uuid::parse_str(info["txnId"].as_str().unwrap()).is_ok());
+            assert_eq!(rows[3]["txn"]["appId"], "app");
+            assert_eq!(rows[3]["txn"]["version"], 7);
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+#[test]
+fn commit_info_ref_with_staged_adds_writes_info_and_add() -> Result<()> {
+    // GIVEN: A create transaction with commit info and an add relation.
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let table_url = Url::from_directory_path(tempdir.path()).unwrap();
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = create_table(
+        tempdir.path().to_string_lossy(),
+        schema_ref! { not_null "physical.id": LONG },
+        "test-engine",
+        true,
+    )
+    .with_execution_mode::<Declarative>()
+    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let info = stage_rows(
+        &executor,
+        schema_ref! { nullable "custom": STRING },
+        [json!({"custom": "value"})],
+    )?;
+    txn.commit_info_ref(info)?;
+    txn.add_files_ref(make_ref(
+        &executor,
+        &[add_with_stats("data.parquet", Stats::with_num_records(2))],
+    )?)?;
+
+    // WHEN: The transaction commits.
+    let committed = txn
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    // THEN: The commit contains the connector field and the add action.
+    let infos =
+        read_actions_from_commit(&table_url, committed.commit_version(), "commitInfo").unwrap();
+    let adds = read_actions_from_commit(&table_url, committed.commit_version(), "add").unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0]["custom"], "value");
+    assert_eq!(adds.len(), 1);
+    assert_eq!(adds[0]["path"], "data.parquet");
+    Ok(())
+}
+
+#[test]
+fn row_tracking_update_commits_info_add_remove_and_domain() -> Result<()> {
+    // GIVEN: A row-tracking table with an existing add action.
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let table_url = Url::from_directory_path(tempdir.path()).unwrap();
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut create = create_table(
+        tempdir.path().to_string_lossy(),
+        schema_ref! { not_null "physical.id": LONG },
+        "test-engine",
+        true,
+    )
+    .with_table_properties([("delta.enableRowTracking", "true")])
+    .with_execution_mode::<Declarative>()
+    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let stats_schema = create.stats_schema()?;
+    create.add_files_ref(make_ref(
+        &executor,
+        &[add_with_stats("old.parquet", Stats::with_num_records(3))
+            .with_stats_schema(stats_schema)],
+    )?)?;
+    create
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    let snapshot = crate::Snapshot::builder_for(table_url.as_str()).build(&engine)?;
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", false)
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    txn.ack_row_tracking_preservation();
+    let info = stage_rows(
+        &executor,
+        schema_ref! { nullable "custom": STRING },
+        [json!({"custom": "connector"})],
+    )?;
+    txn.commit_info_ref(info)?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(make_ref(
+        &executor,
+        &[add_with_stats("new.parquet", Stats::with_num_records(2))
+            .with_stats_schema(stats_schema)],
+    )?)?;
+    let remove = json!({
+        "path": "old.parquet",
+        "size": 10,
+        "modificationTime": 100,
+        "stats": r#"{"numRecords":3}"#,
+        "fileConstantValues": {
+            "partitionValues": {},
+            "baseRowId": 0,
+            "defaultRowCommitVersion": 0,
+        },
+    });
+    let removes = stage_rows(
+        &executor,
+        scan_row_schema_with_parsed_columns(None, None)?,
+        [remove],
+    )?;
+    txn.remove_files_ref(removes)?;
+
+    // WHEN: The transaction prepares its action relations and commits.
+    let batches =
+        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
+    assert_eq!(batches.actions.len(), 2);
+    assert_eq!(batches.actions[0].schema(), batches.actions[1].schema());
+    let committed = txn
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    // THEN: The commit contains the info, add, remove, and row-tracking domain actions.
+    let version = committed.commit_version();
+    let infos = read_actions_from_commit(&table_url, version, "commitInfo").unwrap();
+    let adds = read_actions_from_commit(&table_url, version, "add").unwrap();
+    let removes = read_actions_from_commit(&table_url, version, "remove").unwrap();
+    let domains = read_actions_from_commit(&table_url, version, "domainMetadata").unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0]["custom"], "connector");
+    assert_eq!(infos[0]["tags"]["delta.rowTracking.preserved"], "true");
+    assert_eq!(adds.len(), 1);
+    assert_eq!(adds[0]["path"], "new.parquet");
+    assert_eq!(removes.len(), 1);
+    assert_eq!(removes[0]["path"], "old.parquet");
+    assert_eq!(domains.len(), 1);
+    assert_eq!(domains[0]["domain"], ROW_TRACKING_DOMAIN_NAME);
+    let configuration = domains[0]["configuration"].as_str().unwrap();
+    let watermark = parse_row_tracking_high_water_mark(configuration)?;
+    assert_eq!(watermark, 4);
     Ok(())
 }
 

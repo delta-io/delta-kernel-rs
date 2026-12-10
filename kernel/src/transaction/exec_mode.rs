@@ -42,12 +42,14 @@ pub struct Imperative {
     pub(super) num_dv_updates: usize,
 }
 
-/// Declarative execution mode which stages data-file changes as relation handles.
+/// Declarative execution mode that stages data-file changes and connector commit info as relation
+/// handles.
 #[cfg(feature = "declarative-plans")]
 #[derive(Debug, Default)]
 pub struct Declarative {
     pub(super) add_files: Vec<RelationRef>,
     pub(super) remove_files: Vec<RelationRef>,
+    pub(super) commit_info: Option<RelationRef>,
     // Each pair holds the new DV descriptors and the existing scan files to match against.
     pub(super) dv_updates: Vec<(RelationRef, RelationRef)>,
 }
@@ -107,9 +109,30 @@ impl std::fmt::Debug for Imperative {
 
 mod sealed {
     use super::Imperative;
-
-    pub trait Sealed {}
-    impl Sealed for Imperative {}
     #[cfg(feature = "declarative-plans")]
-    impl Sealed for super::Declarative {}
+    use crate::KernelError;
+    use crate::KernelResult;
+
+    pub trait Sealed {
+        fn validate_engine_commit_info(present: bool) -> KernelResult<()>;
+    }
+
+    impl Sealed for Imperative {
+        fn validate_engine_commit_info(_present: bool) -> KernelResult<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    impl Sealed for super::Declarative {
+        fn validate_engine_commit_info(present: bool) -> KernelResult<()> {
+            if present {
+                return Err(KernelError::unsupported(
+                    "EngineData commit info in declarative transaction builders. \
+                     Stage a relation with commit_info_ref",
+                ));
+            }
+            Ok(())
+        }
+    }
 }

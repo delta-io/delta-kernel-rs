@@ -162,7 +162,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// - `isBlindAppend`
     /// - `engineInfo`
     /// - `txnId`
-    /// - `dataChange` and `lastManifestCommit` (adaptiveMetadata)
+    /// - `dataChange` and `lastManifestCommit` (only with the `adaptive-metadata-in-dev` feature)
     ///
     /// Kernel merges the following field if it is set:
     ///

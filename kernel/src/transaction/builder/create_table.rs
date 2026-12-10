@@ -1091,7 +1091,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         engine: &dyn Engine,
         committer: Box<dyn Committer>,
     ) -> Result<CreateTableTransaction<MODE>> {
-        self.common_state.validate()?;
+        self.common_state.validate::<MODE>()?;
 
         // Validate path
         let table_url = try_parse_uri(&self.local_state.path)?;

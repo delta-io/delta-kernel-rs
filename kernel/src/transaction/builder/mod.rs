@@ -167,6 +167,7 @@ impl<T: TransactionType, MODE: ExecutionMode> TransactionBuilder<T, MODE> {
     /// Returns the updated builder. Consecutive calls replace the previous row. Kernel-owned
     /// fields and dedicated parameter or metric maps take precedence over same-named fields in
     /// this row. Build rejects `commit_info` if it does not contain exactly one row.
+    /// Declarative builds reject this row. Stage commit info with `commit_info_ref` instead.
     pub fn with_commit_info(
         mut self,
         commit_info: Box<dyn EngineData>,
@@ -241,13 +242,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::imperative(Imperative::default())]
+    #[case::imperative(Imperative::default(), true)]
     #[cfg_attr(
         feature = "declarative-plans",
-        case::declarative(Declarative::default())
+        case::declarative(Declarative::default(), false)
     )]
     fn custom_type_supports_shared_setters_without_custom_state<MODE: ExecutionMode>(
         #[case] _mode: MODE,
+        #[case] valid: bool,
     ) {
         let builder = TransactionBuilder::<CustomType>::new("test-engine");
         let builder = configure_shared_setters(builder);
@@ -280,6 +282,15 @@ mod tests {
             schema.as_ref(),
             schema_ref! { nullable "a": STRING }.as_ref()
         );
-        builder.common_state.validate().unwrap();
+        let result = builder.common_state.validate::<MODE>();
+        if valid {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error.without_backtrace(),
+                crate::KernelError::Unsupported(_)
+            ));
+        }
     }
 }
