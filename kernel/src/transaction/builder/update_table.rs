@@ -2000,8 +2000,8 @@ mod tests {
         // THEN: the feature gate rejects it
         let error = result.unwrap_err();
         assert!(
-            matches!(&error, Error::Kernel(KernelError::Unsupported(message))
-                if message.contains("allowColumnDefaults")),
+            matches!(&error, Error::Kernel(error) if matches!(error.without_backtrace(),
+                KernelError::Unsupported(message) if message.contains("allowColumnDefaults"))),
             "{error}"
         );
     }
