@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use crate::error::Result;
 use crate::models::{LoadTableResponse, TableIdentifier, UpdateTableRequest};
 
@@ -24,9 +26,10 @@ pub trait UpdateTableClient: Send + Sync {
 /// A client for loading table metadata and commits tracked by UC.
 ///
 /// Implementations are responsible for retries on transient failures.
-#[allow(async_fn_in_trait)]
 pub trait LoadTableClient: Send + Sync {
     /// Loads table metadata and commits tracked by UC.
+    ///
+    /// The returned future is [`Send`] so it can be used in tasks that move between threads.
     ///
     /// `target` selects the table by name. `expected_table_uuid` is the identity the caller
     /// opened. Implementations must return the actual identity in the response metadata rather
@@ -36,9 +39,9 @@ pub trait LoadTableClient: Send + Sync {
     /// For example, a caller opens `catalog.schema.orders` with UUID A. If the table is dropped
     /// and recreated with UUID B, a load by name returns B. The caller must reject that response
     /// because it describes a different table.
-    async fn load_table(
+    fn load_table(
         &self,
         target: &TableIdentifier,
         expected_table_uuid: &str,
-    ) -> Result<LoadTableResponse>;
+    ) -> impl Future<Output = Result<LoadTableResponse>> + Send;
 }

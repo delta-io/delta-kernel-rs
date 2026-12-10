@@ -1,9 +1,10 @@
+use std::future::Future;
 use std::time::Duration;
 
 use rstest::rstest;
 use unity_catalog_delta_client_api::{
-    Commit, CreateStagingTableRequest, DeltaTableUpdate, Error as ApiError, Operation,
-    TableIdentifier, UpdateTableClient, UpdateTableRequest,
+    Commit, CreateStagingTableRequest, DeltaTableUpdate, Error as ApiError, LoadTableResponse,
+    Operation, TableIdentifier, UpdateTableClient, UpdateTableRequest,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -60,7 +61,7 @@ async fn load_table_trait_forwards_identifier_and_preserves_response(
     let client = UCDeltaTableClient::new(config).unwrap();
 
     // WHEN: loading through the trait with the caller's opened table identity.
-    let response = LoadTableClient::load_table(&client, &target, expected_table_uuid)
+    let response = load_table_with_send_future(&client, &target, expected_table_uuid)
         .await
         .unwrap();
 
@@ -269,6 +270,14 @@ async fn table_loads_retry_but_ratification_requests_do_not(
         update_error,
         ApiError::Generic(message) if message == "HTTP error (status 503): "
     ));
+}
+
+fn load_table_with_send_future(
+    client: &impl LoadTableClient,
+    target: &TableIdentifier,
+    expected_table_uuid: &str,
+) -> impl Future<Output = unity_catalog_delta_client_api::Result<LoadTableResponse>> + Send {
+    client.load_table(target, expected_table_uuid)
 }
 
 async fn update_table_error(status: u16, body: &str) -> ApiError {

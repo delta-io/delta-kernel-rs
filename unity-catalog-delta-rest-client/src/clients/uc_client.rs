@@ -38,6 +38,10 @@ fn table_path(catalog: &str, schema: &str, table: &str) -> String {
 /// Loads and creates tables, vends storage credentials, and implements [`LoadTableClient`] and
 /// [`UpdateTableClient`] for table loads and ratification requests. Clones share the underlying
 /// HTTP connection pool.
+///
+/// Use `LoadTableClient::load_table(&client, &target, &expected_table_uuid)` to load through the
+/// trait. Method-call syntax selects the inherent [`load_table`](Self::load_table) method, which
+/// takes separate catalog, schema, and table names.
 #[derive(Debug, Clone)]
 pub struct UCDeltaTableClient {
     http_client: reqwest::Client,
@@ -210,7 +214,7 @@ impl LoadTableClient for UCDeltaTableClient {
         target: &TableIdentifier,
         _expected_table_uuid: &str,
     ) -> unity_catalog_delta_client_api::Result<LoadTableResponse> {
-        self.load_table(&target.catalog, &target.schema, &target.table)
+        UCDeltaTableClient::load_table(self, &target.catalog, &target.schema, &target.table)
             .await
             .map_err(Into::into)
     }
