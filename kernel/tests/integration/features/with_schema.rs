@@ -678,6 +678,14 @@ fn add_identity_annotation(schema: &StructType, _max_id: i64) -> StructType {
     })
 }
 
+fn add_varchar_type(schema: &StructType, _max_id: i64) -> StructType {
+    map_field(schema, "name", |field| {
+        field
+            .clone()
+            .add_metadata([("__CHAR_VARCHAR_TYPE_STRING", "varchar(5)")])
+    })
+}
+
 fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
     map_field(schema, "id", |field| {
         field.clone().add_metadata([(
@@ -704,6 +712,7 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::wrap_existing_column_in_new_struct(wrap_existing_column_in_new_struct, "different parent")]
 #[case::add_current_default(add_current_default, "does not support allowColumnDefaults")]
 #[case::add_identity_annotation(add_identity_annotation, "delta.identity.start")]
+#[case::add_varchar_type(add_varchar_type, "__CHAR_VARCHAR_TYPE_STRING")]
 #[case::change_physical_name(change_physical_name, "inconsistent physical names")]
 #[tokio::test]
 async fn with_schema_rejects_invalid_target(

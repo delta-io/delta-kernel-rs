@@ -170,13 +170,15 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Rename columns, except partition columns, columns in `delta.dataSkippingStatsColumns`, and
     ///   structs that contain them.
     /// - Make a field, an array element, or a map value nullable.
-    /// - Remove default values, change comments and other metadata that Delta does not manage, and
-    ///   reorder fields. Kernel rejects new or changed default values, because tables with
-    ///   `allowColumnDefaults` do not support schema changes yet.
+    /// - Remove `CURRENT_DEFAULT` values, change comments and other metadata that Delta does not
+    ///   manage, and reorder fields. Kernel rejects new or changed default values, because tables
+    ///   with `allowColumnDefaults` do not support schema changes yet.
     ///
-    /// Drops and renames fail on tables with CHECK constraints. Delta-managed annotations, such
-    /// as `delta.typeChanges` and identity, can be omitted or repeated on a field that stays.
-    /// Kernel keeps the current values, and a change fails.
+    /// Drops and renames fail on tables with CHECK constraints. Delta-managed metadata, such as
+    /// `delta.typeChanges`, identity, `EXISTS_DEFAULT`, and `__CHAR_VARCHAR_TYPE_STRING`, can be
+    /// omitted or repeated on a field that stays. Kernel keeps the current values, and a change
+    /// fails. On a renamed field, the `__COLLATIONS` paths use the new name, so omit them or give
+    /// them with the new name.
     ///
     /// Tables that reject schema changes, such as tables with `icebergCompatV2`, enabled column
     /// defaults, or generated columns, also reject `with_schema`, even with the current schema.
