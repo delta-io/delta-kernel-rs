@@ -1,6 +1,6 @@
 //! Engine failures with typed conditions and diagnostic causes.
 
-use std::backtrace::Backtrace;
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::error::Error as StdError;
 use std::fmt;
 
@@ -35,9 +35,9 @@ use crate::schema::DataType;
 /// # Ok::<(), delta_kernel::Error>(())
 /// ```
 pub struct EngineError {
-    condition: Box<EngineErrorCondition>,
+    condition: EngineErrorCondition,
     source: Option<BoxedError>,
-    backtrace: Backtrace,
+    backtrace: Option<Box<Backtrace>>,
 }
 
 /// Classifies an engine failure and carries the diagnostic values for its message.
@@ -84,10 +84,13 @@ impl EngineError {
     /// `source` retains the original error for diagnostics and downcasting. Passing `None` leaves
     /// the source chain empty without changing the condition or message.
     pub fn new(condition: EngineErrorCondition, source: Option<BoxedError>) -> Self {
+        let backtrace = Backtrace::capture();
+        let backtrace =
+            (backtrace.status() == BacktraceStatus::Captured).then(|| Box::new(backtrace));
         Self {
-            condition: Box::new(condition),
+            condition,
             source,
-            backtrace: Backtrace::capture(),
+            backtrace,
         }
     }
 
@@ -96,13 +99,13 @@ impl EngineError {
         &self.condition
     }
 
-    /// Returns the backtrace captured when this error was constructed.
+    /// Returns the backtrace captured when this error was constructed, if capture succeeded.
     ///
     /// Capture follows [`Backtrace::capture`]. Set `RUST_LIB_BACKTRACE` (or `RUST_BACKTRACE` when
     /// it is unset) before the first capture, since Rust caches the environment setting.
-    /// Capture also requires platform support.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
+    /// Returns `None` when capture is disabled or unsupported.
+    pub fn backtrace(&self) -> Option<&Backtrace> {
+        self.backtrace.as_deref()
     }
 }
 

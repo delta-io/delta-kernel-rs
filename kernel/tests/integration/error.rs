@@ -242,15 +242,20 @@ fn test_engine_error_backtrace_survives_envelope() {
     let engine_error = EngineError::new(EngineErrorCondition::Cancelled, None);
     if let Ok(expected) = std::env::var("DELTA_KERNEL_TEST_ENGINE_BACKTRACE") {
         assert_eq!(
-            engine_error.backtrace().status() == BacktraceStatus::Captured,
+            engine_error.backtrace().is_some(),
             expected.parse::<bool>().unwrap(),
         );
     }
+    if let Some(backtrace) = engine_error.backtrace() {
+        assert_eq!(backtrace.status(), BacktraceStatus::Captured);
+    }
+    let expected_pointer = engine_error.backtrace().map(std::ptr::from_ref);
     let expected_backtrace = format!("{:?}", engine_error.backtrace());
     let error = Error::from(engine_error);
     let Error::Engine(error) = error else {
         panic!("expected an engine error");
     };
+    assert_eq!(error.backtrace().map(std::ptr::from_ref), expected_pointer);
     assert_eq!(format!("{:?}", error.backtrace()), expected_backtrace);
     println!("engine backtrace checked");
 }
