@@ -1,19 +1,33 @@
 use std::ffi::c_void;
 use std::panic::panic_any;
+use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use delta_kernel::{KernelError, KernelResult};
+use delta_kernel::committer::{CommitMetadata, CommitResponse, Committer, PublishMetadata};
+use delta_kernel::engine_data::FilteredEngineData;
+use delta_kernel::{Engine, KernelError, KernelResult, KernelResultIterator};
 use delta_kernel_ffi_macros::catch_panics;
 use rstest::rstest;
+use test_utils::{TestAction, actions_to_string};
 
 use super::catch_panic;
+use crate::engine_funcs::{FileReadResultIterator, free_read_result_iter, read_result_next};
 use crate::error::allocation::{DeltaErrorInfo, KernelErrorInfo};
 use crate::error::{ErrorAllocators, ExternResult, FFIKernelError, IntoExternResult};
 use crate::ffi_test_utils::{
     TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains as assert_error,
-    error_only_engine_handle, ok_or_panic, recover_error,
+    error_only_engine_handle, ok_or_panic, recover_error, setup_snapshot,
 };
-use crate::{free_engine, get_snapshot_builder, kernel_string_slice, snapshot_builder_build};
+use crate::handle::Handle;
+use crate::transaction::{
+    KernelUpdateTableOperation, MutableCommitter, new_update_table_txn_builder,
+    update_table_txn_builder_build_with_committer, update_table_txn_commit,
+};
+use crate::{
+    ExclusiveEngineData, NullableCvoid, free_engine, free_engine_data, free_snapshot,
+    get_snapshot_builder, kernel_string_slice, snapshot_builder_build,
+};
 
 struct PanicOnDrop;
 
@@ -225,6 +239,113 @@ fn snapshot_builder_keeps_allocator_alive_during_unwind() {
         FFIKernelError::InternalError,
         "error-only test engine",
     );
+}
+
+#[test]
+fn read_result_next_retires_iterator_after_panic_but_not_after_error() {
+    extern "C" fn visit(context: NullableCvoid, data: Handle<ExclusiveEngineData>) {
+        if let Some(mut count) = context.map(NonNull::cast::<usize>) {
+            unsafe { *count.as_mut() += 1 };
+        }
+        unsafe { free_engine_data(data) };
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let iterator_calls = calls.clone();
+    let data = Box::new(std::iter::from_fn(move || {
+        match iterator_calls.fetch_add(1, Ordering::Relaxed) {
+            0 => Some(Err(KernelError::MissingVersion(7))),
+            1 => panic!("iterator panicked after advancing"),
+            _ => None,
+        }
+    }));
+    let engine = error_only_engine_handle();
+    let iterator = FileReadResultIterator::into_handle(data, unsafe { engine.into_inner() });
+    let mut visits = 0_usize;
+    let context = Some(NonNull::from(&mut visits).cast());
+    let first = unsafe { read_result_next(iterator.shallow_copy(), context, visit) };
+    let second = unsafe { read_result_next(iterator.shallow_copy(), context, visit) };
+    let third = unsafe { read_result_next(iterator.shallow_copy(), context, visit) };
+    unsafe { free_read_result_iter(iterator) };
+
+    assert_error(first, FFIKernelError::MissingVersionError, "7");
+    assert_error(
+        second,
+        FFIKernelError::InternalError,
+        "iterator panicked after advancing",
+    );
+    assert_error(third, FFIKernelError::InternalError, "iterator is retired");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(visits, 0);
+}
+
+struct PanicCommitter(Arc<AtomicUsize>);
+
+impl Committer for PanicCommitter {
+    fn commit(
+        &self,
+        _engine: &dyn Engine,
+        _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        _commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        panic!("commit fixture panic")
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        _engine: &dyn Engine,
+        _publish_metadata: PublishMetadata,
+    ) -> KernelResult<()> {
+        unreachable!()
+    }
+}
+
+impl Drop for PanicCommitter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn commit_panic_drops_consumed_transaction() {
+    let actions = vec![
+        TestAction::Metadata,
+        TestAction::Add("part-1.parquet".into()),
+    ];
+    let (engine, snapshot) = setup_snapshot(actions_to_string(actions)).await.unwrap();
+    let engine_info = "panic-test/1.0";
+    let builder = ok_or_panic(unsafe {
+        new_update_table_txn_builder(
+            snapshot.shallow_copy(),
+            KernelUpdateTableOperation::Write,
+            kernel_string_slice!(engine_info),
+            true,
+            engine.shallow_copy(),
+        )
+    });
+    let drops = Arc::new(AtomicUsize::new(0));
+    let committer: Box<dyn Committer> = Box::new(PanicCommitter(drops.clone()));
+    let committer: Handle<MutableCommitter> = committer.into();
+    let txn = ok_or_panic(unsafe {
+        update_table_txn_builder_build_with_committer(builder, engine.shallow_copy(), committer)
+    });
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+    let result = unsafe { update_table_txn_commit(txn, engine.shallow_copy()) };
+    unsafe {
+        free_snapshot(snapshot);
+        free_engine(engine);
+    }
+    assert_error(
+        result,
+        FFIKernelError::InternalError,
+        "commit fixture panic",
+    );
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
 #[cfg(feature = "declarative-plans")]

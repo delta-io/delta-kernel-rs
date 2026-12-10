@@ -275,18 +275,6 @@ impl ErrorAllocatorSource for ErrorAllocators {
     }
 }
 
-impl ErrorAllocatorSource for &ErrorAllocators {
-    unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T {
-        allocate(*self)
-    }
-}
-
-impl ErrorAllocatorSource for dyn AllocateError + '_ {
-    unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T {
-        allocate(self)
-    }
-}
-
 impl<E: ExternEngine + ?Sized> ErrorAllocatorSource for &E {
     unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T {
         allocate(self.error_allocator())
@@ -308,17 +296,11 @@ pub(crate) trait IntoExternResult<T> {
     /// # Safety
     ///
     /// `alloc` must satisfy [`ErrorAllocatorSource::with_allocator`]'s requirements.
-    unsafe fn into_extern_result(
-        self,
-        alloc: &(impl ErrorAllocatorSource + ?Sized),
-    ) -> ExternResult<T>;
+    unsafe fn into_extern_result(self, alloc: &impl ErrorAllocatorSource) -> ExternResult<T>;
 }
 
 impl<T> IntoExternResult<T> for KernelResult<T> {
-    unsafe fn into_extern_result(
-        self,
-        alloc: &(impl ErrorAllocatorSource + ?Sized),
-    ) -> ExternResult<T> {
+    unsafe fn into_extern_result(self, alloc: &impl ErrorAllocatorSource) -> ExternResult<T> {
         match self {
             Ok(value) => ExternResult::Ok(value),
             Err(error) => ExternResult::Err(unsafe {
@@ -329,10 +311,7 @@ impl<T> IntoExternResult<T> for KernelResult<T> {
 }
 
 impl<T> IntoExternResult<T> for delta_kernel::Result<T> {
-    unsafe fn into_extern_result(
-        self,
-        alloc: &(impl ErrorAllocatorSource + ?Sized),
-    ) -> ExternResult<T> {
+    unsafe fn into_extern_result(self, alloc: &impl ErrorAllocatorSource) -> ExternResult<T> {
         match self {
             Ok(value) => ExternResult::Ok(value),
             Err(error) => ExternResult::Err(unsafe {
