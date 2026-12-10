@@ -19,33 +19,33 @@ cargo install samply
 samply record cargo bench -p delta_kernel_benchmarks --bench workload_bench "some_name"
 ```
 
-### Native memory
+### Heap memory
 
-Enable `native-memory` to measure peak additional requested Rust heap bytes per workload iteration:
+Enable `alloc-tracking` to measure peak additional requested Rust heap bytes per workload iteration:
 
 ```bash
-cargo bench -p delta_kernel_benchmarks --features native-memory --bench workload_bench "some_name"
+cargo bench -p delta_kernel_benchmarks --features alloc-tracking --bench workload_bench "some_name"
 ```
 
 Criterion displays byte units and saves statistics for regression comparisons. Memory benchmark
-names end in `/native_peak_bytes`, keeping their baselines separate from timing results. Save a
+names end in `/heap_peak_bytes`, keeping their baselines separate from timing results. Save a
 baseline, then compare it after changing the code:
 
 ```bash
-cargo bench -p delta_kernel_benchmarks --features native-memory --bench workload_bench \
-  'wideSchemaJsonStats/snapshotLatest' -- --save-baseline native-main
-cargo bench -p delta_kernel_benchmarks --features native-memory --bench workload_bench \
-  'wideSchemaJsonStats/snapshotLatest' -- --baseline native-main
+cargo bench -p delta_kernel_benchmarks --features alloc-tracking --bench workload_bench \
+  'wideSchemaJsonStats/snapshotLatest' -- --save-baseline heap-main
+cargo bench -p delta_kernel_benchmarks --features alloc-tracking --bench workload_bench \
+  'wideSchemaJsonStats/snapshotLatest' -- --baseline heap-main
 ```
 
 Each iteration resets the maximum to its starting live usage; Criterion averages these additional
 peaks. Runner setup and live fixtures are excluded. Temporary results are dropped before the
 iteration ends. The process-wide counters include worker threads, and unrelated concurrent
-allocation can affect the advisory result. RSS, allocator overhead, and allocations outside Rust's
-global allocator are excluded. Run comparisons on the same platform and configuration.
+allocation can affect the advisory result. Stack memory, RSS, allocator overhead, and allocations
+outside Rust's global allocator are excluded. Run comparisons on the same platform and configuration.
 
 The feature installs a tracking allocator and changes the measurement to bytes; use the default
-features for timing. Native memory measurement requires a target with native 64-bit atomics.
+features for timing. Heap memory measurement requires a target with native 64-bit atomics.
 
 ### I/O profiles
 

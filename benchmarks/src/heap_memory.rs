@@ -1,17 +1,17 @@
-//! Criterion measurements of peak additional requested Rust allocation bytes.
+//! Criterion measurements of peak additional requested Rust heap allocation bytes.
 
 use criterion::measurement::{Measurement, ValueFormatter};
-use delta_kernel_ffi::{get_native_memory_stats, reset_native_memory_stats};
+use delta_kernel_ffi::{get_heap_memory_stats, reset_heap_memory_stats};
 
 /// Measures process-wide allocation peaks relative to live bytes at the start of each iteration.
 ///
 /// Runner setup is excluded. Allocations on worker threads are included, as are unrelated
 /// concurrent allocations. Callers must serialize measurements and wait for workload tasks to
-/// finish before returning. The counters measure requested Rust bytes, not RSS or allocator
-/// overhead.
-pub struct NativeMemory;
+/// finish before returning. The counters measure requested Rust heap bytes. Stack memory, RSS,
+/// and allocator overhead are excluded.
+pub struct HeapMemory;
 
-impl NativeMemory {
+impl HeapMemory {
     /// Sums separate measurement windows so Criterion can compute bytes per workload iteration.
     ///
     /// Use this with [`criterion::Bencher::iter_custom`]. A single window around a batch would
@@ -23,16 +23,16 @@ impl NativeMemory {
     }
 }
 
-impl Measurement for NativeMemory {
+impl Measurement for HeapMemory {
     type Intermediate = u64;
     type Value = f64;
 
     fn start(&self) -> Self::Intermediate {
-        reset_native_memory_stats().current_bytes
+        reset_heap_memory_stats().current_bytes
     }
 
     fn end(&self, baseline: Self::Intermediate) -> Self::Value {
-        get_native_memory_stats().max_bytes.saturating_sub(baseline) as f64
+        get_heap_memory_stats().max_bytes.saturating_sub(baseline) as f64
     }
 
     fn add(&self, first: &Self::Value, second: &Self::Value) -> Self::Value {

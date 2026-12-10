@@ -1,8 +1,8 @@
-#![cfg(feature = "native-memory")]
+#![cfg(feature = "alloc-tracking")]
 
 use std::hint::black_box;
 
-use delta_kernel_benchmarks::native_memory::NativeMemory;
+use delta_kernel_benchmarks::heap_memory::HeapMemory;
 
 #[test]
 fn excludes_live_fixtures_and_rebases_each_iteration_after_a_larger_peak() {
@@ -12,10 +12,10 @@ fn excludes_live_fixtures_and_rebases_each_iteration_after_a_larger_peak() {
     drop(black_box(vec![0_u8; 4 * WORKLOAD_BYTES]));
 
     // WHEN: measuring repeated temporary allocations, followed by a smaller workload.
-    let peak = NativeMemory.measure_iterations(3, || {
+    let peak = HeapMemory.measure_iterations(3, || {
         drop(black_box(vec![0_u8; WORKLOAD_BYTES]));
     });
-    let smaller_peak = NativeMemory.measure_iterations(2, || {
+    let smaller_peak = HeapMemory.measure_iterations(2, || {
         drop(black_box(vec![0_u8; WORKLOAD_BYTES / 2]));
     });
 

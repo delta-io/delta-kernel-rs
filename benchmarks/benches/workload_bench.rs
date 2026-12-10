@@ -1,12 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(not(feature = "native-memory"))]
+#[cfg(not(feature = "alloc-tracking"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use delta_kernel::metrics::WithMetricsReporterLayer;
-#[cfg(feature = "native-memory")]
-use delta_kernel_benchmarks::native_memory::NativeMemory;
+#[cfg(feature = "alloc-tracking")]
+use delta_kernel_benchmarks::heap_memory::HeapMemory;
 use delta_kernel_benchmarks::registry::BenchRegistry;
 use delta_kernel_benchmarks::runners::{
     SnapshotConstructionRunner, WorkloadRunner, benchmark_name, configured_benchmark_name,
@@ -17,9 +17,9 @@ use delta_kernel_workloads::models::{ReadOperation, Spec};
 use test_utils::CountingReporter;
 use tracing_subscriber::util::SubscriberInitExt;
 
-#[cfg(feature = "native-memory")]
-type BenchCriterion = Criterion<NativeMemory>;
-#[cfg(not(feature = "native-memory"))]
+#[cfg(feature = "alloc-tracking")]
+type BenchCriterion = Criterion<HeapMemory>;
+#[cfg(not(feature = "alloc-tracking"))]
 type BenchCriterion = Criterion;
 
 // Checked-in registry mapping each benchmark to its harness configs. Lives under the crate root
@@ -95,7 +95,7 @@ fn workload_benchmarks(c: &mut BenchCriterion) {
 // Registers a workload with Criterion and benchmarks its `execute()` function.
 // After timing completes, runs one IO-profiling iteration and prints per-call storage and
 // log-replay counts. The IO profile is skipped when Criterion filters out the benchmark.
-#[cfg(not(feature = "native-memory"))]
+#[cfg(not(feature = "alloc-tracking"))]
 fn run_benchmark(c: &mut BenchCriterion, runner: &dyn WorkloadRunner, reporter: &CountingReporter) {
     let bench_ran = AtomicBool::new(false);
     c.bench_function(runner.name(), |b| {
@@ -109,27 +109,27 @@ fn run_benchmark(c: &mut BenchCriterion, runner: &dyn WorkloadRunner, reporter: 
     }
 }
 
-#[cfg(feature = "native-memory")]
+#[cfg(feature = "alloc-tracking")]
 fn run_benchmark(
     c: &mut BenchCriterion,
     runner: &dyn WorkloadRunner,
     _reporter: &CountingReporter,
 ) {
-    c.bench_function(&format!("{}/native_peak_bytes", runner.name()), |b| {
+    c.bench_function(&format!("{}/heap_peak_bytes", runner.name()), |b| {
         b.iter_custom(|iterations| {
-            NativeMemory.measure_iterations(iterations, || {
+            HeapMemory.measure_iterations(iterations, || {
                 runner.execute().expect("Benchmark execution failed");
             })
         });
     });
 }
 
-#[cfg(not(feature = "native-memory"))]
+#[cfg(not(feature = "alloc-tracking"))]
 criterion_group!(benches, workload_benchmarks);
-#[cfg(feature = "native-memory")]
+#[cfg(feature = "alloc-tracking")]
 criterion_group! {
     name = benches;
-    config = Criterion::default().with_measurement(NativeMemory);
+    config = Criterion::default().with_measurement(HeapMemory);
     targets = workload_benchmarks
 }
 criterion_main!(benches);
