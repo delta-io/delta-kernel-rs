@@ -175,6 +175,7 @@ impl SchemaDiff {
     ///   data files store the columns.
     /// - Any other pair: no field keeps its identity. The diff removes every top-level field of
     ///   `before` and adds every top-level field of `after`, in schema order, and has no updates.
+    ///   This result reflects the change of the mode, not edits to the columns.
     ///
     /// Each schema is first checked for its own mode invariants, with the same validation that
     /// the schema of every table version passes. Errors come in this order: the schema before is
@@ -193,17 +194,17 @@ impl SchemaDiff {
             MakePhysical::validate_read_column_mapping(mode, schema)
                 .map_err(|source| SchemaDiffError::InvalidSchema { side, source })?;
         }
-        let check_field_ids = before_mode == after_mode && before_mode != ColumnMappingMode::None;
-        let diff = match Matching::for_modes(before_mode, after_mode) {
-            Matching::PhysicalName => {
-                SchemaWalk::run(before, before_mode, after, after_mode, check_field_ids)?
+        Ok(match Matching::for_modes(before_mode, after_mode) {
+            Matching::PhysicalName { check_field_ids } => {
+                let diff =
+                    SchemaWalk::run(before, before_mode, after, after_mode, check_field_ids)?;
+                if check_field_ids {
+                    check_physical_names(before, after, before_mode)?;
+                }
+                diff
             }
             Matching::ReplaceAll => replace_all_fields(before, after),
-        };
-        if check_field_ids {
-            check_physical_names(before, after, before_mode)?;
-        }
-        Ok(diff)
+        })
     }
 
     /// Returns true if there are no differences between the schemas
@@ -292,8 +293,9 @@ impl SchemaDiff {
 /// modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Matching {
-    /// Fields are matched by `StructField::physical_name`, each schema with its own mode.
-    PhysicalName,
+    /// Fields are matched by `StructField::physical_name`, each schema with its own mode. If
+    /// `check_field_ids` is set, the field IDs are also checked against the matching.
+    PhysicalName { check_field_ids: bool },
     /// No field keeps its identity.
     ReplaceAll,
 }
@@ -301,12 +303,19 @@ enum Matching {
 impl Matching {
     fn for_modes(before_mode: ColumnMappingMode, after_mode: ColumnMappingMode) -> Self {
         match (before_mode, after_mode) {
-            // Within one mode, the data files store a field under the same name before and after.
+            // Within `name` or `id` mode, the data files store a field under the same physical name
+            // before and after, and the field keeps its field ID.
+            (ColumnMappingMode::Name, ColumnMappingMode::Name)
+            | (ColumnMappingMode::Id, ColumnMappingMode::Id) => Self::PhysicalName {
+                check_field_ids: true,
+            },
+            // Without column mapping, the data files store a field under its name, and field IDs
+            // are at most stale annotations. Turning on `name` mode keeps the names as physical
+            // names.
             (ColumnMappingMode::None, ColumnMappingMode::None)
-            | (ColumnMappingMode::Name, ColumnMappingMode::Name)
-            | (ColumnMappingMode::Id, ColumnMappingMode::Id)
-            // Turning on `name` mode keeps the names as physical names.
-            | (ColumnMappingMode::None, ColumnMappingMode::Name) => Self::PhysicalName,
+            | (ColumnMappingMode::None, ColumnMappingMode::Name) => Self::PhysicalName {
+                check_field_ids: false,
+            },
             // Turning column mapping off, turning it on in `id` mode, or switching between `name`
             // and `id` changes how readers find the columns in the data files. Data files written
             // before may not be readable as the same columns afterwards.
@@ -4199,6 +4208,26 @@ mod tests {
             assert_eq!(ordered_paths(&diff.added_fields), columns(&["a", "s"]));
             assert!(diff.updated_fields.is_empty());
         }
+    }
+
+    #[rstest]
+    #[case::name_to_id(ColumnMappingMode::Name, ColumnMappingMode::Id)]
+    #[case::id_to_none(ColumnMappingMode::Id, ColumnMappingMode::None)]
+    fn test_replacing_every_field_is_breaking_only_for_a_required_field_after(
+        #[case] before_mode: ColumnMappingMode,
+        #[case] after_mode: ColumnMappingMode,
+        #[values(true, false)] after_nullable: bool,
+    ) {
+        // GIVEN: a required field before, and the same field, required or not, after a mode
+        // change that replaces every field
+        let before = schema! { (create_field_with_id("a", DataType::INTEGER, false, 1)) };
+        let after = schema! { (create_field_with_id("a", DataType::INTEGER, after_nullable, 1)) };
+
+        // WHEN: the schemas are diffed
+        let diff = SchemaDiff::try_new(&before, before_mode, &after, after_mode).unwrap();
+
+        // THEN: only the added field decides whether the diff is breaking
+        assert_eq!(diff.has_breaking_changes(), !after_nullable);
     }
 
     #[test]
