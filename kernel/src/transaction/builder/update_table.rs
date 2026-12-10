@@ -172,6 +172,13 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// or map field also needs nested IDs in `delta.columnMapping.nested.ids`. Kernel gives them to
     /// a field without annotations. The Iceberg compatibility checks for writes also apply.
     ///
+    /// A new field with its own ID can also have its own nested IDs, on any table. Then the
+    /// annotation must have exactly the keys `<physical name>.element`, `.key`, and `.value` that
+    /// the type of the field needs. Each nested ID must be a 32-bit ID that is larger than
+    /// `delta.columnMapping.maxColumnId` and is not used by another new field. A `file` element,
+    /// key, or value also uses the six IDs after its nested ID. `parquet.field.nested.ids` is
+    /// rejected.
+    ///
     /// Kernel accepts these changes:
     /// - Add nullable columns.
     /// - Drop columns, except partition columns, clustering columns, columns in

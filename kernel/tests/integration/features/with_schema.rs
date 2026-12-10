@@ -506,8 +506,15 @@ async fn with_schema_renames_a_collated_column(
     Ok(())
 }
 
+#[rstest]
+#[case::past_the_32_bit_limit(i64::from(i32::MAX), None, "32-bit")]
+#[case::used_by_another_new_field(100, Some(103), "used more than once")]
 #[tokio::test]
-async fn with_schema_rejects_file_element_whose_reserved_ids_exceed_32_bits() -> Result<()> {
+async fn with_schema_checks_the_reserved_ids_of_a_file_element(
+    #[case] element_id: i64,
+    #[case] other_field_id: Option<i64>,
+    #[case] error_contains: &str,
+) -> Result<()> {
     // GIVEN: a table with a file column
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = Arc::new(StructType::try_new([
@@ -521,8 +528,8 @@ async fn with_schema_rejects_file_element_whose_reserved_ids_exceed_32_bits() ->
         &[("delta.columnMapping.mode", "name")],
     )?;
 
-    // WHEN: an added `array<file>` column gives its element the largest 32-bit ID, so the
-    // reserved sub-field IDs of the element go past the limit
+    // WHEN: an added `array<file>` column gives its element `element_id`, and another new field
+    // can take one of the six IDs that the element reserves
     let id = max_column_id(&v0) + 1;
     let field = new_field(
         "files",
@@ -532,12 +539,15 @@ async fn with_schema_rejects_file_element_whose_reserved_ids_exceed_32_bits() ->
     )
     .add_metadata([(
         ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
-        MetadataValue::Other(json!({ format!("col-new-{id}.element"): i32::MAX })),
+        MetadataValue::Other(json!({ format!("col-new-{id}.element"): element_id })),
     )]);
-    let target = with_field_appended(&v0.schema(), field);
+    let mut target = with_field_appended(&v0.schema(), field);
+    if let Some(other_id) = other_field_id {
+        target = with_field_appended(&target, new_field("c", DataType::STRING, true, other_id));
+    }
 
     // THEN: the target is rejected
-    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), "32-bit");
+    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
     Ok(())
 }
 

@@ -111,8 +111,8 @@ pub(crate) fn evolve_to_target_schema(
 // === ID assignment ===
 
 /// Gives a column mapping ID and a physical name to each field that has neither. A field
-/// that has only one of them causes an error. If `assign_nested_ids` is `true`, array and map
-/// fields also get nested IDs.
+/// that has only one of them causes an error. If `assign_nested_ids` is `true`, the array and
+/// map fields that get their ID from Kernel, and those in their subtree, also get nested IDs.
 struct ColumnMappingAssigner {
     max_id: i64,
     assign_nested_ids: bool,
