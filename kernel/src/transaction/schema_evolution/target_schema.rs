@@ -569,7 +569,13 @@ mod tests {
     #[case::stats_column(&["c"], false, "c", "d", "delta.dataSkippingStatsColumns")]
     #[case::struct_with_a_stats_column(&["S.A"], false, "s", "t", "delta.dataSkippingStatsColumns")]
     #[case::nested_stats_column(&["s.a"], false, "s.a", "s.b", "delta.dataSkippingStatsColumns")]
-    #[case::renamed_parent_and_child(&["s.a"], false, "s.a", "t.b", "delta.dataSkippingStatsColumns")]
+    #[case::renamed_parent_and_child(
+        &["s.a"],
+        false,
+        "s.a",
+        "t.b",
+        "delta.dataSkippingStatsColumns"
+    )]
     #[case::check_constraints(&[], true, "c", "d", "CHECK constraints")]
     fn renaming_a_protected_column_is_rejected(
         #[case] stats_columns: &[&str],

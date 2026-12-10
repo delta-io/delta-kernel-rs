@@ -716,7 +716,11 @@ async fn with_schema_rejects_invalid_target(
 }
 
 #[rstest]
-#[case::drop_partition_column(DataLayout::partitioned(["name"]), None, "Cannot drop partition column")]
+#[case::drop_partition_column(
+    DataLayout::partitioned(["name"]),
+    None,
+    "Cannot drop partition column"
+)]
 #[case::rename_partition_column(
     DataLayout::partitioned(["name"]),
     Some("renamed"),
