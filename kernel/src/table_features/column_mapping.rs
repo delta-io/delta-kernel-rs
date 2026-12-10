@@ -476,7 +476,7 @@ type NestedFieldIds = serde_json::Map<String, serde_json::Value>;
 /// +1, `offset` = +2, `size` = +3, `content_type` = +4, `checksum` = +5, `inline` = +6). The
 /// offsets match the Iceberg `FILE` type. The sub-fields are implicit (they are not schema
 /// fields), so their ids are reserved rather than stored.
-const FILE_SUBFIELD_ID_COUNT: i64 = 6;
+pub(crate) const FILE_SUBFIELD_ID_COUNT: i64 = 6;
 
 /// If `data_type` is a `file`, advances `max_id` past the ids reserved for its sub-fields, given
 /// that the `file` itself has id `id`. A no-op for every other type.
