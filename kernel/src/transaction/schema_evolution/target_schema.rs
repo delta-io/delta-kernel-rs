@@ -759,9 +759,10 @@ mod tests {
     #[test]
     fn changed_exists_default_is_rejected() {
         let error = reconcile(&[(EXISTS_DEFAULT, "'a'")], &[(EXISTS_DEFAULT, "'b'")]).unwrap_err();
-        assert!(
-            matches!(error.without_backtrace(), KernelError::Schema(message) if message.contains(EXISTS_DEFAULT))
-        );
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Schema(message) if message.contains(EXISTS_DEFAULT)
+        ));
     }
 
     fn annotation_value(key: &ColumnMetadataKey, id: i64) -> MetadataValue {
@@ -799,7 +800,10 @@ mod tests {
         if target == Some(6) {
             let error = result.unwrap_err();
             assert!(
-                matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains(key.as_ref())),
+                matches!(
+                    error.without_backtrace(),
+                    KernelError::Schema(m) if m.contains(key.as_ref())
+                ),
                 "{error}"
             );
         } else {
@@ -863,7 +867,10 @@ mod tests {
             Some(_) => {
                 let error = result.unwrap_err();
                 assert!(
-                    matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains(EXISTS_DEFAULT)),
+                    matches!(
+                        error.without_backtrace(),
+                        KernelError::Schema(m) if m.contains(EXISTS_DEFAULT)
+                    ),
                     "{error}"
                 );
             }
@@ -1041,7 +1048,10 @@ mod tests {
             Err(error) => {
                 assert!(!accepted, "{error}");
                 assert!(
-                    matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains("__COLLATIONS")),
+                    matches!(
+                        error.without_backtrace(),
+                        KernelError::Schema(m) if m.contains("__COLLATIONS")
+                    ),
                     "{error}"
                 );
             }
