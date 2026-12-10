@@ -136,16 +136,24 @@ impl<'a> ValidationContext<'a> {
 /// Updated fields come first, because a field that moves into an added struct also has an
 /// added ancestor, and the caller must get the error about the move.
 fn validate_schema_diff(context: &ValidationContext<'_>, diff: &SchemaDiff) -> KernelResult<()> {
-    for update in &diff.updated_fields {
+    // The diff lists have no fixed order. Sort them so that the same target gives the same error.
+    let mut updated: Vec<_> = diff.updated_fields.iter().collect();
+    updated.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut removed: Vec<_> = diff.removed_fields.iter().collect();
+    removed.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut added: Vec<_> = diff.added_fields.iter().collect();
+    added.sort_by(|a, b| a.path.cmp(&b.path));
+
+    for update in updated {
         validate_updated_field(update)?;
     }
-    if let Some(removed) = diff.removed_fields.first() {
+    if let Some(removed) = removed.first() {
         return Err(KernelError::unsupported(format!(
             "Cannot drop column '{}': dropping columns is not supported",
             removed.path
         )));
     }
-    for added in &diff.added_fields {
+    for added in added {
         validate_added_field(context, added)?;
     }
     Ok(())
@@ -173,6 +181,9 @@ fn validate_added_field_annotations(
 ) -> KernelResult<()> {
     let name = field.name();
     let id = column_mapping_id(field)?;
+    validate_column_mapping_id(id).map_err(|e| {
+        KernelError::schema(format!("Cannot add column '{name}' under '{path}': {e}"))
+    })?;
     require!(
         id > context.current_max_column_id,
         KernelError::schema(format!(

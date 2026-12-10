@@ -167,7 +167,8 @@ async fn with_schema_adds_top_level_and_nested_columns(
     let v1 = write_ids(&v0, &engine, vec![1, 2]).await?;
     let old_max = max_column_id(&v1);
 
-    // WHEN: one commit adds a top-level column and a column inside the struct `s`
+    // WHEN: one commit adds a top-level column, a column inside the struct `s`, and a struct
+    // column `t` with two children
     let target = map_field(&v1.schema(), "s", |field| {
         let DataType::Struct(inner) = field.data_type() else {
             panic!("s is a struct")
@@ -179,6 +180,11 @@ async fn with_schema_adds_top_level_and_nested_columns(
         &target,
         new_field("country", DataType::STRING, true, old_max + 1),
     );
+    let children = StructType::try_new([
+        new_field("p", DataType::STRING, true, old_max + 4),
+        new_field("q", DataType::STRING, true, old_max + 5),
+    ])?;
+    let target = with_field_appended(&target, new_field("t", children, true, old_max + 3));
     let v2 = alter_to(&v1, target.clone(), engine.as_ref())?;
 
     // THEN: the new schema is in the commit and in a fresh snapshot, and `maxColumnId` covers the
@@ -187,14 +193,23 @@ async fn with_schema_adds_top_level_and_nested_columns(
     for snapshot in [&v2, &fresh] {
         assert_eq!(snapshot.version(), 2);
         assert_eq!(snapshot.schema().as_ref(), &target);
-        assert_eq!(max_column_id(snapshot), old_max + 2);
+        assert_eq!(max_column_id(snapshot), old_max + 5);
     }
 
-    // AND: the existing data reads null for the added column
+    // AND: the existing rows are still there, and they read null for the added column
+    let mut ids = Vec::new();
     for batch in read_all(&fresh, &engine)? {
         let country = batch.column_by_name("country").expect("added column");
         assert_eq!(country.null_count(), batch.num_rows());
+        let id = batch.column_by_name("id").expect("id column");
+        let id = id
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("int column");
+        ids.extend(id.iter().map(|id| id.unwrap()));
     }
+    ids.sort();
+    assert_eq!(ids, [1, 2]);
     Ok(())
 }
 
@@ -220,6 +235,62 @@ async fn with_schema_during_write_exposes_new_schema_to_write_state() -> Result<
     assert!(write_context.logical_data_schema().contains("country"));
     let post = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
     assert!(post.schema().contains("country"));
+    Ok(())
+}
+
+#[rstest]
+#[case::field("id")]
+#[case::array_element("arr")]
+#[case::map_value("m")]
+#[tokio::test]
+async fn with_schema_relaxing_nullability_writes_metadata_in_a_data_operation(
+    #[case] column: &str,
+) -> Result<()> {
+    // GIVEN: a table with a required field, an array without null elements, and a map without
+    // null values
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = Arc::new(StructType::try_new([
+        StructField::not_null("id", DataType::INTEGER),
+        StructField::nullable("arr", ArrayType::new(DataType::INTEGER, false)),
+        StructField::nullable(
+            "m",
+            MapType::new(DataType::STRING, DataType::INTEGER, false),
+        ),
+    ])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+
+    // WHEN: a data operation makes `column` nullable
+    let target = map_field(&v0.schema(), column, |field| match field.data_type() {
+        DataType::Array(_) => with_data_type(field, ArrayType::new(DataType::INTEGER, true)),
+        DataType::Map(_) => with_data_type(
+            field,
+            MapType::new(DataType::STRING, DataType::INTEGER, true),
+        ),
+        _ => StructField {
+            nullable: true,
+            ..field.clone()
+        },
+    });
+    let post = v0
+        .clone()
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_schema(Arc::new(target.clone()))
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    // THEN: the commit has a Metadata action, and a fresh snapshot has the nullable type
+    assert_eq!(
+        read_actions_from_commit(post.table_root(), 1, "metaData")?.len(),
+        1
+    );
+    let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(fresh.schema().as_ref(), &target);
     Ok(())
 }
 
@@ -463,6 +534,36 @@ fn add_id_not_above_max(schema: &StructType, _max_id: i64) -> StructType {
     with_field_appended(schema, new_field("c", DataType::STRING, true, 0))
 }
 
+fn add_id_above_32_bits(schema: &StructType, _max_id: i64) -> StructType {
+    let id = i64::from(i32::MAX) + 1;
+    with_field_appended(schema, new_field("c", DataType::STRING, true, id))
+}
+
+fn add_struct_with_child(schema: &StructType, max_id: i64, child: StructField) -> StructType {
+    let children = StructType::try_new([child]).unwrap();
+    with_field_appended(schema, new_field("t", children, true, max_id + 1))
+}
+
+fn add_child_id_not_above_max(schema: &StructType, max_id: i64) -> StructType {
+    // The schema does not use ID 0, but 0 is not larger than the maximum ID.
+    let child = new_field("p", DataType::STRING, true, 0);
+    add_struct_with_child(schema, max_id, child)
+}
+
+fn add_child_reusing_physical_name(schema: &StructType, max_id: i64) -> StructType {
+    let existing = schema
+        .field("name")
+        .unwrap()
+        .get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName)
+        .unwrap()
+        .clone();
+    let child = new_field("p", DataType::STRING, true, max_id + 2).add_metadata([(
+        ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+        existing,
+    )]);
+    add_struct_with_child(schema, max_id, child)
+}
+
 fn add_reusing_physical_name(schema: &StructType, max_id: i64) -> StructType {
     let existing = schema
         .field("name")
@@ -548,6 +649,9 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::add_metadata_column(add_metadata_column, "Metadata columns")]
 #[case::add_timestamp_ntz_without_feature(add_timestamp_ntz_without_feature, "timestampNtz")]
 #[case::add_not_null(add_not_null, "non-nullable")]
+#[case::add_id_above_32_bits(add_id_above_32_bits, "32-bit")]
+#[case::add_child_id_not_above_max(add_child_id_not_above_max, "must be greater than")]
+#[case::add_child_reusing_physical_name(add_child_reusing_physical_name, "already used")]
 #[case::add_id_not_above_max(add_id_not_above_max, "must be greater than")]
 #[case::add_reusing_physical_name(add_reusing_physical_name, "already used")]
 #[case::add_with_default(add_with_default, "CURRENT_DEFAULT")]
