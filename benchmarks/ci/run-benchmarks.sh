@@ -98,9 +98,12 @@ import sys
 
 package = next(package for package in json.load(sys.stdin)["packages"]
                if package["name"] == "delta_kernel_benchmarks")
-features = ["delta_kernel/vendored-protoc"]
-if "declarative" in package["features"]:
-    features.insert(0, "declarative")
+if "ci" in package["features"]:
+    features = ["ci"]
+elif "declarative" in package["features"]:
+    features = ["declarative", "delta_kernel/vendored-protoc"]
+else:
+    features = ["delta_kernel/vendored-protoc"]
 print(",".join(features))
 ')
   (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/$phase/criterion" \

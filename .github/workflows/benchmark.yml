@@ -73,7 +73,7 @@ jobs:
       - name: Compile bench harness
         run: |
           (cd benchmarks && cargo bench --locked \
-            --features declarative,delta_kernel/vendored-protoc \
+            --features ci \
             --bench workload_bench --no-run)
 
   bench-merge-queue-noop:

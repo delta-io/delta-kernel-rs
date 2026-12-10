@@ -97,10 +97,7 @@ fn run_benchmark(c: &mut Criterion, runner: &dyn WorkloadRunner, reporter: &Coun
     });
     if bench_ran.load(Ordering::Relaxed) {
         if !runner.supports_io_profile() {
-            println!(
-                "\n  [io] {}: unavailable for synchronous test engine",
-                runner.name()
-            );
+            println!("\n  [io] {}: unavailable", runner.name());
             return;
         }
         reporter.reset();

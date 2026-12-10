@@ -116,7 +116,7 @@ class BenchmarkScriptTests(unittest.TestCase):
         self.base_sha = self.git("rev-parse", "HEAD").strip()
         self.git("checkout", "--quiet", "-b", "changes")
         shutil.copyfile(source_directory / "parse_critcmp.py", formatter)
-        self.features_file.write_text('{"declarative": []}\n')
+        self.features_file.write_text('{"ci": [], "declarative": []}\n')
         self.git("add", ".")
         self.git("commit", "--quiet", "-m", "changes")
         self.changes_sha = self.git("rev-parse", "HEAD").strip()
@@ -232,8 +232,7 @@ class BenchmarkScriptTests(unittest.TestCase):
                         call["arguments"],
                         [
                             "bench", "--locked", "--features",
-                            ("declarative," if phase == "changes" else "")
-                            + "delta_kernel/vendored-protoc",
+                            "ci" if phase == "changes" else "delta_kernel/vendored-protoc",
                             "--bench", "workload_bench", "--",
                             "--save-baseline", phase, "snapshotLatest|readMetadata",
                         ],
@@ -249,16 +248,20 @@ class BenchmarkScriptTests(unittest.TestCase):
                 self.assertEqual(self.outputs()["archive_results"], "false")
                 previous_results = results
 
-    def test_declarative_feature_selection_follows_each_revision(self):
-        for base_declarative in (False, True):
-            for changes_declarative in (False, True):
-                with self.subTest(base=base_declarative, changes=changes_declarative):
+    def test_benchmark_feature_selection_follows_each_revision(self):
+        feature_sets = (
+            ({}, "delta_kernel/vendored-protoc"),
+            ({"declarative": []}, "declarative,delta_kernel/vendored-protoc"),
+            ({"ci": [], "declarative": []}, "ci"),
+        )
+        for base_features, base_expected in feature_sets:
+            for changes_features, changes_expected in feature_sets:
+                with self.subTest(base=base_expected, changes=changes_expected):
                     # GIVEN: each revision independently advertises its benchmark features.
-                    for branch, declarative in (
-                        ("main", base_declarative), ("changes", changes_declarative)
+                    for branch, features in (
+                        ("main", base_features), ("changes", changes_features)
                     ):
                         self.git("checkout", "--quiet", branch)
-                        features = {"declarative": []} if declarative else {}
                         self.features_file.write_text(json.dumps(features))
                         self.git("commit", "--quiet", "--allow-empty", "-am", "set features")
                     self.changes_sha = self.git("rev-parse", "HEAD").strip()
@@ -272,15 +275,11 @@ class BenchmarkScriptTests(unittest.TestCase):
                         if call["tool"] == "cargo" and call["arguments"][0] == "bench"
                     ]
                     self.assertEqual(len(benchmarks), 2)
-                    for call, declarative in zip(
-                        benchmarks, (changes_declarative, base_declarative)
+                    for call, expected in zip(
+                        benchmarks, (changes_expected, base_expected)
                     ):
                         features = call["arguments"][call["arguments"].index("--features") + 1]
-                        self.assertEqual(
-                            features,
-                            ("declarative," if declarative else "")
-                            + "delta_kernel/vendored-protoc",
-                        )
+                        self.assertEqual(features, expected)
 
     def test_partial_output_survives_benchmark_failure(self):
         for phase in ("changes", "base"):
