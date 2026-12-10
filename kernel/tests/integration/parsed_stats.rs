@@ -12,7 +12,7 @@ use delta_kernel::arrow::compute::filter_record_batch;
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::util::display::{ArrayFormatter, FormatOptions};
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::expressions::{Predicate as Pred, expr};
+use delta_kernel::expressions::{Predicate as Pred, column_name, expr};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
@@ -20,9 +20,12 @@ use delta_kernel::table_features::ColumnMappingMode;
 use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
-use test_utils::table_builder::{FeatureSet, LogState, TableConfig, unpartitioned, version_latest};
+use test_utils::table_builder::{
+    FeatureSet, LogState, TableConfig, no_checkpoint_stats, unpartitioned, version_latest,
+};
 use test_utils::{
-    add_commit, create_table_and_load_snapshot, get_column, test_context, test_table_setup_mt,
+    LoggingTest, add_commit, create_table_and_load_snapshot, get_column, test_context,
+    test_table_setup_mt,
 };
 use url::Url;
 
@@ -338,6 +341,211 @@ async fn checkpoint_preserves_missing_empty_and_populated_stats_shapes()
     );
 
     Ok(())
+}
+
+#[rstest]
+#[case::missing_from_typed_schema("1", false)]
+#[case::present_with_null_file("2", true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_stats_diagnostic_for_predicate_free_listing(
+    #[case] indexed_columns: &str,
+    #[case] has_typed_bound: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: the checkpoint indexes either one or both columns, but the Add JSON has bounds for
+    // both. A second file contains only nulls in the requested column.
+    let (_tmp, table_path, engine) = test_table_setup_mt()?;
+    let table_url = Url::from_directory_path(&table_path).unwrap();
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        schema_ref! { nullable "id": LONG, nullable "requested_key": LONG },
+        engine.as_ref(),
+        &[
+            ("delta.checkpoint.writeStatsAsStruct", "true"),
+            ("delta.checkpoint.writeStatsAsJson", "true"),
+            ("delta.dataSkippingNumIndexedCols", indexed_columns),
+        ],
+    )?;
+    let adds = [("bounded.parquet", Some(4)), ("all-null.parquet", None)].map(|(path, bound)| {
+        let stats = json!({
+            "numRecords": 1,
+            "minValues": {"id": 1, "requested_key": bound},
+            "maxValues": {"id": 1, "requested_key": bound},
+            "nullCount": {"id": 0, "requested_key": i32::from(bound.is_none())},
+        });
+        json!({"add": {"path": path, "partitionValues": {}, "size": 1,
+            "modificationTime": 1, "dataChange": true, "stats": stats.to_string()}})
+        .to_string()
+    });
+    add_commit(
+        table_url.as_str(),
+        &LocalFileSystem::new(),
+        snapshot.version() + 1,
+        adds.join("\n"),
+    )
+    .await?;
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
+    snapshot.checkpoint(engine.as_ref(), None)?;
+    let checkpoint = read_parquet_file(&load_existing_single_file_checkpoint_path(
+        &table_path,
+        snapshot.version(),
+    ));
+    let add = get_column!(checkpoint, "add", StructArray);
+    let json_stats = get_column!(add, "stats", StringArray);
+    let paths = get_column!(add, "path", StringArray);
+    let bounded_row = paths
+        .iter()
+        .position(|p| p == Some("bounded.parquet"))
+        .unwrap();
+    let null_row = paths
+        .iter()
+        .position(|p| p == Some("all-null.parquet"))
+        .unwrap();
+    let bounded_json: serde_json::Value = serde_json::from_str(json_stats.value(bounded_row))?;
+    let typed = get_column!(add, STATS_PARSED, StructArray);
+    for stat in [MIN_VALUES, MAX_VALUES] {
+        assert_eq!(bounded_json[stat]["requested_key"], 4);
+        let fields = get_column!(typed, stat, StructArray);
+        let leaf = fields.column_by_name("requested_key");
+        assert_eq!(leaf.is_some(), has_typed_bound);
+        if let Some(leaf) = leaf {
+            assert!(leaf.is_null(null_row));
+        }
+    }
+
+    // WHEN: a connector requests structured bounds for later pruning without pushing a predicate.
+    let scan = Snapshot::builder_for(table_url)
+        .build(engine.as_ref())?
+        .scan_builder()
+        .with_correlation_id("listing-diagnostic-test")
+        .with_stats(StatsOptions::struct_columns(vec![
+            column_name!("id"),
+            column_name!("requested_key"),
+        ]))
+        .build()?;
+    let capture = LoggingTest::new();
+    let metadata = scan.scan_metadata(engine.as_ref())?;
+
+    // THEN: the schema decision is visible before reading any batch, even when a file has nulls.
+    let logs = capture.logs();
+    let event = checkpoint_stats_event(&logs);
+    let (covered, bounds_coverage, bounds, paths) = if has_typed_bound {
+        (2, "complete", "[]", "[]")
+    } else {
+        (
+            1,
+            "incomplete",
+            "[(false, false)]",
+            r#"[["requested_key"]]"#,
+        )
+    };
+    for field in [
+        "snapshot_version=1",
+        "checkpoint_version=1",
+        "kernel_predicate=false",
+        "listing-diagnostic-test",
+        "stats_source=\"typed\"",
+        "json_stats=\"present\"",
+        "typed_column=\"present\"",
+        "requested_paths=2",
+        &format!("fully_covered_paths={covered}"),
+        &format!("bounds_coverage={bounds_coverage:?}"),
+        &format!("bounds={bounds}"),
+        &format!("physical_paths={paths}"),
+    ] {
+        assert!(event.contains(field), "missing {field} in {event}");
+    }
+    assert_eq!(
+        event.matches("requested_key").count(),
+        usize::from(!has_typed_bound),
+        "{event}"
+    );
+    let mut files = Vec::new();
+    for batch in metadata {
+        files = batch?.visit_scan_files(files, |files, file| files.push(file.path))?;
+    }
+    files.sort_unstable();
+    assert_eq!(files, ["all-null.parquet", "bounded.parquet"]);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_stats_diagnostic_identifies_sidecar_footer_and_pushed_predicate()
+-> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: this V2 checkpoint keeps five one-row files in a typed-stats-only sidecar.
+    let table = delta_kernel::try_parse_uri("./tests/data/v2-json-sidecars-struct-stats-only/")?;
+    let engine = test_utils::create_default_engine(&table)?;
+    let scan = Snapshot::builder_for(table)
+        .build(engine.as_ref())?
+        .scan_builder()
+        .with_stats(StatsOptions::struct_columns(vec![column_name!("id")]))
+        .with_predicate(Arc::new(Pred::from_expr(expr!(col("id") > 3i64))))
+        .build()?;
+
+    // WHEN: Kernel reads the file-action schema and pushes the predicate into replay.
+    let capture = LoggingTest::new();
+    let metadata = scan.scan_metadata(engine.as_ref())?;
+    let logs = capture.logs();
+    let event = checkpoint_stats_event(&logs);
+
+    // THEN: the event identifies the file-action footer, and only files for IDs 4 and 5 survive.
+    for field in [
+        "schema_source=\"first_sidecar_footer\"",
+        "json_stats=\"absent\"",
+        "stats_source=\"typed\"",
+        "kernel_predicate=true",
+    ] {
+        assert!(event.contains(field), "missing {field} in {event}");
+    }
+    let mut count = 0;
+    for batch in metadata {
+        count = batch?.visit_scan_files(count, |n, _| *n += 1)?;
+    }
+    assert_eq!(count, 2);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_stats_diagnostic_reports_json_fallback_when_stats_columns_are_absent() {
+    // GIVEN: a classic Parquet checkpoint that contains neither JSON nor typed stats.
+    let (engine, snapshot, _table) = test_context!(
+        LogState::with_latest_version(1).with_checkpoint_at([1]),
+        FeatureSet::empty(),
+        unpartitioned(),
+        no_checkpoint_stats(),
+        version_latest(),
+    );
+    let scan = snapshot
+        .scan_builder()
+        .with_stats(StatsOptions::all_struct())
+        .build()
+        .unwrap();
+
+    // WHEN: replay falls back to the JSON projection.
+    let capture = LoggingTest::new();
+    let _metadata = scan.scan_metadata(&engine).unwrap();
+
+    // THEN: the event distinguishes that selection from the absent physical stats columns.
+    let logs = capture.logs();
+    let event = checkpoint_stats_event(&logs);
+    for field in [
+        "stats_source=\"json\"",
+        "json_stats=\"absent\"",
+        "typed_column=\"absent\"",
+    ] {
+        assert!(event.contains(field), "missing {field} in {event}");
+    }
+}
+
+fn checkpoint_stats_event(logs: &str) -> &str {
+    let mut events = logs
+        .lines()
+        .filter(|line| line.contains("Checkpoint stats projection"));
+    let event = events.next().expect("checkpoint stats projection event");
+    assert!(
+        events.next().is_none(),
+        "duplicate checkpoint stats projection"
+    );
+    event
 }
 
 #[test]

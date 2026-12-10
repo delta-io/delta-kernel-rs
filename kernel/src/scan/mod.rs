@@ -1149,6 +1149,7 @@ impl Scan {
             meta_predicate,
             stats_schema: physical_stats_read_schema,
             partition_schema: self.state_info.physical_partition_schema.as_deref(),
+            trace_stats_projection: true,
         };
         (checkpoint_schema, options)
     }
@@ -1625,6 +1626,13 @@ impl Scan {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
+        let _span = tracing::debug_span!(
+            target: "delta_kernel::checkpoint_stats",
+            "checkpoint_replay",
+            correlation_id = self.correlation_id.as_deref(),
+            kernel_predicate = self.state_info.physical_predicate != PhysicalPredicate::None,
+        )
+        .entered();
         let (checkpoint_schema, checkpoint_options) = self.checkpoint_read_options();
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if let Some(checkpoint) = self.snapshot.latest_checkpoint_action(engine)? {
