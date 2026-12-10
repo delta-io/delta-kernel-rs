@@ -99,18 +99,18 @@ impl CapturingReporter {
 pub(crate) fn assert_no_validated_output(report: &DeclarativeCheckpointWriteReport) {
     assert_eq!(
         (
-            report.num_actions,
-            report.num_add_files,
-            report.size_in_bytes
+            report.write.num_actions,
+            report.write.num_add_files,
+            report.write.size_in_bytes
         ),
         (0, 0, 0)
     );
     assert_eq!(
-        report.hint_outcome,
+        report.hint.outcome,
         DeclarativeCheckpointHintWriteOutcome::NotAttempted
     );
-    assert_eq!(report.hint_duration_ns, 0);
-    assert_eq!(report.hint_serialized_size_bytes, 0);
+    assert_eq!(report.hint.duration_ns, 0);
+    assert_eq!(report.hint.serialized_size_bytes, 0);
 }
 
 /// Returns the completed and failed declarative checkpoint events captured by a reporter.

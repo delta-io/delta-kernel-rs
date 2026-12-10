@@ -36,10 +36,13 @@ pub enum DeclarativeCheckpointWriteOutcome {
 }
 
 /// What the declarative writer did with the last-checkpoint hint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr,
+)]
 #[strum(serialize_all = "snake_case")]
 pub enum DeclarativeCheckpointHintWriteOutcome {
     /// Checkpoint preparation, execution, or validation failed before hint handling.
+    #[default]
     NotAttempted,
     /// The atomic hint write and its result conversion succeeded.
     Written,
@@ -55,7 +58,7 @@ pub enum DeclarativeCheckpointHintWriteOutcome {
 /// [`super::MetricEvent::DeclarativeCheckpointWriteCompleted`] on success or
 /// [`super::MetricEvent::DeclarativeCheckpointWriteFailed`] on error. Selected input sizes
 /// describe the plan, not measured reads. Numeric measurements default to zero, which can also be
-/// an observed value. Use `outcome` and `hint_outcome` to interpret them. Output counts and bytes
+/// an observed value. Use `outcome` and `hint.outcome` to interpret them. Output counts and bytes
 /// are valid after successful validation (on success or hint failure).
 #[derive(Debug, Clone)]
 pub struct DeclarativeCheckpointWriteReport {
@@ -69,15 +72,26 @@ pub struct DeclarativeCheckpointWriteReport {
     pub outcome: DeclarativeCheckpointWriteOutcome,
     /// Wall time from API entry through hint handling or an earlier error, excluding reporting.
     pub duration_ns: u64,
-    /// Plan construction, including checkpoint discovery.
-    pub planning_duration_ns: u64,
-    /// Execution and typed result collection.
-    pub execution_duration_ns: u64,
+    /// Plan construction and selected replay inputs.
+    pub planning: CheckpointPlanningMetrics,
+    /// Execution and validated checkpoint output.
+    pub write: CheckpointWriteMetrics,
+    /// Last-checkpoint hint handling, independent of validated output.
+    pub hint: CheckpointHintWriteMetrics,
+}
+
+/// Plan construction and the replay inputs selected for a declarative checkpoint.
+///
+/// Input sizes describe planned replay files, not measured reads. They exclude `_last_checkpoint`
+/// hint reads and writes. Numeric measurements default to zero, which may be an observed value.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointPlanningMetrics {
+    /// Plan construction time, including input-checkpoint discovery.
+    pub duration_ns: u64,
     /// Nodes in the complete write plan, or zero if no plan was produced.
     pub num_plan_nodes: u64,
-    /// Input-checkpoint discovery, including partial state on failure. Its time is within
-    /// planning.
-    pub checkpoint: Option<CheckpointMetrics>,
+    /// Input-checkpoint discovery, including partial state on failure. Its time is within planning.
+    pub input_checkpoint: Option<CheckpointMetrics>,
     /// Selected JSON input bytes.
     pub total_json_bytes: u64,
     /// Selected Parquet input bytes.
@@ -86,20 +100,37 @@ pub struct DeclarativeCheckpointWriteReport {
     pub commit_start_version: Option<Version>,
     /// Last selected commit version, absent when no commits are selected.
     pub commit_end_version: Option<Version>,
+}
+
+/// Execution time and validated output of a declarative checkpoint write.
+///
+/// Counts and size are valid after successful validation and survive hint errors or skips.
+/// Numeric measurements default to zero; use the report's outcome to interpret them.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointWriteMetrics {
+    /// Execution and typed result collection time.
+    pub duration_ns: u64,
     /// Validated action rows, including protocol and metadata.
     pub num_actions: u64,
     /// Validated active Add actions.
     pub num_add_files: u64,
-    /// Validated checkpoint file size; retained with counts on hint failure or skip.
+    /// Validated checkpoint file size in bytes.
     pub size_in_bytes: u64,
+}
+
+/// Hint handling for a declarative checkpoint attempt.
+///
+/// Defaults to [`DeclarativeCheckpointHintWriteOutcome::NotAttempted`] with zero measurements.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointHintWriteMetrics {
     /// Hint handling outcome, independent of validated checkpoint output.
-    pub hint_outcome: DeclarativeCheckpointHintWriteOutcome,
-    /// Hint handling through skip, error, or publication, including construction and
+    pub outcome: DeclarativeCheckpointHintWriteOutcome,
+    /// Hint handling time through skip, error, or publication, including construction and
     /// serialization.
-    pub hint_duration_ns: u64,
+    pub duration_ns: u64,
     /// Prepared JSON payload length, not confirmed bytes written. Zero before serialization
     /// succeeds, including when hint publication is skipped.
-    pub hint_serialized_size_bytes: u64,
+    pub serialized_size_bytes: u64,
 }
 
 impl DeclarativeCheckpointWriteReport {
@@ -116,20 +147,9 @@ impl DeclarativeCheckpointWriteReport {
             checkpoint_type,
             outcome: DeclarativeCheckpointWriteOutcome::PlanningError,
             duration_ns: 0,
-            planning_duration_ns: 0,
-            execution_duration_ns: 0,
-            num_plan_nodes: 0,
-            checkpoint: None,
-            total_json_bytes: 0,
-            total_parquet_bytes: 0,
-            commit_start_version: None,
-            commit_end_version: None,
-            num_actions: 0,
-            num_add_files: 0,
-            size_in_bytes: 0,
-            hint_outcome: DeclarativeCheckpointHintWriteOutcome::NotAttempted,
-            hint_duration_ns: 0,
-            hint_serialized_size_bytes: 0,
+            planning: CheckpointPlanningMetrics::default(),
+            write: CheckpointWriteMetrics::default(),
+            hint: CheckpointHintWriteMetrics::default(),
         }
     }
 
@@ -148,7 +168,7 @@ impl DeclarativeCheckpointWriteReport {
 pub(crate) fn emit_declarative_checkpoint_write_completed(
     report: &DeclarativeCheckpointWriteReport,
 ) {
-    let checkpoint = report.checkpoint.as_ref();
+    let checkpoint = report.planning.input_checkpoint.as_ref();
     let _span = info_span!(
         DeclarativeCheckpointWriteReport::SPAN_NAME,
         report = Empty,
@@ -163,13 +183,13 @@ pub(crate) fn emit_declarative_checkpoint_write_completed(
         },
         outcome = report.outcome.as_ref(),
         duration_ns = report.duration_ns,
-        planning_duration_ns = report.planning_duration_ns,
-        execution_duration_ns = report.execution_duration_ns,
-        num_plan_nodes = report.num_plan_nodes,
-        total_json_bytes = report.total_json_bytes,
-        total_parquet_bytes = report.total_parquet_bytes,
-        commit_start_version = report.commit_start_version,
-        commit_end_version = report.commit_end_version,
+        planning_duration_ns = report.planning.duration_ns,
+        execution_duration_ns = report.write.duration_ns,
+        num_plan_nodes = report.planning.num_plan_nodes,
+        total_json_bytes = report.planning.total_json_bytes,
+        total_parquet_bytes = report.planning.total_parquet_bytes,
+        commit_start_version = report.planning.commit_start_version,
+        commit_end_version = report.planning.commit_end_version,
         checkpoint_version = checkpoint.map(|m| m.version),
         checkpoint_source = checkpoint.and_then(|m| m.source).map(<&'static str>::from),
         root_footer_calls = checkpoint.map(|m| m.root_footer_calls),
@@ -177,12 +197,12 @@ pub(crate) fn emit_declarative_checkpoint_write_completed(
         metadata_query_calls = checkpoint.map(|m| m.metadata_query_calls),
         checkpoint_duration_ns = checkpoint.map(|m| m.duration_ns),
         checkpoint_info = checkpoint.and_then(|m| m.info.as_deref()).and_then(checkpoint_info_json).as_deref(),
-        num_actions = report.num_actions,
-        num_add_files = report.num_add_files,
-        size_in_bytes = report.size_in_bytes,
-        hint_outcome = report.hint_outcome.as_ref(),
-        hint_duration_ns = report.hint_duration_ns,
-        hint_serialized_size_bytes = report.hint_serialized_size_bytes,
+        num_actions = report.write.num_actions,
+        num_add_files = report.write.num_add_files,
+        size_in_bytes = report.write.size_in_bytes,
+        hint_outcome = report.hint.outcome.as_ref(),
+        hint_duration_ns = report.hint.duration_ns,
+        hint_serialized_size_bytes = report.hint.serialized_size_bytes,
     )
     .entered();
     if report.outcome != DeclarativeCheckpointWriteOutcome::Success {
@@ -195,29 +215,48 @@ impl Visit for DeclarativeCheckpointWriteReport {
         match field.name() {
             "version" => self.version = value,
             "duration_ns" => self.duration_ns = value,
-            "planning_duration_ns" => self.planning_duration_ns = value,
-            "execution_duration_ns" => self.execution_duration_ns = value,
-            "hint_duration_ns" => self.hint_duration_ns = value,
-            "hint_serialized_size_bytes" => self.hint_serialized_size_bytes = value,
-            "num_plan_nodes" => self.num_plan_nodes = value,
-            "total_json_bytes" => self.total_json_bytes = value,
-            "total_parquet_bytes" => self.total_parquet_bytes = value,
-            "commit_start_version" => self.commit_start_version = Some(value),
-            "commit_end_version" => self.commit_end_version = Some(value),
-            "num_actions" => self.num_actions = value,
-            "num_add_files" => self.num_add_files = value,
-            "size_in_bytes" => self.size_in_bytes = value,
-            "checkpoint_version" => self.checkpoint.get_or_insert_default().version = value,
+            "planning_duration_ns" => self.planning.duration_ns = value,
+            "execution_duration_ns" => self.write.duration_ns = value,
+            "hint_duration_ns" => self.hint.duration_ns = value,
+            "hint_serialized_size_bytes" => self.hint.serialized_size_bytes = value,
+            "num_plan_nodes" => self.planning.num_plan_nodes = value,
+            "total_json_bytes" => self.planning.total_json_bytes = value,
+            "total_parquet_bytes" => self.planning.total_parquet_bytes = value,
+            "commit_start_version" => self.planning.commit_start_version = Some(value),
+            "commit_end_version" => self.planning.commit_end_version = Some(value),
+            "num_actions" => self.write.num_actions = value,
+            "num_add_files" => self.write.num_add_files = value,
+            "size_in_bytes" => self.write.size_in_bytes = value,
+            "checkpoint_version" => {
+                self.planning
+                    .input_checkpoint
+                    .get_or_insert_default()
+                    .version = value
+            }
             "root_footer_calls" => {
-                self.checkpoint.get_or_insert_default().root_footer_calls = value
+                self.planning
+                    .input_checkpoint
+                    .get_or_insert_default()
+                    .root_footer_calls = value
             }
             "sidecar_footer_calls" => {
-                self.checkpoint.get_or_insert_default().sidecar_footer_calls = value
+                self.planning
+                    .input_checkpoint
+                    .get_or_insert_default()
+                    .sidecar_footer_calls = value
             }
             "metadata_query_calls" => {
-                self.checkpoint.get_or_insert_default().metadata_query_calls = value
+                self.planning
+                    .input_checkpoint
+                    .get_or_insert_default()
+                    .metadata_query_calls = value
             }
-            "checkpoint_duration_ns" => self.checkpoint.get_or_insert_default().duration_ns = value,
+            "checkpoint_duration_ns" => {
+                self.planning
+                    .input_checkpoint
+                    .get_or_insert_default()
+                    .duration_ns = value
+            }
             _ => {}
         }
     }
@@ -248,13 +287,15 @@ impl DeclarativeCheckpointWriteReport {
                     _ => return Err(()),
                 };
             }
-            "hint_outcome" => self.hint_outcome = value.parse().map_err(|_| ())?,
+            "hint_outcome" => self.hint.outcome = value.parse().map_err(|_| ())?,
             "checkpoint_source" => {
-                self.checkpoint.get_or_insert_default().source =
-                    Some(value.parse().map_err(|_| ())?)
+                self.planning
+                    .input_checkpoint
+                    .get_or_insert_default()
+                    .source = Some(value.parse().map_err(|_| ())?)
             }
             "checkpoint_info" => {
-                self.checkpoint.get_or_insert_default().info =
+                self.planning.input_checkpoint.get_or_insert_default().info =
                     Some(Arc::new(checkpoint_info_from_json(value).map_err(|_| ())?))
             }
             _ => {}
@@ -282,21 +323,21 @@ impl fmt::Display for DeclarativeCheckpointWriteReport {
             self.checkpoint_type,
             self.outcome,
             self.duration_ns,
-            self.planning_duration_ns,
-            self.execution_duration_ns,
-            self.num_plan_nodes,
-            self.total_json_bytes,
-            self.total_parquet_bytes,
-            self.commit_start_version,
-            self.commit_end_version,
-            self.num_actions,
-            self.num_add_files,
-            self.size_in_bytes,
-            self.hint_outcome,
-            self.hint_duration_ns,
-            self.hint_serialized_size_bytes,
+            self.planning.duration_ns,
+            self.write.duration_ns,
+            self.planning.num_plan_nodes,
+            self.planning.total_json_bytes,
+            self.planning.total_parquet_bytes,
+            self.planning.commit_start_version,
+            self.planning.commit_end_version,
+            self.write.num_actions,
+            self.write.num_add_files,
+            self.write.size_in_bytes,
+            self.hint.outcome,
+            self.hint.duration_ns,
+            self.hint.serialized_size_bytes,
         )?;
-        if let Some(checkpoint) = &self.checkpoint {
+        if let Some(checkpoint) = &self.planning.input_checkpoint {
             write!(
                 f,
                 ", checkpoint_version={}, source={:?}, root_footer_calls={}, \

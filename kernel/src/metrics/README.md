@@ -48,16 +48,18 @@ use span-close timing.
 The report outcome selects the event variant, which the error channel preserves. It distinguishes
 an existing checkpoint file from other failures by stage, retaining partial state without changing
 the returned error. An existing file reported during hint handling remains a hint error.
-Planning copies selected input sizes and the commit
-range from `MetadataPlanningReport` and retains checkpoint lookup metrics. Those input sizes
-describe
-the plan, not measured reads. Numeric measurements default to zero, which may also be an observed
-value; use the outcome to interpret them. Commit versions and checkpoint discovery remain optional.
-Total elapsed time includes hint handling and stops before report encoding and callback delivery.
+The report groups measurements into `planning`, `write`, and `hint`. Planning copies selected
+input sizes and the commit range from `MetadataPlanningReport` and retains input-checkpoint lookup
+metrics in `planning.input_checkpoint`. Input sizes describe planned replay files, not measured
+reads, and exclude `_last_checkpoint` hint reads and writes. Numeric measurements default to zero,
+which may also be an observed value; use the report outcome and `hint.outcome` to interpret them.
+Commit versions and input-checkpoint discovery remain optional. Total elapsed time includes hint
+handling and stops before report encoding and callback delivery.
 
-Output counts and bytes are valid after successful validation, on success or hint failure, and
-survive newer-hint skips. Hint payload size means prepared JSON bytes, not bytes confirmed written;
-it is zero before serialization succeeds or when the hint is skipped. Imperative checkpoint events
+Write output counts and bytes are valid after successful validation, on success or hint failure,
+and survive newer-hint skips. `hint.serialized_size_bytes` means prepared JSON bytes, not bytes
+confirmed written; it is zero before serialization succeeds or when the hint is skipped. Imperative
+checkpoint events
 retain their existing data-completion timing and iterator counters. Declarative execution does not
 expose those internal processing counters.
 

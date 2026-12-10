@@ -372,13 +372,14 @@ mod tests {
         emit_protocol_metadata_load_failure,
     };
     use crate::metrics::{
-        CheckpointMetrics, CheckpointOutputStats, CheckpointProcessingStats, CheckpointSource,
-        CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
-        DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
-        DeclarativeCheckpointWriteReport, LastCheckpointReadOutcome, MetadataPlanningReport,
-        MetricContext, MetricEvent, MetricId, ReplayBase, ScanPlanOutcome, ScanPlanReport,
-        WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
-        emit_scan_plan_completed,
+        CheckpointHintWriteMetrics, CheckpointMetrics, CheckpointOutputStats,
+        CheckpointPlanningMetrics, CheckpointProcessingStats, CheckpointSource,
+        CheckpointWriteMetrics, CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats,
+        CrcReadFailureReason, DeclarativeCheckpointHintWriteOutcome,
+        DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport,
+        LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext, MetricEvent, MetricId,
+        ReplayBase, ScanPlanOutcome, ScanPlanReport, WithMetricsReporterLayer as _,
+        emit_declarative_checkpoint_write_completed, emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -545,48 +546,55 @@ mod tests {
         let mut report = DeclarativeCheckpointWriteReport::new(ctx.clone(), 7, checkpoint_type);
         if populated {
             report = DeclarativeCheckpointWriteReport {
-                planning_duration_ns: 3,
-                execution_duration_ns: 5,
-                num_plan_nodes: 13,
-                total_json_bytes: 19,
-                total_parquet_bytes: 30,
-                commit_start_version: Some(0),
-                commit_end_version: Some(2),
-                checkpoint: Some(CheckpointMetrics {
-                    version: 0,
-                    root_footer_calls: 1,
-                    sidecar_footer_calls: 2,
-                    metadata_query_calls: 3,
-                    duration_ns: 31,
-                    source: Some(CheckpointSource::Resolved),
-                    info: resolved.then(|| {
-                        Arc::new(CheckpointInfo {
-                            checkpoint_type: SelectedCheckpointType::V1,
-                            leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
-                            sidecars: vec![FileMeta {
-                                location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
-                                last_modified: 0,
-                                size: 30,
-                            }]
-                            .into(),
-                            size_in_bytes: 30,
-                            last_checkpoint: Box::new(
-                                serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
-                            ),
-                        })
+                planning: CheckpointPlanningMetrics {
+                    duration_ns: 3,
+                    num_plan_nodes: 13,
+                    total_json_bytes: 19,
+                    total_parquet_bytes: 30,
+                    commit_start_version: Some(0),
+                    commit_end_version: Some(2),
+                    input_checkpoint: Some(CheckpointMetrics {
+                        version: 0,
+                        root_footer_calls: 1,
+                        sidecar_footer_calls: 2,
+                        metadata_query_calls: 3,
+                        duration_ns: 31,
+                        source: Some(CheckpointSource::Resolved),
+                        info: resolved.then(|| {
+                            Arc::new(CheckpointInfo {
+                                checkpoint_type: SelectedCheckpointType::V1,
+                                leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
+                                sidecars: vec![FileMeta {
+                                    location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
+                                    last_modified: 0,
+                                    size: 30,
+                                }]
+                                .into(),
+                                size_in_bytes: 30,
+                                last_checkpoint: Box::new(
+                                    serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
+                                ),
+                            })
+                        }),
                     }),
-                }),
-                num_actions: 2,
-                num_add_files: 1,
-                size_in_bytes: 17,
-                hint_duration_ns: 11,
-                hint_serialized_size_bytes: 23,
+                },
+                write: CheckpointWriteMetrics {
+                    duration_ns: 5,
+                    num_actions: 2,
+                    num_add_files: 1,
+                    size_in_bytes: 17,
+                },
+                hint: CheckpointHintWriteMetrics {
+                    duration_ns: 11,
+                    serialized_size_bytes: 23,
+                    ..Default::default()
+                },
                 ..report
             };
         }
         report.outcome = outcome;
         report.duration_ns = 79;
-        report.hint_outcome = hint;
+        report.hint.outcome = hint;
         let display = report.to_string();
         assert!(display.starts_with(&format!(
             "DeclarativeCheckpointWriteReport(operation_id={}, table_id={:?}, table_path={:?}, \
@@ -595,9 +603,9 @@ mod tests {
         )));
         assert!(display.contains(&format!(
             "commit_start_version={:?}, commit_end_version={:?}",
-            report.commit_start_version, report.commit_end_version
+            report.planning.commit_start_version, report.planning.commit_end_version
         )));
-        if let Some(checkpoint) = &report.checkpoint {
+        if let Some(checkpoint) = &report.planning.input_checkpoint {
             assert!(display.contains(&format!(
                 "checkpoint_version={}, source={:?}, root_footer_calls={}, \
                  sidecar_footer_calls={}, metadata_query_calls={}, checkpoint_duration_ns={}",

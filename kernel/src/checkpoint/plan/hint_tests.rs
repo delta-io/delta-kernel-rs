@@ -281,7 +281,7 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged(
             DeclarativeCheckpointWriteOutcome::ValidationError
         }
     );
-    assert!(report.duration_ns >= report.execution_duration_ns);
+    assert!(report.duration_ns >= report.write.duration_ns);
 
     assert_no_validated_output(report);
     Ok(())
@@ -375,14 +375,20 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     };
     assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
     assert_eq!(report.outcome, DeclarativeCheckpointWriteOutcome::HintError);
-    assert_eq!((report.num_actions, report.num_add_files), (6, 1));
-    assert_eq!(report.size_in_bytes, u64::try_from(data.len()).unwrap());
     assert_eq!(
-        report.hint_outcome,
+        (report.write.num_actions, report.write.num_add_files),
+        (6, 1)
+    );
+    assert_eq!(
+        report.write.size_in_bytes,
+        u64::try_from(data.len()).unwrap()
+    );
+    assert_eq!(
+        report.hint.outcome,
         DeclarativeCheckpointHintWriteOutcome::Error
     );
-    assert!(report.duration_ns >= report.hint_duration_ns);
-    assert!(report.hint_serialized_size_bytes > 0);
+    assert!(report.duration_ns >= report.hint.duration_ns);
+    assert!(report.hint.serialized_size_bytes > 0);
     assert_eq!(
         retry.outcome,
         DeclarativeCheckpointWriteOutcome::FileAlreadyExists

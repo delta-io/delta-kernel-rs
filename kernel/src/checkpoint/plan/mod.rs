@@ -149,10 +149,10 @@ impl CheckpointWriter {
                     CheckpointResult::schema_ref().clone(),
                 )?
                 .build()?;
-            report.num_plan_nodes = plan.nodes.len() as u64;
+            report.planning.num_plan_nodes = plan.nodes.len() as u64;
             Ok((plan, checkpoint_schema))
         })();
-        report.planning_duration_ns = elapsed_ns(stage);
+        report.planning.duration_ns = elapsed_ns(stage);
         result
     }
 
@@ -164,7 +164,7 @@ impl CheckpointWriter {
         report.outcome = DeclarativeCheckpointWriteOutcome::ExecutionError;
         let stage = Instant::now();
         let result = executor.execute_plan_into(plan);
-        report.execution_duration_ns = elapsed_ns(stage);
+        report.write.duration_ns = elapsed_ns(stage);
         if let Err(error) = &result
             && matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))
         {
@@ -180,9 +180,9 @@ impl CheckpointWriter {
     ) -> Result<CheckpointStatistics> {
         report.outcome = DeclarativeCheckpointWriteOutcome::ValidationError;
         let statistics = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
-        report.num_actions = statistics.num_actions as u64;
-        report.num_add_files = statistics.num_of_add_files as u64;
-        report.size_in_bytes = statistics.size_in_bytes as u64;
+        report.write.num_actions = statistics.num_actions as u64;
+        report.write.num_add_files = statistics.num_of_add_files as u64;
+        report.write.size_in_bytes = statistics.size_in_bytes as u64;
         Ok(statistics)
     }
 
@@ -195,19 +195,19 @@ impl CheckpointWriter {
         report: &mut DeclarativeCheckpointWriteReport,
     ) -> Result<()> {
         report.outcome = DeclarativeCheckpointWriteOutcome::HintError;
-        report.hint_outcome = DeclarativeCheckpointHintWriteOutcome::Error;
+        report.hint.outcome = DeclarativeCheckpointHintWriteOutcome::Error;
         let stage = Instant::now();
         let published = (|| {
             if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
                 && hint_version > self.snapshot.version()
             {
-                report.hint_outcome = DeclarativeCheckpointHintWriteOutcome::SkippedNewer;
+                report.hint.outcome = DeclarativeCheckpointHintWriteOutcome::SkippedNewer;
                 return Ok(());
             }
             let hint =
                 statistics.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
             let bytes = serde_json::to_vec(&hint).map_err(KernelError::from)?;
-            report.hint_serialized_size_bytes = bytes.len() as u64;
+            report.hint.serialized_size_bytes = bytes.len() as u64;
             executor
                 .execute_op(Operation::IoOperation(IoOperation::write_bytes(
                     LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?,
@@ -215,12 +215,12 @@ impl CheckpointWriter {
                     /* overwrite */ true,
                 )))
                 .and_then(|result| result.into_unit())?;
-            report.hint_outcome = DeclarativeCheckpointHintWriteOutcome::Written;
+            report.hint.outcome = DeclarativeCheckpointHintWriteOutcome::Written;
             // TODO(#4354): Update Snapshot's cached last-checkpoint hint after successful
             // publication.
             Ok(())
         })();
-        report.hint_duration_ns = elapsed_ns(stage);
+        report.hint.duration_ns = elapsed_ns(stage);
         published
     }
 
@@ -236,7 +236,7 @@ impl CheckpointWriter {
         }
         let checkpoint_info =
             if let Some(resolved) = self.snapshot.checkpoint_info_with_metrics(engine) {
-                report.checkpoint = Some(resolved.metrics);
+                report.planning.input_checkpoint = Some(resolved.metrics);
                 Some(resolved.result?)
             } else {
                 None
@@ -246,10 +246,10 @@ impl CheckpointWriter {
             .with_checkpoint_info(checkpoint_info);
         let result = planner.replay();
         let metrics = planner.report();
-        report.total_json_bytes = metrics.total_json_bytes;
-        report.total_parquet_bytes = metrics.total_parquet_bytes;
-        report.commit_start_version = metrics.commit_start_version;
-        report.commit_end_version = metrics.commit_end_version;
+        report.planning.total_json_bytes = metrics.total_json_bytes;
+        report.planning.total_parquet_bytes = metrics.total_parquet_bytes;
+        report.planning.commit_start_version = metrics.commit_start_version;
+        report.planning.commit_end_version = metrics.commit_end_version;
         result?
             // Retention follows replay so expired removes and deleted domains still
             // suppress older state.

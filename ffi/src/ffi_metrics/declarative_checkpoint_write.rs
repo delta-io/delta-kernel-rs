@@ -107,44 +107,47 @@ pub(super) fn with_event(
     f: impl FnOnce(MetricEvent),
 ) {
     let info = event
-        .checkpoint
+        .planning
+        .input_checkpoint
         .as_ref()
         .and_then(|metrics| metrics.info.as_deref());
     if let Err(error) = visit(info, |info| {
-        let checkpoint = event
-            .checkpoint
-            .as_ref()
-            .map(|metrics| FfiCheckpointMetrics {
-                version: metrics.version,
-                info,
-                source: metrics.source.map(Into::into).into(),
-                root_footer_calls: metrics.root_footer_calls,
-                sidecar_footer_calls: metrics.sidecar_footer_calls,
-                metadata_query_calls: metrics.metadata_query_calls,
-                duration_ns: metrics.duration_ns,
-            });
+        let checkpoint =
+            event
+                .planning
+                .input_checkpoint
+                .as_ref()
+                .map(|metrics| FfiCheckpointMetrics {
+                    version: metrics.version,
+                    info,
+                    source: metrics.source.map(Into::into).into(),
+                    root_footer_calls: metrics.root_footer_calls,
+                    sidecar_footer_calls: metrics.sidecar_footer_calls,
+                    metadata_query_calls: metrics.metadata_query_calls,
+                    duration_ns: metrics.duration_ns,
+                });
         let record = DeclarativeCheckpointWriteReport {
             ctx: (&event.ctx).into(),
             version: event.version,
             checkpoint_type: event.checkpoint_type.into(),
             outcome: event.outcome.into(),
             duration_ns: event.duration_ns,
-            planning_duration_ns: event.planning_duration_ns,
-            execution_duration_ns: event.execution_duration_ns,
-            num_plan_nodes: event.num_plan_nodes,
-            total_json_bytes: event.total_json_bytes,
-            total_parquet_bytes: event.total_parquet_bytes,
-            commit_start_version: event.commit_start_version.into(),
-            commit_end_version: event.commit_end_version.into(),
+            planning_duration_ns: event.planning.duration_ns,
+            execution_duration_ns: event.write.duration_ns,
+            num_plan_nodes: event.planning.num_plan_nodes,
+            total_json_bytes: event.planning.total_json_bytes,
+            total_parquet_bytes: event.planning.total_parquet_bytes,
+            commit_start_version: event.planning.commit_start_version.into(),
+            commit_end_version: event.planning.commit_end_version.into(),
             checkpoint: checkpoint
                 .as_ref()
                 .map_or(std::ptr::null(), std::ptr::from_ref),
-            num_actions: event.num_actions,
-            num_add_files: event.num_add_files,
-            size_in_bytes: event.size_in_bytes,
-            hint_outcome: event.hint_outcome.into(),
-            hint_duration_ns: event.hint_duration_ns,
-            hint_serialized_size_bytes: event.hint_serialized_size_bytes,
+            num_actions: event.write.num_actions,
+            num_add_files: event.write.num_add_files,
+            size_in_bytes: event.write.size_in_bytes,
+            hint_outcome: event.hint.outcome.into(),
+            hint_duration_ns: event.hint.duration_ns,
+            hint_serialized_size_bytes: event.hint.serialized_size_bytes,
         };
         f(event_kind(record));
     }) {
@@ -181,26 +184,32 @@ mod tests {
             checkpoint_type: SelectedCheckpointType::V2,
             outcome: kernel::DeclarativeCheckpointWriteOutcome::Success,
             duration_ns: 19,
-            planning_duration_ns: if present { 3 } else { 0 },
-            execution_duration_ns: if present { 5 } else { 0 },
-            num_plan_nodes: if present { 13 } else { 0 },
-            checkpoint: present.then_some(kernel::CheckpointMetrics {
-                version: 0,
-                root_footer_calls: 2,
-                duration_ns: 3,
-                source: Some(kernel::CheckpointSource::Resolved),
-                ..Default::default()
-            }),
-            total_json_bytes: if present { 31 } else { 0 },
-            total_parquet_bytes: if present { 47 } else { 0 },
-            commit_start_version: present.then_some(0),
-            commit_end_version: present.then_some(2),
-            num_actions: if present { 2 } else { 0 },
-            num_add_files: if present { 1 } else { 0 },
-            size_in_bytes: if present { 17 } else { 0 },
-            hint_outcome: kernel::DeclarativeCheckpointHintWriteOutcome::Written,
-            hint_duration_ns: if present { 11 } else { 0 },
-            hint_serialized_size_bytes: if present { 23 } else { 0 },
+            planning: kernel::CheckpointPlanningMetrics {
+                duration_ns: if present { 3 } else { 0 },
+                num_plan_nodes: if present { 13 } else { 0 },
+                input_checkpoint: present.then_some(kernel::CheckpointMetrics {
+                    version: 0,
+                    root_footer_calls: 2,
+                    duration_ns: 3,
+                    source: Some(kernel::CheckpointSource::Resolved),
+                    ..Default::default()
+                }),
+                total_json_bytes: if present { 31 } else { 0 },
+                total_parquet_bytes: if present { 47 } else { 0 },
+                commit_start_version: present.then_some(0),
+                commit_end_version: present.then_some(2),
+            },
+            write: kernel::CheckpointWriteMetrics {
+                duration_ns: if present { 5 } else { 0 },
+                num_actions: if present { 2 } else { 0 },
+                num_add_files: if present { 1 } else { 0 },
+                size_in_bytes: if present { 17 } else { 0 },
+            },
+            hint: kernel::CheckpointHintWriteMetrics {
+                outcome: kernel::DeclarativeCheckpointHintWriteOutcome::Written,
+                duration_ns: if present { 11 } else { 0 },
+                serialized_size_bytes: if present { 23 } else { 0 },
+            },
         }
     }
 
@@ -249,7 +258,7 @@ mod tests {
         // GIVEN: representative transport values and explicit expected FFI enum mappings.
         let mut report = report(present);
         report.outcome = outcome.0;
-        report.hint_outcome = hint_outcome.0;
+        report.hint.outcome = hint_outcome.0;
         report.checkpoint_type = checkpoint_type.0;
         let ctx = report.ctx.clone();
         let failed = outcome.0 != KernelOutcome::Success;
@@ -285,26 +294,32 @@ mod tests {
             }
             assert_eq!(record.version, 0);
             assert_eq!(record.checkpoint_type, checkpoint_type.1);
-            assert_eq!(record.num_actions, report.num_actions);
-            assert_eq!(record.num_add_files, report.num_add_files);
-            assert_eq!(record.size_in_bytes, report.size_in_bytes);
-            assert_eq!(record.total_json_bytes, report.total_json_bytes);
-            assert_eq!(record.total_parquet_bytes, report.total_parquet_bytes);
+            assert_eq!(record.num_actions, report.write.num_actions);
+            assert_eq!(record.num_add_files, report.write.num_add_files);
+            assert_eq!(record.size_in_bytes, report.write.size_in_bytes);
+            assert_eq!(record.total_json_bytes, report.planning.total_json_bytes);
+            assert_eq!(
+                record.total_parquet_bytes,
+                report.planning.total_parquet_bytes
+            );
             assert_eq!(
                 record.commit_start_version,
-                report.commit_start_version.into()
+                report.planning.commit_start_version.into()
             );
-            assert_eq!(record.commit_end_version, report.commit_end_version.into());
+            assert_eq!(
+                record.commit_end_version,
+                report.planning.commit_end_version.into()
+            );
             assert_eq!(record.duration_ns, 19);
-            assert_eq!(record.num_plan_nodes, report.num_plan_nodes);
+            assert_eq!(record.num_plan_nodes, report.planning.num_plan_nodes);
             assert_eq!(record.outcome, outcome.1);
             assert_eq!(record.hint_outcome, hint_outcome.1);
-            assert_eq!(record.execution_duration_ns, report.execution_duration_ns);
-            assert_eq!(record.planning_duration_ns, report.planning_duration_ns);
-            assert_eq!(record.hint_duration_ns, report.hint_duration_ns);
+            assert_eq!(record.execution_duration_ns, report.write.duration_ns);
+            assert_eq!(record.planning_duration_ns, report.planning.duration_ns);
+            assert_eq!(record.hint_duration_ns, report.hint.duration_ns);
             assert_eq!(
                 record.hint_serialized_size_bytes,
-                report.hint_serialized_size_bytes
+                report.hint.serialized_size_bytes
             );
             assert_eq!(record.checkpoint.is_null(), !present);
             if present {
@@ -346,7 +361,7 @@ mod tests {
         } else {
             kernel::DeclarativeCheckpointWriteOutcome::Success
         };
-        report.checkpoint = Some(kernel::CheckpointMetrics {
+        report.planning.input_checkpoint = Some(kernel::CheckpointMetrics {
             info: Some(info),
             ..Default::default()
         });
