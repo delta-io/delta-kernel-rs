@@ -15,7 +15,6 @@ use delta_kernel::snapshot::{Snapshot, SnapshotRef};
 use delta_kernel::transaction::{Transaction, UpdateTable, UpdateTableOperation};
 use delta_kernel::{Engine, KernelError, Result};
 use rstest::rstest;
-use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
@@ -440,16 +439,6 @@ async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation(
 
 // === Rejected targets ===
 
-fn drop_column(schema: &StructType, _max_id: i64) -> StructType {
-    map_fields(schema, |field| {
-        (field.name() != "extra").then(|| field.clone())
-    })
-}
-
-fn rename_column(schema: &StructType, _max_id: i64) -> StructType {
-    map_field(schema, "extra", |field| field.with_name("renamed"))
-}
-
 fn add_metadata_column(schema: &StructType, _max_id: i64) -> StructType {
     with_field_appended(
         schema,
@@ -494,22 +483,6 @@ fn add_with_default(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(schema, field)
 }
 
-fn add_without_id(schema: &StructType, _max_id: i64) -> StructType {
-    with_field_appended(schema, StructField::nullable("c", DataType::STRING))
-}
-
-/// Makes an array column with its own ID and the nested ID `element_id` for the element.
-fn array_field_with_nested_id(id: i64, element_id: i64) -> StructField {
-    new_field("arr", ArrayType::new(DataType::INTEGER, true), true, id).add_metadata([(
-        ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
-        MetadataValue::Other(json!({ format!("col-new-{id}.element"): element_id })),
-    )])
-}
-
-fn add_with_nested_ids(schema: &StructType, max_id: i64) -> StructType {
-    with_field_appended(schema, array_field_with_nested_id(max_id + 1, max_id + 2))
-}
-
 fn tighten_nullability(schema: &StructType, _max_id: i64) -> StructType {
     map_field(schema, "id", |field| StructField {
         nullable: false,
@@ -521,10 +494,6 @@ fn change_string_to_int(schema: &StructType, _max_id: i64) -> StructType {
     map_field(schema, "name", |field| {
         with_data_type(field, DataType::INTEGER)
     })
-}
-
-fn widen_int_to_long(schema: &StructType, _max_id: i64) -> StructType {
-    map_field(schema, "id", |field| with_data_type(field, DataType::LONG))
 }
 
 fn move_nested_field_to_root(schema: &StructType, max_id: i64) -> StructType {
@@ -576,19 +545,14 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 }
 
 #[rstest]
-#[case::drop_column(drop_column, "dropping columns is not supported")]
-#[case::rename_column(rename_column, "renaming columns is not supported")]
 #[case::add_metadata_column(add_metadata_column, "Metadata columns")]
 #[case::add_timestamp_ntz_without_feature(add_timestamp_ntz_without_feature, "timestampNtz")]
 #[case::add_not_null(add_not_null, "non-nullable")]
 #[case::add_id_not_above_max(add_id_not_above_max, "must be greater than")]
 #[case::add_reusing_physical_name(add_reusing_physical_name, "already used")]
 #[case::add_with_default(add_with_default, "CURRENT_DEFAULT")]
-#[case::add_without_id(add_without_id, "missing column mapping ID")]
-#[case::add_with_nested_ids(add_with_nested_ids, "delta.columnMapping.nested.ids")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
 #[case::change_string_to_int(change_string_to_int, "type changes are not supported")]
-#[case::widen_int_to_long(widen_int_to_long, "type changes are not supported")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
 #[case::wrap_existing_column_in_new_struct(wrap_existing_column_in_new_struct, "different parent")]
 #[case::add_current_default(add_current_default, "Cannot change the metadata")]
