@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::{Array, Int32Array, StringArray, new_null_array};
+use delta_kernel::arrow::array::{Array, Int32Array, StringArray, StructArray, new_null_array};
+use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
@@ -128,10 +129,18 @@ async fn write_ids(
     let num_rows = ids.len();
     let names: Vec<String> = ids.iter().map(|id| format!("name-{id}")).collect();
     let mut columns: Vec<Arc<dyn Array>> = vec![
-        Arc::new(Int32Array::from(ids)),
+        Arc::new(Int32Array::from(ids.clone())),
         Arc::new(StringArray::from(names)),
     ];
     for field in arrow_schema.fields().iter().skip(2) {
+        // `s.a` holds the ID, so tests can check nested values after a schema change.
+        if let (true, ArrowDataType::Struct(children)) = (field.name() == "s", field.data_type()) {
+            let a: Arc<dyn Array> = Arc::new(Int32Array::from(ids.clone()));
+            let struct_array =
+                StructArray::try_new(children.clone(), vec![a], None).map_err(KernelError::from)?;
+            columns.push(Arc::new(struct_array));
+            continue;
+        }
         columns.push(new_null_array(field.data_type(), num_rows));
     }
     let batch = RecordBatch::try_new(arrow_schema, columns).map_err(KernelError::from)?;
@@ -206,6 +215,15 @@ async fn with_schema_adds_top_level_and_nested_columns(
             .as_any()
             .downcast_ref::<Int32Array>()
             .expect("int column");
+        let s = batch.column_by_name("s").expect("struct column");
+        let s = s.as_any().downcast_ref::<StructArray>().expect("struct");
+        let a = s.column_by_name("a").expect("existing field");
+        let a = a.as_any().downcast_ref::<Int32Array>().expect("int column");
+        assert_eq!(a, id, "`s.a` keeps its values");
+        let b = s.column_by_name("b").expect("added field");
+        assert_eq!(b.null_count(), batch.num_rows());
+        let t = batch.column_by_name("t").expect("added struct");
+        assert_eq!(t.null_count(), batch.num_rows());
         ids.extend(id.iter().map(|id| id.unwrap()));
     }
     ids.sort();
@@ -578,6 +596,12 @@ fn add_reusing_physical_name(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(schema, field)
 }
 
+fn add_with_exists_default(schema: &StructType, max_id: i64) -> StructType {
+    let field = new_field("c", DataType::STRING, true, max_id + 1)
+        .add_metadata([("EXISTS_DEFAULT", "'x'")]);
+    with_field_appended(schema, field)
+}
+
 fn add_with_default(schema: &StructType, max_id: i64) -> StructType {
     let field = new_field("c", DataType::STRING, true, max_id + 1)
         .add_metadata([("CURRENT_DEFAULT", "'x'")]);
@@ -655,6 +679,7 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::add_id_not_above_max(add_id_not_above_max, "must be greater than")]
 #[case::add_reusing_physical_name(add_reusing_physical_name, "already used")]
 #[case::add_with_default(add_with_default, "CURRENT_DEFAULT")]
+#[case::add_with_exists_default(add_with_exists_default, "EXISTS_DEFAULT")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
 #[case::change_string_to_int(change_string_to_int, "type changes are not supported")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
