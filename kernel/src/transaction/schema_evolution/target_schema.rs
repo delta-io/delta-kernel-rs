@@ -372,7 +372,10 @@ mod tests {
         // THEN: the change is rejected
         let error = result.unwrap_err();
         assert!(
-            matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains("Cannot change the metadata")),
+            matches!(
+                error.without_backtrace(),
+                KernelError::Schema(m) if m.contains("Cannot change the metadata")
+            ),
             "{error}"
         );
     }

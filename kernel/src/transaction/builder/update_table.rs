@@ -1610,9 +1610,10 @@ mod tests {
             let error = result.unwrap_err();
             let expected =
                 format!("Schema changes are not yet supported on tables with {feature} enabled");
-            assert!(
-                matches!(&error, Error::Kernel(KernelError::Unsupported(message)) if message == &expected)
-            );
+            assert!(matches!(
+                &error,
+                Error::Kernel(KernelError::Unsupported(message)) if message == &expected
+            ));
         } else {
             let transaction = result.expect("supported schema changes must build successfully");
             assert_eq!(transaction.operation, operation.into());
