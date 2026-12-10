@@ -25,10 +25,9 @@ use crate::committer::{CommitMetadata, CommitResponse};
 use crate::crc::FileStatsDelta;
 use crate::engine_data::FilteredEngineData;
 use crate::error::KernelError;
-use crate::expressions::UnaryExpressionOp::ToJson;
 use crate::expressions::{
-    ArrayData, ColumnName, ExpressionStructPatch, ExpressionStructPatchBuilder, col, column_name,
-    lit, null_lit,
+    ArrayData, ColumnName, ExpressionStructPatch, ExpressionStructPatchBuilder, Predicate,
+    UnaryExpressionOp, col, column_name, lit, null_lit,
 };
 use crate::log_replay::HasSelectionVector;
 use crate::metrics::CommitFailureReason;
@@ -49,7 +48,7 @@ use crate::table_features::TableFeature;
 use crate::utils::require;
 use crate::{
     DataType, Engine, EngineData, Expression, ExpressionEvaluator, KernelResult,
-    KernelResultIterator, Predicate, RowVisitor, Version, create_row, version_as_i64,
+    KernelResultIterator, Result, RowVisitor, Version, create_row, version_as_i64,
 };
 
 mod update_table;
@@ -100,7 +99,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         ),
         err
     )]
-    pub fn commit(self, engine: &dyn Engine) -> KernelResult<CommitResult<STATE>> {
+    pub fn commit(self, engine: &dyn Engine) -> Result<CommitResult<STATE>> {
         let commit_start = Instant::now();
 
         // === Pre-commit validation ===
@@ -223,7 +222,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         post_commit_inputs: PostCommitInputs,
         prepare_duration: Duration,
         committer_duration: Duration,
-    ) -> KernelResult<CommitResult<STATE>> {
+    ) -> Result<CommitResult<STATE>> {
         match commit_response {
             Ok(CommitResponse::Committed { file_meta }) => {
                 let PostCommitInputs {
@@ -266,12 +265,12 @@ impl<STATE> Transaction<STATE, Imperative> {
             }
             // TODO: we may want to be more or less selective about what is retryable (this is tied
             // to the idea of "what kind of Errors should write_json_file return?")
-            Err(e @ KernelError::IOError(_)) => {
+            Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
                 tracing::Span::current()
                     .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
                 Ok(CommitResult::Retryable(self.into_retryable(e)))
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -365,9 +364,12 @@ impl<STATE> Transaction<STATE, Imperative> {
         metadata: Option<&Metadata>,
         set_transactions: Vec<SetTransaction>,
     ) -> KernelResult<CommitBatches<'a>> {
-        let set_transaction_actions = set_transactions
-            .into_iter()
-            .map(|txn| create_row(engine, LOG_TXN_SCHEMA.clone(), txn));
+        let set_transaction_actions = (!set_transactions.is_empty()).then(|| {
+            let rows = set_transactions.into_iter().map(|txn| vec![txn.into()]);
+            engine
+                .evaluation_handler()
+                .create_many(LOG_TXN_SCHEMA.clone(), Vec::from_iter(rows))
+        });
         let commit_info_action = self.generate_commit_info(engine, kernel_commit_info);
         let protocol_action = protocol
             .map(|protocol| create_row(engine, LOG_PROTOCOL_SCHEMA.clone(), protocol.clone()))
@@ -381,11 +383,12 @@ impl<STATE> Transaction<STATE, Imperative> {
 
         let dm_changes =
             self.generate_domain_metadata_actions(engine, row_tracking_domain_metadata)?;
-        let domain_metadata_actions: Vec<_> = dm_changes
-            .iter()
-            .cloned()
-            .map(|dm| create_row(engine, LOG_DOMAIN_METADATA_SCHEMA.clone(), dm))
-            .collect();
+        let domain_metadata_actions = (!dm_changes.is_empty()).then(|| {
+            let rows = dm_changes.iter().map(|dm| vec![dm.clone().into()]);
+            engine
+                .evaluation_handler()
+                .create_many(LOG_DOMAIN_METADATA_SCHEMA.clone(), Vec::from_iter(rows))
+        });
 
         let dv_update_actions = self.generate_dv_update_actions(engine)?;
 
@@ -699,7 +702,7 @@ fn build_add_action_projection(
         .replace(
             "stats",
             StructField::nullable("stats", DataType::STRING),
-            Expression::unary(ToJson, col!("stats")),
+            Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
         )
         .build()?;
     let patch = Expression::struct_from([patch]);
@@ -779,17 +782,17 @@ fn build_remove_struct_patch(
     // Note: The Delta protocol requires `partitionValues`, `size`, and `tags` when
     // `extendedFileMetadata` is true. We require only `partitionValues` and `size` to match Spark.
     // Under adaptiveMetadata both are guaranteed present
-    let extended_file_metadata = Predicate::and_from([
+    let extended_file_metadata = Expression::from_pred(Predicate::and(
         col!(SIZE_NAME).is_not_null(),
         col!(FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME).is_not_null(),
-    ]);
+    ));
     let mut patch = ExpressionStructPatchBuilder::new()
         // deletionTimestamp
         .insert_after("path", deletion_timestamp)
         // dataChange
         .insert_after("path", lit(data_change))
         // extended_file_metadata
-        .insert_after("path", Expression::from(extended_file_metadata))
+        .insert_after("path", extended_file_metadata)
         .insert_after(
             "path",
             col!(FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME),
@@ -799,7 +802,7 @@ fn build_remove_struct_patch(
         // Replace stats with COALESCE(stats, TO_JSON(stats_parsed)) and drop stats_parsed.
         let coalesce_stats = Expression::coalesce([
             col!("stats"),
-            Expression::unary(ToJson, col!(STATS_PARSED_NAME)),
+            Expression::unary(UnaryExpressionOp::TO_JSON, col!(STATS_PARSED_NAME)),
         ]);
         patch = patch
             .replace("stats", coalesce_stats)
@@ -839,7 +842,6 @@ fn build_remove_struct_patch(
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ::test_utils::get_column;
     use rstest::rstest;
@@ -857,16 +859,18 @@ mod tests {
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::arrow_expression::ArrowEvaluationHandler;
     use crate::engine::sync::SyncEngine;
-    use crate::engine::test_delegating::DelegatingEngine;
+    use crate::engine::{DelegatingEngine, RelaxedCounter};
     use crate::expressions::{ExpressionRef, MapData, PredicateRef, Scalar, StructData};
     use crate::scan::log_replay::PATH_NAME;
-    use crate::schema::{MapType, column_name, schema};
+    use crate::schema::{MapType, column_name};
     use crate::table_configuration::TableConfiguration;
     use crate::table_properties::APPEND_ONLY;
     use crate::transaction::create_table::create_table;
     use crate::transaction::operation::UpdateTableOperation;
     use crate::unit_test_utils::{copy_test_table, create_valid_add_file_batch, test_schema_flat};
-    use crate::{EvaluationHandler, ExpressionEvaluator, PredicateEvaluator, Snapshot};
+    use crate::{
+        EvaluationHandler, ExpressionEvaluator, KernelError, PredicateEvaluator, Result, Snapshot,
+    };
 
     impl Transaction {
         /// Set clustering columns for testing purposes without needing a table
@@ -925,7 +929,7 @@ mod tests {
 
     #[derive(Default)]
     struct CountingEvaluationHandler {
-        evaluators_created: AtomicUsize,
+        evaluators_created: RelaxedCounter,
     }
 
     impl EvaluationHandler for CountingEvaluationHandler {
@@ -935,7 +939,7 @@ mod tests {
             expression: ExpressionRef,
             output_type: DataType,
         ) -> KernelResult<Arc<dyn ExpressionEvaluator>> {
-            self.evaluators_created.fetch_add(1, Ordering::Relaxed);
+            self.evaluators_created.inc();
             ArrowEvaluationHandler.new_expression_evaluator(schema, expression, output_type)
         }
 
@@ -968,7 +972,7 @@ mod tests {
     fn test_add_action_evaluators_reused_for_repeated_schema(
         #[values(false, true)] row_tracking: bool,
         #[case] optional_columns: &[(bool, bool)],
-        #[case] max_evaluators: usize,
+        #[case] max_evaluators: u64,
     ) -> KernelResult<()> {
         let handler = Arc::new(CountingEvaluationHandler::default());
         let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
@@ -994,7 +998,7 @@ mod tests {
             })
             .collect::<KernelResult<Vec<_>>>()?;
         let actions = build_add_actions(&engine, batches.into_iter().map(Ok), row_tracking, true)?;
-        assert_eq!(handler.evaluators_created.load(Ordering::Relaxed), 0);
+        assert_eq!(handler.evaluators_created.get(), 0);
         let actions = actions.collect::<KernelResult<Vec<_>>>()?;
         assert_eq!(actions.len(), optional_columns.len());
         for (action, &(tags, provider)) in actions.iter().zip(optional_columns) {
@@ -1008,7 +1012,7 @@ mod tests {
                 row_tracking
             );
         }
-        let created = handler.evaluators_created.load(Ordering::Relaxed);
+        let created = handler.evaluators_created.get();
         assert!(
             created <= max_evaluators,
             "created {created} evaluators for {} batches; expected at most {max_evaluators}",
@@ -1054,10 +1058,10 @@ mod tests {
         } else {
             lit(commit_timestamp)
         };
-        let expected_extended_file_metadata = Expression::from_pred(Predicate::and_from([
+        let expected_extended_file_metadata = Expression::from_pred(Predicate::and(
             col!(SIZE_NAME).is_not_null(),
             col!(FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME).is_not_null(),
-        ]));
+        ));
         assert_eq!(deletion_timestamp.as_ref(), &expected_deletion_timestamp);
         assert_eq!(
             extended_file_metadata.as_ref(),
@@ -1068,7 +1072,7 @@ mod tests {
 
     fn existing_table_txn(
         data_change: bool,
-    ) -> KernelResult<(SyncEngine, Transaction, tempfile::TempDir)> {
+    ) -> Result<(SyncEngine, Transaction, tempfile::TempDir)> {
         let (url, tempdir) = copy_test_table("table-without-dv-small")?;
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
@@ -1093,7 +1097,7 @@ mod tests {
         DeletionVectorUpdate,
     }
 
-    fn set_append_only(txn: &mut Transaction, enabled: bool) -> KernelResult<()> {
+    fn set_append_only(txn: &mut Transaction, enabled: bool) -> Result<()> {
         let metadata = txn
             .effective_table_config
             .metadata()
@@ -1176,8 +1180,8 @@ mod tests {
     #[rstest]
     fn create_table_add_actions_preserve_data_change(
         #[values(false, true)] data_change: bool,
-    ) -> KernelResult<()> {
-        let tempdir = tempfile::tempdir()?;
+    ) -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let mut transaction = create_table(
             tempdir.path().to_string_lossy(),
@@ -1239,7 +1243,7 @@ mod tests {
         #[case] data_change: bool,
         #[case] selection_vector: &[bool],
         #[case] expected_error: bool,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         let (_engine, mut txn, _tempdir) = existing_table_txn(data_change)?;
         set_append_only(&mut txn, append_only)?;
         for index in 0..2 {
@@ -1279,17 +1283,15 @@ mod tests {
 
     /// Creates test add file metadata with configurable stats for the "value" column.
     fn create_test_add_files(paths: Vec<&str>, stats: Vec<TestFileStats>) -> Box<dyn EngineData> {
-        let value_schema = schema! { nullable "value": LONG };
-        let value_fields = value_schema.fields().cloned().collect::<Vec<_>>();
-        let value_struct_type = DataType::from(value_schema);
-        let stats_schema = schema! {
+        let value_schema = schema_ref! { nullable "value": LONG };
+        let value_struct_type = DataType::from(value_schema.clone());
+        let stats_schema = schema_ref! {
             nullable NUM_RECORDS: LONG,
             nullable NULL_COUNT: (value_struct_type.clone()),
             nullable MIN_VALUES: (value_struct_type.clone()),
             nullable MAX_VALUES: (value_struct_type.clone()),
         };
-        let stats_fields = stats_schema.fields().cloned().collect::<Vec<_>>();
-        let stats_type = DataType::from(stats_schema);
+        let stats_type = DataType::from(stats_schema.clone());
         let schema = schema_ref! {
             not_null "path": STRING,
             not_null "partitionValues": { STRING => nullable STRING },
@@ -1316,7 +1318,7 @@ mod tests {
                         let value_struct = |v: Option<i64>| {
                             let scalar = v.map_or(Scalar::Null(DataType::LONG), |n| n.into());
                             Scalar::Struct(
-                                StructData::try_new(value_fields.clone(), vec![scalar]).unwrap(),
+                                StructData::try_new(value_schema.clone(), vec![scalar]).unwrap(),
                             )
                         };
                         let (null_count, min, max) = match stat {
@@ -1333,7 +1335,7 @@ mod tests {
                         };
                         Scalar::Struct(
                             StructData::try_new(
-                                stats_fields.clone(),
+                                stats_schema.clone(),
                                 vec![100i64.into(), null_count, min, max],
                             )
                             .unwrap(),

@@ -7,9 +7,8 @@
 //! [`FrameReporterLayer`] separately reports dynamic enter/exit notifications for tracing spans
 //! that opt in with [`ENABLE_CALL_FRAME_FIELD`]. It does not create or modify [`MetricEvent`]s.
 //!
-//! Each operation (Snapshot, Transaction, Scan) is assigned a unique operation ID ([`MetricId`])
-//! when it starts, and all subsequent events for that operation reference this ID.
-//! This allows reporters to correlate events and track operation lifecycles.
+//! Events with an `operation_id` use [`MetricId`] for correlation. Handler and file-read events,
+//! including `_last_checkpoint` reads, do not carry an operation ID.
 //!
 //! # Example: Implementing a Custom MetricsReporter
 //!
@@ -29,7 +28,7 @@
 //!                 println!("Snapshot completed: v{} in {:?}", e.version, e.duration);
 //!             }
 //!             MetricEvent::SnapshotBuildFailure(e) => {
-//!                 println!("Snapshot failed: {}", e.operation_id);
+//!                 println!("Snapshot {} failed after {:?}", e.operation_id, e.duration);
 //!             }
 //!             _ => {}
 //!         }
@@ -76,6 +75,13 @@
 //! [`Engine`]: crate::Engine
 
 pub(crate) mod events;
+mod scan_plan;
+#[cfg(any(feature = "declarative-plans", test))]
+pub(crate) use scan_plan::emit_scan_plan_completed;
+pub use scan_plan::{
+    CheckpointMetrics, CheckpointSource, MetadataPlanningReport, ReplayBase, ScanPlanOutcome,
+    ScanPlanReport,
+};
 mod frame_reporter;
 mod metered_engine;
 mod metered_json;
@@ -88,7 +94,11 @@ mod streaming_metrics_iterator;
 use std::sync::Arc;
 
 pub use events::{
-    CommitFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted,
+    CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteFailure, CheckpointWriteMode,
+    CheckpointWriteOutcome, CheckpointWriteStats, CheckpointWriteSuccess, ChecksumWriteFailure,
+    ChecksumWriteOutcome, ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason,
+    CrcReadFailure, CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess,
+    JsonReadCompleted, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
     LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricEvent, MetricId,
     ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
     ProtocolMetadataSource, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,

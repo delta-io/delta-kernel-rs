@@ -35,6 +35,7 @@ pub(super) fn visit(
         .checkpoint_parts
         .iter()
         .chain(&files.ascending_commit_files)
+        .chain(&files.ascending_compaction_files)
         .chain(files.latest_commit_file.iter())
         .chain(files.latest_crc_file.iter())
         .collect();
@@ -63,6 +64,7 @@ pub(super) fn visit(
         last_checkpoint: optional_pointer(checkpoint_view.as_ref()),
         crc: optional_pointer(crc_view.as_ref()),
         publication_watermark: hint.publication_watermark().into(),
+        checkpoint_type: hint.checkpoint_type().map(Into::into).into(),
     };
     visitor(context, &value);
     Ok(())

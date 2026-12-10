@@ -10,12 +10,15 @@ use url::Url;
 use super::data_skipping::DataSkippingFilter;
 use super::metrics::ScanMetrics;
 use super::state_info::{ResolvedPhysicalStatsSchemas, StateInfo};
-use super::{COMMIT_READ_SCHEMA, PhysicalPredicate, ScanMetadata, map_to_struct_options};
+use super::{
+    COMMIT_READ_SCHEMA, ParsedColumnSource, PhysicalPredicate, ScanMetadata, map_to_struct_options,
+};
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::engine_data::{EngineData, GetData, RowVisitor, TypedGetData as _};
+use crate::error::partition_value_error;
 use crate::expressions::{
-    ColumnName, Expression, ExpressionRef, Predicate, PredicateRef, UnaryExpressionOp, col,
-    column_expr_ref, column_name, null_lit,
+    ColumnName, Expression, ExpressionRef, PredicateRef, UnaryExpressionOp, col, column_expr_ref,
+    column_name, expr, null_lit,
 };
 use crate::log_replay::deduplicator::{CheckpointDeduplicator, Deduplicator, FileActionInfo};
 use crate::log_replay::{
@@ -33,7 +36,10 @@ use crate::schema::{
 use crate::struct_patch::{ProjectionStructPatchBuilder, project_struct_preserving_nulls};
 use crate::table_features::ColumnMappingMode;
 use crate::utils::{FoldWithOption as _, require};
-use crate::{Engine, ExpressionEvaluator, KernelError, KernelResult, KernelResultIterator};
+use crate::{
+    Engine, Error, ExpressionEvaluator, KernelError, KernelResult, KernelResultIterator, Result,
+    ResultIterator,
+};
 
 /// Read-time stats toggles consumed by [`ScanLogReplayProcessor`].
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -187,6 +193,10 @@ pub struct ScanLogReplayProcessor {
     stats_options: ScanStatsOptions,
     /// Read-time partition value options.
     partition_values_options: ScanPartitionValuesOptions,
+    /// Source of `partitionValues_parsed` in checkpoint batches. `None` when the scan does not
+    /// emit the column, for either batch type. Commit batches report `Derived` whenever the column
+    /// is emitted, because JSON commits carry only the string map.
+    checkpoint_partition_values_source: Option<ParsedColumnSource>,
     /// Information about checkpoint reading for stats optimization
     checkpoint_info: CheckpointReadInfo,
     /// Metrics related to the scan
@@ -294,6 +304,15 @@ impl ScanLogReplayProcessor {
                 None
             };
 
+        let checkpoint_source = if has_partition_values_parsed {
+            ParsedColumnSource::Checkpoint
+        } else {
+            ParsedColumnSource::Derived
+        };
+        let checkpoint_partition_values_source = partition_schema_for_transform
+            .is_some()
+            .then_some(checkpoint_source);
+
         let output_schema = scan_row_schema_with_parsed_columns(
             stats_schema_for_transform.clone(),
             partition_schema_for_transform.clone(),
@@ -323,7 +342,7 @@ impl ScanLogReplayProcessor {
                 column_expr_ref!("partitionValues_parsed"),
                 // The transform flattens `add.*` to top-level columns, so `path` is non-null
                 // exactly for Add rows.
-                Arc::new(Predicate::is_not_null(col!("path")).into()),
+                Arc::new(expr!(is_not_null(col("path")))),
                 output_schema.clone(),
                 &state_info.eligible_physical_stats_columns,
                 Some(metrics.clone()),
@@ -365,6 +384,7 @@ impl ScanLogReplayProcessor {
             state_info,
             stats_options,
             partition_values_options,
+            checkpoint_partition_values_source,
             checkpoint_info,
             metrics,
         })
@@ -513,6 +533,17 @@ impl ScanLogReplayProcessor {
         )
     }
 
+    /// The source of `partitionValues_parsed` in the batch type being processed.
+    fn partition_values_source(&self, is_log_batch: bool) -> Option<ParsedColumnSource> {
+        if is_log_batch {
+            self.checkpoint_partition_values_source
+                .is_some()
+                .then_some(ParsedColumnSource::Derived)
+        } else {
+            self.checkpoint_partition_values_source
+        }
+    }
+
     fn transform_and_data_skip(
         &self,
         actions: &dyn EngineData,
@@ -566,7 +597,7 @@ impl ScanLogReplayProcessor {
         dedup_selection: Vec<bool>,
         row_transform_exprs: Vec<Option<ExpressionRef>>,
         active_add_file_sizes: Vec<u64>,
-    ) -> KernelResult<RetryTransformAndDataSkipOutput> {
+    ) -> Result<RetryTransformAndDataSkipOutput> {
         let row_transform_exprs = dedup_selection
             .iter()
             .enumerate()
@@ -579,8 +610,9 @@ impl ScanLogReplayProcessor {
             .filter_map(|(selected, size)| (*selected).then_some(size))
             .collect();
         let actions = actions.apply_selection_vector(dedup_selection)?;
-        let (transformed_actions, final_selection) =
-            self.transform_and_data_skip(actions.as_ref(), is_log_batch)?;
+        let (transformed_actions, final_selection) = self
+            .transform_and_data_skip(actions.as_ref(), is_log_batch)
+            .map_err(partition_value_error)?;
         Ok(RetryTransformAndDataSkipOutput {
             transformed_actions,
             final_selection,
@@ -622,6 +654,9 @@ struct AddRemoveDedupVisitor<'a, D: Deduplicator> {
     row_transform_exprs: Vec<Option<ExpressionRef>>,
     active_add_file_sizes: Vec<u64>,
     metrics: &'a ScanMetrics,
+    // RowVisitor returns KernelError, so record whether this visit failed during partition
+    // parsing.
+    partition_parse_failed: bool,
 }
 
 impl<'a, D: Deduplicator> AddRemoveDedupVisitor<'a, D> {
@@ -639,6 +674,7 @@ impl<'a, D: Deduplicator> AddRemoveDedupVisitor<'a, D> {
             row_transform_exprs: Vec::new(),
             active_add_file_sizes,
             metrics,
+            partition_parse_failed: false,
         }
     }
 
@@ -709,7 +745,11 @@ impl<'a, D: Deduplicator> AddRemoveDedupVisitor<'a, D> {
                     transform,
                     &partition_values,
                     self.state_info.column_mapping_mode,
-                )?
+                )
+                .inspect_err(|error| {
+                    self.partition_parse_failed =
+                        matches!(error.without_backtrace(), KernelError::ParseError(..));
+                })?
             }
             _ => Default::default(),
         };
@@ -953,7 +993,7 @@ fn get_add_transform_expr(
         // serializing stats_parsed so ScanFile.stats is populated either way.
         Arc::new(Expression::coalesce([
             col!("add.stats"),
-            Expression::unary(UnaryExpressionOp::ToJson, col!("add.stats_parsed")),
+            Expression::unary(UnaryExpressionOp::TO_JSON, col!("add.stats_parsed")),
         ]))
     } else if has_stats_parsed {
         // The compatible checkpoint projection can omit add.stats when JSON output is disabled.
@@ -1043,19 +1083,16 @@ impl ParallelLogReplayProcessor for ScanLogReplayProcessor {
         fields(enable_call_frame),
         err
     )]
-    fn process_actions_batch_parallel(
-        &self,
-        actions_batch: ActionsBatch,
-    ) -> KernelResult<Self::Output> {
+    fn process_actions_batch_parallel(&self, actions_batch: ActionsBatch) -> Result<Self::Output> {
         let ActionsBatch {
             actions,
             is_log_batch,
         } = actions_batch;
         require!(
             !is_log_batch,
-            KernelError::generic(
+            Error::Kernel(KernelError::generic(
                 "Parallel checkpoint processor may only be applied to checkpoint files"
-            )
+            ))
         );
 
         let mut should_retry_transform_and_data_skip = false;
@@ -1069,11 +1106,11 @@ impl ParallelLogReplayProcessor for ScanLogReplayProcessor {
                 Ok((transformed_actions, pre_dedup_selection)) => {
                     (Ok(transformed_actions), pre_dedup_selection)
                 }
-                Err(err @ KernelError::ParseError(_, _)) => {
+                Err(err) if matches!(err.without_backtrace(), KernelError::ParseError(..)) => {
                     should_retry_transform_and_data_skip = true;
                     (Err(err), vec![true; actions.len()])
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(Error::Kernel(err)),
             };
 
         // Step 2: Run deduplication visitor on RAW batch (needs add.path, remove.path, etc.)
@@ -1091,7 +1128,14 @@ impl ParallelLogReplayProcessor for ScanLogReplayProcessor {
                 self.state_info.clone(),
                 &self.metrics,
             );
-            visitor.visit_rows_of(actions.as_ref())?;
+            let result = visitor.visit_rows_of(actions.as_ref());
+            result.map_err(|error| {
+                if visitor.partition_parse_failed {
+                    partition_value_error(error)
+                } else {
+                    Error::Kernel(error)
+                }
+            })?;
             (
                 visitor.selection_vector,
                 visitor.row_transform_exprs,
@@ -1125,8 +1169,12 @@ impl ParallelLogReplayProcessor for ScanLogReplayProcessor {
         };
         self.record_selected_add_files(&final_selection, &active_add_file_sizes)?;
         let transformed_actions = self.project_stats_output(transformed_actions)?;
-        let scan_metadata =
-            ScanMetadata::try_new(transformed_actions, final_selection, row_transform_exprs)?;
+        let scan_metadata = ScanMetadata::try_new(
+            transformed_actions,
+            final_selection,
+            row_transform_exprs,
+            self.partition_values_source(is_log_batch),
+        )?;
         self.metrics
             .update_peak_hash_set_size(self.seen_file_keys.len());
         Ok(scan_metadata)
@@ -1148,7 +1196,7 @@ impl ScanLogReplayProcessor {
     pub(crate) fn process_actions_batch_sequential(
         &mut self,
         actions_batch: ActionsBatch,
-    ) -> KernelResult<ScanMetadata> {
+    ) -> Result<ScanMetadata> {
         let ActionsBatch {
             actions,
             is_log_batch,
@@ -1174,11 +1222,11 @@ impl ScanLogReplayProcessor {
                 Ok((transformed_actions, pre_dedup_selection)) => {
                     (Ok(transformed_actions), pre_dedup_selection)
                 }
-                Err(err @ KernelError::ParseError(_, _)) => {
+                Err(err) if matches!(err.without_backtrace(), KernelError::ParseError(..)) => {
                     should_retry_transform_and_data_skip = true;
                     (Err(err), vec![true; actions.len()])
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(Error::Kernel(err)),
             };
 
         // Step 2: Run deduplication visitor on RAW batch (needs add.path, remove.path, etc.)
@@ -1199,7 +1247,14 @@ impl ScanLogReplayProcessor {
                 self.state_info.clone(),
                 &self.metrics,
             );
-            visitor.visit_rows_of(actions.as_ref())?;
+            let result = visitor.visit_rows_of(actions.as_ref());
+            result.map_err(|error| {
+                if visitor.partition_parse_failed {
+                    partition_value_error(error)
+                } else {
+                    Error::Kernel(error)
+                }
+            })?;
             (
                 visitor.selection_vector,
                 visitor.row_transform_exprs,
@@ -1233,8 +1288,12 @@ impl ScanLogReplayProcessor {
         };
         self.record_selected_add_files(&final_selection, &active_add_file_sizes)?;
         let transformed_actions = self.project_stats_output(transformed_actions)?;
-        let scan_metadata =
-            ScanMetadata::try_new(transformed_actions, final_selection, row_transform_exprs)?;
+        let scan_metadata = ScanMetadata::try_new(
+            transformed_actions,
+            final_selection,
+            row_transform_exprs,
+            self.partition_values_source(is_log_batch),
+        )?;
         self.metrics
             .update_peak_hash_set_size(self.seen_file_keys.len());
         Ok(scan_metadata)
@@ -1270,10 +1329,7 @@ pub(crate) fn scan_action_iter<I>(
     checkpoint_info: CheckpointReadInfo,
     stats_options: ScanStatsOptions,
     partition_values_options: ScanPartitionValuesOptions,
-) -> KernelResult<(
-    impl KernelResultIterator<ScanMetadata> + use<I>,
-    Arc<ScanMetrics>,
-)>
+) -> Result<(impl ResultIterator<ScanMetadata> + use<I>, Arc<ScanMetrics>)>
 where
     I: KernelResultIterator<ActionsBatch>,
 {
@@ -1294,6 +1350,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::error::Error as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1302,8 +1359,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        InternalScanState, ScanLogReplayProcessor, ScanPartitionValuesOptions, ScanStatsOptions,
-        SerializableScanState, get_add_transform_expr, scan_action_iter,
+        InternalScanState, ParsedColumnSource, ScanLogReplayProcessor, ScanPartitionValuesOptions,
+        ScanStatsOptions, SerializableScanState, get_add_transform_expr, scan_action_iter,
     };
     use crate::arrow::array::StringArray;
     use crate::arrow::array::cast::AsArray;
@@ -1312,32 +1369,36 @@ mod tests {
     use crate::engine::sync::SyncEngine;
     use crate::expressions::{
         BinaryExpressionOp, Expression, OpaquePredicateOp, Predicate, Scalar,
-        ScalarExpressionEvaluator, UnaryExpressionOp, col, column_name, lit, null_lit,
+        ScalarExpressionEvaluator, UnaryExpressionOp, col, column_name, expr, lit, null_lit,
     };
     use crate::kernel_predicates::{
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
         IndirectDataSkippingPredicateEvaluator,
     };
-    use crate::log_replay::ActionsBatch;
+    use crate::log_replay::{
+        ActionsBatch, FileActionKey, HasSelectionVector, ParallelLogReplayProcessor,
+    };
     use crate::log_segment::CheckpointReadInfo;
     use crate::metrics::{MetricId, ScanType};
     use crate::scan::state::ScanFile;
     use crate::scan::state_info::StateInfo;
     use crate::scan::state_info::tests::{
         ROW_TRACKING_FEATURES, RowTrackingState, assert_transform_spec, get_simple_state_info,
-        get_state_info, get_state_info_with_stats,
+        get_state_info, get_state_info_with_options, get_state_info_with_stats,
     };
     use crate::scan::test_utils::{
         add_batch_for_row_tracking, add_batch_simple, add_batch_with_partition_col,
         add_batch_with_remove, add_batch_with_remove_and_partition, run_with_validate_callback,
     };
-    use crate::scan::{COMMIT_READ_SCHEMA, PhysicalPredicate, StatsOptions};
+    use crate::scan::{
+        COMMIT_READ_SCHEMA, PartitionValuesOptions, PhysicalPredicate, StatsOptions,
+    };
     use crate::schema::{DataType, MetadataColumnSpec, SchemaRef, schema_ref};
     use crate::table_features::ColumnMappingMode;
     use crate::unit_test_utils::{assert_result_error_with_message, string_array_to_engine_data};
     use crate::{
-        Engine, EngineData, Expression as Expr, ExpressionEvaluator, ExpressionRef, KernelError,
-        KernelResult,
+        DeltaErrorCondition, Engine, EngineData, Error, Expression as Expr, ExpressionEvaluator,
+        ExpressionRef, KernelError, KernelResult, Result,
     };
 
     /// Test evaluator that fails once before delegating, exposing both timed transform attempts.
@@ -1387,6 +1448,61 @@ mod tests {
 
     fn test_checkpoint_info() -> CheckpointReadInfo {
         CheckpointReadInfo::without_stats_parsed()
+    }
+
+    #[rstest]
+    #[case::native(true, ParsedColumnSource::Checkpoint)]
+    #[case::no_native(false, ParsedColumnSource::Derived)]
+    fn serialization_preserves_partition_values_source(
+        #[case] has_partition_values_parsed: bool,
+        #[case] expected_checkpoint_source: ParsedColumnSource,
+    ) {
+        let engine = SyncEngine::new();
+        let schema: SchemaRef = schema_ref! {
+            nullable "value": INTEGER,
+            nullable "date": DATE,
+        };
+        let state_info = get_state_info_with_options(
+            schema,
+            vec!["date".to_string()],
+            None,
+            &[],
+            HashMap::new(),
+            vec![],
+            StatsOptions::default(),
+            PartitionValuesOptions::with_struct(),
+        )
+        .unwrap();
+        let checkpoint_info = CheckpointReadInfo {
+            has_partition_values_parsed,
+            ..test_checkpoint_info()
+        };
+        let processor = ScanLogReplayProcessor::new(
+            &engine,
+            Arc::new(state_info),
+            checkpoint_info,
+            ScanStatsOptions::default(),
+            ScanPartitionValuesOptions {
+                parsed_struct: true,
+                timestamp_timezone: None,
+            },
+        )
+        .unwrap();
+
+        let deserialized = ScanLogReplayProcessor::from_serializable_state(
+            &engine,
+            processor.into_serializable_state().unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            deserialized.partition_values_source(false /* is_log_batch */),
+            Some(expected_checkpoint_source)
+        );
+        assert_eq!(
+            deserialized.partition_values_source(true /* is_log_batch */),
+            Some(ParsedColumnSource::Derived)
+        );
     }
 
     /// A minimal opaque predicate op for testing serialization behavior
@@ -1466,6 +1582,96 @@ mod tests {
             (),
             validate_simple,
         );
+    }
+
+    #[rstest]
+    fn partition_cast_reports_only_live_adds(
+        #[values(false, true)] parallel: bool,
+        #[values(false, true)] obsolete: bool,
+        #[values(false, true)] skip_row_transforms: bool,
+        #[values(false, true)] with_predicate: bool,
+    ) {
+        // GIVEN: an invalid date partition on an Add that may be obsolete or skip row transforms.
+        let engine = SyncEngine::new();
+        let schema = schema_ref! { nullable "date": DATE };
+        let predicate = with_predicate.then(|| Arc::new(col!("date").is_not_null()));
+        let mut state = get_state_info(
+            schema,
+            vec!["date".into()],
+            predicate,
+            &[],
+            HashMap::new(),
+            vec![],
+        )
+        .unwrap();
+        state.skip_row_transforms = skip_row_transforms;
+        let mut processor = ScanLogReplayProcessor::new(
+            &engine,
+            Arc::new(state),
+            test_checkpoint_info(),
+            ScanStatsOptions::default(),
+            ScanPartitionValuesOptions::default(),
+        )
+        .unwrap();
+        let raw = "bad'\\date\"";
+        let add = serde_json::json!({"add": {
+            "path": "part.parquet", "partitionValues": {"date": raw},
+            "size": 1, "modificationTime": 0, "dataChange": true
+        }})
+        .to_string();
+        let mut actions = vec![];
+        if obsolete {
+            // Checkpoint Adds are also deduplicated against newer commits.
+            processor
+                .seen_file_keys
+                .insert(FileActionKey::new("part.parquet", None));
+        }
+        actions.push(add);
+        let batch = engine
+            .json_handler()
+            .parse_json(
+                string_array_to_engine_data(StringArray::from_iter_values(actions)),
+                COMMIT_READ_SCHEMA.clone(),
+            )
+            .unwrap();
+        let batch = ActionsBatch::new(batch, !parallel);
+        // WHEN: commit or checkpoint replay processes the Add.
+        let result = if parallel {
+            processor.process_actions_batch_parallel(batch)
+        } else {
+            processor.process_actions_batch_sequential(batch)
+        };
+        // THEN: only live Adds requiring partition parsing report a cast error, retaining input
+        // and cause.
+        if obsolete || (skip_row_transforms && !with_predicate) {
+            assert_eq!(result.unwrap().has_selected_rows(), !obsolete);
+        } else {
+            let error = result.err().expect("invalid active partition");
+            let Error::Delta(error) = error else {
+                panic!("expected partition Delta error")
+            };
+            assert_eq!(
+                error.condition(),
+                DeltaErrorCondition::DeltaFailedCastPartitionValue
+            );
+            assert_eq!(error.sql_state(), Some("22018"));
+            assert_eq!(
+                error
+                    .parameters()
+                    .iter()
+                    .map(|p| (p.name(), p.value()))
+                    .collect::<Vec<_>>(),
+                vec![("value", raw), ("dataType", "date")]
+            );
+            let source = error
+                .source()
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap();
+            assert!(
+                matches!(source.without_backtrace(), KernelError::ParseError(value, DataType::Primitive(_)) if value == raw)
+            );
+        }
     }
 
     #[test]
@@ -1679,9 +1885,7 @@ mod tests {
     #[case::supported_not_enabled(RowTrackingState::SupportedNotEnabled)]
     #[case::enabled(RowTrackingState::Enabled)]
     #[case::suspended(RowTrackingState::Suspended)]
-    fn test_row_commit_version_patch(
-        #[case] row_tracking_state: RowTrackingState,
-    ) -> KernelResult<()> {
+    fn test_row_commit_version_patch(#[case] row_tracking_state: RowTrackingState) -> Result<()> {
         let schema: SchemaRef = schema_ref! { nullable "value": INTEGER };
         let state_info = get_state_info(
             schema,
@@ -1723,10 +1927,10 @@ mod tests {
                 .expect("Should have row_commit_version_col patch");
             assert_eq!(
                 row_commit_version_patch.insertions,
-                [Arc::new(Expr::coalesce([
-                    col!("row_commit_version_col"),
-                    lit(5i64),
-                ]))]
+                [Arc::new(expr!(coalesce(
+                    col("row_commit_version_col"),
+                    5i64
+                )))]
             );
         }
         Ok(())
@@ -1751,9 +1955,9 @@ mod tests {
         .unwrap();
 
         // Add file keys with and without DV info
-        let key1 = crate::log_replay::FileActionKey::new("file1.parquet", None);
-        let key2 = crate::log_replay::FileActionKey::new("file2.parquet", Some("dv-1".to_string()));
-        let key3 = crate::log_replay::FileActionKey::new("file3.parquet", Some("dv-2".to_string()));
+        let key1 = FileActionKey::new("file1.parquet", None);
+        let key2 = FileActionKey::new("file2.parquet", Some("dv-1".to_string()));
+        let key3 = FileActionKey::new("file3.parquet", Some("dv-2".to_string()));
         processor.seen_file_keys.insert(key1.clone());
         processor.seen_file_keys.insert(key2.clone());
         processor.seen_file_keys.insert(key3.clone());
@@ -1793,7 +1997,7 @@ mod tests {
             nullable "id": INTEGER,
             nullable "name": STRING,
         };
-        let predicate = Arc::new(Predicate::gt(col!("id"), lit(0i32)));
+        let predicate = Arc::new(Predicate::from_expr(expr!(col("id") > 0i32)));
         let state_info = Arc::new(
             get_state_info_with_stats(
                 schema,
@@ -1842,7 +2046,7 @@ mod tests {
             nullable "id": INTEGER,
             nullable "value": STRING,
         };
-        let predicate = Arc::new(crate::expressions::Predicate::eq(col!("id"), lit(10i32)));
+        let predicate = Arc::new(Predicate::from_expr(expr!(col("id") == 10i32)));
         let state_info = Arc::new(
             get_state_info(
                 schema.clone(),
@@ -1883,14 +2087,16 @@ mod tests {
     }
 
     #[test]
-    fn test_serialization_with_timezone() -> KernelResult<()> {
+    fn test_serialization_with_timezone() -> Result<()> {
         let engine = SyncEngine::new();
         let schema = schema_ref! {
             nullable "ts": TIMESTAMP,
             nullable "value": INTEGER,
         };
         // Keep timestamps after 2024-01-15 16:00 UTC.
-        let predicate = Arc::new(col!("ts").gt(lit(Scalar::Timestamp(1_705_334_400_000_000))));
+        let predicate = Arc::new(Predicate::from_expr(expr!(
+            col("ts") > lit(Scalar::Timestamp(1_705_334_400_000_000))
+        )));
         let mut state_info = get_state_info(
             schema,
             vec!["ts".to_string()],
@@ -2374,22 +2580,22 @@ mod tests {
     #[case::stats_only(
         schema_ref! { nullable "value": INTEGER },
         vec![],
-        Arc::new(col!("value").gt(lit(5i32))),
+        Arc::new(Predicate::from_expr(expr!(col("value") > 5i32))),
         false, // use batch without partition column
     )]
     #[case::partition_predicate(
         schema_ref! { nullable "value": INTEGER, nullable "date": DATE },
         vec!["date".to_string()],
-        Arc::new(col!("date").eq(lit(Scalar::Date(17_510)))),
+        Arc::new(Predicate::from_expr(expr!(col("date") == lit(Scalar::Date(17_510))))),
         true, // use batch with partition column
     )]
     #[case::mixed_stats_and_partition(
         schema_ref! { nullable "value": INTEGER, nullable "date": DATE },
         vec!["date".to_string()],
-        Arc::new(Predicate::and(
-            col!("value").gt(lit(5i32)),
-            col!("date").eq(lit(Scalar::Date(17_510))),
-        )),
+        Arc::new(Predicate::from_expr(expr!(and(
+            col("value") > 5i32,
+            col("date") == lit(Scalar::Date(17_510)),
+        )))),
         true, // use batch with partition column
     )]
     fn data_skipping_does_not_prune_remove_actions(
@@ -2459,11 +2665,18 @@ mod tests {
     fn count_to_json(expr: &Expression) -> usize {
         match expr {
             Expression::Unary(u) => {
-                let here = (u.op == UnaryExpressionOp::ToJson) as usize;
+                let here = matches!(u.op, UnaryExpressionOp::ToJson { .. }) as usize;
                 here + count_to_json(&u.expr)
             }
             Expression::Binary(b) => count_to_json(&b.left) + count_to_json(&b.right),
             Expression::Variadic(v) => v.exprs.iter().map(|e| count_to_json(e)).sum(),
+            Expression::CaseWhen(c) => {
+                c.branches
+                    .iter()
+                    .map(|(_, result)| count_to_json(result))
+                    .sum::<usize>()
+                    + count_to_json(&c.else_expr)
+            }
             Expression::Struct(fields, nullability) => {
                 fields.iter().map(|e| count_to_json(e)).sum::<usize>()
                     + nullability.as_ref().map_or(0, |e| count_to_json(e))

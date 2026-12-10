@@ -1,3 +1,5 @@
+#[cfg(feature = "declarative-plans")]
+pub(crate) mod plans;
 pub(crate) mod recording_reads;
 
 use std::borrow::Borrow;
@@ -17,7 +19,10 @@ use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use url::Url;
 
-use crate::actions::{Add, Cdc, CommitInfo, Metadata, Protocol, Remove, get_all_actions_schema};
+use crate::actions::{
+    Add, Cdc, CommitInfo, DomainMetadata, Metadata, Protocol, Remove, SetTransaction,
+    get_all_actions_schema,
+};
 use crate::arrow::array::{
     ArrayRef, Int64Array, MapArray, RecordBatch, StringArray, StructArray, new_empty_array,
     new_null_array,
@@ -49,7 +54,7 @@ use crate::table_properties::{
 use crate::transaction::create_table::create_table;
 use crate::transaction::{BASE_ADD_FILES_SCHEMA, CreateTable, Transaction};
 use crate::{
-    Engine, EngineData, FileMeta, KernelError, KernelResult, Snapshot, SnapshotRef, Version,
+    Engine, EngineData, FileMeta, KernelError, KernelResult, Result, Snapshot, SnapshotRef, Version,
 };
 
 /// Parses `path` (a full URL string) into a [`ParsedLogPath`] with zero size, for building
@@ -87,6 +92,63 @@ impl CapturingReporter {
     }
 }
 
+/// Checks the single scan-plan completion emitted by a test operation.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn assert_scan_plan_metrics<T>(
+    generate: impl FnOnce() -> T,
+    check: impl FnOnce(&crate::metrics::ScanPlanReport),
+) -> T {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let result = generate();
+    let events = reporter.events();
+    let reports: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MetricEvent::ScanPlanGenerationCompleted(event) => Some(event),
+            _ => None,
+        })
+        .collect();
+    let [event] = reports.as_slice() else {
+        panic!("expected one scan-plan report: {events:?}")
+    };
+    assert_ne!(event.operation_id, crate::metrics::MetricId::nil());
+    check(event);
+    result
+}
+
+/// Whether an event reports storage listing, copying, or a storage, JSON, or Parquet read.
+pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
+    match event {
+        MetricEvent::StorageListCompleted(_)
+        | MetricEvent::StorageReadCompleted(_)
+        | MetricEvent::StorageCopyCompleted(_)
+        | MetricEvent::JsonReadCompleted(_)
+        | MetricEvent::ParquetReadCompleted(_) => true,
+        MetricEvent::LogSegmentLoadSuccess(_)
+        | MetricEvent::LogSegmentLoadFailure(_)
+        | MetricEvent::ProtocolMetadataLoadSuccess(_)
+        | MetricEvent::ProtocolMetadataLoadFailure(_)
+        | MetricEvent::SnapshotBuildSuccess(_)
+        | MetricEvent::SnapshotBuildFailure(_)
+        | MetricEvent::TransactionCommitSuccess(_)
+        | MetricEvent::TransactionCommitFailure(_)
+        | MetricEvent::CheckpointWriteSuccess(_)
+        | MetricEvent::CheckpointWriteFailure(_)
+        | MetricEvent::DomainMetadataLoadSuccess(_)
+        | MetricEvent::DomainMetadataLoadFailure { .. }
+        | MetricEvent::SetTransactionLoadSuccess(_)
+        | MetricEvent::SetTransactionLoadFailure
+        | MetricEvent::CrcReadSuccess(_)
+        | MetricEvent::CrcReadFailure(_)
+        | MetricEvent::LastCheckpointReadCompleted(_)
+        | MetricEvent::ChecksumWriteSuccess(_)
+        | MetricEvent::ChecksumWriteFailure(_)
+        | MetricEvent::ScanPlanGenerationCompleted(_)
+        | MetricEvent::ScanMetadataCompleted(_) => false,
+    }
+}
+
 /// Kernel-internal twin of [`test_utils::install_thread_local_metrics_reporter`].
 ///
 /// Internal tests need their own helper because the trait identity of `MetricsReporter`
@@ -118,6 +180,12 @@ pub(crate) enum Action {
     #[allow(unused)]
     #[serde(rename = "commitInfo")]
     CommitInfo(CommitInfo),
+    #[allow(unused)]
+    #[serde(rename = "txn")]
+    Txn(SetTransaction),
+    #[allow(unused)]
+    #[serde(rename = "domainMetadata")]
+    DomainMetadata(DomainMetadata),
 }
 
 use crate::schema::{
@@ -126,6 +194,55 @@ use crate::schema::{
 };
 #[cfg(feature = "geo-type-in-dev")]
 use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType, PrimitiveType};
+
+/// Serializes actions in order as newline-delimited JSON without a trailing newline.
+///
+/// An empty iterator produces an empty string. Serialization failures panic as invalid test setup.
+pub(crate) fn serialize_actions(actions: impl IntoIterator<Item = Action>) -> String {
+    actions
+        .into_iter()
+        .map(|action| serde_json::to_string(&action).expect("serialize test log action"))
+        .join("\n")
+}
+
+/// Builds unpartitioned Parquet metadata with the supplied table ID, schema, and creation time.
+///
+/// Leaves the name and description absent, and the format options and configuration empty.
+pub(crate) fn metadata_action(id: &str, schema: &StructType, created_time: i64) -> Action {
+    Action::Metadata(Metadata::from_parts(
+        id.into(),
+        None,
+        None,
+        "parquet".into(),
+        HashMap::new(),
+        serde_json::to_string(schema).expect("serialize test metadata schema"),
+        vec![],
+        Some(created_time),
+        HashMap::new(),
+    ))
+}
+
+/// Create a simple Add action with the specified path (no stats)
+pub(crate) fn create_add_action(path: &str) -> Action {
+    Action::Add(Add {
+        path: path.into(),
+        data_change: true,
+        ..Default::default()
+    })
+}
+
+/// Create a Remove action with the specified path
+///
+/// The remove action has deletion_timestamp set to i64::MAX to ensure the
+/// remove action is not considered expired during testing.
+pub(crate) fn create_remove_action(path: &str) -> Action {
+    Action::Remove(Remove {
+        path: path.into(),
+        data_change: true,
+        deletion_timestamp: Some(i64::MAX), // Ensure the remove action is not expired
+        ..Default::default()
+    })
+}
 
 /// A mock table that writes commits to a local temporary delta log. This can be used to
 /// construct a delta log used for testing.
@@ -147,10 +264,7 @@ impl LocalMockTable {
     }
     /// Writes all `actions` to a new commit in the log
     pub(crate) async fn commit(&mut self, actions: impl IntoIterator<Item = Action>) {
-        let data = actions
-            .into_iter()
-            .map(|action| serde_json::to_string(&action).unwrap())
-            .join("\n");
+        let data = serialize_actions(actions);
 
         let path = delta_path_for_version(self.commit_num, "json");
         self.commit_num += 1;
@@ -328,12 +442,16 @@ pub(crate) mod adaptive_metadata_fixtures {
 
     use super::*;
     use crate::actions::{
-        CheckpointAction, ContentRoot, LOG_METADATA_SCHEMA, LOG_PROTOCOL_SCHEMA,
+        CheckpointAction, ContentRoot, DomainMetadata, LOG_METADATA_SCHEMA, LOG_PROTOCOL_SCHEMA,
         LastManifestCommit, Sidecar,
     };
+    use crate::arrow::array::{Array as _, AsArray as _};
+    use crate::content_tree::ContentTreeNodeEntry;
+    use crate::content_tree::test_utils::write_manifest;
     use crate::engine_data::FilteredEngineData;
     use crate::expressions::Scalar;
     use crate::path::LogRoot;
+    use crate::transaction::UpdateTableOperation;
     use crate::{create_row, version_as_i64};
 
     /// The protocol and metadata of a minimal adaptiveMetadata table.
@@ -371,18 +489,35 @@ pub(crate) mod adaptive_metadata_fixtures {
     }
 
     /// A `commitInfo` line with In-Commit Timestamp `timestamp` and, when given, a
-    /// `lastManifestCommit` `(version, contentRootVersion)`, as an AMT writer records on every
-    /// commit.
-    pub(crate) fn commit_info_line(timestamp: i64, pointer: Option<(i64, i64)>) -> String {
+    /// `lastManifestCommit` `pointer`, as an AMT writer records on every commit.
+    pub(crate) fn commit_info_line(timestamp: i64, pointer: Option<&LastManifestCommit>) -> String {
         let mut commit_info =
             serde_json::json!({ "timestamp": timestamp, "inCommitTimestamp": timestamp });
-        if let Some((version, content_root_version)) = pointer {
-            commit_info["lastManifestCommit"] = serde_json::json!({
-                "version": version,
-                "contentRootVersion": content_root_version,
-            });
+        if let Some(pointer) = pointer {
+            commit_info["lastManifestCommit"] = serde_json::to_value(pointer).unwrap();
         }
         serde_json::json!({ "commitInfo": commit_info }).to_string()
+    }
+
+    /// A commit line holding `checkpoint`.
+    pub(crate) fn checkpoint_line(checkpoint: &CheckpointAction) -> String {
+        serde_json::json!({ "checkpoint": checkpoint }).to_string()
+    }
+
+    /// A commit line holding a `txn` for `app_id` at `version`.
+    pub(crate) fn txn_line(app_id: &str, version: i64) -> String {
+        let txn = SetTransaction::new(app_id.to_string(), version, None);
+        serde_json::json!({ "txn": txn }).to_string()
+    }
+
+    /// A domain metadata action for `domain` with `configuration`.
+    pub(crate) fn domain(domain: &str, configuration: &str) -> DomainMetadata {
+        DomainMetadata::new(domain.to_string(), configuration.to_string())
+    }
+
+    /// A commit line holding `domain_metadata`.
+    pub(crate) fn domain_metadata_line(domain_metadata: DomainMetadata) -> String {
+        serde_json::json!({ "domainMetadata": domain_metadata }).to_string()
     }
 
     /// A minimal `checkpoint` action referencing `path` as the content root at `version`.
@@ -410,6 +545,12 @@ pub(crate) mod adaptive_metadata_fixtures {
             vec![],
             vec![],
         ))
+    }
+
+    /// The `lastManifestCommit` naming the manifest commit at `version` whose content root is at
+    /// `content_root_version`.
+    pub(crate) fn pointer(version: i64, content_root_version: i64) -> LastManifestCommit {
+        LastManifestCommit::new(version, content_root_version).unwrap()
     }
 
     /// Writes `rows` (each a value of `schema`'s single action field) as the checkpoint sidecar
@@ -441,8 +582,8 @@ pub(crate) mod adaptive_metadata_fixtures {
     }
 
     /// Creates an empty in-memory table and returns its engine and table-root URL.
-    pub(crate) fn setup_table() -> KernelResult<(SyncEngine, Url)> {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+    pub(crate) fn setup_table() -> Result<(SyncEngine, Url)> {
+        let engine = SyncEngine::in_memory();
         let schema = schema_ref! { nullable "id": INTEGER };
         let _ = create_table("memory:///", schema, "test", true)
             .build(&engine, Box::new(FileSystemCommitter::new()))?
@@ -565,6 +706,231 @@ pub(crate) mod adaptive_metadata_fixtures {
             .json_handler()
             .write_json_file(&commit_path.location, Box::new(batches), false)?;
         Ok(())
+    }
+
+    // === Building adaptiveMetadata tables through transactions ===
+
+    /// Commits the protocol and metadata of an adaptiveMetadata table partitioned by
+    /// `partition_columns` as version 0 of the table at `table_root`. They are written directly
+    /// because `create_table` cannot enable `adaptiveMetadata-preview`.
+    pub(crate) fn create_adaptive_metadata_table(
+        engine: &SyncEngine,
+        table_root: &Url,
+        partition_columns: &[&str],
+    ) {
+        write_ict_commit(
+            engine,
+            table_root,
+            0,
+            None,
+            &protocol_and_metadata_lines(test_schema_flat_with_column_mapping(), partition_columns),
+        );
+    }
+
+    /// Writes `actions` (one JSON action per line) as the commit at `version`, after a
+    /// `commitInfo` carrying the In-Commit Timestamp adaptiveMetadata tables require and, when
+    /// given, the `lastManifestCommit` `pointer` (see [`commit_info_line`]).
+    pub(crate) fn write_ict_commit(
+        engine: &SyncEngine,
+        table_root: &Url,
+        version: Version,
+        pointer: Option<&LastManifestCommit>,
+        actions: &str,
+    ) {
+        let commit_info = commit_info_line(version_as_i64(version).unwrap() + 1, pointer);
+        let lines: StringArray = iter::once(commit_info.as_str())
+            .chain(actions.lines())
+            .collect::<Vec<_>>()
+            .into();
+        write_commit(engine, table_root, version, parse_json_batch(lines)).unwrap();
+    }
+
+    /// One commit of a [`table_with_commits`] table.
+    pub(crate) struct TestCommit {
+        add: &'static str,
+        content_root_version: Option<Version>,
+    }
+
+    impl TestCommit {
+        /// A commit that adds the file `path`.
+        pub(crate) fn add(path: &'static str) -> Self {
+            Self {
+                add: path,
+                content_root_version: None,
+            }
+        }
+
+        /// Makes this commit a manifest commit whose content root is at `content_root_version`.
+        pub(crate) fn manifest_commit(self, content_root_version: Version) -> Self {
+            Self {
+                content_root_version: Some(content_root_version),
+                ..self
+            }
+        }
+    }
+
+    /// An adaptiveMetadata table with `commits` written as versions 1 onward. Every commit from a
+    /// manifest commit on carries its `lastManifestCommit` pointer, as AMT writers do.
+    pub(crate) fn table_with_commits(commits: &[TestCommit]) -> (SyncEngine, Url) {
+        let (engine, table_root) = setup_adaptive_metadata_table();
+        let mut pointer = None;
+        for (commit, version) in commits.iter().zip(1..) {
+            let add = serde_json::json!({ "add": {
+                "path": commit.add,
+                "partitionValues": {},
+                "size": 1,
+                "modificationTime": 0,
+                "dataChange": true,
+            } });
+            let mut actions = add.to_string();
+            if let Some(content_root_version) = commit.content_root_version {
+                pointer = Some(
+                    LastManifestCommit::new(
+                        version_as_i64(version).unwrap(),
+                        version_as_i64(content_root_version).unwrap(),
+                    )
+                    .unwrap(),
+                );
+                let checkpoint = minimal_checkpoint_action(
+                    "_delta_log/_manifests/root.avro",
+                    content_root_version,
+                )
+                .unwrap();
+                actions = format!("{actions}\n{}", checkpoint_line(&checkpoint));
+            }
+            write_ict_commit(&engine, &table_root, version, pointer.as_ref(), &actions);
+        }
+        (engine, table_root)
+    }
+
+    /// Creates an in-memory adaptiveMetadata table at version 0 and returns its engine and
+    /// table-root URL.
+    pub(crate) fn setup_adaptive_metadata_table() -> (SyncEngine, Url) {
+        let engine = SyncEngine::in_memory();
+        let table_root = Url::parse("memory:///").unwrap();
+        create_adaptive_metadata_table(&engine, &table_root, &[]);
+        (engine, table_root)
+    }
+
+    /// Commits a transaction on the latest snapshot of the table at `table_root` that adds a
+    /// 1-byte file at each path of `adds` and removes each live file of `removes`, returning the
+    /// commit version.
+    pub(crate) fn commit_files(
+        engine: &SyncEngine,
+        table_root: &Url,
+        adds: &[&str],
+        removes: &[&str],
+    ) -> Version {
+        let adds = (!adds.is_empty()).then(|| {
+            let batch = nullable_add_files(adds);
+            let batch = replace_column(&batch, "stats", one_record_stats(&batch));
+            Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>
+        });
+        commit_file_changes(engine, table_root, adds, removes)
+    }
+
+    /// Like [`commit_files`], but adds the files `adds` describes, a batch of the transaction's
+    /// add-file write metadata.
+    pub(crate) fn commit_file_changes(
+        engine: &SyncEngine,
+        table_root: &Url,
+        adds: Option<Box<dyn EngineData>>,
+        removes: &[&str],
+    ) -> Version {
+        let snapshot = Snapshot::builder_for(table_root.clone())
+            .build(engine)
+            .unwrap();
+        let mut txn = write_transaction(engine, snapshot.clone());
+        if let Some(adds) = adds {
+            txn.add_files(adds);
+        }
+        if !removes.is_empty() {
+            // The removed files are not rewritten, so there are no row IDs to preserve.
+            txn.ack_row_tracking_preservation();
+            let mut removed = 0;
+            let scan = snapshot.scan_builder().build().unwrap();
+            for metadata in scan.scan_metadata(engine).unwrap() {
+                let (data, selection) = metadata.unwrap().scan_files.into_parts();
+                let batch = ArrowEngineData::try_from_engine_data(data).unwrap();
+                let paths = batch
+                    .record_batch()
+                    .column_by_name("path")
+                    .unwrap()
+                    .as_string::<i32>();
+                let selection: Vec<bool> = (0..paths.len())
+                    .map(|row| {
+                        selection.get(row).copied().unwrap_or(true)
+                            && removes.contains(&paths.value(row))
+                    })
+                    .collect();
+                removed += selection.iter().filter(|selected| **selected).count();
+                txn.remove_files(FilteredEngineData::try_new(batch, selection).unwrap());
+            }
+            assert_eq!(
+                removed,
+                removes.len(),
+                "not every file in {removes:?} is live"
+            );
+        }
+        txn.commit(engine)
+            .unwrap()
+            .unwrap_committed()
+            .commit_version()
+    }
+
+    /// Writes `entries` as the root manifest at `path` (relative to `table_root`) and commits it
+    /// as the content root of the table's latest snapshot, returning the commit version.
+    pub(crate) fn commit_root_manifest(
+        engine: &SyncEngine,
+        table_root: &Url,
+        path: &str,
+        entries: &[ContentTreeNodeEntry],
+    ) -> Version {
+        let file = write_manifest(engine, table_root.join(path).unwrap(), entries);
+        commit_root_manifest_file(engine, table_root, file)
+    }
+
+    /// Commits `file`, which need not exist, as the content root of the latest snapshot of the
+    /// table at `table_root`, returning the commit version.
+    pub(crate) fn commit_root_manifest_file(
+        engine: &SyncEngine,
+        table_root: &Url,
+        file: FileMeta,
+    ) -> Version {
+        let snapshot = Snapshot::builder_for(table_root.clone())
+            .build(engine)
+            .unwrap();
+        write_transaction(engine, snapshot)
+            .with_root_manifest_file(file)
+            .unwrap()
+            .commit(engine)
+            .unwrap()
+            .unwrap_committed()
+            .commit_version()
+    }
+
+    /// A `stats` column for `batch` recording one record per file, which row tracking requires.
+    fn one_record_stats(batch: &RecordBatch) -> ArrayRef {
+        let schema = batch.schema();
+        let DataType::Struct(fields) = schema.field_with_name("stats").unwrap().data_type() else {
+            panic!("add-file stats must be a struct");
+        };
+        let rows = batch.num_rows();
+        let columns = fields
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "numRecords" => Arc::new(Int64Array::from(vec![1; rows])) as ArrayRef,
+                _ => new_null_array(field.data_type(), rows),
+            })
+            .collect();
+        Arc::new(StructArray::try_new(fields.clone(), columns, None).unwrap())
+    }
+
+    fn write_transaction(engine: &SyncEngine, snapshot: SnapshotRef) -> Transaction {
+        snapshot
+            .update_table(UpdateTableOperation::Write, "test", true)
+            .build(engine, Box::new(FileSystemCommitter::new()))
+            .unwrap()
     }
 }
 
@@ -711,7 +1077,7 @@ impl MockTableConfigurationBuilder {
         self.try_build().unwrap()
     }
 
-    pub(crate) fn try_build(self) -> KernelResult<TableConfiguration> {
+    pub(crate) fn try_build(self) -> Result<TableConfiguration> {
         let schema = self
             .schema
             .unwrap_or_else(|| schema_ref! { nullable "value": INTEGER });
@@ -1370,7 +1736,7 @@ pub(crate) fn test_deep_nested_schema_missing_leaf_cm() -> StructType {
 pub(crate) fn setup_column_mapping_txn(
     schema: SchemaRef,
     mode: ColumnMappingMode,
-) -> KernelResult<(Arc<dyn Engine>, Transaction<CreateTable>)> {
+) -> Result<(Arc<dyn Engine>, Transaction<CreateTable>)> {
     let mode_str = match mode {
         ColumnMappingMode::Name => "name",
         ColumnMappingMode::Id => "id",
@@ -1492,7 +1858,7 @@ pub(crate) fn copy_test_table(table_name: &str) -> KernelResult<(Url, TempDir)> 
 /// for the duration of the test to prevent premature cleanup of extracted files.
 pub(crate) fn load_test_table(
     table_name: &str,
-) -> KernelResult<(Arc<dyn Engine>, SnapshotRef, Option<TempDir>)> {
+) -> Result<(Arc<dyn Engine>, SnapshotRef, Option<TempDir>)> {
     let (path, tempdir) = resolve_test_table_path(table_name)?;
 
     let url = Url::from_directory_path(&path)

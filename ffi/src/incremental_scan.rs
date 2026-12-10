@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use delta_kernel::incremental_scan::{IncrementalScanStream, IncrementalScanSummary};
 use delta_kernel::log_replay::FileActionKey;
 use delta_kernel::snapshot::SnapshotRef;
-use delta_kernel::{KernelError, KernelResult, PredicateRef, Version};
+use delta_kernel::{KernelError, KernelResult, PredicateRef, Result, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 
 #[cfg(feature = "default-engine-base")]
@@ -176,7 +176,7 @@ pub unsafe extern "C" fn incremental_scan_builder_build(
 
 fn incremental_scan_builder_build_impl(
     builder: FfiIncrementalScanBuilder,
-) -> KernelResult<OptionalValue<Handle<SharedIncrementalScanStream>>> {
+) -> Result<OptionalValue<Handle<SharedIncrementalScanStream>>> {
     let engine = builder.engine.engine();
     let maybe_stream = builder
         .target_snapshot
@@ -443,7 +443,7 @@ mod tests {
         visit_predicate_gt,
     };
     use crate::ffi_test_utils::{
-        allocate_err, assert_extern_result_error_with_message, ok_or_panic, recover_error,
+        TEST_ERROR_ALLOCATORS, assert_extern_result_error_with_message, ok_or_panic, recover_error,
     };
     #[cfg(feature = "default-engine-base")]
     use crate::scan::free_scan_metadata_arrow_result;
@@ -472,7 +472,7 @@ mod tests {
                 .unwrap();
         }
         let engine = DefaultEngineBuilder::new(storage.clone()).build();
-        let engine = engine_to_handle(Arc::new(engine), allocate_err);
+        let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
         let table_root = kernel_string_slice!(table_root);
         let builder =
             unsafe { ok_or_panic(get_snapshot_builder(table_root, engine.shallow_copy())) };
@@ -526,7 +526,7 @@ mod tests {
         summary: &Handle<SharedIncrementalScanSummary>,
     ) -> Vec<(String, Option<String>)> {
         let keys = RefCell::new(Vec::new());
-        let ctx = std::ptr::NonNull::new(&keys as *const _ as *mut std::ffi::c_void);
+        let ctx = Some(std::ptr::NonNull::from_ref(&keys).cast());
         unsafe {
             incremental_scan_summary_visit_live_adds(summary.shallow_copy(), ctx, collect_key)
         };
@@ -537,7 +537,7 @@ mod tests {
         summary: &Handle<SharedIncrementalScanSummary>,
     ) -> Vec<(String, Option<String>)> {
         let keys = RefCell::new(Vec::new());
-        let ctx = std::ptr::NonNull::new(&keys as *const _ as *mut std::ffi::c_void);
+        let ctx = Some(std::ptr::NonNull::from_ref(&keys).cast());
         unsafe { incremental_scan_summary_visit_removes(summary.shallow_copy(), ctx, collect_key) };
         keys.into_inner()
     }
@@ -846,7 +846,7 @@ mod tests {
                 state,
                 parts.as_ptr(),
                 parts.len(),
-                allocate_err,
+                &TEST_ERROR_ALLOCATORS,
             ))
         };
         let lit = visit_expression_literal_int(state, 25);
@@ -924,7 +924,13 @@ mod tests {
             ))
         };
         let result = unsafe { incremental_scan_builder_build(builder) };
-        assert_extern_result_error_with_message(result, FFIKernelError::MissingColumnError, None);
+        let ExternResult::Err(error) = result else {
+            panic!("expected missing-column error")
+        };
+        assert_eq!(
+            unsafe { recover_error(error) }.condition.as_deref(),
+            Some("DELTA_COLUMN_NOT_FOUND_IN_SCHEMA")
+        );
 
         unsafe { free_snapshot(snapshot) };
         unsafe { free_engine(engine) };
@@ -943,7 +949,7 @@ mod tests {
                 state,
                 parts.as_ptr(),
                 parts.len(),
-                allocate_err,
+                &TEST_ERROR_ALLOCATORS,
             ))
         };
         let lit = visit_expression_literal_int(state, 25);
@@ -1069,7 +1075,7 @@ mod tests {
                     .with_task_executor(executor)
                     .build(),
             ),
-            allocate_err,
+            TEST_ERROR_ALLOCATORS,
         );
 
         // Checkpoint at v2 so the log segment for a later snapshot starts at the checkpoint and

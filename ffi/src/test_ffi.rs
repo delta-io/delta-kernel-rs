@@ -8,15 +8,15 @@ use delta_kernel::KernelResult;
 use delta_kernel::expressions::{
     ArrayData, BinaryExpressionOp, BinaryPredicateOp, Expression as Expr,
     ExpressionStructPatchBuilder, MapData, MapToStructOptions, OpaqueExpressionOp,
-    OpaquePredicateOp, Predicate as Pred, Scalar, ScalarExpressionEvaluator, StructData, col,
-    column_name, column_pred, lit, null_lit,
+    OpaquePredicateOp, Predicate as Pred, Scalar, ScalarExpressionEvaluator, StructData,
+    UnaryExpressionOp, col, column_name, column_pred, expr, lit, null_lit,
 };
 use delta_kernel::kernel_predicates::{
     DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
     IndirectDataSkippingPredicateEvaluator,
 };
 use delta_kernel::schema::{
-    ArrayType, DataType, IntervalYearToMonthType, MapType, StructField, StructType,
+    ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, schema_ref,
 };
 
 use crate::expressions::{SharedExpression, SharedPredicate};
@@ -97,16 +97,15 @@ pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpress
     )
     .unwrap();
 
-    let nested_fields = vec![
-        StructField::not_null("a", DataType::INTEGER),
-        StructField::not_null("b", array_type),
-    ];
+    let nested_schema = schema_ref! {
+        not_null "a": INTEGER,
+        not_null "b": (array_type),
+    };
     let nested_values = vec![Scalar::Integer(500), Scalar::Array(array_data.clone())];
-    let nested_struct = StructData::try_new(nested_fields.clone(), nested_values).unwrap();
-    let nested_struct_type = StructType::try_new(nested_fields).unwrap();
+    let nested_struct = StructData::try_new(Arc::clone(&nested_schema), nested_values).unwrap();
 
     let top_level_struct = StructData::try_new(
-        vec![StructField::nullable("top", nested_struct_type)],
+        schema_ref! { nullable "top": (nested_schema) },
         vec![Scalar::Struct(nested_struct)],
     )
     .unwrap();
@@ -161,13 +160,29 @@ pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpress
         Expr::struct_from([lit(5_i32), lit(20_i64)]),
         Expr::opaque(OpaqueTestOp("foo".to_string()), vec![lit(42), lit(1.111)]),
         Expr::unknown("mystery"),
+        Expr::unary(UnaryExpressionOp::UriEncodeFileLocation, col!("location")),
+        Expr::cast(col!("c"), DataType::INTEGER),
+        Expr::cast_strict(col!("c"), DataType::INTEGER),
+        col!("m").map_len(),
         Expr::map_to_struct(col!("pv"), MapToStructOptions::default()),
         Expr::map_to_struct(
             col!("pv"),
             MapToStructOptions::default().with_timestamp_timezone("America/Los_Angeles"),
         ),
-        Expr::coalesce([col!("col"), lit(0_i32)]),
+        expr!(coalesce(col("col"), 0_i32)),
         Expr::array([lit(1_i32), lit(2_i32)]),
+        Expr::case_when(
+            [
+                (column_pred!("flag"), lit(10_i32)),
+                (column_pred!("other_flag"), lit(20_i32)),
+            ],
+            lit(30_i32),
+        ),
+        Expr::case_when(
+            [(column_pred!("flag"), lit(10_i32))],
+            null_lit(DataType::INTEGER),
+        ),
+        Expr::case_when([], lit(40_i32)),
     ];
     sub_exprs.extend(
         [
@@ -212,10 +227,16 @@ pub unsafe extern "C" fn get_testing_kernel_predicate() -> Handle<SharedPredicat
             lit(10),
             Scalar::Array(array_data),
         )),
-        Pred::or_from(vec![Pred::eq(lit(5), lit(10)), Pred::ne(lit(20), lit(10))]),
-        Pred::is_not_null(col!("col")),
+        Pred::from_expr(expr!(or(5 == 10, 20 != 10))),
+        Pred::from_expr(expr!(is_not_null(col("col")))),
+        Pred::has_uri_scheme(col!("location")),
+        Pred::map_has_key(col!("m"), lit("k")),
         Pred::opaque(OpaqueTestOp("bar".to_string()), vec![lit(42), lit(1.111)]),
         Pred::unknown("intrigue"),
+        Pred::from_expr(Expr::case_when(
+            [(column_pred!("flag"), lit(true))],
+            lit(false),
+        )),
     ];
     sub_exprs.extend(
         [
@@ -255,7 +276,10 @@ pub unsafe extern "C" fn get_simple_testing_kernel_expression() -> Handle<Shared
         lit(
             Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
         ),
-        lit(Scalar::IntervalDayTime(9_876_543_210)),
+        lit(
+            Scalar::interval_day_time(9_876_543_210, IntervalDayToSecondType::IntervalDayToSecond)
+                .unwrap(),
+        ),
         null_lit(DataType::INTEGER),
         null_lit(DataType::decimal(10, 5).unwrap()),
         Expr::binary(BinaryExpressionOp::Plus, lit(10), lit(20)),
@@ -295,17 +319,17 @@ pub unsafe extern "C" fn get_simple_testing_kernel_predicate() -> Handle<SharedP
         column_pred!("pred_col"),
         Pred::TRUE,
         Pred::FALSE,
-        Pred::eq(lit(10), lit(10)),
-        Pred::ne(lit(5), lit(10)),
-        Pred::lt(lit(5), lit(10)),
-        Pred::le(lit(10), lit(10)),
-        Pred::gt(lit(20), lit(10)),
-        Pred::ge(lit(10), lit(10)),
-        Pred::distinct(lit(1), lit(2)),
-        Pred::is_null(col!("nullable_col")),
-        Pred::is_not_null(col!("nonnull_col")),
-        Pred::not(Pred::FALSE),
-        Pred::or_from(vec![Pred::eq(lit(1), lit(1)), Pred::eq(lit(2), lit(2))]),
+        Pred::from_expr(expr!(10 == 10)),
+        Pred::from_expr(expr!(5 != 10)),
+        Pred::from_expr(expr!(5 < 10)),
+        Pred::from_expr(expr!(10 <= 10)),
+        Pred::from_expr(expr!(20 > 10)),
+        Pred::from_expr(expr!(10 >= 10)),
+        Pred::from_expr(expr!(distinct(1, 2))),
+        Pred::from_expr(expr!(is_null(col("nullable_col")))),
+        Pred::from_expr(expr!(is_not_null(col("nonnull_col")))),
+        Pred::from_expr(expr!(not(false))),
+        Pred::from_expr(expr!(or(1 == 1, 2 == 2))),
     ];
     Arc::new(Pred::and_from(sub_preds)).into()
 }

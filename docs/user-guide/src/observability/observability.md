@@ -133,11 +133,11 @@ events from the same snapshot load together.
 | Event | Fields | What it measures |
 |-------|--------|------------------|
 | `LogSegmentLoadSuccess` | `operation_id`, `duration`, `num_commit_files`, `num_checkpoint_files`, `num_compaction_files`, `has_latest_crc_file` | Time to list and organize log files into a log segment. |
-| `LogSegmentLoadFailure` | `operation_id` | Log segment load failed. |
+| `LogSegmentLoadFailure` | `operation_id`, `duration` | Time spent before log segment loading failed. |
 | `ProtocolMetadataLoadSuccess` | `operation_id`, `duration` | Time to read protocol and metadata actions from the log. |
-| `ProtocolMetadataLoadFailure` | `operation_id` | Protocol/metadata load failed. |
+| `ProtocolMetadataLoadFailure` | `operation_id`, `duration` | Time spent before protocol/metadata loading failed. |
 | `SnapshotBuildSuccess` | `operation_id`, `version`, `duration` | End-to-end snapshot creation, including the table version that was loaded. |
-| `SnapshotBuildFailure` | `operation_id` | Snapshot creation failed. Use this to track error rates. |
+| `SnapshotBuildFailure` | `operation_id`, `duration` | Time spent before snapshot creation failed. Use this to track error rates. |
 
 ### Scan metadata events
 
@@ -181,8 +181,8 @@ Join the two events by `operation_id` to obtain whole-scan metrics.
 
 These events track low-level I/O operations. The default storage, JSON, and
 Parquet handlers emit them automatically when the metrics layer is installed.
-Unlike snapshot events, these don't carry an `operation_id` because a single
-storage call may serve multiple higher-level operations.
+Storage, JSON, and Parquet events can serve several higher-level operations. CRC read
+events share the enclosing snapshot build's operation and correlation IDs.
 
 | Event | Fields | What it measures |
 |-------|--------|------------------|
@@ -191,8 +191,8 @@ storage call may serve multiple higher-level operations.
 | `StorageCopyCompleted` | `duration` | A storage copy/rename call. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
-| `CrcReadSuccess` | `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
-| `CrcReadFailure` | none | A CRC file read or parse failed. The caller falls back to log replay. |
+| `CrcReadSuccess` | `operation_id`, `correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
+| `CrcReadFailure` | `operation_id`, `correlation_id`, `reason` | An attempted CRC read failed. The reason distinguishes missing files, empty reads, parsing or validation failures, storage errors, and cancellation. An unset or unrecognized reason reports `error`. Non-cancellation failures allow log replay. |
 
 > [!NOTE]
 > If you implement a custom `JsonHandler` or `ParquetHandler`, call
@@ -200,20 +200,43 @@ storage call may serve multiple higher-level operations.
 > `emit_parquet_read_completed` once per read call so connectors that install
 > the metrics layer still see those events from your handler.
 
+### Domain metadata reads
+
+`DomainMetadataLoadSuccess` and `DomainMetadataLoadFailure` carry an operation ID, the
+optional correlation ID from the current [SnapshotReader](https://docs.rs/delta_kernel/latest/delta_kernel/snapshot/struct.SnapshotReader.html).
+Success also reports the duration, cache use,
+and number of domains returned.
+
+### Checkpoint hint reads
+
+Use [LastCheckpointReadCompleted](https://docs.rs/delta_kernel/latest/delta_kernel/metrics/struct.LastCheckpointReadCompleted.html)
+to count `_last_checkpoint` read attempts and record their duration by outcome. A missing or invalid
+hint normally leads to log listing. A file-not-found error returned directly by storage propagates
+instead of falling back, but still reports `NotFound`. Use snapshot events to measure snapshot
+failures separately from hint availability. The hint event shares the snapshot build's
+`operation_id` and optional `correlation_id`.
+
+### Checksum write events
+
+To track checksum write latency and errors, use
+[ChecksumWriteSuccess](https://docs.rs/delta_kernel/latest/delta_kernel/metrics/struct.ChecksumWriteSuccess.html)
+and [ChecksumWriteFailure](https://docs.rs/delta_kernel/latest/delta_kernel/metrics/struct.ChecksumWriteFailure.html).
+A checksum that already exists produces a success event. See
+[Snapshot::write_checksum](https://docs.rs/delta_kernel/latest/delta_kernel/struct.Snapshot.html#method.write_checksum)
+for the call's behavior.
+
 ## Correlating events with MetricId
 
 Several events include an `operation_id` field of type `MetricId`. This is a
-UUID that uniquely identifies an operation instance. All events from the same
-snapshot load share the same `MetricId`, so you can group them to reconstruct
-a timeline:
+UUID that uniquely identifies an operation instance. The main events for a snapshot
+load share the same `MetricId`:
 
 1. `LogSegmentLoadSuccess` or `LogSegmentLoadFailure` (listing the log segment)
 2. `ProtocolMetadataLoadSuccess` or `ProtocolMetadataLoadFailure` (reading protocol and metadata)
 3. `SnapshotBuildSuccess` or `SnapshotBuildFailure` (final outcome and total duration)
 
-Each step emits a success or failure variant carrying the shared `operation_id`. When a
-step fails, the snapshot build fails too, so the terminal `SnapshotBuildFailure` carries
-the same id and you can see which step broke from the buffered group.
+Checkpoint hint and CRC reads use that same ID when they occur. Connectors can also supply
+a `correlation_id` for their request.
 
 You can store the `MetricId` in your monitoring system as a trace ID or
 correlation key. Because everything flows through `tracing`, you can also
@@ -277,8 +300,9 @@ impl MetricsReporter for CorrelatingReporter {
             MetricEvent::SnapshotBuildFailure(e) => {
                 let steps = self.drain(e.operation_id);
                 println!(
-                    "Snapshot {} failed after {} sub-events; last step: {:?}",
+                    "Snapshot {} failed after {:?} ({} sub-events); last step: {:?}",
                     e.operation_id,
+                    e.duration,
                     steps.len(),
                     steps.last()
                 );

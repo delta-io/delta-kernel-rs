@@ -97,6 +97,7 @@ fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
         }
         ROW_TRACKING_SUSPENDED => props.row_tracking_suspended = Some(parse_bool(v)?),
         PARQUET_FORMAT_VERSION => props.parquet_format_version = Some(v.to_string()),
+        FILE_TYPE_WRITE_LOCATION => props.file_type_write_location = Some(v.to_string()),
         PARQUET_COMPRESSION_CODEC => {
             // Preserve unrecognized codecs in `unknown_properties` so connectors can fall back
             // themselves.
@@ -239,6 +240,7 @@ fn parse_interval_impl(value: &str) -> Result<Duration, ParseIntervalError> {
 #[cfg(test)]
 mod tests {
     use ParquetCompressionCodec::*;
+    use rstest::rstest;
 
     use super::*;
 
@@ -426,13 +428,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_parse_compression_codec_unknown_falls_through_to_unknown_properties() {
-        let props = TableProperties::from([(PARQUET_COMPRESSION_CODEC, "brotli")]);
+    #[rstest]
+    fn test_parse_compression_codec_unknown_falls_through_to_unknown_properties(
+        #[values("brotli", "BROTLI", "lzo", "LZO", "foobar")] codec: &str,
+    ) {
+        let props = TableProperties::from([(PARQUET_COMPRESSION_CODEC, codec)]);
         assert_eq!(props.parquet_compression_codec, None);
         assert_eq!(
             props.unknown_properties.get(PARQUET_COMPRESSION_CODEC),
-            Some(&"brotli".to_string())
+            Some(&codec.to_string())
         );
     }
 
@@ -468,5 +472,31 @@ mod tests {
         // Present: returns the parsed value as-is.
         let props = TableProperties::from([(PARQUET_COMPRESSION_CODEC, "snappy")]);
         assert_eq!(props.compression_codec_or_default(), Snappy);
+    }
+
+    #[rstest]
+    #[case::pascal_case_serializable("Serializable", Some(IsolationLevel::Serializable))]
+    #[case::uppercase_serializable("SERIALIZABLE", Some(IsolationLevel::Serializable))]
+    #[case::pascal_case_write_serializable(
+        "WriteSerializable",
+        Some(IsolationLevel::WriteSerializable)
+    )]
+    #[case::lowercase_write_serializable(
+        "writeserializable",
+        Some(IsolationLevel::WriteSerializable)
+    )]
+    #[case::pascal_case_snapshot_isolation(
+        "SnapshotIsolation",
+        Some(IsolationLevel::SnapshotIsolation)
+    )]
+    #[case::misspelled("Serializabel", None)]
+    #[case::snake_case("write_serializable", None)]
+    #[case::padded(" Serializable", None)]
+    fn test_parse_isolation_level_ignores_only_letter_case(
+        #[case] value: &str,
+        #[case] expected: Option<IsolationLevel>,
+    ) {
+        let props = TableProperties::from([(ISOLATION_LEVEL, value)]);
+        assert_eq!(props.isolation_level, expected);
     }
 }

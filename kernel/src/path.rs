@@ -187,23 +187,6 @@ fn path_contains_delta_log_dir(mut path_segments: std::str::Split<'_, char>) -> 
     path_segments.any(|p| p == DELTA_LOG_DIR)
 }
 
-/// Returns whether `rel_path`, a path relative to the `_delta_log/` directory, could still be
-/// within the version-named region of a lexicographically sorted log listing.
-///
-/// Every listable log file begins with a 20-digit version, so its first byte is an ASCII digit.
-/// Paths like `_staged_commits/`, `_sidecars/`, and `_last_checkpoint` sort after every
-/// version-named file because `'_'` (0x5F) > `'9'` (0x39), so a sorted listing can stop at the
-/// first relative path whose first byte sorts past `'9'`.
-///
-/// This is a scan bound, not a log-file filter, so it must not require a digit first byte: a
-/// path sorting before `'0'` (e.g. a dot-prefixed `.{version}.json.crc` written by some engines)
-/// can still be followed by version-named files, and stopping there would silently drop them.
-/// Such paths are kept here and discarded by [`ParsedLogPath`] parsing instead. An empty
-/// `rel_path` is conservatively kept.
-pub(crate) fn may_begin_listable_log_path(rel_path: &str) -> bool {
-    rel_path.as_bytes().first().is_none_or(|b| *b <= b'9')
-}
-
 impl<Location: AsUrl> ParsedLogPath<Location> {
     /// Estimated heap size in bytes, best-effort estimate.
     ///
@@ -343,6 +326,15 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
         crate::version_as_i64(self.version)
     }
 
+    /// The newest version this file covers: the end of a log compaction's range, else
+    /// [`Self::version`].
+    pub(crate) fn last_version(&self) -> Version {
+        match self.file_type {
+            LogPathFileType::CompactedCommit { hi } => hi,
+            _ => self.version,
+        }
+    }
+
     #[internal_api]
     pub(crate) fn is_commit(&self) -> bool {
         matches!(
@@ -462,7 +454,7 @@ impl ParsedLogPath<Url> {
     #[allow(unused)]
     /// Create a new ParsedCommitPath<Url> for a new json commit file
     pub(crate) fn new_commit(table_root: &Url, version: Version) -> KernelResult<Self> {
-        let filename = format!("{version:020}.json");
+        let filename = published_commit_file_name(version);
         let path = Self::create_path(table_root, filename)?;
         if !path.is_commit() {
             return Err(KernelError::internal_error(
@@ -535,6 +527,12 @@ impl ParsedLogPath<Url> {
     }
 }
 
+// TODO(#3058): Consolidate log filename utilities in a dedicated file_names.rs module.
+/// Returns a published commit filename, such as `00000000000000000001.json`.
+pub(crate) fn published_commit_file_name(version: Version) -> String {
+    format!("{version:020}.json")
+}
+
 /// A checkpoint sidecar is a uniquely-named parquet file: `{unique}.parquet` where `unique` is
 /// some unique string such as a UUID. We use `<version>.checkpoint.<uuid>.parquet` here.
 ///
@@ -584,7 +582,7 @@ impl LogRoot {
 
     /// Create a new commit path (absolute path) for the given version.
     pub(crate) fn new_commit_path(&self, version: Version) -> KernelResult<ParsedLogPath<Url>> {
-        let filename = format!("{version:020}.json");
+        let filename = published_commit_file_name(version);
         let path = self.log_root().join(&filename)?;
         ParsedLogPath::new(path).ok_or_else(|| {
             KernelError::internal_error(format!("Attempted to create an invalid path: {filename}"))
@@ -643,7 +641,7 @@ pub(crate) mod tests {
 
     impl ParsedLogPath<FileMeta> {
         pub(crate) fn create_parsed_published_commit(table_root: &Url, version: Version) -> Self {
-            let filename = format!("{version:020}.json");
+            let filename = published_commit_file_name(version);
             let location = table_root
                 .join(DELTA_LOG_DIR_WITH_SLASH)
                 .unwrap()
@@ -698,23 +696,6 @@ pub(crate) mod tests {
         let url = url::Url::from_directory_path(path).unwrap();
         assert!(url.path().ends_with('/'));
         url
-    }
-
-    #[test]
-    fn test_may_begin_listable_log_path() {
-        // version-named files, and anything sorting before them, keep the scan going
-        assert!(may_begin_listable_log_path("00000000000000000010.json"));
-        assert!(may_begin_listable_log_path(
-            ".00000000000000000010.json.crc"
-        ));
-        assert!(may_begin_listable_log_path(""));
-        // paths sorting past '9' end the version-named region
-        assert!(!may_begin_listable_log_path("_last_checkpoint"));
-        assert!(!may_begin_listable_log_path("_sidecars/3a0d65cd.parquet"));
-        assert!(!may_begin_listable_log_path(
-            "_staged_commits/00000000000000000010.3a0d65cd.json"
-        ));
-        assert!(!may_begin_listable_log_path("Zsentinel"));
     }
 
     #[rstest::rstest]
@@ -832,15 +813,28 @@ pub(crate) mod tests {
         assert_eq!(parsed.file_type, expected_file_type);
     }
 
-    #[test]
-    fn test_new_commit() {
+    #[rstest::rstest]
+    #[case::zero(0, "00000000000000000000.json")]
+    #[case::padded(10, "00000000000000000010.json")]
+    #[case::maximum(Version::MAX, "18446744073709551615.json")]
+    fn test_new_commit(#[case] version: Version, #[case] filename: &str) {
+        // GIVEN: a table root and a commit version, including zero and u64::MAX.
         let table_root_dir = table_root_dir_url();
-        let log_path = ParsedLogPath::new_commit(&table_root_dir, 10).unwrap();
-        assert_eq!(log_path.version, 10);
+
+        // WHEN: create the commit path from the table root and from LogRoot.
+        let log_path = ParsedLogPath::new_commit(&table_root_dir, version).unwrap();
+        let log_root_path = LogRoot::new(table_root_dir)
+            .unwrap()
+            .new_commit_path(version)
+            .unwrap();
+
+        // THEN: both constructors return the same path with a 20-digit version and .json extension.
+        assert_eq!(log_path.version, version);
         assert!(log_path.is_commit());
         assert_eq!(log_path.extension, "json");
-        assert!(matches!(log_path.file_type, LogPathFileType::Commit));
-        assert_eq!(log_path.filename, "00000000000000000010.json");
+        assert_eq!(log_path.file_type, LogPathFileType::Commit);
+        assert_eq!(log_path.filename, filename);
+        assert_eq!(log_path, log_root_path);
     }
 
     #[test]

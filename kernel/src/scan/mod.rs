@@ -1,4 +1,38 @@
-//! Functionality to create and execute scans (reads) over data stored in a delta table
+//! Build and execute reads over a Delta table snapshot.
+//!
+//! Start with [`Snapshot::scan_builder`](crate::Snapshot::scan_builder) to create a
+//! [`ScanBuilder`]. Configure the projected
+//! columns with [`ScanBuilder::with_schema`] and optional data skipping with
+//! [`ScanBuilder::with_predicate`], then call [`ScanBuilder::build`] to obtain a [`Scan`].
+//! The scan reads the table version captured by the snapshot.
+//!
+//! Choose an execution path based on who will read the data files:
+//!
+//! - [`Scan::execute`] reads files through the supplied [`Engine`], applies the per-file transforms
+//!   and deletion vectors, and returns batches of logical table data.
+//! - [`Scan::scan_metadata`] returns [`ScanMetadata`] for connectors that schedule their own reads.
+//!   Use [`ScanMetadata::visit_scan_files`] to consume file metadata. The connector handles file
+//!   reads, physical-to-logical transforms, and deletion vectors as described in [`state`].
+//!
+//! # Example
+//!
+//! Read every column using an existing snapshot and engine:
+//!
+//! ```no_run
+//! # use std::sync::Arc;
+//! # use delta_kernel::{Engine, Result, SnapshotRef};
+//! # fn read(snapshot: SnapshotRef, engine: Arc<dyn Engine>) -> Result<()> {
+//! let scan = snapshot.scan_builder().build()?;
+//! for batch in scan.execute(engine)? {
+//!     let batch = batch?;
+//!     println!("Read {} rows", batch.len());
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The [scan guide](https://docs.delta.io/kernel/rust/reading/building_a_scan.html) develops the
+//! connector workflow with projection, predicates, and execution examples.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -17,6 +51,8 @@ use crate::actions::deletion_vector::{
 };
 use crate::actions::{ADD_FIELD, ADD_NAME, Add, REMOVE_FIELD, SIDECAR_FIELD};
 use crate::cancellation::{CancellableIterator, CancellationTokenRef};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::content_tree::AmtStatsRequest;
 use crate::engine::CancellableEngine;
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::{
@@ -29,6 +65,10 @@ use crate::log_replay::{ActionsBatch, HasSelectionVector};
 use crate::log_segment::{ActionsWithCheckpointInfo, CheckpointReadInfo, LogSegment};
 use crate::log_segment_files::LogSegmentFiles;
 use crate::metrics::events::emit_scan_metadata_completed;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::{
+    MetadataPlanningReport, ScanPlanOutcome, ScanPlanReport, emit_scan_plan_completed,
+};
 use crate::metrics::{MetricId, ScanType};
 use crate::parallel::sequential_phase::SequentialPhase;
 #[cfg(feature = "declarative-plans")]
@@ -48,8 +88,8 @@ use crate::table_features::{ColumnMappingMode, Operation};
 use crate::transforms::{ExpressionTransform, SchemaTransform, transform_output_type};
 use crate::utils::{FoldWithOption as _, IteratorExt, require};
 use crate::{
-    Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, SnapshotRef,
-    Version,
+    DeltaError, Engine, EngineData, Error, FileMeta, KernelError, KernelResult,
+    KernelResultIterator, Result, ResultIterator, SnapshotRef, Version,
 };
 
 pub(crate) mod data_skipping;
@@ -125,7 +165,7 @@ pub use crate::parallel::parallel_scan_metadata::{
 /// - [`Self::all`] -- both representations.
 /// - [`Self::none`] -- neither, AND disables internal data skipping. Unlike the other four
 ///   constructors, this is the only one that stops kernel from reading stats from parquet at all.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatsOptions {
     /// Whether to emit JSON stats in declarative metadata plans, synthesizing them from compatible
     /// structured stats when the source has no JSON. When false, declarative plans omit JSON stats
@@ -155,7 +195,7 @@ pub struct StatsOptions {
 /// when that property is absent, the first `delta.dataSkippingNumIndexedCols` leaf columns (32 by
 /// default). Extra-indexed columns fall outside that set but are known by the connector to have
 /// stats, for example because another writer generated them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StructStats {
     /// Don't emit `stats_parsed`. Imperative scans still read predicate-referenced stats for
     /// internal data skipping unless the caller picked [`StatsOptions::none`], which
@@ -193,6 +233,27 @@ impl Default for StatsOptions {
 }
 
 impl StatsOptions {
+    /// Whether JSON statistics output is requested.
+    pub fn synthesize_json(&self) -> bool {
+        self.synthesize_json
+    }
+
+    /// Requested structured-statistics columns.
+    pub fn struct_stats(&self) -> &StructStats {
+        &self.struct_stats
+    }
+
+    /// Whether VARIANT min/max statistics are requested.
+    pub fn variant_min_max(&self) -> bool {
+        self.variant_min_max
+    }
+
+    /// Whether Geometry bounding-box statistics are requested.
+    #[cfg(feature = "geo-type-in-dev")]
+    pub fn geometry_min_max(&self) -> bool {
+        self.geometry_min_max
+    }
+
     /// JSON only. Equivalent to [`Default::default`].
     pub fn json_only() -> Self {
         Self::default()
@@ -311,6 +372,27 @@ impl StatsOptions {
         self
     }
 
+    /// JSON synthesis must preserve native stats outside the requested structured output.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn json_synthesis_schema(
+        &self,
+        config: &TableConfiguration,
+    ) -> KernelResult<Option<SchemaRef>> {
+        if !self.synthesize_json {
+            return Ok(None);
+        }
+        let columns = config
+            .physical_data_schema_without_partition_columns()
+            .leaves(None);
+        let builder = config
+            .stats_schema_builder()
+            .with_required_physical_columns(Some(columns.as_ref().0))
+            .with_variant_min_max(self.variant_min_max);
+        #[cfg(feature = "geo-type-in-dev")]
+        let builder = builder.with_geometry_min_max(self.geometry_min_max);
+        builder.build().map(Some)
+    }
+
     /// Checks that the options form a supported combination.
     ///
     /// # Errors
@@ -343,12 +425,26 @@ impl StatsOptions {
     }
 }
 
+/// Where Kernel got a typed column in a [`ScanMetadata`] batch.
+///
+/// See [`ScanMetadata::partition_values_source`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsedColumnSource {
+    /// Read from the checkpoint's own typed column. `TIMESTAMP` values are fixed instants that the
+    /// timezone setting does not change.
+    Checkpoint,
+    /// Built by Kernel from the raw action field. For partition values this is the
+    /// `add.partitionValues` string map, so offset-less `TIMESTAMP` values depend on
+    /// [`PartitionValuesOptions::with_timestamp_timezone`].
+    Derived,
+}
+
 /// Engine-facing partition value options. Pass to scan builders, such as [`ScanBuilder`] and
 /// [`crate::incremental_scan::IncrementalScanBuilder`], to control partition-column related
 /// behavior.
 ///
 /// Note: Not all scans support every option. See each scan builder's documentation for limitations.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartitionValuesOptions {
     /// Whether to emit the typed `partitionValues_parsed` struct column.
     pub(crate) parsed_struct: bool,
@@ -357,6 +453,16 @@ pub struct PartitionValuesOptions {
 }
 
 impl PartitionValuesOptions {
+    /// Whether typed partition-value output is requested.
+    pub fn parsed_struct(&self) -> bool {
+        self.parsed_struct
+    }
+
+    /// Explicit timezone used to interpret TIMESTAMP partition strings.
+    pub fn timestamp_timezone(&self) -> Option<&str> {
+        self.timestamp_timezone.as_deref()
+    }
+
     /// Raw string map only, no typed struct. Equivalent to [`Default::default`].
     pub fn string_map_only() -> Self {
         Self::default()
@@ -368,7 +474,7 @@ impl PartitionValuesOptions {
     /// `partitionColumns`.
     /// On non-partitioned tables the column is omitted. Values come directly from the checkpoint's
     /// native `partitionValues_parsed` column when present and compatible, otherwise from parsing
-    /// the string map.
+    /// the string map. [`ScanMetadata::partition_values_source`] reports which one a batch used.
     pub fn with_struct() -> Self {
         Self {
             parsed_struct: true,
@@ -380,10 +486,12 @@ impl PartitionValuesOptions {
     /// `timestamp_timezone` when no compatible `add.partitionValues_parsed` exists.
     /// The provided timezone must match the timezone used to write those offset-less values.
     ///
-    /// `timestamp_timezone` must be an IANA timezone identifier recognized by Kernel or a
-    /// normalized fixed offset in `+HH:MM` or `-HH:MM` form. An explicit offset in a partition
-    /// value takes precedence. This option applies to partition pruning in full and incremental
-    /// scans and to returned parsed partition values in full scans. It does not affect
+    /// `timestamp_timezone` must be an IANA timezone identifier recognized by Kernel, a normalized
+    /// fixed offset in `+HH:MM[:SS]` or `-HH:MM[:SS]` form, or `Z` for UTC. The exact uppercase IDs
+    /// `EST`, `MST`, and `HST` use fixed offsets `-05:00`, `-07:00`, and `-10:00`, respectively.
+    /// Full IANA region names preserve historical clock transitions. An explicit offset or timezone
+    /// in a partition value takes precedence. This option applies to partition pruning in full and
+    /// incremental scans and to returned parsed partition values in full scans. It does not affect
     /// `TIMESTAMP_NTZ`.
     ///
     /// For example, if a `TIMESTAMP` partition column `ts` has
@@ -414,6 +522,10 @@ impl PartitionValuesOptions {
 }
 
 /// Builder to scan a snapshot of a table.
+///
+/// See the [scan guide] for the projection, predicate, and execution workflow.
+///
+/// [scan guide]: https://docs.delta.io/kernel/rust/reading/building_a_scan.html
 pub struct ScanBuilder {
     snapshot: SnapshotRef,
     logical_read_schema: Option<SchemaRef>,
@@ -522,7 +634,7 @@ impl ScanBuilder {
     /// Extra-indexed columns that cannot be resolved are omitted with a warning. Returns an error
     /// when a column requested through [`StatsOptions::struct_columns`] cannot be resolved, or when
     /// the selected fields cannot form a valid statistics schema.
-    pub fn stats_output_schemas(&self) -> KernelResult<Option<StatsOutputSchemas>> {
+    pub fn stats_output_schemas(&self) -> Result<Option<StatsOutputSchemas>> {
         build_stats_output_schemas(self.snapshot.table_configuration(), &self.stats)
     }
 
@@ -597,19 +709,20 @@ impl ScanBuilder {
     /// [`Scan`] type itself can be used to fetch the files and associated metadata required to
     /// perform actual data reads.
     #[tracing::instrument(name = "scan_builder.build", skip_all, fields(enable_call_frame), err)]
-    pub fn build(self) -> KernelResult<Scan> {
+    pub fn build(self) -> Result<Scan> {
         // Predicates may reference columns outside self.logical_read_schema, so resolve against the
         // full table schema
         let table_schema = self.snapshot.schema();
-        // Reject scans of empty-schema tables. CREATE TABLE accepts an empty schema as
-        // a transient state, but a scan over zero columns has no way to derive row
-        // counts downstream and panics in the arrow layer. Users must populate the
-        // schema with ALTER TABLE ADD COLUMN before scanning.
+        // CREATE TABLE accepts an empty schema, but scans require columns to derive row counts.
         if table_schema.num_fields() == 0 {
-            return Err(KernelError::generic(
+            let source = KernelError::generic(
                 "Cannot scan Delta table with empty schema; use ALTER TABLE ADD COLUMN \
                  to add at least one column before scanning",
-            ));
+            );
+            return Err(Error::Delta(DeltaError::read_table_without_columns(
+                self.snapshot.table_root(),
+                Some(Box::new(source)),
+            )));
         }
 
         // if no schema is provided, use snapshot's entire schema (e.g. SELECT *)
@@ -680,7 +793,7 @@ impl PhysicalPredicate {
         predicate: &Predicate,
         logical_schema: &Schema,
         column_mapping_mode: ColumnMappingMode,
-    ) -> KernelResult<PhysicalPredicate> {
+    ) -> Result<PhysicalPredicate> {
         if can_statically_skip_all_files(predicate) {
             return Ok(PhysicalPredicate::StaticSkipAll);
         }
@@ -711,9 +824,15 @@ impl PhysicalPredicate {
             // clause has invalid column references. Data skipping is best-effort and the predicate
             // anyway needs to be evaluated against every row of data -- which is impossible if the
             // columns are missing/invalid. Just blow up instead of trying to handle it gracefully.
-            return Err(KernelError::missing_column(format!(
+            let source = KernelError::missing_column(format!(
                 "Predicate references unknown column: {unresolved}"
-            )));
+            ));
+            return Err(column_lookup_error(
+                source,
+                logical_schema,
+                unresolved,
+                true,
+            ));
         }
         let Some(schema) = schema_opt else {
             // The predicate doesn't statically skip all files, and it doesn't reference any columns
@@ -860,9 +979,9 @@ pub fn get_transform_for_row(
     transforms.get(row).cloned().flatten()
 }
 
-/// [`ScanMetadata`] contains (1) a batch of [`FilteredEngineData`] specifying data files to be
-/// scanned and (2) a vector of transforms (one transform per scan file) that must be applied to the
-/// data read from those files.
+/// [`ScanMetadata`] contains a batch of [`FilteredEngineData`] specifying data files to be scanned,
+/// the transforms (one per scan file) that must be applied to the data read from those files, and
+/// the source of the batch's parsed partition values (see [`Self::partition_values_source`]).
 pub struct ScanMetadata {
     /// Filtered engine data with one row per file to scan (and only selected rows should be
     /// scanned)
@@ -886,17 +1005,46 @@ pub struct ScanMetadata {
     /// Note: This vector can be indexed by row number, as rows masked by the selection vector will
     /// have corresponding entries that will be `None`.
     pub scan_file_transforms: Vec<Option<ExpressionRef>>,
+
+    /// Set by log replay from the evaluator that produced `scan_files`. See
+    /// [`Self::partition_values_source`].
+    partition_values_source: Option<ParsedColumnSource>,
 }
 
 impl ScanMetadata {
+    /// Where this batch's `partitionValues_parsed` column came from, or `None` when the batch has
+    /// no such column.
+    ///
+    /// On partitioned tables, Kernel emits the column when [`PartitionValuesOptions::with_struct`]
+    /// is set, or when the scan predicate references a partition column and stats are not skipped.
+    /// A batch never mixes sources: checkpoint batches report `Checkpoint` when the checkpoint has
+    /// a compatible native `partitionValues_parsed` column, and `Derived` otherwise; commit
+    /// batches always report `Derived`. `parallel_scan_metadata` always reports `Derived`.
+    /// `Scan::scan_metadata_from` reports `Derived` for the cached rows and later commits; when the
+    /// checkpoint is newer than `existing_version`, it falls back to a full scan that follows the
+    /// rules above.
+    ///
+    /// The emitted field set and its source depend on this scan's configuration: a predicate-only
+    /// scan can report `Checkpoint` for a file that a `with_struct` scan reports as `Derived`.
+    /// [`ParsedColumnSource::Checkpoint`] values are fixed instants;
+    /// [`ParsedColumnSource::Derived`] values of offset-less `TIMESTAMP` strings depend on
+    /// [`PartitionValuesOptions::with_timestamp_timezone`]. A connector that caches values across
+    /// timezones can reuse a cached `Checkpoint` value only when the current batch also reports
+    /// `Checkpoint` for the same emitted field set.
+    pub fn partition_values_source(&self) -> Option<ParsedColumnSource> {
+        self.partition_values_source
+    }
+
     fn try_new(
         data: Box<dyn EngineData>,
         selection_vector: Vec<bool>,
         scan_file_transforms: Vec<Option<ExpressionRef>>,
+        partition_values_source: Option<ParsedColumnSource>,
     ) -> KernelResult<Self> {
         Ok(Self {
             scan_files: FilteredEngineData::try_new(data, selection_vector)?,
             scan_file_transforms,
+            partition_values_source,
         })
     }
 }
@@ -909,6 +1057,10 @@ impl HasSelectionVector for ScanMetadata {
 
 /// The result of building a scan over a table. This can be used to get the actual data from
 /// scanning the table.
+///
+/// See the [scan guide] for choosing between the execution APIs.
+///
+/// [scan guide]: https://docs.delta.io/kernel/rust/reading/building_a_scan.html
 pub struct Scan {
     snapshot: SnapshotRef,
     state_info: Arc<StateInfo>,
@@ -921,19 +1073,19 @@ pub struct Scan {
 }
 
 /// Builds the consumer-visible stats schemas without predicate-only fields.
-fn build_stats_output_schemas(
+pub(crate) fn build_stats_output_schemas(
     table_configuration: &TableConfiguration,
     stats: &StatsOptions,
-) -> KernelResult<Option<StatsOutputSchemas>> {
+) -> Result<Option<StatsOutputSchemas>> {
     match &stats.struct_stats {
         StructStats::None => Ok(None),
-        StructStats::AllIndexed { extra_indexed } => table_configuration
+        StructStats::AllIndexed { extra_indexed } => Ok(table_configuration
             .build_indexed_stats_output_schemas(
                 extra_indexed,
                 stats.variant_min_max,
                 #[cfg(feature = "geo-type-in-dev")]
                 stats.geometry_min_max,
-            ),
+            )?),
         StructStats::Columns { requested } => table_configuration
             .build_selected_stats_output_schemas(
                 requested,
@@ -1081,14 +1233,14 @@ impl Scan {
     pub fn scan_metadata(
         &self,
         engine: &dyn Engine,
-    ) -> KernelResult<impl KernelResultIterator<ScanMetadata> + use<>> {
+    ) -> Result<impl ResultIterator<ScanMetadata> + use<>> {
         self.with_cancellable_engine(engine, |engine| self.scan_metadata_with_engine(engine))
     }
 
     fn scan_metadata_with_engine(
         &self,
         engine: &dyn Engine,
-    ) -> KernelResult<impl KernelResultIterator<ScanMetadata> + use<>> {
+    ) -> Result<impl ResultIterator<ScanMetadata> + use<>> {
         let actions_with_checkpoint_info = self.replay_for_scan_metadata(engine)?;
         self.scan_metadata_inner(engine, actions_with_checkpoint_info)
     }
@@ -1142,6 +1294,9 @@ impl Scan {
     /// with `TIMESTAMP` partition columns,
     /// if `existing_version` exceeds the snapshot version, or if scan metadata cannot be
     /// restored or read.
+    /// Advancing cached metadata requires original commits after `existing_version`, or returns
+    /// [`KernelError::OriginalCommitsUnavailable`]. If a newer checkpoint prevents reuse, the
+    /// existing metadata is discarded and a full scan is performed instead.
     #[allow(unused)]
     #[internal_api]
     pub(crate) fn scan_metadata_from(
@@ -1150,7 +1305,7 @@ impl Scan {
         existing_version: Version,
         existing_data: impl IntoIterator<Item = Box<dyn EngineData>, IntoIter: Send + 'static>,
         existing_predicate: Option<PredicateRef>,
-    ) -> KernelResult<Box<dyn KernelResultIterator<ScanMetadata>>> {
+    ) -> Result<Box<dyn ResultIterator<ScanMetadata>>> {
         self.with_cancellable_engine(engine, |engine| {
             self.scan_metadata_from_with_engine(
                 engine,
@@ -1167,7 +1322,7 @@ impl Scan {
         existing_version: Version,
         existing_data: impl IntoIterator<Item = Box<dyn EngineData>, IntoIter: Send + 'static>,
         _existing_predicate: Option<PredicateRef>,
-    ) -> KernelResult<Box<dyn KernelResultIterator<ScanMetadata>>> {
+    ) -> Result<Box<dyn ResultIterator<ScanMetadata>>> {
         // TODO(#3609): scan_metadata_from does not reuse existing partitionValues_parsed
         // from compatible checkpoints. Support reusing those values and enable connector-supplied
         // timezone support.
@@ -1176,10 +1331,10 @@ impl Scan {
                 self.snapshot.table_configuration(),
                 &self.partition_values_options,
             ),
-            KernelError::unsupported(
+            Error::Kernel(KernelError::unsupported(
                 "Kernel does not yet support with_timestamp_timezone in scan_metadata_from on \
                  tables with TIMESTAMP partition columns; use scan_metadata instead"
-            )
+            ))
         );
         // TODO(#966): validate that the current predicate is compatible with the hint predicate.
         let existing_data = existing_data.into_iter();
@@ -1189,11 +1344,11 @@ impl Scan {
             CancellableIterator::new(existing_data.map(Ok), self.cancellation_token.clone());
 
         if existing_version > self.snapshot.version() {
-            return Err(KernelError::Generic(format!(
+            return Err(Error::Kernel(KernelError::Generic(format!(
                 "existing_version {} is greater than current version {}",
                 existing_version,
                 self.snapshot.version()
-            )));
+            ))));
         }
 
         // in order to be processed by our log replay, we must re-shape the existing scan metadata
@@ -1241,6 +1396,16 @@ impl Scan {
         if matches!(log_segment.checkpoint_version, Some(v) if v > existing_version) {
             return Ok(Box::new(self.scan_metadata_with_engine(engine)?));
         }
+        // Likewise for an AMT checkpoint action: commits at or below its version may no longer be
+        // listed, so a hint from before it cannot be advanced commit by commit.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(checkpoint) = self.snapshot.latest_checkpoint_action(engine)?
+            && Version::try_from(checkpoint.version()).is_ok_and(|v| v > existing_version)
+        {
+            return Ok(Box::new(self.scan_metadata(engine)?));
+        }
+
+        log_segment.require_original_commits_after(existing_version)?;
 
         // create a new log segment containing only the commits added after the version hint.
         let mut ascending_commit_files = log_segment.listed.ascending_commit_files.clone();
@@ -1268,6 +1433,7 @@ impl Scan {
             meta_predicate,
             physical_stats_read_schema,
             None,
+            !self.snapshot.has_adaptive_metadata(),
         )?;
         // Only the cached suffix needs a kernel-side check. The engine owns cancellation for the
         // newly read action prefix.
@@ -1306,7 +1472,7 @@ impl Scan {
         &self,
         engine: &dyn Engine,
         actions_with_checkpoint_info: ActionsWithCheckpointInfo<I>,
-    ) -> KernelResult<impl KernelResultIterator<ScanMetadata> + use<I>>
+    ) -> Result<impl ResultIterator<ScanMetadata> + use<I>>
     where
         I: KernelResultIterator<ActionsBatch>,
     {
@@ -1350,9 +1516,12 @@ impl Scan {
     #[cfg(feature = "declarative-plans")]
     /// Builds a declarative plan that produces the scan's live `add` actions.
     ///
-    /// `engine` supplies the plan executor used to inspect checkpoint shape unless a CRC at least
-    /// as new as the checkpoint provides `allFiles`. Returns `None` when no Delta metadata matches
-    /// this scan.
+    /// Planning shares cached checkpoint metadata with
+    /// [`crate::snapshot::SnapshotReader::get_checkpoint_info`], resolving the complete layout and
+    /// leaf schema on first use or waiting for in-progress resolution. Manifest plans use the
+    /// resolved sidecar list. A CRC at least as new as the checkpoint with `allFiles`, or a
+    /// statically empty scan, skips checkpoint discovery. Returns `None` when no Delta metadata
+    /// matches this scan.
     ///
     /// This method returns the metadata plan without executing it. A connector that consumes the
     /// resulting live `add` rows may run the plan through the generic
@@ -1376,6 +1545,40 @@ impl Scan {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<Option<Plan>> {
+        let start = Instant::now();
+        let metadata = self.snapshot.table_configuration().metadata();
+        let mut report = ScanPlanReport {
+            table_id: metadata.id().to_owned(),
+            table_path: self.snapshot.table_root().as_str().to_owned(),
+            correlation_id: self.correlation_id.clone(),
+            metadata_planning: MetadataPlanningReport {
+                stats: self.stats.clone(),
+                partition_values: self.partition_values_options.clone(),
+                read_collations: self.needs_collation_stats_schema(),
+                ..Default::default()
+            },
+            ..ScanPlanReport::new()
+        };
+        let result = self.declarative_metadata_scan_plan_inner(engine, &mut report);
+        report.outcome = match &result {
+            Ok(Some(plan)) => {
+                report.num_plan_nodes = plan.nodes.len() as u64;
+                ScanPlanOutcome::Plan
+            }
+            Ok(None) => ScanPlanOutcome::Empty,
+            Err(_) => ScanPlanOutcome::Error,
+        };
+        report.duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        emit_scan_plan_completed(&report);
+        result
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn declarative_metadata_scan_plan_inner(
+        &self,
+        engine: &dyn Engine,
+        report: &mut ScanPlanReport,
+    ) -> KernelResult<Option<Plan>> {
         // TODO(#3609): Support connector-supplied timezone in declarative metadata scans.
         require!(
             !table_requires_timestamp_timezone_support(
@@ -1388,15 +1591,24 @@ impl Scan {
                  use scan_metadata instead"
             )
         );
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        self.require_no_checkpoint_action(engine, "declarative_metadata_scan_plan")?;
 
         // A statically-unsatisfiable predicate (e.g. `x > 10 AND FALSE`) skips the whole table.
         if self.state_info.physical_predicate == PhysicalPredicate::StaticSkipAll {
             return Ok(None);
         }
 
-        let planner = scan_plan::MetadataPlanner::try_new(self)?;
-        let base = scan_plan::MetadataReplayBase::try_new(&self.snapshot, engine, &planner)?;
-        self.build_metadata_scan_plan_with(base, &planner)
+        let mut planner = scan_plan::MetadataPlanner::try_from_scan(self)?;
+        report.metadata_planning = planner.report();
+        let base = scan_plan::MetadataReplayBase::try_new(&self.snapshot, engine, report)?;
+        let replay_base = base.kind();
+        let base_version = base.version();
+        let result = self.build_metadata_scan_plan_with(base, &mut planner);
+        report.metadata_planning = planner.report();
+        report.metadata_planning.replay_base = Some(replay_base);
+        report.metadata_planning.base_version = base_version;
+        result
     }
 
     #[cfg(feature = "declarative-plans")]
@@ -1409,10 +1621,37 @@ impl Scan {
     fn replay_for_scan_metadata(
         &self,
         engine: &dyn Engine,
-    ) -> KernelResult<ActionsWithCheckpointInfo<impl KernelResultIterator<ActionsBatch> + use<>>>
-    {
+    ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
         let (checkpoint_schema, meta_predicate, physical_stats_read_schema) =
             self.checkpoint_read_options();
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(checkpoint) = self.snapshot.latest_checkpoint_action(engine)? {
+            // Leaf manifests are skipped with the same predicate and stats columns that data
+            // skipping prunes their files with.
+            let predicate = match &self.state_info.physical_predicate {
+                PhysicalPredicate::Some(predicate, _) => Some(predicate.clone()),
+                PhysicalPredicate::StaticSkipAll | PhysicalPredicate::None => None,
+            };
+            let amt_stats_request = physical_stats_read_schema.map(|schema| {
+                AmtStatsRequest::new(
+                    schema,
+                    predicate,
+                    &self.state_info.eligible_physical_stats_columns,
+                )
+            });
+            return self
+                .snapshot
+                .log_segment()
+                .read_actions_with_checkpoint_action(
+                    engine,
+                    &checkpoint,
+                    self.snapshot.table_root(),
+                    COMMIT_READ_SCHEMA.clone(),
+                    checkpoint_schema,
+                    physical_stats_read_schema,
+                    amt_stats_request,
+                );
+        }
         // Checkpoints already represent reconciled state, so scans project only Add actions. This
         // derives `add.path IS NOT NULL` and allows readers to skip non-Add row groups.
         self.snapshot
@@ -1427,7 +1666,26 @@ impl Scan {
                     .physical_partition_schema
                     .as_ref()
                     .map(|s| s.as_ref()),
+                !self.snapshot.has_adaptive_metadata(),
             )
+    }
+
+    /// Errors when the snapshot has an AMT `checkpoint` action, which `entry_point` does not yet
+    /// read.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn require_no_checkpoint_action(
+        &self,
+        engine: &dyn Engine,
+        entry_point: &str,
+    ) -> KernelResult<()> {
+        match self.snapshot.latest_checkpoint_action(engine)? {
+            Some(checkpoint) => Err(KernelError::unsupported(format!(
+                "{entry_point} does not yet read the adaptiveMetadata checkpoint action at version \
+                 {}",
+                checkpoint.version()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Builds a predicate for row group skipping in checkpoint and sidecar parquet files.
@@ -1506,13 +1764,13 @@ impl Scan {
     ///
     /// ```no_run
     /// # use std::sync::Arc;
-    /// # use delta_kernel::{Engine, KernelResult};
+    /// # use delta_kernel::Engine;
     /// # use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata};
     /// # use delta_kernel::Snapshot;
     /// # use url::Url;
     /// # use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
     /// # use delta_kernel::object_store::local::LocalFileSystem;
-    /// # fn main() -> KernelResult<()> {
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
     /// let table_root = Url::parse("file:///path/to/table")?;
     ///
@@ -1574,6 +1832,8 @@ impl Scan {
                  tables with TIMESTAMP partition columns; use scan_metadata"
             )
         );
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        self.require_no_checkpoint_action(engine.as_ref(), "parallel_scan_metadata")?;
         // For the sequential/parallel phase approach, we use a conservative checkpoint_info
         // since SequentialPhase reads checkpoints via CheckpointManifestReader which doesn't
         // currently support stats_parsed optimization.
@@ -1599,6 +1859,7 @@ impl Scan {
             self.snapshot.log_segment(),
             engine.clone(),
             checkpoint_read_schema,
+            !self.snapshot.has_adaptive_metadata(),
         )?;
 
         Ok(SequentialScanMetadata::new(
@@ -1621,13 +1882,13 @@ impl Scan {
     pub fn execute(
         &self,
         engine: Arc<dyn Engine>,
-    ) -> KernelResult<impl KernelResultIterator<Box<dyn EngineData>> + use<>> {
+    ) -> Result<impl ResultIterator<Box<dyn EngineData>> + use<>> {
         if self.state_info.skip_row_transforms {
-            return Err(KernelError::unsupported(
+            return Err(Error::Kernel(KernelError::unsupported(
                 "Scan::execute is not supported when row transforms are disabled by \
                  without_row_transforms or by with_timestamp_timezone on a table with TIMESTAMP \
                  partition columns; use scan_metadata for listing and read data with your own reader",
-            ));
+            )));
         }
 
         fn scan_metadata_callback(batches: &mut Vec<state::ScanFile>, file: state::ScanFile) {
@@ -1643,10 +1904,10 @@ impl Scan {
 
         let scan_metadata_iter = self.scan_metadata(engine.as_ref())?;
         let scan_files_iter = scan_metadata_iter
-            .map(|res| {
+            .map(|res| -> Result<_> {
                 let scan_metadata = res?;
                 let scan_files = vec![];
-                scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)
+                Ok(scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)?)
             })
             // Iterator<Result<Vec<ScanFile>>> to Iterator<Result<ScanFile>>
             .flatten_ok();
@@ -1654,9 +1915,9 @@ impl Scan {
         let physical_schema = self.physical_schema().clone();
         let logical_schema = self.logical_schema().clone();
         let result = scan_files_iter
-            .map(move |scan_file| -> KernelResult<_> {
+            .map(move |scan_file| -> Result<_> {
                 let scan_file = scan_file?;
-                let file_path = table_root.join(&scan_file.path)?;
+                let file_path = table_root.join(&scan_file.path).map_err(KernelError::from)?;
                 let mut selection_vector = scan_file
                     .dv_info
                     .get_selection_vector(engine.as_ref(), &table_root)?;
@@ -1687,18 +1948,18 @@ impl Scan {
                 // 0-row file from a buggy connector, so we conservatively allow it.
                 let expect_data = scan_file.stats.as_ref().is_some_and(|s| s.num_records > 0);
                 if expect_data && read_result_iter.peek().is_none() {
-                    return Err(KernelError::internal_error(format!(
+                    return Err(Error::Kernel(KernelError::internal_error(format!(
                         "ParquetHandler returned no data for file '{}'. This is likely a connector \
                          bug -- the handler's read_parquet_files must return at least one batch for \
                          each requested file that contains rows.",
                         scan_file.path
-                    )));
+                    ))));
                 }
 
                 let engine = engine.clone(); // Arc clone
                 let physical_schema_inner = physical_schema.clone();
                 let logical_schema_inner = logical_schema.clone();
-                Ok(read_result_iter.map(move |read_result| -> KernelResult<_> {
+                Ok(read_result_iter.map(move |read_result| -> Result<_> {
                     let read_result = read_result?;
                     // transform the physical data into the correct logical form
                     let logical = state::transform_to_logical(
@@ -1719,13 +1980,13 @@ impl Scan {
                         logical.and_then(|data| data.apply_selection_vector(sv))
                     });
                     selection_vector = rest;
-                    result
+                    result.map_err(Error::Kernel)
                 }))
             })
             // Iterator<Result<Iterator<Result<Box<dyn EngineData>>>>> to Iterator<Result<Result<Box<dyn EngineData>>>>
             .flatten_ok()
             // Iterator<Result<Result<Box<dyn EngineData>>>> to Iterator<Result<Box<dyn EngineData>>>
-            .map(|x| x?);
+            .map(Result::flatten);
         Ok(result)
     }
 }
@@ -1762,14 +2023,61 @@ pub fn scan_row_schema() -> SchemaRef {
     log_replay::SCAN_ROW_SCHEMA.clone()
 }
 
+/// Reads a deletion vector into a selection mask, where `false` marks a deleted row.
+/// Rows beyond the returned mask are selected.
 pub fn selection_vector(
     engine: &dyn Engine,
     descriptor: &DeletionVectorDescriptor,
     table_root: &Url,
-) -> KernelResult<Vec<bool>> {
+) -> Result<Vec<bool>> {
     let storage = engine.storage_handler();
     let dv_treemap = descriptor.read(storage, table_root)?;
     Ok(deletion_treemap_to_bools(dv_treemap))
+}
+
+/// Classifies failed scan lookups without changing Kernel-only schema utilities.
+/// A successful logical lookup preserves other failures, such as missing mapping annotations.
+pub(crate) fn column_lookup_error(
+    error: KernelError,
+    schema: &StructType,
+    column: &ColumnName,
+    case_insensitive: bool,
+) -> Error {
+    if column.path().is_empty() {
+        return Error::Kernel(error);
+    }
+    let mut current = schema;
+    for (index, name) in column.path().iter().enumerate() {
+        let field = if case_insensitive {
+            current
+                .fields()
+                .find(|field| field.name().to_lowercase() == name.to_lowercase())
+        } else {
+            current.field(name)
+        };
+        let Some(field) = field else {
+            return Error::Delta(DeltaError::column_not_found_in_schema(
+                &column.to_string(),
+                schema,
+                Some(Box::new(error)),
+            ));
+        };
+        if index + 1 == column.path().len() {
+            break;
+        }
+        let (DataType::Struct(inner) | DataType::File(inner)) = field.data_type() else {
+            let prefix = ColumnName::new(column.path()[..=index].iter().cloned());
+            return Error::Delta(DeltaError::column_path_not_nested(
+                &prefix.to_string(),
+                field.data_type(),
+                &column.to_string(),
+                schema,
+                Some(Box::new(error)),
+            ));
+        };
+        current = inner;
+    }
+    Error::Kernel(error)
 }
 
 /// Returns [`MapToStructOptions`] with the supplied timezone, or the default (UTC) when absent.

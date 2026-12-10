@@ -17,7 +17,7 @@ use crate::expressions::{Expression, col, lit};
 use crate::scan::state::DvInfo;
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, lazy_schema_ref};
 use crate::utils::require;
-use crate::{KernelError, KernelResult, KernelResultIterator, RowVisitor};
+use crate::{KernelError, KernelResult, Result, ResultIterator, RowVisitor};
 
 // The type of action associated with a [`CdfScanFile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,10 +197,10 @@ impl TableChangesScanFile {
 /// Transforms an iterator of [`TableChangesScanMetadata`] into an iterator of
 /// [`CdfScanFile`] by visiting the engine data.
 pub(crate) fn scan_metadata_to_scan_file(
-    scan_metadata: impl KernelResultIterator<TableChangesScanMetadata>,
-) -> impl KernelResultIterator<CdfScanFile> {
+    scan_metadata: impl ResultIterator<TableChangesScanMetadata>,
+) -> impl ResultIterator<CdfScanFile> {
     scan_metadata
-        .map(|scan_metadata| -> KernelResult<_> {
+        .map(|scan_metadata| -> Result<_> {
             let scan_metadata = scan_metadata?;
             let callback: CdfScanCallback<Vec<CdfScanFile>> =
                 |context, scan_file| context.push(scan_file);
@@ -564,6 +564,7 @@ mod tests {
             log_segment.listed.ascending_commit_files,
             table_schema,
             None,
+            0..=log_segment.end_version,
             CdfMode::RowTracking,
         )
         .unwrap();
@@ -672,6 +673,7 @@ mod tests {
             log_segment.listed.ascending_commit_files.clone(),
             table_schema,
             None,
+            0..=log_segment.end_version,
         )
         .unwrap();
         let scan_files: Vec<_> = scan_metadata_to_scan_file(scan_metadata)

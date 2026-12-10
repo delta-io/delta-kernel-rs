@@ -154,8 +154,8 @@ pub unsafe extern "C" fn commit_range_builder_with_max_catalog_version(
 /// When `false`, [`commit_range_builder_build`] lists the available commits without validating the
 /// start version or contiguity; [`commit_range_commit_files_next`] then reports gaps lazily
 /// according to [`commit_range_builder_with_fail_on_data_loss`]. Such a relaxed range cannot be
-/// read with [`commit_range_commits`], which returns a `CommitRangeError`. Even when `false`,
-/// build fails with `EmptyLogError` if no commits are listed in the range.
+/// read with [`commit_range_commits`], which returns a `CommitRangeError`. Empty and reversed
+/// ranges are allowed when validation is disabled.
 ///
 /// # Safety
 ///
@@ -174,10 +174,11 @@ pub unsafe extern "C" fn commit_range_builder_with_commit_range_validation(
 /// Set whether [`commit_range_commit_files_next`] fails on missing versions. This is by default
 /// `true` when you construct a builder.
 ///
-/// When `true`, a missing start version or any gap through the range's end version, including one
-/// after the last listed file, surfaces as an error when the commit-files iterator reaches it.
-/// Without an explicit end version, the range ends at the last listed commit, so a trailing gap
-/// cannot be detected. When `false`, available commit files are yielded across gaps.
+/// When `true`, a missing start version or a gap through the range's end version surfaces as an
+/// error when the commit-files iterator reaches it, provided an observed later commit proves the
+/// gap. Without an explicit end version or maximum catalog version, the range ends at the last
+/// listed commit, so a trailing gap cannot be detected. When `false`, available commit files are
+/// yielded across gaps.
 ///
 /// # Safety
 ///
@@ -196,9 +197,10 @@ pub unsafe extern "C" fn commit_range_builder_with_fail_on_data_loss(
 /// Consume the builder and return a [`CommitRange`]. After calling, the builder pointer is no
 /// longer valid. The builder is always freed by this call, whether or not it succeeds.
 ///
-/// Returns an error if the resolved version range is invalid (start > end), the listed commits
-/// are non-contiguous, or the requested start version is unavailable. With commit range
-/// validation disabled, contiguity and start-version availability are not checked.
+/// With commit range validation enabled, returns an error if the resolved version range is invalid
+/// (start > end), no commits are available, the listed commits are non-contiguous, or the requested
+/// start version is unavailable. Disabling validation allows empty and reversed ranges and defers
+/// gap checks to [`commit_range_commit_files_next`].
 ///
 /// # Safety
 ///
@@ -394,7 +396,7 @@ pub unsafe extern "C" fn free_commit_action(commit_action: Handle<SharedCommitAc
     unsafe { commit_action.drop_handle() }
 }
 
-type CommitActionIter = Box<dyn KernelResultIterator<CommitAction>>;
+type CommitActionIter = Box<dyn Iterator<Item = delta_kernel::Result<CommitAction>> + Send>;
 
 /// Iterator handle returned by [`commit_range_commits`]. Holds the boxed kernel iterator behind a
 /// mutex (so it is safe to share across threads) plus an engine reference for error allocation.
@@ -480,7 +482,7 @@ fn commit_range_commits_impl(
     engine: Arc<dyn ExternEngine>,
     start_snapshot: Option<SnapshotRef>,
     actions: Vec<KernelDeltaAction>,
-) -> KernelResult<Handle<SharedCommitActionsIterator>> {
+) -> delta_kernel::Result<Handle<SharedCommitActionsIterator>> {
     let inner = commit_range.commits(engine.engine(), start_snapshot, &actions)?;
     let boxed: CommitActionIter = Box::new(inner);
     let iter = FfiCommitActionsIterator {
@@ -520,7 +522,7 @@ fn commit_range_commits_next_impl(
         engine_context: NullableCvoid,
         commit_action: Handle<SharedCommitAction>,
     ),
-) -> KernelResult<bool> {
+) -> delta_kernel::Result<bool> {
     let mut iter = data.lock_iter()?;
     match iter.next().transpose()? {
         Some(commit_action) => {
@@ -676,7 +678,7 @@ mod tests {
     use crate::engine_funcs::{free_read_result_iter, read_result_next};
     use crate::error::FFIKernelError;
     use crate::ffi_test_utils::{
-        allocate_err, assert_extern_result_error_with_message, assert_timestamp_is_recent,
+        TEST_ERROR_ALLOCATORS, assert_extern_result_error_with_message, assert_timestamp_is_recent,
         build_snapshot, error_only_engine_handle, ok_or_panic,
     };
     use crate::log_path::LogPathArray;
@@ -712,7 +714,10 @@ mod tests {
             .unwrap();
         }
         let engine = DefaultEngineBuilder::new(storage.clone()).build();
-        (engine_to_handle(Arc::new(engine), allocate_err), table_root)
+        (
+            engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS),
+            table_root,
+        )
     }
 
     /// Build a `[start_version, end_version]` commit range handle via the FFI builder API.
@@ -746,7 +751,7 @@ mod tests {
     /// Drain a commit-actions iterator, returning the versions yielded in order.
     unsafe fn drain_versions(iter: Handle<SharedCommitActionsIterator>) -> Vec<u64> {
         let mut versions = Vec::<u64>::new();
-        let ctx = Some(unsafe { NonNull::new_unchecked(&mut versions) }.cast());
+        let ctx = Some(NonNull::from_mut(&mut versions).cast());
         while unsafe {
             ok_or_panic(commit_range_commits_next(
                 iter.shallow_copy(),
@@ -982,7 +987,7 @@ mod tests {
         }
         let engine = engine_to_handle(
             Arc::new(DefaultEngineBuilder::new(storage).build()),
-            allocate_err,
+            TEST_ERROR_ALLOCATORS,
         );
 
         let builder = unsafe {
@@ -1163,7 +1168,7 @@ mod tests {
                 ctx.engine.shallow_copy(),
             ))
         };
-        let rows_ctx = Some(unsafe { NonNull::new_unchecked(&mut ctx.total_rows) }.cast());
+        let rows_ctx = Some(NonNull::from_mut(&mut ctx.total_rows).cast());
         while unsafe { ok_or_panic(read_result_next(iter.shallow_copy(), rows_ctx, count_rows)) } {}
         unsafe { free_read_result_iter(iter) }
         unsafe { free_commit_action(action) }
@@ -1188,7 +1193,7 @@ mod tests {
             engine: unsafe { engine.shallow_copy() },
             total_rows: 0,
         };
-        let ctx_ptr = Some(unsafe { NonNull::new_unchecked(&mut ctx) }.cast());
+        let ctx_ptr = Some(NonNull::from_mut(&mut ctx).cast());
         while unsafe {
             ok_or_panic(commit_range_commits_next(
                 iter.shallow_copy(),
@@ -1230,8 +1235,9 @@ mod tests {
         &[0, 1],
         Some("Table version 2 is missing or unavailable for this log operation.")
     )]
-    #[case::fail_on_data_loss_reports_missing_end_version(
-        vec![0, 1],
+    #[case::fail_on_data_loss_ends_without_proven_gap(vec![0, 1], Some(2), true, &[0, 1], None)]
+    #[case::fail_on_data_loss_reports_proven_missing_end_version(
+        vec![0, 1, 3],
         Some(2),
         true,
         &[0, 1],

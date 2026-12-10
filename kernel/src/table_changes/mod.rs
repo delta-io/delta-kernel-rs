@@ -10,14 +10,14 @@
 //! # use std::sync::Arc;
 //! # use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 //! # use delta_kernel::expressions::{col, lit};
-//! # use delta_kernel::{Predicate, Snapshot, SnapshotRef, KernelError, Engine};
+//! # use delta_kernel::{Predicate, Snapshot, SnapshotRef, Engine};
 //! # use delta_kernel::table_changes::TableChanges;
-//! # let path = "./tests/data/table-with-cdf";
-//! let url = delta_kernel::try_parse_uri(path)?;
+//! let path = "./tests/data/table-with-cdf";
+//! # let url = delta_kernel::try_parse_uri(path)?;
 //! # use test_utils::delta_kernel_default_engine::storage::store_from_url;
 //! # let engine = std::sync::Arc::new(DefaultEngineBuilder::new(store_from_url(&url)?).build());
 //! // Get the table changes (change data feed) between version 0 and 1
-//! let table_changes = TableChanges::try_new(url, engine.as_ref(), 0, Some(1))?;
+//! let table_changes = TableChanges::try_new(path, engine.as_ref(), 0, Some(1))?;
 //!
 //! // Optionally specify a schema and predicate to apply to the table changes scan
 //! let schema = table_changes
@@ -34,7 +34,7 @@
 //!
 //! // Execute the table changes scan to get a fallible iterator of `Box<dyn EngineData>`s
 //! let table_change_batches = table_changes_scan.execute(engine.clone())?;
-//! # Ok::<(), KernelError>(())
+//! # Ok::<(), delta_kernel::Error>(())
 //! ```
 use std::sync::{Arc, LazyLock};
 
@@ -54,8 +54,8 @@ use crate::table_features::{Operation, TableFeature};
 use crate::table_properties::{
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
 };
-use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, KernelResultIterator, Version};
+use crate::utils::{require, try_parse_uri};
+use crate::{Engine, Error, KernelError, KernelResult, KernelResultIterator, Result, Version};
 
 mod log_replay;
 mod net_changes;
@@ -212,13 +212,13 @@ static CDF_FIELDS: LazyLock<[StructField; 3]> = LazyLock::new(|| {
 ///  Get `TableChanges` for versions 0 to 1 (inclusive)
 ///  ```rust
 ///  # use test_utils::delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
-///  # use delta_kernel::{SnapshotRef, KernelError};
+///  # use delta_kernel::SnapshotRef;
 ///  # use delta_kernel::table_changes::TableChanges;
-///  # let path = "./tests/data/table-with-cdf";
-///  let url = delta_kernel::try_parse_uri(path)?;
+///  let path = "./tests/data/table-with-cdf";
+///  # let url = delta_kernel::try_parse_uri(path)?;
 ///  # let engine = DefaultEngineBuilder::new(store_from_url(&url)?).build();
-///  let table_changes = TableChanges::try_new(url, &engine, 0, Some(1))?;
-///  # Ok::<(), KernelError>(())
+///  let table_changes = TableChanges::try_new(path, &engine, 0, Some(1))?;
+///  # Ok::<(), delta_kernel::Error>(())
 ///  ````
 /// For more details, see the following sections of the protocol:
 /// - [Add CDC File](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#add-cdc-file)
@@ -239,7 +239,7 @@ pub struct TableChanges {
 impl TableChanges {
     /// Creates a new [`TableChanges`] instance for the given version range. This function checks
     /// these properties:
-    /// - The change data feed table feature must be enabled in both the start or end versions.
+    /// - The change data feed table feature must be enabled in both the start and end versions.
     /// - Every enabled reader feature must be supported by the kernel.
     /// - The schemas at the start and end versions are the same.
     ///
@@ -247,17 +247,20 @@ impl TableChanges {
     /// range. It also does not check that the schema remains the same for the entire range.
     ///
     /// # Parameters
-    /// - `table_root`: url pointing at the table root (where `_delta_log` folder is located)
+    /// - `table_root`: URL or absolute or relative local directory path containing `_delta_log`.
+    ///   Local paths (including `file://` URLs) must name existing directories and are canonicalized.
+    ///   Relative paths are resolved against the current working directory.
     /// - `engine`: Implementation of [`Engine`] apis.
     /// - `start_version`: The start version of the change data feed
     /// - `end_version`: The end version (inclusive) of the change data feed. If this is none, this
     ///   defaults to the newest table version.
     pub fn try_new(
-        table_root: Url,
+        table_root: impl AsRef<str>,
         engine: &dyn Engine,
         start_version: Version,
         end_version: Option<Version>,
-    ) -> KernelResult<Self> {
+    ) -> Result<Self> {
+        let table_root = try_parse_uri(table_root)?;
         Self::try_new_internal(
             table_root,
             engine,
@@ -298,7 +301,7 @@ impl TableChanges {
         engine: &dyn Engine,
         start_version: Version,
         end_version: Option<Version>,
-    ) -> KernelResult<Self> {
+    ) -> Result<Self> {
         Self::try_new_internal(
             table_root,
             engine,
@@ -314,8 +317,8 @@ impl TableChanges {
         start_version: Version,
         end_version: Option<Version>,
         mode: CdfMode,
-    ) -> KernelResult<Self> {
-        let log_root = table_root.join("_delta_log/")?;
+    ) -> Result<Self> {
+        let log_root = table_root.join("_delta_log/").map_err(KernelError::from)?;
         let log_segment = LogSegment::for_table_changes(
             engine.storage_handler().as_ref(),
             log_root,
@@ -330,12 +333,9 @@ impl TableChanges {
             .table_configuration()
             .ensure_operation_supported(Operation::Cdf)?;
 
-        let end_snapshot = match end_version {
-            Some(version) => Snapshot::builder_from(start_snapshot.clone())
-                .at_version(version)
-                .build(engine)?,
-            None => Snapshot::builder_from(start_snapshot.clone()).build(engine)?,
-        };
+        let end_snapshot = Snapshot::builder_from(start_snapshot.clone())
+            .at_version(log_segment.end_version)
+            .build(engine)?;
         end_snapshot
             .table_configuration()
             .ensure_operation_supported(Operation::Cdf)?;
@@ -368,6 +368,7 @@ impl TableChanges {
                     end_snapshot.version(),
                     MATERIALIZED_ROW_ID_COLUMN_NAME
                 ))
+                .into()
             );
             require!(
                 properties
@@ -378,6 +379,7 @@ impl TableChanges {
                     end_snapshot.version(),
                     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME
                 ))
+                .into()
             );
         }
 
@@ -386,7 +388,9 @@ impl TableChanges {
         let start_schema = start_snapshot.schema();
         let end_schema = end_snapshot.schema();
         if !mode.schemas_compatible(start_schema.as_ref(), end_schema.as_ref()) {
-            return Err(mode.boundary_schema_error(start_schema.as_ref(), end_schema.as_ref()));
+            return Err(mode
+                .boundary_schema_error(start_schema.as_ref(), end_schema.as_ref())
+                .into());
         }
 
         let schema = try_schema! {
@@ -518,12 +522,12 @@ impl TableChanges {
         self: Arc<Self>,
         engine: Arc<dyn Engine>,
         mode: TableChangesListingMode,
-    ) -> KernelResult<impl KernelResultIterator<TableChangesFileAction>> {
+    ) -> Result<impl KernelResultIterator<TableChangesFileAction>> {
         if self.mode != CdfMode::RowTracking {
-            return Err(KernelError::unsupported(
+            return Err(Error::Kernel(KernelError::unsupported(
                 "scan_file_listing is only supported for row-tracking change feeds; construct \
                  the TableChanges with TableChanges::try_new_row_tracking_cdf_listing",
-            ));
+            )));
         }
 
         let commits = self.log_segment.listed.ascending_commit_files.clone();
@@ -534,12 +538,13 @@ impl TableChanges {
             commits,
             schema,
             None,
+            self.start_table_config.version()..=self.end_snapshot.version(),
             self.mode,
         )?;
         // Any listing error surfaces here rather than mid-iteration.
         let actions = scan_metadata_to_scan_file(scan_metadata)
-            .map(|scan_file| TableChangesFileAction::try_from_scan_file(scan_file?))
-            .collect::<KernelResult<Vec<_>>>()?;
+            .map(|scan_file| Ok(TableChangesFileAction::try_from_scan_file(scan_file?)?))
+            .collect::<Result<Vec<_>>>()?;
         let actions = match mode {
             TableChangesListingMode::AllChanges => actions,
             TableChangesListingMode::NetChanges => net_changes::collapse_net_changes(actions)?,
@@ -552,12 +557,15 @@ impl TableChanges {
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use bytes::Bytes;
     use itertools::{Itertools, assert_equal};
 
     use super::*;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::actions::{Add, Metadata, Protocol, Remove};
+    use crate::engine::DelegatingEngine;
     use crate::engine::sync::SyncEngine;
     use crate::schema::{DataType, StructField, StructType, schema_ref};
     use crate::table_changes::CDF_FIELDS;
@@ -568,20 +576,133 @@ mod tests {
     };
     use crate::table_features::TableFeature;
     use crate::table_properties::{
-        COLUMN_MAPPING_MODE, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+        COLUMN_MAPPING_MODE, ENABLE_CHANGE_DATA_FEED, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
         MATERIALIZED_ROW_ID_COLUMN_NAME,
     };
     use crate::unit_test_utils::{
         Action, LocalMockTable, assert_result_error_with_message,
         test_schema_flat_with_column_mapping,
     };
-    use crate::{Engine, KernelError};
+    use crate::{Engine, Error, FileMeta, FileSlice, KernelError, StorageHandler};
 
     fn listing_test_schema() -> Arc<StructType> {
         schema_ref! {
             nullable "id": INTEGER,
             nullable "value": STRING,
         }
+    }
+
+    struct AppendAfterListing {
+        inner: Arc<dyn StorageHandler>,
+        commit_path: Url,
+        appended: AtomicBool,
+    }
+
+    impl StorageHandler for AppendAfterListing {
+        fn list_from(
+            &self,
+            path: &Url,
+            end: Option<&Url>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+            let files = self
+                .inner
+                .list_from(path, end)?
+                .collect::<KernelResult<Vec<_>>>()?;
+            if !self.appended.swap(true, Ordering::SeqCst) {
+                self.inner.put(
+                    &self.commit_path,
+                    Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":0}}"),
+                    false,
+                )?;
+            }
+            Ok(Box::new(files.into_iter().map(Ok)))
+        }
+
+        fn read_files(
+            &self,
+            files: Vec<FileSlice>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+            self.inner.read_files(files)
+        }
+
+        fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
+            self.inner.copy_atomic(src, dest)
+        }
+
+        fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
+            self.inner.put(path, data, overwrite)
+        }
+
+        fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+            self.inner.head(path)
+        }
+
+        fn delete(&self, path: &Url) -> KernelResult<()> {
+            self.inner.delete(path)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::latest(None)]
+    #[case::explicit(Some(2))]
+    #[tokio::test]
+    async fn concurrent_append_preserves_selected_cdf_end_version(
+        #[case] end_version: Option<Version>,
+    ) {
+        // GIVEN: CDF is disabled at version 1 and re-enabled at 2. Listing appends version 3.
+        let mut table = LocalMockTable::new();
+        let metadata = |enabled: bool| {
+            Metadata::try_new(
+                None,
+                None,
+                listing_test_schema(),
+                vec![],
+                0,
+                HashMap::from([(ENABLE_CHANGE_DATA_FEED.to_string(), enabled.to_string())]),
+            )
+            .unwrap()
+        };
+        table
+            .commit([
+                Action::Protocol(Protocol::try_new_legacy(1, 4).unwrap()),
+                Action::Metadata(metadata(true)),
+            ])
+            .await;
+        table.commit([Action::Metadata(metadata(false))]).await;
+        table.commit([Action::Metadata(metadata(true))]).await;
+        let root = Url::from_directory_path(table.table_root()).unwrap();
+        let inner: Arc<dyn Engine> = Arc::new(SyncEngine::new());
+        let storage = Arc::new(AppendAfterListing {
+            inner: inner.storage_handler(),
+            commit_path: root.join("_delta_log/00000000000000000003.json").unwrap(),
+            appended: AtomicBool::new(false),
+        });
+        let engine = Arc::new(
+            DelegatingEngine::new(inner)
+                .with_storage_handler(storage.clone())
+                .without_plan_executor(),
+        );
+        // WHEN: CDF construction selects either an explicit end version or the listed latest
+        // version.
+        let changes = TableChanges::try_new(&root, engine.as_ref(), 0, end_version).unwrap();
+        // THEN: the range and its read snapshot stay pinned to version 2 despite the concurrent
+        // append.
+        assert!(storage.appended.load(Ordering::SeqCst));
+        assert_eq!(changes.end_version(), 2);
+        assert_eq!(changes.end_snapshot.version(), 2);
+        // WHEN: the selected range is replayed.
+        let scan = changes.into_scan_builder().build().unwrap();
+        let error = scan
+            .execute(engine)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .err()
+            .expect("expected change data feed to be unsupported");
+        // THEN: the disabled-CDF failure at version 1 is preserved.
+        assert!(matches!(
+            error,
+            Error::Kernel(KernelError::ChangeDataFeedUnsupported(1))
+        ));
     }
 
     #[test]
@@ -614,7 +735,7 @@ mod tests {
             );
             assert!(matches!(
                 res,
-                Err(KernelError::ChangeDataFeedUnsupported(_))
+                Err(Error::Kernel(KernelError::ChangeDataFeedUnsupported(_)))
             ))
         }
     }
@@ -627,14 +748,30 @@ mod tests {
 
         // A field in the schema goes from being nullable to non-nullable
         let table_changes_res = TableChanges::try_new(url, engine.as_ref(), 3, Some(4));
-        assert!(matches!(table_changes_res, Err(KernelError::Generic(msg)) if msg == expected_msg));
+        assert!(matches!(
+            table_changes_res,
+            Err(Error::Kernel(KernelError::Generic(msg))) if msg == expected_msg
+        ));
     }
 
-    #[test]
-    fn table_changes_has_cdf_schema() {
-        let path = "./tests/data/table-with-cdf";
-        let engine = Box::new(SyncEngine::new());
-        let url = delta_kernel::try_parse_uri(path).unwrap();
+    #[rstest::rstest]
+    #[case::relative_path("./tests/data/table-with-cdf")]
+    #[case::absolute_path(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/table-with-cdf"))]
+    #[case::url(Url::from_directory_path(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/tests/data/table-with-cdf"
+    )).unwrap())]
+    #[case::url_string(Url::from_directory_path(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/tests/data/table-with-cdf"
+    )).unwrap().to_string())]
+    #[case::url_string_without_trailing_slash(
+        Url::from_directory_path(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/table-with-cdf"))
+            .unwrap()
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned()
+    )]
+    fn table_changes_accepts_urls_and_paths(#[case] table_root: impl AsRef<str>) {
+        let engine = SyncEngine::new();
         let expected_schema = [
             StructField::nullable("part", DataType::INTEGER),
             StructField::nullable("id", DataType::INTEGER),
@@ -642,9 +779,32 @@ mod tests {
         .into_iter()
         .chain(CDF_FIELDS.clone());
 
-        let table_changes =
-            TableChanges::try_new(url.clone(), engine.as_ref(), 0, 0.into()).unwrap();
+        let table_changes = TableChanges::try_new(table_root, &engine, 0, Some(1)).unwrap();
+        let expected_root =
+            Url::from_directory_path(std::fs::canonicalize("./tests/data/table-with-cdf").unwrap())
+                .unwrap();
+        assert_eq!(table_changes.table_root(), &expected_root);
+        assert_eq!(table_changes.start_version(), 0);
+        assert_eq!(table_changes.end_version(), 1);
         assert_equal(expected_schema, table_changes.schema().fields().cloned());
+    }
+
+    #[rstest::rstest]
+    #[case::local_path(false)]
+    #[case::file_url(true)]
+    fn table_changes_rejects_nonexistent_local_path(#[case] as_file_url: bool) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("missing");
+        let table_root = if as_file_url {
+            Url::from_directory_path(&path).unwrap().to_string()
+        } else {
+            path.to_str().unwrap().to_owned()
+        };
+        let result = TableChanges::try_new(table_root, &SyncEngine::new(), 0, Some(1));
+        assert!(matches!(
+            result,
+            Err(Error::Kernel(KernelError::InvalidTableLocation(_)))
+        ));
     }
 
     #[test]
@@ -666,7 +826,7 @@ mod tests {
         );
         let res = table_changes.scan_file_listing(engine, TableChangesListingMode::AllChanges);
         assert!(
-            matches!(res, Err(KernelError::Unsupported(_))),
+            matches!(res, Err(Error::Kernel(KernelError::Unsupported(_)))),
             "scan_file_listing on a cdc-file TableChanges must return an unsupported error"
         );
     }
@@ -707,7 +867,12 @@ mod tests {
         let url = delta_kernel::try_parse_uri(path).unwrap();
         let res = TableChanges::try_new_row_tracking_cdf_listing(url, engine.as_ref(), 0, Some(1));
         assert!(
-            matches!(&res, Err(KernelError::RowTrackingChangeFeedUnsupported(_))),
+            matches!(
+                &res,
+                Err(Error::Kernel(
+                    KernelError::RowTrackingChangeFeedUnsupported(_)
+                ))
+            ),
             "expected a row-tracking-disabled error, got {res:?}"
         );
     }
@@ -758,7 +923,9 @@ mod tests {
         assert!(
             matches!(
                 &res,
-                Err(KernelError::ChangeDataFeedIncompatibleSchema(_, _))
+                Err(Error::Kernel(
+                    KernelError::ChangeDataFeedIncompatibleSchema(_, _)
+                ))
             ),
             "expected an incompatible start schema to be rejected, got {res:?}"
         );
@@ -1070,5 +1237,48 @@ mod tests {
             .try_collect()
             .unwrap();
         assert!(listing.is_empty(), "expected an empty listing: {listing:?}");
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use std::error::Error as _;
+
+    use rstest::rstest;
+
+    use super::*;
+    use crate::DeltaErrorCondition;
+    use crate::engine::sync::SyncEngine;
+
+    #[rstest]
+    #[case(CdfMode::ChangeDataFeed)]
+    #[case(CdfMode::RowTracking)]
+    fn reversed_cdf_bounds_fail_before_loading_table(#[case] mode: CdfMode) {
+        let error = TableChanges::try_new_internal(
+            Url::parse("memory:///").unwrap(),
+            &SyncEngine::new(),
+            4,
+            Some(2),
+            mode,
+        )
+        .err()
+        .unwrap();
+        let Error::Delta(error) = error else {
+            panic!("expected Delta range error")
+        };
+        assert_eq!(error.condition(), DeltaErrorCondition::DeltaInvalidCdcRange);
+        assert_eq!(error.sql_state(), Some("22003"));
+        assert_eq!(
+            error
+                .parameters()
+                .iter()
+                .map(|p| (p.name(), p.value()))
+                .collect::<Vec<_>>(),
+            [("start", "4"), ("end", "2")]
+        );
+        assert!(
+            matches!(error.source().unwrap().downcast_ref::<KernelError>(),
+            Some(KernelError::Generic(message)) if message.contains("start_version"))
+        );
     }
 }

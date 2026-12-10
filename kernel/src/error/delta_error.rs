@@ -4,7 +4,10 @@ use std::backtrace::Backtrace;
 use std::error::Error as StdError;
 use std::fmt;
 
-use super::DeltaErrorCondition;
+use super::{BoxedError, DeltaErrorCondition, KernelError};
+use crate::schema::{DataType, StructType};
+use crate::table_properties::LOG_RETENTION_DURATION;
+use crate::{KernelResult, Version};
 
 /// A catalog-defined Delta failure that terminates the current operation.
 ///
@@ -17,10 +20,13 @@ use super::DeltaErrorCondition;
 /// [`fmt::Display`] renders only the catalog message. The original cause is available through
 /// [`StdError::source`], and [`fmt::Debug`] includes every field and the rendered message.
 /// Diagnostic values are not redacted. Connectors are responsible for redacting telemetry.
+///
+/// Condition-specific constructors accept an optional diagnostic source. Passing `None` leaves
+/// the source chain empty; it does not affect the catalog condition or message parameters.
 pub struct DeltaError {
     condition: DeltaErrorCondition,
     parameters: Box<[DeltaErrorParameter]>,
-    source: Option<Box<dyn StdError + Send + Sync + 'static>>,
+    source: Option<BoxedError>,
     backtrace: Backtrace,
 }
 
@@ -34,6 +40,34 @@ pub struct DeltaErrorParameter {
 }
 
 impl DeltaError {
+    /// Constructs an error for `condition` in tests.
+    ///
+    /// `values` supplies one string per catalog parameter in template order. `source` is an
+    /// optional underlying cause. Returns the catalog error, or a Kernel error if the number of
+    /// values does not match the number of parameters.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(
+        condition: DeltaErrorCondition,
+        values: &[&str],
+        source: Option<BoxedError>,
+    ) -> KernelResult<Self> {
+        let names = condition.parameter_names();
+        if names.len() != values.len() {
+            return Err(KernelError::generic(format!(
+                "{} requires {} parameters, got {}",
+                condition.name(),
+                names.len(),
+                values.len()
+            )));
+        }
+        let parameters = names
+            .iter()
+            .zip(values)
+            .map(|(name, value)| DeltaErrorParameter::new(name, value))
+            .collect();
+        Ok(Self::new(condition, parameters, source))
+    }
+
     /// Returns the typed Delta condition.
     pub fn condition(&self) -> DeltaErrorCondition {
         self.condition
@@ -61,27 +95,353 @@ impl DeltaError {
         self.to_string()
     }
 
-    /// Returns the backtrace captured at construction, subject to Rust's backtrace configuration.
+    /// Returns the backtrace captured when this error was constructed.
     ///
-    /// Every construction calls [`Backtrace::capture`] with no per-error opt-out. Capture is
-    /// disabled unless `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` enables it.
+    /// Every construction calls [`Backtrace::capture`]. Set `RUST_LIB_BACKTRACE` (or
+    /// `RUST_BACKTRACE` when it is unset) before the first backtrace capture; Rust caches the
+    /// environment setting. Capture also requires platform support.
     pub fn backtrace(&self) -> &Backtrace {
         &self.backtrace
+    }
+
+    /// Reports a scan of a table whose schema has no columns.
+    pub fn read_table_without_columns(
+        table_name: impl ToString,
+        source: Option<BoxedError>,
+    ) -> Self {
+        // TODO(https://github.com/delta-io/delta/issues/8177): Update the message in delta-io/delta
+        // to "Add at least one column to the table before reading it."
+        Self::new(
+            DeltaErrorCondition::DeltaReadTableWithoutColumns,
+            vec![DeltaErrorParameter::new("tableName", table_name)],
+            source,
+        )
+    }
+
+    /// Reports an active file's partition value that cannot be read as the expected type.
+    pub fn failed_cast_partition_value(
+        value: &str,
+        data_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaFailedCastPartitionValue,
+            vec![
+                DeltaErrorParameter::new("value", value),
+                DeltaErrorParameter::new("dataType", data_type),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a replay commit that disables row tracking after a known enabled state.
+    pub fn row_tracking_disabled_in_range(version: Version, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaChangelogRowTrackingDisabledInRange,
+            vec![DeltaErrorParameter::new("version", version)],
+            source,
+        )
+    }
+
+    /// Reports the replay commit incompatible with the change feed's end-version read schema.
+    pub fn change_data_feed_incompatible_schema_change(
+        start: Version,
+        end: Version,
+        read_schema: &StructType,
+        read_version: Version,
+        incompatible_version: Version,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaChangeDataFeedIncompatibleSchemaChange,
+            vec![
+                DeltaErrorParameter::new("start", start),
+                DeltaErrorParameter::new("end", end),
+                DeltaErrorParameter::new("readSchema", read_schema),
+                DeltaErrorParameter::new("readVersion", read_version),
+                DeltaErrorParameter::new("incompatibleVersion", incompatible_version),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a deletion vector whose stored CRC differs from its computed checksum.
+    pub fn deletion_vector_checksum_mismatch(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDeletionVectorChecksumMismatch,
+            vec![],
+            source,
+        )
+    }
+
+    /// Reports a stored deletion-vector size that differs from its descriptor.
+    pub fn deletion_vector_size_mismatch(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDeletionVectorSizeMismatch,
+            vec![],
+            source,
+        )
+    }
+
+    /// Reports a requested logical column absent from the table schema.
+    pub fn column_not_found_in_schema(
+        column: &str,
+        schema: &StructType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaColumnNotFoundInSchema,
+            vec![
+                DeltaErrorParameter::new("columnName", column),
+                DeltaErrorParameter::new("tableSchema", schema),
+            ],
+            source,
+        )
+    }
+
+    /// Reports the non-struct prefix that prevents resolving a nested logical column.
+    pub fn column_path_not_nested(
+        prefix: &str,
+        data_type: &DataType,
+        column: &str,
+        schema: &StructType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaColumnPathNotNested,
+            vec![
+                DeltaErrorParameter::new("columnPath", prefix),
+                DeltaErrorParameter::new("other", data_type),
+                DeltaErrorParameter::new("column", column),
+                DeltaErrorParameter::new("schema", schema),
+            ],
+            source,
+        )
+    }
+
+    /// Extracts the first underlying [`KernelError`] through Delta errors and diagnostic contexts.
+    ///
+    /// Success preserves the Kernel error's payload and backtrace, discarding the outer Delta
+    /// errors and diagnostic contexts. If the chain ends or reaches any other error type, returns
+    /// this Delta error unchanged, even if that type exposes a Kernel error through
+    /// [`StdError::source`]. Such sources can only be borrowed, so they cannot be extracted.
+    ///
+    /// ```
+    /// use delta_kernel::{DeltaError, KernelError};
+    ///
+    /// let error = DeltaError::path_does_not_exist("table", Some(Box::new(KernelError::EmptyLog)));
+    /// assert!(matches!(error.try_into_kernel_error(), Ok(KernelError::EmptyLog)));
+    ///
+    /// let error = DeltaError::path_does_not_exist("table", None);
+    /// let original = error.try_into_kernel_error().unwrap_err();
+    /// assert_eq!(original.parameters()[0].value(), "table");
+    /// ```
+    pub fn try_into_kernel_error(mut self) -> KernelResult<KernelError, Self> {
+        match take_kernel_error(&mut self.source) {
+            Some(error) => Ok(error),
+            None => Err(self),
+        }
+    }
+
+    /// Reports explicitly reversed bounds for a change-data-feed request.
+    pub fn invalid_cdc_range(start: Version, end: Version, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaInvalidCdcRange,
+            vec![
+                DeltaErrorParameter::new("start", start),
+                DeltaErrorParameter::new("end", end),
+            ],
+            source,
+        )
+    }
+
+    /// Creates a `DELTA_PATH_DOES_NOT_EXIST` error for a table root that does not exist or has no
+    /// Delta log.
+    ///
+    /// `path` is the table root as the caller supplied it. An optional `source` preserves the error
+    /// that detected the missing table for downcasting through [`StdError::source`].
+    ///
+    /// ```
+    /// use delta_kernel::{DeltaError, DeltaErrorCondition};
+    /// use std::error::Error as _;
+    /// use std::io;
+    ///
+    /// let source = io::Error::from(io::ErrorKind::NotFound);
+    /// let error = DeltaError::path_does_not_exist("/path/to/table", Some(Box::new(source)));
+    /// assert_eq!(error.condition(), DeltaErrorCondition::DeltaPathDoesNotExist);
+    /// assert_eq!(error.parameters()[0].value(), "/path/to/table");
+    /// let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+    /// assert_eq!(source.kind(), io::ErrorKind::NotFound);
+    /// ```
+    pub fn path_does_not_exist(path: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaPathDoesNotExist,
+            vec![DeltaErrorParameter::new("path", path)],
+            source,
+        )
+    }
+
+    /// Reports the observed `versions` and required bounds while loading `version_to_load`.
+    /// Bounds describe the commit interval being validated, not the table's retained history.
+    pub fn versions_not_contiguous(
+        versions: impl IntoIterator<Item = Version>,
+        start_version: Version,
+        end_version: Version,
+        version_to_load: Version,
+        source: Option<BoxedError>,
+    ) -> Self {
+        let versions = versions
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        Self::new(
+            DeltaErrorCondition::DeltaVersionsNotContiguous,
+            vec![
+                DeltaErrorParameter::new("versionList", versions),
+                DeltaErrorParameter::new("startVersion", start_version),
+                DeltaErrorParameter::new("endVersion", end_version),
+                DeltaErrorParameter::new("versionToLoad", version_to_load),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a missing file encountered while replaying `version` after `checkpoint_version`.
+    /// `log_path` identifies the log directory. The original read failure remains as the source.
+    pub fn log_file_not_found(
+        version: Version,
+        checkpoint_version: Version,
+        log_path: impl ToString,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaLogFileNotFound,
+            vec![
+                DeltaErrorParameter::new("version", version),
+                DeltaErrorParameter::new("checkpointVersion", checkpoint_version),
+                DeltaErrorParameter::new("logPath", log_path),
+            ],
+            source,
+        )
+    }
+
+    /// Reports missing history at `path` needed to reconstruct the last observed commit `version`.
+    ///
+    /// `path` identifies the first missing commit. Retention values describe the table's configured
+    /// policies when known. Pass `None` when metadata is unavailable to report `unknown`.
+    pub fn truncated_transaction_log(
+        path: impl ToString,
+        version: Version,
+        log_retention: Option<&str>,
+        checkpoint_retention: Option<&str>,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaTruncatedTransactionLog,
+            vec![
+                DeltaErrorParameter::new("path", path),
+                DeltaErrorParameter::new("version", version),
+                DeltaErrorParameter::new("logRetentionKey", LOG_RETENTION_DURATION),
+                DeltaErrorParameter::new("logRetention", log_retention.unwrap_or("unknown")),
+                DeltaErrorParameter::new(
+                    "checkpointRetentionKey",
+                    "delta.checkpointRetentionDuration",
+                ),
+                DeltaErrorParameter::new(
+                    "checkpointRetention",
+                    checkpoint_retention.unwrap_or("unknown"),
+                ),
+            ],
+            source,
+        )
+    }
+
+    /// Reports an invalid signed version from a catalog response, retaining its validation cause.
+    pub fn invalid_version(version: i64, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaVersionInvalid,
+            vec![DeltaErrorParameter::new("version", version)],
+            source,
+        )
+    }
+
+    /// Reports the duplicate partition column `name` stored in table metadata.
+    pub fn duplicate_partition_column(name: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDuplicateColumnsFoundPartitionColumns,
+            vec![DeltaErrorParameter::new("duplicateCols", name)],
+            source,
+        )
+    }
+
+    /// Reports a declared partition `column` absent from the logical `schema`.
+    pub fn partition_column_not_found(
+        column: &str,
+        schema: &StructType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaPartitionColumnNotFound,
+            vec![
+                DeltaErrorParameter::new("columnName", column),
+                DeltaErrorParameter::new("schemaMap", schema),
+            ],
+            source,
+        )
+    }
+
+    /// Reports the explicitly stored column-mapping `mode` incompatible with adaptive metadata.
+    /// Accepts a [`crate::table_features::ColumnMappingMode`] or an unrecognized stored value.
+    /// `source` retains the protocol validation failure for diagnostics.
+    pub fn adaptive_metadata_mapping_mode(mode: impl ToString, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaAdaptiveMetadataRequiresColumnMappingIdMode,
+            vec![
+                DeltaErrorParameter::new("feature", "adaptiveMetadata-preview"),
+                DeltaErrorParameter::new("prop", "delta.columnMapping.mode"),
+                DeltaErrorParameter::new("mode", mode),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a duplicate logical field `name` in the persisted table schema.
+    /// `source` retains the schema decoder's original failure and location.
+    pub fn duplicate_schema_field(name: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDuplicateColumnsFoundExistingSchema,
+            vec![DeltaErrorParameter::new("duplicateCols", name)],
+            source,
+        )
+    }
+
+    /// Reports an unsupported persisted type token `name`, retaining the legacy schema `source`.
+    pub fn unsupported_schema_type(name: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaParsingUnsupportedDataType,
+            vec![DeltaErrorParameter::new("dataType", name)],
+            source,
+        )
+    }
+
+    /// Adds diagnostic context ahead of the original source without changing catalog metadata.
+    pub(crate) fn with_context(mut self, context: String) -> Self {
+        self.source = Some(Box::new(DeltaErrorContext {
+            context,
+            source: self.source.take(),
+        }));
+        self
     }
 
     /// Creates an error with an optional diagnostic cause and captures its backtrace.
     ///
     /// `parameters` must contain exactly [`DeltaErrorCondition::parameter_names`], in that order.
     /// Condition-specific factories must maintain this invariant.
-    // TODO(#3421): Remove this dead code attribute when the first delta error factory is introduced
-    #[allow(
-        dead_code,
-        reason = "Reserved for condition-specific factories (see #3421)."
-    )]
     fn new(
         condition: DeltaErrorCondition,
         parameters: Vec<DeltaErrorParameter>,
-        source: Option<Box<dyn StdError + Send + Sync + 'static>>,
+        source: Option<BoxedError>,
     ) -> Self {
         debug_assert!(
             parameters
@@ -103,6 +463,14 @@ impl DeltaError {
             backtrace: Backtrace::capture(),
         }
     }
+}
+
+/// Operation context retained in the diagnostic source chain, outside the catalog message.
+#[derive(Debug, thiserror::Error)]
+#[error("{context}")]
+struct DeltaErrorContext {
+    context: String,
+    source: Option<BoxedError>,
 }
 
 /// Renders the catalog message, inserting parameter values verbatim.
@@ -149,16 +517,34 @@ impl DeltaErrorParameter {
         &self.value
     }
 
-    // TODO(#3421): Remove this dead code attribute when the first delta error factory is introduced
-    #[allow(
-        dead_code,
-        reason = "Reserved for condition-specific factories (see #3421)."
-    )]
     fn new(name: &'static str, value: impl ToString) -> Self {
         Self {
             name,
             value: value.to_string(),
         }
+    }
+}
+
+/// Walks Delta errors and Delta error contexts, removing the first owned Kernel error.
+///
+/// Traversal borrows each frame's source so the chain stays intact until extraction succeeds.
+/// An empty source or an unsupported wrapper ends the search without changing the chain, allowing
+/// the caller to return the original Delta error on failure.
+fn take_kernel_error(mut source: &mut Option<BoxedError>) -> Option<KernelError> {
+    loop {
+        if let Some(error) = source.take_if(|error| error.is::<KernelError>()) {
+            return error.downcast::<KernelError>().ok().map(|error| *error);
+        }
+        let error = source.as_mut()?;
+        source = if error.is::<DeltaError>() {
+            error
+                .downcast_mut::<DeltaError>()
+                .map(|error| &mut error.source)
+        } else {
+            error
+                .downcast_mut::<DeltaErrorContext>()
+                .map(|context| &mut context.source)
+        }?;
     }
 }
 
@@ -193,7 +579,89 @@ mod tests {
     use rstest::rstest;
 
     use super::{DeltaError, DeltaErrorParameter, render_template};
-    use crate::{DeltaErrorCondition, Error, Result};
+    use crate::schema::{DataType, StructType};
+    use crate::table_features::ColumnMappingMode;
+    use crate::{BoxedError, DeltaErrorCondition, Error, KernelError, Result};
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("opaque context")]
+    struct OpaqueContext(#[source] BoxedError);
+
+    #[rstest]
+    fn extracts_kernel_error_through_delta_errors_and_contexts(
+        #[values(0, 1, 8)] depth: usize,
+        #[values(false, true)] backtraced: bool,
+    ) {
+        // GIVEN: a Kernel error with a known payload allocation and optional backtrace, wrapped
+        // in a Delta error and additional layers of nested Delta errors and diagnostic contexts.
+        let payload = String::from("retained payload");
+        let original_payload = payload.as_ptr();
+        let kernel = KernelError::Generic(payload);
+        let backtrace = Box::new(Backtrace::force_capture());
+        let original_backtrace = std::ptr::from_ref(backtrace.as_ref());
+        let kernel = if backtraced {
+            KernelError::Backtraced {
+                source: Box::new(kernel),
+                backtrace,
+            }
+        } else {
+            kernel
+        };
+        let mut delta = DeltaError::path_does_not_exist("table", Some(Box::new(kernel)));
+        for _ in 0..depth {
+            delta = DeltaError::invalid_version(-1, Some(Box::new(delta)))
+                .with_context("operation".into());
+        }
+
+        // WHEN: the outer Delta error is consumed to recover its retained Kernel error.
+        let kernel = delta.try_into_kernel_error().unwrap();
+
+        // THEN: the payload and optional backtrace retain their original allocations, and an
+        // error without a backtrace does not acquire a backtrace wrapper during extraction.
+        let KernelError::Generic(payload) = kernel.without_backtrace() else {
+            panic!("expected retained payload");
+        };
+        assert_eq!(payload, "retained payload");
+        assert_eq!(payload.as_ptr(), original_payload);
+        if backtraced {
+            let KernelError::Backtraced { backtrace, .. } = kernel else {
+                panic!("expected retained backtrace");
+            };
+            assert!(std::ptr::eq(backtrace.as_ref(), original_backtrace));
+        } else {
+            assert!(matches!(kernel, KernelError::Generic(_)));
+        }
+    }
+
+    #[rstest]
+    #[case::no_source(None)]
+    #[case::foreign_source(Some(Box::new(io::Error::other("foreign cause")) as BoxedError))]
+    #[case::opaque_kernel(Some(Box::new(OpaqueContext(Box::new(KernelError::EmptyLog))) as BoxedError))]
+    #[case::empty_nested_delta(Some(Box::new(DeltaError::invalid_version(-1, None)) as BoxedError))]
+    fn failed_extraction_preserves_original_error(
+        #[case] source: Option<BoxedError>,
+        #[values(0, 1, 8)] depth: usize,
+    ) {
+        // GIVEN: a Delta error whose source chain ends or reaches an unsupported wrapper,
+        // optionally behind diagnostic contexts. An opaque wrapper may hide a Kernel error.
+        let mut delta = DeltaError::path_does_not_exist("table", source);
+        for _ in 0..depth {
+            delta = delta.with_context("operation".into());
+        }
+        let debug = format!("{delta:?}");
+        let source_address = delta.source().map(std::ptr::from_ref);
+
+        // WHEN: extraction cannot reach an owned Kernel error through supported frames.
+        let original = delta.try_into_kernel_error().unwrap_err();
+
+        // THEN: the returned Delta error retains its diagnostic fields and source allocation.
+        assert_eq!(format!("{original:?}"), debug);
+        match (source_address, original.source()) {
+            (Some(address), Some(source)) => assert!(std::ptr::eq(source, address)),
+            (None, None) => {}
+            _ => panic!("source changed"),
+        }
+    }
 
     struct LimitedWriter {
         remaining_bytes: usize,
@@ -207,6 +675,137 @@ mod tests {
                 .ok_or(fmt::Error)?;
             Ok(())
         }
+    }
+
+    #[rstest]
+    #[case::range(|s| DeltaError::invalid_cdc_range(2, 1, s))]
+    #[case::size(DeltaError::deletion_vector_size_mismatch)]
+    #[case::checksum(DeltaError::deletion_vector_checksum_mismatch)]
+    #[case::cdf_schema(|s| DeltaError::change_data_feed_incompatible_schema_change(
+        1, 3, &StructType::try_new([]).unwrap(), 3, 2, s))]
+    #[case::row_tracking(|s| DeltaError::row_tracking_disabled_in_range(2, s))]
+    #[case::partition(|s| DeltaError::failed_cast_partition_value("bad", &DataType::LONG, s))]
+    #[case::missing_column(|s| DeltaError::column_not_found_in_schema("missing", &StructType::try_new([]).unwrap(), s))]
+    #[case::non_struct(|s| DeltaError::column_path_not_nested("a", &DataType::LONG, "a.b", &StructType::try_new([]).unwrap(), s))]
+    fn scan_constructors_preserve_optional_sources(
+        #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
+        #[values(0, 1, 2)] source_kind: u8,
+    ) {
+        // GIVEN: a scan condition and an absent, backtraced Kernel, or foreign error source.
+        let expected = make_error(None);
+        let source: Option<BoxedError> = match source_kind {
+            0 => None,
+            1 => Some(Box::new(KernelError::Backtraced {
+                source: Box::new(KernelError::generic("original scan cause")),
+                backtrace: Box::new(std::backtrace::Backtrace::capture()),
+            })),
+            _ => Some(Box::new(std::io::Error::other("original foreign cause"))),
+        };
+        // WHEN: the condition constructor receives the selected source.
+        let error = make_error(source);
+        // THEN: public metadata stays identical and the source retains its concrete type and
+        // wrappers.
+        assert_eq!(error.condition(), expected.condition());
+        assert_eq!(error.parameters(), expected.parameters());
+        assert_eq!(error.message(), expected.message());
+        if source_kind == 1 {
+            let source = error
+                .source()
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap();
+            assert!(matches!(source, KernelError::Backtraced { .. }));
+            assert_eq!(
+                source.without_backtrace().to_string(),
+                "Generic delta kernel error: original scan cause"
+            );
+        } else if source_kind == 2 {
+            let source = error
+                .source()
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap();
+            assert_eq!(source.to_string(), "original foreign cause");
+        } else {
+            assert!(error.source().is_none());
+        }
+    }
+
+    #[rstest]
+    #[case::missing_path(|source| DeltaError::path_does_not_exist("table", source))]
+    #[case::version_gap(|source| DeltaError::versions_not_contiguous([0, 2], 0, 2, 2, source))]
+    #[case::missing_log(|source| DeltaError::log_file_not_found(2, 0, "table/_delta_log", source))]
+    #[case::truncated_log(|source| DeltaError::truncated_transaction_log(
+        "table/_delta_log/00000000000000000001.json", 2, None, None, source
+    ))]
+    #[case::invalid_version(|source| DeltaError::invalid_version(-1, source))]
+    #[case::duplicate_partition(|source| DeltaError::duplicate_partition_column("p", source))]
+    #[case::missing_partition(|source| DeltaError::partition_column_not_found(
+        "p", &StructType::try_new([]).unwrap(), source
+    ))]
+    #[case::adaptive_metadata(|source| DeltaError::adaptive_metadata_mapping_mode(
+        ColumnMappingMode::Name, source
+    ))]
+    #[case::duplicate_schema_field(|source| DeltaError::duplicate_schema_field("a", source))]
+    #[case::unsupported_type(|source| DeltaError::unsupported_schema_type("unknown", source))]
+    fn constructors_preserve_metadata_with_optional_sources(
+        #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
+        #[values("none", "kernel", "io")] source_kind: &str,
+    ) {
+        let without_source = make_error(None);
+        let source: Option<BoxedError> = match source_kind {
+            "none" => None,
+            "kernel" => Some(Box::new(KernelError::generic("original cause"))),
+            "io" => Some(Box::new(io::Error::from(io::ErrorKind::NotFound))),
+            _ => unreachable!(),
+        };
+        let error = make_error(source);
+        assert_eq!(error.condition(), without_source.condition());
+        assert_eq!(error.parameters(), without_source.parameters());
+        assert_eq!(error.message(), without_source.message());
+        match source_kind {
+            "kernel" => assert!(matches!(
+                error.source().unwrap().downcast_ref::<KernelError>(),
+                Some(KernelError::Generic(message)) if message == "original cause"
+            )),
+            "io" => assert_eq!(
+                error
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<io::Error>()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::NotFound
+            ),
+            "none" => assert!(error.source().is_none()),
+            _ => unreachable!(),
+        }
+    }
+
+    #[rstest]
+    fn truncated_log_reports_known_or_unknown_retention(
+        #[values(None, Some("interval 30 days"))] log_retention: Option<&str>,
+        #[values(None, Some("interval 2 days"))] checkpoint_retention: Option<&str>,
+    ) {
+        let error = DeltaError::truncated_transaction_log(
+            "table/_delta_log/00000000000000000005.json",
+            7,
+            log_retention,
+            checkpoint_retention,
+            None,
+        );
+        let log_retention = log_retention.unwrap_or("unknown");
+        let checkpoint_retention = checkpoint_retention.unwrap_or("unknown");
+        assert_eq!(
+            error.message(),
+            format!(
+                "table/_delta_log/00000000000000000005.json: Unable to reconstruct state at \
+                 version 7 as the transaction log has been truncated due to manual deletion or \
+                 the log retention policy (delta.logRetentionDuration={log_retention}) and \
+                 checkpoint retention policy \
+                 (delta.checkpointRetentionDuration={checkpoint_retention})"
+            )
+        );
     }
 
     #[rstest]
@@ -375,10 +974,7 @@ mod tests {
         );
     }
 
-    fn version_gap_error(
-        version_list: &str,
-        source: Option<Box<dyn StdError + Send + Sync + 'static>>,
-    ) -> DeltaError {
+    fn version_gap_error(version_list: &str, source: Option<BoxedError>) -> DeltaError {
         DeltaError::new(
             DeltaErrorCondition::DeltaVersionsNotContiguous,
             vec![

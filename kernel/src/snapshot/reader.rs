@@ -1,11 +1,14 @@
 //! Access to snapshot metadata that may require storage reads.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 
 use super::Snapshot;
 use crate::actions::DomainMetadata;
+#[cfg(feature = "declarative-plans")]
+use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
 use crate::clustering::ClusteringColumnInfo;
 use crate::engine::CancellableEngine;
 use crate::expressions::ColumnName;
@@ -18,6 +21,13 @@ use crate::{CancellationTokenRef, Engine, KernelResult};
 /// row-tracking metadata, and commit timestamps. These getters may read storage when the required
 /// metadata is not cached in the snapshot. In-memory getters such as [`Snapshot::schema`] and
 /// [`Snapshot::version`] remain on the snapshot.
+///
+/// A snapshot hint can omit original commits covered by compaction commits. When a getter needs
+/// those original commits and cannot answer from retained CRC state, it returns
+/// [`OriginalCommitsUnavailable`](crate::KernelError::OriginalCommitsUnavailable). It does not
+/// discover the missing paths. The connector can resolve original commits or load a fresh snapshot
+/// at the same version before retrying; catalog-managed reads must preserve their catalog
+/// visibility bounds.
 ///
 /// Getters run synchronously and may block on I/O. By default, they use the supplied engine's
 /// normal cancellation and timeout behavior. [`Self::with_cancellation_token`] adds cooperative
@@ -47,6 +57,7 @@ use crate::{CancellationTokenRef, Engine, KernelResult};
 pub struct SnapshotReader<'a> {
     /// Immutable table state shared independently of this read scope.
     snapshot: &'a Snapshot,
+    correlation_id: Option<Arc<str>>,
     /// Optional token bound to each getter's handler-backed reads.
     cancellation_token: Option<CancellationTokenRef>,
 }
@@ -55,6 +66,69 @@ pub struct SnapshotReader<'a> {
 mod tests;
 
 impl<'a> SnapshotReader<'a> {
+    /// Returns the selected checkpoint's V1 or V2 specification, or `None` if none was selected.
+    ///
+    /// UUID-named checkpoints follow the V2 spec, multi-part checkpoints the V1 spec, and a
+    /// classic-named checkpoint on a table without the v2Checkpoint feature the V1 spec. These
+    /// return without I/O, as does a type already read by discovery or supplied by a snapshot hint
+    /// or the checkpoint writer. Otherwise the type is resolved through
+    /// [`Self::get_checkpoint_info`], sharing that getter's I/O, caching, and cancellation
+    /// behavior: a classic-named checkpoint follows the V2 spec when it has a `checkpointMetadata`
+    /// action.
+    ///
+    /// The naming and protocol rules use the snapshot's protocol, so a V2 checkpoint written before
+    /// the table dropped the v2Checkpoint feature reports V1 until discovery reads it. A type from
+    /// a snapshot hint or the writer is not checked against the checkpoint until it is read.
+    /// Adaptive-metadata tables are unsupported.
+    #[cfg(feature = "declarative-plans")]
+    pub fn get_checkpoint_type(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<SelectedCheckpointType>> {
+        self.ensure_checkpoint_info_supported()?;
+        if let Some(checkpoint_type) = self.snapshot.known_checkpoint_type() {
+            return Ok(Some(checkpoint_type));
+        }
+        self.get_checkpoint_info(engine)
+            .map(|info| info.map(|info| info.checkpoint_type()))
+    }
+
+    /// Returns metadata for the selected checkpoint, or `None` when no checkpoint was selected.
+    ///
+    /// The returned info has a resolved V1/V2 type, kind, leaf schema, leaf count, exact byte
+    /// total, and portable hint. In that hint, the action count is -1 when unknown; the root
+    /// schema and bounded action lists may be absent. The derived hint has no checksum. Only
+    /// UUID-named checkpoints carry `v2Checkpoint`, even when a classic-named checkpoint
+    /// references sidecars. The portable hint contains no resolved layout and does not
+    /// establish complete metadata when deserialized.
+    ///
+    /// The first getter or scan that needs checkpoint metadata resolves the complete leaf schema
+    /// and sidecar list through the engine's plan executor. Successful results are shared by all
+    /// readers and scan planning; failures are retried on the next call. Construction and hint
+    /// export do not trigger this read. Reloads and updates that replace the log segment resolve
+    /// independently. Concurrent callers wait for in-progress initialization. Neither that wait
+    /// nor executor reads observe this reader's cancellation token; reads use the executor's own
+    /// cancellation behavior. During initialization, the plan executor must not request checkpoint
+    /// metadata recursively on the same snapshot, including through scan planning: the recursive
+    /// call would wait for the initialization already in progress.
+    /// Adaptive-metadata tables are unsupported.
+    #[cfg(feature = "declarative-plans")]
+    pub fn get_checkpoint_info(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<Arc<CheckpointInfo>>> {
+        self.ensure_checkpoint_info_supported()?;
+        self.read(engine, |snapshot, engine| snapshot.checkpoint_info(engine))
+    }
+
+    /// Attach the current caller's request identifier to domain metadata reads on this reader.
+    /// Each domain read gets its own operation ID. An empty value clears the request identifier.
+    /// This includes the row-tracking and clustering getters that read domain metadata.
+    pub fn with_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.correlation_id = Some(id.into()).filter(|id| !id.is_empty());
+        self
+    }
+
     /// Sets the cancellation token for this reader's handler-backed reads.
     ///
     /// Each call replaces the reader's token binding. Passing `None` clears an existing binding.
@@ -104,7 +178,7 @@ impl<'a> SnapshotReader<'a> {
         engine: &dyn Engine,
     ) -> KernelResult<Option<String>> {
         self.read(engine, |snapshot, engine| {
-            snapshot.get_domain_metadata(domain, engine)
+            snapshot.get_domain_metadata(domain, engine, self.correlation_id.as_deref())
         })
     }
 
@@ -117,7 +191,9 @@ impl<'a> SnapshotReader<'a> {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<Option<i64>> {
-        self.read(engine, Snapshot::get_row_tracking_high_water_mark)
+        self.read(engine, |snapshot, engine| {
+            snapshot.get_row_tracking_high_water_mark(engine, self.correlation_id.as_deref())
+        })
     }
 
     /// Returns this version's timestamp in milliseconds since the Unix epoch.
@@ -141,7 +217,9 @@ impl<'a> SnapshotReader<'a> {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<Option<Vec<ClusteringColumnInfo>>> {
-        self.read(engine, Snapshot::get_clustering_column_infos)
+        self.read(engine, |snapshot, engine| {
+            snapshot.get_clustering_column_infos(engine, self.correlation_id.as_deref())
+        })
     }
 
     /// Returns physical clustering column names in domain order.
@@ -156,7 +234,9 @@ impl<'a> SnapshotReader<'a> {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<Option<Vec<ColumnName>>> {
-        self.read(engine, Snapshot::get_physical_clustering_columns)
+        self.read(engine, |snapshot, engine| {
+            snapshot.get_physical_clustering_columns(engine, self.correlation_id.as_deref())
+        })
     }
 
     /// Returns current metadata for `domains`, or all domains when the filter is `None`.
@@ -177,7 +257,7 @@ impl<'a> SnapshotReader<'a> {
         domains: Option<&HashSet<&str>>,
     ) -> KernelResult<DomainMetadataMap> {
         self.read(engine, |snapshot, engine| {
-            snapshot.get_domain_metadatas_internal(engine, domains)
+            snapshot.get_domain_metadatas_internal(engine, domains, self.correlation_id.as_deref())
         })
     }
 
@@ -193,7 +273,7 @@ impl<'a> SnapshotReader<'a> {
         engine: &dyn Engine,
     ) -> KernelResult<Option<String>> {
         self.read(engine, |snapshot, engine| {
-            snapshot.get_domain_metadata_internal(domain, engine)
+            snapshot.get_domain_metadata_internal(domain, engine, self.correlation_id.as_deref())
         })
     }
 
@@ -206,7 +286,9 @@ impl<'a> SnapshotReader<'a> {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<Vec<DomainMetadata>> {
-        self.read(engine, Snapshot::get_all_domain_metadata)
+        self.read(engine, |snapshot, engine| {
+            snapshot.get_all_domain_metadata(engine, self.correlation_id.as_deref())
+        })
     }
 
     /// Returns this version's In-Commit Timestamp (ICT), or `None` when ICT is disabled.
@@ -223,8 +305,20 @@ impl<'a> SnapshotReader<'a> {
     pub(super) fn new(snapshot: &'a Snapshot) -> Self {
         Self {
             snapshot,
+            correlation_id: None,
             cancellation_token: None,
         }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn ensure_checkpoint_info_supported(&self) -> KernelResult<()> {
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if self.snapshot.has_adaptive_metadata() {
+            return Err(crate::KernelError::unsupported(
+                "Checkpoint info does not support adaptive metadata",
+            ));
+        }
+        Ok(())
     }
 
     /// Binds this reader's token for one getter while leaving the shared snapshot unchanged.

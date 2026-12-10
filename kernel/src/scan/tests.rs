@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use ::test_utils::table_builder::{DataLayoutConfig, LogState, TableConfig, TestTableBuilder};
 use ::test_utils::{assert_result_error_with_message, get_column, load_test_data};
 use bytes::Bytes;
 use rstest::rstest;
@@ -15,18 +16,19 @@ use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Fields, Schema a
 use crate::arrow::record_batch::RecordBatch;
 use crate::arrow::util::display::array_value_to_string;
 use crate::committer::FileSystemCommitter;
+use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::parquet_row_group_skipping::ParquetRowGroupSkipping;
 use crate::engine::sync::SyncEngine;
-use crate::engine::test_delegating::DelegatingEngine;
 use crate::expressions::{
-    Expression as Expr, Predicate as Pred, Scalar, col, column_name, column_pred, lit,
+    Expression as Expr, Predicate as Pred, Scalar, col, column_name, column_pred, expr, lit,
 };
 use crate::object_store::memory::InMemory;
 use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::parquet::arrow::arrow_writer::ArrowWriter;
 use crate::scan::data_skipping::{all_referenced_columns, as_checkpoint_skipping_predicate};
 use crate::scan::state::ScanFile;
+use crate::scan::state_info::tests::get_state_info_with_stats;
 use crate::schema::{
     self, ColumnMetadataKey, DataType, MetadataColumnSpec, StructField, StructType, schema,
     schema_ref,
@@ -36,10 +38,13 @@ use crate::transaction::data_layout::DataLayout;
 use crate::unit_test_utils::TestCancellationToken;
 use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
 use crate::{
-    CancellationTokenRef, Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
-    KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef, Snapshot,
+    CancellationTokenRef, Engine, EngineData, Error, FileDataReadResultIterator, FileMeta,
+    FileSize, KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler,
+    PredicateRef, Result, Snapshot,
 };
 
+#[cfg(feature = "adaptive-metadata-in-dev")]
+mod adaptive_metadata;
 #[cfg(feature = "geo-type-in-dev")]
 mod geometry_stats;
 mod variant_stats;
@@ -98,13 +103,33 @@ fn test_static_skipping() {
         (true, Pred::FALSE),
         (false, Pred::TRUE),
         (false, Pred::NULL), // NULL is unknown, not false -- conservative (no skip)
-        (true, Pred::and(column_pred!("a"), Pred::FALSE)),
-        (false, Pred::or(column_pred!("a"), Pred::TRUE)),
-        (false, Pred::or(column_pred!("a"), Pred::FALSE)),
-        (false, Pred::lt(col!("a"), lit(10))),
-        (false, Pred::lt(lit(10), lit(100))),
-        (true, Pred::gt(lit(10), lit(100))),
-        (false, Pred::and(Pred::NULL, column_pred!("a"))), // NULL is unknown, not false
+        (true, Pred::from_expr(expr!(and(col("a"), false)))),
+        (false, Pred::from_expr(expr!(or(col("a"), true)))),
+        (false, Pred::from_expr(expr!(or(col("a"), false)))),
+        (false, Pred::from_expr(expr!(col("a") < 10))),
+        (false, Pred::from_expr(expr!(10 < 100))),
+        (true, Pred::from_expr(expr!(10 > 100))),
+        // NULL is unknown, not false.
+        (false, Pred::from_expr(expr!(and(null(BOOLEAN), col("a"))))),
+        (
+            true,
+            Pred::from_expr(Expr::case_when([(Pred::TRUE, lit(false))], lit(true))),
+        ),
+        (
+            false,
+            Pred::from_expr(Expr::case_when(
+                [(column_pred!("a"), lit(true))],
+                lit(false),
+            )),
+        ),
+        (
+            false, // A NULL condition does not establish ELSE during static pruning.
+            Pred::from_expr(Expr::case_when([(Pred::NULL, lit(true))], lit(false))),
+        ),
+        (
+            true,
+            Expr::case_when([(Pred::TRUE, lit(10))], lit(20)).eq(lit(20)),
+        ),
     ];
     for (should_skip, predicate) in test_cases {
         assert_eq!(
@@ -224,9 +249,9 @@ fn test_physical_predicate() {
             )),
         ),
         (
-            Pred::and(column_pred!("mapped.n"), Pred::TRUE),
+            Pred::from_expr(expr!(and(col("mapped.n"), true))),
             Some(PhysicalPredicate::Some(
-                Pred::and(column_pred!("phys_mapped.phys_n"), Pred::TRUE).into(),
+                Pred::from_expr(expr!(and(col("phys_mapped.phys_n"), true))).into(),
                 schema_ref! {
                     (StructField::nullable(
                         "phys_mapped",
@@ -245,7 +270,7 @@ fn test_physical_predicate() {
             )),
         ),
         (
-            Pred::and(column_pred!("mapped.n"), Pred::FALSE),
+            Pred::from_expr(expr!(and(col("mapped.n"), false))),
             Some(PhysicalPredicate::StaticSkipAll),
         ),
     ];
@@ -270,16 +295,10 @@ fn test_physical_predicate() {
         nullable "createdAt": LONG,
         nullable "Value": LONG,
     },
-    Pred::and(
-        Pred::gt(col!("createdat"), lit(500i64)),
-        Pred::lt(col!("value"), lit(100i64)),
-    ),
+    Pred::from_expr(expr!(and(col("createdat") > 500i64, col("value") < 100i64))),
     ColumnMappingMode::None,
     PhysicalPredicate::Some(
-        Arc::new(Pred::and(
-            Pred::gt(col!("createdAt"), lit(500i64)),
-            Pred::lt(col!("Value"), lit(100i64)),
-        )),
+        Arc::new(Pred::from_expr(expr!(and(col("createdAt") > 500i64, col("Value") < 100i64)))),
         schema_ref! {
             nullable "createdAt": LONG,
             nullable "Value": LONG,
@@ -298,16 +317,13 @@ fn test_physical_predicate() {
             "phys_value",
         )])),
     },
-    Pred::and(
-        Pred::gt(col!("createdat"), lit(500i64)),
-        Pred::lt(col!("value"), lit(100i64)),
-    ),
+    Pred::from_expr(expr!(and(col("createdat") > 500i64, col("value") < 100i64))),
     ColumnMappingMode::Name,
     PhysicalPredicate::Some(
-        Arc::new(Pred::and(
-            Pred::gt(col!("phys_created"), lit(500i64)),
-            Pred::lt(col!("phys_value"), lit(100i64)),
-        )),
+        Arc::new(Pred::from_expr(expr!(and(
+            col("phys_created") > 500i64,
+            col("phys_value") < 100i64,
+        )))),
         schema_ref! {
             (StructField::nullable("phys_created", DataType::LONG).with_metadata([(
                 ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
@@ -323,16 +339,10 @@ fn test_physical_predicate() {
 #[case::duplicate_column_different_casing(
     // predicate references same column with different casings: value > 5 AND VALUE < 10
     schema! { nullable "Value": LONG },
-    Pred::and(
-        Pred::gt(col!("value"), lit(5i64)),
-        Pred::lt(col!("VALUE"), lit(10i64)),
-    ),
+    Pred::from_expr(expr!(and(col("value") > 5i64, col("VALUE") < 10i64))),
     ColumnMappingMode::None,
     PhysicalPredicate::Some(
-        Arc::new(Pred::and(
-            Pred::gt(col!("Value"), lit(5i64)),
-            Pred::lt(col!("Value"), lit(10i64)),
-        )),
+        Arc::new(Pred::from_expr(expr!(and(col("Value") > 5i64, col("Value") < 10i64)))),
         schema_ref! { nullable "Value": LONG },
     ),
 )]
@@ -363,6 +373,100 @@ fn test_physical_predicate_case_insensitive(
     let result =
         PhysicalPredicate::try_new(&predicate, &logical_schema, column_mapping_mode).unwrap();
     assert_eq!(result, expected);
+}
+
+#[rstest]
+#[case::missing(vec!["s", "absent"], false)]
+#[case::quoted_missing(vec!["s", "missing'\\\""], false)]
+#[case::scalar_prefix(vec!["s", "id", "child"], true)]
+#[case::quoted_prefix(vec!["quote'\\\"", "child"], true)]
+fn column_lookup_catalog_metadata(
+    #[case] path: Vec<&str>,
+    #[case] non_struct: bool,
+    #[values(false, true)] predicate: bool,
+) {
+    // GIVEN: a logical column path in a nested schema, including names needing quoting.
+    let schema = schema_ref! {
+        nullable "s": { nullable "id": LONG },
+        nullable "quote'\\\"": LONG,
+    };
+    let column = ColumnName::new(path.clone());
+    // WHEN: a predicate or requested statistics lookup cannot resolve that path.
+    let error = if predicate {
+        PhysicalPredicate::try_new(
+            &Expr::column(path).is_not_null(),
+            &schema,
+            ColumnMappingMode::None,
+        )
+        .unwrap_err()
+    } else {
+        get_state_info_with_stats(
+            schema.clone(),
+            vec![],
+            None,
+            &[],
+            HashMap::new(),
+            vec![],
+            StatsOptions::struct_columns(vec![column.clone()]),
+        )
+        .expect_err("invalid requested column")
+    };
+    // THEN: the condition identifies the lookup failure and retains its path, schema, and Kernel
+    // cause.
+    let Error::Delta(error) = error else {
+        panic!("expected lookup Delta error")
+    };
+    assert_eq!(
+        error.sql_state(),
+        Some(if non_struct { "42704" } else { "42703" })
+    );
+    let parameters = error
+        .parameters()
+        .iter()
+        .map(|p| (p.name(), p.value()))
+        .collect::<Vec<_>>();
+    let column_text = column.to_string();
+    let schema_text = schema.to_string();
+    if non_struct {
+        let prefix =
+            ColumnName::new(column.path()[..column.path().len() - 1].iter().cloned()).to_string();
+        assert_eq!(error.name(), "DELTA_COLUMN_PATH_NOT_NESTED");
+        assert_eq!(
+            parameters,
+            vec![
+                ("columnPath", prefix.as_str()),
+                ("other", "long"),
+                ("column", column_text.as_str()),
+                ("schema", schema_text.as_str())
+            ]
+        );
+    } else {
+        assert_eq!(error.name(), "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA");
+        assert_eq!(
+            parameters,
+            vec![
+                ("columnName", column_text.as_str()),
+                ("tableSchema", schema_text.as_str())
+            ]
+        );
+    }
+    assert!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .is_some()
+    );
+}
+
+#[rstest]
+#[case::empty_path(vec![])]
+#[case::resolved_path(vec!["id"])]
+fn lookup_classification_preserves_unrelated_kernel_errors(#[case] path: Vec<&str>) {
+    let schema = schema! { nullable "id": LONG };
+    let source = KernelError::Schema("missing mapping annotation".into());
+    let error = column_lookup_error(source, &schema, &ColumnName::new(path), false);
+    assert!(matches!(error, Error::Kernel(KernelError::Schema(message))
+        if message == "missing mapping annotation"));
 }
 
 /// Unknown column still fails even with case-insensitive matching.
@@ -399,7 +503,7 @@ fn test_scan_builder_accepts_predicate_on_unprojected_data_column() {
         .unwrap();
 
     let projection = snapshot.schema().project(&["a_float"]).unwrap();
-    let predicate = Arc::new(col!("number").gt(lit(5_i64)));
+    let predicate = Arc::new(Pred::from_expr(expr!(col("number") > 5_i64)));
 
     let scan = snapshot
         .scan_builder()
@@ -437,7 +541,7 @@ fn test_scan_builder_rejects_predicate_on_projection_only_metadata_column() {
             .add_metadata_column("my_row_index", MetadataColumnSpec::RowIndex)
             .unwrap(),
     );
-    let predicate = Arc::new(col!("my_row_index").gt(lit(5_i64)));
+    let predicate = Arc::new(Pred::from_expr(expr!(col("my_row_index") > 5_i64)));
 
     let err = snapshot
         .scan_builder()
@@ -447,7 +551,7 @@ fn test_scan_builder_rejects_predicate_on_projection_only_metadata_column() {
         .expect_err("build should reject predicate referencing a projection-only metadata column");
     let msg = err.to_string();
     assert!(
-        msg.contains("Predicate references unknown column") && msg.contains("my_row_index"),
+        msg.contains("Couldn't find column my_row_index"),
         "unexpected error: {msg}"
     );
 }
@@ -637,7 +741,7 @@ fn test_without_row_transforms_scan_metadata_surfaces_deletion_vectors() {
     );
 }
 
-fn get_files_for_scan(scan: Scan, engine: &dyn Engine) -> KernelResult<Vec<String>> {
+fn get_files_for_scan(scan: Scan, engine: &dyn Engine) -> Result<Vec<String>> {
     let scan_metadata_iter = scan.scan_metadata(engine)?;
     fn scan_metadata_callback(paths: &mut Vec<String>, scan_file: ScanFile) {
         paths.push(scan_file.path.to_string());
@@ -698,15 +802,7 @@ fn test_scan_metadata_from_same_version() {
     let files: Vec<_> = scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .map_ok(|ScanMetadata { scan_files, .. }| {
-            let (underlying_data, selection_vector) = scan_files.into_parts();
-            let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-                .unwrap()
-                .into();
-            let filtered_batch =
-                filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
-            Box::new(ArrowEngineData::from(filtered_batch)) as Box<dyn EngineData>
-        })
+        .map_ok(selected_scan_files)
         .try_collect()
         .unwrap();
     let new_files: Vec<_> = scan
@@ -718,6 +814,95 @@ fn test_scan_metadata_from_same_version() {
     assert_eq!(new_files.len(), 1);
 }
 
+/// `scan_metadata_from` derives `partitionValues_parsed` from the string map, both for cached
+/// metadata at the same version and for cached metadata plus newer commits. Cached metadata from
+/// before the checkpoint falls back to a full scan, where the checkpoint batch reports its native
+/// column. Each case returns the same files as a full latest scan.
+#[rstest]
+#[case::before_checkpoint(0, &[ParsedColumnSource::Checkpoint, ParsedColumnSource::Derived])]
+#[case::at_checkpoint(1, &[ParsedColumnSource::Derived])]
+#[case::at_latest(2, &[ParsedColumnSource::Derived])]
+fn scan_metadata_from_reports_partition_values_source(
+    #[case] existing_version: Version,
+    #[case] expected_sources: &[ParsedColumnSource],
+) {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([1]))
+        .with_table_config(TableConfig::new().write_stats_as_struct(true))
+        .with_data_layout(DataLayoutConfig::PartitionedAllTypes)
+        .build()
+        .unwrap();
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let cached: Vec<_> = Snapshot::builder_for(table.table_root())
+        .at_version(existing_version)
+        .build(&engine)
+        .unwrap()
+        .scan_builder()
+        .build()
+        .unwrap()
+        .scan_metadata(&engine)
+        .unwrap()
+        .map_ok(selected_scan_files)
+        .try_collect()
+        .unwrap();
+    let scan = Snapshot::builder_for(table.table_root())
+        .build(&engine)
+        .unwrap()
+        .scan_builder()
+        .with_partition_values(PartitionValuesOptions::with_struct())
+        .build()
+        .unwrap();
+
+    let batches: Vec<_> = scan
+        .scan_metadata_from(&engine, existing_version, cached, None)
+        .unwrap()
+        .try_collect()
+        .unwrap();
+
+    let mut actual_sources = Vec::new();
+    let mut actual_paths = Vec::new();
+    for batch in batches {
+        if batch.scan_files.selection_vector().contains(&true) {
+            let source = batch.partition_values_source().unwrap();
+            if !actual_sources.contains(&source) {
+                actual_sources.push(source);
+            }
+        }
+        actual_paths = batch
+            .visit_scan_files(actual_paths, |paths, file| {
+                paths.push(file.path.to_string())
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        actual_sources.len(),
+        expected_sources.len(),
+        "{actual_sources:?}"
+    );
+    assert!(
+        expected_sources.iter().all(|s| actual_sources.contains(s)),
+        "{actual_sources:?}"
+    );
+
+    let mut expected_paths = get_files_for_scan(scan, &engine).unwrap();
+    assert!(!expected_paths.is_empty());
+    actual_paths.sort();
+    expected_paths.sort();
+    assert_eq!(actual_paths, expected_paths);
+}
+
+/// Keeps only the selected rows of a batch, in the form `scan_metadata_from` accepts as cached
+/// metadata.
+fn selected_scan_files(ScanMetadata { scan_files, .. }: ScanMetadata) -> Box<dyn EngineData> {
+    let (underlying_data, selection_vector) = scan_files.into_parts();
+    let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
+        .unwrap()
+        .into();
+    let filtered_batch =
+        filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
+    Box::new(ArrowEngineData::from(filtered_batch))
+}
+
 #[rstest]
 fn scan_metadata_from_requires_timezone_support_only_for_timestamp_partitions(
     #[values("UTC", "America/Los_Angeles", "+05:30")] timezone: &str,
@@ -725,7 +910,7 @@ fn scan_metadata_from_requires_timezone_support_only_for_timestamp_partitions(
     #[values(false, true)] timestamp_partition: bool,
 ) {
     let table_root = "memory:///test_table/";
-    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+    let engine = SyncEngine::in_memory();
     let partition_type = if timestamp_partition {
         DataType::TIMESTAMP
     } else {
@@ -792,7 +977,10 @@ fn scan_metadata_from_cancels_cached_metadata_consumption() {
         .unwrap();
 
     token.cancel();
-    assert!(matches!(metadata.next(), Some(Err(KernelError::Cancelled))));
+    assert!(matches!(
+        metadata.next(),
+        Some(Err(Error::Kernel(KernelError::Cancelled)))
+    ));
 }
 
 #[rstest]
@@ -861,8 +1049,11 @@ fn scan_metadata_from_binds_token_to_new_reads(
 
     if pre_cancelled {
         let cancelled = match result {
-            Err(KernelError::Cancelled) => true,
-            Ok(mut metadata) => matches!(metadata.next(), Some(Err(KernelError::Cancelled))),
+            Err(Error::Kernel(KernelError::Cancelled)) => true,
+            Ok(mut metadata) => matches!(
+                metadata.next(),
+                Some(Err(Error::Kernel(KernelError::Cancelled)))
+            ),
             Err(_) => false,
         };
         assert!(cancelled, "pre-cancelled scan must report cancellation");
@@ -974,9 +1165,7 @@ fn test_data_row_group_skipping() {
     assert_eq!(data.len(), 1);
 
     // Ineffective predicate pushdown attempted, so the one data file should be returned.
-    let int_col = col!("numeric.ints.int32");
-    let value = lit(1000i32);
-    let predicate = Arc::new(int_col.clone().gt(value.clone()));
+    let predicate = Arc::new(Pred::from_expr(expr!(col("numeric.ints.int32") > 1000i32)));
     let scan = snapshot
         .clone()
         .scan_builder()
@@ -991,7 +1180,7 @@ fn test_data_row_group_skipping() {
     //
     // Effective predicate pushdown, so no data files should be returned. BUT since we disabled
     // predicate pushdown, the one data file is still returned.
-    let predicate = Arc::new(int_col.lt(value));
+    let predicate = Arc::new(Pred::from_expr(expr!(col("numeric.ints.int32") < 1000i32)));
     let scan = snapshot
         .scan_builder()
         .with_predicate(predicate)
@@ -1014,7 +1203,7 @@ fn test_missing_column_row_group_skipping() {
     //
     // WARNING: https://github.com/delta-io/delta-kernel-rs/issues/434 - This
     // optimization is currently disabled, so the one data file is still returned.
-    let predicate = Arc::new(col!("missing").lt(lit(1000i64)));
+    let predicate = Arc::new(Pred::from_expr(expr!(col("missing") < 1000i64)));
     let scan = snapshot
         .clone()
         .scan_builder()
@@ -1025,7 +1214,7 @@ fn test_missing_column_row_group_skipping() {
     assert_eq!(data.len(), 1);
 
     // Predicate over a logically missing column fails the scan
-    let predicate = Arc::new(col!("numeric.ints.invalid").lt(lit(1000)));
+    let predicate = Arc::new(Pred::from_expr(expr!(col("numeric.ints.invalid") < 1000)));
     snapshot
         .scan_builder()
         .with_predicate(predicate)
@@ -1034,10 +1223,11 @@ fn test_missing_column_row_group_skipping() {
 }
 
 #[test_log::test]
-fn test_scan_with_checkpoint() -> KernelResult<()> {
+fn test_scan_with_checkpoint() -> Result<()> {
     let path = std::fs::canonicalize(PathBuf::from(
         "./tests/data/with_checkpoint_no_last_checkpoint/",
-    ))?;
+    ))
+    .map_err(KernelError::from)?;
 
     let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
@@ -1106,7 +1296,7 @@ fn test_scan_metadata_with_stats_columns() {
     let scan_metadata_results: Vec<_> = scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap();
 
     assert!(
@@ -1195,7 +1385,7 @@ fn test_build_actions_meta_predicate_with_predicate() {
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
 
     // Build a scan with a predicate eligible for data skipping
-    let predicate = Arc::new(Pred::gt(col!("id"), lit(400i64)));
+    let predicate = Arc::new(Pred::from_expr(expr!(col("id") > 400i64)));
     let scan = snapshot
         .scan_builder()
         .with_predicate(predicate)
@@ -1263,10 +1453,7 @@ fn test_build_actions_meta_predicate_static_skip_all() {
 
 // Partition-only scans have no stats schema, so the partition schema must enable the rewrite.
 #[rstest]
-#[case::equality(Pred::eq(
-    col!("modified"),
-    lit("2021-02-01"),
-), None)]
+#[case::equality(Pred::from_expr(expr!(col("modified") == "2021-02-01")), None)]
 #[case::date_cast_range(Pred::and(
     Pred::ge(
         Expr::cast(col!("modified"), DataType::DATE),
@@ -1335,7 +1522,7 @@ fn test_build_actions_meta_predicate_partition_column_mapping(
             Scalar::Date(20_641),
         )
     } else {
-        Pred::eq(col!("category"), lit("a"))
+        Pred::from_expr(expr!(col("category") == "a"))
     };
     let scan = snapshot
         .scan_builder()
@@ -1617,17 +1804,17 @@ fn apply_row_group_filter(parquet_bytes: Bytes, meta_predicate: &Pred) -> usize 
 /// | id IS NOT NULL | no predicate (col vs col, #1873)                                                       | 6     |
 #[rstest]
 #[case::comparison(
-    Pred::gt(col!("id"), lit(200i64)),
+    Pred::from_expr(expr!(col("id") > 200i64)),
     Some(3),
     "keep RG 0 (null stats) + RG 1 (max>200), skip RG 2 + RG 3 (max<200)"
 )]
 #[case::is_null(
-    Pred::is_null(col!("id")),
+    Pred::from_expr(expr!(is_null(col("id")))),
     Some(5),
     "keep RG 0 (nullCount>0) + RG 2 (nullCount>0) + RG 3 (null nullCount), skip RG 1 (nullCount=0)"
 )]
 #[case::is_not_null(
-    Pred::not(Pred::is_null(col!("id"))),
+    Pred::from_expr(expr!(not(is_null(col("id"))))),
     None,
     "IS NOT NULL produces no skipping predicate (column vs column, #1873)"
 )]
@@ -1740,15 +1927,15 @@ fn standard_multi_rg() -> Bytes {
 }
 
 #[rstest]
-#[case::stats_gt(Pred::gt(col!("x"), lit(150i64)), vec![3, 4])]
-#[case::stats_le(Pred::le(col!("x"), lit(110i64)), vec![1, 2])]
+#[case::stats_gt(Pred::from_expr(expr!(col("x") > 150i64)), vec![3, 4])]
+#[case::stats_le(Pred::from_expr(expr!(col("x") <= 110i64)), vec![1, 2])]
 #[case::stats_all_kept(
-    Pred::ge(col!("x"), lit(0i64)),
+    Pred::from_expr(expr!(col("x") >= 0i64)),
     vec![1, 2, 3, 4]
 )]
-#[case::partition_eq(Pred::eq(col!("part"), lit("a")), vec![1, 3])]
-#[case::partition_lt(Pred::lt(col!("part"), lit("b")), vec![1, 3])]
-#[case::partition_all_pruned(Pred::eq(col!("part"), lit("z")), vec![])]
+#[case::partition_eq(Pred::from_expr(expr!(col("part") == "a")), vec![1, 3])]
+#[case::partition_lt(Pred::from_expr(expr!(col("part") < "b")), vec![1, 3])]
+#[case::partition_all_pruned(Pred::from_expr(expr!(col("part") == "z")), vec![])]
 #[case::partition_cast_kept(
     Pred::eq(
         Expr::cast(col!("part"), DataType::DATE),
@@ -1762,27 +1949,21 @@ fn standard_multi_rg() -> Bytes {
             Expr::cast(col!("part"), DataType::DATE),
             Scalar::Date(18_628),
         ),
-        Pred::gt(col!("x"), lit(150i64)),
+        Pred::from_expr(expr!(col("x") > 150i64)),
     ),
     vec![3, 4]
 )]
 #[case::and_stats_and_partition(
-    Pred::and(
-        Pred::eq(col!("part"), lit("a")),
-        Pred::gt(col!("x"), lit(150i64)),
-    ),
+    Pred::from_expr(expr!(and(col("part") == "a", col("x") > 150i64))),
     vec![3]
 )]
 #[case::or_stats_or_partition(
-    Pred::or(
-        Pred::eq(col!("part"), lit("c")),
-        Pred::gt(col!("x"), lit(150i64)),
-    ),
+    Pred::from_expr(expr!(or(col("part") == "c", col("x") > 150i64))),
     vec![3, 4]
 )]
-#[case::partition_is_null(Pred::is_null(col!("part")), vec![])]
+#[case::partition_is_null(Pred::from_expr(expr!(is_null(col("part")))), vec![])]
 #[case::partition_is_not_null(
-    Pred::is_not_null(col!("part")),
+    Pred::from_expr(expr!(is_not_null(col("part")))),
     vec![1, 2, 3, 4]
 )]
 fn test_checkpoint_reader_skips_expected_row_groups(
@@ -1799,33 +1980,33 @@ fn test_checkpoint_reader_skips_expected_row_groups(
 #[rstest]
 #[case::is_null_keeps_only_null_group(
     &[&[rg(1, 0, 10, Some("a"))] as &[RgSpec], &[rg(2, 100, 110, None)], &[rg(3, 200, 210, Some("c"))]],
-    Pred::is_null(col!("part")),
+    Pred::from_expr(expr!(is_null(col("part")))),
     vec![2],
 )]
 // Footer min/max ignore the null-valued Add, so the non-matching range prunes the group.
 #[case::mixed_group_with_null_partition_pruned(
     &[&[rg(1, 0, 10, Some("a")), rg(2, 100, 110, None)] as &[RgSpec]],
-    Pred::eq(col!("part"), lit("z")),
+    Pred::from_expr(expr!(col("part") == "z")),
     vec![],
 )]
 #[case::partition_range_contains_target(
     &[&[rg(1, 0, 10, Some("a")), rg(2, 100, 110, Some("c"))] as &[RgSpec]],
-    Pred::eq(col!("part"), lit("b")),
+    Pred::from_expr(expr!(col("part") == "b")),
     vec![1, 2],
 )]
 #[case::all_null_group_pruned_under_eq(
     &[&[rg(1, 0, 10, Some("a"))] as &[RgSpec], &[rg(2, 100, 110, None), rg(3, 200, 210, None)]],
-    Pred::eq(col!("part"), lit("z")),
+    Pred::from_expr(expr!(col("part") == "z")),
     vec![],
 )]
 #[case::all_null_group_pruned_under_gt(
     &[&[rg(1, 0, 10, Some("a"))] as &[RgSpec], &[rg(2, 100, 110, None), rg(3, 200, 210, None)]],
-    Pred::gt(col!("part"), lit("m")),
+    Pred::from_expr(expr!(col("part") > "m")),
     vec![],
 )]
 #[case::all_null_group_pruned_under_is_not_null(
     &[&[rg(1, 0, 10, Some("a"))] as &[RgSpec], &[rg(2, 100, 110, None), rg(3, 200, 210, None)]],
-    Pred::is_not_null(col!("part")),
+    Pred::from_expr(expr!(is_not_null(col("part")))),
     vec![1],
 )]
 fn test_checkpoint_reader_handles_partition_groups(
@@ -1839,8 +2020,8 @@ fn test_checkpoint_reader_handles_partition_groups(
 
 /// A checkpoint may omit `partitionValues_parsed`; the absent leaf remains non-pruning.
 #[rstest]
-#[case::comparison(Pred::eq(col!("part"), lit("z")))]
-#[case::is_not_null(Pred::is_not_null(col!("part")))]
+#[case::comparison(Pred::from_expr(expr!(col("part") == "z")))]
+#[case::is_not_null(Pred::from_expr(expr!(is_not_null(col("part")))))]
 fn test_checkpoint_reader_keeps_missing_partition_column(#[case] pred: Pred) {
     let parquet_bytes = write_checkpoint(&[&[rg(1, 0, 10, Some("a"))] as &[RgSpec]], false);
     assert_eq!(surviving_ids(parquet_bytes, &pred), vec![1]);
@@ -1976,7 +2157,7 @@ fn test_checkpoint_stats_projection_matches_requested_output(
     recorder.take_reads();
 
     let predicate: Option<PredicateRef> =
-        skip_stats.then(|| Arc::new(Pred::gt(col!("id"), lit(0i64))) as PredicateRef);
+        skip_stats.then(|| Arc::new(Pred::from_expr(expr!(col("id") > 0i64))) as PredicateRef);
     let scan = snapshot
         .scan_builder()
         .with_predicate(predicate)
@@ -2050,7 +2231,7 @@ fn test_all_struct_parses_json_commit_stats() {
     for scan_metadata in scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap()
     {
         let (underlying_data, selection_vector) = scan_metadata.scan_files.into_parts();
@@ -2073,13 +2254,13 @@ fn test_all_struct_parses_json_commit_stats() {
 #[rstest]
 #[case::v1_partition(
     "v1-multi-part-partitioned-struct-stats-only",
-    Pred::eq(col!("part"), lit(1i32)),
+    Pred::from_expr(expr!(col("part") == 1i32)),
     column_name!("add.partitionValues_parsed.part"),
     ".checkpoint.",
 )]
 #[case::v2_sidecar(
     "v2-parquet-sidecars-struct-stats-only",
-    Pred::gt(col!("id"), lit(2i64)),
+    Pred::from_expr(expr!(col("id") > 2i64)),
     column_name!("add.stats_parsed.maxValues.id"),
     "_sidecars/",
 )]
@@ -2128,7 +2309,7 @@ fn test_skip_stats_disables_data_skipping() {
     let engine = Arc::new(SyncEngine::new());
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
 
-    let predicate = Arc::new(Pred::gt(col!("id"), lit(400i64)));
+    let predicate = Arc::new(Pred::from_expr(expr!(col("id") > 400i64)));
     let scan = snapshot
         .scan_builder()
         .with_predicate(predicate)
@@ -2139,7 +2320,7 @@ fn test_skip_stats_disables_data_skipping() {
     let scan_metadata_results: Vec<_> = scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap();
 
     let mut selected_file_count = 0;
@@ -2173,7 +2354,7 @@ fn test_with_stats_last_call_wins() {
     for scan_metadata in scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap()
     {
         let (underlying_data, _) = scan_metadata.scan_files.into_parts();
@@ -2204,7 +2385,7 @@ fn test_default_stats_options_no_struct_output() {
     let scan_metadata_results: Vec<_> = scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap();
 
     assert!(
@@ -2264,28 +2445,28 @@ fn test_default_stats_options_no_struct_output() {
 #[case::id_predicate_requested(
     StatsOptions::struct_columns(vec![column_name!("id")]),
     &["id"],
-    Some(col!("id").gt(lit(400i64))),
+    Some(Pred::from_expr(expr!(col("id") > 400i64))),
     "id",
     &[("401", "500"), ("501", "600")],
 )]
 #[case::id_predicate_not_requested(
     StatsOptions::struct_columns(vec![column_name!("name")]),
     &["name"],
-    Some(col!("id").gt(lit(400i64))),
+    Some(Pred::from_expr(expr!(col("id") > 400i64))),
     "name",
     &[("name_401", "name_500"), ("name_501", "name_600")],
 )]
 #[case::salary_predicate_with_multiple_requested_columns(
     StatsOptions::struct_columns(vec![column_name!("id"), column_name!("name")]),
     &["id", "name"],
-    Some(col!("salary").le(lit(70_000i64))),
+    Some(Pred::from_expr(expr!(col("salary") <= 70_000i64))),
     "id",
     &[("1", "100"), ("101", "200")],
 )]
 #[case::salary_requested_with_different_predicate_column(
     StatsOptions::struct_columns(vec![column_name!("salary")]),
     &["salary"],
-    Some(col!("id").gt(lit(500i64))),
+    Some(Pred::from_expr(expr!(col("id") > 500i64))),
     "salary",
     &[("100100", "110000")],
 )]
@@ -2359,7 +2540,7 @@ fn scan_metadata_struct_columns_fully_pruning_predicate_yields_no_batches() {
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
     let scan = snapshot
         .scan_builder()
-        .with_predicate(Arc::new(col!("id").gt(lit(600i64))))
+        .with_predicate(Arc::new(Pred::from_expr(expr!(col("id") > 600i64))))
         .with_stats(StatsOptions::struct_columns(vec![column_name!("salary")]))
         .build()
         .unwrap();
@@ -2420,7 +2601,7 @@ fn test_scan_metadata_with_nonexistent_stats_columns() {
         })
         .build();
 
-    assert_result_error_with_message(result, "Could not resolve column 'nonexistent_column'");
+    assert_result_error_with_message(result, "Couldn't find column nonexistent_column");
 }
 
 #[test]
@@ -2751,7 +2932,7 @@ fn scan_builder_stats_output_schemas_follow_struct_columns(
     let snapshot = Snapshot::builder_for(&table_root).build(&engine).unwrap();
     let builder = snapshot
         .scan_builder()
-        .with_predicate(Arc::new(col!("id").gt(lit(400i64))))
+        .with_predicate(Arc::new(Pred::from_expr(expr!(col("id") > 400i64))))
         .with_stats(StatsOptions::struct_columns(vec![column_name!("name")]));
 
     let schemas = builder
@@ -2883,7 +3064,7 @@ mod scan_metadata_completed_tests {
     use super::ScanBuilder;
     use crate::Snapshot;
     use crate::engine::sync::SyncEngine;
-    use crate::expressions::{Expression as Expr, Predicate as Pred, col, lit};
+    use crate::expressions::{Predicate as Pred, expr};
     use crate::metrics::MetricEvent;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
     use crate::utils::FoldWithOption as _;
@@ -2912,7 +3093,7 @@ mod scan_metadata_completed_tests {
         let results: Vec<_> = scan
             .scan_metadata(engine.as_ref())
             .unwrap()
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
         (reporter, guard, results.len())
     }
@@ -2940,7 +3121,7 @@ mod scan_metadata_completed_tests {
     )]
     #[case::partition_filter(
         "./tests/data/basic_partitioned/",
-        Some(Arc::new(Expr::eq(col!("letter"), lit("a")))),
+        Some(Arc::new(Pred::from_expr(expr!(col("letter") == "a")))),
         (6, 6, 2, 1502, 0, 4)
     )]
     fn test_scan_metrics(

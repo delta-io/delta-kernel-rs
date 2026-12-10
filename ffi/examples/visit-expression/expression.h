@@ -33,6 +33,7 @@ enum OpType {
   Equal,
   Distinct,
   In,
+  MapHasKey,
 };
 enum LitType {
   Integer,
@@ -67,6 +68,7 @@ enum ExpressionType {
   OpaquePredicate,
   Unknown,
   MapToStruct,
+  CaseWhen,
 };
 enum VariadicType {
   And,
@@ -75,7 +77,7 @@ enum VariadicType {
   Coalesce,
   ArrayConstructor,
 };
-enum UnaryType { Not, IsNull };
+enum UnaryType { Not, IsNull, HasUriScheme, UriEncodeFileLocation, MapLen };
 typedef struct {
   void* ref;
   enum ExpressionType type;
@@ -132,6 +134,11 @@ struct Column {
 struct MapToStructExpr {
   ExpressionItemList child_expr;
   char* timestamp_timezone;
+};
+struct CaseWhenExpr {
+  ExpressionItemList conditions;
+  ExpressionItemList results;
+  ExpressionItemList else_expr;
 };
 struct BinaryData {
   uint8_t* buf;
@@ -224,6 +231,7 @@ DEFINE_BINOP(visit_expr_gt, GreaterThan)
 DEFINE_BINOP(visit_expr_eq, Equal)
 DEFINE_BINOP(visit_expr_distinct, Distinct)
 DEFINE_BINOP(visit_expr_in, In)
+DEFINE_BINOP(visit_expr_map_has_key, MapHasKey)
 #undef DEFINE_BINOP
 
 /*************************************************************
@@ -341,6 +349,18 @@ DEFINE_VARIADIC(visit_expr_struct_expr, StructExpression)
 DEFINE_VARIADIC(visit_expr_coalesce, Coalesce)
 DEFINE_VARIADIC(visit_expr_array, ArrayConstructor)
 #undef DEFINE_VARIADIC
+
+void visit_expr_case_when(void* data,
+                          uintptr_t sibling_list_id,
+                          uintptr_t condition_list_id,
+                          uintptr_t result_list_id,
+                          uintptr_t else_list_id) {
+  struct CaseWhenExpr* case_when = malloc(sizeof(struct CaseWhenExpr));
+  case_when->conditions = get_expr_list(data, condition_list_id);
+  case_when->results = get_expr_list(data, result_list_id);
+  case_when->else_expr = get_expr_list(data, else_list_id);
+  put_expr_item(data, sibling_list_id, case_when, CaseWhen);
+}
 
 // Sort by field name, breaking ties by pointer address to ensure stability.
 int patch_op_cmp(const void* a, const void* b) {
@@ -477,6 +497,9 @@ void visit_expr_unary(void* data,
   put_expr_item(data, sibling_list_id, unary, Unary);
 }
 DEFINE_UNARY(visit_expr_is_null, IsNull)
+DEFINE_UNARY(visit_expr_has_uri_scheme, HasUriScheme)
+DEFINE_UNARY(visit_expr_uri_encode_file_location, UriEncodeFileLocation)
+DEFINE_UNARY(visit_expr_map_len, MapLen)
 DEFINE_UNARY(visit_expr_not, Not)
 #undef DEFINE_UNARY
 
@@ -540,11 +563,15 @@ ExpressionItemList construct_expression(SharedExpression* expression) {
     .visit_or = visit_expr_or,
     .visit_not = visit_expr_not,
     .visit_is_null = visit_expr_is_null,
+    .visit_has_uri_scheme = visit_expr_has_uri_scheme,
+    .visit_uri_encode_file_location = visit_expr_uri_encode_file_location,
+    .visit_map_len = visit_expr_map_len,
     .visit_lt = visit_expr_lt,
     .visit_gt = visit_expr_gt,
     .visit_eq = visit_expr_eq,
     .visit_distinct = visit_expr_distinct,
     .visit_in = visit_expr_in,
+    .visit_map_has_key = visit_expr_map_has_key,
     .visit_add = visit_expr_add,
     .visit_minus = visit_expr_minus,
     .visit_multiply = visit_expr_multiply,
@@ -559,6 +586,7 @@ ExpressionItemList construct_expression(SharedExpression* expression) {
     .visit_map_to_struct = visit_map_to_struct_expr,
     .visit_coalesce = visit_expr_coalesce,
     .visit_array = visit_expr_array,
+    .visit_case_when = visit_expr_case_when,
   };
   uintptr_t top_level_id = visit_expression(&expression, &visitor);
   ExpressionItemList top_level_expr = data.lists[top_level_id];
@@ -593,11 +621,15 @@ ExpressionItemList construct_predicate(SharedPredicate* predicate) {
     .visit_or = visit_expr_or,
     .visit_not = visit_expr_not,
     .visit_is_null = visit_expr_is_null,
+    .visit_has_uri_scheme = visit_expr_has_uri_scheme,
+    .visit_uri_encode_file_location = visit_expr_uri_encode_file_location,
+    .visit_map_len = visit_expr_map_len,
     .visit_lt = visit_expr_lt,
     .visit_gt = visit_expr_gt,
     .visit_eq = visit_expr_eq,
     .visit_distinct = visit_expr_distinct,
     .visit_in = visit_expr_in,
+    .visit_map_has_key = visit_expr_map_has_key,
     .visit_add = visit_expr_add,
     .visit_minus = visit_expr_minus,
     .visit_multiply = visit_expr_multiply,
@@ -610,6 +642,7 @@ ExpressionItemList construct_predicate(SharedPredicate* predicate) {
     .visit_map_to_struct = visit_map_to_struct_expr,
     .visit_coalesce = visit_expr_coalesce,
     .visit_array = visit_expr_array,
+    .visit_case_when = visit_expr_case_when,
   };
   uintptr_t top_level_id = visit_predicate(&predicate, &visitor);
   ExpressionItemList top_level_expr = data.lists[top_level_id];
@@ -736,6 +769,14 @@ void free_expression_item(ExpressionItem ref) {
       free_expression_list(m2s->child_expr);
       free(m2s->timestamp_timezone);
       free(m2s);
+      break;
+    }
+    case CaseWhen: {
+      struct CaseWhenExpr* case_when = ref.ref;
+      free_expression_list(case_when->conditions);
+      free_expression_list(case_when->results);
+      free_expression_list(case_when->else_expr);
+      free(case_when);
       break;
     }
   }

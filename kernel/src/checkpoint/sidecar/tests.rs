@@ -26,7 +26,7 @@ use crate::object_store::path::Path;
 use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::schema::{DataType, StructType, schema, schema_ref};
 use crate::unit_test_utils::Action;
-use crate::{Engine, EngineData, KernelResult, Snapshot};
+use crate::{Engine, EngineData, KernelError, KernelResult, Result, Snapshot};
 
 struct CheckpointParts {
     sidecar_files: Vec<Url>,
@@ -43,13 +43,15 @@ fn generate_checkpoint_parts(
     engine: &dyn Engine,
     file_actions_per_sidecar_hint: usize,
 ) -> KernelResult<CheckpointParts> {
-    let (data_iter, output_schema) = writer.checkpoint_data_with_schema(engine)?;
+    let (data_iter, output_schema) =
+        writer.checkpoint_data_with_schema(engine, Default::default())?;
     let iter_state = data_iter.state();
 
     let splitter = SidecarSplitter::new_mut_shared(
         data_iter,
         engine.evaluation_handler().as_ref(),
         output_schema,
+        Default::default(),
     )?;
 
     let sidecars_base = writer.snapshot.log_segment().log_root.join("_sidecars/")?;
@@ -84,11 +86,6 @@ fn generate_checkpoint_parts(
         non_file_batches,
         iter_state,
     })
-}
-
-/// Helper to build a SyncEngine backed by an in-memory store.
-fn new_sync_engine(store: Arc<InMemory>) -> impl Engine {
-    SyncEngine::new_with_store(store)
 }
 
 struct ExpectedNonFileContent<'a> {
@@ -277,9 +274,9 @@ fn verify_non_file_batches(batches: &[Box<dyn EngineData>], expected: &ExpectedN
 /// Verifies: exactly 1 sidecar file, non-file batches buffered, iterator exhausted,
 /// action counts correct.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_generate_sidecars_single_sidecar() -> KernelResult<()> {
+async fn test_generate_sidecars_single_sidecar() -> Result<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_sync_engine(store.clone());
+    let engine = SyncEngine::new_with_store(store.clone());
 
     write_commit_to_store(
         &store,
@@ -304,7 +301,7 @@ async fn test_generate_sidecars_single_sidecar() -> KernelResult<()> {
 
     write_commit_to_store(&store, vec![create_remove_action("file1.parquet")], 2).await?;
 
-    let table_root = Url::parse("memory:///")?;
+    let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
@@ -340,9 +337,9 @@ async fn test_generate_sidecars_single_sidecar() -> KernelResult<()> {
 /// batches with both file and non-file actions correctly split, and the row count of the
 /// file and non-file batches is correct.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_generate_sidecars_multiple_chunks() -> KernelResult<()> {
+async fn test_generate_sidecars_multiple_chunks() -> Result<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_sync_engine(store.clone());
+    let engine = SyncEngine::new_with_store(store.clone());
 
     // Commit 0: v2 protocol + metadata + 3 adds (mixed batch of file and non-file actions)
     write_commit_to_store(
@@ -382,7 +379,7 @@ async fn test_generate_sidecars_multiple_chunks() -> KernelResult<()> {
     .await?;
     write_commit_to_store(&store, vec![create_add_action("file5.parquet")], 3).await?;
 
-    let table_root = Url::parse("memory:///")?;
+    let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
@@ -450,9 +447,9 @@ async fn test_generate_sidecars_multiple_chunks() -> KernelResult<()> {
 /// V2 table with adds across multiple commits, hint=1 (very small).
 /// Verifies: produces multiple sidecar files, splitter is exhausted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_generate_sidecars_hint_one_per_batch() -> KernelResult<()> {
+async fn test_generate_sidecars_hint_one_per_batch() -> Result<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_sync_engine(store.clone());
+    let engine = SyncEngine::new_with_store(store.clone());
 
     write_commit_to_store(
         &store,
@@ -484,7 +481,7 @@ async fn test_generate_sidecars_hint_one_per_batch() -> KernelResult<()> {
     )
     .await?;
 
-    let table_root = Url::parse("memory:///")?;
+    let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
@@ -520,9 +517,9 @@ async fn test_generate_sidecars_hint_one_per_batch() -> KernelResult<()> {
 /// 4. Validate the output schema includes `stats_parsed` and `partitionValues_parsed`.
 /// 5. Validate the actual values in `stats_parsed` and `partitionValues_parsed` match the input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_generate_sidecars_stats_and_partition_values() -> KernelResult<()> {
+async fn test_generate_sidecars_stats_and_partition_values() -> Result<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_sync_engine(store.clone());
+    let engine = SyncEngine::new_with_store(store.clone());
 
     write_commit_to_store(
         &store,
@@ -552,11 +549,11 @@ async fn test_generate_sidecars_stats_and_partition_values() -> KernelResult<()>
         .insert("category".into(), "books".into());
     write_commit_to_store(&store, vec![Action::Add(add)], 1).await?;
 
-    let table_root = Url::parse("memory:///")?;
+    let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
-    let (data_iter, schema) = writer.checkpoint_data_with_schema(&engine)?;
+    let (data_iter, schema) = writer.checkpoint_data_with_schema(&engine, Default::default())?;
     let mut all_batches = Vec::new();
     for batch_result in data_iter {
         let batch = batch_result?;
@@ -631,9 +628,9 @@ async fn test_generate_sidecars_stats_and_partition_values() -> KernelResult<()>
 /// V2 table with only protocol + metadata (no adds/removes).
 /// Verifies: SidecarSplitter yields no file-action rows and buffers all non-file actions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_splitter_no_file_actions() -> KernelResult<()> {
+async fn test_splitter_no_file_actions() -> Result<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_sync_engine(store.clone());
+    let engine = SyncEngine::new_with_store(store.clone());
 
     write_commit_to_store(
         &store,
@@ -645,16 +642,18 @@ async fn test_splitter_no_file_actions() -> KernelResult<()> {
     )
     .await?;
 
-    let table_root = Url::parse("memory:///")?;
+    let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
-    let (data_iter, output_schema) = writer.checkpoint_data_with_schema(&engine)?;
+    let (data_iter, output_schema) =
+        writer.checkpoint_data_with_schema(&engine, Default::default())?;
 
     let splitter = SidecarSplitter::new_mut_shared(
         data_iter,
         engine.evaluation_handler().as_ref(),
         output_schema,
+        Default::default(),
     )?;
 
     let iter = SingleSidecarDataIterator::new(splitter.clone(), usize::MAX)?;
@@ -711,7 +710,12 @@ fn dummy_struct() -> DataType {
 )]
 fn test_splitter_rejects_invalid_schema(#[case] schema: StructType, #[case] expected_msg: &str) {
     let iter = ActionReconciliationIterator::new(Box::new(std::iter::empty()));
-    let result = SidecarSplitter::new(iter, &ArrowEvaluationHandler, Arc::new(schema));
+    let result = SidecarSplitter::new(
+        iter,
+        &ArrowEvaluationHandler,
+        Arc::new(schema),
+        Default::default(),
+    );
     assert!(result.is_err(), "should reject invalid schema");
     let err = result.err().unwrap();
     assert!(
@@ -727,7 +731,9 @@ fn test_single_sidecar_data_iterator_rejects_zero_max_file_actions_hint() {
         nullable "remove": (dummy_struct()),
     };
     let iter = ActionReconciliationIterator::new(Box::new(std::iter::empty()));
-    let splitter = SidecarSplitter::new_mut_shared(iter, &ArrowEvaluationHandler, schema).unwrap();
+    let splitter =
+        SidecarSplitter::new_mut_shared(iter, &ArrowEvaluationHandler, schema, Default::default())
+            .unwrap();
     let result = SingleSidecarDataIterator::new(splitter, 0);
     assert!(result.is_err());
     let err = result.err().unwrap();

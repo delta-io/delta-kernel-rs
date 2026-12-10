@@ -43,12 +43,13 @@ use delta_kernel_derive::internal_api;
 use url::Url;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator,
-    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll, Values,
-    WriteJson,
+    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey,
+    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll,
+    Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData};
+use crate::schema::compare::fields_equal_ignoring_metadata;
 use crate::schema::{SchemaRef, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::utils::CollectInto;
@@ -94,7 +95,7 @@ impl PlanBuilder {
     }
 
     /// The output schema of this relation -- carried whether present or absent.
-    fn schema(&self) -> &SchemaRef {
+    pub(crate) fn schema(&self) -> &SchemaRef {
         match &self.0 {
             PlanBuilderRoot::Present(node) => &node.schema,
             PlanBuilderRoot::Absent(schema) => schema,
@@ -329,6 +330,72 @@ impl PlanBuilder {
         ))
     }
 
+    /// Writes `inputs` to one Parquet file with the supplied configuration.
+    ///
+    /// The write schema must match every input column, but may supply different file metadata.
+    /// Absent inputs are dropped; no remaining inputs is an error. Returns one row of
+    /// [`FILE_META_SCHEMA`] followed by the named statistics. Missing operands, inconsistent
+    /// statistics schemas, and duplicate output names are errors. See [`WriteParquet`] for the
+    /// execution contract.
+    pub fn write_parquet(
+        inputs: impl IntoIterator<Item = PlanBuilder>,
+        mut write: WriteParquet,
+    ) -> KernelResult<Self> {
+        if write.write_schema.num_fields() == 0 {
+            return Err(KernelError::schema(
+                "WriteParquet requires at least one field",
+            ));
+        }
+        let mut present = Vec::new();
+        for input in inputs {
+            if input.schema().num_fields() != write.write_schema.num_fields() {
+                return Err(KernelError::schema(
+                    "WriteParquet must write every input column",
+                ));
+            }
+            for (source, field) in input.schema().fields().zip(write.write_schema.fields()) {
+                if !fields_equal_ignoring_metadata(source, field) {
+                    return Err(KernelError::schema(format!(
+                        "WriteParquet field {} must match its input",
+                        field.name()
+                    )));
+                }
+            }
+            if let PlanBuilderRoot::Present(node) = input.0 {
+                present.push(node);
+            }
+        }
+        if present.is_empty() {
+            return Err(KernelError::generic(
+                "WriteParquet requires at least one input row",
+            ));
+        }
+        let stats_schema = write
+            .stats_agg
+            .iter()
+            .fold(
+                Aggregate::ungrouped(present[0].schema.clone()),
+                |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
+            )
+            .build()?
+            .schema;
+        // Input field metadata may differ, but statistics must have identical output metadata.
+        for input in &present[1..] {
+            for (stats, output) in write.stats_agg.iter().zip(stats_schema.fields()) {
+                let field = stats
+                    .agg
+                    .output_field(&input.schema, Some(stats.name.clone()))?;
+                if &field != output {
+                    return Err(KernelError::schema(
+                        "WriteParquet statistics must match every input",
+                    ));
+                }
+            }
+        }
+        write.output_schema = Arc::new(FILE_META_SCHEMA.add(stats_schema.fields().cloned())?);
+        Ok(Self::present(write.output_schema.clone(), write, present))
+    }
+
     /// Keep rows where `predicate` holds. Output schema is unchanged. See [`Filter`].
     ///
     /// Produces an error when `predicate` references a column absent from the input schema.
@@ -557,8 +624,8 @@ impl PlanBuilder {
     ///
     /// Keys are columns (e.g. [`column_name!`](crate::expressions::column_name)), matched pairwise.
     ///
-    /// Produces an error when the probe and build key counts differ, or a probe/build key is absent
-    /// from its input schema.
+    /// Produces an error when the probe and build key counts differ, or a key pair does not form a
+    /// valid [`JoinKey`] (see [`JoinKey::try_new`]).
     ///
     /// # Example
     /// ```
@@ -610,8 +677,17 @@ impl PlanBuilder {
                 build_keys.len(),
             )));
         }
+        // Resolve the keys first so a missing column names its side and lists that side's schema;
+        // `JoinKey::try_new` then checks the key types.
         check_columns_resolve(self.schema(), &probe_keys, "join probe")?;
         check_columns_resolve(build.schema(), &build_keys, "join build")?;
+        let keys = probe_keys
+            .into_iter()
+            .zip(build_keys)
+            .map(|(probe_key, build_key)| {
+                JoinKey::try_new(probe_key, build_key, self.schema(), build.schema())
+            })
+            .collect::<KernelResult<_>>()?;
         // An uninhabited probe always produces an uninhabited result; forward it unchanged.
         let PlanBuilderRoot::Present(probe) = self.0 else {
             return Ok(self);
@@ -625,11 +701,7 @@ impl PlanBuilder {
             }
             PlanBuilderRoot::Absent(_) => return Ok(Self::absent(Arc::clone(&probe.schema))),
         };
-        let node = SemiJoin {
-            inverted,
-            probe_keys,
-            build_keys,
-        };
+        let node = SemiJoin { inverted, keys };
         let schema = Arc::clone(&probe.schema);
         Ok(Self::present(schema, node, vec![probe, build]))
     }
@@ -790,10 +862,13 @@ mod tests {
     use super::*;
     use crate::FileMeta;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
-    use crate::expressions::{Expression, col, column_name, lit};
-    use crate::plans::ir::nodes::FileType;
+    use crate::expressions::{Expression, Predicate, col, column_name, expr, lit};
+    use crate::plans::ir::nodes::{Agg, FileType, JoinKeyField, JoinKeyType, StatsAgg};
+    #[cfg(feature = "udt-in-dev")]
+    use crate::schema::UserDefinedType;
     use crate::schema::{
-        DataType, MetadataColumnSpec, StructField, StructType, schema, schema_ref,
+        ArrayType, DataType, MapType, MetadataColumnSpec, StructField, StructType, schema,
+        schema_ref,
     };
 
     /// A single-file scan (present), no file-constant columns -- the trivial scan fixture.
@@ -838,6 +913,12 @@ mod tests {
         absent_over(id_schema())
     }
 
+    /// Joins two `{ k: key_type }` sources on `k`, so the key type alone decides acceptance.
+    fn self_join_on(key_type: DataType) -> KernelResult<PlanBuilder> {
+        let schema = Arc::new(StructType::try_new([StructField::nullable("k", key_type)])?);
+        vals(Arc::clone(&schema)).semi_join(vals(schema), [column_name!("k")], [column_name!("k")])
+    }
+
     /// Build `builder` and assert its nodes match `expected` one-for-one in order, each described
     /// by its `(inputs, op)`: the indices of the nodes it references and its operator
     /// tag. A node is identified by its index in `nodes`. Returns the built [`Plan`] for further
@@ -878,7 +959,7 @@ mod tests {
     #[test]
     fn relation_source_supports_downstream_transforms() -> KernelResult<()> {
         let filtered = PlanBuilder::relation_source(RelationRef::new("relation-1", id_schema()))
-            .filter(col!("id").is_not_null())?;
+            .filter(Predicate::from_expr(expr!(is_not_null(col("id")))))?;
         assert_eq!(filtered.schema(), &id_schema());
         assert_plan(filtered, &[(&[], "relation_source"), (&[0], "filter")]);
         Ok(())
@@ -933,7 +1014,8 @@ mod tests {
     /// Filter passes the input schema through unchanged.
     #[test]
     fn filter_preserves_schema() -> KernelResult<()> {
-        let filtered = vals(id_schema()).filter(col!("id").is_not_null())?;
+        let filtered =
+            vals(id_schema()).filter(Predicate::from_expr(expr!(is_not_null(col("id")))))?;
         assert_eq!(filtered.schema(), &id_schema());
         Ok(())
     }
@@ -943,8 +1025,8 @@ mod tests {
     fn monadic_chain_is_topological() -> KernelResult<()> {
         assert_plan(
             scan(id_schema())
-                .filter(col!("id").is_not_null())?
-                .filter(col!("id").is_null())?,
+                .filter(Predicate::from_expr(expr!(is_not_null(col("id")))))?
+                .filter(Predicate::from_expr(expr!(is_null(col("id")))))?,
             &[(&[], "scan_parquet"), (&[0], "filter"), (&[1], "filter")],
         );
         Ok(())
@@ -955,8 +1037,10 @@ mod tests {
     #[test]
     fn shared_source_emitted_once() -> KernelResult<()> {
         let a = vals(id_schema());
-        let b = a.clone().filter(col!("id").is_not_null())?;
-        let c = a.filter(col!("id").is_null())?;
+        let b = a
+            .clone()
+            .filter(Predicate::from_expr(expr!(is_not_null(col("id")))))?;
+        let c = a.filter(Predicate::from_expr(expr!(is_null(col("id")))))?;
 
         // `a` is emitted once as node 0; both filters reference it.
         assert_plan(
@@ -975,8 +1059,10 @@ mod tests {
     #[test]
     fn unreachable_nodes_are_dropped() -> KernelResult<()> {
         let src = vals(id_schema());
-        let _dead = src.clone().filter(col!("id").is_null())?; // never reaches the terminal
-        let kept = src.filter(col!("id").is_not_null())?;
+        let _dead = src
+            .clone()
+            .filter(Predicate::from_expr(expr!(is_null(col("id")))))?; // never reaches the terminal
+        let kept = src.filter(Predicate::from_expr(expr!(is_not_null(col("id")))))?;
 
         // Only src(0) and the kept filter(1) survive.
         assert_plan(kept, &[(&[], "values"), (&[0], "filter")]);
@@ -987,9 +1073,11 @@ mod tests {
     /// and both consumers reference its single index.
     #[test]
     fn shared_intermediate_emitted_once_diamond() -> KernelResult<()> {
-        let mid = vals(id_schema()).filter(col!("id").is_not_null())?;
-        let left = mid.clone().filter(col!("id").is_not_null())?;
-        let right = mid.filter(col!("id").is_null())?;
+        let mid = vals(id_schema()).filter(Predicate::from_expr(expr!(is_not_null(col("id")))))?;
+        let left = mid
+            .clone()
+            .filter(Predicate::from_expr(expr!(is_not_null(col("id")))))?;
+        let right = mid.filter(Predicate::from_expr(expr!(is_null(col("id")))))?;
 
         // src(0) and mid(1) each emitted once; left(2) and right(3) both reference mid.
         assert_plan(
@@ -1063,9 +1151,17 @@ mod tests {
     #[rstest::rstest]
     #[case::no_inputs(vec![])]
     #[case::absent_inputs(vec![absent_src(), absent_src()])]
-    fn write_json_rejects_empty_inputs(#[case] inputs: Vec<PlanBuilder>) -> KernelResult<()> {
+    fn write_rejects_empty_inputs(
+        #[case] inputs: Vec<PlanBuilder>,
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> KernelResult<()> {
         let path = Url::parse("memory:///output")?;
-        let result = PlanBuilder::write_json(inputs, path, false, false);
+        let result = match file_type {
+            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
+            FileType::Parquet => {
+                PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
+            }
+        };
         assert!(matches!(result, Err(KernelError::Generic(message))
             if message.contains("at least one input")));
         Ok(())
@@ -1074,9 +1170,74 @@ mod tests {
     #[rstest::rstest]
     #[case::present(vals(x_schema()))]
     #[case::absent(absent_over(x_schema()))]
-    fn write_json_rejects_mismatched_input_schema(#[case] other: PlanBuilder) -> KernelResult<()> {
+    #[case::wrong_type(vals(schema_ref! { nullable "id": LONG }))]
+    #[case::wrong_nullability(vals(schema_ref! { not_null "id": STRING }))]
+    #[case::skipped_field(vals(schema_ref! { nullable "extra": LONG, nullable "id": STRING }))]
+    #[case::absent_skipped_field(absent_over(schema_ref! { nullable "extra": LONG, nullable "id": STRING }))]
+    #[case::unwritten_field(vals(schema_ref! { nullable "id": STRING, nullable "extra": LONG }))]
+    #[case::absent_unwritten_field(absent_over(schema_ref! { nullable "id": STRING, nullable "extra": LONG }))]
+    fn write_rejects_mismatched_input_schema(
+        #[case] other: PlanBuilder,
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> KernelResult<()> {
         let path = Url::parse("memory:///output")?;
-        let result = PlanBuilder::write_json([vals(id_schema()), other], path, false, false);
+        let inputs = [vals(id_schema()), other];
+        let result = match file_type {
+            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
+            FileType::Parquet => {
+                PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
+            }
+        };
+        assert!(matches!(result, Err(KernelError::Schema(_))));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::missing_operand(id_schema(), vec![StatsAgg::new("count", Agg::count(column_name!("missing")))])]
+    #[case::unsupported_sum(id_schema(), vec![StatsAgg::new("sum", Agg::sum(column_name!("id")))])]
+    #[case::duplicate_alias(id_schema(), vec![StatsAgg::new("count", Agg::CountStar); 2])]
+    #[case::file_column_collision(id_schema(), vec![StatsAgg::new("SIZE", Agg::CountStar)])]
+    #[case::unwritten_operand(schema_ref! { nullable "id": STRING, nullable "n": LONG },
+        vec![StatsAgg::new("min", Agg::min(column_name!("n")))])]
+    fn write_parquet_rejects_invalid_statistics(
+        #[case] input_schema: SchemaRef,
+        #[case] stats: Vec<StatsAgg>,
+    ) -> KernelResult<()> {
+        assert!(
+            PlanBuilder::write_parquet(
+                [vals(input_schema)],
+                WriteParquet::new(id_schema(), Url::parse("memory:///output")?)
+                    .with_stats_agg(stats),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::top_level(|schema| schema)]
+    #[case::struct_field(|schema| schema! { nullable "value": (schema) })]
+    #[case::array_element(|schema| schema! { nullable "value": (ArrayType::new(schema, true)) })]
+    #[case::map_key(|schema| schema! { nullable "value": (MapType::new(schema, DataType::LONG, true)) })]
+    #[case::map_value(|schema| schema! { nullable "value": (MapType::new(DataType::STRING, schema, true)) })]
+    fn write_parquet_rejects_incompatible_fields(
+        #[case] wrap: fn(StructType) -> StructType,
+        #[values(
+            schema! { nullable "b": LONG, nullable "a": LONG },
+            schema! { nullable "a": LONG, nullable "b": LONG, nullable "c": LONG },
+            schema! { nullable "a": STRING, nullable "b": LONG },
+            schema! { not_null "a": LONG, nullable "b": LONG }
+        )]
+        target: StructType,
+    ) -> KernelResult<()> {
+        let source = Arc::new(wrap(schema! { nullable "a": LONG, nullable "b": LONG }));
+        let result = PlanBuilder::write_parquet(
+            [vals(source)],
+            WriteParquet::new(
+                Arc::new(wrap(target)),
+                Url::parse("memory:///output.parquet")?,
+            ),
+        );
         assert!(matches!(result, Err(KernelError::Schema(_))));
         Ok(())
     }
@@ -1089,7 +1250,7 @@ mod tests {
     #[case::empty_parquet(PlanBuilder::scan_parquet(Vec::<FileMeta>::new(), &[], id_schema()))]
     #[case::empty_json(PlanBuilder::scan_json(Vec::<FileMeta>::new(), &[], id_schema()))]
     #[case::empty_values(PlanBuilder::values(id_schema(), vec![]))]
-    #[case::filter(absent_src().filter(col!("id").is_not_null()))]
+    #[case::filter(absent_src().filter(Predicate::from_expr(expr!(is_not_null(col("id"))))))]
     #[case::project(absent_src().project(Expression::struct_from([col!("id")]), id_schema()))]
     #[case::project_patch(absent_src().project_patch(|p| p.drop("id")))]
     #[case::dynamic_scan({
@@ -1103,9 +1264,9 @@ mod tests {
     #[case::semi_join_absent_build(
         vals(id_schema()).semi_join(absent_src(), [column_name!("id")], [column_name!("id")]))]
     #[case::semi_join_absent_probe(
-        absent_src().semi_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+        absent_src().semi_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     #[case::anti_join_absent_probe(
-        absent_src().anti_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+        absent_src().anti_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     #[case::union_all_of_absent(PlanBuilder::union_all([absent_src(), absent_src()]))]
     fn collapses_to_absent(#[case] builder: KernelResult<PlanBuilder>) -> KernelResult<()> {
         assert!(builder?.build_opt()?.is_none()); // absent has no plan to run
@@ -1148,6 +1309,81 @@ mod tests {
         )?;
         assert_plan(anti, &[(&[], "values")]);
         Ok(())
+    }
+
+    #[test]
+    fn semi_join_records_struct_key_type_ignoring_nested_nullability() -> KernelResult<()> {
+        // GIVEN: struct keys shaped like kernel's replay action key, whose nested fields are
+        // nullable on the probe side and non-nullable on the build side.
+        let probe = schema_ref! {
+            nullable "key": {
+                nullable "path": STRING,
+                nullable "dv": { nullable "offset": INTEGER },
+                nullable "metadata": BOOLEAN,
+            },
+        };
+        let build = schema_ref! {
+            nullable "key": {
+                not_null "path": STRING,
+                not_null "dv": { not_null "offset": INTEGER },
+                not_null "metadata": BOOLEAN,
+            },
+        };
+
+        // WHEN: the two sides are semi-joined on the struct key.
+        let join =
+            vals(probe).semi_join(vals(build), [column_name!("key")], [column_name!("key")])?;
+
+        // THEN: the join is accepted and records the struct's fields, in order, as its key type.
+        let plan = assert_plan(
+            join,
+            &[(&[], "values"), (&[], "values"), (&[0, 1], "semi_join")],
+        );
+        let Operator::SemiJoin(node) = &plan.nodes[2].op else {
+            panic!("expected SemiJoin");
+        };
+        let field = |name: &str, key_type| JoinKeyField {
+            name: name.to_string(),
+            key_type,
+        };
+        let dv = JoinKeyType::Struct(vec![field("offset", JoinKeyType::Integer)]);
+        let expected = JoinKeyType::Struct(vec![
+            field("path", JoinKeyType::String),
+            field("dv", dv),
+            field("metadata", JoinKeyType::Boolean),
+        ]);
+        assert_eq!(node.keys.len(), 1);
+        assert_eq!(node.keys[0].key_type(), &expected);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::boolean(DataType::BOOLEAN, JoinKeyType::Boolean)]
+    #[case::byte(DataType::BYTE, JoinKeyType::Byte)]
+    #[case::short(DataType::SHORT, JoinKeyType::Short)]
+    #[case::integer(DataType::INTEGER, JoinKeyType::Integer)]
+    #[case::long(DataType::LONG, JoinKeyType::Long)]
+    #[case::string(DataType::STRING, JoinKeyType::String)]
+    fn semi_join_records_primitive_key_type(
+        #[case] data_type: DataType,
+        #[case] expected: JoinKeyType,
+    ) -> KernelResult<()> {
+        let plan = self_join_on(data_type)?.build()?;
+        let Operator::SemiJoin(node) = &plan.nodes[2].op else {
+            panic!("expected SemiJoin");
+        };
+        assert_eq!(node.keys[0].key_type(), &expected);
+        Ok(())
+    }
+
+    #[cfg(feature = "udt-in-dev")]
+    #[test]
+    fn semi_join_rejects_user_defined_key_type() {
+        let udt = UserDefinedType::try_new(DataType::STRING, HashMap::new()).unwrap();
+        assert_result_error_with_message(
+            self_join_on(udt.into()),
+            "is not a supported join key type",
+        );
     }
 
     /// `aggregate` outputs the group keys followed by the aggregate columns.
@@ -1330,19 +1566,23 @@ mod tests {
     }
 
     /// `semi_join`/`anti_join` mirror the probe schema, record `[probe, build]` inputs in order,
-    /// and set `inverted` accordingly.
+    /// pair each probe key with its build key in order, and set `inverted` accordingly.
     #[rstest::rstest]
     fn join_mirrors_probe_and_orders_inputs(
         #[values(false, true)] inverted: bool,
     ) -> KernelResult<()> {
-        let probe = vals(id_schema());
-        let build = vals(x_schema());
+        let probe_schema = schema_ref! { nullable "id": STRING, nullable "n": LONG };
+        let probe = vals(Arc::clone(&probe_schema));
+        // Differently named keys show the output schema comes from the probe side alone.
+        let build = vals(schema_ref! { nullable "key": STRING, nullable "m": LONG });
+        let probe_keys = [column_name!("id"), column_name!("n")];
+        let build_keys = [column_name!("key"), column_name!("m")];
         let joined = if inverted {
-            probe.anti_join(build, [column_name!("id")], [column_name!("x")])?
+            probe.anti_join(build, probe_keys, build_keys)?
         } else {
-            probe.semi_join(build, [column_name!("id")], [column_name!("x")])?
+            probe.semi_join(build, probe_keys, build_keys)?
         };
-        assert_eq!(joined.schema(), &id_schema());
+        assert_eq!(joined.schema(), &probe_schema);
 
         let plan = assert_plan(
             joined,
@@ -1352,6 +1592,14 @@ mod tests {
             panic!("expected SemiJoin");
         };
         assert_eq!(node.inverted, inverted);
+        let parts = |k: &JoinKey| (k.probe().clone(), k.build().clone(), k.key_type().clone());
+        assert_eq!(
+            Vec::from_iter(node.keys.iter().map(parts)),
+            [
+                (column_name!("id"), column_name!("key"), JoinKeyType::String),
+                (column_name!("n"), column_name!("m"), JoinKeyType::Long),
+            ]
+        );
         Ok(())
     }
 
@@ -1545,9 +1793,10 @@ mod tests {
         || PlanBuilder::values(id_schema(), vec![vec!["a".into(), "b".into()]]))]
     // transforms referencing an absent column
     #[case::filter_unknown_column("`nope` not found",
-        || vals(id_schema()).filter(col!("nope").is_not_null()))]
+        || vals(id_schema()).filter(Predicate::from_expr(expr!(is_not_null(col("nope"))))))]
     #[case::relation_source_unknown_column("`nope` not found",
-        || PlanBuilder::relation_source(RelationRef::new("relation-0", id_schema())).filter(col!("nope").is_not_null()))]
+        || PlanBuilder::relation_source(RelationRef::new("relation-0", id_schema()))
+            .filter(Predicate::from_expr(expr!(is_not_null(col("nope"))))))]
     #[case::project_unknown_column("`nope` not found",
         || vals(id_schema()).project(Expression::struct_from([col!("nope")]), id_schema()))]
     #[case::project_patch_missing_field("does not exist",
@@ -1573,6 +1822,35 @@ mod tests {
         || vals(id_schema()).anti_join(vals(x_schema()), [column_name!("id")], [column_name!("nope")]))]
     #[case::join_key_arity("must match",
         || vals(id_schema()).semi_join(vals(x_schema()), [column_name!("id")], [column_name!("x"), column_name!("x")]))]
+    #[case::join_key_type_mismatch("key types must match exactly",
+        || vals(id_schema()).semi_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::anti_join_key_type_mismatch("key types must match exactly",
+        || vals(id_schema()).anti_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::join_key_integer_vs_long("key types must match exactly",
+        || vals(schema_ref! { nullable "i": INTEGER }).semi_join(vals(x_schema()), [column_name!("i")], [column_name!("x")]))]
+    #[case::join_build_key_unsupported("key `d` has type double; double is not a supported",
+        || vals(x_schema()).semi_join(vals(schema_ref! { nullable "d": DOUBLE }), [column_name!("x")], [column_name!("d")]))]
+    #[case::join_key_reordered_struct("key types must match exactly", || {
+        let probe = schema_ref! { nullable "s": { nullable "a": LONG, nullable "b": LONG } };
+        let build = schema_ref! { nullable "s": { nullable "b": LONG, nullable "a": LONG } };
+        vals(probe).semi_join(vals(build), [column_name!("s")], [column_name!("s")])
+    })]
+    #[case::join_key_float("float is not a supported join key type",
+        || self_join_on(DataType::FLOAT))]
+    #[case::join_key_double("double is not a supported join key type",
+        || self_join_on(DataType::DOUBLE))]
+    #[case::join_key_date("date is not a supported join key type", || self_join_on(DataType::DATE))]
+    #[case::join_key_array("array<string> is not a supported join key type",
+        || self_join_on(DataType::from(ArrayType::new(DataType::STRING, true))))]
+    #[case::join_key_struct_with_double("struct<f: double>; double is not a supported",
+        || self_join_on(DataType::from(schema! { nullable "f": DOUBLE })))]
+    #[case::join_key_map("map<string, string> is not a supported join key type",
+        || self_join_on(DataType::from(MapType::new(DataType::STRING, DataType::STRING, false))))]
+    #[case::join_key_variant("variant is not a supported join key type",
+        || self_join_on(DataType::unshredded_variant()))]
+    #[case::join_key_float_absent_probe("float is not a supported join key type",
+        || absent_over(schema_ref! { nullable "k": FLOAT }).semi_join(
+            vals(schema_ref! { nullable "k": FLOAT }), [column_name!("k")], [column_name!("k")]))]
     // dynamic scan file constants
     #[case::dynamic_scan_missing_source("`version`", || build_dynamic_scan_with_schemas(
         dynamic_scan_input_missing("version"),

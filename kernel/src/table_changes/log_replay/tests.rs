@@ -6,12 +6,10 @@ use itertools::Itertools;
 use rstest::rstest;
 use test_utils::LoggingTest;
 
-use super::{
-    TableChangesScanMetadata, table_changes_action_iter, table_changes_action_iter_with_mode,
-};
+use super::TableChangesScanMetadata;
 use crate::actions::{Add, Cdc, CommitInfo, Metadata, Protocol, Remove};
 use crate::engine::sync::SyncEngine;
-use crate::expressions::{BinaryPredicateOp, col, lit};
+use crate::expressions::expr;
 use crate::log_segment::LogSegment;
 use crate::path::ParsedLogPath;
 use crate::scan::PhysicalPredicate;
@@ -31,7 +29,59 @@ use crate::unit_test_utils::{
     Action, LocalMockTable, MockProtocolBuilder, MockTableConfigurationBuilder,
     assert_result_error_with_message,
 };
-use crate::{Engine, KernelError, KernelResult, KernelResultIterator, Predicate, Version};
+use crate::{
+    DeltaErrorCondition, Engine, Error, KernelError, Predicate, Result, ResultIterator, Version,
+};
+
+fn table_changes_action_iter<I>(
+    engine: Arc<dyn Engine>,
+    configuration: &TableConfiguration,
+    commits: I,
+    schema: SchemaRef,
+    predicate: Option<(crate::PredicateRef, SchemaRef)>,
+) -> Result<impl ResultIterator<TableChangesScanMetadata>>
+where
+    I: IntoIterator<Item = ParsedLogPath>,
+{
+    let commits: Vec<_> = commits.into_iter().collect();
+    let end = commits
+        .last()
+        .map_or(configuration.version(), |c| c.version);
+    super::table_changes_action_iter(
+        engine,
+        configuration,
+        commits,
+        schema,
+        predicate,
+        configuration.version()..=end,
+    )
+}
+
+fn table_changes_action_iter_with_mode<I>(
+    engine: Arc<dyn Engine>,
+    configuration: &TableConfiguration,
+    commits: I,
+    schema: SchemaRef,
+    predicate: Option<(crate::PredicateRef, SchemaRef)>,
+    mode: CdfMode,
+) -> Result<impl ResultIterator<TableChangesScanMetadata>>
+where
+    I: IntoIterator<Item = ParsedLogPath>,
+{
+    let commits: Vec<_> = commits.into_iter().collect();
+    let end = commits
+        .last()
+        .map_or(configuration.version(), |c| c.version);
+    super::table_changes_action_iter_with_mode(
+        engine,
+        configuration,
+        commits,
+        schema,
+        predicate,
+        configuration.version()..=end,
+        mode,
+    )
+}
 
 fn get_schema() -> SchemaRef {
     schema_ref! {
@@ -68,7 +118,7 @@ fn execute_row_tracking(
     engine: Arc<dyn Engine>,
     mock_table: &LocalMockTable,
     end_schema: SchemaRef,
-) -> KernelResult<Vec<TableChangesScanMetadata>> {
+) -> Result<Vec<TableChangesScanMetadata>> {
     let commits = get_segment(engine.as_ref(), mock_table.table_root(), 0, None)?.into_iter();
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = row_tracking_table_config(table_root_url, get_schema());
@@ -109,7 +159,7 @@ fn execute_table_changes(
     mock_table: &LocalMockTable,
     start_version: Version,
     end_version: Option<Version>,
-) -> KernelResult<Vec<TableChangesScanMetadata>> {
+) -> Result<Vec<TableChangesScanMetadata>> {
     let commits = get_segment(
         engine.as_ref(),
         mock_table.table_root(),
@@ -134,14 +184,20 @@ fn assert_midstream_failure(engine: Arc<dyn Engine>, mock_table: &LocalMockTable
     // Reading commits 0-1 should fail
     let res_v0_v1 = execute_table_changes(engine.clone(), mock_table, 0, Some(1));
     assert!(
-        matches!(res_v0_v1, Err(KernelError::ChangeDataFeedUnsupported(_))),
+        matches!(
+            res_v0_v1,
+            Err(Error::Kernel(KernelError::ChangeDataFeedUnsupported(_)))
+        ),
         "Reading versions 0-1 should fail"
     );
 
     // Reading just commit 1 should also fail
     let res_v1 = execute_table_changes(engine, mock_table, 1, Some(1));
     assert!(
-        matches!(res_v1, Err(KernelError::ChangeDataFeedUnsupported(_))),
+        matches!(
+            res_v1,
+            Err(Error::Kernel(KernelError::ChangeDataFeedUnsupported(_)))
+        ),
         "Reading version 1 alone should fail"
     );
 }
@@ -151,9 +207,9 @@ fn get_segment(
     path: &Path,
     start_version: Version,
     end_version: impl Into<Option<Version>>,
-) -> KernelResult<Vec<ParsedLogPath>> {
+) -> Result<Vec<ParsedLogPath>> {
     let table_root = url::Url::from_directory_path(path).unwrap();
-    let log_root = table_root.join("_delta_log/")?;
+    let log_root = table_root.join("_delta_log/").map_err(KernelError::from)?;
     let log_segment = LogSegment::for_table_changes(
         engine.storage_handler().as_ref(),
         log_root,
@@ -163,7 +219,7 @@ fn get_segment(
     Ok(log_segment.listed.ascending_commit_files)
 }
 
-fn result_to_sv(iter: impl KernelResultIterator<TableChangesScanMetadata>) -> Vec<bool> {
+fn result_to_sv(iter: impl ResultIterator<TableChangesScanMetadata>) -> Vec<bool> {
     iter.map_ok(|scan_metadata| scan_metadata.selection_vector.into_iter())
         .flatten_ok()
         .try_collect()
@@ -232,14 +288,14 @@ async fn cdf_not_enabled() {
 
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
-    let res: KernelResult<Vec<_>> =
+    let res: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
             .unwrap()
             .try_collect();
 
     assert!(matches!(
         res,
-        Err(KernelError::ChangeDataFeedUnsupported(_))
+        Err(Error::Kernel(KernelError::ChangeDataFeedUnsupported(_)))
     ));
 }
 
@@ -270,14 +326,14 @@ async fn unsupported_reader_feature() {
 
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
-    let res: KernelResult<Vec<_>> =
+    let res: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
             .unwrap()
             .try_collect();
 
     assert!(matches!(
         res,
-        Err(KernelError::ChangeDataFeedUnsupported(_))
+        Err(Error::Kernel(KernelError::ChangeDataFeedUnsupported(_)))
     ));
 }
 
@@ -347,7 +403,7 @@ async fn column_mapping_should_succeed() {
 
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
-    let res: KernelResult<Vec<_>> =
+    let res: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, cm_schema, None)
             .unwrap()
             .try_collect();
@@ -387,6 +443,7 @@ async fn cdf_disabled_midstream() {
 ])]
 #[tokio::test]
 async fn row_tracking_unavailable_midstream_fails(#[case] properties: &[(&str, &str)]) {
+    // GIVEN: row tracking is enabled at version 0, then disabled or suspended at version 1.
     let engine = Arc::new(SyncEngine::new());
     let mut mock_table = LocalMockTable::new();
 
@@ -403,11 +460,31 @@ async fn row_tracking_unavailable_midstream_fails(#[case] properties: &[(&str, &
         )])
         .await;
 
+    // WHEN: row-tracking CDF replays the metadata transition.
     let res = execute_row_tracking(engine, &mock_table, get_schema()).map(|_| ());
-    assert!(
-        matches!(&res, Err(KernelError::RowTrackingChangeFeedUnsupported(1))),
-        "expected row tracking to be unavailable at version 1, got {res:?}"
+    // THEN: the Delta error identifies version 1 and preserves its commit context and Kernel cause.
+    let Error::Delta(error) = res.unwrap_err() else {
+        panic!("expected row-tracking transition error")
+    };
+    assert_eq!(
+        error.name(),
+        "DELTA_CHANGELOG_ROW_TRACKING_DISABLED_IN_RANGE"
     );
+    assert_eq!(error.sql_state(), Some("0AKDE"));
+    assert_eq!(
+        error
+            .parameters()
+            .iter()
+            .map(|p| (p.name(), p.value()))
+            .collect::<Vec<_>>(),
+        [("version", "1")]
+    );
+    let context = std::error::Error::source(&error).unwrap();
+    assert_eq!(context.to_string(), "commit v=1");
+    assert!(matches!(
+        context.source().unwrap().downcast_ref::<KernelError>(),
+        Some(KernelError::RowTrackingChangeFeedUnsupported(1))
+    ));
 }
 
 fn nested_id_type(value_type: DataType) -> DataType {
@@ -433,6 +510,7 @@ async fn row_tracking_schema_compatibility(
     #[case] end_has_year: bool,
     #[case] expect_compatible: bool,
 ) {
+    // GIVEN: replay and read schemas differ by an added column, a removed column, or type widening.
     let schema = |id_type: DataType, has_year: bool| {
         schema_ref! {
             nullable "id": (id_type),
@@ -448,8 +526,10 @@ async fn row_tracking_schema_compatibility(
             commit_has_year,
         ))])
         .await;
+    // WHEN: row-tracking CDF replays the commit against the requested read schema.
     let res =
         execute_row_tracking(engine, &mock_table, schema(end_id_type, end_has_year)).map(|_| ());
+    // THEN: additive changes succeed, while incompatible changes use the CDF schema condition.
     if expect_compatible {
         assert!(
             res.is_ok(),
@@ -459,7 +539,8 @@ async fn row_tracking_schema_compatibility(
         assert!(
             matches!(
                 &res,
-                Err(KernelError::ChangeDataFeedIncompatibleSchema(_, _))
+                Err(Error::Delta(error)) if error.condition() ==
+                    DeltaErrorCondition::DeltaChangeDataFeedIncompatibleSchemaChange
             ),
             "expected incompatible-schema error, got {res:?}"
         );
@@ -559,7 +640,7 @@ async fn row_tracking_protocol_failure_preserves_the_underlying_error() {
 
     let result = execute_row_tracking(engine, &mock_table, get_schema()).map(|_| ());
     assert!(
-        matches!(&result, Err(KernelError::Unsupported(_))),
+        matches!(&result, Err(Error::Kernel(KernelError::Unsupported(_)))),
         "expected the protocol support error, got {result:?}"
     );
 }
@@ -567,6 +648,7 @@ async fn row_tracking_protocol_failure_preserves_the_underlying_error() {
 #[tokio::test]
 async fn incompatible_schemas_fail() {
     async fn assert_incompatible_schema(commit_schema: SchemaRef, cdf_schema: SchemaRef) {
+        // GIVEN: a CDF-enabled commit with a schema incompatible with the requested read schema.
         let engine = Arc::new(SyncEngine::new());
         let mut mock_table = LocalMockTable::new();
 
@@ -590,14 +672,43 @@ async fn incompatible_schemas_fail() {
 
         let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
         let table_config = get_default_table_config(&table_root_url);
-        let res: KernelResult<Vec<_>> =
+        let expected_read_schema = cdf_schema.to_string();
+        // WHEN: classic CDF replays that commit using the incompatible read schema.
+        let res: Result<Vec<_>> =
             table_changes_action_iter(engine, &table_config, commits, cdf_schema, None)
                 .unwrap()
                 .try_collect();
 
+        // THEN: the Delta error retains range/schema parameters and commit context above its cause.
+        let Error::Delta(error) = res.err().unwrap() else {
+            panic!("expected replay schema Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE"
+        );
+        assert_eq!(error.sql_state(), Some("0AKDC"));
+        let parameters = error.parameters();
+        assert_eq!(
+            parameters.iter().map(|p| p.name()).collect::<Vec<_>>(),
+            [
+                "start",
+                "end",
+                "readSchema",
+                "readVersion",
+                "incompatibleVersion"
+            ]
+        );
+        assert_eq!(parameters[0].value(), "0");
+        assert_eq!(parameters[1].value(), "0");
+        assert_eq!(parameters[2].value(), expected_read_schema);
+        assert_eq!(parameters[3].value(), "0");
+        assert_eq!(parameters[4].value(), "0");
+        let context = std::error::Error::source(&error).unwrap();
+        assert_eq!(context.to_string(), "commit v=0");
         assert!(matches!(
-            res,
-            Err(KernelError::ChangeDataFeedIncompatibleSchema(_, _))
+            context.source().unwrap().downcast_ref::<KernelError>(),
+            Some(KernelError::ChangeDataFeedIncompatibleSchema(_, _))
         ));
     }
 
@@ -661,7 +772,7 @@ async fn incompatible_schemas_fail() {
 async fn test_schema_evolution(
     initial_schema: SchemaRef,
     evolved_schema: SchemaRef,
-) -> KernelResult<Vec<TableChangesScanMetadata>> {
+) -> Result<Vec<TableChangesScanMetadata>> {
     let engine = Arc::new(SyncEngine::new());
     let mut mock_table = LocalMockTable::new();
 
@@ -709,9 +820,7 @@ async fn test_schema_evolution(
 // but could be supported in the future. See: https://github.com/delta-io/delta-kernel-rs/issues/523
 #[tokio::test]
 async fn demonstration_schema_evolution_failures() {
-    // Scenario 1: Adding a nullable column (safe evolution)
-    // Initial: {id: int, value: string}
-    // Evolved: {id: int, value: string, new_col: int?}
+    // GIVEN: a read schema adds a nullable column to the commit schema.
     let initial = schema_ref! {
         nullable "id": INTEGER,
         nullable "value": STRING,
@@ -721,18 +830,18 @@ async fn demonstration_schema_evolution_failures() {
         nullable "value": STRING,
         nullable "new_col": INTEGER,
     };
+    // WHEN: classic CDF reads across the added-column change.
     let res = test_schema_evolution(initial, evolved).await;
+    // THEN: the added column produces the incompatible-schema Delta condition.
     assert!(
         matches!(
             res,
-            Err(KernelError::ChangeDataFeedIncompatibleSchema(_, _))
+            Err(Error::Delta(ref error)) if error.name() == "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE"
         ),
         "Expected ChangeDataFeedIncompatibleSchema error for adding nullable column"
     );
 
-    // Scenario 2: Type widening (int -> long) - supported by type widening feature
-    // Initial: {id: int, value: string}
-    // Evolved: {id: long, value: string}
+    // GIVEN: the read schema widens the commit schema's id column from int to long.
     let initial = schema_ref! {
         nullable "id": INTEGER,
         nullable "value": STRING,
@@ -741,18 +850,18 @@ async fn demonstration_schema_evolution_failures() {
         nullable "id": LONG,
         nullable "value": STRING,
     };
+    // WHEN: classic CDF reads across the type-widening change.
     let res = test_schema_evolution(initial, evolved).await;
+    // THEN: type widening produces the incompatible-schema Delta condition.
     assert!(
         matches!(
             res,
-            Err(KernelError::ChangeDataFeedIncompatibleSchema(_, _))
+            Err(Error::Delta(ref error)) if error.name() == "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE"
         ),
         "Expected ChangeDataFeedIncompatibleSchema error for type widening"
     );
 
-    // Scenario 3: Changing nullability from non-null to nullable (safe evolution)
-    // Initial: {id: int!, value: string}
-    // Evolved: {id: int?, value: string}
+    // GIVEN: the read schema makes the commit schema's required id column nullable.
     let initial = schema_ref! {
         not_null "id": INTEGER,
         nullable "value": STRING,
@@ -761,11 +870,13 @@ async fn demonstration_schema_evolution_failures() {
         nullable "id": INTEGER,
         nullable "value": STRING,
     };
+    // WHEN: classic CDF reads across the nullability change.
     let res = test_schema_evolution(initial, evolved).await;
+    // THEN: nullability change produces the incompatible-schema Delta condition.
     assert!(
         matches!(
             res,
-            Err(KernelError::ChangeDataFeedIncompatibleSchema(_, _))
+            Err(Error::Delta(ref error)) if error.name() == "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE"
         ),
         "Expected ChangeDataFeedIncompatibleSchema error for nullability change"
     );
@@ -1009,7 +1120,7 @@ async fn data_skipping_filter() {
         .await;
 
     // Look for actions with id > 4
-    let predicate = Predicate::binary(BinaryPredicateOp::GreaterThan, col!("id"), lit(4));
+    let predicate = Predicate::from_expr(expr!(col("id") > 4));
     let logical_schema = get_schema();
     let predicate =
         match PhysicalPredicate::try_new(&predicate, &logical_schema, ColumnMappingMode::None) {
@@ -1082,7 +1193,7 @@ async fn data_skipping_filter_prunes_partition_values_but_keeps_removes() {
         .with_table_root(table_root_url)
         .build();
 
-    let predicate = Predicate::binary(BinaryPredicateOp::Equal, col!("part"), lit("x"));
+    let predicate = Predicate::from_expr(expr!(col("part") == "x"));
     let predicate =
         match PhysicalPredicate::try_new(&predicate, &logical_schema, ColumnMappingMode::None) {
             Ok(PhysicalPredicate::Some(p, s)) => Some((p, s)),
@@ -1138,7 +1249,7 @@ async fn data_skipping_filter_prunes_stats_but_keeps_removes() {
         .await;
 
     let logical_schema = get_schema();
-    let predicate = Predicate::binary(BinaryPredicateOp::GreaterThan, col!("id"), lit(4));
+    let predicate = Predicate::from_expr(expr!(col("id") > 4));
     let predicate =
         match PhysicalPredicate::try_new(&predicate, &logical_schema, ColumnMappingMode::None) {
             Ok(PhysicalPredicate::Some(p, s)) => Some((p, s)),
@@ -1188,7 +1299,7 @@ async fn failing_protocol() {
 
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
-    let res: KernelResult<Vec<_>> =
+    let res: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
             .unwrap()
             .try_collect();
@@ -1225,6 +1336,7 @@ async fn file_meta_timestamp() {
         &mut table_config,
         commit,
         &get_schema(),
+        0..=0,
         CdfMode::ChangeDataFeed,
     )
     .unwrap();
@@ -1274,7 +1386,7 @@ async fn print_table_configuration() {
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
 
-    let _scan_batches: KernelResult<Vec<_>> =
+    let _scan_batches: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
             .unwrap()
             .try_collect();
@@ -1339,7 +1451,7 @@ async fn print_table_info_post_phase1() {
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
 
-    let _scan_batches: KernelResult<Vec<_>> =
+    let _scan_batches: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
             .unwrap()
             .try_collect();
@@ -1383,7 +1495,7 @@ async fn print_table_info_post_phase1_has_cdc() {
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
 
-    let _scan_batches: KernelResult<Vec<_>> =
+    let _scan_batches: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
             .unwrap()
             .try_collect();
@@ -1438,7 +1550,7 @@ async fn print_table_info_post_phase1_has_dv() {
 
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
-    let _scan_batches: KernelResult<Vec<_>> =
+    let _scan_batches: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
             .unwrap()
             .try_collect();
@@ -1513,6 +1625,7 @@ async fn test_timestamp_with_ict_enabled() {
         &mut table_config,
         commit,
         &get_schema(),
+        0..=0,
         CdfMode::ChangeDataFeed,
     )
     .unwrap();
@@ -1564,6 +1677,7 @@ async fn test_timestamp_with_ict_disabled() {
         &mut table_config,
         commit.clone(),
         &get_schema(),
+        0..=0,
         CdfMode::ChangeDataFeed,
     )
     .unwrap();
@@ -1622,6 +1736,7 @@ async fn test_timestamp_with_commit_info_not_first() {
         &mut table_config,
         commit,
         &get_schema(),
+        0..=0,
         CdfMode::ChangeDataFeed,
     );
 
