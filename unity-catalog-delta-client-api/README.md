@@ -9,15 +9,31 @@ It has no network dependencies, so any transport can implement it. The REST impl
 [`unity-catalog-delta-rest-client`], and [`delta-kernel-unity-catalog`] depends on this crate rather
 than on a concrete client.
 
+The crates share the API contract as follows:
+
+```text
++---------------------------------+  +---------------------------------+
+| delta-kernel-unity-catalog      |  | unity-catalog-delta-rest-client |
+| UCCommitter<C>                  |  | UCDeltaTableClient              |
++---------------------------------+  +---------------------------------+
+                 | C: UpdateTableClient                 | implements
+                 v                                     v
++----------------------------------------------------------------------+
+| unity-catalog-delta-client-api                                       |
+| UpdateTableClient trait; request and response models                 |
++----------------------------------------------------------------------+
+```
+
 It provides:
 
-- `LoadTableClient`: loads table metadata and commits tracked by UC as `LoadTableResponse`.
-- `UpdateTableClient`: commits a new version to a UC-managed table.
+- `UpdateTableClient`: the trait for committing a new version to a UC-managed table, which
+  `delta-kernel-unity-catalog`'s `UCCommitter` dispatches through.
 - Serde wire models for the UC Delta Tables endpoints: `load_table`, credential vending, `/config`,
   table and staging-table creation, `update_table`, and metrics reporting.
 
-The traits are independent, so a transport can support reads, writes, or both. Connectors can hand
-table-load responses to `delta-kernel-unity-catalog` helpers to build snapshots.
+Only `update_table` (the commit RPC) sits behind a trait. Read and credential-vending flows are
+connector-driven: connectors call concrete client methods, or bring their own HTTP plumbing, then
+hand the responses to `delta-kernel-unity-catalog` helpers.
 
 [`unity-catalog-delta-rest-client`]: https://github.com/delta-io/delta-kernel-rs/tree/main/unity-catalog-delta-rest-client
 [`delta-kernel-unity-catalog`]: https://github.com/delta-io/delta-kernel-rs/tree/main/delta-kernel-unity-catalog
