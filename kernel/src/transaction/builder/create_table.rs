@@ -3063,7 +3063,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     fn build_create_table_txn(
         schema: SchemaRef,
         properties: &[(&str, &str)],
