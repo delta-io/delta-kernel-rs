@@ -184,17 +184,18 @@ class UnifiedKernelTest {
     }
 
     @Test
-    void createTableAtExistingPathPreservesTypedKernelError() throws IOException {
+    void createTableAtExistingPathPreservesDeltaErrorAndKernelSource() throws IOException {
         String tableUrl = createTwoVersionTable();
         StructType schema = new StructType(List.of(
                 new StructField("value", DataType.Primitive.LONG, true, Map.of())));
         try (Engine engine = Engine.defaultEngine(Map.of());
                 CreateTableTransactionBuilder builder = CreateTableTransactionBuilder.create(
                         engine, tableUrl, schema, "unified-kernel-test", false)) {
-            RustKernelException error = assertThrows(RustKernelException.class, builder::build);
-            assertEquals(KernelError.TableAlreadyExistsAtPath, error.kind());
-            assertEquals(54, error.etype());
-            assertEquals("Table already exists at path: " + tableUrl, error.getMessage());
+            DeltaException error = assertThrows(DeltaException.class, builder::build);
+            assertEquals("DELTA_TABLE_ALREADY_EXISTS", error.condition());
+            assertEquals("42P07", error.sqlState().orElseThrow());
+            assertEquals(Map.of("tableName", tableUrl), error.parameters());
+            assertEquals(List.of("Table already exists at path: " + tableUrl), error.sourceMessages());
             assertThrows(APIException.class, builder::build);
         }
     }
