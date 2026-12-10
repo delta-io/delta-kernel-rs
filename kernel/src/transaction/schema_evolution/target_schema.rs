@@ -23,11 +23,11 @@ use crate::table_configuration::TableConfiguration;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::V4_VALIDATOR;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, Operation, TableFeature, V2_VALIDATOR,
-    V3_VALIDATOR, assign_nested_column_mapping_ids, find_max_column_id_in_schema,
-    is_iceberg_allowed_type_change, physical_to_logical_column_name_and_type,
-    try_assign_flat_column_mapping_info, validate_column_mapping_id,
-    validate_iceberg_compat_if_needed,
+    ColumnMappingMode, FILE_SUBFIELD_ID_COUNT, IcebergCompatValidationContext, Operation,
+    TableFeature, V2_VALIDATOR, V3_VALIDATOR, assign_nested_column_mapping_ids,
+    find_max_column_id_in_schema, is_iceberg_allowed_type_change,
+    physical_to_logical_column_name_and_type, try_assign_flat_column_mapping_info,
+    validate_column_mapping_id, validate_iceberg_compat_if_needed,
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
@@ -410,47 +410,60 @@ fn validate_added_field_annotations(
     field: &StructField,
     new_ids: &mut HashSet<i64>,
 ) -> KernelResult<()> {
-    for id in [column_mapping_id(field)?]
-        .into_iter()
-        .chain(nested_ids(field)?)
-    {
-        validate_column_mapping_id(id)
-            .map_err(|e| KernelError::schema(format!("Cannot add column {column}: {e}")))?;
-        require!(
-            id > context.current_max_column_id,
-            KernelError::schema(format!(
-                "Cannot add column {column}: ID {id} must be greater than the \
-                 table's current maximum column ID {}",
-                context.current_max_column_id
-            ))
-        );
-        require!(
-            new_ids.insert(id),
-            KernelError::schema(format!(
-                "Cannot add column {column}: ID {id} is used more than once"
-            ))
-        );
-    }
     // `ColumnMappingAssigner` makes sure that the field has a physical name.
     let physical = field.physical_name(context.column_mapping_mode);
-    if context.requires_nested_ids {
-        let mut expected = Vec::new();
-        nested_id_paths(physical, field.data_type(), &mut expected);
-        let found = match field.get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds) {
-            Some(MetadataValue::Other(serde_json::Value::Object(entries))) => {
-                entries.keys().cloned().collect()
+    let mut slots = Vec::new();
+    nested_id_slots(physical, field.data_type(), &mut slots);
+    let nested = nested_id_annotation(field)?;
+    match nested {
+        Some(entries) => require!(
+            entries.keys().collect::<HashSet<_>>() == slots.iter().map(|(key, _)| key).collect(),
+            nested_id_key_error(column, &slots)
+        ),
+        None => require!(
+            !context.requires_nested_ids || slots.is_empty(),
+            nested_id_key_error(column, &slots)
+        ),
+    }
+
+    // A `file` column, or a `file` element, key, or value, also reserves the IDs of its
+    // sub-fields.
+    let mut ids = vec![(column_mapping_id(field)?, field.data_type())];
+    if let Some(entries) = nested {
+        for (key, slot_type) in &slots {
+            if let Some(id) = entries.get(key).and_then(|id| id.as_i64()) {
+                ids.push((id, *slot_type));
             }
-            _ => HashSet::new(),
+        }
+    }
+    for (id, data_type) in ids {
+        let reserved = match data_type {
+            DataType::File(_) => FILE_SUBFIELD_ID_COUNT,
+            _ => 0,
         };
-        require!(
-            found == expected.iter().cloned().collect::<HashSet<_>>(),
-            KernelError::schema(format!(
-                "Cannot add column {column}: the table requires `{}` with the keys \
-                 [{}]",
-                ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
-                expected.join(", ")
-            ))
-        );
+        for id in (0..=reserved).map(|offset| id.saturating_add(offset)) {
+            require!(
+                validate_column_mapping_id(id).is_ok(),
+                KernelError::schema(format!(
+                    "Cannot add column {column}: ID {id} is not a 32-bit \
+                     non-negative integer"
+                ))
+            );
+            require!(
+                id > context.current_max_column_id,
+                KernelError::schema(format!(
+                    "Cannot add column {column}: ID {id} must be greater than the \
+                     table's current maximum column ID {}",
+                    context.current_max_column_id
+                ))
+            );
+            require!(
+                new_ids.insert(id),
+                KernelError::schema(format!(
+                    "Cannot add column {column}: ID {id} is used more than once"
+                ))
+            );
+        }
     }
     require!(
         !context.current_physical_names.contains(physical),
@@ -875,36 +888,42 @@ fn requires_nested_ids(table_config: &TableConfiguration) -> bool {
     .any(|feature| table_config.is_feature_enabled(feature))
 }
 
-/// Adds the nested-ID key of each array element, map key, and map value in `data_type` to `out`,
-/// down to the next struct. `prefix` is the physical name of the field.
-fn nested_id_paths(prefix: &str, data_type: &DataType, out: &mut Vec<String>) {
-    match data_type {
-        DataType::Array(array) => {
-            let path = format!("{prefix}.element");
-            nested_id_paths(&path, array.element_type(), out);
-            out.push(path);
-        }
-        DataType::Map(map) => {
-            for (slot, slot_type) in [("key", map.key_type()), ("value", map.value_type())] {
-                let path = format!("{prefix}.{slot}");
-                nested_id_paths(&path, slot_type, out);
-                out.push(path);
-            }
-        }
-        _ => {}
+/// Adds the nested-ID key and the type of each array element, map key, and map value in
+/// `data_type` to `out`, down to the next struct. `prefix` is the physical name of the field.
+fn nested_id_slots<'t>(
+    prefix: &str,
+    data_type: &'t DataType,
+    out: &mut Vec<(String, &'t DataType)>,
+) {
+    let slots = match data_type {
+        DataType::Array(array) => vec![("element", array.element_type())],
+        DataType::Map(map) => vec![("key", map.key_type()), ("value", map.value_type())],
+        _ => return,
+    };
+    for (slot, slot_type) in slots {
+        let key = format!("{prefix}.{slot}");
+        nested_id_slots(&key, slot_type, out);
+        out.push((key, slot_type));
     }
 }
 
-/// Returns the IDs in `delta.columnMapping.nested.ids` on `field`.
-fn nested_ids(field: &StructField) -> KernelResult<Vec<i64>> {
-    nested_id_entries(field, &ColumnMetadataKey::ColumnMappingNestedIds)
+fn nested_id_key_error(column: &str, slots: &[(String, &DataType)]) -> KernelError {
+    let keys: Vec<_> = slots.iter().map(|(key, _)| key.as_str()).collect();
+    KernelError::schema(format!(
+        "Cannot add column {column}: `{}` must have exactly the keys [{}]",
+        ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
+        keys.join(", ")
+    ))
 }
 
-/// Returns the IDs in the nested-ID annotation `key` of `field`. Returns no IDs if `field` does
-/// not have the annotation.
-fn nested_id_entries(field: &StructField, key: &ColumnMetadataKey) -> KernelResult<Vec<i64>> {
-    let Some(value) = field.get_config_value(key) else {
-        return Ok(Vec::new());
+/// Returns the `delta.columnMapping.nested.ids` annotation of `field`, if it has one. Rejects an
+/// annotation that is not an object of integer IDs.
+fn nested_id_annotation(
+    field: &StructField,
+) -> KernelResult<Option<&serde_json::Map<String, serde_json::Value>>> {
+    let key = ColumnMetadataKey::ColumnMappingNestedIds;
+    let Some(value) = field.get_config_value(&key) else {
+        return Ok(None);
     };
     let invalid = || {
         KernelError::schema(format!(
@@ -916,10 +935,8 @@ fn nested_id_entries(field: &StructField, key: &ColumnMetadataKey) -> KernelResu
     let MetadataValue::Other(serde_json::Value::Object(entries)) = value else {
         return Err(invalid());
     };
-    entries
-        .values()
-        .map(|id| id.as_i64().ok_or_else(invalid))
-        .collect()
+    require!(entries.values().all(|id| id.as_i64().is_some()), invalid());
+    Ok(Some(entries))
 }
 
 /// Calls `f` for each struct field in `schema`, at all levels. Stops at the first error.
@@ -1102,10 +1119,13 @@ mod tests {
             .add_metadata([(ColumnMetadataKey::ColumnMappingNestedIds.as_ref(), value)]);
 
         // WHEN Kernel reads the nested IDs
-        let result = nested_ids(&field);
+        let result = nested_id_annotation(&field);
 
         // THEN Kernel rejects the annotation
-        assert!(matches!(result, Err(KernelError::Schema(m)) if m.contains("invalid")));
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains("invalid"))
+        );
     }
 
     #[rstest]

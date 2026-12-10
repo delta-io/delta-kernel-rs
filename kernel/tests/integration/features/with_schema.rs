@@ -506,6 +506,41 @@ async fn with_schema_renames_a_collated_column(
     Ok(())
 }
 
+#[tokio::test]
+async fn with_schema_rejects_file_element_whose_reserved_ids_exceed_32_bits() -> Result<()> {
+    // GIVEN: a table with a file column
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("id", DataType::INTEGER),
+        StructField::nullable("f", DataType::file_type()),
+    ])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+
+    // WHEN: an added `array<file>` column gives its element the largest 32-bit ID, so the
+    // reserved sub-field IDs of the element go past the limit
+    let id = max_column_id(&v0) + 1;
+    let field = new_field(
+        "files",
+        ArrayType::new(DataType::file_type(), true),
+        true,
+        id,
+    )
+    .add_metadata([(
+        ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
+        MetadataValue::Other(json!({ format!("col-new-{id}.element"): i32::MAX })),
+    )]);
+    let target = with_field_appended(&v0.schema(), field);
+
+    // THEN: the target is rejected
+    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), "32-bit");
+    Ok(())
+}
+
 #[rstest]
 #[case::file(DataType::file_type())]
 #[case::variant(DataType::unshredded_variant())]
@@ -910,15 +945,28 @@ async fn with_schema_adds_file_columns_without_annotations() -> Result<()> {
     Ok(())
 }
 
+#[rstest]
 #[tokio::test]
-async fn with_schema_keeps_supplied_nested_ids_on_added_array_column() -> Result<()> {
+async fn with_schema_keeps_supplied_nested_ids_on_added_array_column(
+    #[values(
+        None,
+        Some("delta.enableIcebergCompatV2"),
+        Some("delta.enableIcebergCompatV3")
+    )]
+    feature_property: Option<&str>,
+) -> Result<()> {
+    // GIVEN: a table, with or without Iceberg compatibility
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+    let properties: Vec<_> = feature_property.map(|p| (p, "true")).into_iter().collect();
+    let v0 = cm_table(&table_path, engine.as_ref(), "id", &properties)?;
     let old_max = max_column_id(&v0);
+
+    // WHEN: an array column with its own ID and nested ID is added
     let field = array_field_with_nested_id(old_max + 1, old_max + 2);
     let target = with_field_appended(&v0.schema(), field.clone());
-
     let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: Kernel keeps the supplied IDs, and `maxColumnId` covers them
     assert_eq!(v1.schema().field("arr"), Some(&field));
     assert_eq!(max_column_id(&v1), old_max + 2);
     Ok(())
@@ -1075,7 +1123,7 @@ async fn with_schema_rejects_missing_or_wrong_nested_ids_on_iceberg_compat_table
     // THEN: the target is rejected
     assert_result_error_with_message(
         build_alter(&v0, target, engine.as_ref()),
-        "with the keys [col-new-",
+        "must have exactly the keys [col-new-",
     );
     Ok(())
 }
@@ -1283,6 +1331,12 @@ fn add_legacy_nested_ids(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(schema, field)
 }
 
+fn add_two_fields_sharing_a_nested_id(schema: &StructType, max_id: i64) -> StructType {
+    let first = array_field_with_nested_id(max_id + 1, max_id + 3);
+    let second = array_field_with_nested_id(max_id + 2, max_id + 3).with_name("arr2");
+    with_field_appended(&with_field_appended(schema, first), second)
+}
+
 fn add_nested_id_equal_to_field_id(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(schema, array_field_with_nested_id(max_id + 1, max_id + 1))
 }
@@ -1392,6 +1446,10 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 )]
 #[case::add_nested_id_not_above_max(add_nested_id_not_above_max, "must be greater than")]
 #[case::add_nested_id_equal_to_field_id(add_nested_id_equal_to_field_id, "used more than once")]
+#[case::add_two_fields_sharing_a_nested_id(
+    add_two_fields_sharing_a_nested_id,
+    "used more than once"
+)]
 #[case::add_nested_id_above_32_bits(add_nested_id_above_32_bits, "32-bit")]
 #[case::add_legacy_nested_ids(add_legacy_nested_ids, "parquet.field.nested.ids")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
