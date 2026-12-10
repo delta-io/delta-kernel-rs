@@ -160,7 +160,7 @@ impl ReadContext {
     }
 
     /// The `content_stats` to read from the manifests, or `None` to read none.
-    fn content_stats(&self) -> Option<StructType> {
+    pub(super) fn content_stats(&self) -> Option<StructType> {
         self.stats.as_ref()?.content_stats.clone()
     }
 }
@@ -434,17 +434,17 @@ impl ManifestReadSchema {
 
 /// Expressions for the `Add` row-tracking fields whose source differs between root and leaf
 /// manifests (a leaf entry inherits them from its parent).
-struct AddFieldSources {
+pub(super) struct AddFieldSources {
     /// Expression producing `Add.baseRowId`.
-    base_row_id: Expression,
+    pub(super) base_row_id: Expression,
     /// Expression producing `Add.defaultRowCommitVersion`.
-    default_row_commit_version: Expression,
+    pub(super) default_row_commit_version: Expression,
 }
 
 impl AddFieldSources {
     /// Root-manifest sources: read `tracking.firstRowId` / `tracking.sequenceNumber` straight off
     /// the entry (a root entry carries both).
-    fn root() -> Self {
+    pub(super) fn root() -> Self {
         Self {
             base_row_id: Expression::column([TRACKING, FIRST_ROW_ID]),
             default_row_commit_version: Expression::column([TRACKING, SEQUENCE_NUMBER]),
@@ -466,7 +466,7 @@ static FIRST_ROW_ID_HELPER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 
 /// Column appended to an entry batch holding each selected entry's `location` encoded into the
 /// RFC 2396 form `Add.path` uses, or null when encoding leaves it unchanged.
-const ENCODED_PATH_HELPER: &str = "_encodedPath";
+pub(super) const ENCODED_PATH_HELPER: &str = "_encodedPath";
 
 /// Helper columns [`EntryConverter::convert`] appends to every entry batch: the
 /// [`ADD_DV_HELPER_SCHEMA`] columns followed by [`ENCODED_PATH_HELPER`].
@@ -921,7 +921,7 @@ fn validate_and_assign_first_row_ids(
 ///
 /// `ctx` supplies the fields the AMT entry cannot; `sources` supplies the row-tracking fields
 /// whose derivation differs between root and leaf entries.
-fn build_entry_to_add_expression(
+pub(super) fn build_entry_to_add_expression(
     ctx: &ReadContext,
     sources: &AddFieldSources,
 ) -> KernelResult<Expression> {
@@ -1828,11 +1828,25 @@ mod tests {
 
     /// Reads `checkpoint`'s content tree, returning each batch's selected `Add` rows.
     fn read_tree(engine: &dyn Engine, checkpoint: &CheckpointAction) -> Result<Vec<RecordBatch>> {
-        Ok(
-            read_add_actions_from_amt(engine, checkpoint, &read_ctx(), None)?
-                .map(|batch| filtered_to_batch(batch?).try_into_record_batch())
-                .collect::<KernelResult<_>>()?,
-        )
+        let batches = read_add_actions_from_amt(engine, checkpoint, &read_ctx(), None)?
+            .map(|batch| filtered_to_batch(batch?).try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        #[cfg(feature = "declarative-plans")]
+        if let (Some(executor), Some(first)) = (engine.plan_executor(), batches.first()) {
+            let plan = super::super::plan::metadata_plan(checkpoint, &read_ctx())?.build()?;
+            let planned = executor
+                .execute_op(crate::plans::Operation::QueryPlan(plan))?
+                .into_data()?
+                .map(|batch| batch?.try_into_record_batch())
+                .collect::<KernelResult<Vec<_>>>()?;
+            assert_eq!(
+                crate::arrow::compute::concat_batches(&first.schema(), &batches)
+                    .map_err(KernelError::from)?,
+                crate::arrow::compute::concat_batches(&first.schema(), &planned)
+                    .map_err(KernelError::from)?
+            );
+        }
+        Ok(batches)
     }
 
     /// The expected `Add` batch for `rows` of `(path, size, baseRowId, defaultRowCommitVersion)`.

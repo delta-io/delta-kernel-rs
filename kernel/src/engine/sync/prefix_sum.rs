@@ -14,28 +14,64 @@ pub(super) fn eval_prefix_sum(
     input: &[RecordBatch],
 ) -> KernelResult<Vec<RecordBatch>> {
     let output_schema = Arc::new(ArrowSchema::try_from_kernel(&prefix_sum.schema)?);
-    let mut running_total = 0i64;
-    let mut output = Vec::with_capacity(input.len());
-    for batch in input {
-        let values = super::extract_long_column(batch, &prefix_sum.input)?;
-
-        let mut offsets = Vec::with_capacity(batch.num_rows());
-        for row_idx in 0..batch.num_rows() {
-            if values.is_valid(row_idx) {
-                offsets.push(Some(running_total));
-                running_total =
-                    i64::checked_add(running_total, values.value(row_idx)).ok_or_else(|| {
-                        KernelError::generic("SyncPlanExecutor PrefixSum overflowed i64")
-                    })?;
-            } else {
-                offsets.push(None);
-            }
-        }
-        let mut columns = batch.columns().to_vec();
-        columns.push(Arc::new(Int64Array::from(offsets)));
-        output.push(RecordBatch::try_new(output_schema.clone(), columns)?);
+    if !prefix_sum.partition_by.is_empty() && prefix_sum.order_by.is_none() {
+        return Err(KernelError::generic(
+            "PrefixSum partition keys require order_by",
+        ));
     }
-    Ok(output)
+    let values = input
+        .iter()
+        .map(|batch| super::extract_long_column(batch, &prefix_sum.input))
+        .collect::<KernelResult<Vec<_>>>()?;
+    let mut offsets: Vec<Vec<Option<i64>>> = input
+        .iter()
+        .map(|batch| vec![None; batch.num_rows()])
+        .collect();
+    let mut positions = Vec::new();
+    if let Some(order_by) = &prefix_sum.order_by {
+        for (batch_idx, batch) in input.iter().enumerate() {
+            let keys = super::plan::encode_keys_as_rows(batch, &prefix_sum.partition_by)?;
+            let order = super::extract_long_column(batch, order_by)?;
+            if order.null_count() != 0 {
+                return Err(KernelError::generic("PrefixSum order key must not be null"));
+            }
+            positions.extend(
+                keys.into_iter()
+                    .enumerate()
+                    .map(|(row, key)| (Some(key), order.value(row), batch_idx, row)),
+            );
+        }
+        positions.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    } else {
+        positions.extend(
+            input.iter().enumerate().flat_map(|(batch, data)| {
+                (0..data.num_rows()).map(move |row| (None, 0, batch, row))
+            }),
+        );
+    }
+    let mut previous_key = None;
+    let mut total = 0i64;
+    for (key, _, batch, row) in positions {
+        if key != previous_key {
+            total = 0;
+            previous_key = key;
+        }
+        if values[batch].is_valid(row) {
+            offsets[batch][row] = Some(total);
+            total = total
+                .checked_add(values[batch].value(row))
+                .ok_or_else(|| KernelError::generic("SyncPlanExecutor PrefixSum overflowed i64"))?;
+        }
+    }
+    input
+        .iter()
+        .zip(offsets)
+        .map(|(batch, offsets)| {
+            let mut columns = batch.columns().to_vec();
+            columns.push(Arc::new(Int64Array::from(offsets)));
+            Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -236,6 +272,67 @@ mod tests {
                 Some(20),
             ]
         );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn ordered_prefix_partitions_shuffled_rows(
+        #[values(1, 2, 5)] batch_size: usize,
+        #[values(false, true)] null_key: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: interleaved LONG groups, shuffled row positions, and a NULL contribution.
+        let schema = schema_ref! {
+            nullable "group": LONG,
+            not_null "rowId": LONG,
+            nullable "numRecords": LONG,
+        };
+        let input = RecordBatch::try_new(
+            Arc::new(ArrowSchema::try_from_kernel(schema.as_ref())?),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    if null_key { None } else { Some(2) },
+                    Some(1),
+                    if null_key { None } else { Some(2) },
+                    Some(1),
+                ])),
+                Arc::new(Int64Array::from(vec![2, 1, 0, 0, 1])),
+                Arc::new(Int64Array::from(vec![
+                    Some(3),
+                    Some(2),
+                    Some(10),
+                    Some(7),
+                    None,
+                ])),
+            ],
+        )?;
+        let prefix = PrefixSum::try_new_ordered(
+            &schema,
+            column_name!("numRecords"),
+            "offset",
+            vec![column_name!("group")],
+            column_name!("rowId"),
+        )?;
+        let batches: Vec<_> = (0..5)
+            .step_by(batch_size)
+            .map(|start| input.slice(start, batch_size.min(5 - start)))
+            .collect();
+        // WHEN: computing the same partitioned prefix with different batch boundaries.
+        let output = eval_prefix_sum(&prefix, &batches)?;
+        // THEN: offsets follow rowId within the logical group, irrespective of input order.
+        let offsets: Vec<_> = output
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(offsets, vec![Some(10), Some(7), Some(0), Some(0), None]);
         Ok(())
     }
 

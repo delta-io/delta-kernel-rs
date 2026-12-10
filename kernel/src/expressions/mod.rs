@@ -147,6 +147,9 @@ pub enum BinaryPredicateOp {
     /// Map keys must have a non-nested type. Keys compare with the same equality as
     /// [`Equal`](Self::Equal). A non-map left operand or a key of a different type is an error.
     MapHasKey,
+    /// A STRING matches a literal regular expression (search semantics, SQL NULL propagation).
+    /// Uses the common Rust/Java regex subset; invalid patterns and non-STRING inputs are errors.
+    RegexMatch,
 }
 
 /// A unary expression operator.
@@ -208,6 +211,10 @@ pub enum UnaryExpressionOp {
     /// `MAP_LEN(map)`: the number of entries in a map, as an INTEGER. A NULL map yields NULL. An
     /// empty map yields `0`. A non-map input is an error.
     MapLen,
+    /// Number of elements in an ARRAY, as INTEGER. NULL input yields NULL.
+    ArrayLen,
+    /// Lowercase ASCII A-Z in a STRING. NULL yields NULL; other characters are unchanged.
+    AsciiLower,
 }
 
 impl UnaryExpressionOp {
@@ -738,7 +745,7 @@ impl BinaryPredicateOp {
     pub(crate) fn is_null_intolerant(&self) -> bool {
         use BinaryPredicateOp::*;
         match self {
-            LessThan | GreaterThan | Equal | MapHasKey => true,
+            LessThan | GreaterThan | Equal | MapHasKey | RegexMatch => true,
             Distinct | In => false, // tolerates NULL input
         }
     }
@@ -1405,6 +1412,8 @@ impl Display for UnaryExpressionOp {
             ToJson { .. } => write!(f, "TO_JSON"),
             UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
             MapLen => write!(f, "MAP_LEN"),
+            ArrayLen => write!(f, "ARRAY_LEN"),
+            AsciiLower => write!(f, "ASCII_LOWER"),
         }
     }
 }
@@ -1444,6 +1453,7 @@ impl Display for BinaryPredicateOp {
             Distinct => write!(f, "DISTINCT"),
             In => write!(f, "IN"),
             MapHasKey => write!(f, "MAP_HAS_KEY"),
+            RegexMatch => write!(f, "REGEX_MATCH"),
         }
     }
 }

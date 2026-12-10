@@ -32,6 +32,7 @@ enum BinaryPredicateOp {
   BINARY_PREDICATE_OP_DISTINCT = 4;
   BINARY_PREDICATE_OP_IN = 5;
   BINARY_PREDICATE_OP_MAP_HAS_KEY = 6;
+  BINARY_PREDICATE_OP_REGEX_MATCH = 7;
 }
 
 enum UnaryExpressionOp {
@@ -39,6 +40,10 @@ enum UnaryExpressionOp {
   UNARY_EXPRESSION_OP_TO_JSON = 1;
   UNARY_EXPRESSION_OP_URI_ENCODE_FILE_LOCATION = 2;
   UNARY_EXPRESSION_OP_MAP_LEN = 3;
+  UNARY_EXPRESSION_OP_ARRAY_LEN = 4;
+  reserved 5;
+  reserved "UNARY_EXPRESSION_OP_AMT_PATH";
+  UNARY_EXPRESSION_OP_ASCII_LOWER = 6;
 }
 
 enum BinaryExpressionOp {
@@ -132,6 +137,13 @@ message UnaryExpression {
   Expression expr = 2;
   // TO_JSON only: encode timestamps with all six microsecond digits instead of three.
   bool to_json_full_precision_timestamps = 3;
+}
+
+// Safe casts yield NULL on an unrepresentable value; strict casts fail evaluation.
+message CastExpression {
+  Expression expr = 1;
+  delta.kernel.schema.DataType target = 2;
+  bool strict = 3;
 }
 
 message BinaryExpression {
@@ -260,5 +272,6 @@ message Expression {
     ParseJsonExpression parse_json = 11;
     MapToStructExpression map_to_struct = 12;
     string unknown = 13;
+    CastExpression cast = 14;
   }
 }

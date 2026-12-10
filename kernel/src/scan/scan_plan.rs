@@ -102,6 +102,10 @@ impl Scan {
 
         let base_version = base.version();
         let checkpoint = match base {
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            MetadataReplayBase::Amt(checkpoint) => {
+                planner.amt_actions(&checkpoint, self.snapshot.table_root())
+            }
             MetadataReplayBase::Crc { version, files } => planner.crc_adds(version, files),
             MetadataReplayBase::Checkpoint { info, .. } => {
                 planner.checkpoint_info = info;

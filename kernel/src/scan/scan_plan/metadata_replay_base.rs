@@ -1,3 +1,5 @@
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::utils::require;
 use std::sync::Arc;
 
 use crate::actions::Add;
@@ -7,6 +9,9 @@ use crate::{Engine, KernelResult, Snapshot, Version};
 
 /// Reconciled table state from which metadata replay starts.
 pub(in crate::scan) enum MetadataReplayBase {
+    /// Content tree from the latest supported AMT checkpoint action.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    Amt(std::sync::Arc<crate::actions::CheckpointAction>),
     /// Complete live file state from a CRC at least as new as the checkpoint.
     Crc { version: Version, files: Vec<Add> },
     /// Checkpoint replay base, or an empty base when no checkpoint exists.
@@ -24,6 +29,20 @@ impl MetadataReplayBase {
         engine: &dyn Engine,
         report: &mut ScanPlanReport,
     ) -> KernelResult<Self> {
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(checkpoint) = snapshot.latest_checkpoint_action(engine)? {
+            let version = checkpoint.version() as Version;
+            require!(
+                snapshot
+                    .log_segment()
+                    .checkpoint_version
+                    .is_none_or(|v| v < version),
+                crate::KernelError::unsupported("AMT standalone checkpoint files")
+            );
+            report.metadata_planning.replay_base = Some(ReplayBase::Checkpoint);
+            report.metadata_planning.base_version = Some(version);
+            return Ok(Self::Amt(checkpoint));
+        }
         let checkpoint_version = snapshot.log_segment().checkpoint_version;
         // Keep replay eligibility independent of SnapshotCrc's validation.
         if let Some((version, files)) = snapshot
@@ -63,6 +82,8 @@ impl MetadataReplayBase {
     /// Starting state selected for metadata replay.
     pub(in crate::scan) fn kind(&self) -> ReplayBase {
         match self {
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            Self::Amt(_) => ReplayBase::Checkpoint,
             Self::Crc { .. } => ReplayBase::Crc,
             Self::Checkpoint {
                 version: Some(_), ..
@@ -74,6 +95,8 @@ impl MetadataReplayBase {
     /// Exclusive lower bound for commit replay; `None` replays all available commits.
     pub(in crate::scan) fn version(&self) -> Option<Version> {
         match self {
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            Self::Amt(checkpoint) => Some(checkpoint.version() as Version),
             Self::Crc { version, .. } => Some(*version),
             Self::Checkpoint { version, .. } => *version,
         }

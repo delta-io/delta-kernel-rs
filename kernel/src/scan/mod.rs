@@ -1591,8 +1591,6 @@ impl Scan {
                  use scan_metadata instead"
             )
         );
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        self.require_no_checkpoint_action(engine, "declarative_metadata_scan_plan")?;
 
         // A statically-unsatisfiable predicate (e.g. `x > 10 AND FALSE`) skips the whole table.
         if self.state_info.physical_predicate == PhysicalPredicate::StaticSkipAll {

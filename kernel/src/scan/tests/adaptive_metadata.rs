@@ -111,6 +111,48 @@ fn scan_reads_latest_tree_then_later_commits(#[case] version: Version, #[case] e
     );
 }
 
+#[cfg(feature = "declarative-plans")]
+#[rstest]
+#[case(2, &["a.parquet", "b.parquet"])]
+#[case(3, &["b.parquet", "g.parquet"])]
+#[case(4, &["b.parquet", "g.parquet", "h.parquet"])]
+fn declarative_amt_scan_reconciles_later_commits(
+    #[case] version: Version,
+    #[case] expected: &[&str],
+) -> Result<()> {
+    // GIVEN: a manifest checkpoint with later adds/removes and an older stale file.
+    let engine = two_checkpoint_table();
+    let scan = snapshot_at(&engine, version).scan_builder().build()?;
+    // WHEN: execute the public metadata plan through the reference executor.
+    let plan = scan.declarative_metadata_scan_plan(&engine)?.unwrap();
+    let batches = engine
+        .plan_executor()
+        .unwrap()
+        .execute_op(crate::plans::Operation::QueryPlan(plan))?
+        .into_data()?;
+    let mut paths = Vec::new();
+    for batch in batches {
+        let batch = batch?.try_into_record_batch()?;
+        paths.extend(
+            batch
+                .column_by_name("add")
+                .unwrap()
+                .as_struct()
+                .column_by_name("path")
+                .unwrap()
+                .as_string::<i32>()
+                .iter()
+                .flatten()
+                .map(str::to_owned),
+        );
+    }
+    // THEN: the same live file set as the existing imperative scan.
+    paths.sort();
+    assert_eq!(paths, strings(expected));
+    assert_eq!(paths, scan_paths(&engine, snapshot_at(&engine, version)));
+    Ok(())
+}
+
 #[test]
 fn scan_reads_leaf_manifests() {
     let (engine, _) = setup_adaptive_metadata_table();
@@ -167,13 +209,7 @@ type EntryPoint = fn(&Scan, Arc<dyn Engine>) -> KernelResult<()>;
     "parallel_scan_metadata",
     (|scan, engine| scan.parallel_scan_metadata(engine).map(|_| ())) as EntryPoint
 )]
-#[cfg_attr(
-    feature = "declarative-plans",
-    case::declarative(
-        "declarative_metadata_scan_plan",
-        (|scan, engine| scan.declarative_metadata_scan_plan(engine.as_ref()).map(|_| ())) as EntryPoint
-    )
-)]
+
 fn scan_entry_point_without_checkpoint_action_support_is_unsupported(
     #[case] name: &str,
     #[case] entry_point: EntryPoint,

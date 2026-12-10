@@ -12,7 +12,7 @@ use super::{
     expressions as proto_expr, operation as proto_op, plan as proto_plan, schema as proto_schema,
 };
 use crate::expressions::{
-    ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp,
+    ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CastMode,
     ColumnName, DecimalData, Expression, ExpressionFieldPatch, ExpressionStructPatch,
     JunctionPredicate, JunctionPredicateOp, MapData, MapToStructExpression, MapToStructOptions,
     OpaqueExpression, OpaquePredicate, ParseJsonExpression, Predicate, Scalar, StructData,
@@ -154,6 +154,10 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::RelationSource(n) => Op::RelationSource(n.into()),
             Operator::Project(n) => Op::Project(n.into()),
             Operator::Filter(n) => Op::Filter(n.into()),
+            Operator::Validate(n) => Op::Validate(proto_plan::ValidateNode {
+                predicate: Some(n.predicate.as_ref().into()),
+                message: n.message.clone(),
+            }),
             Operator::DynamicScan(n) => Op::DynamicScan(n.into()),
             Operator::Aggregate(n) => Op::Aggregate(n.into()),
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
@@ -279,6 +283,11 @@ impl From<&DynamicScan> for proto_plan::DynamicScanNode {
             file_size_column: Some((&node.file_size_column).into()),
             last_modified_column: Some((&node.last_modified_column).into()),
             dv_column: node.dv_column.as_ref().map(Into::into),
+            dv_format: match node.dv_format {
+                crate::plans::ir::nodes::DeletionVectorFormat::Delta => 0,
+                crate::plans::ir::nodes::DeletionVectorFormat::MumblingInline => 1,
+            },
+            dv_marker: node.dv_marker.clone(),
         }
     }
 }
@@ -385,6 +394,8 @@ impl From<&PrefixSum> for proto_plan::PrefixSumNode {
             input: Some((&node.input).into()),
             output: node.output.clone(),
             schema: Some(node.schema.as_ref().into()),
+            order_by: node.order_by.as_ref().map(Into::into),
+            partition_by: node.partition_by.iter().map(Into::into).collect(),
         }
     }
 }
@@ -438,8 +449,11 @@ impl From<&Expression> for proto_expr::Expression {
                     else_expr: Some(Box::new(case_when.else_expr.as_ref().into())),
                 }))
             }
-            // No proto cast node yet; serialize as an opaque unknown.
-            Expression::Cast(cast) => Kind::Unknown(cast.unknown_name()),
+            Expression::Cast(cast) => Kind::Cast(Box::new(proto_expr::CastExpression {
+                expr: Some(Box::new(cast.expr.as_ref().into())),
+                target: Some((&cast.target).into()),
+                strict: cast.options.mode() == CastMode::Strict,
+            })),
         };
         proto_expr::Expression { kind: Some(kind) }
     }
@@ -479,7 +493,9 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                     full_precision_timestamps,
                 } => full_precision_timestamps,
                 UnaryExpressionOp::UriEncodeFileLocation => false,
-                UnaryExpressionOp::MapLen => false,
+                UnaryExpressionOp::MapLen
+                | UnaryExpressionOp::ArrayLen
+                | UnaryExpressionOp::AsciiLower => false,
             },
         }
     }
@@ -612,6 +628,8 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
                 proto_expr::UnaryExpressionOp::UriEncodeFileLocation
             }
             UnaryExpressionOp::MapLen => proto_expr::UnaryExpressionOp::MapLen,
+            UnaryExpressionOp::ArrayLen => proto_expr::UnaryExpressionOp::ArrayLen,
+            UnaryExpressionOp::AsciiLower => proto_expr::UnaryExpressionOp::AsciiLower,
         }
     }
 }
@@ -654,6 +672,7 @@ impl From<BinaryPredicateOp> for proto_expr::BinaryPredicateOp {
             BinaryPredicateOp::Distinct => proto_expr::BinaryPredicateOp::Distinct,
             BinaryPredicateOp::In => proto_expr::BinaryPredicateOp::In,
             BinaryPredicateOp::MapHasKey => proto_expr::BinaryPredicateOp::MapHasKey,
+            BinaryPredicateOp::RegexMatch => proto_expr::BinaryPredicateOp::RegexMatch,
         }
     }
 }
@@ -1510,6 +1529,8 @@ mod tests {
             file_size_column: column_name!("size"),
             last_modified_column: column_name!("filemod"),
             dv_column: Some(column_name!("dv")),
+            dv_format: Default::default(),
+            dv_marker: None,
         }),
         "dynamic_scan"
     )]
@@ -1528,6 +1549,8 @@ mod tests {
     #[case(
         Operator::PrefixSum(PrefixSum {
             input: ColumnName::new(["n"]),
+            order_by: None,
+            partition_by: vec![],
             output: "offset".to_string(),
             schema: sample_schema(),
         }),
@@ -1550,6 +1573,7 @@ mod tests {
             Op::RelationSource(_) => "relation_source",
             Op::Project(_) => "project",
             Op::Filter(_) => "filter",
+            Op::Validate(_) => "validate",
             Op::DynamicScan(_) => "dynamic_scan",
             Op::Aggregate(_) => "aggregate",
             Op::SemiJoin(_) => "semi_join",
@@ -1819,12 +1843,16 @@ mod tests {
     fn from_prefix_sum() {
         let node = PrefixSum {
             input: ColumnName::new(["n"]),
+            order_by: Some(column_name!("rowId")),
+            partition_by: vec![column_name!("manifest")],
             output: "offset".to_string(),
             schema: sample_schema(),
         };
         let proto = proto_plan::PrefixSumNode::from(&node);
         assert_eq!(proto.input.expect("input").path, ["n"]);
         assert_eq!(proto.output, "offset");
+        assert_eq!(proto.order_by.unwrap().path, ["rowId"]);
+        assert_eq!(proto.partition_by[0].path, ["manifest"]);
         assert!(proto.schema.is_some());
     }
 
@@ -1987,24 +2015,27 @@ mod tests {
             Kind::ParseJson(_) => "parse_json",
             Kind::MapToStruct(_) => "map_to_struct",
             Kind::Unknown(_) => "unknown",
+            Kind::Cast(_) => "cast",
         };
         assert_eq!(kind, expected);
     }
 
     #[rstest]
-    #[case::safe(Expression::cast(col!("n"), DataType::INTEGER), "cast_to_integer")]
-    #[case::strict(
-        Expression::cast_strict(col!("n"), DataType::INTEGER),
-        "strict_cast_to_integer"
-    )]
-    fn from_cast_expression_keeps_mode_in_unknown_name(
+    #[case::safe(Expression::cast(col!("n"), DataType::INTEGER), false)]
+    #[case::strict(Expression::cast_strict(col!("n"), DataType::INTEGER), true)]
+    fn from_cast_expression_preserves_operand_target_and_mode(
         #[case] expr: Expression,
-        #[case] expected: &str,
+        #[case] strict: bool,
     ) {
+        let Some(ExprKind::Cast(cast)) = proto_expr::Expression::from(&expr).kind else {
+            panic!("cast lost during protobuf conversion");
+        };
         assert_eq!(
-            proto_expr::Expression::from(&expr).kind,
-            Some(ExprKind::Unknown(expected.to_string()))
+            cast.expr,
+            Some(Box::new(proto_expr::Expression::from(&col!("n"))))
         );
+        assert_eq!(cast.target, Some((&DataType::INTEGER).into()));
+        assert_eq!(cast.strict, strict);
     }
 
     #[rstest]

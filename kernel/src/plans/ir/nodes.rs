@@ -44,6 +44,7 @@ pub enum Operator {
     // === Unary operators (1 input) ===========================================
     Project(Project),
     Filter(Filter),
+    Validate(Validate),
     DynamicScan(DynamicScan),
     Aggregate(Aggregate),
     PrefixSum(PrefixSum),
@@ -546,6 +547,25 @@ pub struct Filter {
     pub predicate: PredicateRef,
 }
 
+/// Retains input rows and order, failing if any row's predicate is false or null.
+/// Output schema and payload allocations are unchanged. Engines must not push filters through
+/// this node, since that could conceal malformed input.
+#[derive(Debug, Clone)]
+pub struct Validate {
+    pub predicate: PredicateRef,
+    pub message: String,
+}
+
+/// Encoding of a dynamic scan's per-file deletion vector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DeletionVectorFormat {
+    /// Delta deletion-vector descriptor struct.
+    #[default]
+    Delta,
+    /// Inline Mumbling v1 bitmap stored as BINARY.
+    MumblingInline,
+}
+
 /// File formats supported by [`DynamicScan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
@@ -630,6 +650,11 @@ pub struct DynamicScan {
     /// Optional nullable input column with the schema of [`DeletionVectorDescriptor`]; `None`
     /// when the scanned files never carry deletion vectors.
     pub dv_column: Option<ColumnName>,
+    /// Encoding of [`Self::dv_column`].
+    pub dv_format: DeletionVectorFormat,
+    /// Emit all rows with deletion membership in this non-null BOOLEAN column, in file occurrence
+    /// and physical row order. The marker is not a selection: downstream prefixes see masked rows.
+    pub dv_marker: Option<String>,
 }
 
 impl DynamicScan {
@@ -670,9 +695,32 @@ impl DynamicScan {
             file_size_column,
             last_modified_column,
             dv_column,
+            dv_format: DeletionVectorFormat::Delta,
+            dv_marker: None,
         };
         dynamic_scan.validate_input(input_schema)?;
         Ok(dynamic_scan)
+    }
+
+    /// Configures a deletion vector and exposes membership without discarding rows.
+    ///
+    /// `marker` must name a non-null BOOLEAN output field outside the file constants. A null
+    /// deletion vector produces false for every row. No row filters or row-group skipping may
+    /// remove manifest entries before this marker is evaluated.
+    ///
+    /// Returns an error when the payload or marker does not match the selected encoding/schema.
+    pub fn with_deletion_marker(
+        mut self,
+        input_schema: &SchemaRef,
+        column: ColumnName,
+        format: DeletionVectorFormat,
+        marker: impl Into<String>,
+    ) -> KernelResult<Self> {
+        self.dv_column = Some(column);
+        self.dv_format = format;
+        self.dv_marker = Some(marker.into());
+        self.validate_input(input_schema)?;
+        Ok(self)
     }
 
     /// Validates the columns consumed by this scan against an upstream `input_schema`.
@@ -717,7 +765,10 @@ impl DynamicScan {
                     "fields_of_path returned no fields",
                 ));
             };
-            let expected = &*DELETION_VECTOR_DATA_TYPE;
+            let expected = match self.dv_format {
+                DeletionVectorFormat::Delta => &*DELETION_VECTOR_DATA_TYPE,
+                DeletionVectorFormat::MumblingInline => &DataType::BINARY,
+            };
             if field.data_type() != expected {
                 return Err(KernelError::generic(format!(
                     "dynamic scan: deletion-vector column `{dv_column}` must have type \
@@ -732,6 +783,24 @@ impl DynamicScan {
             }
         }
 
+        if let Some(marker) = &self.dv_marker {
+            let field = self.schema.field(marker).ok_or_else(|| {
+                KernelError::generic("dynamic scan: deletion marker is absent from output")
+            })?;
+            if field.data_type() != &DataType::BOOLEAN
+                || field.is_nullable()
+                || field.is_metadata_column()
+                || self.file_constant_columns.contains(marker)
+            {
+                return Err(KernelError::generic(
+                    "dynamic scan: deletion marker must be a non-null BOOLEAN output field",
+                ));
+            }
+        } else if self.dv_format == DeletionVectorFormat::MumblingInline {
+            return Err(KernelError::generic(
+                "dynamic scan: inline Mumbling requires a deletion marker",
+            ));
+        }
         Ok(())
     }
 
@@ -1250,7 +1319,9 @@ impl TryFrom<AggregateBuilder> for Aggregate {
 /// The output for row `i` is `SUM(input[0..i])`, or `0` for `i=0`. NULL inputs do not contribute
 /// and produce NULL outputs for their respective rows. Zero-valued inputs are valid but produce
 /// duplicate outputs (because they do not increase the value of the sum). Input rows are consumed
-/// exactly once in any order and output rows can be produced in any order.
+/// exactly once in any order and output rows can be produced in any order, unless `order_by` is set.
+/// With `order_by`, prefixes follow ascending row positions within each partition.
+/// Partitions may interleave across batches. Output order remains unspecified.
 ///
 /// # Output schema
 ///
@@ -1294,6 +1365,11 @@ impl TryFrom<AggregateBuilder> for Aggregate {
 pub struct PrefixSum {
     /// LONG column to accumulate. May be nested (e.g. `stats.numRecords`).
     pub input: ColumnName,
+    /// Ascending non-null LONG position within each partition; ties have unspecified order.
+    pub order_by: Option<ColumnName>,
+    /// Grouping keys with the same supported types and NULL equality as [`Aggregate`].
+    /// Requires [`Self::order_by`]. Input rows need not be contiguous or sorted.
+    pub partition_by: Vec<ColumnName>,
     /// Name of the new top-level LONG column holding exclusive prefixes.
     pub output: String,
     /// Input schema with [`Self::output`] appended.
@@ -1331,6 +1407,39 @@ impl PrefixSum {
             input,
             output,
             schema,
+            order_by: None,
+            partition_by: vec![],
+        })
+    }
+
+    /// Builds a partitioned exclusive prefix ordered by a non-null LONG row position.
+    ///
+    /// Returns the errors from [`Self::try_new`], or an error for an invalid grouping/ordering key.
+    pub fn try_new_ordered(
+        input_schema: &StructType,
+        input: impl Into<ColumnName>,
+        output: impl Into<String>,
+        partition_by: Vec<ColumnName>,
+        order_by: ColumnName,
+    ) -> KernelResult<Self> {
+        for key in &partition_by {
+            // Reuse the grouping-key validation of the ordinary aggregate operator.
+            Aggregate::group_by(Arc::new(input_schema.clone()), [key.clone()]).build()?;
+        }
+        let fields = input_schema.fields_of_path(&order_by)?;
+        if fields
+            .last()
+            .is_none_or(|field| field.data_type() != &DataType::LONG)
+            || fields.iter().any(|field| field.is_nullable())
+        {
+            return Err(KernelError::generic(
+                "prefix sum: order key must be non-null LONG",
+            ));
+        }
+        Ok(Self {
+            order_by: Some(order_by),
+            partition_by,
+            ..Self::try_new(input_schema, input, output)?
         })
     }
 }
@@ -1794,6 +1903,21 @@ mod tests {
         assert_eq!(offset.nullable, leaf_nullable || ancestor_nullable);
         assert_eq!(prefix.output, "offset");
         assert_eq!(prefix.input, column);
+    }
+
+    #[rstest::rstest]
+    #[case::nullable_order(StructField::nullable("rowId", DataType::LONG))]
+    #[case::string_order(StructField::not_null("rowId", DataType::STRING))]
+    fn prefix_sum_rejects_invalid_order(#[case] order: StructField) {
+        let input = schema_ref! { not_null "n": LONG, (order), };
+        let result = PrefixSum::try_new_ordered(
+            &input,
+            column_name!("n"),
+            "offset",
+            vec![],
+            column_name!("rowId"),
+        );
+        assert_result_error_with_message(result, "order key must be non-null LONG");
     }
 
     #[test]

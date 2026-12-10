@@ -9,8 +9,10 @@ mod builder;
 mod checkpoint_action_stream;
 mod checkpoint_sidecar;
 mod dv_conversion;
-mod mumbling;
-mod reader;
+pub(crate) mod mumbling;
+#[cfg(feature = "declarative-plans")]
+pub(crate) mod plan;
+pub(crate) mod reader;
 pub(crate) mod stats;
 #[cfg(test)]
 pub(crate) mod test_utils;

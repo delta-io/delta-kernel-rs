@@ -1,4 +1,5 @@
 //! Expression handling based on arrow-rs compute kernels.
+use crate::utils::require;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -323,8 +324,8 @@ pub fn evaluate_expression(
         ))),
         (Unary(UnaryExpression { op, expr }), result_type) => {
             let output_type = match op {
-                ToJson { .. } | UriEncodeFileLocation => DataType::STRING,
-                MapLen => DataType::INTEGER,
+                ToJson { .. } | UriEncodeFileLocation | AsciiLower => DataType::STRING,
+                MapLen | ArrayLen => DataType::INTEGER,
             };
             if let Some(expected) = result_type
                 && *expected != output_type
@@ -345,7 +346,21 @@ pub fn evaluate_expression(
                     };
                     Ok(to_json_with_timestamp_formats(&input, formats)?)
                 }
+                AsciiLower => map_changed_strings(&input, op, |value| {
+                    if value.bytes().any(|b| b.is_ascii_uppercase()) {
+                        Cow::Owned(value.to_ascii_lowercase())
+                    } else {
+                        Cow::Borrowed(value)
+                    }
+                }),
                 UriEncodeFileLocation => map_changed_strings(&input, op, uri_encode_location),
+                ArrayLen => {
+                    require!(
+                        matches!(input.data_type(), ArrowDataType::List(_)),
+                        KernelError::invalid_expression("ARRAY_LEN requires an array")
+                    );
+                    Ok(length(&input)?)
+                }
                 MapLen => {
                     as_map_array(&input, "MapLen")?;
                     Ok(length(&input)?)
@@ -971,6 +986,30 @@ pub fn evaluate_predicate(
                 (Distinct, false) => distinct,
                 (Distinct, true) => not_distinct,
                 (In, _) => return Ok(maybe_inverted(Cow::Owned(eval_in()?))?),
+                (RegexMatch, _) => {
+                    let Expression::Literal(Scalar::String(pattern)) = right else {
+                        return Err(KernelError::invalid_expression(
+                            "REGEX_MATCH requires a literal STRING pattern",
+                        ));
+                    };
+                    let input = evaluate_expression(left, batch, None)?;
+                    require!(
+                        matches!(
+                            input.data_type(),
+                            ArrowDataType::Utf8
+                                | ArrowDataType::LargeUtf8
+                                | ArrowDataType::Utf8View
+                        ),
+                        KernelError::invalid_expression("REGEX_MATCH requires a STRING input")
+                    );
+                    let input = cast(&input, &ArrowDataType::Utf8)?;
+                    let result = crate::arrow::compute::regexp_is_match_scalar(
+                        input.as_string::<i32>(),
+                        pattern,
+                        None,
+                    )?;
+                    return Ok(maybe_inverted(Cow::Owned(result))?);
+                }
                 (MapHasKey, _) => {
                     let map = evaluate_expression(left, batch, None)?;
                     let key = evaluate_expression(right, batch, None)?;
@@ -2631,6 +2670,31 @@ mod tests {
         assert!(Arc::ptr_eq(&result, &input));
     }
 
+    #[rstest]
+    #[case(UnaryExpressionOp::AsciiLower, "PaRqUeT", "parquet")]
+    #[case(UnaryExpressionOp::AsciiLower, "MÜNCHEN", "mÜnchen")]
+    #[case(
+        UnaryExpressionOp::UriEncodeFileLocation,
+        "data/a b.parquet",
+        "data/a%20b.parquet"
+    )]
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn test_amt_string_functions(
+        #[case] op: UnaryExpressionOp,
+        #[case] value: &'static str,
+        #[case] expected: &'static str,
+        #[values(0, 1, 2)] representation: usize,
+    ) {
+        let input = STRING_ARRAYS[representation](vec![Some(value), None]);
+        let batch = RecordBatch::try_from_iter([("l", input)]).unwrap();
+        let result = evaluate_expression(&Expr::unary(op, col!("l")), &batch, None).unwrap();
+        let result = cast(&result, &ArrowDataType::Utf8).unwrap();
+        assert_eq!(
+            result.as_string::<i32>(),
+            &StringArray::from(vec![Some(expected), None])
+        );
+    }
+
     #[test]
     fn test_uri_encode_file_location_rejects_non_string_input() {
         let batch =
@@ -2658,6 +2722,32 @@ mod tests {
             matches!(err, KernelError::InvalidExpressionEvaluation(_)),
             "{err}"
         );
+    }
+
+    #[rstest]
+    fn test_regex_match(
+        #[values(0, 1, 2)] representation: usize,
+        #[values(false, true)] inverted: bool,
+    ) {
+        let input = STRING_ARRAYS[representation](vec![Some("abc"), Some("bc"), None]);
+        let batch = RecordBatch::try_from_iter([("s", input)]).unwrap();
+        let predicate = Pred::binary(BinaryPredicateOp::RegexMatch, col!("s"), Expr::literal("a"));
+        let actual = evaluate_predicate(&predicate, &batch, inverted).unwrap();
+        let expected = BooleanArray::from(vec![Some(!inverted), Some(inverted), None]);
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case::non_literal(col!("s"))]
+    #[case::null_pattern(Expr::literal(Scalar::Null(DataType::STRING)))]
+    #[case::non_string(Expr::literal(1))]
+    #[case::invalid_regex(Expr::literal("["))]
+    fn test_regex_match_rejects_invalid_patterns(#[case] pattern: Expr) {
+        let batch =
+            RecordBatch::try_from_iter([("s", Arc::new(StringArray::from(vec!["a"])) as ArrayRef)])
+                .unwrap();
+        let predicate = Pred::binary(BinaryPredicateOp::RegexMatch, col!("s"), pattern);
+        assert!(evaluate_predicate(&predicate, &batch, false).is_err());
     }
 
     /// Each reference paired with whether it has a URI scheme.

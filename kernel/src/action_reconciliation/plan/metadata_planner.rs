@@ -260,8 +260,65 @@ impl<'a> MetadataPlanner<'a> {
     ) -> KernelResult<PlanBuilder> {
         let (read_schema, current_stats_kind, has_struct_partitions) =
             self.read_schema(source, checkpoint_info)?;
+        self.finish_metadata_plan(
+            source,
+            read_source(read_schema)?,
+            current_stats_kind,
+            has_struct_partitions,
+        )
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn amt_actions(
+        &mut self,
+        checkpoint: &crate::actions::CheckpointAction,
+        table_root: &url::Url,
+    ) -> KernelResult<PlanBuilder> {
+        use crate::content_tree::reader::{AmtStatsRequest, ReadContext, StatsRead};
+        let stats = self
+            .stats_schema
+            .as_ref()
+            .map(|schema| {
+                StatsRead::try_new(
+                    checkpoint,
+                    &AmtStatsRequest::new(schema, None, &Default::default()),
+                )
+            })
+            .transpose()
+            .map_err(|err| match err {
+                crate::Error::Kernel(err) => err,
+                other => KernelError::generic(other),
+            })?;
+        let kind = if stats.is_some() {
+            StatsKind::Struct
+        } else {
+            StatsKind::None
+        };
+        let ctx = ReadContext {
+            table_root: table_root.clone(),
+            modification_time: 1,
+            data_change: false,
+            stats,
+        };
+        let plan =
+            crate::content_tree::plan::metadata_plan(checkpoint, &ctx)?.project_patch(|patch| {
+                patch.drop_at([ADD_NAME], STATS).append(
+                    StructField::nullable(VERSION, DataType::LONG),
+                    crate::expressions::lit(checkpoint.version()),
+                )
+            })?;
+        self.finish_metadata_plan(ActionSource::Checkpoint, plan, kind, false)
+    }
+
+    fn finish_metadata_plan(
+        &self,
+        source: ActionSource,
+        plan: PlanBuilder,
+        current_stats_kind: StatsKind,
+        has_struct_partitions: bool,
+    ) -> KernelResult<PlanBuilder> {
         let (key_field, key_expr) = self.actions.key(source)?;
-        let plan = read_source(read_schema)?
+        let plan = plan
             .filter(self.actions.predicate_from_source(source))?
             .project_patch(|patch| {
                 let patch = patch.append(key_field, key_expr);

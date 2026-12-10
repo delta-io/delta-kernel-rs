@@ -709,6 +709,9 @@ fn visit_expression_impl(
                     sibling_list_id,
                     child_list_id,
                 ),
+                UnaryExpressionOp::ArrayLen | UnaryExpressionOp::AsciiLower => {
+                    visit_unknown(visitor, sibling_list_id, &op.to_string())
+                }
                 UnaryExpressionOp::MapLen => {
                     (visitor.visit_map_len)(visitor.data, sibling_list_id, child_list_id)
                 }
@@ -815,6 +818,10 @@ fn visit_predicate_impl(
             };
             visit_fn(visitor.data, sibling_list_id, child_list_id);
         }
+        Predicate::Binary(BinaryPredicate {
+            op: BinaryPredicateOp::RegexMatch,
+            ..
+        }) => visit_unknown(visitor, sibling_list_id, "REGEX_MATCH"),
         Predicate::Binary(BinaryPredicate { op, left, right }) => {
             let child_list_id = call!(visitor, make_field_list, 2);
             visit_expression_impl(visitor, left, child_list_id);
@@ -826,6 +833,7 @@ fn visit_predicate_impl(
                 BinaryPredicateOp::Distinct => visitor.visit_distinct,
                 BinaryPredicateOp::In => visitor.visit_in,
                 BinaryPredicateOp::MapHasKey => visitor.visit_map_has_key,
+                BinaryPredicateOp::RegexMatch => unreachable!(),
             };
             visit_fn(visitor.data, sibling_list_id, child_list_id);
         }

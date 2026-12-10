@@ -72,10 +72,10 @@ pub(crate) fn extract_deletion_vector_content(
 
 /// Helper column holding each kept entry's `Add.deletionVector.storageType`, null for any other
 /// entry. See [`add_deletion_vector_expression`].
-const DV_STORAGE_TYPE_HELPER: &str = "_dvStorageType";
+pub(super) const DV_STORAGE_TYPE_HELPER: &str = "_dvStorageType";
 /// Helper column holding the percent-encoded URI of each kept entry's absolute deletion vector
 /// location, null for any other entry. See [`add_deletion_vector_expression`].
-const DV_ABSOLUTE_PATH_HELPER: &str = "_dvAbsolutePath";
+pub(super) const DV_ABSOLUTE_PATH_HELPER: &str = "_dvAbsolutePath";
 
 /// Schema of the helper columns [`add_deletion_vector_expression`] reads, in
 /// [`AddDeletionVectorColumns::into_columns`] order.

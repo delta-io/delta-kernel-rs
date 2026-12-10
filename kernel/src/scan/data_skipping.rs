@@ -867,7 +867,10 @@ impl DataSkippingPredicateEvaluator for CheckpointDataSkippingPredicateCreator<'
             BinaryPredicateOp::LessThan => Ordering::Less,
             BinaryPredicateOp::Equal => Ordering::Equal,
             BinaryPredicateOp::GreaterThan => Ordering::Greater,
-            BinaryPredicateOp::Distinct | BinaryPredicateOp::In | BinaryPredicateOp::MapHasKey => {
+            BinaryPredicateOp::Distinct
+            | BinaryPredicateOp::In
+            | BinaryPredicateOp::MapHasKey
+            | BinaryPredicateOp::RegexMatch => {
                 return None;
             }
         };

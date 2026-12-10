@@ -45,7 +45,7 @@ use url::Url;
 use super::ir::nodes::{
     Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey,
     Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll,
-    Values, WriteJson, WriteParquet,
+    Validate, Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData};
@@ -419,6 +419,25 @@ impl PlanBuilder {
         Ok(self.unary_op_or_absent(schema, Filter { predicate }))
     }
 
+    /// Preserve all input rows and fail if `predicate` is false or null for any row.
+    /// See [`Validate`]. Unknown columns are rejected at plan construction.
+    pub fn validate(
+        self,
+        predicate: impl Into<PredicateRef>,
+        message: impl Into<String>,
+    ) -> KernelResult<Self> {
+        let predicate = predicate.into();
+        check_columns_resolve(self.schema(), predicate.references(), "validate")?;
+        let schema = Arc::clone(self.schema());
+        Ok(self.unary_op_or_absent(
+            schema,
+            Validate {
+                predicate,
+                message: message.into(),
+            },
+        ))
+    }
+
     /// Project `self` through `expr` into rows of the caller-declared `schema`. `expr` must be a
     /// struct constructor / patch matching `schema`. See [`Project`].
     ///
@@ -617,6 +636,22 @@ impl PlanBuilder {
         let prefix_sum = PrefixSum::try_new(self.schema(), input, output)?;
         let schema = Arc::clone(&prefix_sum.schema);
         Ok(self.unary_op_or_absent(schema, prefix_sum))
+    }
+
+    /// Append an exclusive LONG prefix partitioned by keys and ordered by row position.
+    ///
+    /// See [`PrefixSum::try_new_ordered`] for key constraints and error conditions.
+    pub fn prefix_sum_ordered(
+        self,
+        input: impl Into<ColumnName>,
+        output: impl Into<String>,
+        partition_by: Vec<ColumnName>,
+        order_by: ColumnName,
+    ) -> KernelResult<Self> {
+        let prefix =
+            PrefixSum::try_new_ordered(self.schema(), input, output, partition_by, order_by)?;
+        let schema = Arc::clone(&prefix.schema);
+        Ok(self.unary_op_or_absent(schema, prefix))
     }
 
     /// Semi join: emit the `self` (probe) rows that have a match in `build` on the join keys.

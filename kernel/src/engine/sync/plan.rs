@@ -7,6 +7,7 @@
 // TODO: The `IoOperation` paths will eventually be used to replace SyncEngine with an
 // PlanBasedEngine (backed by this PlanExecutor)
 
+use crate::utils::require;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -261,7 +262,10 @@ impl SyncPlanExecutor {
                 inputs.iter().flat_map(|&i| results[i].iter().cloned()),
             )),
             Operator::Project(project) => eval_project(project, &results[inputs[0]]),
-            Operator::Filter(filter) => eval_filter(filter.predicate, &results[inputs[0]]),
+            Operator::Filter(filter) => eval_filter(filter.predicate, &results[inputs[0]], None),
+            Operator::Validate(check) => {
+                eval_filter(check.predicate, &results[inputs[0]], Some(&check.message))
+            }
             Operator::DynamicScan(dynamic_scan) => {
                 self.eval_dynamic_scan(dynamic_scan, &results[inputs[0]])
             }
@@ -441,12 +445,111 @@ impl SyncPlanExecutor {
         input: &[RecordBatch],
     ) -> KernelResult<Vec<RecordBatch>> {
         let files = dynamic_scan_files(&dynamic_scan, input)?;
-        self.eval_scan(
-            dynamic_scan.file_type,
-            files,
-            dynamic_scan.file_constant_columns,
-            dynamic_scan.schema,
-        )
+        if dynamic_scan.dv_marker.is_none() {
+            return self.eval_scan(
+                dynamic_scan.file_type,
+                files,
+                dynamic_scan.file_constant_columns,
+                dynamic_scan.schema,
+            );
+        }
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        return self.eval_marked_dynamic_scan(dynamic_scan, input, files);
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        Err(KernelError::unsupported(
+            "Marked DynamicScan requires adaptive-metadata-in-dev",
+        ))
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn eval_marked_dynamic_scan(
+        &self,
+        dynamic_scan: DynamicScan,
+        input: &[RecordBatch],
+        files: Vec<ScanFile>,
+    ) -> KernelResult<Vec<RecordBatch>> {
+        use crate::arrow::array::{BinaryArray, BooleanArray};
+        use crate::content_tree::mumbling::MumblingBitmap;
+        use crate::plans::ir::nodes::DeletionVectorFormat;
+        let marker = dynamic_scan.dv_marker.as_ref().ok_or_else(|| {
+            KernelError::generic("DynamicScan marked scan requires a deletion marker")
+        })?;
+        let marker_index = dynamic_scan
+            .schema
+            .index_of(marker)
+            .ok_or_else(|| KernelError::generic("DynamicScan deletion marker is absent"))?;
+        if dynamic_scan.dv_format != DeletionVectorFormat::MumblingInline {
+            return Err(KernelError::unsupported(
+                "SyncPlanExecutor marked Delta deletion vectors",
+            ));
+        }
+        let column = dynamic_scan.dv_column.as_ref().ok_or_else(|| {
+            KernelError::generic("DynamicScan marked scan requires a deletion vector column")
+        })?;
+        let mut bitmaps = Vec::new();
+        for batch in input {
+            let values = extract_column(batch, column.path())?;
+            let values = values
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| {
+                    KernelError::generic("DynamicScan Mumbling payload must be BINARY")
+                })?;
+            for row in 0..batch.num_rows() {
+                bitmaps.push(if values.is_null(row) {
+                    None
+                } else {
+                    Some(MumblingBitmap::deserialize(bytes::Bytes::copy_from_slice(
+                        values.value(row),
+                    ))?)
+                });
+            }
+        }
+        let read_schema = Arc::new(StructType::try_new(
+            dynamic_scan
+                .schema
+                .fields()
+                .filter(|field| field.name() != marker)
+                .cloned(),
+        )?);
+        let output_schema: Arc<ArrowSchema> =
+            Arc::new(dynamic_scan.schema.as_ref().try_into_arrow()?);
+        let mut output = Vec::new();
+        for (file, bitmap) in files.into_iter().zip(bitmaps) {
+            let mut position = 0u64;
+            for batch in self.eval_scan(
+                dynamic_scan.file_type,
+                vec![file],
+                dynamic_scan.file_constant_columns.clone(),
+                read_schema.clone(),
+            )? {
+                let marked = BooleanArray::from(
+                    (0..batch.num_rows())
+                        .map(|row| {
+                            u32::try_from(position + row as u64)
+                                .ok()
+                                .is_some_and(|pos| {
+                                    bitmap.as_ref().is_some_and(|dv| dv.contains(pos))
+                                })
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                position += batch.num_rows() as u64;
+                let mut columns = batch.columns().to_vec();
+                columns.insert(marker_index, Arc::new(marked));
+                output.push(RecordBatch::try_new(output_schema.clone(), columns)?);
+            }
+            if bitmap.as_ref().is_some_and(|dv| {
+                u32::try_from(position)
+                    .ok()
+                    .is_some_and(|pos| dv.iter_from(pos).next().is_some())
+            }) {
+                return Err(KernelError::generic(
+                    "DynamicScan Mumbling position is outside the manifest",
+                ));
+            }
+        }
+        Ok(output)
     }
 
     fn eval_relation_source(
@@ -560,7 +663,8 @@ fn dynamic_scan_files(
             if path.is_null(row) {
                 return Err(KernelError::generic("DynamicScan path must not be null"));
             }
-            if let Some((dv, dv_ancestors)) = &dv
+            if dynamic_scan.dv_format == crate::plans::ir::nodes::DeletionVectorFormat::Delta
+                && let Some((dv, dv_ancestors)) = &dv
                 && dv.is_valid(row)
                 && dv_ancestors.iter().all(|ancestor| ancestor.is_valid(row))
             {
@@ -627,7 +731,11 @@ fn eval_project(project: Project, input: &[RecordBatch]) -> KernelResult<Vec<Rec
         .collect()
 }
 
-fn eval_filter(predicate: PredicateRef, input: &[RecordBatch]) -> KernelResult<Vec<RecordBatch>> {
+fn eval_filter(
+    predicate: PredicateRef,
+    input: &[RecordBatch],
+    validation: Option<&str>,
+) -> KernelResult<Vec<RecordBatch>> {
     let Some(first_batch) = input.first() else {
         return Ok(vec![]);
     };
@@ -646,7 +754,15 @@ fn eval_filter(predicate: PredicateRef, input: &[RecordBatch]) -> KernelResult<V
                 .ok_or_else(|| {
                     KernelError::generic("Filter predicate did not produce a boolean array")
                 })?;
-            Ok(filter_record_batch(batch, mask)?)
+            if let Some(message) = validation {
+                require!(
+                    mask.null_count() == 0 && mask.false_count() == 0,
+                    KernelError::invalid_checkpoint(message)
+                );
+                Ok(batch.clone())
+            } else {
+                Ok(filter_record_batch(batch, mask)?)
+            }
         })
         .collect()
 }
@@ -1829,6 +1945,8 @@ mod tests {
             file_size_column: column_name!("size"),
             last_modified_column: column_name!("filemod"),
             dv_column: Some(column_name!("dv")),
+            dv_format: Default::default(),
+            dv_marker: None,
         };
 
         dynamic_scan_files(&dynamic_scan, &[input])
@@ -1934,6 +2052,8 @@ mod tests {
             file_size_column: column_name!("size"),
             last_modified_column: column_name!("filemod"),
             dv_column: None,
+            dv_format: Default::default(),
+            dv_marker: None,
         };
         let files = dynamic_scan_files(&dynamic_scan, &[input]).unwrap();
         assert_eq!(files.len(), 1);
@@ -1977,6 +2097,8 @@ mod tests {
             file_size_column: column_name!("size"),
             last_modified_column: column_name!("filemod"),
             dv_column: Some(column_name!("metadata.dv")),
+            dv_format: Default::default(),
+            dv_marker: None,
         };
 
         assert_eq!(
