@@ -7,14 +7,14 @@ use delta_kernel::{
     EngineData, Expression, ExpressionEvaluator, ExpressionRef, FileDataReadResultIterator,
     KernelError, KernelResult,
 };
-use delta_kernel_ffi_macros::handle_descriptor;
+use delta_kernel_ffi_macros::{catch_panics, handle_descriptor};
 use tracing::trace;
 use url::Url;
 
 use super::handle::Handle;
 use crate::{
-    ExclusiveEngineData, ExternEngine, ExternResult, IntoExternResult, KernelStringSlice,
-    NullableCvoid, SharedExternEngine, SharedSchema, TryFromStringSlice,
+    ExclusiveEngineData, ExternEngine, ExternResult, KernelStringSlice, NullableCvoid,
+    SharedExternEngine, SharedSchema, TryFromStringSlice,
 };
 
 #[repr(C)]
@@ -29,6 +29,7 @@ pub struct FileReadResultIterator {
     // Box -> Wrap its unsized content this struct is fixed-size with thin pointers.
     // Item = Box<dyn EngineData>, see above, Vec<bool> -> can become a KernelBoolSlice
     data: FileDataReadResultIterator,
+    retired: bool,
 
     // Also keep a reference to the external engine for its error allocator.
     // Parquet and Json handlers don't hold any reference to the tokio reactor, so the iterator
@@ -52,7 +53,12 @@ impl FileReadResultIterator {
         data: FileDataReadResultIterator,
         engine: Arc<dyn ExternEngine>,
     ) -> Handle<ExclusiveFileReadResultIterator> {
-        Box::new(FileReadResultIterator { data, engine }).into()
+        Box::new(Self {
+            data,
+            retired: false,
+            engine,
+        })
+        .into()
     }
 }
 
@@ -61,12 +67,20 @@ impl FileReadResultIterator {
 /// `Engine` being used for log-replay. If the engine wants the kernel to free this data, it _must_
 /// call [`free_engine_data`] on it.
 ///
+/// # Errors
+///
+/// If advancing the iterator panics, this call returns an internal error and retires the iterator.
+/// Subsequent calls return an internal error without advancing it or invoking the visitor. Free a
+/// retired iterator with [`free_read_result_iter`]. An ordinary error does not retire the iterator.
+///
 /// # Safety
 ///
 /// The iterator must be valid (returned by [`read_parquet_file`]) and not yet freed by
-/// [`free_read_result_iter`]. The visitor function pointer must be non-null.
+/// [`free_read_result_iter`]. The caller must prevent concurrent or re-entrant access to the
+/// iterator during this call. The visitor function pointer must be non-null.
 ///
 /// [`free_engine_data`]: crate::free_engine_data
+#[catch_panics(error_allocator = unsafe { data.as_ref() }.engine.clone())]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_result_next(
     mut data: Handle<ExclusiveFileReadResultIterator>,
@@ -77,8 +91,12 @@ pub unsafe extern "C" fn read_result_next(
     ),
 ) -> ExternResult<bool> {
     let iter = unsafe { data.as_mut() };
+    if std::mem::replace(&mut iter.retired, true) {
+        return Err(KernelError::internal_error("file-read iterator is retired"));
+    }
     let result = read_result_next_impl(iter, engine_context, engine_visitor);
-    unsafe { result.into_extern_result(iter.engine.error_allocator()) }
+    iter.retired = false;
+    result
 }
 
 fn read_result_next_impl(
@@ -111,6 +129,7 @@ pub unsafe extern "C" fn free_read_result_iter(data: Handle<ExclusiveFileReadRes
 ///
 /// # Safety
 /// Caller is responsible for calling with a valid `ExternEngineHandle` and `FileMeta`
+#[catch_panics(error_allocator = unsafe { engine.as_ref() })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_parquet_file(
     engine: Handle<SharedExternEngine>, // TODO Does this cause a free?
@@ -120,8 +139,7 @@ pub unsafe extern "C" fn read_parquet_file(
     let engine = unsafe { engine.clone_as_arc() };
     let physical_schema = unsafe { physical_schema.clone_as_arc() };
     let path = unsafe { TryFromStringSlice::try_from_slice(&file.path) };
-    let res = read_parquet_file_impl(engine.clone(), path, file, physical_schema);
-    unsafe { res.into_extern_result(&engine.as_ref()) }
+    read_parquet_file_impl(engine, path, file, physical_schema)
 }
 
 fn read_parquet_file_impl(
@@ -143,11 +161,7 @@ fn read_parquet_file_impl(
     };
     // TODO: Plumb the predicate through the FFI?
     let data = parquet_handler.read_parquet_files(&[delta_fm], physical_schema, None)?;
-    let res = Box::new(FileReadResultIterator {
-        data,
-        engine: extern_engine,
-    });
-    Ok(res.into())
+    Ok(FileReadResultIterator::into_handle(data, extern_engine))
 }
 
 // Expression Eval
@@ -159,6 +173,7 @@ pub struct SharedExpressionEvaluator;
 ///
 /// # Safety
 /// Caller is responsible for calling with a valid `Engine`, `Expression`, and `SharedSchema`s
+#[catch_panics(error_allocator = unsafe { engine.as_ref() })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn new_expression_evaluator(
     engine: Handle<SharedExternEngine>,
@@ -171,8 +186,7 @@ pub unsafe extern "C" fn new_expression_evaluator(
     let input_schema = unsafe { input_schema.clone_as_arc() };
     let output_type: DataType = unsafe { output_type.as_ref() }.clone().into();
     let expression = Arc::new(expression.clone());
-    let res = new_expression_evaluator_impl(engine.clone(), input_schema, expression, output_type);
-    unsafe { res.into_extern_result(&engine.as_ref()) }
+    new_expression_evaluator_impl(engine, input_schema, expression, output_type)
 }
 
 fn new_expression_evaluator_impl(
@@ -204,17 +218,16 @@ pub unsafe extern "C" fn free_expression_evaluator(evaluator: Handle<SharedExpre
 ///
 /// # Safety
 /// Caller is responsible for calling with a valid `Engine`, `ExclusiveEngineData`, and `Evaluator`
+#[catch_panics(error_allocator = unsafe { engine.as_ref() })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evaluate_expression(
     engine: Handle<SharedExternEngine>,
     batch: &mut Handle<ExclusiveEngineData>,
     evaluator: Handle<SharedExpressionEvaluator>,
 ) -> ExternResult<Handle<ExclusiveEngineData>> {
-    let engine = unsafe { engine.clone_as_arc() };
     let batch = unsafe { batch.as_mut() };
     let evaluator = unsafe { evaluator.clone_as_arc() };
-    let res = evaluate_expression_impl(batch, evaluator.as_ref());
-    unsafe { res.into_extern_result(&engine.as_ref()) }
+    evaluate_expression_impl(batch, evaluator.as_ref())
 }
 
 fn evaluate_expression_impl(
