@@ -753,6 +753,57 @@ async fn with_schema_rejects_dropping_or_renaming_a_layout_column(
 }
 
 #[tokio::test]
+async fn with_schema_renames_a_clustering_column() -> Result<()> {
+    // GIVEN: a table clustered by `name`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    create_table(&table_path, base_schema(), "Test/1.0", true)
+        .with_data_layout(DataLayout::clustered(["name"]))
+        .with_table_properties([("delta.columnMapping.mode", "name")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+    let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    // WHEN: `name` is renamed
+    let target = map_field(&v0.schema(), "name", |field| field.with_name("full_name"));
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: the rename commits. The clustering columns use physical names, so they do not change.
+    assert!(v1.schema().contains("full_name"));
+    Ok(())
+}
+
+#[rstest]
+#[case::drop(None, "Cannot drop column")]
+#[case::rename(Some("renamed"), "Cannot rename column")]
+#[tokio::test]
+async fn with_schema_rejects_dropping_or_renaming_a_stats_column(
+    #[case] rename_to: Option<&str>,
+    #[case] error_contains: &str,
+) -> Result<()> {
+    // GIVEN: a table whose `delta.dataSkippingStatsColumns` names `extra`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(
+        &table_path,
+        engine.as_ref(),
+        "name",
+        &[("delta.dataSkippingStatsColumns", "extra")],
+    )?;
+
+    // WHEN: the target schema drops or renames `extra`
+    let target = map_fields(&v0.schema(), |field| {
+        if field.name() != "extra" {
+            return Some(field.clone());
+        }
+        rename_to.map(|name| field.with_name(name))
+    });
+
+    // THEN: the change is rejected
+    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
+    Ok(())
+}
+
+#[tokio::test]
 async fn with_schema_rejects_a_column_name_reserved_for_change_data_feed() -> Result<()> {
     // GIVEN: a table with Change Data Feed enabled
     let (_temp_dir, table_path, engine) = test_table_setup()?;

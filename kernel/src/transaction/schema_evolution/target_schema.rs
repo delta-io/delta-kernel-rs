@@ -492,7 +492,7 @@ fn is_prefix_ignoring_case(prefix: &ColumnName, path: &ColumnName) -> bool {
             .path()
             .iter()
             .zip(path.path())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
 }
 
 #[cfg(test)]
@@ -541,6 +541,7 @@ mod tests {
     #[rstest]
     #[case::stats_column(&["c"], false, "c", "delta.dataSkippingStatsColumns")]
     #[case::struct_with_a_stats_column(&["S.A"], false, "s", "delta.dataSkippingStatsColumns")]
+    #[case::non_ascii_case(&["\u{c9}"], false, "\u{e9}", "delta.dataSkippingStatsColumns")]
     #[case::check_constraints(&[], true, "c", "CHECK constraints")]
     fn dropping_a_protected_column_is_rejected(
         #[case] stats_columns: &[&str],
