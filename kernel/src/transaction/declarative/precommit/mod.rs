@@ -27,18 +27,19 @@ mod checks;
 use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
-    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NumRecordsCheck,
-    PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, ClusteringProviderCheck, ClusteringStatsCheck,
+    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use checks::{
-    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, NumRecordsError,
-    PartitionValuesError, RemoveFileFieldsError,
+    AddFileFieldsError, AppendOnlyError, ClusteringProviderError, ClusteringStatsError,
+    NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use crate::expressions::{ColumnName, Expression, StructData, col, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
+use crate::scan::log_replay::CLUSTERING_PROVIDER_NAME;
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::StructPatchBuilder;
@@ -53,6 +54,7 @@ pub(super) struct CheckResults {
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
     partition_values: Option<PartitionValuesError>,
+    clustering_provider: Option<ClusteringProviderError>,
     append_only: Option<AppendOnlyError>,
     num_records: Option<NumRecordsError>,
     clustering_stats: Option<ClusteringStatsError>,
@@ -171,52 +173,82 @@ fn build_input(
     );
     let add_type = schema.field_at(&ColumnName::new(["add"]))?.data_type();
     let remove_type = schema.field_at(&ColumnName::new(["remove"]))?.data_type();
-    let add_row = Expression::struct_from([
-        Expression::struct_from([
-            col!("path"),
-            col!("partitionValues"),
-            col!("size"),
-            col!("modificationTime"),
-            col!("stats"),
-        ]),
-        null_lit(remove_type.clone()),
-    ]);
+    // The staged add schema makes clusteringProvider optional. A relation without the column
+    // projects NULL and is validated against the add type without that field.
+    let unclustered_add_type = StructPatchBuilder::<StructField>::new()
+        .drop_at(["add"], CLUSTERING_PROVIDER_NAME)
+        .build(&schema)?
+        .field_at(&ColumnName::new(["add"]))?
+        .data_type()
+        .clone();
+    let mut inputs = Vec::new();
+    for relation in adds {
+        let has_provider = relation.schema().contains(CLUSTERING_PROVIDER_NAME);
+        let provider = if has_provider {
+            col!("clusteringProvider")
+        } else {
+            null_lit(DataType::STRING)
+        };
+        let row = Expression::struct_from([
+            Expression::struct_from([
+                col!("path"),
+                col!("partitionValues"),
+                col!("size"),
+                col!("modificationTime"),
+                col!("stats"),
+                provider,
+            ]),
+            null_lit(remove_type.clone()),
+        ]);
+        let required = if has_provider {
+            add_type
+        } else {
+            &unclustered_add_type
+        };
+        inputs.push(relation_input(relation, row, required, &schema)?);
+    }
     let remove_row = Expression::struct_from([
         null_lit(add_type.clone()),
         Expression::struct_from([col!("path"), col!("size")]),
     ]);
-    let mut inputs = Vec::new();
-    for (relations, row, data_type) in [
-        (adds, add_row, add_type),
-        (removes, remove_row, remove_type),
-    ] {
-        let DataType::Struct(required) = data_type else {
-            return Err(KernelError::internal_error("Expected an action struct"));
-        };
-        let required = required.leaves(None);
-        let (columns, types) = required.as_ref();
-        for relation in relations {
-            for (column, expected) in columns.iter().zip(types) {
-                let actual = relation.schema().field_at(column)?.data_type();
-                // Reading without widening accepts non-nullable map values where the input
-                // schema expects nullable values.
-                if actual.can_read_as_without_type_widening(expected).is_err() {
-                    return Err(KernelError::schema(format!(
-                        "Unexpected input type at {column}; expected {expected}, got {actual}"
-                    )));
-                }
-            }
-            inputs.push(
-                PlanBuilder::relation_source(relation.clone())
-                    .project(row.clone(), schema.clone())?,
-            );
-        }
+    for relation in removes {
+        inputs.push(relation_input(
+            relation,
+            remove_row.clone(),
+            remove_type,
+            &schema,
+        )?);
     }
     if inputs.is_empty() {
         PlanBuilder::values(schema, vec![])
     } else {
         PlanBuilder::union_all(inputs)
     }
+}
+
+/// Validates a relation's action columns against the input schema and projects its action row.
+fn relation_input(
+    relation: &RelationRef,
+    row: Expression,
+    action_type: &DataType,
+    schema: &SchemaRef,
+) -> KernelResult<PlanBuilder> {
+    let DataType::Struct(required) = action_type else {
+        return Err(KernelError::internal_error("Expected an action struct"));
+    };
+    let leaves = required.leaves(None);
+    let (columns, types) = leaves.as_ref();
+    for (column, expected) in columns.iter().zip(types) {
+        let actual = relation.schema().field_at(column)?.data_type();
+        // Reading without widening accepts non-nullable map values where the input schema
+        // expects nullable values.
+        if actual.can_read_as_without_type_widening(expected).is_err() {
+            return Err(KernelError::schema(format!(
+                "Unexpected input type at {column}; expected {expected}, got {actual}"
+            )));
+        }
+    }
+    PlanBuilder::relation_source(relation.clone()).project(row, schema.clone())
 }
 
 fn invalid_summary(message: impl AsRef<str>) -> KernelError {
@@ -234,6 +266,7 @@ static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         nullable "size": LONG,
         nullable "modificationTime": LONG,
         nullable "stats": { nullable "numRecords": LONG },
+        nullable CLUSTERING_PROVIDER_NAME: STRING,
     },
     nullable "remove": {
         nullable "path": STRING,

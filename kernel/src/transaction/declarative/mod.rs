@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use precommit::{
-    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
-    PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringProviderCheck, ClusteringStatsCheck,
+    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use prepare::CommitBatches;
 use tracing::instrument;
@@ -210,6 +210,13 @@ impl<S> Transaction<S, Declarative> {
                 self.effective_table_config.physical_partition_columns(),
             )?),
         ];
+
+        if !self
+            .effective_table_config
+            .is_feature_supported(&TableFeature::ClusteredTable)
+        {
+            checks.push(Box::new(ClusteringProviderCheck));
+        }
 
         if self.data_change
             && self
@@ -633,7 +640,12 @@ mod tests {
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let checks = txn.file_action_checks()?;
-        let mut expected = vec!["addFields", "removeFields", "partitionValues"];
+        let mut expected = vec![
+            "addFields",
+            "removeFields",
+            "partitionValues",
+            "clusteringProvider",
+        ];
         if append_only && data_change {
             expected.push("appendOnly");
         }
@@ -674,7 +686,9 @@ mod tests {
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let mut expected = vec!["addFields", "removeFields", "partitionValues"];
-        if !columns.is_empty() {
+        if columns.is_empty() {
+            expected.push("clusteringProvider");
+        } else {
             expected.push("clusteringStats");
         }
         let checks = txn.file_action_checks()?;
@@ -757,6 +771,73 @@ mod tests {
                 KernelError::InvalidPartitionValues(_)
             );
             assert!(is_partition_values_error, "{error}");
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    fn clustering_provider_requires_table_feature(
+        #[values(false, true)] clustered: bool,
+        #[values(None, Some("custom"))] provider: Option<&str>,
+    ) -> Result<()> {
+        // GIVEN: a table with or without the clustering feature and a staged add with a set or
+        // NULL clusteringProvider.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let layout = if clustered {
+            DataLayout::clustered(["id"])
+        } else {
+            DataLayout::None
+        };
+        let mut txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_data_layout(layout)
+        .with_execution_mode::<Declarative>()
+        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
+        let schema = Arc::new(
+            SchemaStructPatchBuilder::new()
+                .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
+                .build(add_files_schema_with(false, true))?,
+        );
+        let stats = clustered.then(|| {
+            json!({
+                "numRecords": 3,
+                "nullCount": {"id": 0},
+                "minValues": {"id": 1},
+                "maxValues": {"id": 2},
+            })
+        });
+        let row = json!({
+            "path": "file",
+            "partitionValues": {},
+            "size": 1,
+            "modificationTime": 1,
+            "stats": stats,
+            "clusteringProvider": provider,
+        });
+        let executor = SyncPlanExecutor::default().get_scoped();
+        txn.add_files_ref(stage_rows(&executor, schema, [row])?)?;
+
+        // WHEN: the transaction validates its staged file actions.
+        let result = txn.validate_file_actions(&executor);
+
+        // THEN: a set clusteringProvider passes only when the table supports the clustering
+        // feature.
+        if clustered || provider.is_none() {
+            result?;
+        } else {
+            let error = result.unwrap_err();
+            let is_invalid_state = matches!(
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            );
+            assert!(is_invalid_state, "{error}");
+            let message = error.to_string();
+            let expected = "for 'file' sets clusteringProvider";
+            assert!(message.contains(expected), "{message}");
         }
         Ok(())
     }

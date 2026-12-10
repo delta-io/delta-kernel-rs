@@ -224,6 +224,33 @@ fn partition_values_match_partition_columns(
     Ok(())
 }
 
+#[rstest]
+#[case::empty(&[], None)]
+#[case::absent_column(&[add(Some("part"), Some(1), Some(1))], None)]
+#[case::null_value(
+    &[add(Some("part"), Some(1), Some(1)).with_clustering_provider(None)], None)]
+#[case::ignores_removes(&[remove(Some("part"), Some(1))], None)]
+#[case::ignores_invalid_add(&[add(None, None, None).with_clustering_provider(None)], None)]
+#[case::set_value(
+    &[add(Some("part"), Some(1), Some(1)).with_clustering_provider(Some("custom"))],
+    Some("'part'"))]
+#[case::missing_path(
+    &[add(None, None, None).with_clustering_provider(Some("custom"))],
+    Some("missing path"))]
+#[case::first_failure(&[
+    add(Some("good"), Some(1), Some(1)),
+    add(Some("bad"), Some(1), Some(1)).with_clustering_provider(Some("custom")),
+], Some("'bad'"))]
+fn clustering_provider_requires_clustering_feature(
+    #[case] actions: &[StagedAction],
+    #[case] expected_error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(ClusteringProviderCheck)], actions),
+        expected_error,
+    )
+}
+
 #[test]
 fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
     let executor = SyncPlanExecutor::default().get_scoped();
@@ -434,6 +461,9 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
 #[case::add_partition_values_not_a_map(true, SchemaStructPatchBuilder::new()
     .replace("partitionValues", StructField::nullable("partitionValues", DataType::STRING)),
     "Unexpected input type at partitionValues")]
+#[case::add_wrong_clustering_provider_type(true, SchemaStructPatchBuilder::new()
+    .append(StructField::nullable("clusteringProvider", DataType::LONG)),
+    "Unexpected input type at clusteringProvider")]
 #[case::add_missing_stats(true, SchemaStructPatchBuilder::new().drop("stats"), "stats")]
 #[case::add_missing_record_count(true,
     SchemaStructPatchBuilder::new().drop_at(["stats"], "numRecords"), "numRecords")]

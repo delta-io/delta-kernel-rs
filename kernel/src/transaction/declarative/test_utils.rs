@@ -10,7 +10,7 @@ use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, MapData, Scalar, col, lit};
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
-use crate::scan::log_replay::TAGS_NAME;
+use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::{DataType, MapType, SchemaRef, StructField, lazy_schema_ref, schema_ref};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
@@ -35,6 +35,7 @@ pub(super) enum StagedAction {
         modified: Option<i64>,
         stats: Option<Stats>,
         tags: Option<Value>,
+        clustering_provider: Option<Option<&'static str>>,
         stats_schema: Option<SchemaRef>,
     },
     Remove {
@@ -50,6 +51,20 @@ impl StagedAction {
             panic!("Tags are only supported on staged adds");
         };
         *tags = Some(value);
+        self
+    }
+
+    /// Includes a `clusteringProvider` value in this add's metadata and schema, where `None` is
+    /// a NULL value.
+    pub(super) fn with_clustering_provider(mut self, value: Option<&'static str>) -> Self {
+        let Self::Add {
+            clustering_provider,
+            ..
+        } = &mut self
+        else {
+            panic!("clusteringProvider is only supported on staged adds");
+        };
+        *clustering_provider = Some(value);
         self
     }
 
@@ -70,10 +85,11 @@ impl StagedAction {
                 size,
                 modified,
                 tags,
+                clustering_provider,
                 stats_schema,
                 ..
             } => {
-                let schema = schema_ref! {
+                schema_ref! {
                     (StructField::new("path", DataType::STRING, path.is_none())),
                     (StructField::new(
                         "partitionValues",
@@ -83,14 +99,13 @@ impl StagedAction {
                     (StructField::new("size", DataType::LONG, size.is_none())),
                     (StructField::new("modificationTime", DataType::LONG, modified.is_none())),
                     nullable "stats": (stats_schema.as_ref().unwrap_or(&STATS_SCHEMA).clone()),
-                };
-                if tags.is_some() {
-                    schema_ref! {
-                        ..(schema.fields()),
-                        nullable TAGS_NAME: { STRING => nullable STRING },
-                    }
-                } else {
-                    schema
+                    ..(tags.is_some().then(|| StructField::nullable(
+                        TAGS_NAME,
+                        MapType::new(DataType::STRING, DataType::STRING, true),
+                    ))),
+                    ..(clustering_provider.is_some().then(|| {
+                        StructField::nullable(CLUSTERING_PROVIDER_NAME, DataType::STRING)
+                    })),
                 }
             }
             Self::Remove { .. } => schema_ref! { nullable "path": STRING, nullable "size": LONG },
@@ -131,6 +146,7 @@ pub(super) fn add(
         modified,
         stats: None,
         tags: None,
+        clustering_provider: None,
         stats_schema: None,
     }
 }
@@ -147,6 +163,7 @@ pub(super) fn add_with_partition_values(
         modified: Some(1),
         stats: None,
         tags: None,
+        clustering_provider: None,
         stats_schema: None,
     }
 }
@@ -160,6 +177,7 @@ pub(super) fn add_with_stats(path: &'static str, stats: Stats) -> StagedAction {
         modified: Some(100),
         stats: Some(stats),
         tags: None,
+        clustering_provider: None,
         stats_schema: None,
     }
 }
@@ -201,11 +219,13 @@ pub(super) fn make_ref(
             modified,
             stats,
             tags,
+            clustering_provider,
             ..
         } => {
             let row = json!({
                 "path": path, "size": size, "modificationTime": modified,
                 "partitionValues": {}, "tags": tags,
+                "clusteringProvider": clustering_provider,
                 "stats": stats.as_ref().map(|stats| json!({
                     "numRecords": stats.num_records,
                     "nullCount": {"physical.id": stats.null_count},
