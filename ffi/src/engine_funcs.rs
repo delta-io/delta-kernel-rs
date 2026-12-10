@@ -62,6 +62,9 @@ impl FileReadResultIterator {
 /// `Engine` being used for log-replay. If the engine wants the kernel to free this data, it _must_
 /// call [`free_engine_data`] on it.
 ///
+/// If this call reports a panic, free the iterator with [`free_read_result_iter`] rather than
+/// retrying.
+///
 /// # Safety
 ///
 /// The iterator must be valid (returned by [`read_parquet_file`]) and not yet freed by

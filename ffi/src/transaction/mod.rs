@@ -2126,9 +2126,7 @@ mod tests {
     fn create_table_build_panic_drops_consumed_builder_and_committer() {
         // GIVEN: owned builder and committer handles and an engine that panics when accessed.
         let engine = error_only_engine_handle();
-        let schema = Arc::new(
-            StructType::try_new([StructField::nullable("id", DataType::INTEGER)]).unwrap(),
-        );
+        let schema = schema_ref! { nullable "id": INTEGER };
         let schema_weak = Arc::downgrade(&schema);
         let builder = create_table("memory:///", schema, "test-engine/1.0", false);
         let drops = Arc::new(AtomicUsize::new(0));

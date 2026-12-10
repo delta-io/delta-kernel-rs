@@ -310,6 +310,9 @@ pub unsafe extern "C" fn free_scan_table_changes_iter(
 /// `Ok(null)` when the iterator is exhausted, or `Err` on failure. A non-null pointer must
 /// be freed by the engine via [`crate::engine_data::free_arrow_ffi_data`] exactly once.
 ///
+/// A panic while advancing the iterator makes it unusable. Free it with
+/// [`free_scan_table_changes_iter`] rather than retrying.
+///
 /// # Safety
 ///
 /// The iterator must be valid (returned by [`table_changes_scan_execute`]) and not yet freed
