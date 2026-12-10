@@ -55,8 +55,8 @@ pub enum DeclarativeCheckpointHintWriteOutcome {
 /// One declarative checkpoint attempt, including partial state on error.
 ///
 /// Emitted once by `CheckpointWriter::write_declarative_checkpoint` as
-/// [`super::MetricEvent::DeclarativeCheckpointWriteCompleted`] on success or
-/// [`super::MetricEvent::DeclarativeCheckpointWriteFailed`] on error. Selected input sizes
+/// [`super::MetricEvent::DeclarativeCheckpointWriteSuccess`] on success or
+/// [`super::MetricEvent::DeclarativeCheckpointWriteFailure`] on error. Selected input sizes
 /// describe the plan, not measured reads. Numeric measurements default to zero, which can also be
 /// an observed value. Use `outcome` and `hint.outcome` to interpret them. Output counts and bytes
 /// are valid after successful validation (on success or hint failure).
@@ -90,7 +90,8 @@ pub struct CheckpointPlanningMetrics {
     pub duration_ns: u64,
     /// Nodes in the complete write plan, or zero if no plan was produced.
     pub num_plan_nodes: u64,
-    /// Input-checkpoint discovery, including partial state on failure. Its time is within planning.
+    /// Input-checkpoint discovery, including partial state on failure. Its time is within
+    /// planning.
     pub input_checkpoint: Option<CheckpointMetrics>,
     /// Selected JSON input bytes.
     pub total_json_bytes: u64,

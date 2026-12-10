@@ -432,8 +432,8 @@ impl MetricsReporter for CountingReporter {
             | MetricEvent::ChecksumWriteSuccess(_)
             | MetricEvent::ChecksumWriteFailure(_)
             | MetricEvent::ScanPlanGenerationCompleted(_)
-            | MetricEvent::DeclarativeCheckpointWriteCompleted(_)
-            | MetricEvent::DeclarativeCheckpointWriteFailed(_)
+            | MetricEvent::DeclarativeCheckpointWriteSuccess(_)
+            | MetricEvent::DeclarativeCheckpointWriteFailure(_)
             | MetricEvent::ScanMetadataCompleted(_) => {}
         }
     }

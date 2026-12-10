@@ -266,20 +266,20 @@ mod tests {
         let ctx = report.ctx.clone();
         let failed = outcome.0 != KernelOutcome::Success;
         let event = if failed {
-            kernel::MetricEvent::DeclarativeCheckpointWriteFailed(report.clone())
+            kernel::MetricEvent::DeclarativeCheckpointWriteFailure(report.clone())
         } else {
-            kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report.clone())
+            kernel::MetricEvent::DeclarativeCheckpointWriteSuccess(report.clone())
         };
         let mut calls = 0;
         // WHEN: the FFI adapter brackets all borrowed storage in the existing metric callback.
         with_ffi_event(&event, |event| {
             calls += 1;
             let record = match event {
-                MetricEvent::DeclarativeCheckpointWriteCompleted(record) => {
+                MetricEvent::DeclarativeCheckpointWriteSuccess(record) => {
                     assert!(!failed, "failure reported as completed");
                     record
                 }
-                MetricEvent::DeclarativeCheckpointWriteFailed(record) => {
+                MetricEvent::DeclarativeCheckpointWriteFailure(record) => {
                     assert!(failed, "success reported as failed");
                     record
                 }
@@ -375,9 +375,9 @@ mod tests {
             ..Default::default()
         });
         let event = if failed {
-            kernel::MetricEvent::DeclarativeCheckpointWriteFailed(report)
+            kernel::MetricEvent::DeclarativeCheckpointWriteFailure(report)
         } else {
-            kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report)
+            kernel::MetricEvent::DeclarativeCheckpointWriteSuccess(report)
         };
         let mut copied = None;
         let mut calls = 0;
@@ -386,11 +386,11 @@ mod tests {
         with_ffi_event(&event, |event| {
             calls += 1;
             let record = match event {
-                MetricEvent::DeclarativeCheckpointWriteCompleted(record) => {
+                MetricEvent::DeclarativeCheckpointWriteSuccess(record) => {
                     assert!(!failed);
                     record
                 }
-                MetricEvent::DeclarativeCheckpointWriteFailed(record) => {
+                MetricEvent::DeclarativeCheckpointWriteFailure(record) => {
                     assert!(failed);
                     record
                 }

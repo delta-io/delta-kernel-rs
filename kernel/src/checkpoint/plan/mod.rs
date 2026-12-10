@@ -41,8 +41,8 @@ impl CheckpointWriter {
     /// Fails if this version is checkpointed or the target file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     ///
-    /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteCompleted`] on
-    /// success or [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteFailed`] on error, with
+    /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteSuccess`] on
+    /// success or [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteFailure`] on error, with
     /// stage timings, validated output and hint outcome, including partial state on errors.
     #[tracing::instrument(
         name = "checkpoint.write_declarative",

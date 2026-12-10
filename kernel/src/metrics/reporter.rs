@@ -128,9 +128,9 @@ where
                 let report = DeclarativeCheckpointWriteReport::from_attrs(attrs);
                 Some(
                     if report.outcome == DeclarativeCheckpointWriteOutcome::Success {
-                        MetricEvent::DeclarativeCheckpointWriteCompleted(report)
+                        MetricEvent::DeclarativeCheckpointWriteSuccess(report)
                     } else {
-                        MetricEvent::DeclarativeCheckpointWriteFailed(report)
+                        MetricEvent::DeclarativeCheckpointWriteFailure(report)
                     },
                 )
             }
@@ -643,8 +643,8 @@ mod tests {
             panic!("expected one write report: {events:?}");
         };
         let (actual, failed) = match event {
-            MetricEvent::DeclarativeCheckpointWriteCompleted(actual) => (actual, false),
-            MetricEvent::DeclarativeCheckpointWriteFailed(actual) => (actual, true),
+            MetricEvent::DeclarativeCheckpointWriteSuccess(actual) => (actual, false),
+            MetricEvent::DeclarativeCheckpointWriteFailure(actual) => (actual, true),
             _ => panic!("expected a checkpoint write report: {events:?}"),
         };
         assert_eq!(format!("{actual:?}"), format!("{report:?}"));

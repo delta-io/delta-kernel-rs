@@ -548,8 +548,8 @@ async fn checkpoint_reports_real_write_and_retry(
             .events()
             .into_iter()
             .filter_map(|event| match event {
-                MetricEvent::DeclarativeCheckpointWriteCompleted(report) => Some((true, report)),
-                MetricEvent::DeclarativeCheckpointWriteFailed(report) => Some((false, report)),
+                MetricEvent::DeclarativeCheckpointWriteSuccess(report) => Some((true, report)),
+                MetricEvent::DeclarativeCheckpointWriteFailure(report) => Some((false, report)),
                 _ => None,
             })
             .collect();

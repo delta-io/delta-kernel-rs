@@ -44,7 +44,7 @@ use span-close timing.
 ## Declarative checkpoint completion
 
 `DeclarativeCheckpointWriteReport` reports one `write_declarative_checkpoint` attempt through
-`DeclarativeCheckpointWriteCompleted` on success or `DeclarativeCheckpointWriteFailed` on error.
+`DeclarativeCheckpointWriteSuccess` on success or `DeclarativeCheckpointWriteFailure` on error.
 The report outcome selects the event variant, which the error channel preserves. It distinguishes
 an existing checkpoint file from other failures by stage, retaining partial state without changing
 the returned error. An existing file reported during hint handling remains a hint error.
