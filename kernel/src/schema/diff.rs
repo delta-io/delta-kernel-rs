@@ -7,7 +7,8 @@
 //! column mapping mode). Without column mapping, the physical name is the field's name. For the
 //! other pairs of modes, see [`SchemaDiff::try_new`].
 
-// Only tests use some parts of the diff API.
+// Without `declarative-cdf-in-dev`, nothing outside this module uses the diff; with it, only
+// tests use some parts of its API.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
