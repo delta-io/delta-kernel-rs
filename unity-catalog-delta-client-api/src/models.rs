@@ -65,7 +65,7 @@ pub enum DeltaTableUpdate {
 }
 
 /// The three-part identifier for a UC table (catalog, schema, table), used to route requests.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableIdentifier {
     pub catalog: String,
     pub schema: String,

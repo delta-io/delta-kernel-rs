@@ -41,6 +41,8 @@ contains no HTTP code or network dependencies. The key types are:
 
 - **`UpdateTableClient`** trait: commits a new version to a UC-managed table.
   Your implementation calls the UC commits API to ratify a staged commit.
+- **`LoadTableClient`** trait: loads table metadata, the latest ratified version, and the
+  inline commit tail used for winning-history discovery after a conflict.
 - **`LoadTableResponse`** / **`TableMetadata`** / **`Commit`**: the response
   models for `load_table`. A single response carries the table metadata, the
   inline commits that form the log tail, and the latest ratified version.
@@ -63,8 +65,8 @@ This crate provides the concrete REST-over-HTTP implementation:
   metadata plus its inline log tail in one call, `get_table_credentials` vends
   temporary cloud credentials scoped to the table's storage, and
   `create_staging_table` / `create_table` reserve and register a new
-  catalog-managed table. It also implements `UpdateTableClient` to send ratification requests
-  through `update_table`.
+  catalog-managed table. It implements `LoadTableClient` for `load_table` and `UpdateTableClient`
+  to send ratification requests through `update_table`.
 - **`ClientConfig`** / **`ClientConfigBuilder`**: configuration for `UCDeltaTableClient`, including
   the workspace URL and authentication token.
 
@@ -80,12 +82,16 @@ This crate connects the UC client layer to Kernel's APIs. It depends on both
 - **`log_tail_from_commits()`**: converts the inline commits from a `load_table`
   response into a `Vec<LogPath>` log tail. Use it directly when you need to assemble
   the `SnapshotBuilder` yourself.
-- **`UCCommitter<C: UpdateTableClient>`**: implements Kernel's `Committer` trait
+- **`UCCommitter<C: UpdateTableClient + LoadTableClient>`**: implements Kernel's `Committer` trait
   for UC tables. Version 0 (table creation) writes `00000000000000000000.json`
   directly and skips `update_table`. For version >= 1, it writes a staged commit
   to `_delta_log/_staged_commits/`, then calls the UC `update_table` API to ratify
   it. The `publish()` method copies ratified staged commits to `_delta_log/` as
-  published commits.
+  published commits. After a conflict, `get_winning_commits()` combines the catalog's ratified
+  history with published commits from storage. Custom clients must implement both traits;
+  returning `Error::UnsupportedOperation` from `load_table` disables discovery without disabling
+  commits. See the [committer rustdoc][uc-committer] for the discovery contract.
+
 - **`get_required_properties_for_disk()`**: returns the table properties you
   must include when creating a UC-managed table (the `catalogManaged`,
   `vacuumProtocolCheck`, `v2Checkpoint`, and `deletionVectors` feature signals,
@@ -292,3 +298,5 @@ extension points.
   generic catalog-managed concepts that the UC crates implement.
 - [Implementing a Catalog Committer](../catalog_managed/committer.md): how the
   `Committer` trait works under the hood.
+
+[uc-committer]: https://docs.rs/delta-kernel-unity-catalog/latest/delta_kernel_unity_catalog/struct.UCCommitter.html
