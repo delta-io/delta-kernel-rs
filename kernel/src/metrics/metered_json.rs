@@ -187,6 +187,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::KernelError;
     use crate::arrow::array::RecordBatch;
     use crate::arrow::datatypes::Schema;
     use crate::engine::arrow_data::ArrowEngineData;
@@ -226,10 +227,10 @@ mod tests {
             _predicate: Option<PredicateRef>,
         ) -> KernelResult<FileDataReadResultIterator> {
             if self.read_error {
-                return Err(crate::KernelError::generic("read failed"));
+                return Err(KernelError::generic("read failed"));
             }
             if self.batch_error {
-                return Ok(Box::new(std::iter::once(Err(crate::KernelError::generic(
+                return Ok(Box::new(std::iter::once(Err(KernelError::generic(
                     "batch failed",
                 )))));
             }
@@ -254,9 +255,8 @@ mod tests {
             _data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
             _overwrite: bool,
         ) -> KernelResult<FileSize> {
-            self.write_size.ok_or_else(|| {
-                crate::KernelError::generic("StubJsonHandler does not support writes")
-            })
+            self.write_size
+                .ok_or_else(|| KernelError::generic("StubJsonHandler does not support writes"))
         }
     }
 

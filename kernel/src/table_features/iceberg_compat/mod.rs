@@ -15,7 +15,7 @@ use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::{KernelError, KernelResult};
+use crate::{KernelError, KernelResult, schema};
 
 pub(crate) enum IcebergCompatVersion {
     // TODO: Add V1 when kernel supports it
@@ -316,7 +316,7 @@ impl<'a> SchemaTransform<'a> for TypeChangesValidator {
         result
     }
 
-    fn transform_variant(&mut self, _stype: &'a crate::schema::StructType) -> KernelResult<()> {
+    fn transform_variant(&mut self, _stype: &'a schema::StructType) -> KernelResult<()> {
         Ok(())
     }
 }

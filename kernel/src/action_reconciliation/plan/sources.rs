@@ -11,7 +11,7 @@ use crate::metrics::MetadataPlanningReport;
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::plans::ir::nodes::{FileType, ScanFile};
 use crate::schema::{DataType, SchemaRef, StructField};
-use crate::{KernelError, KernelResult, PlanBuilder, Version};
+use crate::{KernelError, KernelResult, PlanBuilder, Version, version_as_i64};
 
 /// Reads selected checkpoint actions. Non-content metadata reads use the root without sidecar
 /// discovery.
@@ -81,7 +81,7 @@ pub(crate) fn crc_arm(
     if actions != ActionSet::live_adds() {
         return Err(KernelError::schema("CRC replay requires adds-only actions"));
     }
-    let version = crate::version_as_i64(version)?;
+    let version = version_as_i64(version)?;
     PlanBuilder::values(
         LOG_ADD_SCHEMA.clone(),
         files.into_iter().map(|add| vec![add.into()]).collect(),
@@ -161,7 +161,7 @@ mod tests {
     use crate::scan::StatsOptions;
     use crate::transaction::UpdateTableOperation;
     use crate::unit_test_utils::plans::execute_plan;
-    use crate::{Engine, FilteredEngineData, RowVisitor as _, Snapshot};
+    use crate::{Engine, FilteredEngineData, Result, RowVisitor as _, Snapshot, version_as_i64};
 
     #[rstest]
     #[case::live_adds(ActionSet::live_adds(), &["add"])]
@@ -191,7 +191,7 @@ mod tests {
             }), false),
         )]
         checkpoint: (CheckpointSpec, bool),
-    ) -> crate::Result<()> {
+    ) -> Result<()> {
         // Given: a checkpoint containing file actions, tombstones, and non-file actions.
         let (spec, use_sidecar_hint) = checkpoint;
         let mut features = FeatureSet::new().domain_metadata();
@@ -228,7 +228,7 @@ mod tests {
             }
         }
         let snapshot = transaction.commit(&engine)?.unwrap_post_commit_snapshot();
-        let version = crate::version_as_i64(snapshot.version())?;
+        let version = version_as_i64(snapshot.version())?;
 
         // Compare full selected payloads against imperative checkpoint reconstruction.
         let writer = snapshot.clone().create_checkpoint_writer(&engine)?;

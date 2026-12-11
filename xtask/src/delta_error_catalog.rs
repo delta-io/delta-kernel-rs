@@ -426,6 +426,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::project_root;
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -504,7 +505,7 @@ mod tests {
 
     #[test]
     fn all_catalog_parameters_render_without_residual_placeholders() {
-        let (catalog, _) = load_vendored(&crate::project_root()).unwrap();
+        let (catalog, _) = load_vendored(&project_root()).unwrap();
         for condition in parse_catalog(&catalog).unwrap() {
             let message = condition
                 .parameter_names

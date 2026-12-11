@@ -28,6 +28,8 @@ use crate::plans::ir::nodes::{
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
+#[cfg(feature = "udt-in-dev")]
+use crate::schema;
 use crate::schema::{
     ArrayType, DataType, DecimalType, IntervalDayToSecondType, IntervalYearToMonthType, MapType,
     MetadataValue, PrimitiveType, StructField, StructType,
@@ -1070,7 +1072,7 @@ impl TryFrom<proto_schema::DataType> for DataType {
                         .into_iter()
                         .map(|(key, value)| (key, value.value))
                         .collect();
-                    let udt = crate::schema::UserDefinedType::try_new(sql_type, annotation)?;
+                    let udt = schema::UserDefinedType::try_new(sql_type, annotation)?;
                     DataType::UserDefined(udt)
                 }
                 #[cfg(not(feature = "udt-in-dev"))]
@@ -3212,7 +3214,6 @@ mod tests {
     /// plain struct it is physically stored as. Covers a top-level column and nested positions.
     #[test]
     fn file_round_trips() {
-        use crate::schema::StructField;
         let schema = StructType::new_unchecked([
             StructField::nullable("f", DataType::file_type()),
             StructField::nullable("arr", ArrayType::new(DataType::file_type(), true)),

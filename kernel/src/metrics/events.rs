@@ -26,6 +26,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::Snapshot;
 use crate::log_segment::LogSegment;
 
 // ====================================================================
@@ -121,7 +123,7 @@ impl MetricContext {
     /// Asserts that the context contains the snapshot's table metadata ID and root URL.
     #[cfg(any(test, feature = "test-utils"))]
     #[track_caller]
-    pub fn assert_table_identity(&self, snapshot: &crate::Snapshot) {
+    pub fn assert_table_identity(&self, snapshot: &Snapshot) {
         assert_eq!(
             self.table_id.as_deref(),
             Some(snapshot.table_configuration().metadata().id())

@@ -213,6 +213,8 @@ mod tests {
 
     use super::CommitInfoTagsVisitor;
     use crate::actions::CommitInfo;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::actions::LastManifestCommit;
     use crate::arrow::array::{
         Array, ArrayRef, AsArray, BooleanArray, Int64Array, MapArray, MapBuilder,
         RecordBatchOptions, StringArray, StringBuilder, StructArray,
@@ -228,7 +230,7 @@ mod tests {
     use crate::transaction::Transaction;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
     use crate::utils::FoldWithOption as _;
-    use crate::{Engine, EngineData, KernelError, Result, RowVisitor};
+    use crate::{Engine, EngineData, KernelError, Result, RowVisitor, transaction};
 
     // ── build_commit_info tests ────────────────────────────────────────────────
 
@@ -323,7 +325,7 @@ mod tests {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let txn = snapshot
             .update_table(
-                crate::transaction::UpdateTableOperation::Write,
+                transaction::UpdateTableOperation::Write,
                 "test-engine",
                 true,
             )
@@ -689,8 +691,6 @@ mod tests {
     fn test_build_commit_info_last_manifest_commit(
         #[case] last_manifest_commit: Option<(i64, i64)>,
     ) {
-        use crate::actions::LastManifestCommit;
-
         let (engine, txn) = make_txn(None).unwrap();
         let mut commit_info = make_kernel_commit_info();
         commit_info.set_last_manifest_commit(last_manifest_commit.map(

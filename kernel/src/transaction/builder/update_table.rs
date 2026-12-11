@@ -675,7 +675,7 @@ mod tests {
     use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
-    use crate::{Engine, Error, KernelError, Result, SnapshotRef};
+    use crate::{Engine, Error, FilteredEngineData, KernelError, Result, SnapshotRef};
 
     #[rstest]
     #[case::write(UpdateTableOperation::Write)]
@@ -1702,7 +1702,7 @@ mod tests {
         match action {
             StagedFileAction::Add => transaction.add_files(data()),
             StagedFileAction::Remove | StagedFileAction::DeletionVectorUpdate => {
-                let data = crate::FilteredEngineData::try_new(data(), selection_vector.to_vec())?;
+                let data = FilteredEngineData::try_new(data(), selection_vector.to_vec())?;
                 match action {
                     StagedFileAction::Remove => transaction.remove_files(data),
                     StagedFileAction::DeletionVectorUpdate => {

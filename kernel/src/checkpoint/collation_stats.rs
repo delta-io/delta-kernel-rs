@@ -232,10 +232,12 @@ mod tests {
     use crate::engine_data::FilteredEngineData;
     use crate::object_store::DynObjectStore;
     use crate::object_store::memory::InMemory;
+    #[cfg(feature = "declarative-plans")]
+    use crate::plans;
     use crate::scan::StatsOptions;
     use crate::schema::{ColumnMetadataKey, MetadataValue, schema, schema_ref};
     use crate::snapshot::SnapshotRef;
-    use crate::{Engine, EngineData, Result, version_as_i64};
+    use crate::{Engine, EngineData, Result, unit_test_utils, version_as_i64};
 
     #[rstest]
     #[case::missing(None, vec![])]
@@ -703,7 +705,7 @@ mod tests {
             let plan = scan.declarative_metadata_scan_plan(&engine)?.unwrap();
             let data = engine
                 .require_plan_executor()?
-                .execute_op(crate::plans::Operation::QueryPlan(plan))?
+                .execute_op(plans::Operation::QueryPlan(plan))?
                 .into_data()?;
             let actual =
                 json_rows(data.map(|data| data.map(FilteredEngineData::with_all_rows_selected)))?;
@@ -838,7 +840,7 @@ mod tests {
         actions: &[Value],
     ) -> KernelResult<Box<dyn EngineData>> {
         engine.json_handler().parse_json(
-            crate::unit_test_utils::string_array_to_engine_data(StringArray::from_iter_values(
+            unit_test_utils::string_array_to_engine_data(StringArray::from_iter_values(
                 actions.iter().map(Value::to_string),
             )),
             schema,

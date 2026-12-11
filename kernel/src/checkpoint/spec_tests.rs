@@ -19,7 +19,7 @@ use crate::object_store::path::Path;
 use crate::parquet::arrow::ArrowWriter;
 use crate::snapshot::SnapshotRef;
 use crate::unit_test_utils::string_array_to_engine_data;
-use crate::{JsonHandler as _, KernelError, Snapshot};
+use crate::{JsonHandler as _, KernelError, Snapshot, actions};
 
 const ROOT: &str = "memory:///";
 const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
@@ -69,9 +69,7 @@ fn put(store: &InMemory, path: &str, bytes: Vec<u8>) {
 
 /// Writes JSON action lines as Parquet with the all-actions schema projected to `fields`.
 fn write_parquet(store: &InMemory, path: &str, lines: &[String], fields: &[&str]) -> u64 {
-    let schema = crate::actions::get_all_actions_schema()
-        .project(fields)
-        .unwrap();
+    let schema = actions::get_all_actions_schema().project(fields).unwrap();
     let data = SyncJsonHandler::new(None)
         .parse_json(
             string_array_to_engine_data(StringArray::from(lines.to_vec())),
@@ -192,7 +190,7 @@ fn write_table(
         }
     }
     if stale_last_checkpoint {
-        let stale = crate::actions::get_all_actions_schema()
+        let stale = actions::get_all_actions_schema()
             .project(&["protocol", "metaData", "add"])
             .unwrap();
         last_checkpoint["checkpointSchema"] = serde_json::to_value(stale.as_ref()).unwrap();

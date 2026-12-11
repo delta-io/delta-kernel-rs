@@ -84,6 +84,7 @@ use delta_kernel_default_engine::executor::tokio::{
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 
 use crate::log_compaction::write_compaction_from_commits;
+use crate::resolve_table_path;
 
 // ===========================================================================
 // Sweep constants
@@ -1371,7 +1372,7 @@ impl TestTableBuilder {
         }
         let hint_state = self.log_state.last_checkpoint_hint();
         let hint_path = Path::from("_delta_log/_last_checkpoint");
-        let resolved_hint_path = crate::resolve_table_path(table_root, &hint_path)?;
+        let resolved_hint_path = resolve_table_path(table_root, &hint_path)?;
         // For Stale, capture the hint bytes kernel writes after the lowest checkpoint
         // and restore them at the end.
         let mut stale_hint_bytes: Option<Vec<u8>> = None;
@@ -1441,7 +1442,7 @@ impl TestTableBuilder {
         // files like `_last_checkpoint` are skipped.
         if let Some(n) = self.log_state.cleanup_before() {
             let log_dir = Path::from("_delta_log");
-            let resolved_log_dir = crate::resolve_table_path(table_root, &log_dir)?;
+            let resolved_log_dir = resolve_table_path(table_root, &log_dir)?;
             let listing = store
                 .list_with_delimiter(Some(&resolved_log_dir))
                 .await
@@ -1973,6 +1974,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::{read_metadata_configuration_from_store, read_scan};
 
     #[test]
     fn test_basic_build() -> delta_kernel::Result<()> {
@@ -2117,7 +2119,7 @@ mod tests {
     ) -> KernelResult<std::collections::HashMap<String, String>> {
         let store = store.clone();
         block_on_sync(move || async move {
-            crate::read_metadata_configuration_from_store(store.as_ref(), version)
+            read_metadata_configuration_from_store(store.as_ref(), version)
                 .await
                 .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))
         })
@@ -2309,7 +2311,7 @@ mod tests {
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
-        let batches = crate::read_scan(&scan, engine)?;
+        let batches = read_scan(&scan, engine)?;
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 5);
         Ok(())
@@ -2325,7 +2327,7 @@ mod tests {
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
-        let batches = crate::read_scan(&scan, engine)?;
+        let batches = read_scan(&scan, engine)?;
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 10);
         Ok(())
@@ -2345,7 +2347,7 @@ mod tests {
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
-        let batches = crate::read_scan(&scan, engine)?;
+        let batches = read_scan(&scan, engine)?;
         assert!(!batches.is_empty(), "expected at least one batch");
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, rows_per_file);
@@ -2390,7 +2392,7 @@ mod tests {
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
-        let batches = crate::read_scan(&scan, engine)?;
+        let batches = read_scan(&scan, engine)?;
         assert!(!batches.is_empty(), "expected at least one batch");
         let expected_nulls_per_col = rows_per_file / NULL_RATE_EVERY_NTH;
         for batch in &batches {
@@ -2433,7 +2435,7 @@ mod tests {
         let scan = snap.scan_builder().build()?;
         let engine_arc: Arc<dyn delta_kernel::Engine> =
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
-        let batches = crate::read_scan(&scan, engine_arc)?;
+        let batches = read_scan(&scan, engine_arc)?;
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 10);
         Ok(())
@@ -2453,7 +2455,7 @@ mod tests {
         let scan = snap.scan_builder().build()?;
         let engine_arc: Arc<dyn delta_kernel::Engine> =
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
-        let batches = crate::read_scan(&scan, engine_arc)?;
+        let batches = read_scan(&scan, engine_arc)?;
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 30);
         Ok(())

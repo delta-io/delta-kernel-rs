@@ -14,7 +14,9 @@ use crate::log_segment::LogSegment;
 use crate::path::ParsedLogPath;
 use crate::scan::PhysicalPredicate;
 use crate::scan::state::DvInfo;
-use crate::schema::{DataType, SchemaRef, StructField, schema, schema_ref};
+use crate::schema::{
+    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, schema, schema_ref,
+};
 use crate::table_changes::CdfMode;
 use crate::table_changes::log_replay::LogReplayScanner;
 use crate::table_changes::test_utils::{
@@ -30,7 +32,8 @@ use crate::unit_test_utils::{
     assert_result_error_with_message,
 };
 use crate::{
-    DeltaErrorCondition, Engine, Error, KernelError, Predicate, Result, ResultIterator, Version,
+    DeltaErrorCondition, Engine, Error, KernelError, Predicate, PredicateRef, Result,
+    ResultIterator, Version,
 };
 
 fn table_changes_action_iter<I>(
@@ -38,7 +41,7 @@ fn table_changes_action_iter<I>(
     configuration: &TableConfiguration,
     commits: I,
     schema: SchemaRef,
-    predicate: Option<(crate::PredicateRef, SchemaRef)>,
+    predicate: Option<(PredicateRef, SchemaRef)>,
 ) -> Result<impl ResultIterator<TableChangesScanMetadata>>
 where
     I: IntoIterator<Item = ParsedLogPath>,
@@ -62,7 +65,7 @@ fn table_changes_action_iter_with_mode<I>(
     configuration: &TableConfiguration,
     commits: I,
     schema: SchemaRef,
-    predicate: Option<(crate::PredicateRef, SchemaRef)>,
+    predicate: Option<(PredicateRef, SchemaRef)>,
     mode: CdfMode,
 ) -> Result<impl ResultIterator<TableChangesScanMetadata>>
 where
@@ -339,8 +342,6 @@ async fn unsupported_reader_feature() {
 
 #[tokio::test]
 async fn column_mapping_should_succeed() {
-    use crate::schema::{ColumnMetadataKey, MetadataValue};
-
     fn cm_field(name: &str, data_type: DataType, id: i64) -> StructField {
         StructField::nullable(name, data_type).with_metadata(HashMap::from([
             (

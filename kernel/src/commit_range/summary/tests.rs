@@ -15,6 +15,8 @@ use crate::expressions::{ColumnName, TryFromStructRows as _};
 use crate::object_store::memory::InMemory;
 use crate::schema::{StructType, schema};
 use crate::snapshot::SnapshotRef;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::unit_test_utils;
 use crate::unit_test_utils::MockTableConfigurationBuilder;
 use crate::unit_test_utils::plans::execute_plan;
 use crate::{EngineData, Snapshot};
@@ -966,7 +968,7 @@ fn row_that_counts_an_action_differently_than_it_holds_it_is_rejected(
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn adaptive_metadata_table_config() -> TableConfiguration {
-    let protocol = crate::unit_test_utils::MockProtocolBuilder::new()
+    let protocol = unit_test_utils::MockProtocolBuilder::new()
         .with_features([TableFeature::AdaptiveMetadataPreview])
         .build();
     let table_config = MockTableConfigurationBuilder::new()

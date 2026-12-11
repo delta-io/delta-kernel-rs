@@ -86,7 +86,7 @@ cargo nextest run --workspace --all-features test_name_here
 
 # Format, lint, and doc check (always run after code changes)
 cargo +nightly fmt \
-  && cargo clippy --workspace --benches --tests --all-features -- -D warnings \
+  && cargo xtask lint \
   && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 
 # Split no-default-features CI checks (cargo aliases from .cargo/config.toml)
@@ -188,6 +188,8 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 - Line width is 100 characters. Wrap comments and string literals at 100, not 80.
 - Place `use` imports at the top of the file (for non-test code) or at the top of the
   `mod tests` block (for test code): never inside function bodies.
+- Use `crate::` paths only in module-level imports, including in macro inputs. Hygienic `$crate::`
+  paths in macros are allowed.
 - Prefer `==` over `matches!` for simple single-variant enum comparisons. `matches!` is
   for patterns with bindings or guards. For example: `self == Variant` not
   `matches!(self, Variant)`.

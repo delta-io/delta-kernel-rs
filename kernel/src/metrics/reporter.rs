@@ -360,7 +360,6 @@ mod tests {
     use uuid::Uuid;
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
-    use crate::FileMeta;
     use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
     use crate::expressions::column_name;
     use crate::metrics::events::{
@@ -375,12 +374,13 @@ mod tests {
         DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport,
         LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext, MetricEvent, MetricId,
         PublishOutcome, PublishPhaseOutcome, ReplayBase, ScanPlanOutcome, ScanPlanReport,
-        WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
+        TableType, WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
         emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+    use crate::{FileMeta, metrics, schema};
 
     /// Run `f` under a subscriber that layers the metrics layer over an fmt layer capturing to a
     /// buffer, and return the captured log text -- so a test can assert on the warnings the metrics
@@ -702,15 +702,14 @@ mod tests {
                 .downcast_ref::<Registry>()
                 .is_none()
         );
-        let stats = stats.with_variant_min_max_stats(true).with_collation_stats(
-            "test.ASCII_CI.1",
-            [crate::expressions::column_name!("nested")],
-        );
+        let stats = stats
+            .with_variant_min_max_stats(true)
+            .with_collation_stats("test.ASCII_CI.1", [column_name!("nested")]);
         #[cfg(feature = "geo-type-in-dev")]
         let stats = stats.with_geometry_min_max_stats(true);
         let leaf_schema = (0..schema_depth).fold(schema_ref! {}, |schema, _| {
             Arc::new(
-                crate::schema::StructType::try_new([crate::schema::StructField::nullable(
+                schema::StructType::try_new([schema::StructField::nullable(
                     "nested",
                     schema.as_ref().clone(),
                 )])
@@ -838,12 +837,12 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::json(crate::metrics::emit_json_read_completed, false)]
-    #[case::parquet(crate::metrics::emit_parquet_read_completed, false)]
-    #[case::list(|id, n, b| crate::metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b), false)]
-    #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
-    #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
-    #[case::copy_with_context(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
+    #[case::json(metrics::emit_json_read_completed, false)]
+    #[case::parquet(metrics::emit_parquet_read_completed, false)]
+    #[case::list(|id, n, b| metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b), false)]
+    #[case::read(|id, n, b| metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
+    #[case::copy(|id, n, b| metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
+    #[case::copy_with_context(|id, n, b| metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
     fn handler_events_and_logging_preserve_context(
         #[case] emit: fn(MetricId, u64, u64),
         #[case] with_context: bool,
@@ -981,7 +980,7 @@ mod tests {
         assert_eq!(report.ctx.correlation_id.as_deref(), Some("request"));
         assert_eq!(report.ctx.table_id.as_deref(), Some("table"));
         assert_eq!(report.ctx.table_path.as_deref(), Some("memory:///table/"));
-        assert_eq!(report.table_type, crate::metrics::TableType::CatalogManaged);
+        assert_eq!(report.table_type, TableType::CatalogManaged);
         assert_eq!(
             report.outcome,
             if failed {

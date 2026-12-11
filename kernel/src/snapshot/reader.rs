@@ -6,6 +6,8 @@ use std::sync::Arc;
 use delta_kernel_derive::internal_api;
 
 use super::Snapshot;
+#[cfg(all(feature = "declarative-plans", feature = "adaptive-metadata-in-dev"))]
+use crate::KernelError;
 use crate::actions::DomainMetadata;
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
@@ -314,7 +316,7 @@ impl<'a> SnapshotReader<'a> {
     fn ensure_checkpoint_info_supported(&self) -> KernelResult<()> {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if self.snapshot.has_adaptive_metadata() {
-            return Err(crate::KernelError::unsupported(
+            return Err(KernelError::unsupported(
                 "Checkpoint info does not support adaptive metadata",
             ));
         }

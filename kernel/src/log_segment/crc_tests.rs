@@ -40,7 +40,7 @@ use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
 };
 use crate::utils::FoldWithOption as _;
-use crate::{Engine, KernelError, KernelResult, Snapshot, Version};
+use crate::{Engine, KernelError, KernelResult, Snapshot, Version, metrics};
 
 // ============================================================================
 // Expected values
@@ -516,7 +516,7 @@ impl BuiltCrcTest {
             .pick_latest_base_crc(
                 engine,
                 in_memory_base,
-                &crate::metrics::SnapshotLoadMetricContext::for_test(),
+                &metrics::SnapshotLoadMetricContext::for_test(),
             )?
             .map(|c| c.version))
     }
@@ -526,7 +526,7 @@ impl BuiltCrcTest {
         try_read_crc_file(
             &self.engine,
             &ParsedLogPath::create_parsed_crc(&self.url, version),
-            &crate::metrics::SnapshotLoadMetricContext::for_test(),
+            &metrics::SnapshotLoadMetricContext::for_test(),
         )
     }
 

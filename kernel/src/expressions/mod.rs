@@ -31,7 +31,7 @@ use crate::schema::{MapType, SchemaRef};
 pub use crate::struct_patch::{ExpressionFieldPatch, ExpressionStructPatch};
 use crate::transforms::{ExpressionTransform, transform_output_type};
 use crate::utils::CollectInto;
-use crate::{DataType, DynPartialEq, KernelError, KernelResult};
+use crate::{DataType, DynPartialEq, KernelError, KernelResult, struct_patch};
 
 mod column_names;
 mod macros;
@@ -80,7 +80,7 @@ pub fn null_lit(data_type: impl Into<DataType>) -> Expression {
 /// A [`StructPatchBuilder`](crate::struct_patch::StructPatchBuilder) whose emitted items are
 /// expressions, lowered into an [`ExpressionStructPatch`] that can be embedded in an
 /// [`Expression`].
-pub type ExpressionStructPatchBuilder = crate::struct_patch::StructPatchBuilder<ExpressionRef>;
+pub type ExpressionStructPatchBuilder = struct_patch::StructPatchBuilder<ExpressionRef>;
 
 ////////////////////////////////////////////////////////////////////////
 // Operators
@@ -1989,11 +1989,17 @@ mod tests {
         use std::sync::Arc;
 
         use super::assert_roundtrip;
+        use crate::KernelResult;
         use crate::expressions::scalars::{ArrayData, DecimalData, MapData, StructData};
         use crate::expressions::{
             BinaryExpressionOp, BinaryPredicateOp, ColumnName, Expression,
-            ExpressionStructPatchBuilder, MapToStructOptions, Predicate, Scalar, UnaryExpressionOp,
+            ExpressionStructPatchBuilder, MapToStructOptions, OpaqueExpressionOp,
+            OpaquePredicateOp, Predicate, Scalar, ScalarExpressionEvaluator, UnaryExpressionOp,
             col, column_name, expr, lit, null_lit,
+        };
+        use crate::kernel_predicates::{
+            DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
+            IndirectDataSkippingPredicateEvaluator,
         };
         use crate::mumbling::tests::encode_positions;
         use crate::schema::{ArrayType, DataType, DecimalType, MapType, schema_ref};
@@ -2450,9 +2456,6 @@ mod tests {
 
         #[test]
         fn test_opaque_expression_serialize_fails() {
-            use crate::KernelResult;
-            use crate::expressions::{OpaqueExpressionOp, ScalarExpressionEvaluator};
-
             #[derive(Debug, PartialEq)]
             struct TestOpaqueExprOp;
 
@@ -2476,13 +2479,6 @@ mod tests {
 
         #[test]
         fn test_opaque_predicate_serialize_fails() {
-            use crate::KernelResult;
-            use crate::expressions::{OpaquePredicateOp, ScalarExpressionEvaluator};
-            use crate::kernel_predicates::{
-                DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
-                IndirectDataSkippingPredicateEvaluator,
-            };
-
             #[derive(Debug, PartialEq)]
             struct TestOpaquePredOp;
 

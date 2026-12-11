@@ -1614,6 +1614,7 @@ mod tests {
         ArrayType, DataType, MapType, SchemaRef, StructField, StructType, schema, schema_ref,
     };
     use crate::unit_test_utils::assert_result_error_with_message;
+    use crate::{arrow, schema};
 
     fn create_test_batch() -> RecordBatch {
         let schema = ArrowSchema::new(vec![
@@ -3898,8 +3899,6 @@ mod tests {
 
     #[test]
     fn test_map_to_struct_basic() {
-        use crate::arrow::array::Date32Array;
-
         let batch = create_partition_map_batch();
         let output_schema = schema! {
             nullable "region": STRING,
@@ -4449,7 +4448,7 @@ mod tests {
         let blobs = structs
             .column(1)
             .as_any()
-            .downcast_ref::<crate::arrow::array::BinaryArray>()
+            .downcast_ref::<arrow::array::BinaryArray>()
             .unwrap();
         assert!(!blobs.is_null(0));
         assert_eq!(blobs.value(0), b"");
@@ -4457,15 +4456,13 @@ mod tests {
         let counts = structs
             .column(2)
             .as_any()
-            .downcast_ref::<crate::arrow::array::Int32Array>()
+            .downcast_ref::<arrow::array::Int32Array>()
             .unwrap();
         assert!(counts.is_null(0));
     }
 
     #[test]
     fn test_map_to_struct_date_and_fractional_timestamp() {
-        use crate::arrow::array::{Date32Array, TimestampMicrosecondArray};
-
         let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
         builder.keys().append_value("d");
         builder.values().append_value("2024-01-15");
@@ -4974,10 +4971,7 @@ mod tests {
     }
 
     fn int_array_ty(contains_null: bool) -> DataType {
-        DataType::from(crate::schema::ArrayType::new(
-            DataType::INTEGER,
-            contains_null,
-        ))
+        DataType::from(schema::ArrayType::new(DataType::INTEGER, contains_null))
     }
 
     /// Single-column int batch of arbitrary length (column `a`). Used to drive both the
@@ -5176,7 +5170,7 @@ mod tests {
         #[case] expected: Vec<Vec<Vec<i32>>>,
     ) {
         let batch = create_test_batch();
-        let array_ty = DataType::from(crate::schema::ArrayType::new(struct_schema, false));
+        let array_ty = DataType::from(schema::ArrayType::new(struct_schema, false));
         let result = evaluate_expression(&expr, &batch, Some(&array_ty)).unwrap();
         let list = result.as_list::<i32>();
         assert_eq!(list.len(), expected.len());
@@ -5202,7 +5196,7 @@ mod tests {
         // inner null through to the output.
         let batch = ab_batch_with_b_nulls();
         let inner_field_schema = schema! { nullable "value": INTEGER };
-        let array_ty = DataType::from(crate::schema::ArrayType::new(
+        let array_ty = DataType::from(schema::ArrayType::new(
             inner_field_schema,
             /* contains_null = */ false,
         ));

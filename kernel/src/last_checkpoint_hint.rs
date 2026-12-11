@@ -17,7 +17,7 @@ use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
 use crate::path::{CheckpointInstance, ParsedLogPath};
 use crate::schema::SchemaRef;
-use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version};
+use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version, schema};
 
 /// Name of the _last_checkpoint file that provides metadata about the last checkpoint
 /// created for the table. This file is used as a hint for the engine to quickly locate
@@ -294,7 +294,7 @@ impl LastCheckpointHint {
         v2_checkpoint: Option<LastCheckpointV2>,
     ) -> KernelResult<Self> {
         let checkpoint_schema = checkpoint_schema
-            .map(|schema| serde_json::from_str::<crate::schema::StructType>(&schema).map(Arc::new))
+            .map(|schema| serde_json::from_str::<schema::StructType>(&schema).map(Arc::new))
             .transpose()?;
         Ok(Self {
             version,
@@ -578,15 +578,25 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::actions::ContentRoot;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::arrow;
     use crate::engine::sync::SyncEngine;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::engine::to_json_bytes;
     use crate::engine::{CancellableEngine, DelegatingEngine};
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::engine_data::FilteredEngineData;
     use crate::metrics::MetricEvent;
     use crate::schema::schema;
     use crate::table_features::TableFeature;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils::parse_json_batch;
     use crate::unit_test_utils::{
-        CapturingReporter, create_log_path, install_thread_local_metrics_reporter,
+        CapturingReporter, create_log_path, install_thread_local_metrics_reporter, load_test_table,
     };
-    use crate::{Engine, KernelResultIterator, Result};
+    use crate::{Engine, FileSlice, KernelResultIterator, Result, unit_test_utils};
 
     fn assert_read_outcome(reporter: &CapturingReporter, expected: LastCheckpointReadOutcome) {
         let reads: Vec<_> = reporter
@@ -1045,11 +1055,6 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn checkpoint_action_cross_serializes_between_log_and_hint() -> KernelResult<()> {
-        use crate::actions::ContentRoot;
-        use crate::engine::to_json_bytes;
-        use crate::engine_data::FilteredEngineData;
-        use crate::unit_test_utils::parse_json_batch;
-
         // A fully-populated action: every element kind, both sidecar `type`s.
         let action = CheckpointAction {
             version: 7,
@@ -1083,7 +1088,7 @@ mod tests {
         // serde -> JSON array -> log path: reparses to the identical typed action.
         let array = serde_json::to_value(&action).unwrap();
         let commit = serde_json::json!({ "checkpoint": array }).to_string();
-        let data = parse_json_batch(crate::arrow::array::StringArray::from(vec![commit]));
+        let data = parse_json_batch(arrow::array::StringArray::from(vec![commit]));
         let parsed = CheckpointAction::try_new_from_data(data.as_ref())?
             .expect("checkpoint action should round-trip through serde");
         assert_eq!(parsed, action);
@@ -1447,8 +1452,6 @@ mod tests {
         config: &[("delta.checkpointPolicy", "v2")],
     })]
     fn v2_last_checkpoint_hint_contents(#[case] expected: ExpectedHint) -> Result<()> {
-        use crate::unit_test_utils::load_test_table;
-
         let ExpectedHint {
             table,
             version: expected_version,
@@ -1619,7 +1622,7 @@ mod tests {
         }
         fn read_files(
             &self,
-            _files: Vec<crate::FileSlice>,
+            _files: Vec<FileSlice>,
         ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
             let Some(behavior) = self.0 else {
                 panic!("read_files should not be called");
@@ -1666,7 +1669,7 @@ mod tests {
             .with_storage_handler(Arc::new(TestStorageHandler(None)));
         let engine = CancellableEngine::new(
             &engine,
-            Arc::new(crate::unit_test_utils::TestCancellationToken::cancelled()),
+            Arc::new(unit_test_utils::TestCancellationToken::cancelled()),
         );
         let result = LastCheckpointHint::try_read(
             engine.storage_handler().as_ref(),

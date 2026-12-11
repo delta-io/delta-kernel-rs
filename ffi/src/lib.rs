@@ -2014,6 +2014,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::error;
     use crate::error::FFIKernelError;
     use crate::ffi_test_utils::{
         TEST_ERROR_ALLOCATORS, allocate_str, assert_extern_result_delta_error,
@@ -2023,7 +2024,7 @@ mod tests {
 
     unsafe extern "C" fn allocate_null_err(
         _: *mut std::ffi::c_void,
-        _: *const crate::error::allocation::KernelErrorInfo,
+        _: *const error::allocation::KernelErrorInfo,
     ) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }

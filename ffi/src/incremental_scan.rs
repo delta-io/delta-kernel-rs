@@ -455,9 +455,9 @@ mod tests {
     #[cfg(feature = "default-engine-base")]
     use crate::scan::free_scan_metadata_arrow_result;
     use crate::{
-        NullableCvoid, TryFromStringSlice, engine_to_handle, free_engine, free_snapshot,
-        get_snapshot_builder, kernel_string_slice, snapshot_builder_build,
-        snapshot_builder_with_version,
+        FfiCheckpointWriteResult, NullableCvoid, TryFromStringSlice, checkpoint_snapshot,
+        engine_to_handle, free_engine, free_snapshot, get_snapshot_builder, kernel_string_slice,
+        snapshot_builder_build, snapshot_builder_with_version, version,
     };
 
     /// Build an in-memory engine handle and a snapshot pinned to the last version, from a v0
@@ -1049,8 +1049,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn build_returns_none_when_range_not_covered() -> KernelResult<()> {
         use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
-
-        use crate::{FfiCheckpointWriteResult, checkpoint_snapshot, version};
 
         let table_root = "memory:///";
         let storage = Arc::new(InMemory::new());

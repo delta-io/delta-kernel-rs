@@ -36,7 +36,8 @@ use crate::snapshot::Snapshot;
 use crate::table_configuration::InCommitTimestampEnablement;
 use crate::utils::require;
 use crate::{
-    Engine, Error, KernelError as DeltaError, KernelResult, KernelResultIterator, Version,
+    DeltaError as ProtocolDeltaError, Engine, Error, KernelError as DeltaError, KernelResult,
+    KernelResultIterator, Result as DeltaResult, Version,
 };
 
 pub(crate) mod search;
@@ -731,7 +732,7 @@ fn get_earliest_published_commit_version(
     engine: &dyn Engine,
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
-) -> crate::Result<Version> {
+) -> DeltaResult<Version> {
     let listing =
         list_delta_log_for_earliest_commit(engine, log_root, earliest_ratified_commit_version)?;
     listing
@@ -780,7 +781,7 @@ fn get_earliest_recreatable_commit(
     engine: &dyn Engine,
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
-) -> crate::Result<Version> {
+) -> DeltaResult<Version> {
     let mut last_complete_checkpoint: Option<Version> = None;
     // Tracks (version, num_parts) -> set of part numbers observed so far, for multi-part
     // checkpoint completeness.
@@ -902,7 +903,7 @@ pub fn get_earliest_commit(
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
     commit_type: HistoryCommitType,
-) -> crate::Result<Version> {
+) -> DeltaResult<Version> {
     match commit_type {
         HistoryCommitType::Published => get_earliest_published_commit_version(
             engine,
@@ -924,14 +925,14 @@ fn list_delta_log_for_earliest_commit(
     engine: &dyn Engine,
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
-) -> crate::Result<impl KernelResultIterator<ParsedLogPath> + use<>> {
+) -> DeltaResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
     // Listing inherits any token bound to the engine's storage handler.
     // TODO(#3188): accept cancellation tokens on the history-manager entry points.
     let mut listing =
         list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?
             .peekable();
     if listing.peek().is_none() && earliest_ratified_commit_version.is_none() {
-        return Err(crate::DeltaError::path_does_not_exist(
+        return Err(ProtocolDeltaError::path_does_not_exist(
             log_root.as_str(),
             Some(Box::new(DeltaError::EmptyLog)),
         )
@@ -964,8 +965,8 @@ mod tests {
     use crate::unit_test_utils::{Action, LocalMockTable, TestCancellationToken};
     use crate::utils::FoldWithOption as _;
     use crate::{
-        EngineData, FileDataReadResultIterator, FileMeta, FileSize, FilteredEngineData,
-        JsonHandler, KernelError, KernelResultIterator, PredicateRef, Version,
+        DeltaErrorCondition, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
+        FilteredEngineData, JsonHandler, KernelError, KernelResultIterator, PredicateRef, Version,
     };
 
     fn get_test_schema() -> SchemaRef {
@@ -1675,7 +1676,7 @@ mod tests {
         assert!(
             matches!(
                 res,
-                Err(crate::KernelError::LogHistory(ref e))
+                Err(KernelError::LogHistory(ref e))
                     if matches!(**e, LogHistoryError::InvalidTimestampRange { .. })
             ),
             "{res:?}"
@@ -1702,7 +1703,7 @@ mod tests {
         assert!(
             matches!(
                 res,
-                Err(crate::KernelError::LogHistory(ref e))
+                Err(KernelError::LogHistory(ref e))
                     if matches!(**e, LogHistoryError::EmptyTimestampRange { between_version: 0, .. })
             ),
             "{res:?}"
@@ -2401,7 +2402,7 @@ mod tests {
     }
 
     impl Expected {
-        fn assert_result(self, result: crate::Result<Version>, log_root: &Url) {
+        fn assert_result(self, result: DeltaResult<Version>, log_root: &Url) {
             match self {
                 Self::Version(v) => assert_eq!(result.unwrap(), v),
                 Self::PathDoesNotExist => {
@@ -2410,7 +2411,7 @@ mod tests {
                     };
                     assert_eq!(
                         error.condition(),
-                        crate::DeltaErrorCondition::DeltaPathDoesNotExist
+                        DeltaErrorCondition::DeltaPathDoesNotExist
                     );
                 }
                 Self::NoCommitsFound => assert!(

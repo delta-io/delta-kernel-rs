@@ -927,6 +927,11 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::OptionalValue;
+    #[cfg(feature = "default-engine-base")]
+    use crate::engine_data::ArrowFFIData;
+    #[cfg(feature = "default-engine-base")]
+    use crate::error::EngineExecResult;
     use crate::expressions::FfiMapToStructOptions;
 
     #[rstest]
@@ -939,7 +944,7 @@ mod tests {
             MapToStructOptions::default().with_timestamp_timezone(timezone)
         });
         let ffi_timezone = timestamp_timezone
-            .map(|timezone| crate::kernel_string_slice!(timezone))
+            .map(|timezone| kernel_string_slice!(timezone))
             .into();
         let ffi_options = FfiMapToStructOptions {
             timestamp_timezone: ffi_timezone,
@@ -961,7 +966,7 @@ mod tests {
         let child = wrap_expression(&mut state, col!("partitionValues"));
         let invalid_utf8 = [0xff_u8];
         let options = FfiMapToStructOptions {
-            timestamp_timezone: crate::OptionalValue::Some(KernelStringSlice {
+            timestamp_timezone: OptionalValue::Some(KernelStringSlice {
                 ptr: invalid_utf8.as_ptr().cast(),
                 len: invalid_utf8.len(),
             }),
@@ -1405,9 +1410,6 @@ mod tests {
         use std::ffi::c_void;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use crate::engine_data::ArrowFFIData;
-        use crate::error::EngineExecResult;
-
         static FREED: AtomicUsize = AtomicUsize::new(0);
 
         unsafe extern "C" fn stub_eval(
@@ -1502,9 +1504,6 @@ mod tests {
         use delta_kernel::scan::state::ScanFile;
         use delta_kernel_default_engine::DefaultEngineBuilder;
         use test_utils::add_commit;
-
-        use crate::engine_data::ArrowFFIData;
-        use crate::error::EngineExecResult;
 
         static CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1656,9 +1655,6 @@ mod tests {
         use delta_kernel::scan::state::ScanFile;
         use delta_kernel_default_engine::DefaultEngineBuilder;
         use test_utils::add_commit;
-
-        use crate::engine_data::ArrowFFIData;
-        use crate::error::EngineExecResult;
 
         // Contract violation: skip (false) any row whose min/max bounds are null instead of
         // keeping it. Remove rows carry null stats, so without a kernel-side guard this would

@@ -24,7 +24,6 @@ use crate::expressions::{
 use crate::kernel_predicates::{
     DataSkippingPredicateEvaluator as _, DirectDataSkippingPredicateEvaluator,
     DirectPredicateEvaluator, IndirectDataSkippingPredicateEvaluator,
-    KernelPredicateEvaluator as _,
 };
 use crate::parquet::arrow::ArrowWriter;
 use crate::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
@@ -36,7 +35,7 @@ use crate::parquet::file::serialized_reader::SerializedFileReader;
 use crate::parquet::schema::types::{ColumnPath, Type};
 use crate::scan::data_skipping::as_checkpoint_skipping_predicate;
 use crate::schema::PrimitiveType;
-use crate::{KernelResult, Predicate};
+use crate::{KernelResult, Predicate, arrow, parquet};
 
 /// Empty partition column set for tests that don't need partition columns.
 static NO_PARTITIONS: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
@@ -1598,7 +1597,7 @@ fn build_stat_column(
     stat_name: &str,
     col_path: &[&str],
     values: Arc<Int64Array>,
-) -> (Arc<Field>, Arc<dyn crate::arrow::array::Array>) {
+) -> (Arc<Field>, Arc<dyn arrow::array::Array>) {
     let (col_field, col_array) = wrap_in_nested_struct(col_path, values);
     let stat_struct = StructArray::from(vec![(col_field.clone(), col_array)]);
     let stat_field = Arc::new(Field::new(
@@ -1651,7 +1650,7 @@ fn write_checkpoint_parquet(
         true,
     ));
 
-    let mut add_children: Vec<(Arc<Field>, Arc<dyn crate::arrow::array::Array>)> =
+    let mut add_children: Vec<(Arc<Field>, Arc<dyn arrow::array::Array>)> =
         vec![(stats_parsed_field, Arc::new(stats_struct))];
 
     if let Some(part_values) = part_values {
@@ -1683,7 +1682,7 @@ fn write_checkpoint_parquet(
 
 fn checkpoint_row_group_metadata(
     tmp: &tempfile::NamedTempFile,
-) -> crate::parquet::file::metadata::ParquetMetaData {
+) -> parquet::file::metadata::ParquetMetaData {
     let file = File::open(tmp.path()).unwrap();
     let reader = SerializedFileReader::new(file).unwrap();
     reader.metadata().clone()

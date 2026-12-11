@@ -435,6 +435,7 @@ mod tests {
     use test_utils::{assert_batches_sorted_eq, sort_lines};
 
     use super::*;
+    use crate::arrow;
     use crate::arrow::array::{BooleanArray, StringArray, StructArray};
     use crate::arrow::buffer::NullBuffer;
     use crate::arrow::datatypes::Field;
@@ -483,7 +484,7 @@ mod tests {
     fn first_non_null_on_struct_field(
         #[values(false, true)] all_children_null: bool,
     ) -> KernelResult<()> {
-        let fields: crate::arrow::datatypes::Fields = vec![
+        let fields: arrow::datatypes::Fields = vec![
             Arc::new(Field::new("path", ArrowDataType::Utf8, true)),
             Arc::new(Field::new("size", ArrowDataType::Int64, true)),
         ]
@@ -815,11 +816,11 @@ mod tests {
             Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
         )]));
         // Make the middle struct itself NULL while keeping child arrays aligned.
-        let validity = crate::arrow::buffer::BooleanBuffer::from(vec![true, false, true]);
+        let validity = arrow::buffer::BooleanBuffer::from(vec![true, false, true]);
         let structs = Arc::new(StructArray::new(
             nested.fields().clone(),
             nested.columns().to_vec(),
-            Some(crate::arrow::buffer::NullBuffer::new(validity)),
+            Some(arrow::buffer::NullBuffer::new(validity)),
         ));
         let input = RecordBatch::try_from_iter([("payload", structs as ArrayRef)])?;
         let aggregate = Aggregate {

@@ -34,6 +34,8 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_conversion::{TryIntoArrow as _, parquet_field_id_metadata};
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics;
 use crate::metrics::{MetricEvent, MetricsReporter, WithMetricsReporterLayer as _};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::local::LocalFileSystem;
@@ -54,7 +56,8 @@ use crate::table_properties::{
 use crate::transaction::create_table::create_table;
 use crate::transaction::{BASE_ADD_FILES_SCHEMA, CreateTable, Transaction};
 use crate::{
-    Engine, EngineData, FileMeta, KernelError, KernelResult, Result, Snapshot, SnapshotRef, Version,
+    Engine, EngineData, FileMeta, KernelError, KernelResult, Result, Snapshot, SnapshotRef,
+    Version, cancellation,
 };
 
 /// Parses `path` (a full URL string) into a [`ParsedLogPath`] with zero size, for building
@@ -96,7 +99,7 @@ impl CapturingReporter {
 #[cfg(feature = "declarative-plans")]
 pub(crate) fn assert_scan_plan_metrics<T>(
     generate: impl FnOnce() -> T,
-    check: impl FnOnce(&crate::metrics::ScanPlanReport),
+    check: impl FnOnce(&metrics::ScanPlanReport),
 ) -> T {
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -112,7 +115,7 @@ pub(crate) fn assert_scan_plan_metrics<T>(
     let [event] = reports.as_slice() else {
         panic!("expected one scan-plan report: {events:?}")
     };
-    assert_ne!(event.ctx.operation_id, crate::metrics::MetricId::nil());
+    assert_ne!(event.ctx.operation_id, metrics::MetricId::nil());
     check(event);
     result
 }
@@ -1994,11 +1997,11 @@ impl TestCancellationToken {
     }
 }
 
-impl crate::cancellation::CancellationToken for TestCancellationToken {
+impl cancellation::CancellationToken for TestCancellationToken {
     fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
-    fn cancelled_future(&self) -> crate::cancellation::CancelledFuture<'_> {
+    fn cancelled_future(&self) -> cancellation::CancelledFuture<'_> {
         Box::pin(std::future::ready(()))
     }
 }

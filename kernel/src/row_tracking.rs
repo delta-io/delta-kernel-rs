@@ -51,7 +51,7 @@ pub(crate) fn parse_row_tracking_high_water_mark(configuration: &str) -> KernelR
 }
 
 impl TryFrom<RowTrackingDomainMetadata> for DomainMetadata {
-    type Error = crate::KernelError;
+    type Error = KernelError;
 
     fn try_from(metadata: RowTrackingDomainMetadata) -> KernelResult<Self> {
         Ok(DomainMetadata::new(

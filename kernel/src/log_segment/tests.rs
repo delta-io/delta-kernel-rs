@@ -18,7 +18,7 @@ use crate::actions::{
     METADATA_NAME, MIN_VALUES, NUM_RECORDS, REMOVE_NAME, Remove, SIDECAR_FILE_SCHEMA_TAG,
     SIDECAR_NAME, Sidecar, get_all_actions_schema, get_commit_schema,
 };
-use crate::arrow::array::{StringArray, StructArray};
+use crate::arrow::array::{Array, AsArray, MapArray, StringArray, StructArray};
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::engine::arrow_expression::evaluate_expression::extract_column_ref;
 use crate::engine::sync::SyncEngine;
@@ -44,6 +44,8 @@ use crate::scan::test_utils::{
 use crate::scan::{
     CHECKPOINT_READ_SCHEMA, CHECKPOINT_READ_SCHEMA_NO_JSON_STATS, COMMIT_READ_SCHEMA,
 };
+#[cfg(feature = "geo-type-in-dev")]
+use crate::schema;
 use crate::schema::{
     DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType, schema, schema_ref,
 };
@@ -4683,7 +4685,7 @@ fn test_schema_has_compatible_stats_parsed_variant_against_struct(
 #[case::geometry(Some(geometry_type("EPSG:4326")), true)]
 #[case::different_crs(Some(geometry_type("EPSG:3857")), false)]
 #[case::geography(
-    Some(geography_type("EPSG:4326", crate::schema::EdgeInterpolationAlgorithm::Spherical)),
+    Some(geography_type("EPSG:4326", schema::EdgeInterpolationAlgorithm::Spherical)),
     false
 )]
 #[case::string(Some(DataType::STRING), false)]
@@ -4716,7 +4718,7 @@ fn geometry_stats_checkpoint_compatibility(
 #[rstest]
 #[case::binary_to_geography(
     DataType::BINARY,
-    geography_type("EPSG:4326", crate::schema::EdgeInterpolationAlgorithm::Spherical)
+    geography_type("EPSG:4326", schema::EdgeInterpolationAlgorithm::Spherical)
 )]
 #[case::geometry_to_binary(geometry_type("EPSG:4326"), DataType::BINARY)]
 fn geometry_stats_compatibility_does_not_admit_other_conversions(
@@ -5227,7 +5229,6 @@ fn assert_log_segment_extended(orig: LogSegment, new: LogSegment) {
 
     // Check: What should be the same
     fn normalize(log_segment: LogSegment) -> LogSegment {
-        use crate::log_segment_files::LogSegmentFiles;
         LogSegment {
             end_version: 0,
             listed: LogSegmentFiles {
@@ -6223,8 +6224,6 @@ async fn read_actions_with_null_map_values(
     #[case] map_field: &str,
     #[case] json_action: &str,
 ) {
-    use crate::arrow::array::{Array, AsArray, MapArray, StructArray};
-
     let store = Arc::new(InMemory::new());
     let log_root = Url::parse("memory:///_delta_log/").unwrap();
 

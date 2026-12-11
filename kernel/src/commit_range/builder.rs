@@ -14,7 +14,7 @@ use crate::log_segment_files::{
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::snapshot::SnapshotRef;
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, KernelResultIterator, LogPath, Version};
+use crate::{Engine, KernelError, KernelResult, KernelResultIterator, LogPath, Version, utils};
 
 /// Builder for a [`CommitRange`].
 ///
@@ -451,7 +451,7 @@ impl CommitRangeBuilder {
 
     /// Parse the stored table-root string into a [`Url`].
     fn parse_table_root(table_root: &str) -> KernelResult<Url> {
-        crate::utils::try_parse_uri(table_root)
+        utils::try_parse_uri(table_root)
     }
 }
 
@@ -547,7 +547,10 @@ mod tests {
     use crate::engine::sync::SyncEngine;
     use crate::path::LogPathFileType;
     use crate::utils::FoldWithOption as _;
-    use crate::{Engine, FileMeta, KernelResultIterator, LogPath, Snapshot, StorageHandler};
+    use crate::{
+        Engine, FileMeta, FileSlice, KernelResultIterator, LogPath, Snapshot, StorageHandler,
+        commit_range,
+    };
 
     #[derive(Default)]
     struct TestStorageHandler {
@@ -608,7 +611,7 @@ mod tests {
 
         fn read_files(
             &self,
-            _files: Vec<crate::FileSlice>,
+            _files: Vec<FileSlice>,
         ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
             panic!("commit range construction must not read files");
         }
@@ -738,7 +741,7 @@ mod tests {
     ) {
         // GIVEN: a log with a gap at v7 and a later commit at v8.
         let (engine, table_root) =
-            crate::commit_range::tests::engine_with_commits(&[(5, ""), (6, ""), (8, "")]).await;
+            commit_range::tests::engine_with_commits(&[(5, ""), (6, ""), (8, "")]).await;
 
         // WHEN: build a range without validating its completeness.
         let range = CommitRange::builder_for(table_root, 5)

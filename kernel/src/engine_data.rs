@@ -11,7 +11,7 @@ use crate::expressions::ArrayData;
 use crate::log_replay::HasSelectionVector;
 use crate::schema::{ColumnName, DataType, SchemaRef};
 use crate::utils::require;
-use crate::{AsAny, KernelError, KernelResult};
+use crate::{AsAny, KernelError, KernelResult, PredicateEvaluator};
 
 /// Engine data paired with a selection vector indicating which rows are logically selected.
 ///
@@ -660,7 +660,7 @@ pub trait EngineData: AsAny {
 /// Evaluates a predicate on the batch, extracts the resulting selection vector, and applies
 /// it to filter out rows that don't satisfy the predicate.
 pub(crate) fn filter_by_predicate(
-    filter: &dyn crate::PredicateEvaluator,
+    filter: &dyn PredicateEvaluator,
     batch: Box<dyn EngineData>,
 ) -> KernelResult<Box<dyn EngineData>> {
     let predicate_result = filter.evaluate(batch.as_ref())?;
@@ -684,7 +684,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::arrow::array::{RecordBatch, StringArray};
+    use crate::arrow::array::{BinaryArray, RecordBatch, StringArray};
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
@@ -796,8 +796,6 @@ mod tests {
 
     #[test]
     fn test_get_binary_some_value() {
-        use crate::arrow::array::BinaryArray;
-
         // Use Arrow's BinaryArray implementation
         let binary_data: Vec<Option<&[u8]>> = vec![Some(b"hello"), Some(b"world"), None];
         let binary_array = BinaryArray::from(binary_data);
@@ -820,8 +818,6 @@ mod tests {
 
     #[test]
     fn test_get_binary_required() {
-        use crate::arrow::array::BinaryArray;
-
         let binary_data: Vec<Option<&[u8]>> = vec![Some(b"hello")];
         let binary_array = BinaryArray::from(binary_data);
 
@@ -835,8 +831,6 @@ mod tests {
 
     #[test]
     fn test_get_binary_required_missing() {
-        use crate::arrow::array::BinaryArray;
-
         let binary_data: Vec<Option<&[u8]>> = vec![None];
         let binary_array = BinaryArray::from(binary_data);
 
@@ -853,8 +847,6 @@ mod tests {
 
     #[test]
     fn test_get_binary_empty_bytes() {
-        use crate::arrow::array::BinaryArray;
-
         let binary_data: Vec<Option<&[u8]>> = vec![Some(b"")];
         let binary_array = BinaryArray::from(binary_data);
 

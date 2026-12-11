@@ -18,6 +18,8 @@ use tracing::{debug, trace};
 use url::Url;
 
 use super::handle::Handle;
+#[cfg(feature = "declarative-plans")]
+use crate::KernelOwnedBytes;
 use crate::delta_types::FfiColumnNameArray;
 #[cfg(feature = "default-engine-base")]
 use crate::engine_data::ArrowFFIData;
@@ -534,9 +536,9 @@ pub unsafe extern "C" fn scan_physical_schema(scan: Handle<SharedScan>) -> Handl
 /// return it as proto-serialized [`Operation`](delta_kernel::Operation) bytes.
 ///
 /// On success, returns an [`OptionalValue`]:
-/// - [`OptionalValue::Some`] wraps a [`KernelOwnedBytes`](crate::KernelOwnedBytes) buffer holding
-///   the proto-serialized `delta.kernel.operation.Operation` message (a `QueryPlan`). The engine
-///   owns the buffer and must free it with [`free_kernel_bytes`](crate::free_kernel_bytes).
+/// - [`OptionalValue::Some`] wraps a [`KernelOwnedBytes`] buffer holding the proto-serialized
+///   `delta.kernel.operation.Operation` message (a `QueryPlan`). The engine owns the buffer and
+///   must free it with [`free_kernel_bytes`](crate::free_kernel_bytes).
 /// - [`OptionalValue::None`] means there is no plan to execute because the scan's predicate
 ///   statically skips all files.
 ///
@@ -549,7 +551,7 @@ pub unsafe extern "C" fn scan_physical_schema(scan: Handle<SharedScan>) -> Handl
 pub unsafe extern "C" fn scan_declarative_metadata_plan(
     scan: Handle<SharedScan>,
     engine: Handle<SharedExternEngine>,
-) -> ExternResult<OptionalValue<crate::KernelOwnedBytes>> {
+) -> ExternResult<OptionalValue<KernelOwnedBytes>> {
     let scan = unsafe { scan.as_ref() };
     let extern_engine = unsafe { engine.as_ref() };
     let result = catch_panic(|| {
@@ -563,7 +565,7 @@ pub unsafe extern "C" fn scan_declarative_metadata_plan(
 fn scan_declarative_metadata_plan_impl(
     scan: &Scan,
     engine: &dyn delta_kernel::Engine,
-) -> KernelResult<OptionalValue<crate::KernelOwnedBytes>> {
+) -> KernelResult<OptionalValue<KernelOwnedBytes>> {
     let plan = scan.declarative_metadata_scan_plan(engine)?;
     Ok(plan
         .map(|plan| {
@@ -1896,7 +1898,7 @@ mod scan_builder_tests {
         let invalid_utf8 = [0xffu8];
         let missing_name = "missing";
         let missing = [kernel_string_slice!(missing_name)];
-        let invalid_string = [crate::KernelStringSlice {
+        let invalid_string = [KernelStringSlice {
             ptr: invalid_utf8.as_ptr().cast(),
             len: 1,
         }];
@@ -1997,16 +1999,18 @@ mod scan_metadata_arrow_tests {
     };
     use crate::engine_data::ArrowFFIData;
     use crate::ffi_test_utils::{ok_or_panic, setup_snapshot};
-    use crate::{free_engine, free_snapshot};
+    use crate::{
+        OptionalValue, SharedExternEngine, SharedSnapshot, free_engine, free_snapshot, handle,
+    };
 
     /// Sets up engine, snapshot, scan, and scan metadata iterator from the given test actions.
     async fn setup_scan_iter(
         actions: Vec<TestAction>,
     ) -> (
-        crate::handle::Handle<crate::SharedExternEngine>,
-        crate::handle::Handle<crate::SharedSnapshot>,
-        crate::handle::Handle<SharedScan>,
-        crate::handle::Handle<SharedScanMetadataIterator>,
+        handle::Handle<SharedExternEngine>,
+        handle::Handle<SharedSnapshot>,
+        handle::Handle<SharedScan>,
+        handle::Handle<SharedScanMetadataIterator>,
     ) {
         let (engine, snapshot) = setup_snapshot(actions_to_string(actions)).await.unwrap();
         let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
@@ -2354,7 +2358,7 @@ mod scan_metadata_arrow_tests {
         // get_transform_for_row returns None for any row index.
         assert!(transforms.transforms.is_empty());
         let result = unsafe { get_transform_for_row(0, &transforms) };
-        assert!(matches!(result, crate::OptionalValue::None));
+        assert!(matches!(result, OptionalValue::None));
 
         unsafe {
             free_scan_metadata_iter(iter);
@@ -2396,8 +2400,8 @@ mod scan_metadata_arrow_tests {
             if selected {
                 // get_transform_for_row clones the Arc into a Handle; must free it
                 match result {
-                    crate::OptionalValue::Some(handle) => unsafe { handle.drop_handle() },
-                    crate::OptionalValue::None => {
+                    OptionalValue::Some(handle) => unsafe { handle.drop_handle() },
+                    OptionalValue::None => {
                         panic!("selected row {i} should have a transform for partitioned table")
                     }
                 }

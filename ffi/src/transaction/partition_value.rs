@@ -483,8 +483,8 @@ mod tests {
         use super::*;
         use crate::error::{ExternResult, FFIKernelError};
         use crate::ffi_test_utils::{ok_or_panic, recover_error};
-        use crate::kernel_string_slice;
         use crate::tests::get_default_engine;
+        use crate::{free_engine, kernel_string_slice};
 
         #[test]
         fn typed_wrappers_construct_expected_scalars() {
@@ -623,7 +623,7 @@ mod tests {
 
             unsafe {
                 free_partition_value_map(map);
-                crate::free_engine(engine);
+                free_engine(engine);
             }
         }
 
@@ -684,7 +684,7 @@ mod tests {
 
             unsafe {
                 free_partition_value_map(map);
-                crate::free_engine(engine);
+                free_engine(engine);
             }
         }
     }

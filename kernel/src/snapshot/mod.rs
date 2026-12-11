@@ -64,6 +64,8 @@ use crate::metrics::{
     MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
     emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
 };
+#[cfg(test)]
+use crate::object_store;
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanBuilder, PlanExecutorExt};
@@ -81,7 +83,7 @@ use crate::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use crate::utils::require;
 use crate::{
     DeltaError, Engine, Error, KernelError, KernelResult, KernelResultIterator,
-    LogCompactionWriter, Result, Version,
+    LogCompactionWriter, Result, Version, checkpoint,
 };
 
 #[cfg(all(test, feature = "adaptive-metadata-in-dev"))]
@@ -2127,7 +2129,7 @@ impl Snapshot {
         };
         span.record("mode", mode.as_ref());
 
-        let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
+        let metrics = checkpoint::metrics::CheckpointMetrics::new(&span);
         let _metrics_report = metrics.report_on_drop(span.clone());
         let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
 
@@ -2360,7 +2362,7 @@ fn record_publish_phase<T, E>(
 #[cfg(test)]
 async fn commit(
     table_root: impl AsRef<str>,
-    store: &crate::object_store::memory::InMemory,
+    store: &object_store::memory::InMemory,
     version: Version,
     commit: Vec<serde_json::Value>,
 ) {
@@ -2389,10 +2391,10 @@ mod tests {
     use test_utils::{add_commit, delta_path_for_version};
 
     use super::{commit, *};
-    use crate::actions::{DomainMetadata, Protocol};
+    use crate::actions::{self, DomainMetadata, Protocol};
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
-    use crate::committer::{CommitMetadata, CommitResponse, FileSystemCommitter};
+    use crate::committer::{self, CommitMetadata, CommitResponse, FileSystemCommitter};
     use crate::engine::CountingEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
@@ -2414,13 +2416,16 @@ mod tests {
     };
     use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
     use crate::transaction::create_table::create_table;
+    use crate::transaction::data_layout::DataLayout;
     use crate::unit_test_utils::{
         Action, CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
         assert_result_error_with_message, create_log_path, install_thread_local_metrics_reporter,
         metadata_action, serialize_actions, string_array_to_engine_data,
     };
     use crate::utils::FoldWithOption as _;
-    use crate::{FilteredEngineData, KernelError, Result};
+    use crate::{
+        FileMeta, FilteredEngineData, KernelError, ROW_TRACKING_INITIAL_HIGH_WATER_MARK, Result,
+    };
 
     /// Records publication requests and can fail before or after writing the first destination.
     #[derive(Default)]
@@ -3157,7 +3162,7 @@ mod tests {
         // Create a log segment with only checkpoint and no commit file (simulating scenario
         // where a checkpoint exists but the commit file has been cleaned up)
         let checkpoint_parts = vec![
-            ParsedLogPath::new(crate::FileMeta {
+            ParsedLogPath::new(FileMeta {
                 location: url
                     .join("_delta_log/00000000000000000000.checkpoint.parquet")
                     .map_err(KernelError::from)?,
@@ -3470,7 +3475,7 @@ mod tests {
     #[rstest]
     #[case::enabled_without_assigned_ids(
         r#"{"rowIdHighWaterMark":-1}"#,
-        Some(crate::ROW_TRACKING_INITIAL_HIGH_WATER_MARK),
+        Some(ROW_TRACKING_INITIAL_HIGH_WATER_MARK),
         None,
         "memory:///test_row_tracking_high_water_mark_empty/"
     )]
@@ -3804,7 +3809,7 @@ mod tests {
             .into();
         let parsed = handler.parse_json(
             string_array_to_engine_data(json_strings),
-            crate::actions::get_commit_schema().clone(),
+            actions::get_commit_schema().clone(),
         )?;
         let checkpoint = ArrowEngineData::try_from_engine_data(parsed)?;
         let checkpoint: RecordBatch = checkpoint.into();
@@ -4178,9 +4183,6 @@ mod tests {
         #[case] expected_logical: Option<Vec<&str>>,
         #[case] physical_differs: bool,
     ) {
-        use crate::transaction::create_table::create_table;
-        use crate::transaction::data_layout::DataLayout;
-
         let storage = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(storage);
         let schema = schema_ref! {
@@ -4202,10 +4204,7 @@ mod tests {
             .fold_with(column_mapping_mode, |builder, mode| {
                 builder.with_table_properties([("delta.columnMapping.mode", mode)])
             })
-            .build(
-                &engine,
-                Box::new(crate::committer::FileSystemCommitter::new()),
-            )
+            .build(&engine, Box::new(committer::FileSystemCommitter::new()))
             .unwrap()
             .commit(&engine)
             .unwrap();
@@ -4272,7 +4271,7 @@ mod tests {
                     let filename =
                         format!("00000000000000000099.checkpoint.{i:010}.0000000100.parquet");
                     let location = log_root.join(&filename).unwrap();
-                    let part = ParsedLogPath::new(crate::FileMeta {
+                    let part = ParsedLogPath::new(FileMeta {
                         location,
                         last_modified: 0,
                         size: 100,
@@ -4297,7 +4296,7 @@ mod tests {
                     let end = start + 5;
                     let filename = format!("{start:020}.{end:020}.compacted.json");
                     let location = log_root.join(&filename).unwrap();
-                    let comp = ParsedLogPath::new(crate::FileMeta {
+                    let comp = ParsedLogPath::new(FileMeta {
                         location,
                         last_modified: 0,
                         size: 100,

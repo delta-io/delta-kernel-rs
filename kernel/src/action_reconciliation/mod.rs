@@ -20,7 +20,7 @@
 use std::time::Duration;
 
 use crate::table_properties::TableProperties;
-use crate::{KernelError, KernelResult};
+use crate::{KernelError, KernelResult, utils};
 
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod checkpoint_info;
@@ -63,7 +63,7 @@ pub(crate) trait RetentionCalculator {
 
         deleted_file_retention_timestamp_with_time(
             retention_duration,
-            crate::utils::current_time_duration()?,
+            utils::current_time_duration()?,
         )
     }
 
@@ -124,7 +124,7 @@ pub(crate) fn calculate_transaction_expiration_timestamp(
     table_properties
         .set_transaction_retention_duration
         .map(|duration| -> KernelResult<i64> {
-            let now_ms = crate::utils::current_time_ms()?;
+            let now_ms = utils::current_time_ms()?;
 
             let expiration_ms = i64::try_from(duration.as_millis()).map_err(|_| {
                 KernelError::generic("Retention duration exceeds i64 millisecond range")
@@ -142,7 +142,7 @@ mod tests {
     use derive_more::Constructor;
 
     use super::*;
-    use crate::KernelResult;
+    use crate::{KernelResult, utils};
 
     #[test]
     fn test_deleted_file_retention_timestamp_with_time() -> KernelResult<()> {
@@ -216,7 +216,7 @@ mod tests {
         // The result should be current time minus 1 hour (approximately)
         // We can't test exact value due to timing, but we can verify it's reasonable
         let timestamp = result.unwrap();
-        let now_ms = crate::utils::current_time_ms().unwrap();
+        let now_ms = utils::current_time_ms().unwrap();
         let one_hour_ms = 3600 * 1000;
 
         // Should be within a reasonable range (allowing for test execution time)
@@ -263,7 +263,7 @@ mod tests {
         let result = calculator.deleted_file_retention_timestamp()?;
 
         // Should be current time minus 7 days (approximately)
-        let now_ms = crate::utils::current_time_ms().unwrap();
+        let now_ms = utils::current_time_ms().unwrap();
         let seven_days_ms = 7 * 24 * 60 * 60 * 1000;
 
         assert!(result < now_ms);
@@ -302,7 +302,7 @@ mod tests {
         assert!(result.is_some());
 
         let timestamp = result.unwrap();
-        let now_ms = crate::utils::current_time_ms().unwrap();
+        let now_ms = utils::current_time_ms().unwrap();
         let two_hours_ms = 2 * 60 * 60 * 1000;
 
         assert!(timestamp < now_ms);

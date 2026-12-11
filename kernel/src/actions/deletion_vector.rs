@@ -864,11 +864,11 @@ mod tests {
     use roaring::RoaringTreemap;
 
     use super::{DeletionVectorDescriptor, *};
-    use crate::Engine;
     use crate::engine::CancellableEngine;
     use crate::engine::sync::SyncEngine;
     use crate::scan::state::DvInfo;
     use crate::unit_test_utils::{TestCancellationToken, assert_result_error_with_message};
+    use crate::{Engine, scan};
 
     fn dv_relative() -> DeletionVectorDescriptor {
         DeletionVectorDescriptor {
@@ -1480,7 +1480,7 @@ mod tests {
             deletion_vector: Some(descriptor.clone()),
         };
         let rows = info.get_row_indexes(&engine, &parent);
-        let selection = crate::scan::selection_vector(&engine, &descriptor, &parent);
+        let selection = scan::selection_vector(&engine, &descriptor, &parent);
         if cancelled {
             assert!(matches!(rows, Err(Error::Kernel(KernelError::Cancelled))));
             assert!(matches!(

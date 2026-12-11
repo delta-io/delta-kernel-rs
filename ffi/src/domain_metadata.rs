@@ -344,7 +344,10 @@ mod tests {
         TEST_ERROR_ALLOCATORS, allocate_str, assert_extern_result_error_with_message,
         build_snapshot, ok_or_panic, recover_string,
     };
-    use crate::{engine_to_handle, free_engine, free_snapshot, kernel_string_slice};
+    use crate::{
+        Handle, SharedExternEngine, SharedSnapshot, engine_to_handle, ffi_test_utils, free_engine,
+        free_snapshot, kernel_string_slice,
+    };
 
     #[tokio::test]
     async fn test_domain_metadata() -> KernelResult<()> {
@@ -430,7 +433,7 @@ mod tests {
         // dispatchers even when another test thread has no local subscriber.
         let _dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
         let reporter = Arc::new(test_utils::CapturingReporter::default());
-        let _guard = crate::ffi_test_utils::install_thread_local_metrics_reporter(reporter.clone());
+        let _guard = ffi_test_utils::install_thread_local_metrics_reporter(reporter.clone());
         let snapshot =
             unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
 
@@ -611,8 +614,8 @@ mod tests {
     /// Drive `visit_clustering_columns`, collecting every visited column. Returns the count the
     /// FFI symbol reported alongside the visited descriptors.
     unsafe fn collect_clustering_columns(
-        snapshot: &crate::Handle<crate::SharedSnapshot>,
-        engine: &crate::Handle<crate::SharedExternEngine>,
+        snapshot: &Handle<SharedSnapshot>,
+        engine: &Handle<SharedExternEngine>,
     ) -> (Option<usize>, Vec<VisitedColumn>) {
         let collected: Box<Vec<VisitedColumn>> = Box::default();
         let collected_ptr = Box::into_raw(collected);
@@ -659,10 +662,7 @@ mod tests {
         clustering_feature: bool,
         domain_config: Option<&str>,
         follow_up_commits: &[serde_json::Value],
-    ) -> (
-        crate::Handle<crate::SharedExternEngine>,
-        crate::Handle<crate::SharedSnapshot>,
-    ) {
+    ) -> (Handle<SharedExternEngine>, Handle<SharedSnapshot>) {
         let storage = Arc::new(InMemory::new());
         let engine = DefaultEngineBuilder::new(storage.clone()).build();
         let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);

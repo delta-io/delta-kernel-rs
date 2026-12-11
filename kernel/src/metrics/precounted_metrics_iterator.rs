@@ -77,6 +77,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::metrics;
     use crate::metrics::{emit_json_read_completed, emit_parquet_read_completed};
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
@@ -119,10 +120,10 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].context().operation_id, operation_id);
         match &events[0] {
-            crate::metrics::MetricEvent::JsonReadCompleted(e) => {
+            metrics::MetricEvent::JsonReadCompleted(e) => {
                 assert_eq!((e.num_files, e.bytes_read), (2, 37))
             }
-            crate::metrics::MetricEvent::ParquetReadCompleted(e) => {
+            metrics::MetricEvent::ParquetReadCompleted(e) => {
                 assert_eq!((e.num_files, e.bytes_read), (2, 37))
             }
             e => panic!("unexpected read event: {e:?}"),

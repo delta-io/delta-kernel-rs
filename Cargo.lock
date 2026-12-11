@@ -6139,10 +6139,12 @@ version = "0.31.0"
 dependencies = [
  "anyhow",
  "clap",
+ "proc-macro2",
  "rstest",
  "serde",
  "serde_json",
  "sha2",
+ "syn",
  "tempfile",
 ]
 

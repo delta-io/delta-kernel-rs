@@ -210,7 +210,12 @@ mod tests {
     use super::execution_tests::{declarative_metadata, metadata_row_count};
     use super::*;
     use crate::actions::LOG_ADD_SCHEMA;
-    use crate::arrow::array::{Array as _, AsArray as _, StringArray, StructArray};
+    use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
+    use crate::arrow::array::{
+        Array, AsArray as _, BooleanArray, Int64Array, RecordBatch, StringArray as SA, StringArray,
+        StructArray,
+    };
+    use crate::arrow::datatypes::{DataType as ADT, Field, Fields, Schema};
     use crate::checkpoint::CheckpointKind;
     use crate::checkpoint::collation_stats::source_collation_stats;
     use crate::crc::Crc;
@@ -222,6 +227,7 @@ mod tests {
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
+    use crate::parquet::arrow::arrow_writer::ArrowWriter;
     use crate::plans::PlanExecutorExt as _;
     use crate::plans::ir::nodes::{FileType, Operator, Project};
     use crate::plans::ir::plan::PlanNode;
@@ -233,7 +239,9 @@ mod tests {
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, create_log_path,
     };
-    use crate::{Engine as _, KernelError, KernelResult, Result};
+    use crate::{
+        Engine as _, FileMeta, KernelError, KernelResult, Result, checkpoint, last_checkpoint_hint,
+    };
 
     #[derive(ToSchema, TryFromStructData)]
     struct AddPath {
@@ -315,10 +323,10 @@ mod tests {
 
     fn shape(kind: CheckpointKind, parsed_stats: Option<SchemaRef>) -> CheckpointInfo {
         CheckpointInfo {
-            checkpoint_type: crate::checkpoint::SelectedCheckpointType::V2,
+            checkpoint_type: checkpoint::SelectedCheckpointType::V2,
             leaf_checkpoint_schema: parquet_read_schema(parsed_stats.as_ref(), None).unwrap(),
             sidecars: if kind == CheckpointKind::Manifest {
-                Arc::from([crate::FileMeta {
+                Arc::from([FileMeta {
                     location: log_root().join("_sidecars/leaf.parquet").unwrap(),
                     size: 0,
                     last_modified: 0,
@@ -327,7 +335,7 @@ mod tests {
                 Arc::from([])
             },
             size_in_bytes: 0,
-            last_checkpoint: Box::new(crate::last_checkpoint_hint::LastCheckpointHint {
+            last_checkpoint: Box::new(last_checkpoint_hint::LastCheckpointHint {
                 size_in_bytes: Some(0),
                 ..Default::default()
             }),
@@ -362,13 +370,6 @@ mod tests {
 
     // One add with JSON stats and no `stats_parsed`.
     fn write_parquet_checkpoint(store: &Arc<InMemory>, path: &str) -> KernelResult<()> {
-        use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
-        use crate::arrow::array::{
-            Array, BooleanArray, Int64Array, RecordBatch, StringArray as SA,
-        };
-        use crate::arrow::datatypes::{DataType as ADT, Field, Fields, Schema};
-        use crate::parquet::arrow::arrow_writer::ArrowWriter;
-
         // An empty (non-null) `partitionValues` map for the single row; the canonical add schema
         // requires the field, so the checkpoint file must physically carry it. The inner field
         // names must match kernel's map convention (`key_value` / `key` / `value`).

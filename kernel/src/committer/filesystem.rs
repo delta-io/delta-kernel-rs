@@ -10,7 +10,7 @@ use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanExecutor, RelationRef};
 use crate::{
-    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator,
+    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
 };
 
 /// The `FileSystemCommitter` is an internal implementation of the `Committer` trait which
@@ -29,7 +29,7 @@ impl FileSystemCommitter {
 
     fn commit_response(
         result: KernelResult<FileMeta>,
-        version: crate::Version,
+        version: Version,
     ) -> KernelResult<CommitResponse> {
         match result {
             Ok(file_meta) => {
@@ -137,7 +137,7 @@ mod tests {
     use crate::path::LogRoot;
     use crate::schema::schema_ref;
     use crate::transaction::UpdateTableOperation;
-    use crate::{EngineData, Error, KernelError, create_row};
+    use crate::{EngineData, Error, KernelError, create_row, snapshot};
 
     #[derive(Clone, Copy)]
     enum CommitStyle {
@@ -193,7 +193,7 @@ mod tests {
         let commit_path = Path::from("_delta_log/00000000000000000000.json");
         storage.put(&commit_path, actions.into()).await.unwrap();
 
-        let snapshot = crate::snapshot::SnapshotBuilder::new_for(table_root)
+        let snapshot = snapshot::SnapshotBuilder::new_for(table_root)
             .with_max_catalog_version(0)
             .build(&engine)
             .unwrap();

@@ -15,7 +15,9 @@ use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
 use crate::path::DELTA_LOG_DIR_WITH_SLASH;
 use crate::snapshot::{SnapshotHint, SnapshotRef};
 use crate::utils::{PhantomType, is_absent_local_path, require, try_parse_uri};
-use crate::{DeltaError, Engine, Error, KernelError, KernelResult, Result, Snapshot, Version};
+use crate::{
+    DeltaError, Engine, Error, KernelError, KernelResult, Result, Snapshot, Version, path,
+};
 
 /// Marker for builders that load a snapshot from a table root.
 #[doc(hidden)]
@@ -513,7 +515,7 @@ impl<Mode> SnapshotBuilder<Mode> {
     fn validate_catalog_managed_build_inputs(
         version: Option<Version>,
         max_catalog_version: Option<Version>,
-        log_tail: &[crate::path::ParsedLogPath],
+        log_tail: &[path::ParsedLogPath],
     ) -> Result<()> {
         // TODO(#3421): Move this Delta error classification into validate_catalog_managed_log_tail
         // when CommitRangeBuilder::build and its callers migrate to `Result`.
@@ -665,7 +667,7 @@ pub(super) mod tests {
     use crate::utils::FoldWithOption as _;
     use crate::{DeltaErrorCondition, Result};
 
-    pub(in crate::snapshot) fn setup_test() -> (Arc<SyncEngine>, Arc<DynObjectStore>, String) {
+    pub(in super::super) fn setup_test() -> (Arc<SyncEngine>, Arc<DynObjectStore>, String) {
         let table_root = String::from("memory:///");
         let store = Arc::new(InMemory::new());
         let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
@@ -673,7 +675,7 @@ pub(super) mod tests {
     }
 
     /// Returns the snapshot's active file paths in sorted order.
-    pub(in crate::snapshot) fn scan_paths(
+    pub(in super::super) fn scan_paths(
         snapshot: SnapshotRef,
         engine: &dyn Engine,
     ) -> Result<Vec<String>> {
@@ -686,7 +688,7 @@ pub(super) mod tests {
         Ok(paths)
     }
 
-    pub(in crate::snapshot) async fn create_table(
+    pub(in super::super) async fn create_table(
         store: &Arc<DynObjectStore>,
         table_root: &str,
     ) -> KernelResult<(), Box<dyn std::error::Error>> {
@@ -847,7 +849,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    pub(in crate::snapshot) fn measuring_reporter()
+    pub(in super::super) fn measuring_reporter()
     -> (Arc<CapturingReporter>, tracing::subscriber::DefaultGuard) {
         let reporter = Arc::new(CapturingReporter::default());
         let guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -1277,7 +1279,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    pub(in crate::snapshot) mod catalog_managed_tests {
+    pub(in super::super) mod catalog_managed_tests {
         use rstest::rstest;
         use test_utils::{
             TestAction, actions_to_string, actions_to_string_catalog_managed, add_commit,
@@ -1294,7 +1296,10 @@ pub(super) mod tests {
         use crate::table_features::TableFeature;
         use crate::utils::try_parse_uri;
 
-        pub(in crate::snapshot) fn create_log_path(table_root: &str, commit_path: Path) -> LogPath {
+        pub(in super::super::super) fn create_log_path(
+            table_root: &str,
+            commit_path: Path,
+        ) -> LogPath {
             let table_url = try_parse_uri(table_root).expect("Failed to parse table root");
             let commit_url = table_url.join(commit_path.as_ref()).unwrap();
             let file_meta = FileMeta {
@@ -1307,7 +1312,7 @@ pub(super) mod tests {
 
         /// Creates an in-memory engine, store, and table root with an initial catalog-managed
         /// commit at version 0 (protocol + metadata).
-        pub(in crate::snapshot) async fn setup_catalog_managed_test()
+        pub(in super::super::super) async fn setup_catalog_managed_test()
         -> (Arc<SyncEngine>, Arc<DynObjectStore>, String) {
             let (engine, store, table_root) = setup_test();
             let actions = vec![TestAction::Metadata];

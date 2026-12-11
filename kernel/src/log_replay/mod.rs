@@ -275,10 +275,10 @@ mod tests {
 
     use super::deduplicator::CheckpointDeduplicator;
     use super::*;
-    use crate::KernelResult;
     use crate::engine_data::GetData;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::unit_test_utils::assert_result_error_with_message;
+    use crate::{KernelError, KernelResult};
 
     /// Mock GetData implementation for testing
     struct MockGetData {
@@ -315,7 +315,7 @@ mod tests {
     impl<'a> GetData<'a> for MockGetData {
         fn get_str(&'a self, row_index: usize, field_name: &str) -> KernelResult<Option<&'a str>> {
             if let Some(error_msg) = self.errors.get(&(row_index, field_name.to_string())) {
-                return Err(crate::KernelError::Generic(error_msg.clone()));
+                return Err(KernelError::Generic(error_msg.clone()));
             }
             Ok(self
                 .string_values
@@ -325,7 +325,7 @@ mod tests {
 
         fn get_int(&'a self, row_index: usize, field_name: &str) -> KernelResult<Option<i32>> {
             if let Some(error_msg) = self.errors.get(&(row_index, field_name.to_string())) {
-                return Err(crate::KernelError::Generic(error_msg.clone()));
+                return Err(KernelError::Generic(error_msg.clone()));
             }
             Ok(self
                 .int_values
@@ -335,7 +335,7 @@ mod tests {
 
         fn get_long(&'a self, row_index: usize, field_name: &str) -> KernelResult<Option<i64>> {
             if let Some(error_msg) = self.errors.get(&(row_index, field_name.to_string())) {
-                return Err(crate::KernelError::Generic(error_msg.clone()));
+                return Err(KernelError::Generic(error_msg.clone()));
             }
             Ok(self
                 .long_values

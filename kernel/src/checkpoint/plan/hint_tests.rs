@@ -19,6 +19,7 @@ use crate::metrics::{
     CheckpointSource, DeclarativeCheckpointHintWriteOutcome as HintOutcome,
     DeclarativeCheckpointWriteOutcome as WriteOutcome, MetricEvent, MetricId,
 };
+use crate::object_store::path::Path;
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
 use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
@@ -403,8 +404,7 @@ async fn checkpoint_reports_real_write_and_retry(
         let input = &snapshot.log_segment().listed.checkpoint_parts[0]
             .location
             .location;
-        missing_path =
-            Some(crate::object_store::path::Path::from_url_path(input.path())?.to_string());
+        missing_path = Some(Path::from_url_path(input.path())?.to_string());
         inner.storage_handler().delete(input)?;
     }
     let mut expected_hint = inner

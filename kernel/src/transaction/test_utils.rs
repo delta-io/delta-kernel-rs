@@ -24,7 +24,7 @@ use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::engine_data::FilteredEngineData;
 use crate::object_store::DynObjectStore;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::RelationRef;
+use crate::plans::{self, RelationRef};
 #[cfg(feature = "declarative-plans")]
 use crate::schema::StructType;
 use crate::schema::schema_ref;
@@ -37,7 +37,7 @@ use crate::transaction::{
 use crate::unit_test_utils::create_valid_add_file_batch;
 use crate::{
     Engine, EngineData, KernelError, KernelResult, KernelResultIterator, Result, Snapshot,
-    SnapshotRef,
+    SnapshotRef, arrow,
 };
 
 /// Runs transaction scenarios against either opaque batches or retained relations.
@@ -240,13 +240,14 @@ impl TestTransactionType for UpdateTable {
     }
 }
 
+// The template is expanded at its caller, so its type paths must resolve there.
 #[cfg(feature = "declarative-plans")]
 #[template]
 #[rstest]
 fn test_all_txn_modes(
     #[values(
-        crate::transaction::Imperative::default(),
-        crate::transaction::Declarative::default()
+        delta_kernel::transaction::Imperative::default(),
+        delta_kernel::transaction::Declarative::default()
     )]
     helper: impl TransactionTestHelper,
 ) {
@@ -256,7 +257,7 @@ fn test_all_txn_modes(
 #[template]
 #[rstest]
 fn test_all_txn_modes(
-    #[values(crate::transaction::Imperative::default())] helper: impl TransactionTestHelper,
+    #[values(delta_kernel::transaction::Imperative::default())] helper: impl TransactionTestHelper,
 ) {
 }
 
@@ -293,8 +294,7 @@ pub(super) fn dummy_add_file<S, M: ExecutionMode>(
         ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
         nullable "stats": (txn.stats_schema()?),
     };
-    let arrow_schema: Arc<crate::arrow::datatypes::Schema> =
-        Arc::new(schema.as_ref().try_into_arrow()?);
+    let arrow_schema: Arc<arrow::datatypes::Schema> = Arc::new(schema.as_ref().try_into_arrow()?);
     let columns = arrow_schema
         .fields()
         .iter()
@@ -379,7 +379,7 @@ impl Committer for FailingCommitter {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn crate::plans::PlanExecutor,
+        executor: &dyn plans::PlanExecutor,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {

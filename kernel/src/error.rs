@@ -7,13 +7,15 @@ use std::str::Utf8Error;
 
 use delta_kernel_derive::internal_api;
 
-use crate::Version;
 #[cfg(feature = "default-engine-base")]
 use crate::arrow::error::ArrowError;
 #[cfg(feature = "default-engine-base")]
 use crate::object_store;
+#[cfg(feature = "default-engine-base")]
+use crate::parquet;
 use crate::schema::{DataType, StructType};
 use crate::table_properties::ParseIntervalError;
+use crate::{Version, history_manager};
 
 mod delta_error;
 mod delta_error_condition;
@@ -324,7 +326,7 @@ pub enum KernelError {
     /// An error enountered while working with parquet data
     #[cfg(feature = "default-engine-base")]
     #[error("Arrow error: {0}")]
-    Parquet(#[from] crate::parquet::errors::ParquetError),
+    Parquet(#[from] parquet::errors::ParquetError),
 
     /// An error interacting with the object_store crate
     // We don't use [#from] object_store::Error here as our From impl transforms
@@ -567,7 +569,7 @@ pub enum KernelError {
 
     /// Error during log history operations (timestamp queries, version lookups)
     #[error(transparent)]
-    LogHistory(#[from] Box<crate::history_manager::error::LogHistoryError>),
+    LogHistory(#[from] Box<history_manager::error::LogHistoryError>),
 
     #[cfg(feature = "declarative-plans")]
     #[error(

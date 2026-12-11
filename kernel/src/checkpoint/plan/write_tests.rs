@@ -10,6 +10,7 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
+use crate::expressions::column_name;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
@@ -136,15 +137,13 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .schema;
     assert_eq!(
         disk_schema
-            .field_at(&crate::expressions::column_name!("add.stats_parsed"))
+            .field_at(&column_name!("add.stats_parsed"))
             .is_ok(),
         structured_stats.unwrap_or(false),
     );
     assert_eq!(
         disk_schema
-            .field_at(&crate::expressions::column_name!(
-                "add.partitionValues_parsed"
-            ))
+            .field_at(&column_name!("add.partitionValues_parsed"))
             .is_ok(),
         matches!(state, "partitioned" | "oversized_schema") && structured_stats.unwrap_or(false),
     );

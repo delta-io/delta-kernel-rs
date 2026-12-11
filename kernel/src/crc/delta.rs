@@ -253,6 +253,7 @@ mod tests {
         DeletedRecordCountsHistogram, FileSizeHistogram, SetTransactionState,
         is_incremental_safe_operation,
     };
+    use crate::table_features;
 
     fn base_crc() -> Crc {
         Crc {
@@ -458,8 +459,8 @@ mod tests {
         let new_protocol = Protocol::try_new(
             2,
             5,
-            None::<Vec<crate::table_features::TableFeature>>,
-            None::<Vec<crate::table_features::TableFeature>>,
+            None::<Vec<table_features::TableFeature>>,
+            None::<Vec<table_features::TableFeature>>,
         )
         .unwrap();
         let delta = CrcDelta {
@@ -558,8 +559,8 @@ mod tests {
         Protocol::try_new(
             1,
             2,
-            None::<Vec<crate::table_features::TableFeature>>,
-            None::<Vec<crate::table_features::TableFeature>>,
+            None::<Vec<table_features::TableFeature>>,
+            None::<Vec<table_features::TableFeature>>,
         )
         .unwrap()
     }

@@ -92,8 +92,8 @@ Our trunk branch is named `main`. Here's the typical workflow:
    ```bash
    # run most of our tests, typically sufficient for quick iteration
    cargo test
-   # run clippy
-   cargo clippy --all-features --tests --benches -- -D warnings
+   # run workspace lint checks
+   cargo xtask lint
    # build docs
    cargo doc --workspace --all-features
    # highly recommend editor that automatically formats, but in case you need to:

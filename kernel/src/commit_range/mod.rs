@@ -422,7 +422,7 @@ mod tests {
     use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
     use crate::unit_test_utils::TestCancellationToken;
     use crate::utils::FoldWithOption as _;
-    use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot};
+    use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot, arrow};
 
     /// Open a `CommitRange` over `table-with-dv-small` with a matching anchor snapshot.
     /// `start_version` drives both the range's start version and the snapshot's version.
@@ -783,7 +783,7 @@ mod tests {
     fn single_commit_info_batch(
         commit: &CommitAction,
         engine: &dyn Engine,
-    ) -> crate::arrow::array::StructArray {
+    ) -> arrow::array::StructArray {
         let mut batches = commit.get_actions(engine).unwrap();
         let record_batch = batches
             .next()
@@ -801,7 +801,7 @@ mod tests {
     }
 
     fn commit_info_map(
-        commit_info: &crate::arrow::array::StructArray,
+        commit_info: &arrow::array::StructArray,
         field_name: &str,
     ) -> HashMap<String, Option<String>> {
         let map = commit_info

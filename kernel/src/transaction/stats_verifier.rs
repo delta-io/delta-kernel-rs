@@ -7,13 +7,13 @@
 
 use std::sync::LazyLock;
 
-use crate::KernelResult;
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::error::KernelError;
 use crate::expressions::{ColumnName, column_name};
 use crate::schema::{ColumnNamesAndTypes, DataType, DecimalType, PrimitiveType};
 use crate::utils::require;
+use crate::{EngineData, KernelResult};
 
 /// Verifies that add file statistics contain required columns.
 ///
@@ -34,7 +34,7 @@ impl StatsColumnVerifier {
 
     /// Verify that all files in the provided batches have required statistics.
     #[cfg_attr(not(feature = "internal-api"), allow(unreachable_pub))]
-    pub fn verify(&self, add_files: &[impl AsRef<dyn crate::EngineData>]) -> KernelResult<()> {
+    pub fn verify(&self, add_files: &[impl AsRef<dyn EngineData>]) -> KernelResult<()> {
         if self.required_columns.is_empty() {
             return Ok(());
         }
@@ -318,9 +318,7 @@ impl RowVisitor for ColumnStatsValidator {
 /// Verify that every `add` action has `stats.numRecords` populated. Short-circuits on the first
 /// violation and returns an error containing the `add.path`.
 #[cfg_attr(not(feature = "internal-api"), allow(unreachable_pub))]
-pub fn verify_num_records_present(
-    add_files: &[impl AsRef<dyn crate::EngineData>],
-) -> KernelResult<()> {
+pub fn verify_num_records_present(add_files: &[impl AsRef<dyn EngineData>]) -> KernelResult<()> {
     let column_names = vec![column_name!("path"), column_name!("stats", NUM_RECORDS)];
     let mut first_missing: Option<String> = None;
     for batch in add_files {

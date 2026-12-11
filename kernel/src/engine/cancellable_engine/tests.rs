@@ -25,7 +25,8 @@ use crate::unit_test_utils::{
 use crate::utils::try_parse_uri;
 use crate::{
     CancellationTokenRef, Engine, EngineData, Error, FileMeta, FileSlice, FilteredEngineData,
-    KernelError, KernelResult, KernelResultIterator, Snapshot, SnapshotReader, StorageHandler,
+    KernelError, KernelResult, KernelResultIterator, ROW_TRACKING_INITIAL_HIGH_WATER_MARK,
+    Snapshot, SnapshotReader, StorageHandler,
 };
 
 /// Handler entry point selected for a read.
@@ -658,7 +659,7 @@ fn post_build_metadata_reads_inherit_operation_token(
             }
             MetadataRead::RowTracking => assert_eq!(
                 reader.get_row_tracking_high_water_mark(engine)?,
-                Some(crate::ROW_TRACKING_INITIAL_HIGH_WATER_MARK)
+                Some(ROW_TRACKING_INITIAL_HIGH_WATER_MARK)
             ),
             MetadataRead::Timestamp => assert!(reader.get_timestamp(engine)? > 0),
             MetadataRead::InCommitTimestamp => {

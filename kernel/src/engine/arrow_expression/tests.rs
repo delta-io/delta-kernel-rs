@@ -5,7 +5,6 @@ use Predicate as Pred;
 use rstest::rstest;
 
 use super::*;
-use crate::KernelResult;
 use crate::arrow::array::{
     Array, ArrayRef, AsArray, BinaryViewArray, BooleanArray, GenericStringArray, Int32Array,
     Int32Builder, Int64Array, ListArray, ListViewArray, MapArray, MapBuilder, MapFieldNames,
@@ -15,7 +14,7 @@ use crate::arrow::array::{
 use crate::arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use crate::arrow::compute::kernels::cmp::{gt_eq, lt};
 use crate::arrow::datatypes::{
-    DataType, Field, Fields, Schema, TimeUnit, TimestampMicrosecondType,
+    DataType, Field, Fields, Int32Type, Schema, TimeUnit, TimestampMicrosecondType,
 };
 use crate::arrow::error::ArrowError;
 use crate::engine::arrow_conversion::TryIntoKernel as _;
@@ -31,6 +30,8 @@ use crate::kernel_predicates::{
     DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
     IndirectDataSkippingPredicateEvaluator,
 };
+#[cfg(feature = "udt-in-dev")]
+use crate::schema;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::schema::EdgeInterpolationAlgorithm;
 use crate::schema::{
@@ -40,6 +41,7 @@ use crate::schema::{
 use crate::unit_test_utils::assert_result_error_with_message;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::unit_test_utils::{geography_type, geometry_type};
+use crate::{KernelResult, arrow, expressions};
 
 #[test]
 fn test_array_column() {
@@ -83,7 +85,7 @@ fn test_array_column() {
 #[case(KernelDataType::from(MapType::new(KernelDataType::STRING, KernelDataType::LONG, true)))]
 fn null_udt_scalar_uses_physical_type(#[case] sql_type: KernelDataType) {
     let udt = KernelDataType::from(
-        crate::schema::UserDefinedType::try_new(sql_type.clone(), Default::default()).unwrap(),
+        schema::UserDefinedType::try_new(sql_type.clone(), Default::default()).unwrap(),
     );
     let array = Scalar::null(udt.clone()).to_array(3).unwrap();
     let expected = Scalar::null(sql_type).to_array(3).unwrap();
@@ -276,7 +278,6 @@ fn test_literal_type_array() {
 
 #[test]
 fn null_variant_scalar_builds_null_struct_array() {
-    use crate::arrow::array::{Array as _, AsArray as _};
     // A variant is physically a struct, so a null variant scalar must build as an all-null struct
     // array rather than erroring ("Variant is not supported as scalar yet").
     let arr = Scalar::null(KernelDataType::unshredded_variant())
@@ -290,9 +291,6 @@ fn null_variant_scalar_builds_null_struct_array() {
 
 #[test]
 fn test_literal_complex_type_array() {
-    use crate::arrow::array::{Array as _, AsArray as _};
-    use crate::arrow::datatypes::Int32Type;
-
     let array_type = ArrayType::new(KernelDataType::INTEGER, true);
     let array_value = Scalar::Array(
         ArrayData::try_new(
@@ -325,7 +323,7 @@ fn test_literal_complex_type_array() {
         nullable "null_map": (map_type.clone()),
     };
     let struct_value = Scalar::Struct(
-        crate::expressions::StructData::try_new(
+        expressions::StructData::try_new(
             Arc::clone(&struct_type),
             vec![
                 Scalar::Integer(42),
@@ -1004,8 +1002,8 @@ fn test_to_json_with_null_struct() {
     let struct_array = StructArray::new(
         vec![int_field].into(),
         vec![int_array],
-        Some(crate::arrow::buffer::NullBuffer::new(
-            crate::arrow::buffer::BooleanBuffer::from(vec![true, false]),
+        Some(arrow::buffer::NullBuffer::new(
+            arrow::buffer::BooleanBuffer::from(vec![true, false]),
         )),
     );
 
@@ -1850,7 +1848,7 @@ fn test_create_many_nested_struct() {
     // Row 1: inner = Struct { x: 10, y: "hello" }, flag = true
     let row1 = vec![
         Scalar::Struct(
-            crate::expressions::StructData::try_new(
+            expressions::StructData::try_new(
                 schema_ref! { nullable "x": INTEGER, nullable "y": STRING },
                 vec![10.into(), "hello".into()],
             )
@@ -1939,8 +1937,8 @@ fn test_interval_scalar_to_array(#[case] scalar: Scalar, #[case] arrow_type: Dat
 #[case(geometry_type("EPSG:4326"))]
 #[case(geography_type("EPSG:4326", EdgeInterpolationAlgorithm::Spherical))]
 fn test_geo_append_null_unsupported(#[case] dt: KernelDataType) {
-    let mut builder: Box<dyn crate::arrow::array::ArrayBuilder> =
-        Box::new(crate::arrow::array::BinaryBuilder::new());
+    let mut builder: Box<dyn arrow::array::ArrayBuilder> =
+        Box::new(arrow::array::BinaryBuilder::new());
     let err = Scalar::append_null(builder.as_mut(), &dt, 1).unwrap_err();
     assert!(
         matches!(err, KernelError::Unsupported(_)),

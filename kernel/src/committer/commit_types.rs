@@ -8,7 +8,7 @@ use crate::actions::{DomainMetadata, Metadata, Protocol};
 use crate::path::LogRoot;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::schema::schema_ref;
-use crate::{KernelResult, Version};
+use crate::{FileMeta, KernelError, KernelResult, Version};
 
 /// The type of commit operation being performed. This communicates to the committer whether this
 /// is a table creation or a write to an existing table, and whether the table is catalog-managed.
@@ -72,17 +72,17 @@ impl CommitProtocolMetadata {
         new_metadata: Option<Metadata>,
     ) -> KernelResult<Self> {
         if read_protocol.is_some() != read_metadata.is_some() {
-            return Err(crate::KernelError::generic(
+            return Err(KernelError::generic(
                 "read_protocol and read_metadata must both be present or both be absent",
             ));
         }
         if read_protocol.is_none() && new_protocol.is_none() {
-            return Err(crate::KernelError::generic(
+            return Err(KernelError::generic(
                 "CommitProtocolMetadata requires at least one protocol (read or new)",
             ));
         }
         if read_metadata.is_none() && new_metadata.is_none() {
-            return Err(crate::KernelError::generic(
+            return Err(KernelError::generic(
                 "CommitProtocolMetadata requires at least one metadata (read or new)",
             ));
         }
@@ -221,7 +221,7 @@ impl CommitMetadata {
             .as_ref()
             .or(pm.read_protocol.as_ref())
             .ok_or_else(|| {
-                crate::KernelError::internal_error(
+                KernelError::internal_error(
                     "CommitProtocolMetadata should have at least one protocol",
                 )
             })
@@ -235,7 +235,7 @@ impl CommitMetadata {
             .as_ref()
             .or(pm.read_metadata.as_ref())
             .ok_or_else(|| {
-                crate::KernelError::internal_error(
+                KernelError::internal_error(
                     "CommitProtocolMetadata should have at least one metadata",
                 )
             })
@@ -297,7 +297,7 @@ impl CommitMetadata {
         writer_features: Vec<&str>,
         configuration: HashMap<String, String>,
     ) -> KernelResult<Self> {
-        let log_root = crate::path::LogRoot::new(table_root)?;
+        let log_root = LogRoot::new(table_root)?;
         let protocol = Protocol::try_new_modern(reader_features, writer_features)?;
         let schema = schema_ref! {};
         let metadata = Metadata::try_new(None, None, schema, vec![], 0, configuration)?;
@@ -356,7 +356,7 @@ impl CommitMetadata {
 /// [`Transaction`]: crate::transaction::Transaction
 #[derive(Debug)]
 pub enum CommitResponse {
-    Committed { file_meta: crate::FileMeta },
+    Committed { file_meta: FileMeta },
     Conflict { version: Version },
 }
 
@@ -366,6 +366,25 @@ mod tests {
 
     use super::*;
     use crate::path::LogRoot;
+
+    #[test]
+    fn commit_protocol_metadata_rejects_incomplete_state() {
+        let protocol = Protocol::try_new_modern(Vec::<&str>::new(), Vec::<&str>::new()).unwrap();
+        let metadata =
+            Metadata::try_new(None, None, schema_ref! {}, vec![], 0, HashMap::new()).unwrap();
+
+        let error =
+            CommitProtocolMetadata::try_new(Some(protocol.clone()), None, None, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("read_protocol and read_metadata")
+        );
+        let error = CommitProtocolMetadata::try_new(None, None, None, Some(metadata)).unwrap_err();
+        assert!(error.to_string().contains("at least one protocol"));
+        let error = CommitProtocolMetadata::try_new(None, None, Some(protocol), None).unwrap_err();
+        assert!(error.to_string().contains("at least one metadata"));
+    }
 
     #[test]
     fn test_commit_metadata() {

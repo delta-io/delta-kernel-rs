@@ -4,7 +4,7 @@ use url::Url;
 
 use super::Timestamp;
 use super::search::Bound;
-use crate::Version;
+use crate::{Error, KernelError, Version};
 
 /// The nearest retained timestamp on the side of the search bound that an
 /// out-of-range search failed against. Engines surface this to users so the
@@ -98,7 +98,7 @@ pub enum LogHistoryError {
         context: &'static str,
         /// The underlying error, if any.
         #[source]
-        source: Option<Box<crate::Error>>,
+        source: Option<Box<Error>>,
     },
 }
 
@@ -110,12 +110,12 @@ impl LogHistoryError {
             Self::Internal {
                 source: Some(source),
                 ..
-            } if matches!(source.as_ref(), crate::Error::Kernel(crate::KernelError::Cancelled))
+            } if matches!(source.as_ref(), Error::Kernel(KernelError::Cancelled))
         )
     }
 
     /// Creates an internal error with context and an underlying cause.
-    pub(crate) fn internal(context: &'static str, source: impl Into<crate::Error>) -> Self {
+    pub(crate) fn internal(context: &'static str, source: impl Into<Error>) -> Self {
         Self::Internal {
             context,
             source: Some(Box::new(source.into())),
@@ -144,20 +144,21 @@ impl LogHistoryError {
     }
 }
 
-impl From<LogHistoryError> for crate::KernelError {
+impl From<LogHistoryError> for KernelError {
     /// Preserves typed cancellation and wraps other timestamp-conversion failures with context.
     fn from(e: LogHistoryError) -> Self {
         if e.is_cancelled() {
-            return crate::KernelError::Cancelled;
+            return KernelError::Cancelled;
         }
-        crate::KernelError::LogHistory(Box::new(e))
+        KernelError::LogHistory(Box::new(e))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use KernelError;
+
     use super::*;
-    use crate::KernelError;
 
     #[rstest::rstest]
     #[case(Some(KernelError::Cancelled), true)]

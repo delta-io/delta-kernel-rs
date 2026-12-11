@@ -374,6 +374,8 @@ mod tests {
     use derive_more::Constructor;
 
     use super::*;
+    use crate::Engine;
+    use crate::engine::sync::SyncEngine;
 
     #[test]
     fn test_kernel_deletion_vector_new() {
@@ -443,8 +445,6 @@ mod tests {
         use tempfile::tempdir;
         use url::Url;
 
-        use crate::Engine;
-
         // Create a temporary directory and file
         let temp_dir = tempdir().unwrap();
         let table_url = Url::from_directory_path(temp_dir.path()).unwrap();
@@ -473,7 +473,7 @@ mod tests {
         assert!(write_result.size_in_bytes > 0); // Still has magic number
 
         // Read back using the descriptor to verify empty bitmap can be read
-        use crate::engine::sync::SyncEngine;
+
         let engine = SyncEngine::new();
         let storage = engine.storage_handler();
 
@@ -579,8 +579,6 @@ mod tests {
         use tempfile::tempdir;
         use url::Url;
 
-        use crate::Engine;
-
         // Custom DeletionVector implementation that wraps an array of u64
         #[derive(Constructor)]
         struct ArrayDeletionVector {
@@ -629,7 +627,7 @@ mod tests {
         assert!(write_result.size_in_bytes > 0);
 
         // Read back using the descriptor to verify the data was written correctly
-        use crate::engine::sync::SyncEngine;
+
         let engine = SyncEngine::new();
         let storage = engine.storage_handler();
 
@@ -731,8 +729,6 @@ mod tests {
         use tempfile::tempdir;
         use url::Url;
 
-        use crate::Engine;
-
         // Create a temporary directory and file
         let temp_dir = tempdir().unwrap();
         let table_url = Url::from_directory_path(temp_dir.path()).unwrap();
@@ -770,7 +766,7 @@ mod tests {
         drop(file); // Ensure file is closed
 
         // Create a storage handler using sync engine
-        use crate::engine::sync::SyncEngine;
+
         let engine = SyncEngine::new();
         let storage = engine.storage_handler();
 

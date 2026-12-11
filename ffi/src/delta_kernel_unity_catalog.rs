@@ -284,7 +284,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::ffi_test_utils::{TEST_ERROR_ALLOCATORS, ok_or_panic};
-    use crate::{OptionalValue, allocate_kernel_string, kernel_string_slice};
+    use crate::{OptionalValue, TryFromStringSlice, allocate_kernel_string, kernel_string_slice};
 
     pub(crate) struct TestContext {
         pub(crate) commit_called: bool,
@@ -326,9 +326,8 @@ pub(crate) mod tests {
         let table_id = unsafe { String::try_from_slice(&request.table_id).unwrap() };
 
         if let OptionalValue::Some(commit_info) = request.commit_info {
-            let file_name = unsafe {
-                crate::TryFromStringSlice::try_from_slice(&commit_info.file_name).unwrap()
-            };
+            let file_name =
+                unsafe { TryFromStringSlice::try_from_slice(&commit_info.file_name).unwrap() };
             context.last_staged_filename = Some(file_name);
         }
         context.last_commit_table_id = Some(table_id.clone());

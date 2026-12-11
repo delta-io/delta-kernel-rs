@@ -42,7 +42,7 @@ use url::Url;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanExecutor, RelationRef};
 use crate::{
-    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
+    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
     WinningCommits,
 };
 
@@ -114,7 +114,7 @@ pub trait Committer: Send {
         _engine: &dyn Engine,
         _table_root: &Url,
         _conflict_version: Version,
-    ) -> crate::Result<WinningCommits> {
+    ) -> Result<WinningCommits> {
         Err(
             KernelError::unsupported("This committer does not support winning commit discovery")
                 .into(),

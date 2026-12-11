@@ -169,6 +169,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::expressions;
     use crate::schema::{DataType, StructField, StructType};
     use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -214,7 +215,7 @@ mod tests {
         #[case] non_struct_active: bool,
     ) -> KernelResult<()> {
         let active = if non_struct_active {
-            crate::expressions::Scalar::Integer(7)
+            expressions::Scalar::Integer(7)
         } else {
             Added { id: 7 }.into()
         };
@@ -227,7 +228,7 @@ mod tests {
             StructField::nullable(renamed_active.unwrap_or("added"), active.data_type()),
             StructField::nullable("removed", removed_type.clone()),
         ];
-        let mut values = vec![active, crate::expressions::Scalar::Null(removed_type)];
+        let mut values = vec![active, expressions::Scalar::Null(removed_type)];
         if reverse {
             fields.reverse();
             values.reverse();

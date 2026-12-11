@@ -1,8 +1,15 @@
 use super::{COMPACTION_ACTIONS_SCHEMA, LogCompactionWriter, should_compact};
 use crate::SnapshotRef;
 use crate::action_reconciliation::RetentionCalculator;
+use crate::actions::{Add, Metadata, Protocol};
 use crate::engine::sync::SyncEngine;
+use crate::object_store::ObjectStoreExt as _;
+use crate::object_store::memory::InMemory;
+use crate::object_store::path::Path;
+use crate::schema::schema_ref;
 use crate::snapshot::Snapshot;
+use crate::table_features::TableFeature;
+use crate::unit_test_utils::Action;
 
 fn create_mock_snapshot() -> SnapshotRef {
     let path = std::fs::canonicalize(std::path::PathBuf::from(
@@ -252,21 +259,11 @@ fn test_version_filtering() {
 async fn test_no_compaction_staged_commits() {
     use std::sync::Arc;
 
-    use crate::actions::Add;
-    use crate::engine::sync::SyncEngine;
-    use crate::object_store::ObjectStoreExt as _;
-    use crate::object_store::memory::InMemory;
-    use crate::object_store::path::Path;
-    use crate::table_features::TableFeature;
-
     // Set up in-memory store
     let store = Arc::new(InMemory::new());
     let engine = SyncEngine::new_with_store(store.clone());
 
     // Create basic commits with proper metadata and protocol
-    use crate::actions::{Metadata, Protocol};
-    use crate::schema::schema_ref;
-    use crate::unit_test_utils::Action;
 
     let metadata = Action::Metadata(
         Metadata::try_new(

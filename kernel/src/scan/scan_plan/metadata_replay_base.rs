@@ -6,7 +6,7 @@ use crate::metrics::{ReplayBase, ScanPlanReport};
 use crate::{Engine, KernelResult, Snapshot, Version};
 
 /// Reconciled table state from which metadata replay starts.
-pub(in crate::scan) enum MetadataReplayBase {
+pub(in super::super) enum MetadataReplayBase {
     /// Complete live file state from a CRC at least as new as the checkpoint.
     Crc { version: Version, files: Vec<Add> },
     /// Checkpoint replay base, or an empty base when no checkpoint exists.
@@ -19,7 +19,7 @@ pub(in crate::scan) enum MetadataReplayBase {
 impl MetadataReplayBase {
     /// Select the newest eligible metadata base and resolve checkpoint information only when
     /// needed.
-    pub(in crate::scan) fn try_new(
+    pub(in super::super) fn try_new(
         snapshot: &Snapshot,
         engine: &dyn Engine,
         report: &mut ScanPlanReport,
@@ -61,7 +61,7 @@ impl MetadataReplayBase {
     }
 
     /// Starting state selected for metadata replay.
-    pub(in crate::scan) fn kind(&self) -> ReplayBase {
+    pub(in super::super) fn kind(&self) -> ReplayBase {
         match self {
             Self::Crc { .. } => ReplayBase::Crc,
             Self::Checkpoint {
@@ -72,7 +72,7 @@ impl MetadataReplayBase {
     }
 
     /// Exclusive lower bound for commit replay; `None` replays all available commits.
-    pub(in crate::scan) fn version(&self) -> Option<Version> {
+    pub(in super::super) fn version(&self) -> Option<Version> {
         match self {
             Self::Crc { version, .. } => Some(*version),
             Self::Checkpoint { version, .. } => *version,
@@ -87,7 +87,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::Result;
     use crate::crc::Crc;
     use crate::engine::DelegatingEngine;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
@@ -95,6 +94,7 @@ mod tests {
     use crate::plans::ir::nodes::Operator;
     use crate::scan::scan_plan::tests::log_segment;
     use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
+    use crate::{Result, log_segment, unit_test_utils};
 
     #[rstest]
     #[case::without_checkpoint(4, None, true)]
@@ -165,13 +165,12 @@ mod tests {
         let compacted = format!("{log_root}{:020}.{:020}.compacted.json", 4, 5);
         let mut segment = log_segment(log_root.clone(), &paths, None);
         segment.listed.ascending_compaction_files =
-            vec![crate::unit_test_utils::create_log_path(&compacted)];
+            vec![unit_test_utils::create_log_path(&compacted)];
         segment
             .listed
             .ascending_commit_files
             .retain(|p| p.version < 4);
-        let segment =
-            crate::log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
+        let segment = log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
         let target = Snapshot::builder_for(latest.table_root())
             .at_version(5)
             .build(engine.as_ref())?;

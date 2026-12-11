@@ -396,14 +396,14 @@ impl LogSegment {
     ) -> KernelResult<Self> {
         require!(
             commit_file.version == 0,
-            crate::KernelError::internal_error(format!(
+            KernelError::internal_error(format!(
                 "new_for_version_zero called with version {}",
                 commit_file.version
             ))
         );
         require!(
             commit_file.is_commit(),
-            crate::KernelError::internal_error(format!(
+            KernelError::internal_error(format!(
                 "new_for_version_zero called with non-commit file type: {:?}",
                 commit_file.file_type
             ))

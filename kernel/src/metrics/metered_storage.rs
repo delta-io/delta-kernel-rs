@@ -184,6 +184,7 @@ mod tests {
 
     use super::*;
     use crate::metrics::MetricEvent;
+    use crate::unit_test_utils;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
     /// Storage handler that returns N preconfigured FileMeta / byte slices.
@@ -395,7 +396,7 @@ mod tests {
         let stub = Arc::new(TokenCapturingStorageHandler::default());
         let storage = MeteredStorageHandler::new(stub.clone());
         let token: CancellationTokenRef =
-            Arc::new(crate::unit_test_utils::TestCancellationToken::default());
+            Arc::new(unit_test_utils::TestCancellationToken::default());
 
         if list {
             let iter = storage

@@ -682,7 +682,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::KernelResult;
     use crate::engine::arrow_conversion::ArrowField;
     use crate::engine::arrow_data::unshredded_variant_arrow_type;
     use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
@@ -700,6 +699,7 @@ mod tests {
     };
     #[cfg(feature = "geo-type-in-dev")]
     use crate::unit_test_utils::{geography_type, geometry_type};
+    use crate::{KernelResult, schema};
 
     #[cfg(feature = "geo-type-in-dev")]
     #[rstest]
@@ -777,7 +777,7 @@ mod tests {
         }
         "#;
 
-        let field: crate::schema::StructField = serde_json::from_str(json).unwrap();
+        let field: schema::StructField = serde_json::from_str(json).unwrap();
         assert_eq!(field.data_type, DataType::Primitive(PrimitiveType::Void));
 
         let arrow_type = ArrowDataType::try_from_kernel(&field.data_type)?;
@@ -831,7 +831,7 @@ mod tests {
         }
         "#;
 
-        let field: crate::schema::StructField = serde_json::from_str(json).unwrap();
+        let field: schema::StructField = serde_json::from_str(json).unwrap();
         assert_eq!(field.data_type, DataType::Primitive(PrimitiveType::Void));
         assert!(!field.is_nullable());
 
@@ -1232,8 +1232,8 @@ mod tests {
     /// file with a different field set, is rejected rather than silently converted.
     #[test]
     fn test_non_canonical_file_schema_is_rejected() {
-        let non_canonical = DataType::File(Box::new(crate::schema::StructType::new_unchecked([
-            crate::schema::StructField::nullable("uri", DataType::STRING),
+        let non_canonical = DataType::File(Box::new(schema::StructType::new_unchecked([
+            schema::StructField::nullable("uri", DataType::STRING),
         ])));
         let err = ArrowDataType::try_from_kernel(&non_canonical).unwrap_err();
         assert!(

@@ -482,6 +482,8 @@ mod tests {
     };
     use crate::snapshot::{FromTableRoot, SnapshotBuilder};
     use crate::table_features::TableFeature;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils;
     #[cfg(feature = "declarative-plans")]
     use crate::unit_test_utils::load_test_table;
     use crate::unit_test_utils::{
@@ -616,7 +618,7 @@ mod tests {
     fn resolved_checkpoint_hint_exports_and_rebuilds(
         #[case] table: &str,
         #[values(false, true)] omit_hint: bool,
-    ) -> crate::Result<()> {
+    ) -> Result<()> {
         // Given: an unresolved snapshot with or without a writer hint.
         let (engine, original, _tempdir) = load_test_table(table)?;
         let mut segment = original.log_segment().clone();
@@ -903,8 +905,8 @@ mod tests {
     fn compacted_hint_amt_requires_original_commits(#[values(false, true)] originals: bool) {
         // Given an AMT hint with compaction commits and optionally all original commits.
         let root = "memory:///target/";
-        let config = crate::unit_test_utils::adaptive_metadata_table_configuration(
-            crate::unit_test_utils::test_schema_flat_with_column_mapping(),
+        let config = unit_test_utils::adaptive_metadata_table_configuration(
+            unit_test_utils::test_schema_flat_with_column_mapping(),
             &[],
         );
         let names =

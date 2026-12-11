@@ -44,7 +44,7 @@ use crate::schema::{
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
-use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
+use crate::{EngineData, KernelError, KernelResult, KernelResultIterator, arrow};
 
 macro_rules! prim_array_cmp {
     ( $left_arr: ident, $right_arr: ident, $(($data_ty: pat, $prim_ty: ty)),+ ) => {
@@ -60,7 +60,7 @@ macro_rules! prim_array_cmp {
                         .ok_or(KernelError::invalid_expression(
                             format!("Cannot cast to list array: {}", $right_arr.data_type()))
                         )?;
-                crate::arrow::compute::kernels::comparison::in_list(prim_array, list_array)
+                $crate::arrow::compute::kernels::comparison::in_list(prim_array, list_array)
             }
         )+
             _ => Err(ArrowError::CastError(
@@ -137,10 +137,7 @@ struct MatchedParquetField<'p, 'k> {
 /// Create a [`KernelError::Arrow`] with a backtrace from the given message.
 #[internal_api]
 pub(crate) fn make_arrow_error(s: impl Into<String>) -> KernelError {
-    KernelError::Arrow(crate::arrow::error::ArrowError::InvalidArgumentError(
-        s.into(),
-    ))
-    .with_backtrace()
+    KernelError::Arrow(arrow::error::ArrowError::InvalidArgumentError(s.into())).with_backtrace()
 }
 
 /// Prepares to enumerate row indexes of rows in a parquet file, accounting for row group skipping.
@@ -990,7 +987,7 @@ pub(crate) fn reorder_struct_array(
             match &reorder_index.transform {
                 ReorderIndexTransform::Cast(target) => {
                     let col = input_cols[parquet_position].as_ref();
-                    let col = Arc::new(crate::arrow::compute::cast(col, target)?);
+                    let col = Arc::new(arrow::compute::cast(col, target)?);
                     let new_field = Arc::new(
                         input_fields[parquet_position]
                             .as_ref()
@@ -1268,7 +1265,7 @@ pub(crate) fn fix_record_batch_nested_null_masks(batch: RecordBatch) -> KernelRe
     Ok(RecordBatch::try_new_with_options(
         schema,
         columns,
-        &crate::arrow::array::RecordBatchOptions::new().with_row_count(Some(row_count)),
+        &arrow::array::RecordBatchOptions::new().with_row_count(Some(row_count)),
     )?)
 }
 
@@ -1617,7 +1614,7 @@ impl EncoderFactory for NullValueMapEncoderFactory {
         field: &'a ArrowFieldRef,
         array: &'a dyn ArrowArray,
         _options: &'a EncoderOptions,
-    ) -> KernelResult<Option<NullableEncoder<'a>>, crate::arrow::error::ArrowError> {
+    ) -> KernelResult<Option<NullableEncoder<'a>>, arrow::error::ArrowError> {
         // `make_encoder` needs a new `EncoderOptions` in order to set `with_explicit_nulls`. The
         // lifetime of the created encoder becomes tied to the lifetime of the `EncoderOptions`,
         // and local options would be freed here. We also can't put the options inside the
@@ -1787,6 +1784,7 @@ mod tests {
     };
     use crate::table_features::ColumnMappingMode;
     use crate::unit_test_utils::assert_result_error_with_message;
+    use crate::{EngineData, arrow, parquet, schema};
 
     fn column_mapping_cases() -> [ColumnMappingMode; 3] {
         [
@@ -1967,9 +1965,9 @@ mod tests {
         let schema = Arc::new(ArrowSchema::new(vec![field]));
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(large_strings) as ArrowArrayRef]).unwrap();
-        let engine_data: Box<dyn crate::EngineData> = Box::new(ArrowEngineData::new(batch));
+        let engine_data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch));
 
-        let output_schema: crate::schema::SchemaRef = schema_ref! {
+        let output_schema: schema::SchemaRef = schema_ref! {
             nullable "a": INTEGER,
             nullable "b": STRING,
         };
@@ -1992,9 +1990,9 @@ mod tests {
         let schema = Arc::new(ArrowSchema::new(vec![field]));
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(view_strings) as ArrowArrayRef]).unwrap();
-        let engine_data: Box<dyn crate::EngineData> = Box::new(ArrowEngineData::new(batch));
+        let engine_data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch));
 
-        let output_schema: crate::schema::SchemaRef = schema_ref! {
+        let output_schema: schema::SchemaRef = schema_ref! {
             nullable "a": INTEGER,
             nullable "b": STRING,
         };
@@ -2013,9 +2011,9 @@ mod tests {
         let schema = Arc::new(ArrowSchema::new(vec![field]));
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(int_array) as ArrowArrayRef]).unwrap();
-        let engine_data: Box<dyn crate::EngineData> = Box::new(ArrowEngineData::new(batch));
+        let engine_data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch));
 
-        let output_schema: crate::schema::SchemaRef = schema_ref! { nullable "a": INTEGER };
+        let output_schema: schema::SchemaRef = schema_ref! { nullable "a": INTEGER };
         let err = match parse_json(engine_data, output_schema) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("Expected error for non-string array input"),
@@ -2345,7 +2343,7 @@ mod tests {
         #[cfg(feature = "udt-in-dev")]
         {
             // A UDT backed by an unshredded variant follows the same physical-read validation.
-            let udt = crate::schema::UserDefinedType::try_new(
+            let udt = schema::UserDefinedType::try_new(
                 DataType::unshredded_variant(),
                 Default::default(),
             )
@@ -4273,7 +4271,7 @@ mod tests {
 { "outer" : { "inner_non_null" : { "leaf_non_null" : 4 }, "inner_nullable" : { "leaf_non_null" : 5 } } }
 { "outer" : { "inner_non_null" : { "leaf_non_null" : 6 }, "inner_nullable" : { "leaf_non_null" : 7, "leaf_nullable": 8 } } }
 "#;
-        let batch1 = crate::arrow::json::ReaderBuilder::new(schema.clone())
+        let batch1 = arrow::json::ReaderBuilder::new(schema.clone())
             .build(json_string.as_bytes())
             .unwrap()
             .next()
@@ -4307,7 +4305,7 @@ mod tests {
         // Write the batch to a parquet file and read it back
         let mut buffer = vec![];
         let mut writer =
-            crate::parquet::arrow::ArrowWriter::try_new(&mut buffer, schema.clone(), None).unwrap();
+            parquet::arrow::ArrowWriter::try_new(&mut buffer, schema.clone(), None).unwrap();
         writer.write(&batch1).unwrap();
         writer.close().unwrap(); // writer must be closed to write footer
         let batch2 = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(buffer))

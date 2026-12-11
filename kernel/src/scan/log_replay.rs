@@ -1371,7 +1371,8 @@ mod tests {
     use crate::engine::sync::SyncEngine;
     use crate::expressions::{
         BinaryExpressionOp, Expression, OpaquePredicateOp, Predicate, Scalar,
-        ScalarExpressionEvaluator, UnaryExpressionOp, col, column_name, expr, lit, null_lit,
+        ScalarExpressionEvaluator, UnaryExpressionOp, col, column_name, column_pred, expr, lit,
+        null_lit,
     };
     use crate::kernel_predicates::{
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
@@ -2449,7 +2450,7 @@ mod tests {
             skip_row_transforms: false,
             dv_normalization_root: None,
         };
-        let predicate = Arc::new(crate::expressions::column_pred!("id"));
+        let predicate = Arc::new(column_pred!("id"));
         let invalid_blob = serde_json::to_vec(&invalid_internal_state).unwrap();
         let invalid_state = SerializableScanState {
             predicate: Some(predicate), // Predicate exists but schema is None

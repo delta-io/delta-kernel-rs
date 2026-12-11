@@ -10,6 +10,7 @@ use unity_catalog_delta_client_api::{
 use url::Url;
 
 use crate::config::ClientConfig;
+use crate::error;
 use crate::error::{Error, Result};
 use crate::http::{
     build_http_client, execute_with_retry, execute_without_retry, handle_empty_response,
@@ -210,7 +211,7 @@ impl UpdateTableClient for UCDeltaTableClient {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> unity_catalog_delta_client_api::Result<()> {
-        let result: crate::error::Result<()> = async {
+        let result: error::Result<()> = async {
             let path = format!(
                 "delta/v1/catalogs/{}/schemas/{}/tables/{}",
                 target.catalog, target.schema, target.table
