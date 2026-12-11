@@ -5,8 +5,10 @@
 //!
 //! By default, [`CommitRangeBuilder::build`] validates that the range's commits are present and
 //! contiguous. With the `internal-api` feature, a path-based builder may disable that build-time
-//! validation to allow empty or reversed ranges; `CommitRange::commit_files` then detects proven
-//! version gaps lazily, and [`CommitRange::commits`] returns [`KernelError::CommitRange`].
+//! validation to allow empty or reversed ranges; [`CommitRange::commits`] then returns
+//! [`KernelError::CommitRange`].
+//! For a single ascending pass over file metadata, `CommitRangeBuilder::into_commit_files`
+//! reads from the listing directly without materializing a `CommitRange`.
 //!
 //! Two construction paths, differing only in how `_delta_log/` is listed at build time:
 //! - [`CommitRange::builder_for`]: lists `_delta_log/` for the requested range.
@@ -78,7 +80,6 @@ use std::sync::Arc;
 
 pub use actions::{CommitAction, DeltaAction};
 pub use builder::{CommitOrdering, CommitRangeBuilder};
-use delta_kernel_derive::internal_api;
 #[cfg(feature = "declarative-cdf-in-dev")]
 pub use schema_changes::SchemaChange;
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -97,7 +98,7 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::Operation;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
-use crate::{Engine, Error, KernelError, KernelResult, KernelResultIterator, Result, Version};
+use crate::{Engine, Error, KernelError, KernelResult, Result, Version};
 
 /// A range of Delta commits, holding resolved `[start_version, end_version]` bounds plus the
 /// materialized commit-file pointers in `commit_files`.
@@ -115,10 +116,7 @@ pub struct CommitRange {
     start_version: Version,
     end_version: Version,
     commit_ordering: CommitOrdering,
-    first_version_after_end: Option<Version>,
     supports_commit_actions: bool,
-    supports_commit_files: bool,
-    fail_on_data_loss: bool,
 }
 
 impl CommitRange {
@@ -146,49 +144,9 @@ impl CommitRange {
         self.end_version
     }
 
-    /// Whether the range contains no available commit files within its requested bounds.
-    ///
-    /// An empty relaxed range can still report a missing start version during `commit_files`
-    /// iteration if a later observed commit proves the gap.
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.commit_files.is_empty()
-    }
-
     /// The table root URL this range was built from.
     pub fn table_root(&self) -> &Url {
         &self.table_root
-    }
-
-    /// Iterator over the range's commit files in ascending version order.
-    ///
-    /// With `fail_on_data_loss` enabled, a missing start version yields
-    /// [`KernelError::StartVersionNotFound`] and a later gap yields
-    /// [`KernelError::MissingVersion`]. Either is reported only when a later observed commit
-    /// proves it, and the iterator ends after that error. Otherwise, available files are
-    /// yielded across gaps.
-    ///
-    /// Returns [`KernelError::CommitRange`] if the range was not built with
-    /// [`CommitOrdering::AscendingOrder`].
-    #[internal_api]
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn commit_files(
-        &self,
-    ) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
-        require!(
-            self.supports_commit_files,
-            KernelError::CommitRange(
-                "Commit file iteration is not supported for this range".to_string()
-            )
-        );
-        Ok(CommitFileIterator {
-            files: self.commit_files.clone().into_iter(),
-            start_version: self.start_version,
-            first_version_after_end: self.first_version_after_end,
-            expected_version: Some(self.start_version),
-            fail_on_data_loss: self.fail_on_data_loss,
-            done: false,
-        })
     }
 
     /// Iterator over the commits in the range, yielding one [`CommitAction`] per commit.
@@ -208,7 +166,7 @@ impl CommitRange {
     /// In ascending order, each commit is validated against the protocol and metadata carried
     /// forward from earlier versions, so the range must be contiguous as validated by
     /// [`CommitRangeBuilder::build`]. Ranges built with commit range validation disabled may
-    /// contain gaps; enumerate their raw files with `commit_files` instead.
+    /// contain gaps; enumerate raw files with `CommitRangeBuilder::into_commit_files` instead.
     ///
     /// Returns [`KernelError::CommitRange`] if the range was built with commit range validation
     /// disabled, if `actions` is empty, or if `start_snapshot` belongs to a different table or its
@@ -296,62 +254,6 @@ impl CommitRange {
             ))));
         }
         table_config.ensure_operation_supported(Operation::Scan)
-    }
-}
-
-/// Iterator yielded by [`CommitRange::commit_files`]. Tracks the next expected version to detect
-/// gaps lazily, and fuses after its first error.
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-struct CommitFileIterator {
-    files: std::vec::IntoIter<ParsedLogPath>,
-    start_version: Version,
-    /// First commit version after the end, recorded only when the range stops short of its end.
-    /// It is potential gap evidence: it proves a gap only if it differs from the expected version,
-    /// so for a reversed range whose start exists it equals the start and proves nothing.
-    first_version_after_end: Option<Version>,
-    /// `None` once a file at `Version::MAX` was yielded, so no later version can be expected.
-    expected_version: Option<Version>,
-    fail_on_data_loss: bool,
-    done: bool,
-}
-
-impl Iterator for CommitFileIterator {
-    type Item = KernelResult<ParsedLogPath>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let Some(file) = self.files.next() else {
-            self.done = true;
-            let later_version = self.first_version_after_end.take()?;
-            return self.gap_error(later_version).map(Err);
-        };
-        if let Some(err) = self.gap_error(file.version) {
-            self.done = true;
-            return Some(Err(err));
-        }
-        self.expected_version = file.version.checked_add(1);
-        Some(Ok(file))
-    }
-}
-
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-impl CommitFileIterator {
-    /// Returns the data-loss error for observing `observed` instead of the expected version, if
-    /// `fail_on_data_loss` is enabled and they differ.
-    fn gap_error(&self, observed: Version) -> Option<KernelError> {
-        let expected = self.expected_version?;
-        (self.fail_on_data_loss && expected != observed).then(|| {
-            if expected == self.start_version {
-                KernelError::StartVersionNotFound {
-                    requested: self.start_version,
-                    earliest: observed,
-                }
-            } else {
-                KernelError::MissingVersion(expected)
-            }
-        })
     }
 }
 
@@ -1487,69 +1389,39 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::validated_ascending_supports_both(true, CommitOrdering::AscendingOrder, None, None)]
-    #[case::validated_descending_rejects_commit_files(
-        true,
-        CommitOrdering::DescendingOrder,
-        None,
-        Some("Commit file iteration is not supported for this range")
-    )]
-    #[case::relaxed_ascending_rejects_commits_even_when_contiguous(
-        false,
-        CommitOrdering::AscendingOrder,
-        Some("Commit action iteration is not supported for this range"),
-        None
-    )]
+    #[case::validated_ascending(true, CommitOrdering::AscendingOrder)]
+    #[case::validated_descending(true, CommitOrdering::DescendingOrder)]
+    #[case::relaxed_ascending(false, CommitOrdering::AscendingOrder)]
     #[tokio::test]
-    async fn test_iterator_support_follows_validation_and_ordering(
-        #[case] commit_range_validation: bool,
+    async fn commit_actions_require_validation(
+        #[case] validation: bool,
         #[case] ordering: CommitOrdering,
-        #[case] expected_commits_err: Option<&str>,
-        #[case] expected_commit_files_err: Option<&str>,
     ) {
+        // GIVEN: a two-commit range with the requested ordering and validation mode.
         let (engine, table_root) =
             engine_with_commits(&[(0, VALID_PROTOCOL_LINE), (1, VALID_PROTOCOL_LINE)]).await;
         let range = CommitRange::builder_for(table_root, 0)
             .with_ordering(ordering)
-            .with_commit_range_validation(commit_range_validation)
+            .with_commit_range_validation(validation)
             .build(engine.as_ref())
             .unwrap();
-        let ordered_versions: &[Version] = match ordering {
-            CommitOrdering::AscendingOrder => &[0, 1],
-            CommitOrdering::DescendingOrder => &[1, 0],
-        };
-
+        // WHEN: request commit actions from the range.
         let commits = range.commits(engine, None, &[DeltaAction::Protocol]);
-        match expected_commits_err {
-            Some(msg) => {
-                assert!(matches!(
-                    commits,
-                    Err(Error::Kernel(KernelError::CommitRange(_)))
-                ));
-                assert_result_error_with_message(commits, msg);
-            }
-            None => {
-                let versions: Vec<_> = commits
-                    .unwrap()
-                    .map(|commit| commit.unwrap().version())
-                    .collect();
-                assert_eq!(versions, ordered_versions);
-            }
-        }
 
-        let commit_files = range.commit_files();
-        match expected_commit_files_err {
-            Some(msg) => {
-                assert!(matches!(commit_files, Err(KernelError::CommitRange(_))));
-                assert_result_error_with_message(commit_files, msg);
-            }
-            None => {
-                let versions: Vec<_> = commit_files
-                    .unwrap()
-                    .map(|file| file.unwrap().version)
-                    .collect();
-                assert_eq!(versions, [0, 1]);
-            }
+        // THEN: validated ranges return actions in order; relaxed ranges reject action reads.
+        if validation {
+            let versions: Vec<_> = commits.unwrap().map(|c| c.unwrap().version()).collect();
+            let expected = if ordering == CommitOrdering::AscendingOrder {
+                [0, 1]
+            } else {
+                [1, 0]
+            };
+            assert_eq!(versions, expected);
+        } else {
+            assert_result_error_with_message(
+                commits,
+                "Commit action iteration is not supported for this range",
+            );
         }
     }
 
@@ -1563,12 +1435,12 @@ mod tests {
         #[values(false, true)] from_catalog: bool,
         #[values(false, true)] fail_on_data_loss: bool,
     ) {
-        let (engine, table_root) = engine_with_commits(&[
-            (5, VALID_PROTOCOL_LINE),
-            (6, VALID_PROTOCOL_LINE),
-            (8, VALID_PROTOCOL_LINE),
-        ])
-        .await;
+        // GIVEN: v8 is the only evidence that v7 is missing, either in storage or in the catalog.
+        let mut commits = vec![(5, VALID_PROTOCOL_LINE), (6, VALID_PROTOCOL_LINE)];
+        if !from_catalog {
+            commits.push((8, VALID_PROTOCOL_LINE));
+        }
+        let (engine, table_root) = engine_with_commits(&commits).await;
         let mut builder = CommitRange::builder_for(table_root, 5)
             .with_end_version(7)
             .with_max_catalog_version(max_catalog_version)
@@ -1584,8 +1456,10 @@ mod tests {
             .unwrap();
             builder = builder.with_log_tail(vec![tail], max_catalog_version);
         }
-        let range = builder.build(engine.as_ref()).unwrap();
-        let mut files = range.commit_files().unwrap();
+        // WHEN: read through the explicit end at v7.
+        let mut files = builder.into_commit_files(engine.as_ref()).unwrap();
+
+        // THEN: only a ratified successor proves the gap.
         assert_eq!(files.next().unwrap().unwrap().version, 5);
         assert_eq!(files.next().unwrap().unwrap().version, 6);
         match missing_version.filter(|_| fail_on_data_loss) {
@@ -1620,15 +1494,17 @@ mod tests {
             1,
         )
         .unwrap();
-        let range = CommitRange::builder_for(table_root, 7)
+        // GIVEN: the catalog tail ends before the requested start of a reversed range.
+        let builder = CommitRange::builder_for(table_root, 7)
             .with_end_version(5)
             .with_log_tail(vec![tail], 10)
             .with_commit_range_validation(false)
-            .with_fail_on_data_loss(fail_on_data_loss)
-            .build(engine.as_ref())
-            .unwrap();
-        assert!(range.is_empty());
-        let mut files = range.commit_files().unwrap();
+            .with_fail_on_data_loss(fail_on_data_loss);
+
+        // WHEN: open the reversed range.
+        let mut files = builder.into_commit_files(engine.as_ref()).unwrap();
+
+        // THEN: there are no files; only a proven missing start can cause an error.
         match expected_earliest.filter(|_| fail_on_data_loss) {
             Some(expected) => {
                 let error = files.next().unwrap().unwrap_err();
@@ -1644,75 +1520,71 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::contiguous(&[5, 6, 7], 5, Some(7), &[5, 6, 7], &[5, 6, 7], None)]
+    #[case::contiguous(&[5, 6, 7], (5, Some(7)), &[5, 6, 7], &[5, 6, 7], None)]
     #[case::missing_start(
-        &[6, 7], 5, Some(7), &[6, 7], &[],
+        &[6, 7], (5, Some(7)), &[6, 7], &[],
         Some(KernelError::StartVersionNotFound { requested: 5, earliest: 6 }),
     )]
     #[case::missing_interior(
-        &[5, 7], 5, Some(7), &[5, 7], &[5], Some(KernelError::MissingVersion(6)),
+        &[5, 7], (5, Some(7)), &[5, 7], &[5], Some(KernelError::MissingVersion(6)),
     )]
     #[case::proven_missing_tail(
-        &[5, 6, 8], 5, Some(7), &[5, 6], &[5, 6], Some(KernelError::MissingVersion(7)),
+        &[5, 6, 8], (5, Some(7)), &[5, 6], &[5, 6], Some(KernelError::MissingVersion(7)),
     )]
-    #[case::unproven_missing_tail(&[5, 6], 5, Some(7), &[5, 6], &[5, 6], None)]
+    #[case::unproven_missing_tail(&[5, 6], (5, Some(7)), &[5, 6], &[5, 6], None)]
     #[case::only_beyond_end(
-        &[8], 5, Some(7), &[], &[],
+        &[8], (5, Some(7)), &[], &[],
         Some(KernelError::StartVersionNotFound { requested: 5, earliest: 8 }),
     )]
-    #[case::empty_table_bounded(&[], 5, Some(7), &[], &[], None)]
-    #[case::empty_table_unbounded(&[], 5, None, &[], &[], None)]
-    #[case::maximum_bounded(&[Version::MAX], Version::MAX, Some(Version::MAX), &[Version::MAX], &[Version::MAX], None)]
-    #[case::empty_bounded(&[4], 5, Some(7), &[], &[], None)]
-    #[case::empty_unbounded(&[4], 5, None, &[], &[], None)]
-    #[case::reversed_start_present(&[7, 9], 7, Some(5), &[], &[], None)]
-    #[case::reversed_start_only(&[7], 7, Some(5), &[], &[], None)]
-    #[case::reversed_empty(&[6], 7, Some(5), &[], &[], None)]
+    #[case::empty_table_bounded(&[], (5, Some(7)), &[], &[], None)]
+    #[case::empty_table_unbounded(&[], (5, None), &[], &[], None)]
+    #[case::maximum_bounded(&[Version::MAX], (Version::MAX, Some(Version::MAX)), &[Version::MAX], &[Version::MAX], None)]
+    #[case::empty_bounded(&[4], (5, Some(7)), &[], &[], None)]
+    #[case::empty_unbounded(&[4], (5, None), &[], &[], None)]
+    #[case::reversed_start_present(&[7, 9], (7, Some(5)), &[], &[], None)]
+    #[case::reversed_start_only(&[7], (7, Some(5)), &[], &[], None)]
+    #[case::reversed_empty(&[6], (7, Some(5)), &[], &[], None)]
     #[case::reversed_start_missing(
-        &[8], 7, Some(5), &[], &[],
+        &[8], (7, Some(5)), &[], &[],
         Some(KernelError::StartVersionNotFound { requested: 7, earliest: 8 }),
     )]
-    #[case::gap_beyond_complete_range(&[5, 6, 7, 9], 5, Some(7), &[5, 6, 7], &[5, 6, 7], None)]
+    #[case::gap_beyond_complete_range(&[5, 6, 7, 9], (5, Some(7)), &[5, 6, 7], &[5, 6, 7], None)]
     #[case::unbounded_interior(
-        &[5, 6, 8, 9], 5, None, &[5, 6, 8, 9], &[5, 6], Some(KernelError::MissingVersion(7)),
+        &[5, 6, 8, 9], (5, None), &[5, 6, 8, 9], &[5, 6], Some(KernelError::MissingVersion(7)),
     )]
     #[case::unbounded_missing_start(
-        &[7, 8], 5, None, &[7, 8], &[],
+        &[7, 8], (5, None), &[7, 8], &[],
         Some(KernelError::StartVersionNotFound { requested: 5, earliest: 7 }),
     )]
-    #[case::maximum_version(&[Version::MAX], Version::MAX, None, &[Version::MAX], &[Version::MAX], None)]
+    #[case::maximum_version(&[Version::MAX], (Version::MAX, None), &[Version::MAX], &[Version::MAX], None)]
     #[tokio::test]
     async fn test_relaxed_commit_files_reports_gaps_per_fail_on_data_loss(
         #[case] versions: &[Version],
-        #[case] start_version: Version,
-        #[case] end_version: Option<Version>,
+        #[case] bounds: (Version, Option<Version>),
         #[case] in_range_versions: &[Version],
         #[case] yielded_before_error: &[Version],
         #[case] expected_err: Option<KernelError>,
         #[values(true, false)] fail_on_data_loss: bool,
     ) {
+        // GIVEN: a relaxed range with the requested bounds and gap policy.
+        let (start_version, end_version) = bounds;
         let commits: Vec<_> = versions.iter().map(|v| (*v, VALID_PROTOCOL_LINE)).collect();
         let (engine, table_root) = engine_with_commits(&commits).await;
-        let range = CommitRange::builder_for(table_root, start_version)
+        let builder = CommitRange::builder_for(table_root, start_version)
             .with_commit_range_validation(false)
             .with_fail_on_data_loss(fail_on_data_loss)
-            .fold_with(end_version, CommitRangeBuilder::with_end_version)
-            .build(engine.as_ref())
-            .unwrap();
-        assert_eq!(range.start_version(), start_version);
-        assert_eq!(range.is_empty(), in_range_versions.is_empty());
-        assert_eq!(
-            range.end_version(),
-            end_version
-                .unwrap_or_else(|| in_range_versions.last().copied().unwrap_or(start_version))
-        );
+            .fold_with(end_version, CommitRangeBuilder::with_end_version);
+
+        // WHEN: open the single-pass listing.
+        let mut iter = builder.into_commit_files(engine.as_ref()).unwrap();
+
+        // THEN: the iterator yields the requested versions and stops after the first proven gap.
         let (expected_versions, expected_err) = if fail_on_data_loss {
             (yielded_before_error, expected_err)
         } else {
             (in_range_versions, None)
         };
 
-        let mut iter = range.commit_files().unwrap();
         let mut yielded = Vec::new();
         let mut first_err = None;
         for file in iter.by_ref() {

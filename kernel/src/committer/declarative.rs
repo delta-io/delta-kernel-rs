@@ -2,7 +2,7 @@ use delta_kernel_derive::internal_api;
 use url::Url;
 
 use crate::plans::ir::nodes::WriteJson;
-use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::{FileMeta, KernelResult};
 
 /// Writes out ordered [`RelationRef`] inputs as JSON and returns metadata for the written file.
@@ -12,7 +12,7 @@ use crate::{FileMeta, KernelResult};
 /// - `path` is the destination JSON file URL.
 #[internal_api]
 pub(crate) fn write_commit_json_declarative(
-    executor: &dyn ScopedPlanExecutor,
+    executor: &dyn PlanExecutor,
     actions: impl IntoIterator<Item = RelationRef>,
     path: Url,
 ) -> KernelResult<FileMeta> {

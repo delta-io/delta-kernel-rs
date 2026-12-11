@@ -181,6 +181,34 @@ impl ValidatedTableProperties {
     fn is_property_true(&self, key: &str) -> bool {
         self.properties.get(key).map(String::as_str) == Some("true")
     }
+
+    /// Requires `delta.columnMapping.mode` to be one of `allowed` for `feature_name`, and sets it
+    /// to `default` when absent.
+    fn require_column_mapping_mode(
+        &mut self,
+        feature_name: &str,
+        default: ColumnMappingMode,
+        allowed: &[ColumnMappingMode],
+    ) -> KernelResult<()> {
+        let value = self
+            .properties
+            .entry(COLUMN_MAPPING_MODE.to_string())
+            .or_insert_with(|| default.to_string());
+        match value.parse::<ColumnMappingMode>() {
+            Ok(mode) if allowed.contains(&mode) => Ok(()),
+            _ => {
+                let allowed = allowed
+                    .iter()
+                    .map(|mode| format!("'{mode}'"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                Err(KernelError::generic(format!(
+                    "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be {allowed}, got \
+                     '{value}'"
+                )))
+            }
+        }
+    }
 }
 
 /// Test-only helper for clustering support during table creation.
@@ -531,30 +559,9 @@ fn maybe_enable_v2_checkpoint_for_policy(validated: &mut ValidatedTablePropertie
     }
 }
 
-fn require_iceberg_compat_column_mapping(
-    validated: &mut ValidatedTableProperties,
-    feature_name: &str,
-) -> KernelResult<()> {
-    match validated
-        .properties
-        .get(COLUMN_MAPPING_MODE)
-        .map(String::as_str)
-    {
-        None => {
-            validated
-                .properties
-                .insert(COLUMN_MAPPING_MODE.to_string(), "name".to_string());
-        }
-        Some("name") | Some("id") => {}
-        Some(other) => {
-            return Err(KernelError::generic(format!(
-                "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be 'name' or 'id', got \
-                 '{other}'"
-            )));
-        }
-    }
-    Ok(())
-}
+/// Column mapping modes IcebergCompatV2 and IcebergCompatV3 accept.
+const ICEBERG_COMPAT_COLUMN_MAPPING_MODES: &[ColumnMappingMode] =
+    &[ColumnMappingMode::Name, ColumnMappingMode::Id];
 
 /// Adds Column Mapping protocol support whenever IcebergCompatV2 is supported. When
 /// `delta.enableIcebergCompatV2=true`, also enables and validates V2's property dependencies.
@@ -584,7 +591,11 @@ fn maybe_enable_iceberg_compat_v2_dependencies(
         return Ok(());
     }
 
-    require_iceberg_compat_column_mapping(validated, "IcebergCompatV2")?;
+    validated.require_column_mapping_mode(
+        "IcebergCompatV2",
+        ColumnMappingMode::Name,
+        ICEBERG_COMPAT_COLUMN_MAPPING_MODES,
+    )?;
 
     // V1/V3 and deletion vectors must not be active.
     for key in [
@@ -617,7 +628,11 @@ fn maybe_enable_iceberg_compat_v3_dependencies(
         return Ok(());
     }
 
-    require_iceberg_compat_column_mapping(validated, "IcebergCompatV3")?;
+    validated.require_column_mapping_mode(
+        "IcebergCompatV3",
+        ColumnMappingMode::Name,
+        ICEBERG_COMPAT_COLUMN_MAPPING_MODES,
+    )?;
 
     // Row tracking must not be suspended (suspension cannot coexist with row tracking actively
     // enabled, which V3 requires).
@@ -692,8 +707,12 @@ fn maybe_enable_iceberg_native_v4_dependencies(
     }
 
     // Required table properties
+    validated.require_column_mapping_mode(
+        "IcebergNativeV4",
+        ColumnMappingMode::Id,
+        &[ColumnMappingMode::Id],
+    )?;
     for (key, required) in [
-        (COLUMN_MAPPING_MODE, "id"),
         (ENABLE_ROW_TRACKING, "true"),
         (ENABLE_DELETION_VECTORS, "true"),
         (ENABLE_IN_COMMIT_TIMESTAMPS, "true"),
@@ -788,7 +807,9 @@ fn maybe_apply_column_mapping_for_table_create(
 /// Merges CREATE property batches into canonical properties and explicit protocol features.
 ///
 /// Delta keys match case-insensitively. Duplicates within a batch are rejected; later batches win.
-/// Values and retention compatibility are checked after merging.
+/// Values and retention compatibility are checked after merging. `delta.columnMapping.mode` is
+/// then stored as its lowercase protocol value, so later CREATE steps and the committed metadata
+/// see a single spelling.
 /// Feature signals are omitted from stored properties.
 ///
 /// Note: This function does not auto-set enablement properties. A feature signal like
@@ -836,6 +857,11 @@ fn validate_extract_table_features_and_properties(
 
     validate_property_values_for_create(&normalized)?;
     validate_log_and_deleted_file_retention(&normalized)?;
+    if let Some(mode) = normalized.get_mut(COLUMN_MAPPING_MODE)
+        && let Ok(parsed) = mode.parse::<ColumnMappingMode>()
+    {
+        *mode = parsed.to_string();
+    }
 
     Ok(ValidatedTableProperties {
         properties: normalized,
@@ -3091,7 +3117,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     fn build_create_table_txn(
         schema: SchemaRef,
         properties: &[(&str, &str)],
@@ -3135,11 +3160,66 @@ mod tests {
         );
     }
 
+    /// CREATE parses `delta.columnMapping.mode` case-insensitively, including in the Iceberg
+    /// dependency checks, and commits the lowercase protocol value.
+    #[rstest]
+    #[case::plain_name(None, "Name", ColumnMappingMode::Name)]
+    #[case::plain_id_upper(None, "ID", ColumnMappingMode::Id)]
+    #[case::plain_none(None, "NONE", ColumnMappingMode::None)]
+    #[case::v2_name(Some(ENABLE_ICEBERG_COMPAT_V2), "Name", ColumnMappingMode::Name)]
+    #[case::v2_id(Some(ENABLE_ICEBERG_COMPAT_V2), "Id", ColumnMappingMode::Id)]
+    #[case::v3_name(Some(ENABLE_ICEBERG_COMPAT_V3), "NAME", ColumnMappingMode::Name)]
+    #[case::v3_id(Some(ENABLE_ICEBERG_COMPAT_V3), "Id", ColumnMappingMode::Id)]
+    #[cfg_attr(
+        feature = "adaptive-metadata-in-dev",
+        case::v4_id(Some(ENABLE_ICEBERG_NATIVE_V4), "Id", ColumnMappingMode::Id)
+    )]
+    #[cfg_attr(
+        feature = "adaptive-metadata-in-dev",
+        case::v4_id_upper(Some(ENABLE_ICEBERG_NATIVE_V4), "ID", ColumnMappingMode::Id)
+    )]
+    fn test_create_table_mixed_case_column_mapping_mode_is_canonicalized(
+        #[case] iceberg_key: Option<&str>,
+        #[case] mode: &str,
+        #[case] expected: ColumnMappingMode,
+    ) {
+        let mut properties = vec![(COLUMN_MAPPING_MODE, mode)];
+        properties.extend(iceberg_key.map(|key| (key, "true")));
+        let txn = build_create_table_txn(build_iceberg_compat_test_schema(), &properties).unwrap();
+        let config = &txn.effective_table_config;
+        assert_eq!(config.column_mapping_mode(), expected);
+        assert_eq!(
+            config
+                .metadata()
+                .configuration()
+                .get(COLUMN_MAPPING_MODE)
+                .map(String::as_str),
+            Some(expected.to_string().as_str()),
+        );
+        if expected != ColumnMappingMode::None {
+            assert!(config.is_feature_enabled(&TableFeature::ColumnMapping));
+        }
+    }
+
+    /// IcebergCompat rejects a `none` column mapping mode in any casing.
+    #[rstest]
+    #[case::v2_none_upper(ENABLE_ICEBERG_COMPAT_V2, "NONE")]
+    #[case::v3_none_capitalized(ENABLE_ICEBERG_COMPAT_V3, "None")]
+    fn test_iceberg_compat_rejects_mixed_case_none_mode(#[case] key: &str, #[case] mode: &str) {
+        let result = build_create_table_txn(
+            build_iceberg_compat_test_schema(),
+            &[(key, "true"), (COLUMN_MAPPING_MODE, mode)],
+        );
+        assert_result_error_with_message(result, "to be 'name' or 'id'");
+    }
+
     /// Builds `ValidatedTableProperties` directly because CREATE TABLE does not accept some of
     /// these properties.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[rstest]
     #[case::cm_mode_name(COLUMN_MAPPING_MODE, "name")]
+    #[case::cm_mode_name_capitalized(COLUMN_MAPPING_MODE, "Name")]
+    #[case::cm_mode_invalid(COLUMN_MAPPING_MODE, "custom")]
     #[case::row_tracking_suspended(ROW_TRACKING_SUSPENDED, "true")]
     #[case::v1_concurrent(ENABLE_ICEBERG_COMPAT_V1, "true")]
     fn test_iceberg_native_v4_dependencies_rejects_invalid_combinations(

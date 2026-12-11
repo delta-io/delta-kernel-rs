@@ -1,5 +1,6 @@
 //! Conversions from the kernel plan IR into the prost-generated proto wire types.
 
+use super::plan::file_namer::Strategy as FileNamerStrategy;
 use super::plan::join_key_type::Kind as JoinKeyTypeKind;
 use super::plan::{JoinKeyPrimitiveType as JoinKeyPrimitive, agg as proto_agg};
 #[cfg(feature = "geo-type-in-dev")]
@@ -19,10 +20,11 @@ use crate::expressions::{
     ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression, UnaryExpressionOp,
     UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
+use crate::file_namer::FileNamer;
 use crate::plans::ir::nodes::{
-    Agg, Aggregate, DynamicScan, FileType, Filter, JoinKey, JoinKeyField, JoinKeyType, Operator,
-    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, Values,
-    WriteJson, WriteParquet,
+    Agg, Aggregate, DynamicScan, FileType, Filter, InnerJoin, JoinKey, JoinKeyField, JoinKeyType,
+    Operator, ParquetDataPageFormat, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
+    ScanParquet, SemiJoin, StatsAgg, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -32,6 +34,7 @@ use crate::schema::{
 };
 #[cfg(feature = "geo-type-in-dev")]
 use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
+use crate::table_properties::ParquetCompressionCodec;
 use crate::{FileMeta, FileSlice, KernelError, KernelResult};
 
 // === Helpers ===
@@ -123,6 +126,36 @@ impl From<&FileMeta> for proto_plan::FileMeta {
     }
 }
 
+impl From<&FileNamer> for proto_plan::FileNamer {
+    fn from(namer: &FileNamer) -> Self {
+        let strategy = match namer {
+            FileNamer::UuidParquet { prefix } => {
+                FileNamerStrategy::UuidParquet(proto_plan::file_namer::UuidParquet {
+                    prefix: prefix.clone(),
+                })
+            }
+        };
+        Self {
+            strategy: Some(strategy),
+        }
+    }
+}
+
+impl TryFrom<proto_plan::FileNamer> for FileNamer {
+    type Error = KernelError;
+
+    fn try_from(namer: proto_plan::FileNamer) -> KernelResult<Self> {
+        match namer
+            .strategy
+            .ok_or_else(|| KernelError::generic("FileNamer proto missing strategy"))?
+        {
+            FileNamerStrategy::UuidParquet(namer) => Ok(Self::UuidParquet {
+                prefix: namer.prefix,
+            }),
+        }
+    }
+}
+
 // === Plan / nodes to Proto ===
 
 impl From<&Plan> for proto_plan::Plan {
@@ -160,6 +193,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
+            Operator::InnerJoin(n) => Op::InnerJoin(n.into()),
             Operator::UnionAll(_) => Op::UnionAll(proto_plan::UnionAllNode {}),
         };
         proto_plan::Operator { op: Some(op) }
@@ -249,6 +283,12 @@ impl From<&WriteParquet> for proto_plan::WriteParquetNode {
             file_path: node.file_path.to_string(),
             overwrite: node.overwrite,
             ordered: node.ordered,
+            compression_codec: node
+                .compression_codec
+                .map(|codec| proto_plan::ParquetCompressionCodec::from(codec) as i32),
+            data_page_format: node
+                .data_page_format
+                .map(|format| proto_plan::ParquetDataPageFormat::from(format) as i32),
             write_schema: Some(node.write_schema.as_ref().into()),
             stats_agg: node.stats_agg.iter().map(Into::into).collect(),
         }
@@ -260,6 +300,28 @@ impl From<&StatsAgg> for proto_plan::StatsAgg {
         Self {
             name: stats.name.clone(),
             agg: Some((&stats.agg).into()),
+        }
+    }
+}
+
+impl From<ParquetCompressionCodec> for proto_plan::ParquetCompressionCodec {
+    fn from(codec: ParquetCompressionCodec) -> Self {
+        match codec {
+            ParquetCompressionCodec::Uncompressed => Self::Uncompressed,
+            ParquetCompressionCodec::Snappy => Self::Snappy,
+            ParquetCompressionCodec::Gzip => Self::Gzip,
+            ParquetCompressionCodec::Lz4 => Self::Lz4,
+            ParquetCompressionCodec::Lz4Raw => Self::Lz4Raw,
+            ParquetCompressionCodec::Zstd => Self::Zstd,
+        }
+    }
+}
+
+impl From<ParquetDataPageFormat> for proto_plan::ParquetDataPageFormat {
+    fn from(format: ParquetDataPageFormat) -> Self {
+        match format {
+            ParquetDataPageFormat::DataPageV1 => Self::DataPageV1,
+            ParquetDataPageFormat::DataPageV2 => Self::DataPageV2,
         }
     }
 }
@@ -383,6 +445,15 @@ impl From<&JoinKeyField> for proto_plan::JoinKeyField {
     }
 }
 
+impl From<&InnerJoin> for proto_plan::InnerJoinNode {
+    fn from(node: &InnerJoin) -> Self {
+        proto_plan::InnerJoinNode {
+            keys: convert_vec(&node.keys),
+            schema: Some(node.schema.as_ref().into()),
+        }
+    }
+}
+
 impl From<&PrefixSum> for proto_plan::PrefixSumNode {
     fn from(node: &PrefixSum) -> Self {
         proto_plan::PrefixSumNode {
@@ -423,6 +494,17 @@ impl From<&Expression> for proto_expr::Expression {
             Expression::StructPatch(patch) => Kind::Transform(patch.into()),
             Expression::Unary(unary) => Kind::Unary(Box::new(unary.into())),
             Expression::Binary(binary) => Kind::Binary(Box::new(binary.into())),
+            Expression::Map(map) => Kind::Map(proto_expr::MapExpression {
+                map_type: Some((&map.map_type).into()),
+                entries: map
+                    .entries
+                    .iter()
+                    .map(|(key, value)| proto_expr::MapExpressionEntry {
+                        key: Some(key.into()),
+                        value: Some(value.into()),
+                    })
+                    .collect(),
+            }),
             Expression::Variadic(variadic) => Kind::Variadic(variadic.into()),
             Expression::Opaque(opaque) => Kind::Opaque(opaque.into()),
             Expression::Unknown(name) => Kind::Unknown(name.clone()),
@@ -1189,15 +1271,17 @@ mod tests {
         StructData, UnaryExpressionOp, UnaryPredicateOp, VariadicExpressionOp, col, column_name,
         expr, lit,
     };
+    use crate::file_namer::FileNamer;
     use crate::kernel_predicates::{
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
         IndirectDataSkippingPredicateEvaluator,
     };
     use crate::mumbling::tests::encode_positions;
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey, JoinKeyField,
-        JoinKeyType, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet,
-        SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
+        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin, JoinKey,
+        JoinKeyField, JoinKeyType, Operator, ParquetDataPageFormat, PrefixSum, Project,
+        RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll, Values,
+        WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1215,6 +1299,7 @@ mod tests {
     };
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
+    use crate::table_properties::ParquetCompressionCodec;
     use crate::{FileMeta, FileSlice, KernelResult};
 
     // === Test helpers ===
@@ -1309,6 +1394,20 @@ mod tests {
         proto_expr::Scalar::from(&scalar)
             .value
             .expect("scalar value present")
+    }
+
+    #[rstest]
+    #[case::no_prefix(None, b"\x0a\x00")]
+    #[case::empty_prefix(Some(""), b"\x0a\x02\x0a\x00")]
+    #[case::prefix(Some("part-"), b"\x0a\x07\x0a\x05part-")]
+    fn file_namer_proto_roundtrip(#[case] prefix: Option<&str>, #[case] bytes: &[u8]) {
+        let namer = FileNamer::UuidParquet {
+            prefix: prefix.map(str::to_owned),
+        };
+        let proto = proto_plan::FileNamer::from(&namer);
+        assert_eq!(prost::Message::encode_to_vec(&proto), bytes);
+        let decoded: proto_plan::FileNamer = prost::Message::decode(bytes).unwrap();
+        assert_eq!(FileNamer::try_from(decoded).unwrap(), namer);
     }
 
     // === Operation / IoOperation ===
@@ -1550,6 +1649,10 @@ mod tests {
         "semi_join"
     )]
     #[case(
+        Operator::InnerJoin(InnerJoin { keys: vec![], schema: sample_schema() }),
+        "inner_join"
+    )]
+    #[case(
         Operator::PrefixSum(PrefixSum {
             input: ColumnName::new(["n"]),
             output: "offset".to_string(),
@@ -1577,6 +1680,7 @@ mod tests {
             Op::DynamicScan(_) => "dynamic_scan",
             Op::Aggregate(_) => "aggregate",
             Op::SemiJoin(_) => "semi_join",
+            Op::InnerJoin(_) => "inner_join",
             Op::PrefixSum(_) => "prefix_sum",
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
@@ -1586,13 +1690,34 @@ mod tests {
     }
 
     #[rstest]
+    #[case::json(FileType::Json, false, None, None)]
+    #[case::json_stats(FileType::Json, true, None, None)]
+    #[case::parquet(FileType::Parquet, false, None, None)]
+    #[case::parquet_stats(FileType::Parquet, true, None, None)]
+    #[case::uncompressed(
+        FileType::Parquet, false, Some((ParquetCompressionCodec::Uncompressed, 1)), None
+    )]
+    #[case::snappy_v1(
+        FileType::Parquet, true, Some((ParquetCompressionCodec::Snappy, 2)),
+        Some((ParquetDataPageFormat::DataPageV1, 1))
+    )]
+    #[case::gzip_v2(
+        FileType::Parquet, true, Some((ParquetCompressionCodec::Gzip, 3)),
+        Some((ParquetDataPageFormat::DataPageV2, 2))
+    )]
+    #[case::lz4(FileType::Parquet, false, Some((ParquetCompressionCodec::Lz4, 4)), None)]
+    #[case::lz4_raw(FileType::Parquet, false, Some((ParquetCompressionCodec::Lz4Raw, 5)), None)]
+    #[case::zstd(FileType::Parquet, false, Some((ParquetCompressionCodec::Zstd, 6)), None)]
     fn from_write(
-        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
-        #[values(false, true)] with_stats: bool,
+        #[case] file_type: FileType,
+        #[case] with_stats: bool,
+        #[case] codec: Option<(ParquetCompressionCodec, i32)>,
+        #[case] format: Option<(ParquetDataPageFormat, i32)>,
         #[values(false, true)] overwrite: bool,
         #[values(false, true)] ordered: bool,
     ) -> KernelResult<()> {
-        // GIVEN: a JSON or Parquet write plan over one scan, optionally with a row count statistic
+        // GIVEN: a JSON or Parquet write plan over one scan, with an optional row count statistic
+        // and optional Parquet physical settings
         let file_path = Url::parse("memory:///output%20file")?;
         let stats_agg = if with_stats {
             vec![StatsAgg::new("row_count", Agg::CountStar)]
@@ -1608,22 +1733,36 @@ mod tests {
                     .with_overwrite(overwrite)
                     .with_ordered(ordered),
             ),
-            FileType::Parquet => PlanBuilder::write_parquet(
-                [input],
-                WriteParquet::new(sample_schema(), file_path.clone())
+            FileType::Parquet => {
+                let mut write = WriteParquet::new(sample_schema(), file_path.clone())
                     .with_stats_agg(stats_agg)
                     .with_overwrite(overwrite)
-                    .with_ordered(ordered),
-            ),
+                    .with_ordered(ordered);
+                if let Some((codec, _)) = codec {
+                    write = write.with_compression_codec(codec);
+                }
+                if let Some((format, _)) = format {
+                    write = write.with_data_page_format(format);
+                }
+                PlanBuilder::write_parquet([input], write)
+            }
         }?
         .build()?;
+        let expected = if with_stats {
+            FILE_META_SCHEMA.add([StructField::not_null("row_count", DataType::LONG)])?
+        } else {
+            FILE_META_SCHEMA.as_ref().clone()
+        };
+        assert_eq!(plan.schema.as_ref(), &expected);
 
-        // WHEN: the terminal write node converts to its proto operator
-        let (path, actual_overwrite, actual_ordered, schema, actual_stats, output_schema) =
-            match proto_plan::Operator::from(&plan.nodes.last().unwrap().op)
-                .op
-                .unwrap()
-            {
+        // WHEN: the public wire API serializes the plan and a consumer decodes it
+        let Some(proto_op::operation::Op::QueryPlan(mut proto)) =
+            decode(&Operation::QueryPlan(plan)).op
+        else {
+            panic!("expected QueryPlan");
+        };
+        let (path, actual_overwrite, actual_ordered, schema, actual_stats, output_schema, physical) =
+            match proto.nodes.pop().unwrap().op.unwrap().op.unwrap() {
                 PlanOp::WriteJson(n) => (
                     n.file_path,
                     n.overwrite,
@@ -1631,6 +1770,7 @@ mod tests {
                     n.write_schema,
                     n.stats_agg,
                     n.output_schema,
+                    (None, None),
                 ),
                 PlanOp::WriteParquet(n) => (
                     n.file_path,
@@ -1639,18 +1779,13 @@ mod tests {
                     n.write_schema,
                     n.stats_agg,
                     n.output_schema,
+                    (n.compression_codec, n.data_page_format),
                 ),
                 _ => panic!("expected a write"),
             };
 
-        // THEN: the proto keeps the write options and schema, and carries the statistics and the
-        // output schema the builder resolved
-        let expected = if with_stats {
-            FILE_META_SCHEMA.add([StructField::not_null("row_count", DataType::LONG)])?
-        } else {
-            FILE_META_SCHEMA.as_ref().clone()
-        };
-        assert_eq!(plan.schema.as_ref(), &expected);
+        // THEN: the decoded node keeps the write options, schema, and physical settings, and
+        // carries the statistics and the output schema the builder resolved
         let expected_stats = if with_stats {
             vec![proto_plan::StatsAgg {
                 name: "row_count".into(),
@@ -1665,6 +1800,11 @@ mod tests {
         assert_eq!(schema, Some(sample_schema().as_ref().into()));
         assert_eq!(actual_stats, expected_stats);
         assert_eq!(output_schema, Some((&expected).into()));
+        let expected_physical = (
+            codec.map(|(_, value)| value),
+            format.map(|(_, value)| value),
+        );
+        assert_eq!(physical, expected_physical);
         Ok(())
     }
 
@@ -1964,6 +2104,30 @@ mod tests {
         assert_eq!(proto_plan::JoinKeyType::from(&key_type), expected);
     }
 
+    #[test]
+    fn from_inner_join() -> KernelResult<()> {
+        let probe = schema! { not_null "path": STRING, nullable "size": LONG };
+        let build = schema! { not_null "file": STRING, nullable "dv": STRING };
+        let node = InnerJoin::try_new(
+            &probe,
+            &build,
+            [column_name!("path")],
+            [column_name!("file")],
+        )?;
+
+        let proto = proto_plan::InnerJoinNode::from(&node);
+
+        let expected_key = proto_plan::JoinKey {
+            probe: Some((&column_name!("path")).into()),
+            build: Some((&column_name!("file")).into()),
+            key_type: Some(proto_join_key_primitive(JoinKeyPrimitive::String)),
+        };
+        let schema = StructType::try_from(proto.schema.unwrap())?;
+        assert_eq!(proto.keys, [expected_key]);
+        assert_eq!(schema, *node.schema);
+        Ok(())
+    }
+
     #[rstest]
     #[case(FileType::Parquet, proto_plan::FileType::Parquet)]
     #[case(FileType::Json, proto_plan::FileType::Json)]
@@ -1987,6 +2151,13 @@ mod tests {
     #[case(Expression::unary(UnaryExpressionOp::TO_JSON, lit(1)), "unary")]
     #[case(Expression::binary(BinaryExpressionOp::Plus, lit(1), lit(2)), "binary")]
     #[case(expr!(coalesce(1, 2)), "variadic")]
+    #[case(
+        Expression::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, true),
+            [(lit("tag"), lit("1"))]
+        ),
+        "map"
+    )]
     #[case(Expression::opaque(TestOpaqueExprOp, [lit(1)]), "opaque")]
     #[case(Expression::parse_json(lit("{}"), sample_schema()), "parse_json")]
     #[case(
@@ -2014,6 +2185,7 @@ mod tests {
             Kind::Transform(_) => "transform",
             Kind::Unary(_) => "unary",
             Kind::Binary(_) => "binary",
+            Kind::Map(_) => "map",
             Kind::Variadic(_) => "variadic",
             Kind::CaseWhen(_) => "case_when",
             Kind::Opaque(_) => "opaque",
@@ -2182,6 +2354,55 @@ mod tests {
             proto_expr::VariadicExpressionOp::Coalesce as i32
         );
         assert_eq!(variadic.exprs.len(), 3);
+    }
+
+    #[test]
+    fn typed_map_preserves_type_and_paired_expressions_on_wire() {
+        // GIVEN: a typed map pairs a literal key with a runtime expression.
+        let expr = Expression::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, true),
+            [(
+                lit("literalTag"),
+                Expression::cast(col!("count"), DataType::STRING),
+            )],
+        );
+        // WHEN: the producer encodes a MAP on the wire.
+        let proto = proto_expr::Expression::from(&expr);
+        let bytes = prost::Message::encode_to_vec(&proto);
+        // THEN: field 15 identifies typed MAP; existing fields are not repurposed.
+        assert_eq!(bytes[0], 0x7a);
+        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, proto);
+        let Some(proto_expr::expression::Kind::Map(map)) = decoded.kind else {
+            panic!("expected typed MAP");
+        };
+        assert_eq!(
+            map.map_type,
+            Some((&MapType::new(DataType::STRING, DataType::STRING, true)).into())
+        );
+        assert_eq!(map.entries.len(), 1);
+        assert_eq!(map.entries[0].key, Some((&lit("literalTag")).into()));
+        assert_eq!(
+            map.entries[0].value,
+            Some((&Expression::cast(col!("count"), DataType::STRING)).into())
+        );
+    }
+
+    #[rstest]
+    fn typed_empty_map_retains_type_on_protobuf_wire(#[values(false, true)] nullable: bool) {
+        // GIVEN: no operands can supply the empty map's type or nullability.
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, nullable);
+        let proto =
+            proto_expr::Expression::from(&Expression::map_from_entries(map_type.clone(), []));
+        // WHEN: the typed map crosses the wire.
+        let bytes = prost::Message::encode_to_vec(&proto);
+        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        // THEN: the declared type remains present and paired entries remain empty.
+        let Some(proto_expr::expression::Kind::Map(map)) = decoded.kind else {
+            panic!("expected typed MAP");
+        };
+        assert_eq!(map.map_type, Some((&map_type).into()));
+        assert!(map.entries.is_empty());
     }
 
     #[test]

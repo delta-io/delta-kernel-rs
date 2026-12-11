@@ -1,13 +1,63 @@
 use std::collections::HashSet;
 
-use super::{ExecutionMode, Transaction};
+use delta_kernel_derive::internal_api;
+
+use super::{CreateTable, ExecutionMode, Transaction};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX};
+use crate::clustering::{CLUSTERING_DOMAIN_NAME, parse_clustering_columns};
 use crate::error::KernelError;
 use crate::row_tracking::{
     ROW_TRACKING_DOMAIN_NAME, ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata,
 };
 use crate::table_features::TableFeature;
 use crate::{Engine, KernelResult};
+
+impl<MODE: ExecutionMode> Transaction<CreateTable, MODE> {
+    /// Transforms the clustering configuration staged for table creation to add or update
+    /// connector-specific fields.
+    ///
+    /// Requires `DataLayout::Clustered`, whose column list may be empty. The callback receives
+    /// the serialized JSON configuration, including changes from prior successful calls. It must
+    /// return a JSON object preserving the physical clustering column paths and their order.
+    /// A successful transform replaces the staged configuration in place. If the callback or
+    /// validation fails, the staged configuration is unchanged.
+    ///
+    /// For example, a connector can transform `{"clusteringColumns":[]}` into
+    /// `{"clusteringColumns":[],"connectorVersion":1}` before committing the transaction.
+    ///
+    /// Extension fields are opaque to Kernel. Other writers may drop them when rewriting the
+    /// domain; the Delta protocol does not guarantee their preservation.
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    #[internal_api]
+    pub(crate) fn transform_clustering_metadata(
+        &mut self,
+        transform: impl FnOnce(&str) -> KernelResult<String>,
+    ) -> KernelResult<()> {
+        let metadata = self
+            .system_domain_metadata_additions
+            .iter_mut()
+            .find(|metadata| metadata.domain() == CLUSTERING_DOMAIN_NAME)
+            .ok_or_else(|| {
+                KernelError::generic("Clustering domain metadata is not staged by Kernel")
+            })?;
+        let pre_transform_config = metadata.configuration();
+        let post_transform_config = transform(pre_transform_config)?;
+        if !serde_json::from_str::<serde_json::Value>(&post_transform_config)?.is_object() {
+            return Err(KernelError::generic(
+                "Clustering metadata configuration must be a JSON object",
+            ));
+        }
+        if parse_clustering_columns(&post_transform_config)?
+            != parse_clustering_columns(pre_transform_config)?
+        {
+            return Err(KernelError::generic(
+                "Clustering metadata transform cannot change clustering columns",
+            ));
+        }
+        *metadata = DomainMetadata::new(CLUSTERING_DOMAIN_NAME.to_owned(), post_transform_config);
+        Ok(())
+    }
+}
 
 impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Reads the row-tracking high-water mark at the transaction's read snapshot.
@@ -145,8 +195,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // Map domain to its required feature
         let required_feature = match domain {
             ROW_TRACKING_DOMAIN_NAME => Some(TableFeature::RowTracking),
-            // Will be changed to a constant in a follow up clustering create table feature PR
-            "delta.clustering" => Some(TableFeature::ClusteredTable),
+            CLUSTERING_DOMAIN_NAME => Some(TableFeature::ClusteredTable),
             _ => {
                 return Err(KernelError::generic(format!(
                     "Unknown system domain '{domain}'. Only known system domains are allowed."

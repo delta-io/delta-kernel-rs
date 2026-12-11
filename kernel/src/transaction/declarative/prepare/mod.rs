@@ -13,7 +13,7 @@ use crate::actions::{
 };
 use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::Agg;
-use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::{STATS_NAME, STATS_PARSED_NAME};
 use crate::schema::{DataType, StructField, StructType, schema_ref};
@@ -32,7 +32,7 @@ impl<S> Transaction<S, Declarative> {
     pub(super) fn assemble_commit_batches(
         &self,
         engine: &dyn Engine,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         nonfile: &NonfileCommitActions,
     ) -> KernelResult<CommitBatches> {
         if !self.staged_data_changes.dv_updates.is_empty() {
@@ -111,7 +111,7 @@ impl<S> Transaction<S, Declarative> {
     fn prepare_row_tracking(
         &self,
         engine: &dyn Engine,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         commit_version: Version,
     ) -> KernelResult<Option<RowTrackingInfo>> {
         if !self
@@ -272,7 +272,7 @@ fn normalize_staged_adds(staged_adds: &[RelationRef]) -> KernelResult<Vec<PlanBu
 
 /// Returns the total physical rows across all staged adds, or None when there are no adds.
 fn count_add_records(
-    executor: &dyn ScopedPlanExecutor,
+    executor: &dyn PlanExecutor,
     staged_adds: &[RelationRef],
 ) -> KernelResult<Option<i64>> {
     if staged_adds.is_empty() {

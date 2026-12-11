@@ -17,6 +17,8 @@ use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
     schema_ref,
 };
+use crate::table_properties::ParquetCompressionCodec;
+pub use crate::table_properties::ParquetDataPageFormat;
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -27,9 +29,9 @@ use crate::{FileMeta, KernelError, KernelResult};
 /// Plan node operators, grouped below by input arity. Each variant wraps a payload struct
 /// documenting that operator's semantics, invariants, and output shape.
 ///
-/// An operator that reshapes its rows (a source, projection, aggregation, or file scan) carries a
-/// caller-declared `schema` field holding its output schema. File writes emit [`FILE_META_SCHEMA`]
-/// followed by any configured statistics; see [`StatsAgg`].
+/// An operator that reshapes its rows (a source, projection, aggregation, inner join, or file
+/// scan) carries a `schema` field holding its output schema. File writes emit
+/// [`FILE_META_SCHEMA`] followed by any configured statistics; see [`StatsAgg`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -52,6 +54,7 @@ pub enum Operator {
 
     // === Binary operators (2 inputs) =========================================
     SemiJoin(SemiJoin),
+    InnerJoin(InnerJoin),
 
     // === N-ary operators (variable inputs) ===================================
     UnionAll(UnionAll),
@@ -180,7 +183,8 @@ impl WriteJson {
 ///
 /// `write_schema` covers every input column and supplies file metadata, including Parquet field
 /// IDs. Field order, names, types (including nested fields), and nullability must match. The
-/// engine chooses compression and row-group sizing.
+/// engine must use explicit codec and data-page choices. It chooses unspecified options and
+/// row-group sizes.
 /// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order
 /// (see [`StatsAgg`]). Inputs must bind identical statistics schemas, including metadata.
 ///
@@ -205,10 +209,19 @@ pub struct WriteParquet {
     pub overwrite: bool,
     /// Whether all rows from each input must precede rows from the next input.
     pub ordered: bool,
+    /// Compression codec, or `None` to let the engine choose. `Uncompressed` disables compression.
+    /// The engine chooses the compression level.
+    ///
+    /// To apply `delta.parquet.compression.codec`, set this field from
+    /// `TableProperties::compression_codec_or_default()`. Executors do not read table properties.
+    pub compression_codec: Option<ParquetCompressionCodec>,
+    /// Data-page format, or `None` to let the engine choose.
+    pub data_page_format: Option<ParquetDataPageFormat>,
 }
 
 impl WriteParquet {
     /// Configures a single-file write with no statistics, overwrite, or input ordering.
+    /// The engine chooses compression and data-page format unless explicitly set.
     pub fn new(write_schema: SchemaRef, file_path: Url) -> Self {
         Self {
             output_schema: FILE_META_SCHEMA.clone(),
@@ -217,6 +230,8 @@ impl WriteParquet {
             file_path,
             overwrite: false,
             ordered: false,
+            compression_codec: None,
+            data_page_format: None,
         }
     }
 
@@ -235,6 +250,18 @@ impl WriteParquet {
     /// Sets whether inputs must be written in their declared order.
     pub fn with_ordered(mut self, ordered: bool) -> Self {
         self.ordered = ordered;
+        self
+    }
+
+    /// Sets the compression codec.
+    pub fn with_compression_codec(mut self, codec: ParquetCompressionCodec) -> Self {
+        self.compression_codec = Some(codec);
+        self
+    }
+
+    /// Sets the format of data pages.
+    pub fn with_data_page_format(mut self, format: ParquetDataPageFormat) -> Self {
+        self.data_page_format = Some(format);
         self
     }
 
@@ -276,11 +303,11 @@ pub type RelationId = String;
 /// An opaque handle to a relation retained by the engine's
 /// [`PlanExecutor`](crate::plans::PlanExecutor). See [`Operator::RelationSource`].
 ///
-/// Kernel holds only the [`RelationId`] and the relation's output schema; the rows themselves are
-/// never materialized into kernel. An executor can produce a handle when it retains a relation,
-/// including through
-/// [`ScopedPlanExecutor::execute_and_retain`](crate::plans::ScopedPlanExecutor::execute_and_retain).
-/// An [`Operator::RelationSource`] node reads it while the executor retains it.
+/// Kernel holds only the [`RelationId`] and the output schema. The connector is responsible for
+/// ensuring that a retained relation stays valid for as long as a consuming API may need it.
+/// If a plan reads a handle that the executor cannot resolve to the original retained relation,
+/// the executor should return an error. See
+/// [`PlanExecutor::execute_and_retain`](crate::plans::PlanExecutor::execute_and_retain).
 #[derive(Debug, Clone)]
 pub struct RelationRef {
     id: RelationId,
@@ -1414,7 +1441,8 @@ impl PrefixSum {
 ///
 /// The output schema is the same as the probe input's schema.
 ///
-/// A probe row matches a build row when the two columns of every [`JoinKey`] are equal.
+/// A probe row matches a build row when the two columns of every [`JoinKey`] are equal. Keys
+/// compare with null-safe equality: a NULL key matches a NULL key, like SQL `IS NOT DISTINCT FROM`.
 ///
 /// # Example
 ///
@@ -1445,8 +1473,8 @@ pub struct SemiJoin {
     pub keys: Vec<JoinKey>,
 }
 
-/// A probe column and a build column of a [`SemiJoin`] that are compared for equality. Both
-/// columns have the same [`JoinKeyType`], which [`JoinKey::try_new`] checks.
+/// A probe column and a build column of a [`SemiJoin`] or [`InnerJoin`] that are compared for
+/// equality. Both columns have the same [`JoinKeyType`], which [`JoinKey::try_new`] checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinKey {
     probe: ColumnName,
@@ -1503,6 +1531,30 @@ impl JoinKey {
     pub fn key_type(&self) -> &JoinKeyType {
         &self.key_type
     }
+
+    /// Pairs `probe_keys[i]` with `build_keys[i]` into one [`JoinKey`] each.
+    ///
+    /// Produces an error when the key counts differ or a pair does not form a [`JoinKey`].
+    pub(crate) fn try_new_from_pairs(
+        probe_keys: Vec<ColumnName>,
+        build_keys: Vec<ColumnName>,
+        probe_schema: &StructType,
+        build_schema: &StructType,
+    ) -> KernelResult<Vec<Self>> {
+        if probe_keys.len() != build_keys.len() {
+            return Err(KernelError::schema(format!(
+                "join: {} probe key(s) {probe_keys:?} but {} build key(s) {build_keys:?}, they \
+                 must match in length",
+                probe_keys.len(),
+                build_keys.len(),
+            )));
+        }
+        probe_keys
+            .into_iter()
+            .zip(build_keys)
+            .map(|(probe, build)| Self::try_new(probe, build, probe_schema, build_schema))
+            .collect()
+    }
 }
 
 /// The type of a [`JoinKey`]: a boolean, integer, or string, or a struct of join key types. Every
@@ -1553,6 +1605,79 @@ impl JoinKeyType {
             unsupported => return Err(unsupported),
         };
         Ok(key_type)
+    }
+}
+
+/// Joins two inputs one to one on equal keys.
+///
+/// The child nodes are `[probe, build]` in this order, so `inputs.len() == 2`. The join emits one
+/// row for each key present on both sides, built from the probe row followed by the build row.
+/// This is analogous to a SQL `INNER JOIN` on unique keys.
+///
+/// The output `schema` lists all probe fields followed by all build fields.
+/// [`InnerJoin::try_new`] derives it and rejects inputs that share a top-level field name
+/// (case-insensitive), so callers project away or rename clashing columns first.
+///
+/// # Key semantics
+///
+/// - A probe row matches a build row when the two columns of every [`JoinKey`] are equal.
+/// - Keys compare with null-safe equality, as in [`SemiJoin`]: a NULL key matches a NULL key, like
+///   SQL `IS NOT DISTINCT FROM`. Struct keys compare field by field with the same rule, and a
+///   nested key under a NULL struct is NULL. To drop NULL keys as SQL `=` does, filter them out
+///   before the join.
+///
+/// # Implementation Contract
+///
+/// Each input has at most one row per key, so the output never has more rows than either input.
+/// The plan producer guarantees this. NULL is a key value, so each side has at most one row with a
+/// NULL key. The result for a duplicate key on either side is unspecified. Executors may handle it
+/// in any way, such as returning an error or emitting any one of the matching rows.
+///
+/// # Example
+///
+/// ```text
+/// InnerJoin { keys: [JoinKey { probe: "path", build: "file", key_type: String }] }
+///
+/// probe               build
+/// path | size         file | dv
+/// -----+-----         -----+----
+///  a   |  10           b   | x
+///  b   |  20           c   | y
+/// NULL |  30          NULL | z
+///
+/// output (keys present on both sides, NULL matches NULL):
+/// path | size | file | dv
+/// -----+------+------+----
+///  b   |  20  |  b   | x
+/// NULL |  30  | NULL | z
+/// ```
+#[derive(Debug, Clone)]
+pub struct InnerJoin {
+    pub keys: Vec<JoinKey>,
+    pub schema: SchemaRef,
+}
+
+impl InnerJoin {
+    /// Builds an [`InnerJoin`] of `probe_schema` and `build_schema` on the paired keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no keys are given, the key counts differ, a key does not form a
+    /// [`JoinKey`], or both inputs have a top-level field with the same name (case-insensitive).
+    pub fn try_new(
+        probe_schema: &StructType,
+        build_schema: &StructType,
+        probe_keys: impl IntoIterator<Item = ColumnName>,
+        build_keys: impl IntoIterator<Item = ColumnName>,
+    ) -> KernelResult<Self> {
+        let probe_keys = Vec::from_iter(probe_keys);
+        if probe_keys.is_empty() {
+            return Err(KernelError::schema("inner join: requires at least one key"));
+        }
+        let build_keys = Vec::from_iter(build_keys);
+        let keys = JoinKey::try_new_from_pairs(probe_keys, build_keys, probe_schema, build_schema)?;
+        let schema = Arc::new(probe_schema.add(build_schema.fields().cloned())?);
+        Ok(Self { keys, schema })
     }
 }
 
@@ -1927,6 +2052,42 @@ mod tests {
     fn prefix_sum_rejects_duplicate_output_name() {
         let input = schema(&[("n", true)]);
         let result = PrefixSum::try_new(input.as_ref(), column_name!("n"), "n");
+        assert_result_error_with_message(result, "Duplicate field name");
+    }
+
+    #[test]
+    fn inner_join_schema_keeps_probe_then_build_fields() {
+        let probe = schema! {
+            not_null "add": (schema! { not_null "path": STRING, nullable "size": LONG }),
+        };
+        let build = schema! { nullable "file": STRING, nullable "dv": STRING };
+
+        let join = InnerJoin::try_new(
+            &probe,
+            &build,
+            [column_name!("add.path")],
+            [column_name!("file")],
+        )
+        .unwrap();
+
+        let expected = schema! {
+            not_null "add": (schema! { not_null "path": STRING, nullable "size": LONG }),
+            nullable "file": STRING,
+            nullable "dv": STRING,
+        };
+        assert_eq!(*join.schema, expected);
+    }
+
+    #[test]
+    fn inner_join_rejects_field_names_that_differ_only_in_case() {
+        let probe = schema! { not_null "path": STRING };
+        let build = schema! { not_null "PATH": STRING };
+        let result = InnerJoin::try_new(
+            &probe,
+            &build,
+            [column_name!("path")],
+            [column_name!("PATH")],
+        );
         assert_result_error_with_message(result, "Duplicate field name");
     }
 }
