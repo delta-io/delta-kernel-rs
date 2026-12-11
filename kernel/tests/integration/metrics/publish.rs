@@ -7,6 +7,7 @@ use delta_kernel::metrics::{MetricEvent, PublishOutcome, PublishPhaseOutcome, Ta
 use delta_kernel::{
     Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, LogPath, Snapshot,
 };
+use test_utils::transaction::imperative;
 use test_utils::{
     CapturingReporter, TestCatalogCommitter, add_staged_commit, engine_store_setup,
     install_thread_local_metrics_reporter,
@@ -43,7 +44,7 @@ impl Committer for PublishingCommitter {
 async fn publish_reports_success_and_repeated_call_no_op() -> delta_kernel::Result<()> {
     // GIVEN: a catalog-managed table with a ratified staged commit at version 1.
     let (store, engine, table_url) = engine_store_setup("publish_metrics", None);
-    create_simple_table(&engine, table_url.as_str(), true)?;
+    create_simple_table(&imperative(), &engine, table_url.as_str(), true)?;
     let staged = add_staged_commit(
         table_url.as_str(),
         store.as_ref(),

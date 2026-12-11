@@ -22,11 +22,12 @@ use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Error, KernelError};
 use rstest::rstest;
 use serde_json::json;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
     add_commit, assert_result_error_with_message, column_mapping_fixtures as fixtures,
-    create_table as create_test_table, create_table_and_load_snapshot, engine_store_setup,
-    read_actions_from_commit, test_read, test_table_setup, test_table_setup_mt,
-    write_batch_to_table,
+    commit_modes, create_table as create_test_table, engine_store_setup, read_actions_from_commit,
+    test_read, test_table_setup, test_table_setup_mt,
 };
 
 fn simple_schema() -> SchemaRef {
@@ -40,13 +41,14 @@ fn committer() -> Box<FileSystemCommitter> {
     Box::new(FileSystemCommitter::new())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn schema_evolution_while_writing_round_trips_new_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("none", "name", "id")] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -66,15 +68,16 @@ async fn schema_evolution_while_writing_round_trips_new_column(
         ],
     )
     .map_err(KernelError::from)?;
-    let before =
-        write_batch_to_table(&snapshot, engine.as_ref(), old_batch, HashMap::new()).await?;
+    let before = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), old_batch, HashMap::new())
+        .await?;
     let old_max_id = max_column_id(&before);
     assert_eq!(old_max_id.is_some(), cm_mode != "none");
     let mut transaction = before
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .add_column(StructField::nullable("country", DataType::STRING))
-        .build(engine.as_ref(), committer())?;
+        .build_in(&txn_mode, engine.as_ref(), committer())?;
 
     let write_context = transaction.write_state()?.write_context_builder().build()?;
     assert!(write_context.logical_data_schema().contains("country"));
@@ -96,17 +99,19 @@ async fn schema_evolution_while_writing_round_trips_new_column(
     let add_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    transaction.add_files(add_metadata);
+    transaction.add_files_in(&txn_mode, add_metadata)?;
 
-    let post = transaction
-        .commit(engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let committed = transaction
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
+    let post = committed.post_commit_snapshot();
+    assert_eq!(post.is_none(), txn_mode.uses_relations());
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-    let adds = read_actions_from_commit(post.table_root(), 2, "add")?;
+    let adds = read_actions_from_commit(fresh.table_root(), 2, "add")?;
     assert_eq!(adds.len(), 1);
     assert_eq!(adds[0]["dataChange"], true);
     assert!(!before.schema().contains("country"));
-    for snapshot in [post, fresh] {
+    for snapshot in post.cloned().into_iter().chain([fresh]) {
         assert_eq!(snapshot.version(), 2);
         let schema = snapshot.schema();
         for name in ["id", "name"] {
@@ -177,13 +182,14 @@ async fn schema_evolution_while_writing_round_trips_new_column(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn alter_table_rejects_data_change_true_at_build(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("none", "name", "id")] cm_mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -196,13 +202,14 @@ async fn alter_table_rejects_data_change_true_at_build(
             Arc::new(StringArray::from(vec!["old-a", "old-b"])),
         ],
     )?;
-    let before =
-        write_batch_to_table(&snapshot, engine.as_ref(), old_batch, HashMap::new()).await?;
+    let before = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), old_batch, HashMap::new())
+        .await?;
     let result = before
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", true)
         .add_column(StructField::nullable("country", DataType::STRING))
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
 
     assert_result_error_with_message(result, "ALTER TABLE requires data_change to be false");
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -211,13 +218,14 @@ async fn alter_table_rejects_data_change_true_at_build(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn alter_table_commit_rejects_staged_files(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("none", "name", "id")] cm_mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -230,18 +238,19 @@ async fn alter_table_commit_rejects_staged_files(
             Arc::new(StringArray::from(vec!["old-a", "old-b"])),
         ],
     )?;
-    let before = write_batch_to_table(
-        &snapshot,
-        engine.as_ref(),
-        old_batch.clone(),
-        HashMap::new(),
-    )
-    .await?;
+    let before = txn_mode
+        .write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            old_batch.clone(),
+            HashMap::new(),
+        )
+        .await?;
     let mut transaction = before
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("country", DataType::STRING))
-        .build(engine.as_ref(), committer())?;
+        .build_in(&txn_mode, engine.as_ref(), committer())?;
     let write_context = transaction.write_state()?.write_context_builder().build()?;
     let batch = RecordBatch::try_new(
         Arc::new(
@@ -256,13 +265,16 @@ async fn alter_table_commit_rejects_staged_files(
             Arc::new(StringArray::from(vec!["US", "CA"])),
         ],
     )?;
-    transaction.add_files(
+    transaction.add_files_in(
+        &txn_mode,
         engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?,
-    );
+    )?;
 
-    let error = transaction.commit(engine.as_ref()).unwrap_err();
+    let error = transaction
+        .commit_in(&txn_mode, engine.as_ref())
+        .unwrap_err();
     assert!(
         matches!(&error, delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(message))
         if message == "ALTER TABLE cannot include data-file actions")
@@ -281,13 +293,14 @@ async fn alter_table_commit_rejects_staged_files(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn schema_evolution_during_data_preserving_rewrite(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("none", "name", "id")] cm_mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -300,18 +313,19 @@ async fn schema_evolution_during_data_preserving_rewrite(
             Arc::new(StringArray::from(vec!["old-a", "old-b"])),
         ],
     )?;
-    let before = write_batch_to_table(
-        &snapshot,
-        engine.as_ref(),
-        old_batch.clone(),
-        HashMap::new(),
-    )
-    .await?;
+    let before = txn_mode
+        .write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            old_batch.clone(),
+            HashMap::new(),
+        )
+        .await?;
     let mut transaction = before
         .clone()
         .update_table(UpdateTableOperation::Optimize, "test-engine", false)
         .add_column(StructField::nullable("country", DataType::STRING))
-        .build(engine.as_ref(), committer())?;
+        .build_in(&txn_mode, engine.as_ref(), committer())?;
     let write_context = transaction.write_state()?.write_context_builder().build()?;
     let mut columns = old_batch.columns().to_vec();
     columns.push(new_null_array(&ArrowDataType::Utf8, old_batch.num_rows()));
@@ -324,21 +338,24 @@ async fn schema_evolution_during_data_preserving_rewrite(
         ),
         columns,
     )?;
-    transaction.add_files(
+    transaction.add_files_in(
+        &txn_mode,
         engine
             .write_parquet(&ArrowEngineData::new(batch.clone()), &write_context)
             .await?,
-    );
+    )?;
     let scan = before.clone().scan_builder().build()?;
     for metadata in scan.scan_metadata(engine.as_ref())? {
-        transaction.remove_files(metadata?.scan_files);
+        transaction.remove_files_in(&txn_mode, metadata?.scan_files)?;
     }
 
-    let post = transaction
-        .commit(engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let committed = transaction
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
+    let post = committed.post_commit_snapshot();
+    assert_eq!(post.is_none(), txn_mode.uses_relations());
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-    for snapshot in [post, fresh] {
+    for snapshot in post.cloned().into_iter().chain([fresh]) {
         assert_eq!(snapshot.version(), before.version() + 1);
         assert!(snapshot.schema().contains("country"));
         for field in before.schema().fields() {
@@ -371,11 +388,12 @@ fn max_column_id(snap: &Snapshot) -> Option<i64> {
 // Add column tests
 // ============================================================================
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::cdf_enabled(Some("true"), Some("reserved for Change Data Feed"))]
 #[case::cdf_supported_only(None, None)]
 #[tokio::test]
 async fn add_column_validates_cdf_column_names(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] cdf_enabled: Option<&str>,
     #[case] expected_error: Option<&str>,
     #[values(
@@ -397,12 +415,16 @@ async fn add_column_validates_cdf_column_names(
     if let Some(value) = cdf_enabled {
         properties.push(("delta.enableChangeDataFeed", value));
     }
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &properties,
+    )?;
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable(column_name, DataType::STRING))
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
 
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
@@ -410,16 +432,14 @@ async fn add_column_validates_cdf_column_names(
         assert_eq!(snapshot.version(), 0);
         assert!(!snapshot.schema().contains(column_name));
     } else {
-        let snapshot = result?
-            .commit(engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let snapshot = result?.commit_and_load(&txn_mode, engine.as_ref())?;
         assert_eq!(snapshot.version(), 1);
         assert!(snapshot.schema().contains(column_name));
     }
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::name_cdf_enabled("name", true, Some("has physical name"))]
 #[case::id_cdf_enabled("id", true, Some("has physical name"))]
 #[case::none_cdf_enabled("none", true, None)]
@@ -428,6 +448,7 @@ async fn add_column_validates_cdf_column_names(
 #[case::none_cdf_supported_only("none", false, None)]
 #[tokio::test]
 async fn add_column_validates_cdf_physical_column_names(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] cm_mode: &str,
     #[case] cdf_enabled: bool,
     #[case] expected_error: Option<&str>,
@@ -440,8 +461,12 @@ async fn add_column_validates_cdf_physical_column_names(
     if cdf_enabled {
         properties.push(("delta.enableChangeDataFeed", "true"));
     }
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &properties,
+    )?;
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(
@@ -450,7 +475,7 @@ async fn add_column_validates_cdf_physical_column_names(
                 "_change_type",
             )]),
         )
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
 
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
@@ -458,9 +483,7 @@ async fn add_column_validates_cdf_physical_column_names(
         assert_eq!(snapshot.version(), 0);
         assert!(!snapshot.schema().contains("value"));
     } else {
-        let snapshot = result?
-            .commit(engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let snapshot = result?.commit_and_load(&txn_mode, engine.as_ref())?;
         assert_eq!(snapshot.version(), 1);
         let expected_physical_name =
             (cm_mode != "none").then(|| MetadataValue::String("_change_type".into()));
@@ -476,11 +499,18 @@ async fn add_column_validates_cdf_physical_column_names(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn alter_table_commit_info_includes_operation_maps() -> delta_kernel::Result<()> {
+async fn alter_table_commit_info_includes_operation_maps(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
     let table_url = snapshot.table_root().clone();
 
     snapshot
@@ -488,8 +518,8 @@ async fn alter_table_commit_info_includes_operation_maps() -> delta_kernel::Resu
         .add_column(StructField::nullable("added", DataType::STRING))
         .with_operation_parameters([("columns", Some(r#"["added"]"#))])
         .with_operation_metrics([("numAddedColumns", Some("1"))])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let commit_infos = read_actions_from_commit(&table_url, 1, "commitInfo")?;
@@ -509,9 +539,10 @@ async fn alter_table_commit_info_includes_operation_maps() -> delta_kernel::Resu
 /// Each column is added in its own alter commit with a checkpoint after, exercising
 /// "do some ops -> checkpoint -> do more ops -> checkpoint". Under CM, also verifies fresh
 /// ids/physical names and that `maxColumnId` advanced.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn add_columns_lifecycle(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
     #[values(1, 3)] num_columns: usize,
 ) -> delta_kernel::Result<()> {
@@ -519,8 +550,12 @@ async fn add_columns_lifecycle(
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|m| vec![("delta.columnMapping.mode", m)])
         .unwrap_or_default();
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &properties,
+    )?;
     let original_max_id =
         cm_mode.map(|_| max_column_id(&snapshot).expect("CM table must have maxColumnId"));
 
@@ -533,23 +568,21 @@ async fn add_columns_lifecycle(
         ],
     )
     .unwrap();
-    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let snapshot = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+        .await?;
 
     let new_col_names: Vec<String> = (0..num_columns).map(|i| format!("col_{i}")).collect();
 
     // One alter+checkpoint cycle per column.
     let mut current = snapshot;
     for name in &new_col_names {
-        let committed = current
+        let post = current
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable(name, DataType::STRING))
-            .build(engine.as_ref(), committer())?
-            .commit(engine.as_ref())?
-            .unwrap_committed();
-        let post = committed
-            .post_commit_snapshot()
-            .expect("post-commit snapshot");
-        let (_, ckpt) = post.clone().checkpoint(engine.as_ref(), None)?;
+            .build_in(&txn_mode, engine.as_ref(), committer())?
+            .commit_and_load(&txn_mode, engine.as_ref())?;
+        let (_, ckpt) = post.checkpoint(engine.as_ref(), None)?;
         current = ckpt;
     }
 
@@ -622,7 +655,9 @@ async fn add_columns_lifecycle(
     }
     let batch2 = RecordBatch::try_new(evolved_arrow_schema, new_arrays).unwrap();
     let reloaded = Arc::new(reloaded);
-    let _ = write_batch_to_table(&reloaded, engine.as_ref(), batch2, HashMap::new()).await?;
+    let _ = txn_mode
+        .write_batch_to_table(&reloaded, engine.as_ref(), batch2, HashMap::new())
+        .await?;
 
     // Scan back -- 4 rows total, each new column has 2 NULLs (old rows) and 2 values (new rows).
     let final_snap = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -647,7 +682,7 @@ async fn add_columns_lifecycle(
 /// receives a distinct fresh ID and `maxColumnId` advances accordingly. `expected_id_count`
 /// is the number of CM IDs the column should receive (1 for the parent + however many inner
 /// struct fields the recursion reaches).
-#[rstest]
+#[apply(commit_modes)]
 #[case::struct_column(
     StructField::nullable(
         "address",
@@ -709,6 +744,7 @@ async fn add_columns_lifecycle(
 )]
 #[tokio::test]
 async fn add_complex_type_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] field: StructField,
     #[case] expected_id_count: usize,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
@@ -717,8 +753,12 @@ async fn add_complex_type_column(
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|m| vec![("delta.columnMapping.mode", m)])
         .unwrap_or_default();
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &properties,
+    )?;
     let original_max_id =
         cm_mode.map(|_| max_column_id(&snapshot).expect("CM table must have maxColumnId"));
 
@@ -728,8 +768,8 @@ async fn add_complex_type_column(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(table_path).build(engine.as_ref())?;
@@ -759,7 +799,7 @@ async fn add_complex_type_column(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::duplicate_column(&[], StructField::nullable("name", DataType::STRING), "already exists")]
 #[case::duplicate_column_case_insensitive(
     &[],
@@ -774,18 +814,23 @@ async fn add_complex_type_column(
 #[case::non_nullable(&[], StructField::not_null("age", DataType::INTEGER), "non-nullable")]
 #[tokio::test]
 async fn add_column_failures(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] properties: &[(&str, &str)],
     #[case] field: StructField,
     #[case] error_contains: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        properties,
+    )?;
 
     let err = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
     assert!(err.is_err());
     assert!(err.unwrap_err().to_string().contains(error_contains));
 
@@ -796,39 +841,38 @@ async fn add_column_failures(
 /// Exercises: create (v0) → alter add A (v1) → checkpoint at v1 → alter add B (v2) → write
 /// row with values in both new columns (v3) → reload. The reload must rebuild the snapshot
 /// from the checkpoint + alter commits + data commit and return the written values.
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
+async fn back_to_back_alters_with_checkpoint(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // Checkpoint writing requires the multi-threaded engine (like `maintenance_ops.rs`).
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
 
     // v0: create.
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
 
     // v1: add column "a".
-    let v1 = snapshot
+    let v1_snap = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("a", DataType::STRING))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-    let v1_snap = v1
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v1");
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // Checkpoint at v1.
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
+    let (_, v1_ckpt) = v1_snap.checkpoint(engine.as_ref(), None)?;
 
     // v2: add column "b" on top of the checkpointed snapshot.
-    let v2 = v1_ckpt
+    let v2_snap = v1_ckpt
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("b", DataType::INTEGER))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-    let v2_snap = v2
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v2");
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // v3: write one row populating both new columns.
     let evolved_arrow_schema: delta_kernel::arrow::datatypes::SchemaRef =
@@ -843,7 +887,9 @@ async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
         ],
     )
     .unwrap();
-    write_batch_to_table(v2_snap, engine.as_ref(), batch, HashMap::new()).await?;
+    txn_mode
+        .write_batch_to_table(&v2_snap, engine.as_ref(), batch, HashMap::new())
+        .await?;
 
     // Reload from scratch: kernel must rebuild from checkpoint + alter commits + data commit.
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -885,9 +931,10 @@ async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
 // Add column at tests
 // ============================================================================
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn add_column_at_round_trip(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -899,8 +946,12 @@ async fn add_column_at_round_trip(
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|mode| vec![("delta.columnMapping.mode", mode)])
         .unwrap_or_default();
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &properties,
+    )?;
 
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -908,8 +959,8 @@ async fn add_column_at_round_trip(
             column_name!("parent"),
             StructField::nullable("added", DataType::STRING),
         )
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -936,9 +987,10 @@ async fn add_column_at_round_trip(
 
 /// Nested `add_column_at` on a column-mapped table: commit + reload must persist the nested
 /// field's CM id / physical name and advance `maxColumnId`.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn add_column_at_nested_struct_with_column_mapping(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("name", "id")] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -949,7 +1001,7 @@ async fn add_column_at_nested_struct_with_column_mapping(
             StructType::try_new(vec![StructField::nullable("city", DataType::STRING)])?,
         ),
     ])?);
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         schema,
         engine.as_ref(),
@@ -963,8 +1015,8 @@ async fn add_column_at_nested_struct_with_column_mapping(
             column_name!("address"),
             StructField::nullable("zip", DataType::STRING),
         )
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -992,9 +1044,10 @@ async fn add_column_at_nested_struct_with_column_mapping(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn add_column_at_containers_round_trip(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -1014,8 +1067,12 @@ async fn add_column_at_containers_round_trip(
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|mode| vec![("delta.columnMapping.mode", mode)])
         .unwrap_or_default();
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &properties,
+    )?;
 
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -1031,8 +1088,8 @@ async fn add_column_at_containers_round_trip(
             column_name!("by_value.value"),
             StructField::nullable("added", DataType::STRING),
         )
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1062,8 +1119,11 @@ async fn add_column_at_containers_round_trip(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn add_column_at_struct_fields_named_like_container_segments() -> delta_kernel::Result<()> {
+async fn add_column_at_struct_fields_named_like_container_segments(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "address": {
@@ -1078,7 +1138,8 @@ async fn add_column_at_struct_fields_named_like_container_segments() -> delta_ke
             },
         },
     };
-    let snapshot = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
+    let snapshot =
+        txn_mode.create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
 
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -1094,8 +1155,8 @@ async fn add_column_at_struct_fields_named_like_container_segments() -> delta_ke
             column_name!("address.value"),
             StructField::nullable("added", DataType::STRING),
         )
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1118,15 +1179,19 @@ async fn add_column_at_struct_fields_named_like_container_segments() -> delta_ke
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn add_column_at_rejects_duplicate_field_in_same_builder() -> delta_kernel::Result<()> {
+async fn add_column_at_rejects_duplicate_field_in_same_builder(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "address": {
             nullable "existing": STRING,
         },
     };
-    let snapshot = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
+    let snapshot =
+        txn_mode.create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
 
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -1138,17 +1203,24 @@ async fn add_column_at_rejects_duplicate_field_in_same_builder() -> delta_kernel
             column_name!("address"),
             StructField::nullable("dup", DataType::STRING),
         )
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
     assert_result_error_with_message(result, "already exists");
 
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn add_column_at_rejects_non_struct_parent() -> delta_kernel::Result<()> {
+async fn add_column_at_rejects_non_struct_parent(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
 
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -1156,7 +1228,7 @@ async fn add_column_at_rejects_non_struct_parent() -> delta_kernel::Result<()> {
             column_name!("id"),
             StructField::nullable("added", DataType::STRING),
         )
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
     assert_result_error_with_message(result, "path target is not a struct");
 
     Ok(())
@@ -1168,9 +1240,10 @@ async fn add_column_at_rejects_non_struct_parent() -> delta_kernel::Result<()> {
 /// modes so the CM bookkeeping (maxColumnId, column-mapping id, physical name) is
 /// exercised on a schema that started empty rather than being created with columns
 /// up front.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_create_then_add_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
@@ -1179,8 +1252,12 @@ async fn empty_create_then_add_column(
         .unwrap_or_default();
 
     let empty_schema = schema_ref! {};
-    let v0 =
-        create_table_and_load_snapshot(&table_path, empty_schema, engine.as_ref(), &properties)?;
+    let v0 = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        empty_schema,
+        engine.as_ref(),
+        &properties,
+    )?;
     assert_eq!(v0.version(), 0);
     assert_eq!(v0.schema().num_fields(), 0);
     assert_eq!(max_column_id(&v0), cm_mode.map(|_| 0));
@@ -1214,7 +1291,7 @@ async fn empty_create_then_add_column(
     let write_state_err = v0
         .clone()
         .update_table(UpdateTableOperation::Write, "EmptySchemaApp/0.1.0", true)
-        .build(engine.as_ref(), committer())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
         .write_state()
         .expect_err("write_state() must reject empty-schema snapshots");
     assert!(
@@ -1225,8 +1302,8 @@ async fn empty_create_then_add_column(
 
     v0.update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("id", DataType::INTEGER))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let v1 = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1255,7 +1332,8 @@ async fn empty_create_then_add_column(
         vec![Arc::new(Int32Array::from(vec![Some(1), None, Some(99)]))],
     )
     .unwrap();
-    let v2 = write_batch_to_table(&v1, engine.as_ref(), batch, HashMap::new())
+    let v2 = txn_mode
+        .write_batch_to_table(&v1, engine.as_ref(), batch, HashMap::new())
         .await
         .map_err(|e| {
             delta_kernel::KernelError::generic(format!("write_batch_to_table failed: {e}"))
@@ -1287,7 +1365,7 @@ async fn empty_create_then_add_column(
 // ============================================================================
 
 /// Cross-product: 3 schema/column cases x 3 CM modes (off, name, id).
-#[rstest]
+#[apply(commit_modes)]
 #[case::already_nullable(simple_schema(), column_name!("name"))]
 #[case::required_top_level(
     schema_ref! {
@@ -1308,6 +1386,7 @@ async fn empty_create_then_add_column(
 )]
 #[tokio::test]
 async fn set_nullable_succeeds(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] schema: SchemaRef,
     #[case] column: ColumnName,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
@@ -1316,8 +1395,12 @@ async fn set_nullable_succeeds(
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|m| vec![("delta.columnMapping.mode", m)])
         .unwrap_or_default();
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &properties,
+    )?;
     // Snapshot the field before the alter so we can prove set_nullable changes only the
     // nullable bit -- preserving name, data type, and ALL metadata (including column-mapping
     // id and physical name when CM is enabled).
@@ -1326,8 +1409,8 @@ async fn set_nullable_succeeds(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .set_nullable(column.clone())
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(table_path).build(engine.as_ref())?;
@@ -1347,11 +1430,12 @@ async fn set_nullable_succeeds(
 /// End-to-end: create a table with a non-null layout column (partition or clustering),
 /// write a row, flip the layout column to nullable, checkpoint, reload from scratch, scan.
 /// Cross-product: layout kind (partitioned, clustered) x column-mapping mode (off, name, id).
-#[rstest]
+#[apply(commit_modes)]
 #[case::partition("date", DataLayout::partitioned(["date"]), "2026-01-01")]
 #[case::clustered("region", DataLayout::clustered(["region"]), "us")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_nullable_on_layout_column_with_checkpoint(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] col_name: &str,
     #[case] layout: DataLayout,
     #[case] col_value: &str,
@@ -1372,8 +1456,8 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     create_table(&table_path, schema.clone(), "Test/1.0", true)
         .with_data_layout(layout)
         .with_table_properties(properties)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
     let v0 = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert!(!v0.schema().field(col_name).unwrap().is_nullable());
@@ -1397,7 +1481,9 @@ async fn set_nullable_on_layout_column_with_checkpoint(
         .map_err(KernelError::from)?;
         let mut partition_values = HashMap::new();
         partition_values.insert(col_name.to_string(), Scalar::String(col_value.to_string()));
-        write_batch_to_table(&v0_arc, engine.as_ref(), batch, partition_values).await?
+        txn_mode
+            .write_batch_to_table(&v0_arc, engine.as_ref(), batch, partition_values)
+            .await?
     } else {
         // Clustering cols are regular columns; partition_values is empty.
         let arrow_schema: delta_kernel::arrow::datatypes::SchemaRef =
@@ -1410,23 +1496,21 @@ async fn set_nullable_on_layout_column_with_checkpoint(
             ],
         )
         .map_err(KernelError::from)?;
-        write_batch_to_table(&v0_arc, engine.as_ref(), batch, HashMap::new()).await?
+        txn_mode
+            .write_batch_to_table(&v0_arc, engine.as_ref(), batch, HashMap::new())
+            .await?
     };
 
     // v2: ALTER TABLE -- set the layout column nullable.
-    let v2 = v1
+    let v2_snap = v1
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .set_nullable(ColumnName::new([col_name]))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-    let v2_snap = v2
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v2");
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     assert!(v2_snap.schema().field(col_name).unwrap().is_nullable());
 
     // Checkpoint at v2 so reload exercises the checkpoint path.
-    v2_snap.clone().checkpoint(engine.as_ref(), None)?;
+    v2_snap.checkpoint(engine.as_ref(), None)?;
 
     // Reload from scratch and verify the schema and row survive.
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1447,16 +1531,23 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn set_nullable_nonexistent_column_fails() -> delta_kernel::Result<()> {
+async fn set_nullable_nonexistent_column_fails(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
 
     let err = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .set_nullable(column_name!("nonexistent"))
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
     assert!(err.is_err());
     assert!(err.unwrap_err().to_string().contains("does not exist"));
 
@@ -1472,9 +1563,10 @@ async fn set_nullable_nonexistent_column_fails() -> delta_kernel::Result<()> {
 /// SET NULLABLE flips a still-NOT-NULL column from the original schema. Under CM, also
 /// verifies existing fields' column mapping IDs are preserved by set_nullable while
 /// add_column receives a new CM ID and bumps maxColumnId.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chain_add_column_and_set_nullable(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
@@ -1485,8 +1577,12 @@ async fn chain_add_column_and_set_nullable(
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|m| vec![("delta.columnMapping.mode", m)])
         .unwrap_or_default();
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &properties,
+    )?;
 
     let original_id_cm_id = cm_mode.map(|_| {
         snapshot
@@ -1500,28 +1596,20 @@ async fn chain_add_column_and_set_nullable(
         cm_mode.map(|_| max_column_id(&snapshot).expect("CM table must have maxColumnId"));
 
     // Two alter+checkpoint cycles: (add email + nullable id), (add age + nullable name).
-    let v1 = snapshot
+    let v1_snap = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("email", DataType::STRING))
         .set_nullable(column_name!("id"))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-    let v1_snap = v1
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v1");
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
-    let v2 = v1_ckpt
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
+    let (_, v1_ckpt) = v1_snap.checkpoint(engine.as_ref(), None)?;
+    let v2_snap = v1_ckpt
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("age", DataType::INTEGER))
         .set_nullable(column_name!("name"))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-    let v2_snap = v2
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v2");
-    v2_snap.clone().checkpoint(engine.as_ref(), None)?;
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
+    v2_snap.checkpoint(engine.as_ref(), None)?;
 
     let reloaded = Snapshot::builder_for(table_path).build(engine.as_ref())?;
     let schema = reloaded.schema();
@@ -1564,11 +1652,12 @@ fn field_with_stray_key(name: &str, key: &ColumnMetadataKey, ty: DataType) -> St
 /// metadata stripped (the commit introduces it into a previously-clean table), rather than
 /// rejected -- matching delta-spark. Parametrized over each detected key and over placement
 /// (top-level vs nested in a struct).
-#[rstest]
+#[apply(commit_modes)]
 #[case::top_level(false)]
 #[case::nested_in_struct(true)]
 #[tokio::test]
 async fn add_column_with_stray_cm_metadata_on_non_cm_table_is_stripped(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] nested: bool,
     #[values(
         ColumnMetadataKey::ColumnMappingId,
@@ -1580,8 +1669,12 @@ async fn add_column_with_stray_cm_metadata_on_non_cm_table_is_stripped(
     key: ColumnMetadataKey,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
 
     let (field, stripped_path): (StructField, Vec<String>) = if nested {
         let outer = StructField::nullable(
@@ -1601,8 +1694,8 @@ async fn add_column_with_stray_cm_metadata_on_non_cm_table_is_stripped(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     // Reload from disk so we assert on the persisted schemaString, not the in-memory config.
@@ -1620,19 +1713,24 @@ async fn add_column_with_stray_cm_metadata_on_non_cm_table_is_stripped(
 /// The ALTER strip is `None`-mode-only. Adding a column with pre-populated column-mapping metadata
 /// preserves it when mapping is enabled (`id` / `name`, delta-spark's
 /// `assignColumnIdAndPhysicalName` keeps existing ids) and strips it only in `None` mode.
-#[rstest]
+#[apply(commit_modes)]
 #[case::none(ColumnMappingMode::None, &[], false)]
 #[case::id(ColumnMappingMode::Id, &[("delta.columnMapping.mode", "id")], true)]
 #[case::name(ColumnMappingMode::Name, &[("delta.columnMapping.mode", "name")], true)]
 #[tokio::test]
 async fn add_column_strip_is_none_mode_only(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] expected_mode: ColumnMappingMode,
     #[case] properties: &[(&str, &str)],
     #[case] annotation_kept: bool,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        properties,
+    )?;
     assert_eq!(
         snapshot.table_configuration().column_mapping_mode(),
         expected_mode
@@ -1643,8 +1741,8 @@ async fn add_column_strip_is_none_mode_only(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1657,11 +1755,12 @@ async fn add_column_strip_is_none_mode_only(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::v2("delta.enableIcebergCompatV2", "icebergCompatV2")]
 #[case::v3("delta.enableIcebergCompatV3", "icebergCompatV3")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn schema_changes_blocked_when_iceberg_compat_enabled(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] enablement_property: &str,
     #[case] feature_name: &str,
     #[values(
@@ -1672,7 +1771,7 @@ async fn schema_changes_blocked_when_iceberg_compat_enabled(
     operation: UpdateTableOperation,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -1686,7 +1785,7 @@ async fn schema_changes_blocked_when_iceberg_compat_enabled(
             operation != UpdateTableOperation::AlterTable,
         )
         .add_column(StructField::nullable("new_col", DataType::STRING))
-        .build(engine.as_ref(), committer())
+        .build_in(&txn_mode, engine.as_ref(), committer())
         .unwrap_err()
         .to_string();
     assert!(
@@ -1699,11 +1798,18 @@ async fn schema_changes_blocked_when_iceberg_compat_enabled(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn add_column_with_orphan_default_metadata_succeeds() -> delta_kernel::Result<()> {
+async fn add_column_with_orphan_default_metadata_succeeds(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
     let field = StructField::nullable("new_col", DataType::INTEGER).add_metadata([(
         ColumnMetadataKey::CurrentDefault.as_ref().to_string(),
         MetadataValue::String("42".to_string()),
@@ -1712,8 +1818,8 @@ async fn add_column_with_orphan_default_metadata_succeeds() -> delta_kernel::Res
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1727,7 +1833,7 @@ async fn add_column_with_orphan_default_metadata_succeeds() -> delta_kernel::Res
 
     let txn = reloaded
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), committer())?;
+        .build_in(&txn_mode, engine.as_ref(), committer())?;
     assert!(
         txn.top_level_column_defaults()?.is_empty(),
         "default metadata must remain inert without allowColumnDefaults",
@@ -1736,15 +1842,17 @@ async fn add_column_with_orphan_default_metadata_succeeds() -> delta_kernel::Res
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case(UpdateTableOperation::Write)]
 #[case(UpdateTableOperation::AlterTable)]
 #[case(UpdateTableOperation::Custom("UNKNOWN".to_string()))]
 #[tokio::test]
 async fn schema_changes_blocked_when_allow_column_defaults_enabled(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] operation: UpdateTableOperation,
 ) -> delta_kernel::Result<()> {
     let (store, engine, table_url) = engine_store_setup("alter_column_defaults", None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let table_url = create_test_table(
         store,
         table_url,
@@ -1764,7 +1872,7 @@ async fn schema_changes_blocked_when_allow_column_defaults_enabled(
             operation != UpdateTableOperation::AlterTable,
         )
         .add_column(StructField::nullable("new_col", DataType::STRING))
-        .build(&engine, committer())
+        .build_in(&txn_mode, &engine, committer())
         .unwrap_err()
         .to_string();
     assert!(
@@ -1799,13 +1907,14 @@ fn physical_name_for_field(field: &StructField) -> &str {
 /// ADD COLUMN with both `delta.columnMapping.id` and `delta.columnMapping.physicalName`
 /// pre-populated: the connector-supplied metadata is preserved verbatim. `maxColumnId`
 /// advances to the supplied id when it exceeds the existing max.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn add_column_preserves_complete_cm_metadata(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("name", "id")] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -1825,8 +1934,8 @@ async fn add_column_preserves_complete_cm_metadata(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1844,13 +1953,14 @@ async fn add_column_preserves_complete_cm_metadata(
 /// ADD COLUMN with only `delta.columnMapping.physicalName` supplied: kernel allocates
 /// `id = old maxColumnId + 1`, preserves the user-provided physical name, and bumps
 /// `maxColumnId` to the new id.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn add_column_with_only_physical_name_allocates_id(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("name", "id")] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -1864,8 +1974,8 @@ async fn add_column_with_only_physical_name_allocates_id(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1882,13 +1992,14 @@ async fn add_column_with_only_physical_name_allocates_id(
 
 /// ADD COLUMN with only `delta.columnMapping.id` supplied: id is preserved, missing
 /// `physicalName` is filled with `col-<uuid>`.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn add_column_with_only_id_fills_physical_name(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("name", "id")] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -1902,8 +2013,8 @@ async fn add_column_with_only_id_fills_physical_name(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1926,8 +2037,11 @@ async fn add_column_with_only_id_fills_physical_name(
 /// not collide with any existing field's id: succeeds, with the supplied id preserved
 /// verbatim and `maxColumnId` unchanged. Matches delta-spark; diverges from the Java Kernel
 /// proposal in https://github.com/delta-io/delta/pull/4520, which would reject this.
+#[apply(commit_modes)]
 #[tokio::test]
-async fn add_column_with_id_below_max_column_id_succeeds() -> delta_kernel::Result<()> {
+async fn add_column_with_id_below_max_column_id_succeeds(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Pre-populate the table with sparse ids (1, 100) using the create-table preserve path.
@@ -1935,7 +2049,7 @@ async fn add_column_with_id_below_max_column_id_succeeds() -> delta_kernel::Resu
         (fixtures::cm_field("a", 1, "phys-a", DataType::INTEGER)),
         (fixtures::cm_field("b", 100, "phys-b", DataType::STRING)),
     };
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         schema,
         engine.as_ref(),
@@ -1952,8 +2066,8 @@ async fn add_column_with_id_below_max_column_id_succeeds() -> delta_kernel::Resu
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1972,10 +2086,13 @@ async fn add_column_with_id_below_max_column_id_succeeds() -> delta_kernel::Resu
 /// ADD COLUMN where the supplied `id` collides with an existing field's id: fails. The
 /// duplicate-id check happens when the alter builder constructs the new
 /// `TableConfiguration` via `make_physical`.
+#[apply(commit_modes)]
 #[tokio::test]
-async fn add_column_with_id_colliding_existing_field_is_rejected() -> delta_kernel::Result<()> {
+async fn add_column_with_id_colliding_existing_field_is_rejected(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -1995,7 +2112,7 @@ async fn add_column_with_id_colliding_existing_field_is_rejected() -> delta_kern
     let err = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())
+        .build_in(&txn_mode, engine.as_ref(), committer())
         .unwrap_err()
         .to_string();
     assert!(
@@ -2014,7 +2131,7 @@ async fn add_column_with_id_colliding_existing_field_is_rejected() -> delta_kern
 ///
 /// Cases: adding a clean column (stays clean) and adding a stray-annotated column (annotation
 /// left in place, not stripped).
-#[rstest]
+#[apply(commit_modes)]
 #[case::clean_column(StructField::nullable("added", DataType::STRING), None)]
 #[case::introduced_stray(
     field_with_stray_key("added", &ColumnMetadataKey::ColumnMappingId, DataType::STRING),
@@ -2022,10 +2139,12 @@ async fn add_column_with_id_colliding_existing_field_is_rejected() -> delta_kern
 )]
 #[tokio::test]
 async fn add_column_on_stale_table_leaves_schema_untouched(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] added_field: StructField,
     #[case] expected_added_cm_id: Option<i64>,
 ) -> delta_kernel::Result<()> {
     let (store, engine, table_url) = engine_store_setup("alter_stale_cm", None);
+    let txn_mode = txn_mode.for_store(store.clone());
 
     // `value` carries a stale id; protocol omits columnMapping and no mode is set (resolves to
     // None) -- residual annotations already on the table.
@@ -2051,8 +2170,8 @@ async fn add_column_on_stale_table_leaves_schema_untouched(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(added_field)
-        .build(&engine, committer())?
-        .commit(&engine)?
+        .build_in(&txn_mode, &engine, committer())?
+        .commit_in(&txn_mode, &engine)?
         .unwrap_committed();
 
     // Reload from disk so we assert on the persisted schemaString, not the in-memory config.
@@ -2070,10 +2189,13 @@ async fn add_column_on_stale_table_leaves_schema_untouched(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn alter_table_property_only_round_trips_user_and_config_props() -> delta_kernel::Result<()> {
+async fn alter_table_property_only_round_trips_user_and_config_props(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -2083,8 +2205,8 @@ async fn alter_table_property_only_round_trips_user_and_config_props() -> delta_
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_table_properties_added([("app.owner", "kernel"), ("DELTA.checkpointInterval", "7")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -2104,18 +2226,25 @@ async fn alter_table_property_only_round_trips_user_and_config_props() -> delta_
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn alter_table_combines_add_column_and_property_add() -> delta_kernel::Result<()> {
+async fn alter_table_combines_add_column_and_property_add(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
 
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("country", DataType::STRING))
         .with_table_properties_added([("app.owner", "kernel")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -2131,15 +2260,22 @@ async fn alter_table_combines_add_column_and_property_add() -> delta_kernel::Res
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
+async fn write_with_property_add_emits_metadata(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
     let mut transaction = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_table_properties_added([("app.owner", "kernel")])
-        .build(engine.as_ref(), committer())?;
+        .build_in(&txn_mode, engine.as_ref(), committer())?;
 
     let write_context = transaction.write_state()?.write_context_builder().build()?;
     let batch = RecordBatch::try_new(
@@ -2159,10 +2295,8 @@ async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
     let add_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    transaction.add_files(add_metadata);
-    let post = transaction
-        .commit(engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    transaction.add_files_in(&txn_mode, add_metadata)?;
+    let post = transaction.commit_and_load(&txn_mode, engine.as_ref())?;
 
     let metadata_actions = read_actions_from_commit(post.table_root(), 1, "metaData")?;
     assert_eq!(metadata_actions.len(), 1);
@@ -2170,25 +2304,35 @@ async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn alter_table_rejects_feature_enabling_property() -> delta_kernel::Result<()> {
+async fn alter_table_rejects_feature_enabling_property(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
 
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_table_properties_added([("delta.enableChangeDataFeed", "true")])
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
 
     assert_result_error_with_message(result, "Cannot modify the table property");
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn alter_table_property_removal_round_trips() -> delta_kernel::Result<()> {
+async fn alter_table_property_removal_round_trips(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create_table_and_load_snapshot(
+    let snapshot = txn_mode.create_table_and_load_snapshot(
         &table_path,
         simple_schema(),
         engine.as_ref(),
@@ -2199,8 +2343,8 @@ async fn alter_table_property_removal_round_trips() -> delta_kernel::Result<()> 
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_table_properties_removed(["app.owner"])
         .with_table_properties_added([("app.region", "eu")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -2220,16 +2364,23 @@ async fn alter_table_property_removal_round_trips() -> delta_kernel::Result<()> 
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn alter_table_rejects_removing_delta_property() -> delta_kernel::Result<()> {
+async fn alter_table_rejects_removing_delta_property(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[],
+    )?;
 
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_table_properties_removed(["DELTA.enableTypeWidening"])
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
 
     assert_result_error_with_message(result, "Unsetting 'delta.' table properties");
     Ok(())

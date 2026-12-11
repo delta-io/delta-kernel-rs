@@ -8,15 +8,20 @@ use delta_kernel::{KernelError, Snapshot};
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::{Deserializer, json};
-use test_utils::{assert_result_error_with_message, set_json_value, setup_test_tables};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{
+    assert_result_error_with_message, commit_modes, set_json_value, setup_test_tables,
+};
 
 use crate::common::write_utils::{ZERO_UUID, get_simple_int_schema, validate_txn_id};
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::builder(false)]
 #[case::transaction(true)]
 #[tokio::test]
 async fn test_write_txn_actions(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] after_build: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // setup tracing
@@ -28,13 +33,14 @@ async fn test_write_txn_actions(
     for (table_url, engine, store, table_name) in
         setup_test_tables(schema, &[], None, "test_table").await?
     {
+        let txn_mode = txn_mode.for_store(store.clone());
         // can't have duplicate app_id in same transaction
         let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
         assert!(matches!(
             snapshot.clone().update_table(UpdateTableOperation::Write, "test-engine", true)
                 .with_transaction_id("app_id1".to_string(), 0)
                 .with_transaction_id("app_id1".to_string(), 1)
-                .build(&engine, Box::new(FileSystemCommitter::new())),
+                .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new())),
             Err(delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(msg))) if msg.contains("app_id app_id1")
         ));
 
@@ -43,26 +49,26 @@ async fn test_write_txn_actions(
                 .clone()
                 .update_table(UpdateTableOperation::Write, "test-engine", true)
                 .with_transaction_id("app_id1".to_string(), 0)
-                .build(&engine, Box::new(FileSystemCommitter::new()))?
+                .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new()))?
                 .with_transaction_id("app_id1".to_string(), 1);
-            assert_result_error_with_message(txn.commit(&engine), "app_id app_id1");
+            assert_result_error_with_message(txn.commit_in(&txn_mode, &engine), "app_id app_id1");
         }
 
         let builder = snapshot.update_table(UpdateTableOperation::Write, "default engine", true);
         let txn = if after_build {
             builder
-                .build(&engine, Box::new(FileSystemCommitter::new()))?
+                .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new()))?
                 .with_transaction_id("app_id1".to_string(), 1)
                 .with_transaction_id("app_id2".to_string(), 2)
         } else {
             builder
                 .with_transaction_id("app_id1".to_string(), 1)
                 .with_transaction_id("app_id2".to_string(), 2)
-                .build(&engine, Box::new(FileSystemCommitter::new()))?
+                .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new()))?
         };
 
         // commit!
-        txn.commit(&engine)?.unwrap_committed();
+        txn.commit_in(&txn_mode, &engine)?.unwrap_committed();
 
         let snapshot = Snapshot::builder_for(table_url.clone())
             .at_version(1)

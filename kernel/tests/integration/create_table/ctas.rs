@@ -19,15 +19,17 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{
     ColumnMappingMode, TableFeature, get_any_level_column_physical_name,
 };
-use delta_kernel::transaction::CommitResult;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, FileMeta};
+use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    assert_schema_has_field, nested_batches, nested_schema, read_add_infos, test_table_setup,
-    write_batch_to_table,
+    assert_schema_has_field, commit_modes, nested_batches, nested_schema, read_add_infos,
+    test_table_setup,
 };
 use url::Url;
 
@@ -192,7 +194,8 @@ fn cm_mode_property(mode: ColumnMappingMode) -> Option<&'static str> {
 /// 5. Verify target version, feature flags, and column naming consistency
 /// 6. Verify data integrity: scan target and check row count, row_number values, and nested
 ///    address.street values all match the source
-async fn run_ctas_test(
+async fn run_ctas_test<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     src_cm: ColumnMappingMode,
     src_clustered: bool,
     tgt_cm: ColumnMappingMode,
@@ -220,22 +223,20 @@ async fn run_ctas_test(
         if src_clustered {
             builder = builder.with_data_layout(DataLayout::clustered(["row_number"]));
         }
-        let result = builder
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?;
-        match result {
-            CommitResult::Committed(c) => c
-                .post_commit_snapshot()
-                .expect("should have post_commit_snapshot")
-                .clone(),
-            _ => panic!("Source create should succeed"),
-        }
+        builder
+            .build_in(
+                txn_mode,
+                engine.as_ref(),
+                Box::new(FileSystemCommitter::new()),
+            )?
+            .commit_and_load(txn_mode, engine.as_ref())?
     };
 
     // 2. Write seed data to the source table
     for batch in nested_batches()? {
-        src_snapshot =
-            write_batch_to_table(&src_snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+        src_snapshot = txn_mode
+            .write_batch_to_table(&src_snapshot, engine.as_ref(), batch, HashMap::new())
+            .await?;
     }
 
     // 3. Scan all data from the source table
@@ -259,22 +260,19 @@ async fn run_ctas_test(
     if tgt_clustered {
         tgt_builder = tgt_builder.with_data_layout(DataLayout::clustered(["row_number"]));
     }
-    let mut tgt_txn = tgt_builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let mut tgt_txn = tgt_builder.build_in(
+        txn_mode,
+        engine.as_ref(),
+        Box::new(FileSystemCommitter::new()),
+    )?;
 
     let write_context = tgt_txn.write_state()?.write_context_builder().build()?;
     let add_meta = engine
         .write_parquet(&ArrowEngineData::new(source_data), &write_context)
         .await?;
-    tgt_txn.add_files(add_meta);
+    tgt_txn.add_files_in(txn_mode, add_meta)?;
 
-    let commit_result = tgt_txn.commit(engine.as_ref())?;
-    let tgt_snapshot = match commit_result {
-        CommitResult::Committed(c) => c
-            .post_commit_snapshot()
-            .expect("should have post_commit_snapshot")
-            .clone(),
-        _ => panic!("CTAS commit should succeed"),
-    };
+    let tgt_snapshot = tgt_txn.commit_and_load(txn_mode, engine.as_ref())?;
 
     // 5. Verify target version, feature flags, and column naming consistency
     assert_eq!(tgt_snapshot.version(), 0, "CTAS should produce version-0");
@@ -369,9 +367,10 @@ async fn run_ctas_test(
 /// Verifies CTAS data roundtrip for all 9 source/target column-mapping mode
 /// combinations (None/Name/Id x None/Name/Id, no clustering). Ensures column
 /// naming is consistent across metadata and Parquet files regardless of mode.
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ctas_column_mapping_combinations(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(
         ColumnMappingMode::None,
         ColumnMappingMode::Name,
@@ -385,16 +384,17 @@ async fn test_ctas_column_mapping_combinations(
     )]
     tgt_cm: ColumnMappingMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_ctas_test(src_cm, false, tgt_cm, false).await
+    run_ctas_test(&txn_mode, src_cm, false, tgt_cm, false).await
 }
 
 /// Verifies CTAS data roundtrip for all 27 non-trivial combinations of
 /// source/target column-mapping mode (None/Name/Id) and clustering. Skips
 /// the 9 cases where neither table is clustered (covered by
 /// `test_ctas_column_mapping_combinations`).
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ctas_clustering_and_column_mapping_combinations(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(
         ColumnMappingMode::None,
         ColumnMappingMode::Name,
@@ -413,5 +413,5 @@ async fn test_ctas_clustering_and_column_mapping_combinations(
     if !src_clustered && !tgt_clustered {
         return Ok(());
     }
-    run_ctas_test(src_cm, src_clustered, tgt_cm, tgt_clustered).await
+    run_ctas_test(&txn_mode, src_cm, src_clustered, tgt_cm, tgt_clustered).await
 }

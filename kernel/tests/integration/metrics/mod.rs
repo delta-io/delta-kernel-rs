@@ -21,7 +21,8 @@ use delta_kernel::arrow::array::Int32Array;
 use delta_kernel::schema::{SchemaRef, schema_ref};
 use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use test_utils::table_builder::{LogState, TestTableBuilder};
-use test_utils::{CountingReporter, insert_data, install_thread_local_metrics_reporter};
+use test_utils::transaction::prelude::*;
+use test_utils::{CountingReporter, install_thread_local_metrics_reporter};
 use url::Url;
 
 mod checkpoint;
@@ -57,9 +58,9 @@ fn simple_schema() -> SchemaRef {
     schema_ref! { nullable "id": INTEGER }
 }
 
-/// Insert `count` rows (starting from `start_val`) into an existing table, using
-/// `post_commit_snapshot` to chain snapshots instead of rebuilding from scratch.
-async fn insert_rows(
+/// Inserts the consecutive values starting at `start_val` into the table.
+async fn insert_rows<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     table_url: &Url,
     engine: &Arc<
         DefaultEngine<
@@ -71,13 +72,9 @@ async fn insert_rows(
 ) -> delta_kernel::Result<()> {
     let mut snap = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     for val in start_val..(start_val + count) {
-        let committed = insert_data(snap, engine, vec![Arc::new(Int32Array::from(vec![val]))])
-            .await?
-            .unwrap_committed();
-        snap = committed
-            .post_commit_snapshot()
-            .expect("post-commit snapshot")
-            .clone();
+        snap = txn_mode
+            .insert_data_and_load(snap, engine, vec![Arc::new(Int32Array::from(vec![val]))])
+            .await?;
     }
     Ok(())
 }

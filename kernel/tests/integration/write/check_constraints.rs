@@ -9,7 +9,9 @@ use delta_kernel::transaction::{Transaction, UpdateTableOperation};
 use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, SnapshotRef};
 use rstest::rstest;
 use serde_json::json;
-use test_utils::{add_commit, create_add_files_metadata, test_table_setup, test_table_setup_mt};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{add_commit, commit_modes, test_table_setup, test_table_setup_mt};
 use url::Url;
 
 use crate::common::write_utils::get_scan_files;
@@ -27,22 +29,23 @@ enum GatedOp {
 }
 
 /// Builds a data-changing write transaction on `snapshot`.
-fn build_write_txn(
+fn build_write_txn<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     snapshot: &SnapshotRef,
     engine: &dyn Engine,
-) -> delta_kernel::Result<Transaction> {
+) -> delta_kernel::Result<Transaction<delta_kernel::transaction::UpdateTable, M>> {
     snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "Test/1.0", true)
-        .build(engine, Box::new(FileSystemCommitter::new()))
+        .build_in(txn_mode, engine, Box::new(FileSystemCommitter::new()))
 }
 
-fn stage_one_file(txn: &mut Transaction) -> KernelResult<()> {
-    let add = create_add_files_metadata(
-        txn.add_files_schema(),
-        vec![("part-00000.parquet", 1024, 1_000_000, Some(1))],
-    )?;
-    txn.add_files(add);
+fn stage_one_file<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
+    txn: &mut Transaction<delta_kernel::transaction::UpdateTable, M>,
+) -> KernelResult<()> {
+    let add = txn.add_file_metadata(vec![("part-00000.parquet", 1024, 1_000_000, Some(1))])?;
+    txn.add_files_in(txn_mode, add)?;
     Ok(())
 }
 
@@ -108,9 +111,10 @@ async fn write_table(
     Ok(table_url)
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_and_transaction_return_stored_constraints_in_name_order(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] checkpoint: bool,
 ) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
@@ -131,18 +135,19 @@ async fn snapshot_and_transaction_return_stored_constraints_in_name_order(
     let from_snapshot = constraint_pairs(snapshot.check_constraints());
     assert_eq!(from_snapshot, constraints);
 
-    let mut txn = build_write_txn(&snapshot, engine.as_ref())?;
+    let mut txn = build_write_txn(&txn_mode, &snapshot, engine.as_ref())?;
     let from_txn = constraint_pairs(txn.check_constraints());
     assert_eq!(from_txn, constraints);
 
-    stage_one_file(&mut txn)?;
-    assert_gate_error(txn.commit(engine.as_ref()));
+    stage_one_file(&txn_mode, &mut txn)?;
+    assert_gate_error(txn.commit_in(&txn_mode, engine.as_ref()));
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(
         GatedOp::CommitWithData,
         GatedOp::RemoveOnlyCommit,
@@ -164,15 +169,13 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
 
     let mut snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     if op == GatedOp::RemoveOnlyCommit {
-        let mut seed_txn = build_write_txn(&snapshot, engine.as_ref())?;
+        let mut seed_txn = build_write_txn(&txn_mode, &snapshot, engine.as_ref())?;
         seed_txn.ack_check_constraints();
-        stage_one_file(&mut seed_txn)?;
-        snapshot = seed_txn
-            .commit(engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        stage_one_file(&txn_mode, &mut seed_txn)?;
+        snapshot = seed_txn.commit_and_load(&txn_mode, engine.as_ref())?;
     }
 
-    let mut txn = build_write_txn(&snapshot, engine.as_ref())?;
+    let mut txn = build_write_txn(&txn_mode, &snapshot, engine.as_ref())?;
     // Discovery alone must not count as an acknowledgement.
     if discover_first {
         let _constraints = txn.check_constraints();
@@ -185,13 +188,13 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
         .with_operation_metrics([("numFiles", Some("1"))]);
 
     match op {
-        GatedOp::CommitWithData => stage_one_file(&mut txn)?,
+        GatedOp::CommitWithData => stage_one_file(&txn_mode, &mut txn)?,
         GatedOp::RemoveOnlyCommit => {
             let scan_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
             let found_files = !scan_files.is_empty();
             assert!(found_files);
             for scan_file in scan_files {
-                txn.remove_files(scan_file);
+                txn.remove_files_in(&txn_mode, scan_file)?;
             }
         }
         GatedOp::MetadataOnlyCommit | GatedOp::WriteState => {}
@@ -201,7 +204,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
             .map(|_write_state| ())
             .map_err(delta_kernel::Error::from)
     } else {
-        txn.commit(engine.as_ref()).map(|committed| {
+        txn.commit_in(&txn_mode, engine.as_ref()).map(|committed| {
             let _committed = committed.unwrap_committed();
         })
     };
@@ -213,9 +216,11 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn constraints_without_feature_are_discoverable_but_txn_build_fails()
--> delta_kernel::Result<()> {
+async fn constraints_without_feature_are_discoverable_but_txn_build_fails(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let table_url = write_table(&table_path, &[], POSITIVE_AMOUNT).await?;
 
@@ -223,7 +228,7 @@ async fn constraints_without_feature_are_discoverable_but_txn_build_fails()
     let from_snapshot = constraint_pairs(snapshot.check_constraints());
     assert_eq!(from_snapshot, POSITIVE_AMOUNT);
 
-    let result = build_write_txn(&snapshot, engine.as_ref());
+    let result = build_write_txn(&txn_mode, &snapshot, engine.as_ref());
     let rejected_as_malformed = matches!(
         result,
         Err(delta_kernel::Error::Kernel(KernelError::InvalidProtocol(_)))
@@ -232,9 +237,10 @@ async fn constraints_without_feature_are_discoverable_but_txn_build_fails()
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn alter_table_commit_succeeds_only_with_ack_and_keeps_constraints(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(true, false)] acknowledge: bool,
 ) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
@@ -244,14 +250,18 @@ async fn alter_table_commit_succeeds_only_with_ack_and_keeps_constraints(
     let mut txn = snapshot
         .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
         .add_column(StructField::nullable("note", DataType::STRING))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
     if !acknowledge {
-        assert_gate_error(txn.commit(engine.as_ref()));
+        assert_gate_error(txn.commit_in(&txn_mode, engine.as_ref()));
         return Ok(());
     }
 
     txn.ack_check_constraints();
-    let altered = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+    let altered = txn.commit_and_load(&txn_mode, engine.as_ref())?;
     let from_altered = constraint_pairs(altered.check_constraints());
     assert_eq!(from_altered, POSITIVE_AMOUNT);
     Ok(())

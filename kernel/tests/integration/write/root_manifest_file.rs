@@ -11,8 +11,10 @@ use delta_kernel::{Engine, FileMeta, KernelError, Result};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    assert_result_error_with_message, begin_transaction_with, create_table,
+    assert_result_error_with_message, begin_transaction_with, commit_modes, create_table,
     create_table_with_column_mapping_mode, engine_store_setup, read_actions_from_commit,
 };
 use url::Url;
@@ -119,9 +121,11 @@ async fn test_with_root_manifest_file_produces_a_self_contained_checkpoint_actio
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn alter_table_commit_rejects_root_manifest()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn alter_table_commit_rejects_root_manifest(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, before) =
         setup_adaptive_metadata_table("alter_table_root_manifest").await?;
     let file = FileMeta {
@@ -133,10 +137,10 @@ async fn alter_table_commit_rejects_root_manifest()
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("fresh_column", DataType::INTEGER))
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new()))?
         .with_root_manifest_file(file)?;
 
-    let error = txn.commit(&engine).unwrap_err();
+    let error = txn.commit_in(&txn_mode, &engine).unwrap_err();
     assert!(
         matches!(&error, delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(message))
         if message == "ALTER TABLE cannot include manifest writes")
@@ -221,10 +225,13 @@ async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions()
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_with_root_manifest_file_requires_the_feature()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn test_with_root_manifest_file_requires_the_feature(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (store, engine, table_url) = engine_store_setup("root_manifest_file_no_feature", None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let schema = schema_ref! { nullable "id": INTEGER };
     create_table(store, table_url.clone(), schema, &[], true, vec![], vec![]).await?;
 
@@ -233,7 +240,8 @@ async fn test_with_root_manifest_file_requires_the_feature()
         last_modified: 0,
         size: 1024,
     };
-    let result = test_utils::load_and_begin_transaction(table_url.as_str(), &engine)?
+    let result = txn_mode
+        .load_and_begin_transaction(table_url.as_str(), &engine)?
         .with_root_manifest_file(file);
     assert_result_error_with_message(
         result,
@@ -376,9 +384,11 @@ async fn test_commit_info_records_data_change_and_last_manifest_commit(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_commit_info_omits_adaptive_metadata_fields_without_the_feature()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn test_commit_info_omits_adaptive_metadata_fields_without_the_feature(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;
     let dir_url = Url::from_directory_path(temp_dir.path()).expect("valid directory url");
     let (store, engine, table_url) =
@@ -386,8 +396,9 @@ async fn test_commit_info_omits_adaptive_metadata_fields_without_the_feature()
     let schema = schema_ref! { nullable "id": INTEGER };
     create_table(store, table_url.clone(), schema, &[], true, vec![], vec![]).await?;
 
-    test_utils::load_and_begin_transaction(table_url.as_str(), &engine)?
-        .commit(&engine)?
+    txn_mode
+        .load_and_begin_transaction(table_url.as_str(), &engine)?
+        .commit_in(&txn_mode, &engine)?
         .unwrap_committed();
 
     let commit_info = commit_info_at(&table_url, 1)?;

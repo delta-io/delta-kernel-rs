@@ -13,7 +13,10 @@ use delta_kernel::table_features::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Engine, KernelResult};
-use test_utils::test_table_setup;
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{commit_modes, test_table_setup};
 
 /// Asserts the ICT protocol and enablement state of a snapshot, returning the ICT value.
 fn assert_ict_state(
@@ -65,11 +68,12 @@ fn assert_ict_state(
     Ok(ict)
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::ict_enabled(&[("delta.enableInCommitTimestamps", "true")], true, true)]
 #[case::no_ict(&[], false, false)]
 #[case::feature_signal_only(&[("delta.feature.inCommitTimestamp", "supported")], true, false)]
 fn test_create_table_ict(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] properties: &[(&str, &str)],
     #[case] expect_ict_feature_supported: bool,
     #[case] expect_ict_enabled: bool,
@@ -83,21 +87,13 @@ fn test_create_table_ict(
 
     let committed = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
         .with_table_properties(properties.iter().copied())
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
-
-    // Verify via post-commit snapshot (reads ICT from in-memory CRC delta)
-    let post_snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
-    let post_ict = assert_ict_state(
-        post_snapshot,
-        engine.as_ref(),
-        expect_ict_feature_supported,
-        expect_ict_enabled,
-        test_start_ms,
-    )?;
 
     // Verify via fresh snapshot loaded from disk (reads ICT from commit JSON)
     let disk_snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -109,10 +105,24 @@ fn test_create_table_ict(
         test_start_ms,
     )?;
 
-    assert_eq!(
-        post_ict, disk_ict,
-        "post-commit and disk ICT values should match"
-    );
+    if txn_mode.uses_relations() {
+        assert!(committed.post_commit_snapshot().is_none());
+    } else {
+        // The imperative snapshot reads ICT from the in-memory CRC delta.
+        let post_ict = assert_ict_state(
+            committed
+                .post_commit_snapshot()
+                .expect("post-commit snapshot"),
+            engine.as_ref(),
+            expect_ict_feature_supported,
+            expect_ict_enabled,
+            test_start_ms,
+        )?;
+        assert_eq!(
+            post_ict, disk_ict,
+            "post-commit and disk ICT values should match"
+        );
+    }
 
     Ok(())
 }

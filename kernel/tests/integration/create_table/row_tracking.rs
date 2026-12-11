@@ -19,8 +19,10 @@ use delta_kernel::table_features::{
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    get_materialized_row_tracking_column_names, get_row_tracking_add_actions, insert_data,
+    commit_modes, get_materialized_row_tracking_column_names, get_row_tracking_add_actions,
     read_actions_from_commit, test_table_setup,
 };
 use url::Url;
@@ -63,9 +65,10 @@ fn assert_row_tracking_protocol(snapshot: &Snapshot) {
 ///   feature-signal-only does not.
 /// - Table shape: empty tables get `rowIdHighWaterMark = -1` with no add actions; CTAS assigns
 ///   `baseRowId = 0` and `defaultRowCommitVersion = 0` and sets `rowIdHighWaterMark = 4`.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn test_create_table_with_row_tracking(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(
         ("delta.enableRowTracking", "true"),
         ("delta.feature.rowTracking", "supported")
@@ -81,7 +84,11 @@ async fn test_create_table_with_row_tracking(
 
     let mut txn = create_table(&table_path, schema.clone(), "Test/1.0", true)
         .with_table_properties([(key, value)])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     if with_data {
         // Write one parquet file with 5 rows
@@ -104,14 +111,11 @@ async fn test_create_table_with_row_tracking(
         let add_files = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
-        txn.add_files(add_files);
+        txn.add_files_in(&txn_mode, add_files)?;
     }
 
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
-    assert_row_tracking_protocol(snapshot);
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
+    assert_row_tracking_protocol(&snapshot);
 
     // Verify domain metadata persists to disk for empty tables. CTAS is not checked here
     // because the high water mark is written via add-file processing, not the initial
@@ -197,14 +201,21 @@ async fn test_create_table_with_row_tracking(
 
 /// Verifies that CTAS with multiple files assigns non-overlapping baseRowId ranges and
 /// computes the correct cumulative high water mark.
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_create_table_with_multiple_files_and_row_tracking() -> delta_kernel::Result<()> {
+async fn test_create_table_with_multiple_files_and_row_tracking(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = super::simple_schema()?;
     let mut txn = create_table(&table_path, schema.clone(), "Test/1.0", true)
         .with_table_properties([("delta.enableRowTracking", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     let arrow_schema: Arc<delta_kernel::arrow::datatypes::Schema> = Arc::new(
         schema
@@ -240,10 +251,12 @@ async fn test_create_table_with_multiple_files_and_row_tracking() -> delta_kerne
         .write_parquet(&ArrowEngineData::new(batch2), &write_context)
         .await?;
 
-    txn.add_files(adds1);
-    txn.add_files(adds2);
+    txn.add_files_in(&txn_mode, adds1)?;
+    txn.add_files_in(&txn_mode, adds2)?;
 
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = txn
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
     assert_eq!(committed.commit_version(), 0);
 
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
@@ -276,20 +289,22 @@ async fn test_create_table_with_multiple_files_and_row_tracking() -> delta_kerne
 /// Verifies that row tracking and clustering can be enabled together. Both features require
 /// DomainMetadata, which should appear exactly once in the protocol. Both domain metadata
 /// entries (delta.rowTracking and delta.clustering) should be present in the commit.
-#[test]
-fn test_create_table_with_row_tracking_and_clustering() -> delta_kernel::Result<()> {
+#[apply(commit_modes)]
+
+fn test_create_table_with_row_tracking_and_clustering(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let committed = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
+    let snapshot = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
         .with_table_properties([("delta.enableRowTracking", "true")])
         .with_data_layout(DataLayout::clustered(["id"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
     let protocol = snapshot.table_configuration().protocol();
     let writer_features = protocol
@@ -327,15 +342,22 @@ fn test_create_table_with_row_tracking_and_clustering() -> delta_kernel::Result<
 /// Verifies that row tracking and clustering work together when the table has data (CTAS).
 /// Both features generate domain metadata and the add files need row tracking columns.
 /// Verifies that both domain metadata entries survive when add files are also written.
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_create_table_with_row_tracking_and_clustering_and_data() -> delta_kernel::Result<()> {
+async fn test_create_table_with_row_tracking_and_clustering_and_data(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = super::simple_schema()?;
     let mut txn = create_table(&table_path, schema.clone(), "Test/1.0", true)
         .with_table_properties([("delta.enableRowTracking", "true")])
         .with_data_layout(DataLayout::clustered(["id"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     let arrow_schema = Arc::new(
         schema
@@ -356,12 +378,9 @@ async fn test_create_table_with_row_tracking_and_clustering_and_data() -> delta_
     let add_files = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    txn.add_files(add_files);
+    txn.add_files_in(&txn_mode, add_files)?;
 
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
 
     // Both features must be present in the protocol exactly once
@@ -420,16 +439,22 @@ async fn test_create_table_with_row_tracking_and_clustering_and_data() -> delta_
 /// (`delta.feature.rowTracking=supported`, no `delta.enableRowTracking=true`) correctly handles a
 /// subsequent data append. The initial create writes `rowIdHighWaterMark = -1`; the append must
 /// read that and assign `baseRowId = 0` to the first file.
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_feature_signal_create_then_append_assigns_correct_base_row_id()
--> delta_kernel::Result<()> {
+async fn test_feature_signal_create_then_append_assigns_correct_base_row_id(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Create empty table with feature signal only (no enablement property)
     let _ = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
         .with_table_properties([("delta.feature.rowTracking", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
 
@@ -447,15 +472,16 @@ async fn test_feature_signal_create_then_append_assigns_correct_base_row_id()
 
     // Append 3 rows to the table
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-    let _ = insert_data(
-        snapshot,
-        &engine,
-        vec![
-            Arc::new(Int32Array::from(vec![1, 2, 3])),
-            Arc::new(StringArray::from(vec!["a", "b", "c"])),
-        ],
-    )
-    .await?;
+    let _ = txn_mode
+        .insert_data(
+            snapshot,
+            &engine,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .await?;
 
     // The append must read the HWM from the create commit and assign baseRowId = 0
     let add_actions = get_row_tracking_add_actions(&table_url, 1).expect("failed to read commit");

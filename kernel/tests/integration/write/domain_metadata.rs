@@ -8,15 +8,19 @@ use delta_kernel::transaction::UpdateTableOperation;
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::Deserializer;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    assert_result_error_with_message, begin_transaction, begin_transaction_with, create_table,
-    engine_store_setup, load_and_begin_transaction, load_and_begin_transaction_with,
+    assert_result_error_with_message, commit_modes, create_table, engine_store_setup,
 };
 
 use crate::common::write_utils::get_simple_int_schema;
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_set_domain_metadata_basic(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let schema = get_simple_int_schema();
@@ -24,6 +28,7 @@ async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn std::error::Erro
     let table_name = "test_domain_metadata_basic";
 
     let (store, engine, table_location) = engine_store_setup(table_name, None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let table_url = create_table(
         store.clone(),
         table_location,
@@ -39,7 +44,7 @@ async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn std::error::Erro
     let config1 = r#"{"version": 1}"#;
     let domain2 = "spark.settings";
     let config2 = r#"{"cores": 4}"#;
-    let txn = load_and_begin_transaction_with(
+    let txn = txn_mode.load_and_begin_transaction_with(
         table_url.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -55,7 +60,7 @@ async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn std::error::Erro
     // write context does not conflict with domain metadata
     let _write_context = txn.write_state()?.write_context_builder().build()?;
 
-    assert!(txn.commit(&engine)?.is_committed());
+    assert!(txn.commit_in(&txn_mode, &engine)?.is_committed());
 
     let commit_data = store
         .get(&Path::from(format!(
@@ -98,14 +103,18 @@ async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_set_domain_metadata_errors(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let schema = get_simple_int_schema();
 
     let table_name = "test_domain_metadata_errors";
     let (store, engine, table_location) = engine_store_setup(table_name, None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let table_url = create_table(
         store.clone(),
         table_location,
@@ -120,21 +129,21 @@ async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Err
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
 
     // System domain rejection
-    let txn = begin_transaction(snapshot.clone(), &engine)?;
+    let txn = txn_mode.begin_transaction(snapshot.clone(), &engine)?;
     let res = txn
         .with_domain_metadata("delta.system".to_string(), "config".to_string())
-        .commit(&engine);
+        .commit_in(&txn_mode, &engine);
     assert_result_error_with_message(
         res,
         "Cannot modify domains that start with 'delta.' as those are system controlled",
     );
 
     // Duplicate domain rejection
-    let txn2 = begin_transaction(snapshot.clone(), &engine)?;
+    let txn2 = txn_mode.begin_transaction(snapshot.clone(), &engine)?;
     let res = txn2
         .with_domain_metadata("app.config".to_string(), "v1".to_string())
         .with_domain_metadata("app.config".to_string(), "v2".to_string())
-        .commit(&engine);
+        .commit_in(&txn_mode, &engine);
     assert_result_error_with_message(
         res,
         "Metadata for domain app.config already specified in this transaction",
@@ -143,9 +152,11 @@ async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_set_domain_metadata_unsupported_writer_feature()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_set_domain_metadata_unsupported_writer_feature(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let schema = get_simple_int_schema();
@@ -154,6 +165,7 @@ async fn test_set_domain_metadata_unsupported_writer_feature()
 
     // Create table WITHOUT domain metadata writer feature support
     let (store, engine, table_location) = engine_store_setup(table_name, None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let table_url = create_table(
         store.clone(),
         table_location,
@@ -166,9 +178,10 @@ async fn test_set_domain_metadata_unsupported_writer_feature()
     .await?;
 
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
-    let res = begin_transaction(snapshot, &engine)?
+    let res = txn_mode
+        .begin_transaction(snapshot, &engine)?
         .with_domain_metadata("app.config".to_string(), "test_config".to_string())
-        .commit(&engine);
+        .commit_in(&txn_mode, &engine);
 
     assert_result_error_with_message(
         res,
@@ -178,9 +191,11 @@ async fn test_set_domain_metadata_unsupported_writer_feature()
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_remove_domain_metadata_unsupported_writer_feature()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_remove_domain_metadata_unsupported_writer_feature(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let schema = get_simple_int_schema();
@@ -189,6 +204,7 @@ async fn test_remove_domain_metadata_unsupported_writer_feature()
 
     // Create table WITHOUT domain metadata writer feature support
     let (store, engine, table_location) = engine_store_setup(table_name, None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let table_url = create_table(
         store.clone(),
         table_location,
@@ -201,7 +217,7 @@ async fn test_remove_domain_metadata_unsupported_writer_feature()
     .await?;
 
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
-    let res = begin_transaction_with(
+    let res = txn_mode.begin_transaction_with(
         snapshot,
         &engine,
         UpdateTableOperation::Write,
@@ -218,9 +234,11 @@ async fn test_remove_domain_metadata_unsupported_writer_feature()
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_remove_domain_metadata_non_existent_domain() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_remove_domain_metadata_non_existent_domain(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let schema = get_simple_int_schema();
@@ -228,6 +246,7 @@ async fn test_remove_domain_metadata_non_existent_domain() -> Result<(), Box<dyn
     let table_name = "test_domain_metadata_unsupported";
 
     let (store, engine, table_location) = engine_store_setup(table_name, None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let table_url = create_table(
         store.clone(),
         table_location,
@@ -242,10 +261,10 @@ async fn test_remove_domain_metadata_non_existent_domain() -> Result<(), Box<dyn
     let domain = "app.deprecated";
 
     // removing domain metadata that doesn't exist should NOT write a tombstone
-    let txn = load_and_begin_transaction(table_url.clone(), &engine)?;
+    let txn = txn_mode.load_and_begin_transaction(table_url.clone(), &engine)?;
     let _ = txn
         .with_domain_metadata_removed(domain.to_string())
-        .commit(&engine)?;
+        .commit_in(&txn_mode, &engine)?;
 
     let commit_data = store
         .get(&Path::from(format!(
@@ -273,8 +292,11 @@ async fn test_remove_domain_metadata_non_existent_domain() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_domain_metadata_set_remove_conflicts(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let schema = get_simple_int_schema();
@@ -282,6 +304,7 @@ async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::
     let table_name = "test_domain_metadata_unsupported";
 
     let (store, engine, table_location) = engine_store_setup(table_name, None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let table_url = create_table(
         store.clone(),
         table_location,
@@ -301,7 +324,7 @@ async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata("app.config", "v1")
         .with_domain_metadata_removed("app.config")
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new()))
         .unwrap_err();
     assert!(
         err.to_string()
@@ -314,7 +337,7 @@ async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata_removed("test.domain")
         .with_domain_metadata("test.domain", "v1")
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new()))
         .unwrap_err();
     assert!(
         err.to_string()
@@ -327,20 +350,21 @@ async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata_removed("another.domain")
         .with_domain_metadata_removed("another.domain")
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new()))
         .unwrap_err();
     assert!(err.to_string().contains("removed more than once"));
 
     // remove system domain
-    let err = begin_transaction_with(
-        snapshot.clone(),
-        &engine,
-        UpdateTableOperation::Write,
-        "test-engine",
-        true,
-        |builder| builder.with_domain_metadata_removed("delta.system"),
-    )
-    .unwrap_err();
+    let err = txn_mode
+        .begin_transaction_with(
+            snapshot.clone(),
+            &engine,
+            UpdateTableOperation::Write,
+            "test-engine",
+            true,
+            |builder| builder.with_domain_metadata_removed("delta.system"),
+        )
+        .unwrap_err();
     assert!(
         err.to_string().contains(
             "Cannot modify domains that start with 'delta.' as those are system controlled"
@@ -350,14 +374,16 @@ async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn test_builder_domain_metadata_with_late_operation(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] remove: bool,
     #[values("app.config", "app.other")] late_domain: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (store, engine, table_location) =
         engine_store_setup("test_builder_domain_metadata_with_late_operation", None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let table_url = create_table(
         store,
         table_location,
@@ -368,17 +394,17 @@ async fn test_builder_domain_metadata_with_late_operation(
         vec!["domainMetadata"],
     )
     .await?;
-    let snapshot = load_and_begin_transaction_with(
-        table_url.clone(),
-        &engine,
-        UpdateTableOperation::Write,
-        "test-engine",
-        true,
-        |builder| builder.with_domain_metadata("app.other", "original"),
-    )?
-    .commit(&engine)?
-    .unwrap_post_commit_snapshot();
-    let transaction = begin_transaction_with(
+    let snapshot = txn_mode
+        .load_and_begin_transaction_with(
+            table_url.clone(),
+            &engine,
+            UpdateTableOperation::Write,
+            "test-engine",
+            true,
+            |builder| builder.with_domain_metadata("app.other", "original"),
+        )?
+        .commit_and_load(&txn_mode, &engine)?;
+    let transaction = txn_mode.begin_transaction_with(
         snapshot.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -391,9 +417,8 @@ async fn test_builder_domain_metadata_with_late_operation(
     } else {
         transaction.with_domain_metadata(late_domain.to_string(), "late".to_string())
     };
-    let result = transaction.commit(&engine);
-
     if late_domain == "app.config" {
+        let result = transaction.commit_in(&txn_mode, &engine);
         assert_result_error_with_message(result, "already specified in this transaction");
         let latest = Snapshot::builder_for(table_url).build(&engine)?;
         assert_eq!(latest.version(), snapshot.version());
@@ -409,7 +434,7 @@ async fn test_builder_domain_metadata_with_late_operation(
             Some("original")
         );
     } else {
-        let latest = result?.unwrap_post_commit_snapshot();
+        let latest = transaction.commit_and_load(&txn_mode, &engine)?;
         assert_eq!(latest.version(), snapshot.version() + 1);
         assert_eq!(
             latest
@@ -429,8 +454,11 @@ async fn test_builder_domain_metadata_with_late_operation(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_domain_metadata_set_then_remove() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_domain_metadata_set_then_remove(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let schema = get_simple_int_schema();
@@ -438,6 +466,7 @@ async fn test_domain_metadata_set_then_remove() -> Result<(), Box<dyn std::error
     let table_name = "test_domain_metadata_unsupported";
 
     let (store, engine, table_location) = engine_store_setup(table_name, None);
+    let txn_mode = txn_mode.for_store(store.clone());
     let table_url = create_table(
         store.clone(),
         table_location,
@@ -453,21 +482,22 @@ async fn test_domain_metadata_set_then_remove() -> Result<(), Box<dyn std::error
     let configuration = r#"{"version": 1}"#;
 
     // txn 1: set domain metadata
-    let txn = load_and_begin_transaction(table_url.clone(), &engine)?;
+    let txn = txn_mode.load_and_begin_transaction(table_url.clone(), &engine)?;
     let _ = txn
         .with_domain_metadata(domain.to_string(), configuration.to_string())
-        .commit(&engine)?;
+        .commit_in(&txn_mode, &engine)?;
 
     // txn 2: remove the same domain metadata
-    let _ = begin_transaction_with(
-        Snapshot::builder_for(table_url.clone()).build(&engine)?,
-        &engine,
-        UpdateTableOperation::Write,
-        "test-engine",
-        true,
-        |builder| builder.with_domain_metadata_removed(domain),
-    )?
-    .commit(&engine)?;
+    let _ = txn_mode
+        .begin_transaction_with(
+            Snapshot::builder_for(table_url.clone()).build(&engine)?,
+            &engine,
+            UpdateTableOperation::Write,
+            "test-engine",
+            true,
+            |builder| builder.with_domain_metadata_removed(domain),
+        )?
+        .commit_in(&txn_mode, &engine)?;
 
     // verify removal commit preserves the previous configuration
     let commit_data = store

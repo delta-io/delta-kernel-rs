@@ -1,7 +1,7 @@
 //! Metrics tests for `Transaction::commit`.
 //!
 //! Each test builds a table, attaches a metrics reporter, runs a commit, and asserts the
-//! commit metrics a real connector would observe.
+//! commit metrics a real connector would observe. The imperative commit span emits these events.
 
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +15,7 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+use test_utils::transaction::imperative;
 use test_utils::{
     assert_result_error_with_message, begin_transaction_with, create_add_files_metadata,
     insert_data, insert_data_with, install_thread_local_metrics_reporter, test_table_setup_mt,
@@ -304,7 +305,7 @@ async fn commit_success_carries_table_type(
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
-    create_simple_table(engine.as_ref(), &table_path, catalog_managed)?;
+    create_simple_table(&imperative(), engine.as_ref(), &table_path, catalog_managed)?;
 
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -347,7 +348,8 @@ async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_
     };
     let file_names = &["file0.parquet", "file1.parquet", "file2.parquet"];
     let (_store, engine, table_url, file_paths) =
-        create_dv_table_with_files("dv_metrics_table", schema, &[], file_names).await?;
+        create_dv_table_with_files(&imperative(), "dv_metrics_table", schema, &[], file_names)
+            .await?;
 
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -393,8 +395,14 @@ async fn commit_dv_update_accumulates_file_count_across_calls() -> delta_kernel:
         nullable "value": STRING,
     };
     let file_names = &["file0.parquet", "file1.parquet"];
-    let (_store, engine, table_url, file_paths) =
-        create_dv_table_with_files("dv_metrics_multi_call_table", schema, &[], file_names).await?;
+    let (_store, engine, table_url, file_paths) = create_dv_table_with_files(
+        &imperative(),
+        "dv_metrics_multi_call_table",
+        schema,
+        &[],
+        file_names,
+    )
+    .await?;
 
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());

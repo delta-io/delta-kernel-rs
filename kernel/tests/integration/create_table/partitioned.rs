@@ -8,21 +8,30 @@ use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use rstest::rstest;
-use test_utils::test_table_setup;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{commit_modes, test_table_setup};
 
 use super::{partition_test_schema, simple_schema};
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::exact_casing("date")]
 #[case::mismatched_casing("DATE")]
-fn test_create_table_partitioned_basic(#[case] partition_col: &str) -> delta_kernel::Result<()> {
+fn test_create_table_partitioned_basic(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+    #[case] partition_col: &str,
+) -> delta_kernel::Result<()> {
     let schema = partition_test_schema()?;
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::partitioned([partition_col]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(snapshot.version(), 0);
@@ -46,10 +55,11 @@ fn test_create_table_partitioned_basic(#[case] partition_col: &str) -> delta_ker
 /// whether the table is partitioned. The feature is harmless on a non-partitioned table
 /// (nothing to materialize) and Delta-Spark also does not error in that case, so kernel
 /// matches that behavior.
-#[rstest]
+#[apply(commit_modes)]
 #[case::partitioned(true)]
 #[case::non_partitioned(false)]
 fn test_create_table_with_materialize_partition_columns_partitioned_and_not(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] partitioned: bool,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -65,8 +75,12 @@ fn test_create_table_with_materialize_partition_columns_partitioned_and_not(
         builder = builder.with_data_layout(DataLayout::partitioned(["date"]));
     }
     let _ = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert!(

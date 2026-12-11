@@ -6,10 +6,14 @@ use delta_kernel::expressions::column_name;
 use delta_kernel::schema::{DataType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use test_utils::test_table_setup;
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{commit_modes, test_table_setup};
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 fn test_create_table_rejects_interval_clustering(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(DataType::INTERVAL_YEAR_MONTH, DataType::INTERVAL_DAY_TIME)] interval: DataType,
     #[values(false, true)] nested: bool,
 ) -> KernelResult<()> {
@@ -36,7 +40,11 @@ fn test_create_table_rejects_interval_clustering(
         .with_data_layout(DataLayout::Clustered {
             columns: vec![clustering_column],
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        );
     test_utils::assert_result_error_with_message(result, "unsupported type");
     Ok(())
 }
@@ -72,8 +80,9 @@ mod supported {
     }
 
     /// Creating a table with interval columns preserves its schema across column mapping modes.
-    #[rstest]
+    #[apply(commit_modes)]
     fn test_create_table_with_interval_round_trips_schema(
+        txn_mode: CommitMode<impl TransactionTestHelper>,
         #[values(DataType::INTERVAL_YEAR_MONTH, DataType::INTERVAL_DAY_TIME)] interval: DataType,
         #[values(top_level_interval_schema, nested_interval_schema)] make_schema: fn(
             DataType,
@@ -86,8 +95,12 @@ mod supported {
 
         let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
             .with_table_properties(cm_properties(cm_mode))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?;
+            .build_in(
+                &txn_mode,
+                engine.as_ref(),
+                Box::new(FileSystemCommitter::new()),
+            )?
+            .commit_in(&txn_mode, engine.as_ref())?;
 
         let table_url = delta_kernel::try_parse_uri(&table_path)?;
         let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;

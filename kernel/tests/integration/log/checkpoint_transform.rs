@@ -21,10 +21,13 @@ use delta_kernel::object_store::memory::InMemory;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use delta_kernel::{KernelError, KernelResult, Snapshot};
+use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
-use test_utils::{insert_data, read_scan, write_batch_to_table};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{commit_modes, read_scan};
 use url::Url;
 
 /// Creates an in-memory store and the table root URL.
@@ -90,15 +93,17 @@ fn build_commit(
 /// 4. Writes more data, then changes config to (json2, struct2)
 /// 5. Creates checkpoint 2 (reads from checkpoint 1 + new commits, exercises COALESCE)
 /// 6. Reads all data back and verifies correctness
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_checkpoint_stats_config_with_real_data(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(true, false)] json1: bool,
     #[values(true, false)] struct1: bool,
     #[values(true, false)] json2: bool,
     #[values(true, false)] struct2: bool,
 ) -> delta_kernel::Result<()> {
     let (store, table_root) = new_in_memory_store();
+    let txn_mode = txn_mode.for_store(store.clone());
     let executor = Arc::new(TokioMultiThreadExecutor::new(
         tokio::runtime::Handle::current(),
     ));
@@ -118,15 +123,16 @@ async fn test_checkpoint_stats_config_with_real_data(
 
     // Version 1: write real data (generates actual parquet files with stats)
     let snapshot = Snapshot::builder_for(table_root.clone()).build(engine.as_ref())?;
-    let result = insert_data(
-        snapshot,
-        &engine,
-        vec![
-            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
-            Arc::new(StringArray::from(vec!["Alice", "Bob", "Charlie"])),
-        ],
-    )
-    .await?;
+    let result = txn_mode
+        .insert_data(
+            snapshot,
+            &engine,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["Alice", "Bob", "Charlie"])),
+            ],
+        )
+        .await?;
     assert!(result.is_committed());
 
     // Checkpoint 1 with (json1, struct1) settings
@@ -135,15 +141,16 @@ async fn test_checkpoint_stats_config_with_real_data(
 
     // Version 2: write more data
     let snapshot = Snapshot::builder_for(table_root.clone()).build(engine.as_ref())?;
-    let result = insert_data(
-        snapshot,
-        &engine,
-        vec![
-            Arc::new(Int64Array::from(vec![4, 5, 6])) as ArrayRef,
-            Arc::new(StringArray::from(vec!["Diana", "Eve", "Frank"])),
-        ],
-    )
-    .await?;
+    let result = txn_mode
+        .insert_data(
+            snapshot,
+            &engine,
+            vec![
+                Arc::new(Int64Array::from(vec![4, 5, 6])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["Diana", "Eve", "Frank"])),
+            ],
+        )
+        .await?;
     assert!(result.is_committed());
 
     // Version 3: change stats config
@@ -213,15 +220,17 @@ async fn test_checkpoint_stats_config_with_real_data(
 /// Two partition columns exercise different parsing paths:
 ///   - `created_at` (timestamp): "2024-01-15 10:30:00" → microseconds-since-epoch
 ///   - `tag` (binary): "hello" → raw bytes
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_checkpoint_partitioned_with_real_data(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(true, false)] json1: bool,
     #[values(true, false)] struct1: bool,
     #[values(true, false)] json2: bool,
     #[values(true, false)] struct2: bool,
 ) -> delta_kernel::Result<()> {
     let (store, table_root) = new_in_memory_store();
+    let txn_mode = txn_mode.for_store(store.clone());
     let executor = Arc::new(TokioMultiThreadExecutor::new(
         tokio::runtime::Handle::current(),
     ));
@@ -258,19 +267,20 @@ async fn test_checkpoint_partitioned_with_real_data(
         ],
     )
     .map_err(KernelError::from)?;
-    write_batch_to_table(
-        &snapshot,
-        engine.as_ref(),
-        batch,
-        HashMap::from([
-            (
-                "created_at".to_string(),
-                Scalar::Timestamp(1_705_314_600_000_000),
-            ),
-            ("tag".to_string(), Scalar::Binary(b"hello".to_vec())),
-        ]),
-    )
-    .await?;
+    txn_mode
+        .write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            batch,
+            HashMap::from([
+                (
+                    "created_at".to_string(),
+                    Scalar::Timestamp(1_705_314_600_000_000),
+                ),
+                ("tag".to_string(), Scalar::Binary(b"hello".to_vec())),
+            ]),
+        )
+        .await?;
 
     // Checkpoint 1 with (json1, struct1) settings
     let snapshot = Snapshot::builder_for(table_root.clone()).build(engine.as_ref())?;
@@ -289,19 +299,20 @@ async fn test_checkpoint_partitioned_with_real_data(
         ],
     )
     .map_err(KernelError::from)?;
-    write_batch_to_table(
-        &snapshot,
-        engine.as_ref(),
-        batch,
-        HashMap::from([
-            (
-                "created_at".to_string(),
-                Scalar::Timestamp(1_740_820_530_123_456),
-            ),
-            ("tag".to_string(), Scalar::Binary(b"world".to_vec())),
-        ]),
-    )
-    .await?;
+    txn_mode
+        .write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            batch,
+            HashMap::from([
+                (
+                    "created_at".to_string(),
+                    Scalar::Timestamp(1_740_820_530_123_456),
+                ),
+                ("tag".to_string(), Scalar::Binary(b"world".to_vec())),
+            ]),
+        )
+        .await?;
 
     // Version 3: change stats config
     write_commit(
@@ -430,9 +441,13 @@ const COLUMN_MAPPING_SCHEMA: &str = r#"{"type":"struct","fields":[{"name":"id","
 /// Verifies that `partitionValues_parsed` uses physical column names when column mapping
 /// is enabled. The checkpoint should contain `col-category-phys` (physical) not `category`
 /// (logical) as the field name inside `partitionValues_parsed`.
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_checkpoint_partition_values_parsed_with_column_mapping() -> delta_kernel::Result<()> {
+async fn test_checkpoint_partition_values_parsed_with_column_mapping(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (store, table_root) = new_in_memory_store();
+    let txn_mode = txn_mode.for_store(store.clone());
     let executor = Arc::new(TokioMultiThreadExecutor::new(
         tokio::runtime::Handle::current(),
     ));
@@ -481,13 +496,14 @@ async fn test_checkpoint_partition_values_parsed_with_column_mapping() -> delta_
         ],
     )
     .map_err(KernelError::from)?;
-    write_batch_to_table(
-        &snapshot,
-        engine.as_ref(),
-        batch,
-        HashMap::from([("category".to_string(), Scalar::String("books".into()))]),
-    )
-    .await?;
+    txn_mode
+        .write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            batch,
+            HashMap::from([("category".to_string(), Scalar::String("books".into()))]),
+        )
+        .await?;
 
     // Create checkpoint with writeStatsAsStruct=true
     let snapshot = Snapshot::builder_for(table_root.clone()).build(engine.as_ref())?;
@@ -559,10 +575,13 @@ const WIDE_SCHEMA: &str = r#"{"type":"struct","fields":[{"name":"id","type":"lon
 /// When a schema-evolved table has a checkpoint with stats_parsed covering only the
 /// pre-evolution columns, scanning with a predicate on a newly added column should
 /// not panic. The missing stats column should be treated as unknown (no data skipping).
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_scan_schema_evolved_table_with_checkpoint_predicate_on_new_column()
--> delta_kernel::Result<()> {
+async fn test_scan_schema_evolved_table_with_checkpoint_predicate_on_new_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (store, table_root) = new_in_memory_store();
+    let txn_mode = txn_mode.for_store(store.clone());
     let executor = Arc::new(TokioMultiThreadExecutor::new(
         tokio::runtime::Handle::current(),
     ));
@@ -582,15 +601,16 @@ async fn test_scan_schema_evolved_table_with_checkpoint_predicate_on_new_column(
 
     // Version 1: write data with [id, name]
     let snapshot = Snapshot::builder_for(table_root.clone()).build(engine.as_ref())?;
-    let result = insert_data(
-        snapshot,
-        &engine,
-        vec![
-            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
-            Arc::new(StringArray::from(vec!["Alice", "Bob", "Charlie"])),
-        ],
-    )
-    .await?;
+    let result = txn_mode
+        .insert_data(
+            snapshot,
+            &engine,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["Alice", "Bob", "Charlie"])),
+            ],
+        )
+        .await?;
     assert!(result.is_committed());
 
     // Checkpoint at V1: stats_parsed covers only [id, name]
@@ -607,16 +627,17 @@ async fn test_scan_schema_evolved_table_with_checkpoint_predicate_on_new_column(
 
     // Version 3: write data with [id, name, age]
     let snapshot = Snapshot::builder_for(table_root.clone()).build(engine.as_ref())?;
-    let result = insert_data(
-        snapshot,
-        &engine,
-        vec![
-            Arc::new(Int64Array::from(vec![4, 5, 6])) as ArrayRef,
-            Arc::new(StringArray::from(vec!["Diana", "Eve", "Frank"])),
-            Arc::new(Int64Array::from(vec![25, 35, 45])),
-        ],
-    )
-    .await?;
+    let result = txn_mode
+        .insert_data(
+            snapshot,
+            &engine,
+            vec![
+                Arc::new(Int64Array::from(vec![4, 5, 6])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["Diana", "Eve", "Frank"])),
+                Arc::new(Int64Array::from(vec![25, 35, 45])),
+            ],
+        )
+        .await?;
     assert!(result.is_committed());
 
     // Scan with predicate on `id` (present in checkpoint stats_parsed) should work

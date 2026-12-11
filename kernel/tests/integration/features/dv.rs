@@ -16,10 +16,13 @@ use delta_kernel::schema::schema_ref;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use delta_kernel::{EngineData, KernelError, KernelResult, Result, ResultIterator, Snapshot};
 use itertools::Itertools;
+use rstest::rstest;
 use tempfile::tempdir;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    IntoArray, add_commit, create_add_files_metadata, create_default_engine_mt_executor,
-    create_table, engine_store_setup, generate_batch, into_record_batch, read_actions_from_commit,
+    IntoArray, add_commit, commit_modes, create_default_engine_mt_executor, create_table,
+    engine_store_setup, generate_batch, into_record_batch, read_actions_from_commit,
     record_batch_to_bytes,
 };
 
@@ -138,8 +141,11 @@ fn verify_sorted_scan_results(
 /// 4. Writes the deletion vectors to a file using StreamingDeletionVectorWriter
 /// 5. Commits the deletion vectors in a transaction
 /// 6. Verifies that scanning only returns non-deleted rows
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
+async fn test_write_deletion_vectors_end_to_end(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
 
     // Create a table schema with id and value columns
@@ -197,33 +203,31 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
     let mut txn = Snapshot::builder_for(table_url.clone())
         .build(engine.as_ref())?
         .update_table(UpdateTableOperation::Write, "test engine", true)
-        .build(
+        .build_in(
+            &txn_mode,
             engine.as_ref(),
             Box::new(delta_kernel::committer::FileSystemCommitter::new()),
         )?;
 
     // Create add file metadata for both files
-    let add_files_schema = txn.add_files_schema();
-    let add_metadata = create_add_files_metadata(
-        add_files_schema,
-        vec![
-            (
-                &data_file_path_1,
-                parquet_data_len_1 as i64,
-                1000000,
-                Some(10),
-            ),
-            (
-                &data_file_path_2,
-                parquet_data_len_2 as i64,
-                1000000,
-                Some(10),
-            ),
-        ],
-    )?;
 
-    txn.add_files(add_metadata);
-    let commit_result = txn.commit(engine.as_ref())?;
+    let add_metadata = txn.add_file_metadata(vec![
+        (
+            &data_file_path_1,
+            parquet_data_len_1 as i64,
+            1000000,
+            Some(10),
+        ),
+        (
+            &data_file_path_2,
+            parquet_data_len_2 as i64,
+            1000000,
+            Some(10),
+        ),
+    ])?;
+
+    txn.add_files_in(&txn_mode, add_metadata)?;
+    let commit_result = txn.commit_in(&txn_mode, engine.as_ref())?;
     assert!(matches!(commit_result, CommitResult::Committed(_)));
 
     // Step 3: Verify we can read all 20 rows before deletion
@@ -245,7 +249,7 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
 
     // Step 5: Update deletion vectors for first file only
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let mut txn = create_dv_update_transaction(&table_url, engine.as_ref())?;
+    let mut txn = create_dv_update_transaction(&txn_mode, &table_url, engine.as_ref())?;
     let write_context = txn.write_state()?.write_context_builder().build()?;
     let dv_descriptor_1 =
         write_deletion_vector_to_store(&store, &write_context, dv_file1_first, "").await?;
@@ -254,8 +258,8 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
     let mut dv_map = HashMap::new();
     dv_map.insert(data_file_path_1.clone(), dv_descriptor_1);
 
-    txn.update_deletion_vectors(dv_map, scan_files.into_iter().map(Ok))?;
-    let commit_result = txn.commit(engine.as_ref())?;
+    txn.update_deletion_vectors_in(&txn_mode, dv_map, scan_files.into_iter().map(Ok))?;
+    let commit_result = txn.commit_in(&txn_mode, engine.as_ref())?;
     assert!(matches!(commit_result, CommitResult::Committed(_)));
 
     // Step 6: Verify first deletion - should have 17 rows (7 from file 1 + 10 from file 2)
@@ -280,7 +284,7 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
 
     // Step 8: Update deletion vectors for both files
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let mut txn = create_dv_update_transaction(&table_url, engine.as_ref())?;
+    let mut txn = create_dv_update_transaction(&txn_mode, &table_url, engine.as_ref())?;
     let write_context = txn.write_state()?.write_context_builder().build()?;
 
     // Write deletion vectors for both files
@@ -295,19 +299,21 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
     dv_map2.insert(data_file_path_2.clone(), dv_descriptor_2);
 
     // Test multiple calls
-    txn.update_deletion_vectors(
+    txn.update_deletion_vectors_in(
+        &txn_mode,
         dv_map1,
         get_scan_files(snapshot.clone(), engine.as_ref())?
             .into_iter()
             .map(Ok),
     )?;
-    txn.update_deletion_vectors(
+    txn.update_deletion_vectors_in(
+        &txn_mode,
         dv_map2,
         get_scan_files(snapshot.clone(), engine.as_ref())?
             .into_iter()
             .map(Ok),
     )?;
-    let commit_result = txn.commit(engine.as_ref())?;
+    let commit_result = txn.commit_in(&txn_mode, engine.as_ref())?;
     assert!(matches!(commit_result, CommitResult::Committed(_)));
 
     // Step 9: Verify final deletion - should have 14 rows (6 from file 1 + 8 from file 2)
@@ -423,12 +429,13 @@ async fn test_scan_reads_puffin_framed_deletion_vector()
     Ok(())
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::tight_bounds_true(Some(true))]
 #[case::tight_bounds_false(Some(false))]
 #[case::tight_bounds_absent(None)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_dv_update_stats_tight_bound(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] initial_tight_bounds: Option<bool>,
 ) -> delta_kernel::Result<()> {
     // Nested schema: a `point` struct with two leaf columns.
@@ -506,15 +513,16 @@ async fn test_dv_update_stats_tight_bound(
     let mut dv = KernelDeletionVector::new();
     dv.add_deleted_row_indexes([3u64]);
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let mut txn = create_dv_update_transaction(&table_url, engine.as_ref())?;
+    let mut txn = create_dv_update_transaction(&txn_mode, &table_url, engine.as_ref())?;
     let write_context = txn.write_state()?.write_context_builder().build()?;
     let dv_descriptor = write_deletion_vector_to_store(&store, &write_context, dv, "").await?;
 
     let scan_files = get_scan_files(snapshot, engine.as_ref())?;
     let mut dv_map = HashMap::new();
     dv_map.insert(data_file_path.to_string(), dv_descriptor);
-    txn.update_deletion_vectors(dv_map, scan_files.into_iter().map(Ok))?;
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    txn.update_deletion_vectors_in(&txn_mode, dv_map, scan_files.into_iter().map(Ok))?;
+    txn.commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
 
     // The new AddFile must report tightBounds: false while preserving every other stats field.
     let v2_adds = read_actions_from_commit(&table_url, 2, "add")?;
