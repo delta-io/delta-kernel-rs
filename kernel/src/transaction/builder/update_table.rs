@@ -155,17 +155,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// table must use column mapping. It validates the changes and writes the new schema in the
     /// Metadata action. Each field of the current schema must also be in `schema`.
     ///
-    /// A field must have its column mapping ID and physical name. The ID of a new field must
-    /// be larger than `delta.columnMapping.maxColumnId`. The caller must make sure that no version
-    /// of the table used its physical name. Kernel rejects only the names in the current schema.
-    /// If a new field reuses the name of a dropped column, it can read that column's old data.
-    ///
     /// Kernel accepts these changes:
-    /// - Add nullable columns.
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
-    /// Drops and renames are rejected. A field that stays must have the same metadata as in the
+    /// Adds, drops, and renames are rejected. A field that stays must have the same metadata as in the
     /// current schema, for example the same comment, default value, and `delta.typeChanges`.
     ///
     /// Tables that reject schema changes, such as tables with `icebergCompatV2`, enabled column

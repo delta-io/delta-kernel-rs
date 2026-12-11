@@ -4,41 +4,17 @@
 //! use column mapping. [`SchemaDiff`] finds the changes and [`validate_schema_diff`] checks
 //! them. A field that stays must keep its metadata.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::build_evolved_table_config;
-use crate::expressions::ColumnName;
-use crate::schema::diff::{FieldChange, FieldChangeType, FieldUpdate, SchemaDiff};
+use crate::schema::diff::{FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
-use crate::schema::{ColumnMetadataKey, DataType, StructField, StructType};
+use crate::schema::{DataType, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::{
-    ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
-    validate_column_mapping_id,
-};
+use crate::table_features::{ColumnMappingMode, Operation, TableFeature};
 use crate::utils::require;
 use crate::{KernelError, KernelResult, Result};
-
-/// Column annotations that an added field cannot have.
-const REJECTED_ON_ADD: &[ColumnMetadataKey] = &[
-    ColumnMetadataKey::ColumnMappingNestedIds,
-    ColumnMetadataKey::ParquetFieldNestedIds,
-    ColumnMetadataKey::GenerationExpression,
-    ColumnMetadataKey::CurrentDefault,
-    ColumnMetadataKey::IdentityStart,
-    ColumnMetadataKey::IdentityStep,
-    ColumnMetadataKey::IdentityHighWaterMark,
-    ColumnMetadataKey::IdentityAllowExplicitInsert,
-    ColumnMetadataKey::InternalColumn,
-    ColumnMetadataKey::Invariants,
-    ColumnMetadataKey::MetadataSpec,
-    ColumnMetadataKey::TypeChanges,
-];
-
-/// The Spark existence-default annotation. [`ColumnMetadataKey`] does not include it. Kernel
-/// rejects it on an added field.
-const EXISTS_DEFAULT: &str = "EXISTS_DEFAULT";
 
 /// Validates the change from the current schema of `table_config` to `target` and returns the
 /// table configuration with the new schema.
@@ -54,32 +30,10 @@ pub(crate) fn evolve_table_config_to_schema(
         )
         .into()
     );
-    StructType::ensure_no_metadata_columns(&mut target.fields())?;
-
     let current = table_config.logical_schema();
-    let stored_max_column_id = table_config
-        .table_properties()
-        .column_mapping_max_column_id
-        .ok_or_else(|| {
-            KernelError::invalid_protocol(
-                "Column mapping is enabled but delta.columnMapping.maxColumnId is not set in \
-                 table properties",
-            )
-        })?;
-    validate_column_mapping_id(stored_max_column_id).map_err(|e| {
-        KernelError::invalid_protocol(format!(
-            "Table property `delta.columnMapping.maxColumnId`: {e}"
-        ))
-    })?;
-    // A writer that does not obey the protocol can leave the property lower than an ID in the
-    // schema. Use the larger value.
-    let current_max_column_id =
-        stored_max_column_id.max(find_max_column_id_in_schema(&current).unwrap_or(0));
-
     let diff = SchemaDiff::new(&current, target)
         .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
-    let context = ValidationContext::try_new(table_config, &current, current_max_column_id)?;
-    validate_schema_diff(&context, &diff)?;
+    validate_schema_diff(&diff)?;
     validate_unchanged_metadata(&current, target)?;
 
     let evolved_schema = Arc::new(target.clone());
@@ -88,54 +42,18 @@ pub(crate) fn evolve_table_config_to_schema(
         column_mapping_mode,
         table_config.is_feature_enabled(&TableFeature::ChangeDataFeed),
     )?;
-
-    let new_max_column_id = find_max_column_id_in_schema(&evolved_schema)
-        .unwrap_or(0)
-        .max(current_max_column_id);
-    let evolved = build_evolved_table_config(
-        table_config,
-        evolved_schema,
-        (new_max_column_id != stored_max_column_id).then_some(new_max_column_id),
-    )?;
+    let evolved = build_evolved_table_config(table_config, evolved_schema, None)?;
     evolved.ensure_operation_supported(Operation::Write)?;
     Ok(evolved)
 }
 
 // === Validation ===
 
-/// The table state that [`validate_schema_diff`] uses.
-struct ValidationContext<'a> {
-    column_mapping_mode: ColumnMappingMode,
-    current_max_column_id: i64,
-    /// All physical names in the current schema, at all levels.
-    current_physical_names: HashSet<&'a str>,
-}
-
-impl<'a> ValidationContext<'a> {
-    fn try_new(
-        table_config: &TableConfiguration,
-        current: &'a StructType,
-        current_max_column_id: i64,
-    ) -> KernelResult<Self> {
-        let column_mapping_mode = table_config.column_mapping_mode();
-        let mut current_physical_names = HashSet::new();
-        try_for_each_schema_field(current, &mut |field| {
-            current_physical_names.insert(field.physical_name(column_mapping_mode));
-            Ok(())
-        })?;
-        Ok(Self {
-            column_mapping_mode,
-            current_max_column_id,
-            current_physical_names,
-        })
-    }
-}
-
 /// Validates each change in `diff` and stops at the first error.
 ///
 /// Updated fields come first, because a field that moves into an added struct also has an
 /// added ancestor, and the caller must get the error about the move.
-fn validate_schema_diff(context: &ValidationContext<'_>, diff: &SchemaDiff) -> KernelResult<()> {
+fn validate_schema_diff(diff: &SchemaDiff) -> KernelResult<()> {
     // The diff lists have no fixed order. Sort them so that the same target gives the same error.
     let mut updated: Vec<_> = diff.updated_fields.iter().collect();
     updated.sort_by(|a, b| a.path.cmp(&b.path));
@@ -153,63 +71,10 @@ fn validate_schema_diff(context: &ValidationContext<'_>, diff: &SchemaDiff) -> K
             removed.path
         )));
     }
-    for added in added {
-        validate_added_field(context, added)?;
-    }
-    Ok(())
-}
-
-/// Validates an added field and its subtree.
-fn validate_added_field(context: &ValidationContext<'_>, added: &FieldChange) -> KernelResult<()> {
-    let path = &added.path;
-    require!(
-        added.field.is_nullable(),
-        KernelError::schema(format!(
-            "Cannot add non-nullable column '{path}'. Added columns must be nullable because \
-             existing data files do not contain this column."
-        ))
-    );
-    try_for_each_field(&added.field, &mut |field| {
-        validate_added_field_annotations(context, path, field)
-    })
-}
-
-fn validate_added_field_annotations(
-    context: &ValidationContext<'_>,
-    path: &ColumnName,
-    field: &StructField,
-) -> KernelResult<()> {
-    let name = field.name();
-    let id = column_mapping_id(field)?;
-    validate_column_mapping_id(id).map_err(|e| {
-        KernelError::schema(format!("Cannot add column '{name}' under '{path}': {e}"))
-    })?;
-    require!(
-        id > context.current_max_column_id,
-        KernelError::schema(format!(
-            "Cannot add column '{name}' under '{path}': ID {id} must be greater than the \
-             table's current maximum column ID {}",
-            context.current_max_column_id
-        ))
-    );
-    require!(
-        field.has_physical_name_annotation(),
-        KernelError::schema(format!(
-            "Cannot add column '{name}' under '{path}': a column mapping physical name is required"
-        ))
-    );
-    let physical = field.physical_name(context.column_mapping_mode);
-    require!(
-        !physical.is_empty() && !context.current_physical_names.contains(physical),
-        KernelError::schema(format!(
-            "Cannot add column '{name}' under '{path}': physical name '{physical}' is empty or \
-             already used by the table schema"
-        ))
-    );
-    if let Some(key) = rejected_on_add_keys().find(|key| field.metadata().contains_key(*key)) {
-        return Err(KernelError::schema(format!(
-            "Cannot add column '{name}' under '{path}': metadata annotation '{key}' is not \
-             supported on added columns"
+    if let Some(added) = added.first() {
+        return Err(KernelError::unsupported(format!(
+            "Cannot add column '{}': adding columns is not supported",
+            added.path
         )));
     }
     Ok(())
@@ -282,15 +147,6 @@ fn validate_unchanged_metadata(current: &StructType, target: &StructType) -> Ker
 
 // === Helpers ===
 
-/// Returns `true` if an added field cannot have the annotation `key`.
-/// Returns the keys of the annotations that an added field cannot have, in a fixed order.
-fn rejected_on_add_keys() -> impl Iterator<Item = &'static str> {
-    REJECTED_ON_ADD
-        .iter()
-        .map(|key| key.as_ref())
-        .chain([EXISTS_DEFAULT])
-}
-
 /// Returns the column mapping ID of `field`. [`SchemaDiff::new`] makes sure that each field has
 /// an ID, so an error here is an internal error.
 fn column_mapping_id(field: &StructField) -> KernelResult<i64> {
@@ -336,7 +192,7 @@ fn try_for_each_field<'s>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::MetadataValue;
+    use crate::schema::{ColumnMetadataKey, MetadataValue};
 
     fn field_with_id(id: i64, annotations: &[(&str, &str)]) -> StructField {
         StructField::nullable("c", DataType::STRING)
