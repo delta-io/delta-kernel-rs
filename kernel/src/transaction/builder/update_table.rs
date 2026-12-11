@@ -173,15 +173,28 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// # Supported changes
     ///
+    /// - Add nullable columns.
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
     /// A field that stays must have the same metadata as in the current schema, for example the
     /// same comment, default value, and `delta.typeChanges`.
     ///
+    /// # New fields
+    ///
+    /// A new field must have its column mapping ID and physical name. The ID must be larger than
+    /// `delta.columnMapping.maxColumnId`. Kernel raises `maxColumnId` to cover the new IDs. The
+    /// physical name must not be used by the current schema or by row tracking. The caller must
+    /// also make sure that no older version of the table used it, because Kernel does not check
+    /// this. If a new field uses the physical name of a dropped column, it can read the old data
+    /// of that column.
+    ///
+    /// A new field, and each field nested in it, cannot have defaults, generation expressions,
+    /// identity, invariants, nested IDs, or `delta.typeChanges`.
+    ///
     /// # Temporary limitations
     ///
-    /// Adds, drops, renames, and type changes are rejected.
+    /// Drops, renames, and type changes are rejected.
     ///
     /// # Table feature limitations
     ///
