@@ -1,6 +1,3 @@
-use crate::cancellation;
-#[cfg(feature = "declarative-plans")]
-use crate::metrics;
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod plans;
 pub(crate) mod recording_reads;
@@ -37,6 +34,8 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_conversion::{TryIntoArrow as _, parquet_field_id_metadata};
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics;
 use crate::metrics::{MetricEvent, MetricsReporter, WithMetricsReporterLayer as _};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::local::LocalFileSystem;
@@ -57,7 +56,8 @@ use crate::table_properties::{
 use crate::transaction::create_table::create_table;
 use crate::transaction::{BASE_ADD_FILES_SCHEMA, CreateTable, Transaction};
 use crate::{
-    Engine, EngineData, FileMeta, KernelError, KernelResult, Result, Snapshot, SnapshotRef, Version,
+    Engine, EngineData, FileMeta, KernelError, KernelResult, Result, Snapshot, SnapshotRef,
+    Version, cancellation,
 };
 
 /// Parses `path` (a full URL string) into a [`ParsedLogPath`] with zero size, for building

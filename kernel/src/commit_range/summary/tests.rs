@@ -15,9 +15,11 @@ use crate::expressions::{ColumnName, TryFromStructRows as _};
 use crate::object_store::memory::InMemory;
 use crate::schema::{StructType, schema};
 use crate::snapshot::SnapshotRef;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::unit_test_utils;
 use crate::unit_test_utils::MockTableConfigurationBuilder;
 use crate::unit_test_utils::plans::execute_plan;
-use crate::{EngineData, Snapshot, unit_test_utils};
+use crate::{EngineData, Snapshot};
 
 /// The batches that the summary plan of `range` produces on `engine`.
 fn summary_plan_batches(range: &CommitRange, engine: &dyn Engine) -> Vec<RecordBatch> {

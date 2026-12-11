@@ -3,8 +3,6 @@
 //! The default Arrow/Tokio engine lives in the separate `delta_kernel_default_engine` crate.
 //! `SyncEngine` is included only in test builds.
 
-#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
-use crate::{KernelResult, arrow, schema};
 mod cancellable_engine;
 pub(crate) use cancellable_engine::CancellableEngine;
 #[cfg(feature = "arrow-expression")]
@@ -14,6 +12,8 @@ use delta_kernel_derive::internal_api;
 use crate::parquet::arrow::arrow_reader::ArrowReaderOptions;
 #[cfg(feature = "arrow-expression")]
 use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
+#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+use crate::{KernelResult, arrow, schema};
 
 /// Returns the standard [`ArrowReaderOptions`] for all default engine parquet reads.
 ///

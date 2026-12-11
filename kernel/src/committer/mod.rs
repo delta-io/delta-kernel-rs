@@ -26,7 +26,6 @@
 //! [`log_tail`]: crate::snapshot::SnapshotBuilder::with_log_tail
 //! [`EngineData`]: crate::EngineData
 
-use crate::Result;
 mod commit_types;
 #[cfg(feature = "declarative-plans")]
 mod declarative;
@@ -43,7 +42,7 @@ use url::Url;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanExecutor, RelationRef};
 use crate::{
-    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
+    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
     WinningCommits,
 };
 

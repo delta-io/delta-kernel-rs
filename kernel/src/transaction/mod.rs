@@ -1662,9 +1662,6 @@ mod tests {
     // (tests/manifest_commit_tests.rs) but as a submodule of `tests`, so they reuse this
     // module's private helpers (e.g. `create_existing_table_txn`) without widening their
     // visibility.
-    #[cfg(feature = "declarative-plans")]
-    use crate::plans;
-    use crate::{engine, unit_test_utils};
     #[cfg(feature = "adaptive-metadata-in-dev")]
     mod manifest_commit_tests;
 
@@ -1702,6 +1699,8 @@ mod tests {
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
+    #[cfg(feature = "declarative-plans")]
+    use crate::plans;
     use crate::scan::state_info::tests::RowTrackingState;
     use crate::schema::{ArrayType, MapType, StructType, column_name, schema, schema_ref};
     use crate::table_features::{ColumnMappingMode, TableFeature};
@@ -1725,6 +1724,7 @@ mod tests {
     };
     use crate::{
         Error, EvaluationHandler, Expression, KernelError, KernelResultIterator, Result, Snapshot,
+        engine, unit_test_utils,
     };
 
     #[rstest]

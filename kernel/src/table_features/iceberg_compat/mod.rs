@@ -5,7 +5,6 @@
 //! `pub(crate) const V{N}_VALIDATOR: IcebergCompatValidator`. Callers feed that
 //! constant and the validation context to [`validate_iceberg_compat_if_needed`].
 
-use crate::schema;
 pub(crate) mod v2;
 pub(crate) mod v3;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -16,7 +15,7 @@ use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::{KernelError, KernelResult};
+use crate::{KernelError, KernelResult, schema};
 
 pub(crate) enum IcebergCompatVersion {
     // TODO: Add V1 when kernel supports it

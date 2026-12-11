@@ -1,6 +1,5 @@
 //! Some utilities for working with arrow data types
 
-use crate::arrow;
 pub(crate) mod apply_schema;
 pub(crate) mod file_type_validation;
 
@@ -45,7 +44,7 @@ use crate::schema::{
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
-use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
+use crate::{EngineData, KernelError, KernelResult, KernelResultIterator, arrow};
 
 macro_rules! prim_array_cmp {
     ( $left_arr: ident, $right_arr: ident, $(($data_ty: pat, $prim_ty: ty)),+ ) => {
