@@ -12,9 +12,9 @@ use tracing_subscriber::layer::Context;
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
     JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
-    ParquetReadCompleted, ProtocolMetadataLoadSuccess, STORAGE_SPAN, ScanMetadataCompleted,
-    SetTransactionLoadSuccess, SnapshotBuildSuccess, TransactionCommitSuccess,
-    storage_metric_from_attrs,
+    ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, STORAGE_SPAN,
+    ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
+    TransactionCommitSuccess, storage_metric_from_attrs,
 };
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
 
@@ -161,6 +161,9 @@ where
                     LastCheckpointReadCompleted::from_attrs(attrs),
                 ))
             }
+            PublishCompleted::SPAN_NAME => Some(MetricEvent::PublishCompleted(
+                PublishCompleted::from_attrs(attrs),
+            )),
             ChecksumWriteSuccess::SPAN_NAME => Some(MetricEvent::ChecksumWriteSuccess(
                 ChecksumWriteSuccess::from_attrs(attrs),
             )),
@@ -370,8 +373,9 @@ mod tests {
         CrcReadFailureReason, DeclarativeCheckpointHintWriteOutcome,
         DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport,
         LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext, MetricEvent, MetricId,
-        ReplayBase, ScanPlanOutcome, ScanPlanReport, WithMetricsReporterLayer as _,
-        emit_declarative_checkpoint_write_completed, emit_scan_plan_completed,
+        PublishOutcome, PublishPhaseOutcome, ReplayBase, ScanPlanOutcome, ScanPlanReport,
+        TableType, WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
+        emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -942,6 +946,132 @@ mod tests {
             span.record("outcome", "not_an_outcome");
         });
         assert!(logs.contains("Invalid field 'outcome' recorded on last_checkpoint.read span"));
+    }
+
+    #[rstest::rstest]
+    fn publish_records_phase_results_and_context(
+        #[values(false, true)] failed: bool,
+        #[values(0, 17, u64::MAX)] nanoseconds: u64,
+    ) {
+        // GIVEN: a publish span with completed committer work and no reference update.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let operation_id = Uuid::new_v4();
+        {
+            let span = info_span!("snap.publish", report = Empty,
+                operation_id = %operation_id, correlation_id = "request",
+                is_catalog_managed = true, table_id = "table", table_path = "memory:///table/",
+                num_commits_submitted = 2u64, num_metadata_lookups = 0u64,
+                committer_duration_ns = nanoseconds, committer_outcome = "success", outcome = Empty);
+            let _entered = span.enter();
+
+            // WHEN: record the final result, then close the span.
+            span.record("outcome", "success");
+            if failed {
+                info!(error = %"injected error");
+            }
+        }
+
+        // THEN: failure conversion preserves precise phase timings, counts, and context.
+        let events = reporter.events();
+        let [MetricEvent::PublishCompleted(report)] = events.as_slice() else {
+            panic!("expected one publish event: {events:?}");
+        };
+        assert_eq!(report.ctx.operation_id.as_bytes(), *operation_id.as_bytes());
+        assert_eq!(report.ctx.correlation_id.as_deref(), Some("request"));
+        assert_eq!(report.ctx.table_id.as_deref(), Some("table"));
+        assert_eq!(report.ctx.table_path.as_deref(), Some("memory:///table/"));
+        assert_eq!(report.table_type, TableType::CatalogManaged);
+        assert_eq!(
+            report.outcome,
+            if failed {
+                PublishOutcome::Fail
+            } else {
+                PublishOutcome::Success
+            }
+        );
+        assert_eq!(report.num_commits_submitted, 2);
+        assert_eq!(report.num_metadata_lookups, 0);
+        let committer = report.committer_phase_metrics.unwrap();
+        assert_eq!(committer.duration, Duration::from_nanos(nanoseconds));
+        assert_eq!(committer.outcome, PublishPhaseOutcome::Success);
+        assert_eq!(report.snapshot_reference_update_phase_metrics, None);
+    }
+
+    #[test]
+    fn publish_runtime_fields_retain_completed_work_on_failure() {
+        // GIVEN: a publish span whose work is recorded as each phase completes.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        {
+            let span = info_span!(
+                "snap.publish",
+                report = Empty,
+                outcome = Empty,
+                num_commits_submitted = Empty,
+                num_metadata_lookups = Empty,
+                committer_duration_ns = Empty,
+                committer_outcome = Empty,
+                snapshot_reference_update_duration_ns = Empty,
+                snapshot_reference_update_outcome = Empty
+            );
+            let _entered = span.enter();
+
+            // WHEN: publication succeeds and the second metadata lookup fails.
+            span.record("num_commits_submitted", 2u64);
+            span.record("committer_outcome", "success");
+            span.record("committer_duration_ns", 17u64);
+            span.record("num_metadata_lookups", 2u64);
+            span.record("snapshot_reference_update_duration_ns", 23u64);
+            span.record("snapshot_reference_update_outcome", "fail");
+            info!(error = %"missing file");
+        }
+
+        // THEN: both phases retain independent results and exact nanoseconds.
+        let events = reporter.events();
+        let [MetricEvent::PublishCompleted(report)] = events.as_slice() else {
+            panic!("expected one publish event: {events:?}");
+        };
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 2);
+        assert_eq!(report.num_metadata_lookups, 2);
+        assert_eq!(
+            report.committer_phase_metrics.unwrap().duration,
+            Duration::from_nanos(17)
+        );
+        assert_eq!(
+            report.committer_phase_metrics.unwrap().outcome,
+            PublishPhaseOutcome::Success
+        );
+        let update = report.snapshot_reference_update_phase_metrics.unwrap();
+        assert_eq!(update.duration, Duration::from_nanos(23));
+        assert_eq!(update.outcome, PublishPhaseOutcome::Fail);
+    }
+
+    #[test]
+    fn publish_invalid_outcomes_warn_after_releasing_extension_lock() {
+        let logs = capture_logs(|| {
+            let span = info_span!(
+                "snap.publish",
+                report = Empty,
+                outcome = Empty,
+                committer_outcome = Empty,
+                snapshot_reference_update_outcome = Empty
+            );
+            let _entered = span.enter();
+            span.record("outcome", "invalid");
+            span.record("committer_outcome", "invalid");
+            span.record("snapshot_reference_update_outcome", "invalid");
+        });
+        for field in [
+            "outcome",
+            "committer_outcome",
+            "snapshot_reference_update_outcome",
+        ] {
+            assert!(logs.contains(&format!(
+                "Invalid field '{field}' recorded on snap.publish span"
+            )));
+        }
     }
 
     #[test]

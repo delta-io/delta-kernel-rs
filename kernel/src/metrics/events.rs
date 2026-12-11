@@ -26,6 +26,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::Snapshot;
 use crate::log_segment::LogSegment;
 
 // ====================================================================
@@ -118,6 +120,20 @@ impl MetricContext {
         }
     }
 
+    /// Asserts that the context contains the snapshot's table metadata ID and root URL.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[track_caller]
+    pub fn assert_table_identity(&self, snapshot: &Snapshot) {
+        assert_eq!(
+            self.table_id.as_deref(),
+            Some(snapshot.table_configuration().metadata().id())
+        );
+        assert_eq!(
+            self.table_path.as_deref(),
+            Some(snapshot.table_root().as_str())
+        );
+    }
+
     pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
             correlation_id: correlation_id_from_attrs(attrs),
@@ -163,6 +179,7 @@ pub enum MetricEvent {
     StorageCopyCompleted(StorageCopyCompleted),
     /// A declarative checkpoint attempt completed, including partial state on failure.
     DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
+    PublishCompleted(PublishCompleted),
 }
 
 impl MetricEvent {
@@ -194,6 +211,7 @@ impl MetricEvent {
             Self::StorageListCompleted(event) => &event.ctx,
             Self::StorageReadCompleted(event) => &event.ctx,
             Self::StorageCopyCompleted(event) => &event.ctx,
+            Self::PublishCompleted(event) => &event.ctx,
             Self::DomainMetadataLoadFailure { ctx } | Self::SetTransactionLoadFailure { ctx } => {
                 ctx
             }
@@ -211,6 +229,7 @@ impl MetricEvent {
             Self::SetTransactionLoadSuccess(e) => e.set_duration(d),
             Self::CrcReadSuccess(e) => e.set_duration(d),
             Self::LastCheckpointReadCompleted(e) => e.duration = d,
+            Self::PublishCompleted(e) => e.duration = d,
             Self::CheckpointWriteSuccess(e) => e.duration = d,
             Self::CheckpointWriteFailure(e) => e.duration = d,
             Self::ChecksumWriteSuccess(e) => e.duration = d,
@@ -249,6 +268,7 @@ impl MetricEvent {
             Self::CrcReadSuccess(e) => e.record_u64(name, value),
             Self::CheckpointWriteSuccess(e) => e.record_u64(name, value),
             Self::ChecksumWriteSuccess(e) => e.record_u64(name, value),
+            Self::PublishCompleted(e) => e.record_u64(name, value),
 
             Self::LogSegmentLoadSuccess(_) => Err(LogSegmentLoadSuccess::SPAN_NAME),
             Self::ProtocolMetadataLoadSuccess(_) => Err(ProtocolMetadataLoadSuccess::SPAN_NAME),
@@ -290,6 +310,7 @@ impl MetricEvent {
             Self::ProtocolMetadataLoadSuccess(_) => Err(ProtocolMetadataLoadSuccess::SPAN_NAME),
             Self::SnapshotBuildSuccess(_) => Err(SnapshotBuildSuccess::SPAN_NAME),
             Self::CrcReadSuccess(_) => Err(CrcReadSuccess::SPAN_NAME),
+            Self::PublishCompleted(_) => Err(PublishCompleted::SPAN_NAME),
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
             Self::CheckpointWriteSuccess(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteSuccess(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
@@ -327,6 +348,9 @@ impl MetricEvent {
             event.checkpoint_hint_outcome =
                 value.parse().map_err(|_| SnapshotBuildSuccess::SPAN_NAME)?;
             return Ok(());
+        }
+        if let Self::PublishCompleted(e) = self {
+            return e.record_str(name, value);
         }
         if name == "failure_reason" {
             let crc_ids = match self {
@@ -411,6 +435,10 @@ impl MetricEvent {
                 }
                 Self::LastCheckpointReadCompleted(e)
             }
+            Self::PublishCompleted(mut e) => {
+                e.outcome = PublishOutcome::Fail;
+                Self::PublishCompleted(e)
+            }
             Self::CheckpointWriteSuccess(e) => {
                 Self::CheckpointWriteFailure(CheckpointWriteFailure {
                     ctx: e.ctx,
@@ -486,6 +514,7 @@ impl fmt::Display for MetricEvent {
             Self::StorageListCompleted(e) => e.fmt(f),
             Self::StorageReadCompleted(e) => e.fmt(f),
             Self::StorageCopyCompleted(e) => e.fmt(f),
+            Self::PublishCompleted(e) => e.fmt(f),
         }
     }
 }
@@ -1721,6 +1750,195 @@ impl fmt::Display for CrcReadFailure {
             f,
             "CrcReadFailure(operation_id={operation_id}, correlation_id={correlation_id:?}, \
              reason={reason})"
+        )
+    }
+}
+
+// ====================================================================
+// Publish
+// ====================================================================
+
+/// Final result of one [`crate::Snapshot::publish`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum PublishOutcome {
+    /// Publication or the returned snapshot's commit-reference update succeeded.
+    Success,
+    /// The original snapshot was returned without submitting commits or changing references.
+    NoOp,
+    /// The API returned an error. Publication may have partially or fully succeeded.
+    Fail,
+}
+
+/// Result of an entered phase of [`crate::Snapshot::publish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum PublishPhaseOutcome {
+    /// The phase returned successfully, even if a later phase failed.
+    Success,
+    /// The phase returned an error.
+    Fail,
+}
+
+/// Elapsed time and result of one entered publish phase, retained if a later phase fails.
+///
+/// The committer phase publishes catalog commits to the Delta log. The reference-update phase
+/// replaces staged commit paths with published paths in the returned snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishPhaseMetrics {
+    /// Wall-clock time spent in this phase, including engine work and waits.
+    pub duration: Duration,
+    /// Result of this phase independently of the final API outcome.
+    pub outcome: PublishPhaseOutcome,
+}
+
+/// One [`crate::Snapshot::publish`] call completed, including errors and no-ops.
+///
+/// Counts retain attempted work on failure and exclude storage requests internal to the committer.
+/// Skipped phases are absent; an entered phase can have zero duration. Phase durations need not
+/// sum to the total because validation and preparation are included only in the total.
+#[derive(Debug, Clone)]
+pub struct PublishCompleted {
+    /// Each call gets a fresh operation ID. `ctx.correlation_id` is unset because
+    /// [`Snapshot::publish`](crate::Snapshot::publish) takes no caller request ID.
+    pub ctx: MetricContext,
+    /// Table type from the input snapshot's configuration.
+    pub table_type: TableType,
+    /// Final API result, independent of completed phase results.
+    pub outcome: PublishOutcome,
+    /// Wall-clock time from first entry into the publish span until the span closes.
+    pub duration: Duration,
+    /// Time inside `Committer::publish`, including retries internal to the committer.
+    pub committer_phase_metrics: Option<PublishPhaseMetrics>,
+    /// Time replacing staged commit references and constructing the returned snapshot.
+    /// An entered phase that finds nothing to change still reports success.
+    pub snapshot_reference_update_phase_metrics: Option<PublishPhaseMetrics>,
+    /// Commits passed to `Committer::publish`, or zero when it was skipped. Includes
+    /// resubmissions; this is not the number of files newly copied or successfully published.
+    pub num_commits_submitted: u64,
+    /// Number of [`StorageHandler::head`](crate::StorageHandler::head) calls made while replacing
+    /// staged commit references, including calls that fail.
+    pub num_metadata_lookups: u64,
+}
+
+impl PublishCompleted {
+    pub(crate) const SPAN_NAME: &'static str = "snap.publish";
+
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        let mut event = Self {
+            ctx: MetricContext::from_attrs(attrs),
+            table_type: TableType::from_catalog_managed(read_is_catalog_managed(attrs)),
+            outcome: PublishOutcome::Fail,
+            duration: Duration::ZERO,
+            committer_phase_metrics: None,
+            snapshot_reference_update_phase_metrics: None,
+            num_commits_submitted: 0,
+            num_metadata_lookups: 0,
+        };
+        attrs.record(&mut event);
+        event
+    }
+
+    fn record_u64(&mut self, name: &str, value: u64) -> Result<(), &'static str> {
+        let phase = match name {
+            "num_commits_submitted" => {
+                self.num_commits_submitted = value;
+                return Ok(());
+            }
+            "num_metadata_lookups" => {
+                self.num_metadata_lookups = value;
+                return Ok(());
+            }
+            "committer_duration_ns" => &mut self.committer_phase_metrics,
+            "snapshot_reference_update_duration_ns" => {
+                &mut self.snapshot_reference_update_phase_metrics
+            }
+            _ => return Err(Self::SPAN_NAME),
+        };
+        phase
+            .get_or_insert(PublishPhaseMetrics {
+                duration: Duration::ZERO,
+                outcome: PublishPhaseOutcome::Fail,
+            })
+            .duration = Duration::from_nanos(value);
+        Ok(())
+    }
+
+    fn record_str(&mut self, name: &str, value: &str) -> Result<(), &'static str> {
+        let phase = match name {
+            "outcome" => {
+                let outcome = value.parse();
+                self.outcome = outcome.unwrap_or(PublishOutcome::Fail);
+                return outcome.map(|_| ()).map_err(|_| Self::SPAN_NAME);
+            }
+            "table_id" => {
+                self.ctx.table_id = Some(value.into());
+                return Ok(());
+            }
+            "table_path" => {
+                self.ctx.table_path = Some(value.into());
+                return Ok(());
+            }
+            "correlation_id" => {
+                self.ctx.correlation_id = (!value.is_empty()).then(|| value.into());
+                return Ok(());
+            }
+            "committer_outcome" => &mut self.committer_phase_metrics,
+            "snapshot_reference_update_outcome" => {
+                &mut self.snapshot_reference_update_phase_metrics
+            }
+            _ => return Err(Self::SPAN_NAME),
+        };
+        let outcome = value.parse();
+        phase
+            .get_or_insert(PublishPhaseMetrics {
+                duration: Duration::ZERO,
+                outcome: PublishPhaseOutcome::Fail,
+            })
+            .outcome = outcome.unwrap_or(PublishPhaseOutcome::Fail);
+        outcome.map(|_| ()).map_err(|_| Self::SPAN_NAME)
+    }
+}
+
+impl Visit for PublishCompleted {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if self.record_u64(field.name(), value).is_err() {
+            warn!(
+                "Invalid field '{}' on {} span",
+                field.name(),
+                Self::SPAN_NAME
+            );
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if self.record_str(field.name(), value).is_err() {
+            warn!(
+                "Invalid field '{}' on {} span",
+                field.name(),
+                Self::SPAN_NAME
+            );
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+}
+
+impl fmt::Display for PublishCompleted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PublishCompleted(ctx={:?}, table_type={}, outcome={}, duration={:?}, \
+            committer_phase_metrics={:?}, snapshot_reference_update_phase_metrics={:?}, \
+            num_commits_submitted={}, num_metadata_lookups={})",
+            self.ctx,
+            self.table_type,
+            self.outcome,
+            self.duration,
+            self.committer_phase_metrics,
+            self.snapshot_reference_update_phase_metrics,
+            self.num_commits_submitted,
+            self.num_metadata_lookups
         )
     }
 }

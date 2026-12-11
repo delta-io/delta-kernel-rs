@@ -5533,11 +5533,13 @@ async fn test_new_as_published_uses_published_file_metadata(
     let source = original.clone();
 
     // WHEN: replace staged references through the published version.
+    let mut num_metadata_lookups = 0;
     let updated = original
-        .new_as_published(&engine, published_through)
+        .new_as_published(&engine, published_through, &mut num_metadata_lookups)
         .unwrap();
 
     // THEN: use destination metadata only for eligible references.
+    assert_eq!(num_metadata_lookups, paths.len() as u64);
     assert_eq!(updated.is_some(), expect_updated);
     let published = updated.as_ref().unwrap_or(&original);
 
@@ -5588,7 +5590,7 @@ async fn test_new_as_published_uses_published_file_metadata(
     let counting = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     assert!(
         published
-            .new_as_published(&counting, published_through)
+            .new_as_published(&counting, published_through, &mut 0)
             .unwrap()
             .is_none()
     );
@@ -5635,7 +5637,7 @@ async fn test_new_as_published_with_checkpoint_at_snapshot_version(
         CountingEngine::new_no_io(engine)
     };
     let updated = original
-        .new_as_published(&engine, published_through)
+        .new_as_published(&engine, published_through, &mut 0)
         .unwrap();
 
     assert_eq!(updated.is_some(), expected_updated);
@@ -5698,8 +5700,13 @@ async fn test_new_as_published_missing_destination_preserves_original(
     .await;
 
     let engine = CountingEngine::new_only_storage_io(engine);
-    let result = original.new_as_published(&engine, Some(2));
+    let mut num_metadata_lookups = 0;
+    let result = original.new_as_published(&engine, Some(2), &mut num_metadata_lookups);
     assert!(matches!(result, Err(KernelError::FileNotFound(_))));
+    assert_eq!(
+        num_metadata_lookups,
+        if present_version == 1 { 2 } else { 1 }
+    );
     assert_eq!(original, source);
 }
 
@@ -5721,7 +5728,7 @@ async fn test_new_as_published_rejects_invalid_published_version(
 
     // WHEN: publication would exceed version 2 or forget that version 1 is already published.
     let counting = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
-    let result = original.new_as_published(&counting, published_through);
+    let result = original.new_as_published(&counting, published_through, &mut 0);
 
     // THEN: reject the invalid published version.
     assert!(matches!(result, Err(KernelError::InvalidLogSegment(_))));
@@ -5763,7 +5770,7 @@ async fn test_new_as_published_preserves_checkpoints_and_log_compactions() {
     .await;
     let engine = CountingEngine::new_only_storage_io(engine);
     let published = original
-        .new_as_published(&engine, Some(3))
+        .new_as_published(&engine, Some(3), &mut 0)
         .unwrap()
         .unwrap();
 

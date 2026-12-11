@@ -947,6 +947,7 @@ impl LogSegment {
     ///
     /// The caller establishes which commits have been published. This method reads each replacement
     /// file's metadata with HEAD because publication can change its modification time.
+    /// `num_metadata_lookups` accumulates HEAD attempts, including an attempt returning an error.
     /// `max_published_version` cannot exceed `self.end_version` or be less than
     /// `self.listed.max_published_version`.
     ///
@@ -960,6 +961,7 @@ impl LogSegment {
         &self,
         engine: &dyn Engine,
         max_published_version: Option<Version>,
+        num_metadata_lookups: &mut u64,
     ) -> KernelResult<Option<Self>> {
         require!(
             max_published_version <= Some(self.end_version),
@@ -991,13 +993,14 @@ impl LogSegment {
             return Ok(None);
         }
 
-        let replace_staged = |file: &mut ParsedLogPath| -> KernelResult<()> {
+        let mut replace_staged = |file: &mut ParsedLogPath| -> KernelResult<()> {
             if needs_published_path(file) {
                 let location = self
                     .log_root
                     .join(&published_commit_file_name(file.version))?;
                 // We expect publication to need one file, so prefer HEAD for the common case.
                 // Use publication counts and timings (#3929) to evaluate HEAD versus LIST.
+                *num_metadata_lookups += 1;
                 let metadata = engine.storage_handler().head(&location)?;
                 *file = ParsedLogPath::new(metadata)
                     .ok_or_else(|| KernelError::invalid_log_path(location))?;
