@@ -22,7 +22,7 @@ use crate::table_properties::{
 };
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::schema_evolution::{
-    SchemaOperation, evolve_table_config, evolve_table_config_to_schema,
+    SchemaOperation, evolve_table_config, evolve_to_target_schema,
 };
 use crate::transaction::{
     ExecutionMode, Imperative, Transaction, UpdateTable, UpdateTableOperation,
@@ -159,8 +159,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
-    /// Adds, drops, and renames are rejected. A field that stays must have the same metadata as in the
-    /// current schema, for example the same comment, default value, and `delta.typeChanges`.
+    /// Adds, drops, and renames are rejected. A field that stays must have the same metadata as in
+    /// the current schema, for example the same comment, default value, and `delta.typeChanges`.
     ///
     /// Tables that reject schema changes, such as tables with `icebergCompatV2`, enabled column
     /// defaults, or generated columns, also reject `with_schema`, even with the current schema.
@@ -523,7 +523,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
     let effective_table_config = match target_schema {
         Some(schema) => {
             validate_schema_change_supported(&effective_table_config)?;
-            let evolved = evolve_table_config_to_schema(&effective_table_config, &schema)?;
+            let evolved = evolve_to_target_schema(&effective_table_config, &schema)?;
             has_target_schema_changes =
                 is_alter || has_schema_changes_since(&evolved, read_snapshot.table_configuration());
             evolved
