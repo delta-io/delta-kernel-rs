@@ -38,6 +38,7 @@ pub enum Operator {
     // TODO(#3517): Unify JSON and Parquet scan/write nodes.
     ScanParquet(ScanParquet),
     ScanJson(ScanJson),
+    ListFiles(ListFiles),
     Values(Values),
     /// Reads all rows of a relation previously retained by the engine. The [`RelationRef`]'s
     /// schema is this node's output schema.
@@ -67,6 +68,39 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "size": LONG,
     not_null "last_modified": LONG,
 };
+
+/// Output schema of [`ListFiles`]: absolute `absolute_path`, table-relative `relative_path`, size
+/// in bytes, `is_dir`, and `last_modified` in milliseconds since the Unix epoch.
+///
+/// `relative_path` uses Kernel's URI-encoded path form, including percent-encoded non-ASCII bytes.
+pub static LIST_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "absolute_path": STRING,
+    not_null "relative_path": STRING,
+    not_null "size": LONG,
+    not_null "is_dir": BOOLEAN,
+    not_null "last_modified": LONG,
+};
+
+/// Recursively lists files and directory entries beneath a hierarchical table-root URL.
+///
+/// Each row has absolute and `base_url`-relative URI-encoded paths plus an `is_dir` flag. Directory
+/// paths have a trailing `/`; `last_modified` is their backend mtime, or `i64::MAX` if unavailable
+/// so Vacuum treats them conservatively. Empty directories are included when reported. Ordering is
+/// unspecified, and downstream filtering is caller-owned.
+#[derive(Debug, Clone)]
+pub struct ListFiles {
+    /// Hierarchical directory URL ending in `/`.
+    pub base_url: Url,
+    /// Declared output schema; builders use [`LIST_FILES_SCHEMA`].
+    pub schema: SchemaRef,
+}
+
+impl ListFiles {
+    /// The declared schema for this operator's output.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+}
 
 /// Writes all rows from one or more input relations to a single newline-delimited JSON file at
 /// `file_path`.

@@ -93,6 +93,12 @@ impl<'a> MetadataPlanner<'a> {
         }
     }
 
+    /// Also returns winning Remove actions alongside live adds, reading checkpoint tombstones.
+    pub(crate) fn with_tombstones(mut self) -> Self {
+        self.actions.include_tombstones = true;
+        self
+    }
+
     pub(crate) fn with_checkpoint_info(
         mut self,
         checkpoint_info: impl Into<Option<Arc<CheckpointInfo>>>,

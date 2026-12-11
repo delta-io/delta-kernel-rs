@@ -28,6 +28,7 @@ use crate::checkpoint::CheckpointInfo;
 use crate::expressions::{ColumnName, Predicate, lit};
 #[cfg(test)]
 use crate::expressions::{Expression as Expr, expr};
+use crate::plans::PlanBuilder;
 use crate::plans::ir::plan::Plan;
 #[cfg(test)]
 use crate::schema::{
@@ -81,6 +82,36 @@ impl<'a> MetadataPlanner<'a> {
 }
 
 impl Scan {
+    /// Build live-add and retained-tombstone metadata for composition into another plan.
+    ///
+    /// Replay starts from the selected checkpoint, whose Remove tombstones are retained, and
+    /// continues through the commit tail. Without a checkpoint it replays all commits. A CRC is
+    /// never used as the base because it has no tombstones.
+    #[tracing::instrument(
+        name = "scan.declarative_metadata_scan_plan_builder_with_tombstones",
+        skip_all,
+        fields(enable_call_frame),
+        err
+    )]
+    pub(crate) fn declarative_metadata_scan_plan_builder_with_tombstones(
+        &self,
+        engine: &dyn crate::Engine,
+    ) -> KernelResult<Option<PlanBuilder>> {
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        self.require_no_checkpoint_action(
+            engine,
+            "declarative_metadata_scan_plan_builder_with_tombstones",
+        )?;
+
+        if self.state_info.physical_predicate == PhysicalPredicate::StaticSkipAll {
+            return Ok(None);
+        }
+
+        let mut planner = MetadataPlanner::try_from_scan(self)?.with_tombstones();
+        let base = MetadataReplayBase::try_new_checkpoint(&self.snapshot, engine)?;
+        self.build_metadata_scan_plan_builder_with(base, &mut planner)
+    }
+
     /// Build the live-add metadata plan from checkpoint and commit actions.
     ///
     /// Returns `None` for an empty result.
@@ -95,6 +126,24 @@ impl Scan {
         base: MetadataReplayBase,
         planner: &mut MetadataPlanner<'_>,
     ) -> KernelResult<Option<Plan>> {
+        let Some(builder) = self.build_metadata_scan_plan_builder_with(base, planner)? else {
+            return Ok(None);
+        };
+        builder.build_opt()
+    }
+
+    /// Builds the live-add metadata plan as a composable builder for another plan.
+    #[tracing::instrument(
+        name = "scan_plan.build_metadata_scan_plan_builder",
+        skip_all,
+        fields(enable_call_frame),
+        err
+    )]
+    pub(super) fn build_metadata_scan_plan_builder_with(
+        &self,
+        base: MetadataReplayBase,
+        planner: &mut MetadataPlanner<'_>,
+    ) -> KernelResult<Option<PlanBuilder>> {
         let state = &self.state_info;
         if state.physical_predicate == PhysicalPredicate::StaticSkipAll {
             return Ok(None);
@@ -110,10 +159,11 @@ impl Scan {
         }?;
         // Keep commit removes through replay so they cancel older adds before selecting live files.
         let commits = planner.commit_actions(base_version)?;
-        planner
-            .replay_actions(commits, checkpoint)?
-            .project_patch(|patch| patch.drop(VERSION))?
-            .build_opt()
+        Ok(Some(
+            planner
+                .replay_actions(commits, checkpoint)?
+                .project_patch(|patch| patch.drop(VERSION))?,
+        ))
     }
 
     #[cfg(test)]
