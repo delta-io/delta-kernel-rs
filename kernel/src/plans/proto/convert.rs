@@ -390,6 +390,12 @@ impl From<&Agg> for proto_plan::Agg {
                     key: Some((&operands.key).into()),
                 })
             }
+            Agg::CollectList(operands) => {
+                proto_agg::Func::CollectList(proto_plan::CollectListAgg {
+                    value: Some((&operands.value).into()),
+                    limit: operands.limit,
+                })
+            }
         };
         proto_plan::Agg { func: Some(func) }
     }
@@ -1997,6 +2003,7 @@ mod tests {
     #[case(Agg::first_non_null(column_name!("a")), "first_non_null")]
     #[case(Agg::min_non_null_by(column_name!("a"), column_name!("s"), column_name!("k")), "min_non_null_by")]
     #[case(Agg::max_non_null_by(column_name!("a"), column_name!("s"), column_name!("k")), "max_non_null_by")]
+    #[case(Agg::collect_list(column_name!("a"), 3), "collect_list")]
     fn from_agg(#[case] agg: Agg, #[case] expected: &str) {
         use proto_plan::agg::Func;
         let proto = proto_plan::Agg::from(&agg);
@@ -2012,6 +2019,11 @@ mod tests {
             }
             Func::MinNonNullBy(_) => "min_non_null_by",
             Func::MaxNonNullBy(_) => "max_non_null_by",
+            Func::CollectList(agg) => {
+                assert_eq!(agg.value.unwrap().path, ["a"]);
+                assert_eq!(agg.limit, 3);
+                "collect_list"
+            }
         };
         assert_eq!(kind, expected);
     }

@@ -13,7 +13,8 @@ use url::Url;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
 use crate::schema::{
-    DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
+    ArrayType, DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema,
+    lazy_schema_ref,
 };
 use crate::table_properties::ParquetCompressionCodec;
 pub use crate::table_properties::ParquetDataPageFormat;
@@ -952,6 +953,17 @@ pub enum Agg {
     MinNonNullBy(NonNullByOperands),
     /// Operands for [`Agg::max_non_null_by`].
     MaxNonNullBy(NonNullByOperands),
+    /// Operands for [`Agg::collect_list`].
+    CollectList(CollectListOperands),
+}
+
+/// Operands for [`Agg::collect_list`].
+#[derive(Debug, Clone)]
+pub struct CollectListOperands {
+    /// The column whose non-NULL values are collected.
+    pub value: ColumnName,
+    /// The maximum number of values kept per group.
+    pub limit: u32,
 }
 
 /// Operands for [`Agg::min_non_null_by`] and [`Agg::max_non_null_by`].
@@ -1029,6 +1041,31 @@ impl Agg {
     /// ```
     pub fn count_star() -> Self {
         Self::CountStar
+    }
+
+    /// Up to `limit` non-NULL values of `value` in each group, as an ARRAY in unspecified order.
+    /// The output is a non-nullable ARRAY of `value`'s type with non-NULL elements, with default
+    /// name matching `value`.
+    ///
+    /// - NULL values are skipped. A group without a non-NULL value yields an empty array, as does
+    ///   an ungrouped aggregate over empty input. A `limit` of 0 always yields empty arrays.
+    /// - Each array has exactly `min(n, limit)` elements, where `n` is the number of non-NULL
+    ///   values in the group. When `n > limit`, which values are kept is unspecified. Callers that
+    ///   must detect overflow collect one more value than they need: an array of `limit` elements
+    ///   may have dropped values.
+    /// - An executor may keep at most `limit` values per partial state, so memory per group is
+    ///   bounded.
+    ///
+    /// ```text
+    /// limit 2: [3, NULL, 5, 1] -> any two of 3, 5, 1, e.g. [5, 3]
+    /// limit 2: [NULL, NULL]    -> []
+    /// limit 2: []              -> []
+    /// ```
+    pub fn collect_list(value: impl Into<ColumnName>, limit: u32) -> Self {
+        Self::CollectList(CollectListOperands {
+            value: value.into(),
+            limit,
+        })
     }
 
     /// Like [`max_non_null_by`](Self::max_non_null_by), but selects the `value` from the qualifying
@@ -1144,6 +1181,11 @@ impl Agg {
                 alias.unwrap_or_else(|| "count".to_string()),
                 DataType::LONG,
             )),
+            Agg::CollectList(operands) => {
+                let element_type = input_schema.field_at(&operands.value)?.data_type().clone();
+                let array = ArrayType::new(element_type, false);
+                resolve(&operands.value, Some(array.into()), false)
+            }
             Agg::MinNonNullBy(operands) | Agg::MaxNonNullBy(operands) => {
                 let _ = input_schema.field_at(&operands.key)?;
                 let _ = input_schema.field_at(&operands.null_sentinel)?;
