@@ -130,6 +130,7 @@ and then checking what version of `object_store` it depends on.
 
 ## Documentation
 
+- [Operation support](docs/operation-support.md) for table-feature compatibility and connector duties
 - [User Guide](https://docs.delta.io/kernel/rust/) for connector workflows and cross-API concepts
 - [API Docs](https://docs.rs/delta_kernel/latest/delta_kernel/)
 
