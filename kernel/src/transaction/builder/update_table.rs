@@ -153,7 +153,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Kernel matches the fields of `schema` to the current schema by column mapping ID, so the
     /// table must use column mapping. It validates the changes and writes the new schema in the
-    /// Metadata action. Each field of the current schema must also be in `schema`.
+    /// Metadata action. A field whose ID is not in `schema` is dropped.
     ///
     /// A field must have its column mapping ID and physical name. The ID of a new field must
     /// be larger than `delta.columnMapping.maxColumnId`. The caller must make sure that no version
@@ -165,11 +165,16 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Kernel accepts these changes:
     /// - Add nullable columns.
+    /// - Drop columns, except partition columns, clustering columns, columns in
+    ///   `delta.dataSkippingStatsColumns`, and structs that contain them.
+    /// - Rename columns, except partition columns, columns in `delta.dataSkippingStatsColumns`, and
+    ///   structs that contain them.
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
-    /// Drops and renames are rejected. A field that stays must have the same metadata as in the
-    /// current schema, for example the same comment, default value, and `delta.typeChanges`.
+    /// Drops and renames fail on tables with CHECK constraints, and renames fail on columns with
+    /// collations. A field that stays must have the same metadata as in the current schema, for
+    /// example the same comment, default value, and `delta.typeChanges`.
     ///
     /// Tables that reject schema changes, such as tables with `icebergCompatV2`, enabled column
     /// defaults, or generated columns, also reject `with_schema`, even with the current schema.
@@ -535,7 +540,11 @@ fn try_new_update_table<MODE: ExecutionMode>(
     let effective_table_config = match target_schema {
         Some(schema) => {
             validate_schema_change_supported(&effective_table_config)?;
-            let evolved = evolve_to_target_schema(&effective_table_config, &schema)?;
+            let evolved = evolve_to_target_schema(
+                &effective_table_config,
+                &schema,
+                clustering_columns.as_deref(),
+            )?;
             has_target_schema_changes =
                 is_alter || has_schema_changes_since(&evolved, read_snapshot.table_configuration());
             evolved

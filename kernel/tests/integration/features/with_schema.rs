@@ -8,11 +8,14 @@ use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+use delta_kernel::expressions::ColumnName;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue, SchemaRef,
     StructField, StructType, schema_ref,
 };
 use delta_kernel::snapshot::{Snapshot, SnapshotRef};
+use delta_kernel::transaction::create_table::create_table;
+use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{Transaction, UpdateTable, UpdateTableOperation};
 use delta_kernel::{Engine, KernelError, Result};
 use rstest::rstest;
@@ -167,23 +170,29 @@ fn cm_table(
 
 #[rstest]
 #[tokio::test]
-async fn with_schema_adds_top_level_and_nested_columns(
+async fn with_schema_adds_drops_and_renames_in_one_commit(
     #[values("name", "id")] cm_mode: &str,
 ) -> Result<()> {
-    // GIVEN: a table with data
+    // GIVEN: a table with data. The data file has null values in `extra` and `s`.
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(&table_path, engine.as_ref(), cm_mode, &[])?;
     let v1 = write_ids(&v0, &engine, vec![1, 2]).await?;
     let old_max = max_column_id(&v1);
 
-    // WHEN: one commit adds a top-level column, a column inside the struct `s`, and a struct
-    // column `t` with two children
-    let target = map_field(&v1.schema(), "s", |field| {
-        let DataType::Struct(inner) = field.data_type() else {
-            panic!("s is a struct")
-        };
-        let inner = with_field_appended(inner, new_field("b", DataType::STRING, true, old_max + 2));
-        with_data_type(field, inner)
+    // WHEN: one commit renames `name` to `full_name`, drops `extra`, and adds a top-level column, a
+    // column inside the struct `s`, and a struct column `t` with two children
+    let target = map_fields(&v1.schema(), |field| match field.name().as_str() {
+        "extra" => None,
+        "name" => Some(field.with_name("full_name")),
+        "s" => {
+            let DataType::Struct(inner) = field.data_type() else {
+                panic!("s is a struct")
+            };
+            let inner =
+                with_field_appended(inner, new_field("b", DataType::STRING, true, old_max + 2));
+            Some(with_data_type(field, inner))
+        }
+        _ => Some(field.clone()),
     });
     let target = with_field_appended(
         &target,
@@ -205,11 +214,20 @@ async fn with_schema_adds_top_level_and_nested_columns(
         assert_eq!(max_column_id(snapshot), old_max + 5);
     }
 
-    // AND: the existing rows are still there, and they read null for the added column
-    let mut ids = Vec::new();
-    for batch in read_all(&fresh, &engine)? {
+    // AND: the renamed column keeps its data because its physical name does not change
+    let batches = read_all(&fresh, &engine)?;
+    let mut full_names = Vec::new();
+    for batch in &batches {
+        assert!(batch.column_by_name("extra").is_none());
         let country = batch.column_by_name("country").expect("added column");
         assert_eq!(country.null_count(), batch.num_rows());
+        let names = batch
+            .column_by_name("full_name")
+            .expect("renamed column")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("string column");
+        full_names.extend(names.iter().map(|n| n.unwrap().to_string()));
         let id = batch.column_by_name("id").expect("id column");
         let id = id
             .as_any()
@@ -224,10 +242,9 @@ async fn with_schema_adds_top_level_and_nested_columns(
         assert_eq!(b.null_count(), batch.num_rows());
         let t = batch.column_by_name("t").expect("added struct");
         assert_eq!(t.null_count(), batch.num_rows());
-        ids.extend(id.iter().map(|id| id.unwrap()));
     }
-    ids.sort();
-    assert_eq!(ids, [1, 2]);
+    full_names.sort();
+    assert_eq!(full_names, ["name-1", "name-2"]);
     Ok(())
 }
 
@@ -695,6 +712,109 @@ async fn with_schema_rejects_invalid_target(
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
     let target = make_target(&v0.schema(), max_column_id(&v0));
+    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
+    Ok(())
+}
+
+#[rstest]
+#[case::drop_partition_column(
+    DataLayout::partitioned(["name"]),
+    None,
+    "Cannot drop partition column"
+)]
+#[case::rename_partition_column(
+    DataLayout::partitioned(["name"]),
+    Some("renamed"),
+    "Cannot rename partition column"
+)]
+#[case::drop_clustering_column(DataLayout::clustered(["name"]), None, "clustering column")]
+#[case::drop_struct_with_clustering_column(
+    DataLayout::Clustered { columns: vec![ColumnName::new(["s", "a"])] },
+    None,
+    "clustering column"
+)]
+#[tokio::test]
+async fn with_schema_rejects_dropping_or_renaming_a_layout_column(
+    #[case] layout: DataLayout,
+    #[case] rename_to: Option<&str>,
+    #[case] error_contains: &str,
+) -> Result<()> {
+    // GIVEN: a table partitioned or clustered by `name` or by `s.a`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    create_table(&table_path, base_schema(), "Test/1.0", true)
+        .with_data_layout(layout.clone())
+        .with_table_properties([("delta.columnMapping.mode", "name")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+    let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    // WHEN: the target schema drops or renames the top-level column of the layout column
+    let (DataLayout::Clustered { columns } | DataLayout::Partitioned { columns }) = &layout else {
+        panic!("unexpected layout")
+    };
+    let top_level = columns[0].path()[0].clone();
+    let target = map_fields(&v0.schema(), |field| {
+        if *field.name() != top_level {
+            return Some(field.clone());
+        }
+        rename_to.map(|name| field.with_name(name))
+    });
+
+    // THEN: the change is rejected
+    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_renames_a_clustering_column() -> Result<()> {
+    // GIVEN: a table clustered by `name`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    create_table(&table_path, base_schema(), "Test/1.0", true)
+        .with_data_layout(DataLayout::clustered(["name"]))
+        .with_table_properties([("delta.columnMapping.mode", "name")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+    let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    // WHEN: `name` is renamed
+    let target = map_field(&v0.schema(), "name", |field| field.with_name("full_name"));
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: the rename commits without a new clustering domain. The clustering columns use
+    // physical names, so they do not change.
+    assert!(v1.schema().contains("full_name"));
+    assert!(read_actions_from_commit(v1.table_root(), 1, "domainMetadata")?.is_empty());
+    Ok(())
+}
+
+#[rstest]
+#[case::drop(None, "Cannot drop column")]
+#[case::rename(Some("renamed"), "Cannot rename column")]
+#[tokio::test]
+async fn with_schema_rejects_dropping_or_renaming_a_stats_column(
+    #[case] rename_to: Option<&str>,
+    #[case] error_contains: &str,
+) -> Result<()> {
+    // GIVEN: a table whose `delta.dataSkippingStatsColumns` names `extra`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(
+        &table_path,
+        engine.as_ref(),
+        "name",
+        &[("delta.dataSkippingStatsColumns", "extra")],
+    )?;
+
+    // WHEN: the target schema drops or renames `extra`
+    let target = map_fields(&v0.schema(), |field| {
+        if field.name() != "extra" {
+            return Some(field.clone());
+        }
+        rename_to.map(|name| field.with_name(name))
+    });
+
+    // THEN: the change is rejected
     assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
     Ok(())
 }
