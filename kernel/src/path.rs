@@ -16,6 +16,7 @@ use crate::actions::visitors::LastManifestCommitVisitor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{COMMIT_INFO_NAME, LAST_MANIFEST_COMMIT_FIELD, LastManifestCommit};
 use crate::engine_data::RowVisitor;
+use crate::file_namer::FileNamer;
 use crate::schema::SchemaRef;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::lazy_schema_ref;
@@ -534,13 +535,12 @@ pub(crate) fn published_commit_file_name(version: Version) -> String {
     format!("{version:020}.json")
 }
 
-/// A checkpoint sidecar is a uniquely-named parquet file: `{unique}.parquet` where `unique` is
-/// some unique string such as a UUID. We use `<version>.checkpoint.<uuid>.parquet` here.
+/// Returns a `<version:020>.checkpoint.<uuid>.parquet` basename and its sidecar URL.
 ///
 /// Sidecar paths should be URI-encoded. All characters in the filename here are Unreserved
 /// Characters, so we can just retain them. Ref: <https://www.ietf.org/rfc/rfc2396.txt>
 pub(crate) fn new_sidecar(table_root: &Url, version: Version) -> KernelResult<(String, Url)> {
-    let filename = format!("{version:020}.checkpoint.{}.parquet", Uuid::new_v4());
+    let filename = FileNamer::for_sidecar(version).next_path()?;
     let url = table_root
         .join(DELTA_LOG_DIR_WITH_SLASH)?
         .join(SIDECAR_DIR_WITH_SLASH)?
@@ -1109,8 +1109,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Verifies `new_sidecar` builds a `<version:020>.checkpoint.<uuid>.parquet` filename
-    /// under `<table_root>/_delta_log/_sidecars/`.
     #[rstest::rstest]
     #[case::version_zero(0)]
     #[case::small_version(7)]
@@ -1118,21 +1116,13 @@ pub(crate) mod tests {
     fn test_new_sidecar_path(#[case] version: Version) {
         let table_root = Url::parse("memory:///table/").unwrap();
         let (filename, url) = new_sidecar(&table_root, version).unwrap();
-
-        // Filename: `<version:020>.checkpoint.<uuid>.parquet`
         let prefix = format!("{version:020}.checkpoint.");
-        assert!(
-            filename.starts_with(&prefix) && filename.ends_with(".parquet"),
-            "unexpected filename: {filename}"
-        );
-        // The middle segment must be a valid UUID.
-        let uuid_part = filename
+        let id = filename
             .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".parquet"))
+            .unwrap()
+            .strip_suffix(".parquet")
             .unwrap();
-        Uuid::parse_str(uuid_part).expect("middle segment must be a valid UUID");
-
-        // URL: `<table_root>/_delta_log/_sidecars/<filename>`
+        assert_eq!(Uuid::parse_str(id).unwrap().get_version_num(), 4);
         let expected = table_root
             .join("_delta_log/_sidecars/")
             .unwrap()

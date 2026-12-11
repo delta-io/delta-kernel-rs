@@ -104,6 +104,7 @@ pub(crate) mod crc;
 pub mod engine_data;
 pub mod error;
 pub mod expressions;
+pub mod file_namer;
 mod file_uri;
 pub mod incremental_scan;
 mod log_compaction;

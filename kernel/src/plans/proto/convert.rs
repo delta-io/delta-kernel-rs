@@ -1,5 +1,6 @@
 //! Conversions from the kernel plan IR into the prost-generated proto wire types.
 
+use super::plan::file_namer::Strategy as FileNamerStrategy;
 use super::plan::join_key_type::Kind as JoinKeyTypeKind;
 use super::plan::{JoinKeyPrimitiveType as JoinKeyPrimitive, agg as proto_agg};
 #[cfg(feature = "geo-type-in-dev")]
@@ -19,6 +20,7 @@ use crate::expressions::{
     ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression, UnaryExpressionOp,
     UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
+use crate::file_namer::FileNamer;
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, InnerJoin, JoinKey, JoinKeyField, JoinKeyType,
     Operator, ParquetDataPageFormat, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
@@ -120,6 +122,36 @@ impl From<&FileMeta> for proto_plan::FileMeta {
             location: meta.location.to_string(),
             size: meta.size,
             last_modified: meta.last_modified,
+        }
+    }
+}
+
+impl From<&FileNamer> for proto_plan::FileNamer {
+    fn from(namer: &FileNamer) -> Self {
+        let strategy = match namer {
+            FileNamer::UuidParquet { prefix } => {
+                FileNamerStrategy::UuidParquet(proto_plan::file_namer::UuidParquet {
+                    prefix: prefix.clone(),
+                })
+            }
+        };
+        Self {
+            strategy: Some(strategy),
+        }
+    }
+}
+
+impl TryFrom<proto_plan::FileNamer> for FileNamer {
+    type Error = KernelError;
+
+    fn try_from(namer: proto_plan::FileNamer) -> KernelResult<Self> {
+        match namer
+            .strategy
+            .ok_or_else(|| KernelError::generic("FileNamer proto missing strategy"))?
+        {
+            FileNamerStrategy::UuidParquet(namer) => Ok(Self::UuidParquet {
+                prefix: namer.prefix,
+            }),
         }
     }
 }
@@ -1235,6 +1267,7 @@ mod tests {
         StructData, UnaryExpressionOp, UnaryPredicateOp, VariadicExpressionOp, col, column_name,
         expr, lit,
     };
+    use crate::file_namer::FileNamer;
     use crate::kernel_predicates::{
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
         IndirectDataSkippingPredicateEvaluator,
@@ -1356,6 +1389,20 @@ mod tests {
         proto_expr::Scalar::from(&scalar)
             .value
             .expect("scalar value present")
+    }
+
+    #[rstest]
+    #[case::no_prefix(None, b"\x0a\x00")]
+    #[case::empty_prefix(Some(""), b"\x0a\x02\x0a\x00")]
+    #[case::prefix(Some("part-"), b"\x0a\x07\x0a\x05part-")]
+    fn file_namer_proto_roundtrip(#[case] prefix: Option<&str>, #[case] bytes: &[u8]) {
+        let namer = FileNamer::UuidParquet {
+            prefix: prefix.map(str::to_owned),
+        };
+        let proto = proto_plan::FileNamer::from(&namer);
+        assert_eq!(prost::Message::encode_to_vec(&proto), bytes);
+        let decoded: proto_plan::FileNamer = prost::Message::decode(bytes).unwrap();
+        assert_eq!(FileNamer::try_from(decoded).unwrap(), namer);
     }
 
     // === Operation / IoOperation ===
