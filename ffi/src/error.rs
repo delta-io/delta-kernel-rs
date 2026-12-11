@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use delta_kernel::snapshot::SnapshotHintError;
 use delta_kernel::{Error, KernelError, KernelResult};
@@ -255,6 +256,53 @@ impl<T: ExternEngine + ?Sized> AllocateError for &T {
     }
 }
 
+pub(crate) trait ErrorAllocatorSource {
+    /// Resolves the allocator for an error after the operation body has finished.
+    ///
+    /// # Safety
+    ///
+    /// A raw table pointer must be valid for a read at this point. Every source must supply an
+    /// allocator that satisfies the callback and context requirements of [`ErrorAllocators`].
+    unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T;
+}
+
+impl ErrorAllocatorSource for *const ErrorAllocators {
+    unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T {
+        let table = unsafe { self.read() };
+        allocate(&table)
+    }
+}
+
+impl ErrorAllocatorSource for ErrorAllocators {
+    unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T {
+        allocate(self)
+    }
+}
+
+impl ErrorAllocatorSource for &ErrorAllocators {
+    unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T {
+        allocate(*self)
+    }
+}
+
+impl ErrorAllocatorSource for dyn AllocateError + '_ {
+    unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T {
+        allocate(self)
+    }
+}
+
+impl<E: ExternEngine + ?Sized> ErrorAllocatorSource for &E {
+    unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T {
+        allocate(self.error_allocator())
+    }
+}
+
+impl<E: ExternEngine + ?Sized> ErrorAllocatorSource for Arc<E> {
+    unsafe fn with_allocator<T>(&self, allocate: impl FnOnce(&dyn AllocateError) -> T) -> T {
+        allocate(self.error_allocator())
+    }
+}
+
 /// Converts [`KernelResult`] or [`delta_kernel::Result`] to an FFI result.
 ///
 /// Only errors invoke the allocator.
@@ -263,24 +311,37 @@ pub(crate) trait IntoExternResult<T> {
     ///
     /// # Safety
     ///
-    /// `alloc` must satisfy [`ErrorAllocators`]'s callback and context requirements.
-    unsafe fn into_extern_result(self, alloc: &dyn AllocateError) -> ExternResult<T>;
+    /// `alloc` must satisfy [`ErrorAllocatorSource::with_allocator`]'s requirements.
+    unsafe fn into_extern_result(
+        self,
+        alloc: &(impl ErrorAllocatorSource + ?Sized),
+    ) -> ExternResult<T>;
 }
 
 impl<T> IntoExternResult<T> for KernelResult<T> {
-    unsafe fn into_extern_result(self, alloc: &dyn AllocateError) -> ExternResult<T> {
+    unsafe fn into_extern_result(
+        self,
+        alloc: &(impl ErrorAllocatorSource + ?Sized),
+    ) -> ExternResult<T> {
         match self {
             Ok(value) => ExternResult::Ok(value),
-            Err(error) => ExternResult::Err(unsafe { alloc.allocate_kernel_error(error) }),
+            Err(error) => ExternResult::Err(unsafe {
+                alloc.with_allocator(|allocator| allocator.allocate_kernel_error(error))
+            }),
         }
     }
 }
 
 impl<T> IntoExternResult<T> for delta_kernel::Result<T> {
-    unsafe fn into_extern_result(self, alloc: &dyn AllocateError) -> ExternResult<T> {
+    unsafe fn into_extern_result(
+        self,
+        alloc: &(impl ErrorAllocatorSource + ?Sized),
+    ) -> ExternResult<T> {
         match self {
             Ok(value) => ExternResult::Ok(value),
-            Err(error) => ExternResult::Err(unsafe { alloc.allocate_error(error) }),
+            Err(error) => ExternResult::Err(unsafe {
+                alloc.with_allocator(|allocator| allocator.allocate_error(error))
+            }),
         }
     }
 }

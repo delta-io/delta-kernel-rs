@@ -575,15 +575,27 @@ whether the iterator can be retried or is poisoned. No callback may unwind acros
 
 #### Panic boundaries
 
-Every top-level `extern "C"` export returning `ExternResult` must wrap its entire operation in
-`crate::panic::catch_panic`. Only error allocator acquisition and lifetime retention belong before
-the catcher. Inside the inline closure, first convert consumed handles to Rust owners with
-`into_inner()`, then perform all parsing, validation, allocation, kernel/engine calls, mutation,
-serialization, and operation-local cleanup. Keep individual unsafe operations explicit.
+Every top-level `unsafe extern "C"` export returning `ExternResult` must wrap its operation in
+`crate::panic::catch_panic`, explicitly or through `#[catch_panics(error_allocator = ...)]`.
+The attribute preserves the C signature and catches the operation body. The body returns
+`KernelResult<T>` or `delta_kernel::Result<T>`; an `Ok`-only body may need a type annotation.
+Pass an explicit expression, such as `unsafe { engine.as_ref() }` for a borrowed
+engine handle or `unsafe { builder.as_ref() }.engine.clone()` to retain a builder's engine.
+Acquisition runs once outside the catcher and retains the allocator through error conversion.
+Pass caller-owned allocator tables as raw pointers so the wrapper only reads the table on error,
+after the body and its callbacks have returned. Retain the engine when consuming its builder or
+iterator could release it. At a fallible Rust boundary, use `#[catch_panics]` without an allocator
+to preserve the Rust `Result` signature and skip C error conversion.
 
-The safe catcher returns a Rust `Result`; convert it through `IntoExternResult` in a separate
-`unsafe` block afterward. Reuse existing tracing and error allocation. Do not add boundary macros,
-panic hooks, or abort handling.
+Only error allocator acquisition and lifetime retention belong before the catcher. Inside the
+body, first convert consumed handles to Rust owners with `into_inner()`, then perform all parsing,
+validation, allocation, kernel/engine calls, mutation, serialization, and operation-local cleanup.
+Keep individual unsafe operations explicit.
+
+The attribute converts the Rust `Result` through `IntoExternResult` after the catcher returns.
+Conversion and retained allocator cleanup are not caught. The error callback returns a
+connector-owned pointer; `ExternResult::Err(NULL)` is still a failure. Reuse existing tracing and
+error allocation. Do not add panic hooks or abort handling.
 
 Catching a panic does not roll back state. Discard failed work and reconcile uncertain commit
 outcomes before retrying.

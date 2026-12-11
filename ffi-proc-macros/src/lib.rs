@@ -8,6 +8,31 @@ use syn::{
     parse_macro_input,
 };
 
+mod catch_panics;
+
+/// Converts an unwinding panic in a synchronous fallible function body into a Kernel error.
+///
+/// For Rust functions, the `Result<T, E>` signature is unchanged and `E` must implement
+/// `From<KernelError>`. Normal results are returned unchanged. The catcher wraps the body, not
+/// the parameter scope. Move owned parameters that need protected cleanup into body-local
+/// bindings.
+///
+/// For `unsafe extern "C"` functions, keep the `ExternResult<T>` signature and write the body as
+/// `KernelResult<T>` or `delta_kernel::Result<T>`. A body that only returns `Ok` may need an
+/// explicit error type. Supply `error_allocator = <expression>` to convert the caught result.
+/// The expression runs once before the catcher, and its value is kept alive through conversion.
+/// Pass caller-owned tables as raw pointers: the table is read only on error, after the body.
+/// If the body consumes a handle, retain an allocator that outlives that handle. Allocator setup,
+/// error conversion, and retained allocator cleanup are outside the catcher.
+///
+/// Intended for use inside `delta_kernel_ffi`.
+#[proc_macro_attribute]
+pub fn catch_panics(attr: TokenStream, item: TokenStream) -> TokenStream {
+    catch_panics::expand(attr.into(), item.into())
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
 struct HandleDescriptorParams {
     target: Type,
     mutable: bool,
