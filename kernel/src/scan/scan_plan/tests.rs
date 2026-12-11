@@ -1141,7 +1141,7 @@ fn declarative_metadata_skips_the_same_files_with_collation_stats_requested(
         let metadata = declarative_metadata(&scan, engine.as_ref())?;
         Ok(metadata_row_count(&metadata))
     };
-    // WHEN: the scan also requests collation bounds, which metadata plans do not use.
+    // WHEN: the scan also requests collation bounds, which metadata plans never skip files by.
     let requested = stats
         .clone()
         .with_collation_stats("test.ASCII_CI.1", [column_name!("value")]);

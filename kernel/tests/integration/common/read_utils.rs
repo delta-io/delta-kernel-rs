@@ -59,7 +59,7 @@ pub fn collect_scan_paths(
     Ok(paths)
 }
 
-/// Collects the scan metadata of `scan` through sequential or parallel scan metadata.
+/// Collects the scan metadata of `scan`, sequentially or in parallel.
 ///
 /// Parallel execution assigns one file to each worker. Neither path guarantees result order.
 pub fn collect_scan_metadata(

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use tracing::{Level, debug, enabled, trace, warn};
+use tracing::{Level, debug, enabled, trace};
 use url::Url;
 
 use crate::actions::NULL_COUNT;
@@ -258,13 +258,6 @@ fn build_data_skipping_schemas(
     let predicate_refs_physical =
         resolve_physical_columns(table_configuration, predicate_column_names_logical);
 
-    // Collation bounds are read for a predicate to skip files with, or to be returned with the
-    // struct stats. Alone they never yield a stats schema (see the `nullCount` check below).
-    let reads_collation_stats = matches!(physical_predicate, PhysicalPredicate::Some(..))
-        || stats.struct_stats != StructStats::None;
-    let collation_stats = reads_collation_stats
-        .then(|| table_configuration.physical_collation_stats(&stats.collation_stats));
-
     // A stats schema with only `numRecords` and `tightBounds` (the bookkeeping fields the stats
     // schema builder always emits) has nothing to prune by. Return `None` in that case so the
     // caller skips building a `DataSkippingFilter`. `nullCount` is the per-column stats wrapper,
@@ -274,12 +267,15 @@ fn build_data_skipping_schemas(
     let build_stats_schema = |required: Option<&[ColumnName]>,
                               requested: Option<&[ColumnName]>|
      -> KernelResult<Option<SchemaRef>> {
+        // Collation bounds alone never yield a stats schema (see the `nullCount` check below).
+        let collation_stats =
+            table_configuration.physical_collation_stats(&stats.collation_stats, true);
         let builder = table_configuration
             .stats_schema_builder()
             .with_required_physical_columns(required)
             .with_requested_physical_columns(requested)
             .with_variant_min_max(stats.variant_min_max)
-            .with_collation_stats(collation_stats.as_ref());
+            .with_collation_stats(&collation_stats);
         #[cfg(feature = "geo-type-in-dev")]
         let builder = builder.with_geometry_min_max(stats.geometry_min_max);
         let stats_schema = builder.build()?;
@@ -318,7 +314,7 @@ fn resolve_physical_columns(
     table_configuration: &TableConfiguration,
     logical: &[ColumnName],
 ) -> Vec<ColumnName> {
-    resolve_physical_columns_with_warnings(table_configuration, logical, true)
+    table_configuration.resolve_physical_columns(logical, true)
 }
 
 fn resolve_physical_columns_without_warnings(
@@ -326,28 +322,7 @@ fn resolve_physical_columns_without_warnings(
     logical: &[ColumnName],
 ) -> Vec<ColumnName> {
     // The output-schema resolver reports unresolved extra-indexed columns once.
-    resolve_physical_columns_with_warnings(table_configuration, logical, false)
-}
-
-fn resolve_physical_columns_with_warnings(
-    table_configuration: &TableConfiguration,
-    logical: &[ColumnName],
-    warn_on_error: bool,
-) -> Vec<ColumnName> {
-    let logical_schema = table_configuration.logical_schema();
-    let column_mapping_mode = table_configuration.column_mapping_mode();
-    logical
-        .iter()
-        .filter_map(|col| {
-            get_any_level_column_physical_name(&logical_schema, col, column_mapping_mode)
-                .inspect_err(|e| {
-                    if warn_on_error {
-                        warn!("Failed to resolve physical name for stats column {col}: {e}");
-                    }
-                })
-                .ok()
-        })
-        .collect()
+    table_configuration.resolve_physical_columns(logical, false)
 }
 
 /// Resolves every logical column name to its physical name.

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use delta_kernel::arrow::array::{
     Array as _, AsArray as _, BooleanArray, Int32Array, RecordBatch, StringArray, StructArray,
 };
-use delta_kernel::arrow::compute::{cast, filter_record_batch};
+use delta_kernel::arrow::compute::cast;
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::engine::arrow_expression::evaluate_expression::evaluate_expression;
@@ -435,8 +435,8 @@ async fn conservative_predicates_prune_files_without_losing_original_matches(
     Ok(())
 }
 
-/// Creates `fixture` with column mapping mode `mapping`, then checkpoints it as `checkpoint` with
-/// either struct or JSON stats.
+/// Creates `fixture` with column mapping mode `mapping` and struct or JSON checkpoint stats, then
+/// checkpoints it if `checkpoint` is set.
 async fn create_checkpointed_fixture(
     path: &str,
     engine: &DefaultEngine<impl TaskExecutor>,
@@ -491,7 +491,12 @@ async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_los
     #[case] checkpoint: Option<CheckpointSpec>,
     #[case] struct_stats: bool,
     #[case] stats_id: &'static str,
-    #[values(StatsOptions::json_only(), StatsOptions::all_struct())] stats: StatsOptions,
+    #[values(
+        StatsOptions::json_only(),
+        StatsOptions::all_struct(),
+        StatsOptions::all()
+    )]
+    stats: StatsOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: one-row files with bounds under `stats_id`, a file without collation bounds, and a
     // file whose collation bounds include a value that its binary bounds exclude.
@@ -601,12 +606,9 @@ fn collation_bounds(
             Ok(values.as_string::<i32>().clone())
         };
         let (min, max) = (bound("minValues")?, bound("maxValues")?);
-        for row in 0..min.len() {
-            let file = min
-                .is_valid(row)
-                .then(|| (min.value(row).to_string(), max.value(row).to_string()));
-            bounds.push(file);
-        }
+        let file_bounds =
+            |(min, max): (Option<&str>, Option<&str>)| Some((min?.to_string(), max?.to_string()));
+        bounds.extend(min.iter().zip(max.iter()).map(file_bounds));
     }
     bounds.sort();
     Ok(bounds)
@@ -621,9 +623,7 @@ fn scan_metadata_stats(
 ) -> Result<Vec<StructArray>, Box<dyn std::error::Error>> {
     let mut stats = Vec::new();
     for metadata in collect_scan_metadata(scan, engine, parallel)? {
-        let (data, mut selection) = metadata.scan_files.into_parts();
-        selection.resize(data.len(), true);
-        let batch = filter_record_batch(&into_record_batch(data), &BooleanArray::from(selection))?;
+        let batch = into_record_batch(metadata.scan_files.apply_selection_vector()?);
         let stats_parsed = batch
             .column_by_name("stats_parsed")
             .ok_or("no stats_parsed")?;
@@ -667,6 +667,13 @@ fn declarative_metadata_stats(scan: &Scan) -> Result<Vec<StructArray>, Box<dyn s
     })),
     true
 )]
+#[case::json_stats_v2_sidecars(
+    "id",
+    Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+        file_actions_per_sidecar_hint: Some(1),
+    })),
+    false
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
     #[case] mapping: &str,
@@ -674,8 +681,7 @@ async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
     #[case] struct_stats: bool,
     #[values(
         StatsOptions::all_struct(),
-        StatsOptions::struct_columns(vec![column_name!("id")]),
-        StatsOptions::all()
+        StatsOptions::struct_columns(vec![column_name!("id")])
     )]
     stats: StatsOptions,
     #[values(false, true)] with_predicate: bool,
@@ -709,28 +715,20 @@ async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
 
     // THEN: the output schemas name the bounds logically and physically.
     let schemas = builder.stats_output_schemas()?.ok_or("no stats output")?;
-    let bounds_of = |column: &[String]| {
-        let prefix = ["statsWithCollation", SYNTHETIC_ID, "minValues"].map(String::from);
-        ColumnName::new(prefix.into_iter().chain(column.iter().cloned()))
-    };
-    assert!(schemas.logical.field_at(&bounds_of(name.path())).is_ok());
-    let physical_name = physical_path(&snapshot, &name);
-    assert!(
-        schemas
-            .physical
-            .field_at(&bounds_of(&physical_name))
-            .is_ok()
-    );
+    let physical_name = ColumnName::new(physical_path(&snapshot, &name));
+    for bound in ["minValues", "maxValues"] {
+        let bounds = ColumnName::new(["statsWithCollation", SYNTHETIC_ID, bound]);
+        assert!(schemas.logical.contains_col(bounds.join(&name)));
+        assert!(schemas.physical.contains_col(bounds.join(&physical_name)));
+    }
 
     // THEN: every file that the scan keeps returns its bounds, or NULL if it records none.
     let bounds = |name: &str| Some((name.to_string(), name.to_string()));
-    let mut kept = vec![None, bounds("Alice"), bounds("alice")];
+    let kept = vec![None, bounds("Alice"), bounds("alice")];
     let mut all = kept.clone();
     all.extend([bounds("Bob"), bounds("Zoe")]);
     all.sort();
-    if !with_predicate {
-        kept = all.clone();
-    }
+    let kept = if with_predicate { kept } else { all.clone() };
     let scan = builder.build()?;
     let returned = scan_metadata_stats(&scan, engine.clone(), false)?;
     assert_eq!(collation_bounds(&returned)?, kept);
@@ -743,6 +741,56 @@ async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
     // THEN: a declarative metadata plan returns the bounds too, without skipping files by them.
     #[cfg(feature = "declarative-plans")]
     assert_eq!(collation_bounds(&declarative_metadata_stats(&scan)?)?, all);
+    Ok(())
+}
+
+/// A scan that returns JSON stats returns the bounds there, so its struct stats hold none.
+#[rstest]
+#[case::commits(None, SYNTHETIC_ID)]
+#[case::checkpoint(Some(CheckpointSpec::V1), SYNTHETIC_ID)]
+#[case::checkpoint_bounds_under_another_version(Some(CheckpointSpec::V1), "test.ASCII_CI.2")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_metadata_returns_no_collation_bounds_in_struct_stats_with_json_stats(
+    #[case] checkpoint: Option<CheckpointSpec>,
+    #[case] stats_id: &'static str,
+    #[values(false, true)] with_predicate: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: one-row files with bounds under `stats_id`, in commits or in a checkpoint that holds
+    // struct stats only.
+    let (_temp, path, engine) = test_table_setup_mt()?;
+    let fixture = synthetic_fixture(Some(stats_id), Operation::Equal);
+    let snapshot = create_checkpointed_fixture(
+        &path,
+        engine.as_ref(),
+        &fixture,
+        "none",
+        checkpoint.as_ref(),
+        true,
+    )
+    .await?;
+
+    // WHEN: a scan that returns JSON and struct stats requests the bounds of `name`, with or
+    // without a predicate that skips files by ordinary stats.
+    let stats = StatsOptions::all().with_collation_stats(SYNTHETIC_ID, [column_name!("name")]);
+    let mut builder = snapshot.scan_builder().with_stats(stats);
+    if with_predicate {
+        builder = builder.with_predicate(Arc::new(Filter::IdAtLeast(0).kernel_predicate()));
+    }
+
+    // THEN: neither the output schema nor any file's `stats_parsed` holds collation bounds, in
+    // scan metadata and in a declarative metadata plan.
+    let schemas = builder.stats_output_schemas()?.ok_or("no stats output")?;
+    assert!(!schemas.physical.contains_col(["statsWithCollation"]));
+    let scan = builder.build()?;
+    let no_bounds = |stats: &[StructArray]| {
+        stats
+            .iter()
+            .all(|stats| stats.column_by_name("statsWithCollation").is_none())
+    };
+    let returned = scan_metadata_stats(&scan, engine.clone(), false)?;
+    assert!(no_bounds(&returned));
+    #[cfg(feature = "declarative-plans")]
+    assert!(no_bounds(&declarative_metadata_stats(&scan)?));
     Ok(())
 }
 

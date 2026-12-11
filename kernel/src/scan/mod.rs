@@ -385,19 +385,20 @@ impl StatsOptions {
     /// `collation` is the exact `provider.name.version` identifier of the bounds, such as
     /// `icu.UNICODE_CI.75.1`. Repeated calls for one collation add to its columns.
     ///
-    /// Kernel compares strings by their UTF-8 bytes and never skips files with these bounds
-    /// itself. A connector skips files with them in either of two ways:
+    /// Kernel's own predicates compare strings by their UTF-8 bytes and never use these bounds.
+    /// A connector skips files with them:
     ///
-    /// - From scan metadata. A scan that returns struct stats also returns the bounds, in
-    ///   `stats_parsed` at `statsWithCollation.<collation>.{minValues,maxValues}.<column>`.
-    ///   [`ScanBuilder::stats_output_schemas`] includes them.
-    /// - In Kernel's own data skipping. In a scan with a predicate, an [`OpaquePredicateOp`]
-    ///   reaches the bounds in its `as_data_skipping_predicate`, through
-    ///   `get_min_stat_with_collation` and `get_max_stat_with_collation` of the
-    ///   [`DataSkippingPredicateEvaluator`]. Declarative metadata plans do not skip files this way.
+    /// - From scan metadata. A scan that returns struct stats without JSON stats, such as
+    ///   [`Self::all_struct`], also returns the bounds, in `stats_parsed` at
+    ///   `statsWithCollation.<collation>.{minValues,maxValues}.<column>`. `<collation>` is a single
+    ///   field, and `<column>` is the column's physical name. [`ScanBuilder::stats_output_schemas`]
+    ///   includes them. A scan that also returns JSON stats returns the bounds only there.
+    /// - Through an opaque predicate. In a scan with a predicate, an [`OpaquePredicateOp`] reaches
+    ///   the bounds in its `as_data_skipping_predicate`, through `get_min_stat_with_collation` and
+    ///   `get_max_stat_with_collation` of the [`DataSkippingPredicateEvaluator`]. Declarative
+    ///   metadata plans do not skip files this way.
     ///
-    /// The bounds only extend statistics that a scan already reads: a scan that reads no other
-    /// statistics reads no bounds either.
+    /// A scan that reads no other statistics reads no bounds.
     ///
     /// Only non-partition STRING columns have such bounds; any other column is ignored. Bounds
     /// that a file, or the struct statistics of a checkpoint, do not record under `collation`
@@ -672,8 +673,7 @@ impl ScanBuilder {
     /// The result reflects the current [`StatsOptions`]. It is `None` when structured statistics
     /// are disabled or no data columns are selected. Predicate-only statistics used internally
     /// for data skipping are not included. Clustering columns are included only when selected by
-    /// the table's stats configuration or passed as extra-indexed columns. Collation bounds
-    /// requested with [`StatsOptions::with_collation_stats`] are included.
+    /// the table's stats configuration or passed as extra-indexed columns.
     ///
     /// # Errors
     ///
@@ -1141,12 +1141,15 @@ pub(crate) fn build_stats_output_schemas(
                 stats.geometry_min_max,
             )?,
     };
-    let Some(schemas) = schemas else {
-        return Ok(None);
-    };
-    let schemas =
-        table_configuration.add_collation_stats_output(schemas, &stats.collation_stats)?;
-    Ok(Some(schemas))
+    // A scan that also returns JSON stats returns the bounds only there.
+    if stats.synthesize_json {
+        return Ok(schemas);
+    }
+    Ok(schemas
+        .map(|schemas| {
+            table_configuration.add_collation_stats_output(schemas, &stats.collation_stats)
+        })
+        .transpose()?)
 }
 
 impl std::fmt::Debug for Scan {

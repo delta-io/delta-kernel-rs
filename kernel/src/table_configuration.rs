@@ -176,12 +176,12 @@ impl<'a> StatsSchemaBuilder<'a> {
 
     /// Sets the columns whose min/max bounds appear in `statsWithCollation`, by collation
     /// identifier. Only non-partition STRING columns that record bounds appear, whatever the
-    /// table's stats-column properties select. `None`, the default, adds no bounds.
+    /// table's stats-column properties select. By default, no bounds appear.
     pub(crate) fn with_collation_stats(
         mut self,
-        physical_columns: Option<&'a BTreeMap<String, Vec<ColumnName>>>,
+        physical_columns: &'a BTreeMap<String, Vec<ColumnName>>,
     ) -> Self {
-        self.collation_stats = physical_columns;
+        self.collation_stats = Some(physical_columns);
         self
     }
 
@@ -265,7 +265,7 @@ fn strip_metadata(schema: SchemaRef) -> SchemaRef {
     }
 }
 
-/// Builds one side of [`StatsOutputSchemas`] for explicitly selected columns.
+/// Builds the stats schema of explicitly selected columns, named as in `data_schema`.
 ///
 /// Logical and physical output schemas both use this path so they follow the canonical stats
 /// selection rules and omit table-column metadata.
@@ -719,43 +719,56 @@ impl TableConfiguration {
         if collation_stats.is_empty() {
             return Ok(schemas);
         }
-        let logical = collation_stats_field(
+        let logical_field = collation_stats_field(
             &self.logical_schema_without_partition_columns(),
             collation_stats,
         )?;
-        let physical = collation_stats_field(
+        // The stats read schema reports the columns that cannot be resolved.
+        let physical_field = collation_stats_field(
             &self.physical_data_schema_without_partition_columns(),
-            &self.physical_collation_stats(collation_stats),
+            &self.physical_collation_stats(collation_stats, false),
         )?;
         StatsOutputSchemas::try_new(
-            Arc::new(schemas.logical.add(logical)?),
-            Arc::new(schemas.physical.add(physical)?),
+            Arc::new(schemas.logical.add(logical_field)?),
+            Arc::new(schemas.physical.add(physical_field)?),
         )
     }
 
-    /// Resolves the columns of each collation in `collation_stats` to physical names, skipping
-    /// with a warning those that cannot be resolved.
+    /// Resolves the columns of each collation in `collation_stats` to physical names, as
+    /// [`Self::resolve_physical_columns`] does.
     pub(crate) fn physical_collation_stats(
         &self,
         collation_stats: &BTreeMap<String, Vec<ColumnName>>,
+        warn_on_error: bool,
     ) -> BTreeMap<String, Vec<ColumnName>> {
-        let logical_schema = self.logical_schema();
-        let mode = self.column_mapping_mode();
-        let physical = |column: &ColumnName| {
-            get_any_level_column_physical_name(&logical_schema, column, mode)
-                .inspect_err(|e| {
-                    warn!(
-                        "Couldn't translate collation stats column '{column}' to a physical \
-                         name: {e}; skipping"
-                    );
-                })
-                .ok()
-        };
         collation_stats
             .iter()
             .map(|(collation, columns)| {
-                let columns = columns.iter().filter_map(physical).collect();
+                let columns = self.resolve_physical_columns(columns, warn_on_error);
                 (collation.clone(), columns)
+            })
+            .collect()
+    }
+
+    /// Resolves logical column names to physical names, omitting those that cannot be resolved
+    /// and warning about each if `warn_on_error`.
+    pub(crate) fn resolve_physical_columns(
+        &self,
+        logical: &[ColumnName],
+        warn_on_error: bool,
+    ) -> Vec<ColumnName> {
+        let logical_schema = self.logical_schema();
+        let column_mapping_mode = self.column_mapping_mode();
+        logical
+            .iter()
+            .filter_map(|col| {
+                get_any_level_column_physical_name(&logical_schema, col, column_mapping_mode)
+                    .inspect_err(|e| {
+                        if warn_on_error {
+                            warn!("Failed to resolve physical name for stats column {col}: {e}");
+                        }
+                    })
+                    .ok()
             })
             .collect()
     }
@@ -3670,7 +3683,7 @@ mod test {
         ]);
         let stats_schema = config
             .stats_schema_builder()
-            .with_collation_stats(Some(&requested))
+            .with_collation_stats(&requested)
             .build()
             .unwrap();
 

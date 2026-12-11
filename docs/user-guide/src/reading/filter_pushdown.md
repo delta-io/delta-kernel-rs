@@ -220,10 +220,10 @@ back to `get_min_stat` or `get_max_stat`, whose bounds follow UTF-8 byte order. 
 records no bounds under that identifier reads them as NULL, so your predicate must evaluate to
 NULL for a NULL bound. Otherwise Kernel skips that file.
 
-The same request also returns the bounds when the scan returns structured statistics, with or
-without a predicate. Each file's `stats_parsed` then holds them at
-`statsWithCollation.<identifier>.minValues` and `maxValues`, which lets you skip files yourself
-from scan metadata:
+When the scan returns structured statistics without JSON statistics, a `with_collation_stats`
+request also returns the bounds, with or without a predicate. Each file's `stats_parsed` then
+holds them at `statsWithCollation.<identifier>.minValues` and `maxValues`, which lets you skip
+files yourself from scan metadata:
 
 ```rust
 # extern crate delta_kernel;
@@ -232,6 +232,8 @@ from scan metadata:
 let stats = StatsOptions::all_struct()
     .with_collation_stats("icu.UNICODE_CI.75.1", [column_name!("name")]);
 ```
+
+With `StatsOptions::all()`, the bounds stay in the JSON statistics.
 
 [`StatsOptions::with_collation_stats`]: https://docs.rs/delta_kernel/latest/delta_kernel/scan/struct.StatsOptions.html#method.with_collation_stats
 

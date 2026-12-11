@@ -44,12 +44,14 @@ fn id_above_ten() -> Option<Predicate> {
     Some(col!("id").gt(lit(10i64)))
 }
 
-/// Asserts that `schema` holds the bounds that [`requested`] asks for, or no collation bounds.
+/// Asserts that `schema` holds the bounds that [`requested`] asks for if `expected`, and no
+/// collation bounds otherwise.
 fn assert_requested_bounds(schema: Option<&SchemaRef>, expected: bool) {
-    let Some(schema) = schema.filter(|_| expected) else {
+    if !expected {
         assert!(schema.is_none_or(|schema| schema.field(COLLATION_STATS).is_none()));
         return;
-    };
+    }
+    let schema = schema.unwrap();
     for bound in [MIN_VALUES, MAX_VALUES] {
         assert!(schema.contains_col([COLLATION_STATS, COLLATION, bound, "name"]));
         assert!(schema.contains_col([COLLATION_STATS, COLLATION, bound, "nested", "child"]));
@@ -66,7 +68,7 @@ fn requested(stats: StatsOptions) -> StatsOptions {
 }
 
 #[rstest]
-fn scan_reads_requested_bounds_for_a_predicate_and_returns_them_with_struct_stats(
+fn scan_reads_requested_bounds_for_a_predicate_and_returns_them_with_struct_stats_alone(
     #[values(
         StatsOptions::json_only(),
         StatsOptions::all_struct(),
@@ -77,16 +79,17 @@ fn scan_reads_requested_bounds_for_a_predicate_and_returns_them_with_struct_stat
     #[values(None, id_above_ten())] predicate: Option<Predicate>,
     #[values(None, Some("id"))] stats_columns: Option<&str>,
 ) {
-    // GIVEN: a scan that requests bounds outside the columns whose struct stats it returns.
     let returns_struct_stats = stats.struct_stats() != &StructStats::None;
+    let returns_json_stats = stats.synthesize_json();
     let has_predicate = predicate.is_some();
-    // WHEN: the scan is built.
+    // GIVEN: a scan that requests bounds outside the columns whose struct stats it returns.
     let state = state_info(vec![], predicate, requested(stats), stats_columns);
-    // THEN: it returns the bounds with struct stats, and reads them for that or for a predicate.
+    // THEN: it reads the bounds for a predicate or for struct stats, and returns them in struct
+    // stats unless it returns JSON stats too.
     let read = state.physical_stats_read_schema();
     assert_requested_bounds(read, has_predicate || returns_struct_stats);
     let output = state.physical_stats_output_schema();
-    assert_requested_bounds(output, returns_struct_stats);
+    assert_requested_bounds(output, returns_struct_stats && !returns_json_stats);
 }
 
 #[rstest]
@@ -105,15 +108,10 @@ fn scan_ignores_a_requested_column_that_has_no_collation_bounds(
     assert_requested_bounds(state.physical_stats_output_schema(), false);
 }
 
-#[rstest]
-#[case::no_predicate(vec![], None)]
-// A predicate on a partition column alone reads no statistics.
-#[case::no_other_statistics(vec!["id".to_string()], id_above_ten())]
-fn scan_without_struct_stats_reads_bounds_only_for_a_predicate_that_reads_statistics(
-    #[case] partitions: Vec<String>,
-    #[case] predicate: Option<Predicate>,
-) {
+#[test]
+fn scan_reads_no_bounds_for_a_predicate_that_reads_no_other_statistics() {
+    // A predicate on a partition column alone reads no statistics.
     let stats = StatsOptions::json_only().with_collation_stats(COLLATION, [column_name!("name")]);
-    let state = state_info(partitions, predicate, stats, None);
+    let state = state_info(vec!["id".to_string()], id_above_ten(), stats, None);
     assert_requested_bounds(state.physical_stats_read_schema(), false);
 }
