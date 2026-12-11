@@ -2,8 +2,8 @@
 //! us to relatively simply implement the functionality described in the protocol and expose
 //! 'simple' types to the user in the [`TableProperties`] struct. E.g. we can expose a `bool`
 //! directly instead of a `BoolConfig` type that we implement `Deserialize` for.
-use std::borrow::Cow;
 use std::num::NonZero;
+use std::str::SplitWhitespace;
 use std::time::Duration;
 
 use tracing::warn;
@@ -14,12 +14,13 @@ use crate::table_features::ColumnMappingMode;
 use crate::utils::require;
 
 const NANOS_PER_MICROSECOND: i128 = 1_000;
-const NANOS_PER_MILLISECOND: i128 = 1_000 * NANOS_PER_MICROSECOND;
-const NANOS_PER_SECOND: i128 = 1_000 * NANOS_PER_MILLISECOND;
-const NANOS_PER_MINUTE: i128 = 60 * NANOS_PER_SECOND;
-const NANOS_PER_HOUR: i128 = 60 * NANOS_PER_MINUTE;
-const NANOS_PER_DAY: i128 = 24 * NANOS_PER_HOUR;
-const NANOS_PER_WEEK: i128 = 7 * NANOS_PER_DAY;
+const MICROS_PER_MILLISECOND: i64 = 1_000;
+const MICROS_PER_SECOND: i64 = 1_000 * MICROS_PER_MILLISECOND;
+const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
+const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
+const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
+const MICROS_PER_WEEK: i64 = 7 * MICROS_PER_DAY;
+const NANOS_PER_SECOND: i128 = MICROS_PER_SECOND as i128 * NANOS_PER_MICROSECOND;
 
 impl<K, V, I> From<I> for TableProperties
 where
@@ -164,24 +165,38 @@ pub(crate) fn parse_column_names(s: &str) -> Option<Vec<ColumnName>> {
 }
 
 /// Parses a complete retention duration for table property validation.
-pub(crate) fn parse_interval(s: &str) -> Option<Duration> {
-    parse_interval_duration(s).ok()
+pub(crate) fn parse_interval(value: &str) -> Option<Duration> {
+    parse_interval_duration(value).ok().or_else(|| {
+        // Preserve single-component values that predate Spark's field range checks.
+        let (duration, mut rest) = parse_legacy_interval(value)?;
+        rest.next().is_none().then_some(duration)
+    })
 }
 
 fn parse_stored_interval(value: &str) -> Option<Duration> {
-    parse_interval(value).or_else(|| {
-        // Older readers accepted the first pair of a malformed interval. Preserve that duration
-        // on read because falling back to a default could shorten an existing retention period.
-        let mut tokens = value.split_whitespace();
-        if tokens.next()? != "interval" {
-            return None;
-        }
-        let number: i64 = tokens.next()?.parse().ok()?;
-        let number = u64::try_from(number).ok()?;
-        let unit = tokens.next()?;
-        let nanos = i128::from(number) * fixed_unit_nanos(unit.strip_suffix('s').unwrap_or(unit))?;
-        duration_from_nanos(nanos)
-    })
+    // Older readers accepted the first pair of a malformed interval. Falling back to a
+    // default could shorten the retention period of a table with one of these values.
+    parse_interval_duration(value)
+        .ok()
+        .or_else(|| parse_legacy_interval(value).map(|(duration, _rest)| duration))
+}
+
+fn parse_legacy_interval(value: &str) -> Option<(Duration, SplitWhitespace<'_>)> {
+    let mut tokens = value.split_whitespace();
+    if tokens.next()? != "interval" {
+        return None;
+    }
+    let number: i64 = tokens.next()?.parse().ok()?;
+    let number = u64::try_from(number).ok()?;
+    let unit = tokens.next()?;
+    let unit = unit.strip_suffix('s').unwrap_or(unit);
+    let nanos_per_unit = if unit == "nanosecond" {
+        1
+    } else {
+        i128::from(fixed_unit_micros(unit)?) * NANOS_PER_MICROSECOND
+    };
+    let duration = duration_from_nanos(i128::from(number) * nanos_per_unit)?;
+    Some((duration, tokens))
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -203,15 +218,21 @@ pub enum ParseIntervalError {
     UnknownUnit(String),
 }
 
-/// Accepts case-insensitive number/unit pairs with an optional `interval` prefix. As in
-/// Delta Spark, the total fixed duration must be nonnegative and the total calendar months
-/// must be zero. See the [Spark interval parser].
+/// Parses case-insensitive number/unit pairs with an optional `interval` prefix. Accumulation
+/// follows the [Spark interval parser]. Retention requires zero net months and a nonnegative
+/// fixed duration. Explicit nanosecond units are also supported for compatibility.
 ///
 /// [Spark interval parser]: https://github.com/apache/spark/blob/5a57efdcee9e6569d8de4272bda258788cf349e3/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkIntervalUtils.scala#L134
 fn parse_interval_duration(value: &str) -> Result<Duration, ParseIntervalError> {
     let invalid = || ParseIntervalError::NotAnInterval(value.to_string());
     let unsupported = || ParseIntervalError::UnsupportedInterval(value.to_string());
-    let mut tokens = value.split_whitespace().peekable();
+    // Spark trims ASCII controls at the edges and uses Java's byte-wise whitespace rules
+    // between tokens.
+    let trimmed = value.trim_matches(|c: char| c == ' ' || c.is_ascii_control());
+    let mut tokens = trimmed
+        .split(|c| matches!(c, ' ' | '\t'..='\r' | '\x1c'..='\x1f'))
+        .filter(|token| !token.is_empty())
+        .peekable();
     if tokens
         .peek()
         .is_some_and(|token| token.eq_ignore_ascii_case("interval"))
@@ -220,68 +241,87 @@ fn parse_interval_duration(value: &str) -> Result<Duration, ParseIntervalError> 
     }
     require!(tokens.peek().is_some(), invalid());
 
-    // Accumulate signed components before converting to Duration so that they can cancel.
+    // Keep Spark's separate accumulators and bounds until the full duration is known.
     let mut months = 0_i32;
+    let mut days = 0_i32;
+    let mut micros = 0_i64;
     let mut nanos = 0_i128;
     while let Some(number) = tokens.next() {
         let (sign, digits) = match number.as_bytes()[0] {
-            b'+' => (1, &number[1..]),
-            b'-' => (-1, &number[1..]),
-            _ => (1, number),
+            b'+' => (Some(1), &number[1..]),
+            b'-' => (Some(-1), &number[1..]),
+            _ => (None, number),
         };
         let digits = if digits.is_empty() {
             tokens.next().ok_or_else(invalid)?
         } else {
             digits
         };
-        let (whole, fraction) = parse_interval_number(digits)
+        let (whole, fraction) = parse_interval_number(digits, sign.is_some())
             .ok_or_else(|| ParseIntervalError::ParseIntError(number.into()))?;
+        let sign = sign.unwrap_or(1);
+        let whole = sign * whole;
         let raw_unit = tokens.next().ok_or_else(invalid)?;
-        let unit = if raw_unit.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            Cow::Owned(raw_unit.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(raw_unit)
-        };
+        let unit = raw_unit.to_lowercase();
         let unit = unit.strip_suffix('s').unwrap_or(&unit);
         require!(fraction.is_none() || unit == "second", unsupported());
 
         match unit {
             "month" => {
-                let component = i32::try_from(sign * whole).map_err(|_| unsupported())?;
+                let component = i32::try_from(whole).map_err(|_| unsupported())?;
                 months = months.checked_add(component).ok_or_else(unsupported)?;
             }
+            "day" => {
+                let component = i32::try_from(whole).map_err(|_| unsupported())?;
+                days = days.checked_add(component).ok_or_else(unsupported)?;
+            }
             "year" => {
-                months = i32::try_from(i128::from(months) + sign * whole * 12)
+                months = i32::try_from(i128::from(months) + i128::from(whole) * 12)
                     .map_err(|_| unsupported())?;
             }
+            "week" => {
+                days = i32::try_from(i128::from(days) + i128::from(whole) * 7)
+                    .map_err(|_| unsupported())?;
+            }
+            "nanosecond" => {
+                // Explicit nanoseconds are outside Spark's microsecond accumulator.
+                nanos = nanos
+                    .checked_add(i128::from(whole))
+                    .ok_or_else(unsupported)?;
+            }
             _ => {
-                let nanos_per_unit = fixed_unit_nanos(unit)
+                let scale = fixed_unit_micros(unit)
                     .ok_or_else(|| ParseIntervalError::UnknownUnit(raw_unit.into()))?;
-                // An i64 magnitude scaled by at most a week fits in i128.
-                let component = sign * (whole * nanos_per_unit + fraction.unwrap_or(0));
-                nanos = nanos.checked_add(component).ok_or_else(unsupported)?;
+                let component = whole.checked_mul(scale).ok_or_else(unsupported)?;
+                micros = micros
+                    .checked_add(component)
+                    .and_then(|sum| sum.checked_add(sign * fraction.unwrap_or(0)))
+                    .ok_or_else(unsupported)?;
             }
         }
     }
 
     require!(months == 0, unsupported());
+    let fixed_micros = i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(micros);
+    let total_nanos = nanos
+        .checked_add(fixed_micros * NANOS_PER_MICROSECOND)
+        .ok_or_else(unsupported)?;
     require!(
-        nanos >= 0,
+        total_nanos >= 0,
         ParseIntervalError::NegativeInterval(value.into())
     );
-    duration_from_nanos(nanos).ok_or_else(unsupported)
+    duration_from_nanos(total_nanos).ok_or_else(unsupported)
 }
 
-fn fixed_unit_nanos(unit: &str) -> Option<i128> {
+fn fixed_unit_micros(unit: &str) -> Option<i64> {
     Some(match unit {
-        "nanosecond" => 1,
-        "microsecond" => NANOS_PER_MICROSECOND,
-        "millisecond" => NANOS_PER_MILLISECOND,
-        "second" => NANOS_PER_SECOND,
-        "minute" => NANOS_PER_MINUTE,
-        "hour" => NANOS_PER_HOUR,
-        "day" => NANOS_PER_DAY,
-        "week" => NANOS_PER_WEEK,
+        "microsecond" => 1,
+        "millisecond" => MICROS_PER_MILLISECOND,
+        "second" => MICROS_PER_SECOND,
+        "minute" => MICROS_PER_MINUTE,
+        "hour" => MICROS_PER_HOUR,
+        "day" => MICROS_PER_DAY,
+        "week" => MICROS_PER_WEEK,
         _ => return None,
     })
 }
@@ -292,18 +332,19 @@ fn duration_from_nanos(nanos: i128) -> Option<Duration> {
     Some(Duration::new(seconds, subsec_nanos))
 }
 
-/// Returns the unsigned integer value and optional fractional seconds in nanoseconds.
-fn parse_interval_number(digits: &str) -> Option<(i128, Option<i128>)> {
+/// Returns the unsigned integer value and optional fractional seconds in microseconds.
+fn parse_interval_number(digits: &str, has_sign: bool) -> Option<(i64, Option<i64>)> {
     let (whole, fraction) = digits
         .split_once('.')
         .map_or((digits, None), |(whole, fraction)| (whole, Some(fraction)));
-    let whole = if whole.is_empty() && fraction.is_some_and(|fraction| !fraction.is_empty()) {
+    // Spark permits a bare decimal point after an explicit sign, as in `+. seconds`.
+    let whole = if whole.is_empty() && fraction.is_some_and(|f| has_sign || !f.is_empty()) {
         0
     } else {
         if !whole.bytes().all(|digit| digit.is_ascii_digit()) {
             return None;
         }
-        i128::from(whole.parse::<i64>().ok()?)
+        whole.parse().ok()?
     };
     let fraction = if let Some(fraction) = fraction {
         if fraction.len() > 9 || !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
@@ -314,14 +355,17 @@ fn parse_interval_number(digits: &str) -> Option<(i128, Option<i128>)> {
             .bytes()
             .chain(std::iter::repeat(b'0'))
             .take(6)
-            .fold(0, |micros, digit| micros * 10 + i128::from(digit - b'0'));
-        Some(micros * NANOS_PER_MICROSECOND)
+            .fold(0, |micros, digit| micros * 10 + i64::from(digit - b'0'));
+        Some(micros)
     } else {
         None
     };
 
     Some((whole, fraction))
 }
+
+#[cfg(test)]
+mod interval_tests;
 
 #[cfg(test)]
 mod tests {
@@ -348,98 +392,6 @@ mod tests {
         assert_eq!(parse_non_negative::<i64>("12").unwrap(), 12);
         assert_eq!(parse_non_negative::<i64>("0").unwrap(), 0);
         assert_eq!(parse_non_negative::<i64>("-12"), None);
-    }
-
-    #[rstest]
-    #[case::nanos("nanosecond", Duration::from_nanos(123))]
-    #[case::micros("microsecond", Duration::from_micros(123))]
-    #[case::millis("millisecond", Duration::from_millis(123))]
-    #[case::seconds("second", Duration::from_secs(123))]
-    #[case::minutes("minute", Duration::from_secs(123 * 60))]
-    #[case::hours("hour", Duration::from_secs(123 * 3_600))]
-    #[case::days("day", Duration::from_secs(123 * 86_400))]
-    #[case::weeks("week", Duration::from_secs(123 * 604_800))]
-    fn parse_interval_single_component(
-        #[case] unit: &str,
-        #[case] duration: Duration,
-        #[values("", "s")] suffix: &str,
-    ) {
-        assert_eq!(
-            parse_interval(&format!("interval 123 {unit}{suffix}")),
-            Some(duration)
-        );
-    }
-
-    #[rstest]
-    #[case::compound("interval 7 days 1 hour", Duration::from_secs(169 * 3_600))]
-    #[case::all_fixed_units(
-        "1 week 2 days 3 hours 4 minutes 5.123456789 seconds 6 milliseconds 7 microseconds",
-        Duration::new(9 * 86_400 + 3 * 3_600 + 4 * 60 + 5, 129_463_000)
-    )]
-    #[case::repeated_and_out_of_order("2 HOURS 1 day 3 hours", Duration::from_secs(29 * 3_600))]
-    #[case::signed_and_mixed_case(
-        " INTERVAL\t2 HOURS - 45 Minutes +15 minutes ",
-        Duration::from_secs(90 * 60)
-    )]
-    #[case::zero("30 minutes -0.5 seconds -1799.5 seconds", Duration::ZERO)]
-    #[case::fraction_without_whole(".999999999 seconds", Duration::from_micros(999_999))]
-    #[case::empty_fraction("1. seconds", Duration::from_secs(1))]
-    #[case::truncates_each_fraction("0.000000999 seconds .000000999 seconds", Duration::ZERO)]
-    #[case::nanoseconds("1 microsecond 123 nanoseconds", Duration::from_nanos(1_123))]
-    #[case::zero_calendar_months("0 months", Duration::ZERO)]
-    #[case::calendar_cancellation("interval 1 year -12 months 1 day", Duration::from_secs(86_400))]
-    #[case::max_duration(
-        "9223372036854775807 seconds 9223372036854775807 seconds 1 second 999999999 nanoseconds",
-        Duration::MAX
-    )]
-    fn parse_interval_accepts_valid_durations(#[case] input: &str, #[case] expected: Duration) {
-        assert_eq!(parse_interval(input), Some(expected));
-    }
-
-    #[rstest]
-    #[case::empty("")]
-    #[case::prefix_only("interval")]
-    #[case::invalid_prefix("interval1 day")]
-    #[case::missing_number("interval two weeks")]
-    #[case::missing_unit("interval 2")]
-    #[case::unknown_unit("interval 2 fortnight")]
-    #[case::trailing_garbage("interval 7 days foo")]
-    #[case::trailing_number("interval 7 days 2")]
-    #[case::trailing_sign("interval 7 days -")]
-    #[case::duplicate_sign("interval 7 days - +2 hours")]
-    #[case::negative("interval -25 hours")]
-    #[case::negative_total("1 day -25 hours")]
-    #[case::nonzero_months("1 day 2 months")]
-    #[case::nonzero_years("interval 2 years")]
-    #[case::calendar_overflow("2147483647 months 1 month -2147483647 months -1 month")]
-    #[case::calendar_component_overflow("-1 month 2147483648 months -2147483647 months")]
-    #[case::fraction_without_digits(". seconds")]
-    #[case::signed_fraction_without_digits("+. seconds")]
-    #[case::fraction_on_wrong_unit("1.5 days")]
-    #[case::excess_fraction_precision("0.1234567890 seconds")]
-    #[case::overflow_number("9223372036854775808 seconds")]
-    #[case::overflow_large_component("9223372036854775807 days")]
-    #[case::overflow_sum("9223372036854775807 seconds 9223372036854775807 seconds 2 seconds")]
-    fn parse_interval_rejects_invalid_durations(#[case] input: &str) {
-        assert_eq!(parse_interval(input), None);
-    }
-
-    #[rstest]
-    #[case::legacy_prefix("interval 40 days foo", Some(Duration::from_secs(40 * 86_400)))]
-    #[case::no_legacy_prefix("interval two weeks", None)]
-    fn malformed_stored_interval_preserves_previous_retention(
-        #[case] input: &str,
-        #[case] expected: Option<Duration>,
-    ) {
-        let properties = TableProperties::from([(DELETED_FILE_RETENTION_DURATION, input)]);
-        assert_eq!(properties.deleted_file_retention_duration, expected);
-        assert_eq!(
-            properties
-                .unknown_properties
-                .get(DELETED_FILE_RETENTION_DURATION)
-                .map(String::as_str),
-            expected.is_none().then_some(input)
-        );
     }
 
     #[test]
