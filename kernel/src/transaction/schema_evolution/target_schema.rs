@@ -10,9 +10,10 @@ use std::sync::Arc;
 use super::build_evolved_table_config;
 use crate::schema::diff::{FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
-use crate::schema::{DataType, StructField, StructType};
+use crate::schema::{StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{ColumnMappingMode, Operation, TableFeature};
+use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
 use crate::{KernelError, KernelResult, Result};
 
@@ -50,9 +51,6 @@ pub(crate) fn evolve_table_config_to_schema(
 // === Validation ===
 
 /// Validates each change in `diff` and stops at the first error.
-///
-/// Updated fields come first, because a field that moves into an added struct also has an
-/// added ancestor, and the caller must get the error about the move.
 fn validate_schema_diff(diff: &SchemaDiff) -> KernelResult<()> {
     // The diff lists have no fixed order. Sort them so that the same target gives the same error.
     let mut updated: Vec<_> = diff.updated_fields.iter().collect();
@@ -160,39 +158,34 @@ fn try_for_each_schema_field<'s>(
     schema: &'s StructType,
     f: &mut impl FnMut(&'s StructField) -> KernelResult<()>,
 ) -> KernelResult<()> {
-    schema
-        .fields()
-        .try_for_each(|field| try_for_each_field(field, f))
+    ForEachField(f).transform_struct(schema)
 }
 
-/// Calls `f` for `field` and for each struct field in its data type, at all levels. Stops at the
-/// first error.
-fn try_for_each_field<'s>(
-    field: &'s StructField,
-    f: &mut impl FnMut(&'s StructField) -> KernelResult<()>,
-) -> KernelResult<()> {
-    fn visit_type<'s>(
-        data_type: &'s DataType,
-        f: &mut impl FnMut(&'s StructField) -> KernelResult<()>,
-    ) -> KernelResult<()> {
-        match data_type {
-            DataType::Struct(inner) => try_for_each_schema_field(inner, f),
-            DataType::Array(array) => visit_type(array.element_type(), f),
-            DataType::Map(map) => {
-                visit_type(map.key_type(), f)?;
-                visit_type(map.value_type(), f)
-            }
-            _ => Ok(()),
-        }
+/// Calls a function for each struct field. The sub-fields of a variant or FILE type are fixed by
+/// the protocol and have no column mapping annotations, so it does not visit them.
+struct ForEachField<F>(F);
+
+impl<'a, F: FnMut(&'a StructField) -> KernelResult<()>> SchemaTransform<'a> for ForEachField<F> {
+    transform_output_type!(|'a, T| KernelResult<()>);
+
+    fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
+        (self.0)(field)?;
+        self.recurse_into_struct_field(field)
     }
-    f(field)?;
-    visit_type(field.data_type(), f)
+
+    fn transform_variant(&mut self, _: &'a StructType) -> KernelResult<()> {
+        Ok(())
+    }
+
+    fn transform_file(&mut self, _: &'a StructType) -> KernelResult<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{ColumnMetadataKey, MetadataValue};
+    use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
 
     fn field_with_id(id: i64, annotations: &[(&str, &str)]) -> StructField {
         StructField::nullable("c", DataType::STRING)
