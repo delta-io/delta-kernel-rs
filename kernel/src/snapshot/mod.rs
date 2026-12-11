@@ -2016,8 +2016,8 @@ impl Snapshot {
     ///
     /// If a checkpoint already exists at this version, returns
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint and atomically publishes its `_last_checkpoint` hint and returns
-    /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
+    /// Otherwise, writes a checkpoint and atomically publishes its `_last_checkpoint` hint and
+    /// returns [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
     /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
     /// dropped from the returned snapshot.
     ///
@@ -2025,9 +2025,9 @@ impl Snapshot {
     /// - `engine`: Engine for data processing and I/O
     /// - `spec`: Checkpoint format override. Without an override, an explicit `classic` policy
     ///   selects V1; otherwise the table's `v2Checkpoint` feature selects V2. With a full plan
-    ///   executor, default V2 writes use a UUID JSON root and Parquet sidecars. Without one, default
-    ///   V2 writes are inline Parquet. Explicit V2 layouts use classic-named Parquet roots, and an
-    ///   explicit sidecar sizing hint uses the handler-based path.
+    ///   executor, default V2 writes use a UUID JSON root and Parquet sidecars. Without one,
+    ///   default V2 writes are inline Parquet. Explicit V2 layouts use classic-named Parquet roots,
+    ///   and an explicit sidecar sizing hint uses the handler-based path.
     ///
     /// # Errors
     /// - If Kernel does not support reading or writing the table.
@@ -2152,17 +2152,7 @@ impl Snapshot {
         let writer =
             CheckpointWriter::try_new_with_layout(Arc::clone(self), engine, is_v2, declarative_v2)?;
 
-        #[cfg(feature = "declarative-plans")]
-        let declarative_write = declarative_v2.then(|| {
-            writer.write_declarative_checkpoint_with_layout(
-                engine,
-                mode == CheckpointWriteMode::V2WithSidecars,
-                spec.is_none(),
-            )
-        });
-        #[cfg(not(feature = "declarative-plans"))]
-        let declarative_write: Option<Result<crate::checkpoint::WrittenCheckpointInfo>> = None;
-        let write_result = declarative_write.unwrap_or_else(|| {
+        let write_with_handlers = || {
             let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
             let _metrics_report = metrics.report_on_drop(span.clone());
             match spec {
@@ -2176,7 +2166,19 @@ impl Snapshot {
                 _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
             }
             .map_err(Error::from)
-        });
+        };
+        #[cfg(feature = "declarative-plans")]
+        let write_result = if declarative_v2 {
+            writer.write_declarative_checkpoint_with_layout(
+                engine,
+                mode == CheckpointWriteMode::V2WithSidecars,
+                spec.is_none(),
+            )
+        } else {
+            write_with_handlers()
+        };
+        #[cfg(not(feature = "declarative-plans"))]
+        let write_result = write_with_handlers();
 
         let info = match write_result {
             Ok(info) => info,
