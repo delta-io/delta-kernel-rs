@@ -192,7 +192,7 @@ pub struct StatsOptions {
     #[cfg(feature = "geo-type-in-dev")]
     pub(crate) geometry_min_max: bool,
 
-    /// Columns whose collation bounds are read, by collation identifier. See
+    /// Columns whose collation bounds are requested, by collation identifier. See
     /// [`Self::with_collation_stats`].
     pub(crate) collation_stats: BTreeMap<String, Vec<ColumnName>>,
 }
@@ -381,17 +381,25 @@ impl StatsOptions {
         self
     }
 
-    /// Requests the min/max bounds that writers recorded for `columns` under `collation`, so that
-    /// an opaque predicate can skip files with them. `collation` is the exact
-    /// `provider.name.version` identifier of the bounds, such as `icu.UNICODE_CI.75.1`. Repeated
-    /// calls for one collation add to its columns.
+    /// Requests the min/max bounds that writers recorded for `columns` under `collation`.
+    /// `collation` is the exact `provider.name.version` identifier of the bounds, such as
+    /// `icu.UNICODE_CI.75.1`. Repeated calls for one collation add to its columns.
     ///
-    /// Kernel compares strings by their UTF-8 bytes and never skips files with these bounds
-    /// itself. An [`OpaquePredicateOp`] reaches them in its `as_data_skipping_predicate`, through
-    /// `get_min_stat_with_collation` and `get_max_stat_with_collation` of the
-    /// [`DataSkippingPredicateEvaluator`]. A scan reads them only when it has a predicate and
-    /// reads other statistics too. It never adds them to `stats_parsed`, and declarative metadata
-    /// plans do not use them.
+    /// Kernel's own predicates compare strings by their UTF-8 bytes and never use these bounds.
+    /// A connector skips files with them:
+    ///
+    /// - From scan metadata. A scan that requests struct stats without JSON stats, such as
+    ///   [`Self::all_struct`], also returns the bounds, in `stats_parsed` at
+    ///   `statsWithCollation.<collation>.{minValues,maxValues}.<column>`. `<collation>` is a single
+    ///   field, and `<column>` is the column's physical name. [`ScanBuilder::stats_output_schemas`]
+    ///   includes them. A scan that also requests JSON stats, such as [`Self::all`], returns the
+    ///   bounds only there.
+    /// - Through an opaque predicate. In a scan with a predicate, an [`OpaquePredicateOp`] reaches
+    ///   the bounds in its `as_data_skipping_predicate`, through `get_min_stat_with_collation` and
+    ///   `get_max_stat_with_collation` of the [`DataSkippingPredicateEvaluator`]. Declarative
+    ///   metadata plans do not skip files this way.
+    ///
+    /// A scan that reads no other statistics reads no bounds.
     ///
     /// Only non-partition STRING columns have such bounds; any other column is ignored. Bounds
     /// that a file, or the struct statistics of a checkpoint, do not record under `collation`
@@ -1117,23 +1125,33 @@ pub(crate) fn build_stats_output_schemas(
     table_configuration: &TableConfiguration,
     stats: &StatsOptions,
 ) -> Result<Option<StatsOutputSchemas>> {
-    match &stats.struct_stats {
-        StructStats::None => Ok(None),
-        StructStats::AllIndexed { extra_indexed } => Ok(table_configuration
+    let schemas = match &stats.struct_stats {
+        StructStats::None => None,
+        StructStats::AllIndexed { extra_indexed } => table_configuration
             .build_indexed_stats_output_schemas(
                 extra_indexed,
                 stats.variant_min_max,
                 #[cfg(feature = "geo-type-in-dev")]
                 stats.geometry_min_max,
-            )?),
+            )?,
         StructStats::Columns { requested } => table_configuration
             .build_selected_stats_output_schemas(
                 requested,
                 stats.variant_min_max,
                 #[cfg(feature = "geo-type-in-dev")]
                 stats.geometry_min_max,
-            ),
+            )?,
+    };
+    let Some(mut schemas) = schemas else {
+        return Ok(None);
+    };
+    // Declarative metadata plans cannot return collation bounds in `StatsOptions::all()` mode, so
+    // that mode leaves them out of `stats_parsed`.
+    if !stats.synthesize_json {
+        schemas =
+            table_configuration.add_collation_stats_output(schemas, &stats.collation_stats)?;
     }
+    Ok(Some(schemas))
 }
 
 impl std::fmt::Debug for Scan {

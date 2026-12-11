@@ -7,7 +7,7 @@ use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use delta_kernel::scan::state::ScanFile;
-use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata, Scan};
+use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata, Scan, ScanMetadata};
 use delta_kernel::schema::MetadataColumnSpec;
 use delta_kernel::{Engine, Result, Snapshot};
 use test_utils::read_scan;
@@ -41,9 +41,8 @@ pub fn read_parquet_file(path: &std::path::Path) -> RecordBatch {
     concat_batches(&batches[0].schema(), &batches).expect("failed to concat batches")
 }
 
-/// Collects scan-file paths through sequential or parallel scan metadata.
-///
-/// Parallel execution assigns one file to each worker. Neither path guarantees result order.
+/// Collects scan-file paths through sequential or parallel scan metadata. Neither path
+/// guarantees result order.
 pub fn collect_scan_paths(
     scan: &Scan,
     engine: Arc<dyn Engine>,
@@ -54,26 +53,37 @@ pub fn collect_scan_paths(
     }
 
     let mut paths: Vec<String> = Vec::new();
-    if use_parallel {
-        let mut sequential = scan.parallel_scan_metadata(engine.clone())?;
-        for sm in sequential.by_ref() {
-            paths = sm?.visit_scan_files(paths, push_path)?;
-        }
-        if let AfterSequentialScanMetadata::Parallel { state, files } = sequential.finish()? {
-            let state = Arc::from(state);
-            for file in files {
-                let parallel =
-                    ParallelScanMetadata::try_new(engine.clone(), Arc::clone(&state), vec![file])?;
-                for sm in parallel {
-                    paths = sm?.visit_scan_files(paths, push_path)?;
-                }
-            }
-            state.log_metrics();
-        }
-    } else {
-        for sm in scan.scan_metadata(engine.as_ref())? {
-            paths = sm?.visit_scan_files(paths, push_path)?;
-        }
+    for sm in collect_scan_metadata(scan, engine, use_parallel)? {
+        paths = sm.visit_scan_files(paths, push_path)?;
     }
     Ok(paths)
+}
+
+/// Collects the scan metadata of `scan`, sequentially or in parallel.
+///
+/// Parallel execution assigns one file to each worker. Neither path guarantees result order.
+pub fn collect_scan_metadata(
+    scan: &Scan,
+    engine: Arc<dyn Engine>,
+    use_parallel: bool,
+) -> std::result::Result<Vec<ScanMetadata>, Box<dyn std::error::Error>> {
+    if !use_parallel {
+        return Ok(scan
+            .scan_metadata(engine.as_ref())?
+            .collect::<Result<_>>()?);
+    }
+    let mut sequential = scan.parallel_scan_metadata(engine.clone())?;
+    let mut metadata = sequential.by_ref().collect::<Result<Vec<_>>>()?;
+    if let AfterSequentialScanMetadata::Parallel { state, files } = sequential.finish()? {
+        let state = Arc::from(state);
+        for file in files {
+            let parallel =
+                ParallelScanMetadata::try_new(engine.clone(), Arc::clone(&state), vec![file])?;
+            for sm in parallel {
+                metadata.push(sm?);
+            }
+        }
+        state.log_metrics();
+    }
+    Ok(metadata)
 }
