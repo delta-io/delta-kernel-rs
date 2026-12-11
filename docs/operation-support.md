@@ -4,6 +4,9 @@ Use this reference when deciding which Delta tables a connector can read, write,
 Rust Kernel. It describes the code in this revision; consult the same tag or commit as the Kernel
 version your connector uses. Recognizing a feature name does not mean every operation is available.
 
+This page owns the compatibility overview. Its notes summarize restrictions needed to interpret the
+cells; the linked user-guide pages explain connector workflows, and Rustdoc owns API contracts.
+
 ## Reading the matrices
 
 - **Y**: available, subject to the common requirements and feature notes below.
@@ -94,13 +97,13 @@ listing described below.
   for those partition columns; use file discovery and a connector reader instead. Declarative
   discovery requires `declarative-plans` and a plan executor, and also rejects those checkpoint
   actions and connector-timezone requests.
-- Incremental scans return file changes or summaries, not a row-level change feed. They need the
-  original commits after the base version. When the required history is unavailable, the connector
-  must fall back to a full scan. Typed partition-value output is unsupported. A supported final
-  table schema does not mean changes within the interval can be ignored.
-- Ordinary CDF requires compatible history, CDF enablement throughout the range, and exact logical
-  schema equality across the checked versions. Type widening or other schema evolution within the
-  range can therefore make a CDF read unavailable even when ordinary snapshot reads work.
+- [Incremental scans][incremental] return file changes or summaries, not a row-level change feed.
+  They need the original commits after the base version. When the required history is unavailable,
+  the connector must fall back to a full scan. Typed partition-value output is unsupported. A
+  supported final table schema does not mean changes within the interval can be ignored.
+- [Ordinary CDF][cdf] requires compatible history, CDF enablement throughout the range, and exact
+  logical schema equality across the checked versions. Type widening or other schema evolution
+  within the range can therefore make a CDF read unavailable even when ordinary snapshot reads work.
 - Row-tracking change listings require row tracking throughout the range and materialized row ID
   and row commit version column names. They offer per-commit or net file actions. The connector
   reads files, applies deletion vectors, and reconciles rows by stable row identity/version. This
@@ -117,12 +120,13 @@ listing described below.
 
 ## Write and maintenance operations
 
-**New** creates a table carrying the named feature, including schema/layout-based enablement where
-available. **Add** appends files. **DML** removes files, updates deletion vectors, or combines those
-actions with additions while changing logical data. Kernel supplies these file-level building
-blocks; the connector supplies SQL row processing. **Rewrite** replaces files while preserving
-logical data with `dataChange=false`. **Schema** adds columns/fields or relaxes nullability on an
-existing table. **Log** writes a checkpoint, checksum, or declarative minor log-compaction file.
+**[New][create-table]** creates a table carrying the named feature, including schema/layout-based
+enablement where available. **Add** appends files. **DML** removes files, updates deletion vectors,
+or combines those actions with additions while changing logical data. Kernel supplies these
+file-level building blocks; the connector supplies SQL row processing. **Rewrite** replaces files
+while preserving logical data with `dataChange=false`. **[Schema][alter-table]** adds columns/fields
+or relaxes nullability on an existing table. **Log** writes a checkpoint, checksum, or declarative
+minor log-compaction file.
 
 Every C cell is explained in the feature notes. Read the common maintenance requirements before
 using any Log cell. Ordinary data rewrites and log maintenance are different operations.
@@ -145,7 +149,7 @@ using any Log cell. Ordinary data rewrites and log maintenance are different ope
 | `icebergNativeV4` | N | N | N | N | N | N |
 | `icebergNativeV4-preview` | N | N | N | N | N | N |
 | `icebergNativeV4-dev` | N | N | N | N | N | N |
-| `clustering` | C | C | Y | C | Y | Y |
+| `clustering` | C | C | C | C | Y | Y |
 | `materializePartitionColumns` | Y | Y | Y | Y | Y | Y |
 | `allowColumnDefaults` | N | C | C | C | N | Y |
 | `collations` | C | C | C | C | C | Y |
@@ -191,31 +195,31 @@ using any Log cell. Ordinary data rewrites and log maintenance are different ope
 - Property-only, domain-metadata, and application-transaction commits still require write support
   for the table. They do not bypass features that reject all writes. Metadata-only schema changes
   must use `dataChange=false` and cannot stage data-file actions.
-- Domain metadata changes require `domainMetadata`; user-controlled operations cannot modify
-  `delta.*` domains. Setting and removing the same domain, or repeating a domain, in one transaction
-  is rejected. Removing a nonexistent user domain is a no-op.
-- Application transaction IDs support idempotent writes, with retention affecting lookups. The
-  connector checks the recorded application version before writing and supplies a consistent ID;
-  recording one alone does not replace the connector's retry/idempotency logic.
+- [Domain metadata][domains] changes require `domainMetadata`; user-controlled operations cannot
+  modify `delta.*` domains. Setting and removing the same domain, or repeating a domain, in one
+  transaction is rejected. Removing a nonexistent user domain is a no-op.
+- Application transaction IDs support [idempotent writes][idempotent], with retention affecting
+  lookups. The connector checks the recorded application version before writing and supplies a
+  consistent ID; recording one alone does not replace the connector's retry/idempotency logic.
 
 ### Common maintenance requirements
 
 - Checkpoint, checksum, and declarative log-compaction writes require read and write support for
   the table. A table that can be scanned may still reject log maintenance because of a writer-only
   feature. These operations do not need data-write acknowledgments simply to copy table state.
-- Checkpoints need complete table state and a published snapshot. Catalog commits must be
-  published before checkpointing. V2 can use sidecars or a single checkpoint file. Selecting V2 on
-  a table without `v2Checkpoint`, or V1 on a table with it, is rejected; the latter is a Kernel
-  limitation even though the Delta protocol permits it. The engine must implement the required
-  checkpoint reads, Parquet writes, and metadata lookups. Declarative checkpoint writing supports
-  V1 only; use the imperative writer for V2.
-- Checksum writing needs reconstructible table statistics and required commit timestamps. A
-  non-incremental operation or incomplete counted-file metadata can leave statistics indeterminate
-  and make checksum writing unavailable. An existing checksum is not overwritten.
-- Declarative minor log compaction requires `declarative-plans`, a plan executor, a fresh latest
-  snapshot built with checkpoint discovery, and published original commits after the selected
-  checkpoint. Adaptive-metadata tables and staged commit paths are unsupported. The legacy
-  log-compaction writer is a no-op; it does not establish compaction-write support.
+- [Checkpoints][checkpointing] need complete table state and a published snapshot. Catalog commits
+  must be published before checkpointing. V2 can use sidecars or a single checkpoint file. Selecting
+  V2 on a table without `v2Checkpoint`, or V1 on a table with it, is rejected; the latter is a
+  Kernel limitation even though the Delta protocol permits it. The engine must implement the
+  required checkpoint reads, Parquet writes, and metadata lookups. Declarative checkpoint writing
+  supports V1 only; use the imperative writer for V2.
+- [Checksum writing][checksums] needs reconstructible table statistics and required commit
+  timestamps. A non-incremental operation or incomplete counted-file metadata can leave statistics
+  indeterminate and make checksum writing unavailable. An existing checksum is not overwritten.
+- [Declarative minor log compaction][log-compaction] requires `declarative-plans`, a plan executor,
+  a fresh latest snapshot built with checkpoint discovery, and published original commits after the
+  selected checkpoint. Adaptive-metadata tables and staged commit paths are unsupported. The legacy
+  log-compaction writer returns an unsupported error.
 - Publication copies catalog-ratified commits into the published log. Use the returned published
   snapshot for subsequent work. It is a no-op for ordinary filesystem tables without catalog
   commits, and it rejects load-only features. Publication is distinct from checkpointing.
@@ -237,18 +241,18 @@ allowed. With the property false or absent, merely listing `appendOnly` does not
   schema annotations containing SQL expression invariants prevent writes and log maintenance.
   Creating a schema with those annotations is rejected. Listing the feature without expression
   invariants does not by itself block writes.
-- **`checkConstraints`**: reads are available. Existing-table writes need the experimental flag and
-  connector acknowledgment described below. Creating constraints through table-property settings
-  is unavailable, including when the flag is enabled.
-- **`allowColumnDefaults`**: existing-table data writers obtain defaults and acknowledge that they
-  supply the required values. Kernel exposes top-level defaults; nested-default discovery is
-  unavailable. Creating a table with this feature and changing a schema that lists it are
+- **[`checkConstraints`][constraints]**: reads are available. Existing-table writes need the
+  experimental flag and connector acknowledgment described below. Creating constraints through
+  table-property settings is unavailable, including when the flag is enabled.
+- **[`allowColumnDefaults`][defaults]**: existing-table data writers obtain defaults and acknowledge
+  that they supply the required values. Kernel exposes top-level defaults; nested-default discovery
+  is unavailable. Creating a table with this feature and changing a schema that lists it are
   unsupported. This does not block checkpoints/checksums on an otherwise writable table.
-- **`generatedColumns`**: the connector computes and validates the generated values and explicitly
-  acknowledges that responsibility. A table with generation expressions requires acknowledgment
-  even for a commit without file additions. Creating those expressions or changing a schema that
-  contains effective generated columns is unsupported. A feature-only table without expressions
-  does not have the same schema-change restriction.
+- **[`generatedColumns`][generated]**: the connector computes and validates the generated values and
+  explicitly acknowledges that responsibility. A table with generation expressions requires
+  acknowledgment even for a commit without file additions. Creating those expressions or changing a
+  schema that contains effective generated columns is unsupported. A feature-only table without
+  expressions does not have the same schema-change restriction.
 - **`identityColumns`**: reading existing tables is available; writing, creation, and log
   maintenance are unavailable.
 
@@ -315,7 +319,9 @@ allowed. With the property false or absent, merely listing `appendOnly` does not
 - **`clustering`**: create with a clustered layout, rather than an explicit feature signal. The
   clustering-column list may be empty. Depends on `domainMetadata` and cannot be combined with
   partitioned layout. Added files need statistics for the selected clustering columns. The
-  connector performs data clustering/rewriting; the feature does not supply an optimizer.
+  requirement applies to appends, mixed DML, and rewrites that add files; removal-only or DV-only
+  DML does not need added-file statistics. The connector performs data clustering/rewriting; the
+  feature does not supply an optimizer.
 - **`materializePartitionColumns`**: materializes partition columns in the data files. It is a
   protocol feature enabled by a create feature signal, not a boolean table property.
 - **`collations` / `collations-preview`**: depends on `domainMetadata`. Kernel preserves collation
@@ -324,7 +330,7 @@ allowed. With the property false or absent, merely listing `appendOnly` does not
   predicate that implements the intended comparison. Opaque predicates can request bounds by exact
   collation/version for file skipping; missing bounds must keep the file, and declarative discovery
   does not use these bounds. Apply the original row filter after reading. Creation infers or accepts
-  the stable name, not the preview feature signal.
+  the stable name, not the preview feature signal. See [filter pushdown][filters] for the workflow.
 
 ### Catalogs and log features
 
@@ -397,3 +403,17 @@ without enabling new DV writes, and can list append-only without prohibiting cha
 The [Delta protocol](https://github.com/delta-io/delta/blob/master/PROTOCOL.md) defines legal
 feature combinations and connector obligations. This page describes Kernel's available operations
 within those requirements; it is not a substitute for the protocol or a performance guarantee.
+
+[incremental]: user-guide/src/reading/incremental_scan.md
+[cdf]: user-guide/src/reading/change_data_feed.md
+[create-table]: user-guide/src/writing/create_table.md
+[alter-table]: user-guide/src/writing/alter_table.md
+[domains]: user-guide/src/writing/domain_metadata.md
+[idempotent]: user-guide/src/writing/idempotent_writes.md
+[checkpointing]: user-guide/src/maintenance/checkpointing.md
+[checksums]: user-guide/src/maintenance/version_checksums.md
+[log-compaction]: user-guide/src/maintenance/checkpointing.md#log-compaction
+[constraints]: user-guide/src/writing/check_constraints.md
+[defaults]: user-guide/src/writing/column_defaults.md
+[generated]: user-guide/src/writing/generated_columns.md
+[filters]: user-guide/src/reading/filter_pushdown.md
