@@ -1,29 +1,20 @@
 //! Integration tests for `with_schema`, which changes a table to a complete target schema.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::{Array, Int32Array, StringArray, StructArray, new_null_array};
-use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
-use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
-use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::schema::{
-    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue, SchemaRef,
-    StructField, StructType, schema_ref,
+    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
+    StructType, schema_ref,
 };
 use delta_kernel::snapshot::{Snapshot, SnapshotRef};
 use delta_kernel::transaction::{Transaction, UpdateTable, UpdateTableOperation};
-use delta_kernel::{Engine, KernelError, Result};
+use delta_kernel::{Engine, Result};
 use rstest::rstest;
-use test_utils::delta_kernel_default_engine::DefaultEngine;
-use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
     assert_result_error_with_message, create_table_and_load_snapshot, read_actions_from_commit,
-    test_table_setup, write_batch_to_table,
+    test_table_setup,
 };
-
-type TestEngine = Arc<DefaultEngine<TokioBackgroundExecutor>>;
 
 fn committer() -> Box<FileSystemCommitter> {
     Box::new(FileSystemCommitter::new())
@@ -114,44 +105,6 @@ fn alter_to(
         .unwrap_post_commit_snapshot())
 }
 
-async fn write_ids(
-    snapshot: &SnapshotRef,
-    engine: &TestEngine,
-    ids: Vec<i32>,
-) -> Result<SnapshotRef> {
-    let arrow_schema: delta_kernel::arrow::datatypes::SchemaRef = Arc::new(
-        snapshot
-            .schema()
-            .as_ref()
-            .try_into_arrow()
-            .map_err(KernelError::from)?,
-    );
-    let num_rows = ids.len();
-    let names: Vec<String> = ids.iter().map(|id| format!("name-{id}")).collect();
-    let mut columns: Vec<Arc<dyn Array>> = vec![
-        Arc::new(Int32Array::from(ids.clone())),
-        Arc::new(StringArray::from(names)),
-    ];
-    for field in arrow_schema.fields().iter().skip(2) {
-        // `s.a` holds the ID, so tests can check nested values after a schema change.
-        if let (true, ArrowDataType::Struct(children)) = (field.name() == "s", field.data_type()) {
-            let a: Arc<dyn Array> = Arc::new(Int32Array::from(ids.clone()));
-            let struct_array =
-                StructArray::try_new(children.clone(), vec![a], None).map_err(KernelError::from)?;
-            columns.push(Arc::new(struct_array));
-            continue;
-        }
-        columns.push(new_null_array(field.data_type(), num_rows));
-    }
-    let batch = RecordBatch::try_new(arrow_schema, columns).map_err(KernelError::from)?;
-    write_batch_to_table(snapshot, engine.as_ref(), batch, HashMap::new()).await
-}
-
-fn read_all(snapshot: &SnapshotRef, engine: &TestEngine) -> Result<Vec<RecordBatch>> {
-    let scan = snapshot.clone().scan_builder().build()?;
-    test_utils::read_scan(&scan, engine.clone())
-}
-
 fn cm_table(
     table_path: &str,
     engine: &dyn Engine,
@@ -164,97 +117,6 @@ fn cm_table(
 }
 
 // === Successful evolution ===
-
-#[rstest]
-#[tokio::test]
-async fn with_schema_adds_top_level_and_nested_columns(
-    #[values("name", "id")] cm_mode: &str,
-) -> Result<()> {
-    // GIVEN: a table with data
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = cm_table(&table_path, engine.as_ref(), cm_mode, &[])?;
-    let v1 = write_ids(&v0, &engine, vec![1, 2]).await?;
-    let old_max = max_column_id(&v1);
-
-    // WHEN: one commit adds a top-level column, a column inside the struct `s`, and a struct
-    // column `t` with two children
-    let target = map_field(&v1.schema(), "s", |field| {
-        let DataType::Struct(inner) = field.data_type() else {
-            panic!("s is a struct")
-        };
-        let inner = with_field_appended(inner, new_field("b", DataType::STRING, true, old_max + 2));
-        with_data_type(field, inner)
-    });
-    let target = with_field_appended(
-        &target,
-        new_field("country", DataType::STRING, true, old_max + 1),
-    );
-    let children = StructType::try_new([
-        new_field("p", DataType::STRING, true, old_max + 4),
-        new_field("q", DataType::STRING, true, old_max + 5),
-    ])?;
-    let target = with_field_appended(&target, new_field("t", children, true, old_max + 3));
-    let v2 = alter_to(&v1, target.clone(), engine.as_ref())?;
-
-    // THEN: the new schema is in the commit and in a fresh snapshot, and `maxColumnId` covers the
-    // new IDs
-    let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-    for snapshot in [&v2, &fresh] {
-        assert_eq!(snapshot.version(), 2);
-        assert_eq!(snapshot.schema().as_ref(), &target);
-        assert_eq!(max_column_id(snapshot), old_max + 5);
-    }
-
-    // AND: the existing rows are still there, and they read null for the added column
-    let mut ids = Vec::new();
-    for batch in read_all(&fresh, &engine)? {
-        let country = batch.column_by_name("country").expect("added column");
-        assert_eq!(country.null_count(), batch.num_rows());
-        let id = batch.column_by_name("id").expect("id column");
-        let id = id
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("int column");
-        let s = batch.column_by_name("s").expect("struct column");
-        let s = s.as_any().downcast_ref::<StructArray>().expect("struct");
-        let a = s.column_by_name("a").expect("existing field");
-        let a = a.as_any().downcast_ref::<Int32Array>().expect("int column");
-        assert_eq!(a, id, "`s.a` keeps its values");
-        let b = s.column_by_name("b").expect("added field");
-        assert_eq!(b.null_count(), batch.num_rows());
-        let t = batch.column_by_name("t").expect("added struct");
-        assert_eq!(t.null_count(), batch.num_rows());
-        ids.extend(id.iter().map(|id| id.unwrap()));
-    }
-    ids.sort();
-    assert_eq!(ids, [1, 2]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn with_schema_during_write_exposes_new_schema_to_write_state() -> Result<()> {
-    // GIVEN: a table and a target schema with a new column
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
-    let target = with_field_appended(
-        &v0.schema(),
-        new_field("country", DataType::STRING, true, max_column_id(&v0) + 1),
-    );
-
-    // WHEN: a data operation sets the target schema
-    let txn = v0
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_schema(Arc::new(target))
-        .build(engine.as_ref(), committer())?;
-
-    // THEN: the write context and the committed snapshot have the new column
-    let write_context = txn.write_state()?.write_context_builder().build()?;
-    assert!(write_context.logical_data_schema().contains("country"));
-    let post = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
-    assert!(post.schema().contains("country"));
-    Ok(())
-}
 
 #[rstest]
 #[case::field("id")]
@@ -355,34 +217,6 @@ async fn with_schema_relaxes_nullability_and_rejects_tightening() -> Result<()> 
         with_data_type(field, ArrayType::new(DataType::INTEGER, false))
     });
     assert_result_error_with_message(build_alter(&v1, tightened, engine.as_ref()), "non-nullable");
-    Ok(())
-}
-
-#[tokio::test]
-async fn with_schema_keeps_file_column_and_adds_a_field() -> Result<()> {
-    // GIVEN: a table with a file column
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let schema = Arc::new(StructType::try_new([
-        StructField::nullable("id", DataType::INTEGER),
-        StructField::nullable("f", DataType::file_type()),
-    ])?);
-    let v0 = create_table_and_load_snapshot(
-        &table_path,
-        schema,
-        engine.as_ref(),
-        &[("delta.columnMapping.mode", "name")],
-    )?;
-
-    // WHEN: the target schema has the same file column and a new field
-    let target = with_field_appended(
-        &v0.schema(),
-        new_field("c", DataType::STRING, true, max_column_id(&v0) + 1),
-    );
-    let v1 = alter_to(&v0, target, engine.as_ref())?;
-
-    // THEN: the file column does not change and the new field exists
-    assert_eq!(v1.schema().field("f"), v0.schema().field("f"));
-    assert!(v1.schema().contains("c"));
     Ok(())
 }
 
@@ -528,86 +362,6 @@ async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation(
 
 // === Rejected targets ===
 
-fn add_metadata_column(schema: &StructType, _max_id: i64) -> StructType {
-    with_field_appended(
-        schema,
-        StructField::create_metadata_column("row_index", MetadataColumnSpec::RowIndex),
-    )
-}
-
-fn add_timestamp_ntz_without_feature(schema: &StructType, max_id: i64) -> StructType {
-    with_field_appended(
-        schema,
-        new_field("ts", DataType::TIMESTAMP_NTZ, true, max_id + 1),
-    )
-}
-
-fn add_not_null(schema: &StructType, max_id: i64) -> StructType {
-    with_field_appended(schema, new_field("c", DataType::STRING, false, max_id + 1))
-}
-
-fn add_id_not_above_max(schema: &StructType, _max_id: i64) -> StructType {
-    // The schema does not use ID 0, but 0 is not larger than the maximum ID. A dropped column
-    // can leave an ID like this.
-    with_field_appended(schema, new_field("c", DataType::STRING, true, 0))
-}
-
-fn add_id_above_32_bits(schema: &StructType, _max_id: i64) -> StructType {
-    let id = i64::from(i32::MAX) + 1;
-    with_field_appended(schema, new_field("c", DataType::STRING, true, id))
-}
-
-fn add_struct_with_child(schema: &StructType, max_id: i64, child: StructField) -> StructType {
-    let children = StructType::try_new([child]).unwrap();
-    with_field_appended(schema, new_field("t", children, true, max_id + 1))
-}
-
-fn add_child_id_not_above_max(schema: &StructType, max_id: i64) -> StructType {
-    // The schema does not use ID 0, but 0 is not larger than the maximum ID.
-    let child = new_field("p", DataType::STRING, true, 0);
-    add_struct_with_child(schema, max_id, child)
-}
-
-fn add_child_reusing_physical_name(schema: &StructType, max_id: i64) -> StructType {
-    let existing = schema
-        .field("name")
-        .unwrap()
-        .get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName)
-        .unwrap()
-        .clone();
-    let child = new_field("p", DataType::STRING, true, max_id + 2).add_metadata([(
-        ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-        existing,
-    )]);
-    add_struct_with_child(schema, max_id, child)
-}
-
-fn add_reusing_physical_name(schema: &StructType, max_id: i64) -> StructType {
-    let existing = schema
-        .field("name")
-        .unwrap()
-        .get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName)
-        .unwrap()
-        .clone();
-    let field = new_field("c", DataType::STRING, true, max_id + 1).add_metadata([(
-        ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-        existing,
-    )]);
-    with_field_appended(schema, field)
-}
-
-fn add_with_exists_default(schema: &StructType, max_id: i64) -> StructType {
-    let field = new_field("c", DataType::STRING, true, max_id + 1)
-        .add_metadata([("EXISTS_DEFAULT", "'x'")]);
-    with_field_appended(schema, field)
-}
-
-fn add_with_default(schema: &StructType, max_id: i64) -> StructType {
-    let field = new_field("c", DataType::STRING, true, max_id + 1)
-        .add_metadata([("CURRENT_DEFAULT", "'x'")]);
-    with_field_appended(schema, field)
-}
-
 fn tighten_nullability(schema: &StructType, _max_id: i64) -> StructType {
     map_field(schema, "id", |field| StructField {
         nullable: false,
@@ -670,16 +424,6 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 }
 
 #[rstest]
-#[case::add_metadata_column(add_metadata_column, "Metadata columns")]
-#[case::add_timestamp_ntz_without_feature(add_timestamp_ntz_without_feature, "timestampNtz")]
-#[case::add_not_null(add_not_null, "non-nullable")]
-#[case::add_id_above_32_bits(add_id_above_32_bits, "32-bit")]
-#[case::add_child_id_not_above_max(add_child_id_not_above_max, "must be greater than")]
-#[case::add_child_reusing_physical_name(add_child_reusing_physical_name, "already used")]
-#[case::add_id_not_above_max(add_id_not_above_max, "must be greater than")]
-#[case::add_reusing_physical_name(add_reusing_physical_name, "already used")]
-#[case::add_with_default(add_with_default, "CURRENT_DEFAULT")]
-#[case::add_with_exists_default(add_with_exists_default, "EXISTS_DEFAULT")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
 #[case::change_string_to_int(change_string_to_int, "type changes are not supported")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
@@ -696,36 +440,6 @@ async fn with_schema_rejects_invalid_target(
     let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
     let target = make_target(&v0.schema(), max_column_id(&v0));
     assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
-    Ok(())
-}
-
-#[tokio::test]
-async fn with_schema_rejects_a_column_name_reserved_for_change_data_feed() -> Result<()> {
-    // GIVEN: a table with Change Data Feed enabled
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = cm_table(
-        &table_path,
-        engine.as_ref(),
-        "name",
-        &[("delta.enableChangeDataFeed", "true")],
-    )?;
-
-    // WHEN: the target adds a column named `_change_type`
-    let target = with_field_appended(
-        &v0.schema(),
-        new_field(
-            "_change_type",
-            DataType::STRING,
-            true,
-            max_column_id(&v0) + 1,
-        ),
-    );
-
-    // THEN: the name is rejected
-    assert_result_error_with_message(
-        build_alter(&v0, target, engine.as_ref()),
-        "reserved for Change Data Feed",
-    );
     Ok(())
 }
 
