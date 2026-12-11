@@ -26,3 +26,6 @@ url = "2"
 # for cargo-release
 [package.metadata.release]
 release = false
+
+[lints]
+workspace = true

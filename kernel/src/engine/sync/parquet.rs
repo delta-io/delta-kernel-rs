@@ -18,8 +18,8 @@ use crate::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatc
 use crate::schema::{SchemaRef, StructType};
 use crate::utils::FoldWithOption as _;
 use crate::{
-    EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelResult, KernelResultIterator,
-    ParquetFooter, ParquetHandler, PredicateRef,
+    EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelError, KernelResult,
+    KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef, arrow,
 };
 
 #[derive(Constructor)]
@@ -90,10 +90,10 @@ impl ParquetHandler for SyncParquetHandler {
         mut data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
     ) -> KernelResult<FileSize> {
         let first_batch = data.next().ok_or_else(|| {
-            crate::KernelError::generic("Cannot write parquet file with empty data iterator")
+            KernelError::generic("Cannot write parquet file with empty data iterator")
         })??;
         let first_arrow = ArrowEngineData::try_from_engine_data(first_batch)?;
-        let first_record_batch: crate::arrow::array::RecordBatch = (*first_arrow).into();
+        let first_record_batch: arrow::array::RecordBatch = (*first_arrow).into();
 
         let buf = to_parquet_bytes(
             first_record_batch.schema(),
@@ -134,10 +134,10 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::EngineData;
     use crate::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
     use crate::engine::arrow_conversion::TryIntoKernel as _;
     use crate::parquet::arrow::arrow_writer::ArrowWriter;
+    use crate::{EngineData, KernelResult, arrow, object_store, parquet};
 
     fn test_data_iter() -> Box<dyn KernelResultIterator<Box<dyn EngineData>>> {
         let engine_data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(
@@ -171,8 +171,7 @@ mod tests {
         // Read it back to verify
         let file = File::open(&file_path).unwrap();
         let reader =
-            crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
-                .unwrap();
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
         let schema = reader.schema().clone();
         let file_size = std::fs::metadata(&file_path).unwrap().len();
         // The reported size must be non-zero and match the on-disk file length.
@@ -221,9 +220,7 @@ mod tests {
     /// The Parquet `FILE` type lets a group define only the fields it uses. Reading such a file as
     /// the canonical six-field `file` fills the fields the group omits with null.
     /// Writes `group` as the Parquet column `f` and reads it back as a `file` column.
-    fn read_file_group(
-        group: crate::arrow::array::StructArray,
-    ) -> crate::KernelResult<RecordBatch> {
+    fn read_file_group(group: arrow::array::StructArray) -> KernelResult<RecordBatch> {
         use crate::schema::{DataType, StructField};
 
         let batch =
@@ -346,21 +343,21 @@ mod tests {
         let file_path = temp_dir.path().join("test_multi_batch.parquet");
         let url = Url::from_file_path(&file_path).unwrap();
 
-        let batch1: Box<dyn crate::EngineData> = Box::new(ArrowEngineData::new(
+        let batch1: Box<dyn EngineData> = Box::new(ArrowEngineData::new(
             RecordBatch::try_from_iter(vec![(
                 "value",
                 Arc::new(Int64Array::from(vec![1, 2, 3])) as Arc<dyn Array>,
             )])
             .unwrap(),
         ));
-        let batch2: Box<dyn crate::EngineData> = Box::new(ArrowEngineData::new(
+        let batch2: Box<dyn EngineData> = Box::new(ArrowEngineData::new(
             RecordBatch::try_from_iter(vec![(
                 "value",
                 Arc::new(Int64Array::from(vec![4, 5, 6])) as Arc<dyn Array>,
             )])
             .unwrap(),
         ));
-        let batch3: Box<dyn crate::EngineData> = Box::new(ArrowEngineData::new(
+        let batch3: Box<dyn EngineData> = Box::new(ArrowEngineData::new(
             RecordBatch::try_from_iter(vec![(
                 "value",
                 Arc::new(Int64Array::from(vec![7, 8, 9])) as Arc<dyn Array>,
@@ -377,8 +374,7 @@ mod tests {
 
         let file = File::open(&file_path).unwrap();
         let reader =
-            crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
-                .unwrap();
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
         let schema = reader.schema().clone();
         let file_size = std::fs::metadata(&file_path).unwrap().len();
         let file_meta = FileMeta {
@@ -425,7 +421,7 @@ mod tests {
     /// `ObjectStore` backend. The local path is exercised by the other tests in this module.
     #[test]
     fn parquet_store_write_and_footer_roundtrip() {
-        let store = Arc::new(crate::object_store::memory::InMemory::new());
+        let store = Arc::new(object_store::memory::InMemory::new());
         let handler = SyncParquetHandler::new(Some(store));
         let url = Url::parse("memory:///t/data.parquet").unwrap();
 

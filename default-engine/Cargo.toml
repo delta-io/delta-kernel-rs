@@ -54,3 +54,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 wiremock = "0.6"
 hdfs_native_object_store_13 = { package = "hdfs-native-object-store", version = "0.16.0" }
 hdfs_native_object_store_14 = { package = "hdfs-native-object-store", version = "0.17.0" }
+
+[lints]
+workspace = true

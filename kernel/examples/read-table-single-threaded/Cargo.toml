@@ -25,3 +25,6 @@ itertools = "0.14"
 # for cargo-release
 [package.metadata.release]
 release = false
+
+[lints]
+workspace = true

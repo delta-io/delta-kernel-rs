@@ -154,7 +154,7 @@ mod tests {
         CapturingReporter, install_thread_local_metrics_reporter, load_test_table, parse_json_batch,
     };
     use crate::utils::FoldWithOption as _;
-    use crate::{KernelError, PredicateRef, SnapshotRef};
+    use crate::{Engine, KernelError, PredicateRef, SnapshotRef};
 
     // ============================================================
     // Test helpers for focused ParallelPhase tests
@@ -194,7 +194,7 @@ mod tests {
 
     /// Creates a ScanLogReplayProcessor with a pre-populated HashMap.
     fn create_processor_with_seen_files(
-        engine: &dyn crate::Engine,
+        engine: &dyn Engine,
         seen_paths: &[&str],
     ) -> Result<ScanLogReplayProcessor> {
         let state_info = Arc::new(get_simple_state_info(test_schema(), vec![])?);
@@ -386,7 +386,7 @@ mod tests {
 
     /// Get expected file paths using the scan_metadata API (single-node approach).
     fn get_expected_paths(
-        engine: &dyn crate::Engine,
+        engine: &dyn Engine,
         snapshot: &SnapshotRef,
         predicate: Option<PredicateRef>,
     ) -> Result<Vec<String>> {

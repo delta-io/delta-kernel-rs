@@ -228,7 +228,7 @@ mod tests {
     use crate::transaction::Transaction;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
     use crate::utils::FoldWithOption as _;
-    use crate::{Engine, EngineData, KernelError, Result, RowVisitor};
+    use crate::{Engine, EngineData, KernelError, Result, RowVisitor, transaction};
 
     // ── build_commit_info tests ────────────────────────────────────────────────
 
@@ -323,7 +323,7 @@ mod tests {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let txn = snapshot
             .update_table(
-                crate::transaction::UpdateTableOperation::Write,
+                transaction::UpdateTableOperation::Write,
                 "test-engine",
                 true,
             )

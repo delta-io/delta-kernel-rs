@@ -35,7 +35,9 @@ use crate::unit_test_utils::adaptive_metadata_fixtures::{
     commit_files, create_adaptive_metadata_table,
 };
 use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
-use crate::{Engine, Error, KernelResult, PredicateRef, Result, Snapshot, Version};
+use crate::{
+    Engine, Error, KernelResult, PredicateRef, Result, Snapshot, Version, arrow, unit_test_utils,
+};
 
 // Normalizes metadata for comparison: the imperative path splits fields between the data batch
 // and fileConstantValues, while the declarative path returns them in an add struct.
@@ -203,7 +205,7 @@ fn without_columns(batches: &[RecordBatch], excluded: &[&str]) -> KernelResult<V
 }
 
 fn leaf_paths(batches: &[RecordBatch]) -> Vec<String> {
-    fn append(field: &crate::arrow::datatypes::Field, prefix: &str, paths: &mut Vec<String>) {
+    fn append(field: &arrow::datatypes::Field, prefix: &str, paths: &mut Vec<String>) {
         let path = if prefix.is_empty() {
             field.name().to_string()
         } else {
@@ -246,7 +248,7 @@ fn declarative_metadata_matches_imperative_scan(
     )]
     predicate: Option<Pred>,
 ) -> Result<()> {
-    let (engine, snapshot, _tempdir) = crate::unit_test_utils::load_test_table(table)?;
+    let (engine, snapshot, _tempdir) = unit_test_utils::load_test_table(table)?;
     let predicate = predicate.map(Arc::new);
 
     let imperative_builder = snapshot
@@ -294,7 +296,7 @@ fn declarative_metadata_resolves_complete_sidecar_lists(
     #[values(false, true)] remove_hint: bool,
 ) -> Result<()> {
     // Given: an unresolved manifest with or without writer hints.
-    let (engine, snapshot, _tempdir) = crate::unit_test_utils::load_test_table(table)?;
+    let (engine, snapshot, _tempdir) = unit_test_utils::load_test_table(table)?;
     let mut segment = snapshot.log_segment().clone();
     if remove_hint {
         segment.last_checkpoint_metadata = None;
@@ -1093,7 +1095,7 @@ fn declarative_metadata_data_skipping(
     #[case] predicate: Pred,
     #[case] expected_count: usize,
 ) -> Result<()> {
-    let (engine, snapshot, _tempdir) = crate::unit_test_utils::load_test_table(table)?;
+    let (engine, snapshot, _tempdir) = unit_test_utils::load_test_table(table)?;
     let predicate = Arc::new(predicate);
     let expected = imperative_metadata(
         snapshot
@@ -1135,7 +1137,7 @@ fn declarative_metadata_partition_values_prune_without_struct_stats(
     #[case] expected_count: usize,
 ) -> Result<()> {
     let (engine, snapshot, _tempdir) =
-        crate::unit_test_utils::load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+        unit_test_utils::load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
     let predicate = Arc::new(predicate);
     let expected = imperative_metadata(
         snapshot
@@ -1216,7 +1218,7 @@ fn declarative_metadata_partition_is_null_keeps_null_partition() -> Result<()> {
 #[test]
 fn declarative_metadata_reconstructs_well_formed_stats_and_partitions() -> Result<()> {
     let (engine, snapshot, _tempdir) =
-        crate::unit_test_utils::load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+        unit_test_utils::load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
     let scan = snapshot
         .scan_builder()
         .with_stats(StatsOptions::all())

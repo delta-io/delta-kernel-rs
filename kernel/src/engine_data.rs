@@ -11,7 +11,7 @@ use crate::expressions::ArrayData;
 use crate::log_replay::HasSelectionVector;
 use crate::schema::{ColumnName, DataType, SchemaRef};
 use crate::utils::require;
-use crate::{AsAny, KernelError, KernelResult};
+use crate::{AsAny, KernelError, KernelResult, PredicateEvaluator};
 
 /// Engine data paired with a selection vector indicating which rows are logically selected.
 ///
@@ -660,7 +660,7 @@ pub trait EngineData: AsAny {
 /// Evaluates a predicate on the batch, extracts the resulting selection vector, and applies
 /// it to filter out rows that don't satisfy the predicate.
 pub(crate) fn filter_by_predicate(
-    filter: &dyn crate::PredicateEvaluator,
+    filter: &dyn PredicateEvaluator,
     batch: Box<dyn EngineData>,
 ) -> KernelResult<Box<dyn EngineData>> {
     let predicate_result = filter.evaluate(batch.as_ref())?;

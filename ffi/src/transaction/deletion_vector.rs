@@ -16,7 +16,7 @@ use crate::error::{ExternResult, IntoExternResult};
 use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::scan::SharedScanMetadataIterator;
-use crate::{KernelStringSlice, SharedExternEngine, TryFromStringSlice};
+use crate::{KernelStringSlice, SharedExternEngine, TryFromStringSlice, scan};
 
 // =============================================================================
 // DvDescriptorMap: opaque map handle
@@ -262,7 +262,7 @@ pub unsafe extern "C" fn update_table_txn_update_deletion_vectors(
 fn update_table_txn_update_deletion_vectors_impl(
     txn: &mut Transaction,
     dv_map: DvDescriptorMap,
-    scan_iter: &crate::scan::ScanMetadataIterator,
+    scan_iter: &scan::ScanMetadataIterator,
 ) -> Result<()> {
     let mut guard = scan_iter.lock_iter()?;
     let files_iter = Transaction::scan_metadata_to_engine_data(&mut **guard);

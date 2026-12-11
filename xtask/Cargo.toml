@@ -21,3 +21,6 @@ sha2 = "0.10"
 [dev-dependencies]
 rstest = "0.23"
 tempfile = "3"
+
+[lints]
+workspace = true

@@ -1295,11 +1295,13 @@ mod tests {
         LOG_RETENTION_DURATION, PARQUET_FORMAT_VERSION,
     };
     use crate::transforms::SchemaTransform;
+    #[cfg(feature = "geo-type-in-dev")]
+    use crate::unit_test_utils;
     use crate::unit_test_utils::{
         CapturingReporter, assert_result_error_with_message, build_complex_nested_kernel_schema,
         field_with_generation_expression, install_thread_local_metrics_reporter,
     };
-    use crate::{Error, KernelError, Result};
+    use crate::{Error, KernelError, Result, schema};
 
     /// Validates `properties` as a single `with_table_properties` call.
     fn validate_properties(
@@ -2440,11 +2442,11 @@ mod tests {
     )]
     #[case::array_type(
         "array_col",
-        DataType::from(crate::schema::ArrayType::new(DataType::INTEGER, false))
+        DataType::from(schema::ArrayType::new(DataType::INTEGER, false))
     )]
     #[case::map_type(
         "map_col",
-        DataType::from(crate::schema::MapType::new(DataType::STRING, DataType::INTEGER, false))
+        DataType::from(schema::MapType::new(DataType::STRING, DataType::INTEGER, false))
     )]
     fn test_validate_partition_columns_complex_types_rejected(
         #[case] col_name: &str,
@@ -2467,10 +2469,10 @@ mod tests {
 
     #[cfg(feature = "geo-type-in-dev")]
     #[rstest::rstest]
-    #[case::geometry(crate::unit_test_utils::geometry_type("OGC:CRS84"))]
-    #[case::geography(crate::unit_test_utils::geography_type(
+    #[case::geometry(unit_test_utils::geometry_type("OGC:CRS84"))]
+    #[case::geography(unit_test_utils::geography_type(
         "OGC:CRS84",
-        crate::schema::EdgeInterpolationAlgorithm::Spherical
+        schema::EdgeInterpolationAlgorithm::Spherical
     ))]
     fn test_validate_partition_columns_geospatial_types_rejected(#[case] data_type: DataType) {
         let schema = schema! {

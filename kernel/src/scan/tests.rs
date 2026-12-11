@@ -48,7 +48,7 @@ use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
 use crate::{
     CancellationTokenRef, Engine, EngineData, Error, FileDataReadResultIterator, FileMeta,
     FileSize, KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler,
-    PredicateRef, Result, Snapshot,
+    PredicateRef, Result, Snapshot, actions, scan,
 };
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -863,7 +863,7 @@ async fn scan_metadata_preserves_stored_add_data_change(
         ])
         .collect();
     if with_checkpoint {
-        let schema = crate::actions::get_all_actions_schema()
+        let schema = actions::get_all_actions_schema()
             .project(&[PROTOCOL_NAME, METADATA_NAME, ADD_NAME])
             .unwrap();
         let checkpoint = parse_json_impl(&StringArray::from(version_0), schema).unwrap();
@@ -1227,7 +1227,7 @@ fn test_get_partition_value() {
     ];
 
     for (raw, data_type, expected) in &cases {
-        let value = crate::scan::transform_spec::parse_partition_value_raw(
+        let value = scan::transform_spec::parse_partition_value_raw(
             Some(&raw.to_string()),
             &DataType::Primitive(data_type.clone()),
         )

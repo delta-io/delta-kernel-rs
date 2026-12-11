@@ -16,7 +16,7 @@ use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
 };
 use crate::utils::CollectInto;
-use crate::{FileMeta, KernelError, KernelResult};
+use crate::{FileMeta, KernelError, KernelResult, expressions};
 
 // ============================================================================
 // Operator: enumerates every operator kind
@@ -494,7 +494,7 @@ where
         let rows = rows
             .into_iter()
             .map(|row| Ok(StructData::from_values_unchecked(Arc::clone(&schema), row)));
-        crate::expressions::struct_rows::decode_rows::<T>(rows).collect()
+        expressions::struct_rows::decode_rows::<T>(rows).collect()
     }
 }
 

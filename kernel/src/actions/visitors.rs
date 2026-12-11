@@ -17,7 +17,7 @@ use crate::schema::{
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{StructField, schema};
 use crate::utils::require;
-use crate::{KernelError, KernelResult};
+use crate::{KernelError, KernelResult, engine_data, schema};
 
 pub(crate) static METADATA_LEAVES: LazyLock<ColumnNamesAndTypes> =
     LazyLock::new(|| Metadata::to_schema().leaves(METADATA_NAME));
@@ -717,7 +717,7 @@ impl InCommitTimestampVisitor {
 impl RowVisitor for InCommitTimestampVisitor {
     fn selected_column_names_and_types(
         &self,
-    ) -> (&'static [crate::schema::ColumnName], &'static [DataType]) {
+    ) -> (&'static [schema::ColumnName], &'static [DataType]) {
         static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
             let names = vec![column_name!("commitInfo.inCommitTimestamp")];
             let types = vec![DataType::LONG];
@@ -730,7 +730,7 @@ impl RowVisitor for InCommitTimestampVisitor {
     fn visit<'a>(
         &mut self,
         row_count: usize,
-        getters: &[&'a dyn crate::engine_data::GetData<'a>],
+        getters: &[&'a dyn engine_data::GetData<'a>],
     ) -> KernelResult<()> {
         require!(
             getters.len() == 1,
@@ -1070,6 +1070,8 @@ mod tests {
     use super::*;
     use crate::Engine;
     #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::EngineData;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::actions::LOG_CHECKPOINT_SCHEMA;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::actions::deletion_vector::DeletionVectorStorageType;
@@ -1378,7 +1380,7 @@ mod tests {
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn checkpoint_commit(elements: &[&str]) -> Box<dyn crate::EngineData> {
+    fn checkpoint_commit(elements: &[&str]) -> Box<dyn EngineData> {
         use crate::unit_test_utils::parse_json_batch;
         let commit = format!(r#"{{"checkpoint":[{}]}}"#, elements.join(","));
         parse_json_batch(StringArray::from(vec![commit]))

@@ -30,7 +30,8 @@ use crate::unit_test_utils::{
     assert_result_error_with_message,
 };
 use crate::{
-    DeltaErrorCondition, Engine, Error, KernelError, Predicate, Result, ResultIterator, Version,
+    DeltaErrorCondition, Engine, Error, KernelError, Predicate, PredicateRef, Result,
+    ResultIterator, Version,
 };
 
 fn table_changes_action_iter<I>(
@@ -38,7 +39,7 @@ fn table_changes_action_iter<I>(
     configuration: &TableConfiguration,
     commits: I,
     schema: SchemaRef,
-    predicate: Option<(crate::PredicateRef, SchemaRef)>,
+    predicate: Option<(PredicateRef, SchemaRef)>,
 ) -> Result<impl ResultIterator<TableChangesScanMetadata>>
 where
     I: IntoIterator<Item = ParsedLogPath>,
@@ -62,7 +63,7 @@ fn table_changes_action_iter_with_mode<I>(
     configuration: &TableConfiguration,
     commits: I,
     schema: SchemaRef,
-    predicate: Option<(crate::PredicateRef, SchemaRef)>,
+    predicate: Option<(PredicateRef, SchemaRef)>,
     mode: CdfMode,
 ) -> Result<impl ResultIterator<TableChangesScanMetadata>>
 where

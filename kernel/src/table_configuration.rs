@@ -48,7 +48,7 @@ use crate::table_features::{
 use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
 use crate::transforms::SchemaTransform as _;
 use crate::utils::require;
-use crate::{DeltaError, Error, KernelError, KernelResult, Result, Version};
+use crate::{DeltaError, Error, KernelError, KernelResult, Result, Version, schema};
 
 /// Logical and physical schemas for the structured statistics emitted by a scan.
 ///
@@ -96,10 +96,7 @@ fn validate_stats_schema_alignment(
         }
 
         match (logical_field.data_type(), physical_field.data_type()) {
-            (
-                crate::schema::DataType::Struct(logical),
-                crate::schema::DataType::Struct(physical),
-            ) => {
+            (schema::DataType::Struct(logical), schema::DataType::Struct(physical)) => {
                 validate_stats_schema_alignment(logical, physical, &field_path)?;
             }
             (logical, physical) if logical == physical => {}
@@ -1479,7 +1476,7 @@ mod test {
         test_schema_with_array_and_column_mapping, test_schema_with_map,
         test_schema_with_map_and_column_mapping,
     };
-    use crate::{DeltaErrorCondition, Error, KernelError};
+    use crate::{DeltaErrorCondition, Error, KernelError, schema};
 
     #[rstest]
     fn collations_feature_without_annotations_requires_only_domain_metadata_for_writes(
@@ -4435,8 +4432,8 @@ mod test {
     fn test_iceberg_native_v4_with_invariants_enabled() {
         let mut field = StructField::nullable("value", DataType::INTEGER);
         field.metadata.insert(
-            crate::schema::ColumnMetadataKey::Invariants.as_ref().into(),
-            crate::schema::MetadataValue::String(
+            schema::ColumnMetadataKey::Invariants.as_ref().into(),
+            schema::MetadataValue::String(
                 r#"{"expression": {"expression": "value > 0"}}"#.to_string(),
             ),
         );

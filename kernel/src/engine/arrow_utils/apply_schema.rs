@@ -567,6 +567,8 @@ mod apply_schema_validation_tests {
         array_in_map_with_field_ids, assert_result_error_with_message,
         collect_arrow_field_metadata, complex_nested_with_field_ids,
     };
+    #[cfg(feature = "udt-in-dev")]
+    use crate::{arrow, schema};
 
     /// Flattening `{ value: 8 }` beneath a NULL root requires a nullable output field.
     /// A non-nullable target must produce an error instead of exposing the hidden value or
@@ -620,21 +622,20 @@ mod apply_schema_validation_tests {
         DataType::from(schema! { not_null "x": LONG }),
     )]
     #[case::array(
-        DataType::from(crate::schema::ArrayType::new(DataType::LONG, true)),
-        DataType::from(crate::schema::ArrayType::new(DataType::LONG, false))
+        DataType::from(schema::ArrayType::new(DataType::LONG, true)),
+        DataType::from(schema::ArrayType::new(DataType::LONG, false))
     )]
     #[case::map(
-        DataType::from(crate::schema::MapType::new(DataType::STRING, DataType::LONG, true)),
-        DataType::from(crate::schema::MapType::new(DataType::STRING, DataType::LONG, false))
+        DataType::from(schema::MapType::new(DataType::STRING, DataType::LONG, true)),
+        DataType::from(schema::MapType::new(DataType::STRING, DataType::LONG, false))
     )]
     fn apply_schema_normalizes_udt_child_nullability(
         #[case] logical: DataType,
         #[case] physical: DataType,
     ) {
         let physical: ArrowDataType = (&physical).try_into_arrow().unwrap();
-        let input = crate::arrow::array::new_empty_array(&physical);
-        let udt =
-            crate::schema::UserDefinedType::try_new(logical.clone(), Default::default()).unwrap();
+        let input = arrow::array::new_empty_array(&physical);
+        let udt = schema::UserDefinedType::try_new(logical.clone(), Default::default()).unwrap();
         let output = apply_schema_to(&input, &DataType::from(udt)).unwrap();
         let expected: ArrowDataType = (&logical).try_into_arrow().unwrap();
         assert_eq!(output.data_type(), &expected);
@@ -646,11 +647,11 @@ mod apply_schema_validation_tests {
     #[rstest]
     fn apply_schema_rejects_udt_struct_field_count_mismatch(#[values(1, 3)] count: usize) {
         let sql_type = DataType::from(schema! { nullable "x": LONG, nullable "y": LONG });
-        let udt = crate::schema::UserDefinedType::try_new(sql_type, Default::default()).unwrap();
+        let udt = schema::UserDefinedType::try_new(sql_type, Default::default()).unwrap();
         let fields: Fields = (0..count)
             .map(|i| ArrowField::new(format!("field{i}"), ArrowDataType::Int64, false))
             .collect();
-        let input = crate::arrow::array::new_empty_array(&ArrowDataType::Struct(fields));
+        let input = arrow::array::new_empty_array(&ArrowDataType::Struct(fields));
         assert_result_error_with_message(
             apply_schema_to(&input, &DataType::from(udt)),
             "Struct field count mismatch",
@@ -662,9 +663,8 @@ mod apply_schema_validation_tests {
     #[cfg(feature = "udt-in-dev")]
     #[test]
     fn apply_schema_rejects_udt_long_over_utf8() {
-        let input: ArrayRef = Arc::new(crate::arrow::array::StringArray::from(vec!["42"]));
-        let udt =
-            crate::schema::UserDefinedType::try_new(DataType::LONG, Default::default()).unwrap();
+        let input: ArrayRef = Arc::new(arrow::array::StringArray::from(vec!["42"]));
+        let udt = schema::UserDefinedType::try_new(DataType::LONG, Default::default()).unwrap();
         assert!(apply_schema_to(&input, &DataType::from(udt)).is_err());
     }
 

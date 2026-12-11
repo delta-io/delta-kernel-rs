@@ -37,7 +37,7 @@ use crate::transaction::{
 use crate::unit_test_utils::create_valid_add_file_batch;
 use crate::{
     Engine, EngineData, KernelError, KernelResult, KernelResultIterator, Result, Snapshot,
-    SnapshotRef,
+    SnapshotRef, arrow, plans,
 };
 
 /// Runs transaction scenarios against either opaque batches or retained relations.
@@ -293,8 +293,7 @@ pub(super) fn dummy_add_file<S, M: ExecutionMode>(
         ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
         nullable "stats": (txn.stats_schema()?),
     };
-    let arrow_schema: Arc<crate::arrow::datatypes::Schema> =
-        Arc::new(schema.as_ref().try_into_arrow()?);
+    let arrow_schema: Arc<arrow::datatypes::Schema> = Arc::new(schema.as_ref().try_into_arrow()?);
     let columns = arrow_schema
         .fields()
         .iter()
@@ -379,7 +378,7 @@ impl Committer for FailingCommitter {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn crate::plans::PlanExecutor,
+        executor: &dyn plans::PlanExecutor,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {

@@ -25,3 +25,6 @@ test-utils = []
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
+
+[lints]
+workspace = true

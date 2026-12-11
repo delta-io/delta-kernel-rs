@@ -17,7 +17,7 @@ use crate::schema::{StructType, schema};
 use crate::snapshot::SnapshotRef;
 use crate::unit_test_utils::MockTableConfigurationBuilder;
 use crate::unit_test_utils::plans::execute_plan;
-use crate::{EngineData, Snapshot};
+use crate::{EngineData, Snapshot, unit_test_utils};
 
 /// The batches that the summary plan of `range` produces on `engine`.
 fn summary_plan_batches(range: &CommitRange, engine: &dyn Engine) -> Vec<RecordBatch> {
@@ -966,7 +966,7 @@ fn row_that_counts_an_action_differently_than_it_holds_it_is_rejected(
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn adaptive_metadata_table_config() -> TableConfiguration {
-    let protocol = crate::unit_test_utils::MockProtocolBuilder::new()
+    let protocol = unit_test_utils::MockProtocolBuilder::new()
         .with_features([TableFeature::AdaptiveMetadataPreview])
         .build();
     let table_config = MockTableConfigurationBuilder::new()

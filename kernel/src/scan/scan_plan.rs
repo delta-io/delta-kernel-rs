@@ -233,7 +233,9 @@ mod tests {
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, create_log_path,
     };
-    use crate::{Engine as _, KernelError, KernelResult, Result};
+    use crate::{
+        Engine as _, FileMeta, KernelError, KernelResult, Result, checkpoint, last_checkpoint_hint,
+    };
 
     #[derive(ToSchema, TryFromStructData)]
     struct AddPath {
@@ -315,10 +317,10 @@ mod tests {
 
     fn shape(kind: CheckpointKind, parsed_stats: Option<SchemaRef>) -> CheckpointInfo {
         CheckpointInfo {
-            checkpoint_type: crate::checkpoint::SelectedCheckpointType::V2,
+            checkpoint_type: checkpoint::SelectedCheckpointType::V2,
             leaf_checkpoint_schema: parquet_read_schema(parsed_stats.as_ref(), None).unwrap(),
             sidecars: if kind == CheckpointKind::Manifest {
-                Arc::from([crate::FileMeta {
+                Arc::from([FileMeta {
                     location: log_root().join("_sidecars/leaf.parquet").unwrap(),
                     size: 0,
                     last_modified: 0,
@@ -327,7 +329,7 @@ mod tests {
                 Arc::from([])
             },
             size_in_bytes: 0,
-            last_checkpoint: Box::new(crate::last_checkpoint_hint::LastCheckpointHint {
+            last_checkpoint: Box::new(last_checkpoint_hint::LastCheckpointHint {
                 size_in_bytes: Some(0),
                 ..Default::default()
             }),

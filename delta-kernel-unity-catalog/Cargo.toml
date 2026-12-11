@@ -44,3 +44,6 @@ uuid = { version = "1", features = ["v4"] }
 # Only used by the gated live-server CREATE test, which hand-rolls the staging-tables/tables POSTs.
 # Mirrors the rest-client's reqwest config.
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "rustls", "system-proxy"] }
+
+[lints]
+workspace = true

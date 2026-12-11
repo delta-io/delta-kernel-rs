@@ -727,6 +727,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::EngineData;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::arrow::array::{AsArray, StructArray};
     use crate::arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -805,7 +806,7 @@ mod tests {
                 meta_schema.clone(),
                 batch.columns()[..FILE_META_SCHEMA.num_fields()].to_vec(),
             )?;
-            Ok(Box::new(ArrowEngineData::new(metadata)) as Box<dyn crate::EngineData>)
+            Ok(Box::new(ArrowEngineData::new(metadata)) as Box<dyn EngineData>)
         });
         let meta = FileMeta::collect_batches(data)?;
         assert_eq!(meta, executor.storage.head(&path)?);

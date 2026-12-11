@@ -1440,6 +1440,8 @@ mod tests {
     use super::*;
     use crate::Predicate as Pred;
     use crate::expressions::{BinaryPredicateOp, col, lit};
+    #[cfg(feature = "geo-type-in-dev")]
+    use crate::schema;
     use crate::schema::{ColumnNamesAndTypes, ToSchema, lazy_schema_ref, schema, schema_ref};
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::assert_result_error_with_message;
@@ -1469,12 +1471,12 @@ mod tests {
     #[cfg(feature = "geo-type-in-dev")]
     #[rstest::rstest]
     #[case(PrimitiveType::Geometry(Box::new(
-        crate::schema::GeometryType::try_new("EPSG:4326").unwrap()
+        schema::GeometryType::try_new("EPSG:4326").unwrap()
     )))]
     #[case(PrimitiveType::Geography(Box::new(
-        crate::schema::GeographyType::try_new(
+        schema::GeographyType::try_new(
             "EPSG:4326",
-            crate::schema::EdgeInterpolationAlgorithm::Spherical,
+            schema::EdgeInterpolationAlgorithm::Spherical,
         )
         .unwrap()
     )))]

@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use rstest::rstest;
 
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::actions;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::deletion_vector::DeletionVectorStorageType::Inline;
 use crate::actions::{Add, CheckpointMetadata, Format, Metadata, Remove, Sidecar};
@@ -33,7 +35,7 @@ fn add(detailed: bool) -> Add {
         default_row_commit_version: detailed.then_some(11),
         clustering_provider: detailed.then(|| "cluster".to_owned()),
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        back_reference: detailed.then(|| crate::actions::BackReference {
+        back_reference: detailed.then(|| actions::BackReference {
             manifest: "metadata/leaf.parquet".to_owned(),
             pos: 3,
         }),

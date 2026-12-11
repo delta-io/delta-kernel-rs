@@ -364,6 +364,7 @@ mod tests {
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+    use crate::{FileMeta, metrics, schema};
 
     /// Run `f` under a subscriber that layers the metrics layer over an fmt layer capturing to a
     /// buffer, and return the captured log text -- so a test can assert on the warnings the metrics
@@ -483,7 +484,7 @@ mod tests {
         let stats = stats.with_geometry_min_max_stats(true);
         let leaf_schema = (0..schema_depth).fold(schema_ref! {}, |schema, _| {
             Arc::new(
-                crate::schema::StructType::try_new([crate::schema::StructField::nullable(
+                schema::StructType::try_new([schema::StructField::nullable(
                     "nested",
                     schema.as_ref().clone(),
                 )])
@@ -500,12 +501,12 @@ mod tests {
             outcome: ScanPlanOutcome::Plan,
             duration_ns: 17,
             num_plan_nodes: 3,
-            checkpoint: with_checkpoint.then(|| crate::metrics::CheckpointMetrics {
+            checkpoint: with_checkpoint.then(|| metrics::CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
                     checkpoint_type: SelectedCheckpointType::V2,
                     leaf_checkpoint_schema: leaf_schema,
-                    sidecars: vec![crate::FileMeta {
+                    sidecars: vec![FileMeta {
                         location: url::Url::parse("memory:///sidecar.parquet").unwrap(),
                         last_modified: 23,
                         size: 13,
@@ -519,19 +520,19 @@ mod tests {
                         .unwrap(),
                     ),
                 })),
-                source: Some(crate::metrics::CheckpointSource::Resolved),
+                source: Some(metrics::CheckpointSource::Resolved),
                 root_footer_calls: 2,
                 sidecar_footer_calls: 3,
                 metadata_query_calls: 4,
                 duration_ns: 5,
             }),
-            metadata_planning: crate::metrics::MetadataPlanningReport {
+            metadata_planning: metrics::MetadataPlanningReport {
                 stats,
                 partition_values: PartitionValuesOptions::with_struct()
                     .with_timestamp_timezone("UTC"),
                 read_collations: true,
                 has_filter: true,
-                replay_base: Some(crate::metrics::ReplayBase::Checkpoint),
+                replay_base: Some(metrics::ReplayBase::Checkpoint),
                 base_version: Some(0),
                 commit_start_version: Some(1),
                 commit_end_version: Some(2),
@@ -611,12 +612,12 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::json(crate::metrics::emit_json_read_completed, false)]
-    #[case::parquet(crate::metrics::emit_parquet_read_completed, false)]
-    #[case::list(|id, n, b| crate::metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b), false)]
-    #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
-    #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
-    #[case::copy_with_context(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
+    #[case::json(metrics::emit_json_read_completed, false)]
+    #[case::parquet(metrics::emit_parquet_read_completed, false)]
+    #[case::list(|id, n, b| metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b), false)]
+    #[case::read(|id, n, b| metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
+    #[case::copy(|id, n, b| metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
+    #[case::copy_with_context(|id, n, b| metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
     fn handler_events_and_logging_preserve_context(
         #[case] emit: fn(MetricId, u64, u64),
         #[case] with_context: bool,

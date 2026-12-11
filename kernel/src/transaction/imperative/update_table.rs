@@ -26,7 +26,8 @@ use crate::scan::{ScanMetadata, restored_add_schema, scan_row_schema};
 use crate::schema::{ArrayType, SchemaRef, ToSchema, lazy_schema_ref};
 use crate::table_features::TableFeature;
 use crate::{
-    DataType, Engine, Error, Expression, KernelResult, KernelResultIterator, Result, ResultIterator,
+    DataType, Engine, Error, Expression, KernelResult, KernelResultIterator, Result,
+    ResultIterator, error,
 };
 
 impl Transaction<UpdateTable, Imperative> {
@@ -373,7 +374,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     ) -> KernelResult<impl KernelResultIterator<FilteredEngineData> + use<STATE>> {
         // Create-table transactions should not have any DV update actions
         if self.is_create_table() && !self.staged_data_changes.dv_matched_files.is_empty() {
-            return Err(crate::error::KernelError::internal_error(
+            return Err(error::KernelError::internal_error(
                 "CREATE TABLE transaction cannot have DV update actions",
             ));
         }

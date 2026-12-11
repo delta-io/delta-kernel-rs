@@ -28,3 +28,6 @@ futures = "0.3.31"
 # for cargo-release
 [package.metadata.release]
 release = false
+
+[lints]
+workspace = true

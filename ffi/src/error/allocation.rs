@@ -193,7 +193,8 @@ mod tests {
     use super::{DeltaErrorInfo, ErrorAllocators, KernelErrorInfo};
     use crate::error::{AllocateError, ExternResult, IntoExternResult};
     use crate::{
-        ExternEngine, KernelStringSlice, OptionalValue, allocate_kernel_string, kernel_string_slice,
+        ExternEngine, KernelStringSlice, OptionalValue, allocate_kernel_string,
+        builder_with_option, get_engine_builder, kernel_string_slice,
     };
 
     const DIAGNOSTICS_CHECK_COMPLETE: &str = "FFI diagnostics checked";
@@ -555,8 +556,7 @@ mod tests {
                 allocate_kernel_error: kernel,
                 allocate_delta_error: delta,
             };
-            let result =
-                unsafe { crate::get_engine_builder(kernel_string_slice!(path), &allocators) };
+            let result = unsafe { get_engine_builder(kernel_string_slice!(path), &allocators) };
             let ExternResult::Ok(builder) = result else {
                 panic!("expected a builder")
             };
@@ -567,9 +567,8 @@ mod tests {
             ptr: bytes.as_ptr().cast(),
             len: bytes.len(),
         };
-        let result = unsafe {
-            crate::builder_with_option(builder, invalid_utf8, kernel_string_slice!(value))
-        };
+        let result =
+            unsafe { builder_with_option(builder, invalid_utf8, kernel_string_slice!(value)) };
         let ExternResult::Err(pointer) = result else {
             panic!("expected invalid UTF-8 error")
         };

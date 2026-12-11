@@ -403,8 +403,8 @@ mod tests {
     use delta_kernel::expressions::{Expression, Predicate, col, expr, lit};
 
     use super::*;
-    use crate::KernelStringSlice;
     use crate::expressions::opaque_eval::EngineEvalRowsFn;
+    use crate::{KernelStringSlice, error};
 
     // === Engine-side test stubs ===================================================
     //
@@ -650,8 +650,8 @@ mod tests {
             out: *mut EngineExecResult<ArrowFFIData>,
         ) {
             let _ = unsafe { take_ffi_record_batch(args_in) };
-            let err = crate::error::EngineExecError {
-                etype: crate::error::FFIKernelError::GenericError,
+            let err = error::EngineExecError {
+                etype: error::FFIKernelError::GenericError,
                 message: Box::new("boom from engine".to_string()).into(),
             };
             unsafe { *out = EngineExecResult::Failure(err) };

@@ -326,7 +326,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::Result;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::arrow::array::RecordBatch;
     use crate::committer::FileSystemCommitter;
@@ -343,6 +342,7 @@ mod tests {
     use crate::transaction::exec_mode::StagedDataChanges;
     use crate::transaction::test_utils::FailingCommitter;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
+    use crate::{Result, Snapshot};
 
     #[rstest]
     #[case::add_schema(true, SchemaStructPatchBuilder::new(), true)]
@@ -830,8 +830,7 @@ mod tests {
         );
 
         // GIVEN: A declarative update built from the persisted table's snapshot.
-        let snapshot =
-            crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
+        let snapshot = Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
         let expected_checkpoint_count = snapshot.log_segment().commits_since_checkpoint() + 1;
         let expected_compaction_count = snapshot
             .log_segment()

@@ -97,7 +97,7 @@ mod tests {
     use crate::schema::{SchemaRef, schema_ref};
     use crate::{
         Engine as _, EngineData, FileDataReadResultIterator, FileMeta, JsonHandler as _,
-        KernelResult, ParquetHandler as _,
+        KernelResult, ParquetHandler as _, arrow,
     };
 
     fn make_handler() -> PlanBasedJsonHandler {
@@ -199,7 +199,7 @@ mod tests {
         let json_strings = StringArray::from(vec![r#"{"x": 1}"#, r#"{"x": 2}"#, r#"{"x": 3}"#]);
         let input_batch = RecordBatch::try_from_iter(vec![(
             "json",
-            Arc::new(json_strings) as Arc<dyn crate::arrow::array::Array>,
+            Arc::new(json_strings) as Arc<dyn arrow::array::Array>,
         )])
         .unwrap();
         let input: Box<dyn EngineData> = Box::new(ArrowEngineData::new(input_batch));

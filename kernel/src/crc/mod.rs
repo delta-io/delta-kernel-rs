@@ -737,6 +737,7 @@ mod tests {
         Crc, CrcRaw, DeletedRecordCountsHistogram, DomainMetadataState,
         ENABLE_IN_COMMIT_TIMESTAMPS, FileStats, FileStatsState, SetTransactionState,
     };
+    use crate::KernelError;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::actions::LastManifestCommit;
     use crate::actions::{Add, DomainMetadata, Protocol, SetTransaction};
@@ -1762,7 +1763,7 @@ mod tests {
         };
         let err = CrcRaw::try_from(&crc).unwrap_err();
         assert!(
-            matches!(err, crate::KernelError::ChecksumWriteUnsupported(_)),
+            matches!(err, KernelError::ChecksumWriteUnsupported(_)),
             "expected ChecksumWriteUnsupported, got: {err:?}"
         );
     }

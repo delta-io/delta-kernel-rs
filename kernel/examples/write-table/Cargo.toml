@@ -30,3 +30,6 @@ uuid = { version = "1.17.0", features = ["v4"] }
 # for cargo-release
 [package.metadata.release]
 release = false
+
+[lints]
+workspace = true

@@ -44,6 +44,8 @@ use crate::scan::test_utils::{
 use crate::scan::{
     CHECKPOINT_READ_SCHEMA, CHECKPOINT_READ_SCHEMA_NO_JSON_STATS, COMMIT_READ_SCHEMA,
 };
+#[cfg(feature = "geo-type-in-dev")]
+use crate::schema;
 use crate::schema::{
     DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType, schema, schema_ref,
 };
@@ -4683,7 +4685,7 @@ fn test_schema_has_compatible_stats_parsed_variant_against_struct(
 #[case::geometry(Some(geometry_type("EPSG:4326")), true)]
 #[case::different_crs(Some(geometry_type("EPSG:3857")), false)]
 #[case::geography(
-    Some(geography_type("EPSG:4326", crate::schema::EdgeInterpolationAlgorithm::Spherical)),
+    Some(geography_type("EPSG:4326", schema::EdgeInterpolationAlgorithm::Spherical)),
     false
 )]
 #[case::string(Some(DataType::STRING), false)]
@@ -4716,7 +4718,7 @@ fn geometry_stats_checkpoint_compatibility(
 #[rstest]
 #[case::binary_to_geography(
     DataType::BINARY,
-    geography_type("EPSG:4326", crate::schema::EdgeInterpolationAlgorithm::Spherical)
+    geography_type("EPSG:4326", schema::EdgeInterpolationAlgorithm::Spherical)
 )]
 #[case::geometry_to_binary(geometry_type("EPSG:4326"), DataType::BINARY)]
 fn geometry_stats_compatibility_does_not_admit_other_conversions(

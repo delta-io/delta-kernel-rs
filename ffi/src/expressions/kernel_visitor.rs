@@ -927,6 +927,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::OptionalValue;
     use crate::expressions::FfiMapToStructOptions;
 
     #[rstest]
@@ -961,7 +962,7 @@ mod tests {
         let child = wrap_expression(&mut state, col!("partitionValues"));
         let invalid_utf8 = [0xff_u8];
         let options = FfiMapToStructOptions {
-            timestamp_timezone: crate::OptionalValue::Some(KernelStringSlice {
+            timestamp_timezone: OptionalValue::Some(KernelStringSlice {
                 ptr: invalid_utf8.as_ptr().cast(),
                 len: invalid_utf8.len(),
             }),

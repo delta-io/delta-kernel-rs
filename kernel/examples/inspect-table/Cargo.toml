@@ -26,3 +26,6 @@ tracing-subscriber = { version="0.3.22", features = [ "env-filter" ] }
 # for cargo-release
 [package.metadata.release]
 release = false
+
+[lints]
+workspace = true

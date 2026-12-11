@@ -15,7 +15,9 @@ use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
 use crate::path::DELTA_LOG_DIR_WITH_SLASH;
 use crate::snapshot::{SnapshotHint, SnapshotRef};
 use crate::utils::{PhantomType, is_absent_local_path, require, try_parse_uri};
-use crate::{DeltaError, Engine, Error, KernelError, KernelResult, Result, Snapshot, Version};
+use crate::{
+    DeltaError, Engine, Error, KernelError, KernelResult, Result, Snapshot, Version, path,
+};
 
 /// Marker for builders that load a snapshot from a table root.
 #[doc(hidden)]
@@ -513,7 +515,7 @@ impl<Mode> SnapshotBuilder<Mode> {
     fn validate_catalog_managed_build_inputs(
         version: Option<Version>,
         max_catalog_version: Option<Version>,
-        log_tail: &[crate::path::ParsedLogPath],
+        log_tail: &[path::ParsedLogPath],
     ) -> Result<()> {
         // TODO(#3421): Move this Delta error classification into validate_catalog_managed_log_tail
         // when CommitRangeBuilder::build and its callers migrate to `Result`.

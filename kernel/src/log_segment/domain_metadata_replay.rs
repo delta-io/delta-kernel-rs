@@ -147,7 +147,7 @@ mod tests {
     use crate::schema::schema_ref;
     use crate::transaction::UpdateTableOperation;
     use crate::transaction::create_table::create_table as create_table_txn;
-    use crate::{RowVisitor as _, Snapshot};
+    use crate::{Engine, RowVisitor as _, Snapshot};
 
     /// Builds a two-commit in-memory Delta table:
     ///   commit 0: protocol + metadata (with domainMetadata feature) + "domainC"
@@ -155,7 +155,7 @@ mod tests {
     ///
     /// Log replay visits commits newest-first, so commit 1 is the first batch and commit 0
     /// is the second batch.
-    fn build_two_commit_log() -> (impl crate::Engine, std::sync::Arc<Snapshot>) {
+    fn build_two_commit_log() -> (impl Engine, std::sync::Arc<Snapshot>) {
         let store = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(store);
         let url = Url::parse("memory:///").unwrap();
@@ -325,7 +325,7 @@ mod tests {
     }
 
     /// Adds a third commit to [`build_two_commit_log`] that tombstones "domainA".
-    fn build_log_with_tombstone() -> (impl crate::Engine, std::sync::Arc<Snapshot>) {
+    fn build_log_with_tombstone() -> (impl Engine, std::sync::Arc<Snapshot>) {
         let (engine, snapshot) = build_two_commit_log();
         let table_root = snapshot.table_root().clone();
         let _ = snapshot

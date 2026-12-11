@@ -37,3 +37,6 @@ test-utils = ["unity-catalog-delta-client-api/test-utils"]
 # `cargo test` never compiles or runs them; the dedicated CI job enables it. See
 # tests/integration_live_server.rs.
 integration-test = []
+
+[lints]
+workspace = true

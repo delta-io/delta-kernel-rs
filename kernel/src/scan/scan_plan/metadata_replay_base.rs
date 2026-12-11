@@ -87,7 +87,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::Result;
     use crate::crc::Crc;
     use crate::engine::DelegatingEngine;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
@@ -95,6 +94,7 @@ mod tests {
     use crate::plans::ir::nodes::Operator;
     use crate::scan::scan_plan::tests::log_segment;
     use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
+    use crate::{Result, log_segment, unit_test_utils};
 
     #[rstest]
     #[case::without_checkpoint(4, None, true)]
@@ -165,13 +165,12 @@ mod tests {
         let compacted = format!("{log_root}{:020}.{:020}.compacted.json", 4, 5);
         let mut segment = log_segment(log_root.clone(), &paths, None);
         segment.listed.ascending_compaction_files =
-            vec![crate::unit_test_utils::create_log_path(&compacted)];
+            vec![unit_test_utils::create_log_path(&compacted)];
         segment
             .listed
             .ascending_commit_files
             .retain(|p| p.version < 4);
-        let segment =
-            crate::log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
+        let segment = log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
         let target = Snapshot::builder_for(latest.table_root())
             .at_version(5)
             .build(engine.as_ref())?;

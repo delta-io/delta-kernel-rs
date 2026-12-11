@@ -753,6 +753,7 @@ mod tests {
 
     mod macro_hygiene {
         use crate::expressions::{Expression as KernelExpression, expr as kernel_expr, lit};
+        use crate::{expressions, schema};
 
         // Simulate a caller defining types named Vec, Expression, and Predicate.
         // expr! must still use std::vec::Vec and Kernel's Expression and Predicate.
@@ -792,19 +793,19 @@ mod tests {
             let _caller_types: (Vec, Expression, Predicate) = ((), (), ());
             assert_eq!(
                 crate::expressions::expr!(coalesce(lit(false), null(BOOLEAN))),
-                crate::expressions::Expression::coalesce([
-                    crate::expressions::lit(false),
-                    crate::expressions::null_lit(crate::schema::DataType::BOOLEAN),
+                expressions::Expression::coalesce([
+                    expressions::lit(false),
+                    expressions::null_lit(schema::DataType::BOOLEAN),
                 ]),
             );
             assert_eq!(
                 crate::expressions::expr!(coalesce(path("a.b"), 0_i64) < 1_i64),
-                crate::expressions::Expression::from_pred(
-                    crate::expressions::Expression::coalesce([
-                        crate::expressions::Expression::column(["a.b"]),
-                        crate::expressions::lit(0_i64),
+                expressions::Expression::from_pred(
+                    expressions::Expression::coalesce([
+                        expressions::Expression::column(["a.b"]),
+                        expressions::lit(0_i64),
                     ])
-                    .lt(crate::expressions::lit(1_i64)),
+                    .lt(expressions::lit(1_i64)),
                 ),
             );
         }

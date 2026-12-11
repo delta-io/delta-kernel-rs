@@ -36,6 +36,7 @@ use crate::utils::{PhantomType, require};
 use crate::version_as_i64;
 use crate::{
     DataType, Engine, EngineData, FileMeta, KernelResult, KernelResultIterator, Result, Version,
+    table_configuration,
 };
 
 #[cfg(feature = "internal-api")]
@@ -764,7 +765,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// the table is catalog-managed.
     fn determine_commit_type(
         is_create: bool,
-        table_config: &crate::table_configuration::TableConfiguration,
+        table_config: &table_configuration::TableConfiguration,
     ) -> CommitType {
         let is_catalog_managed = table_config.is_catalog_managed();
 
@@ -808,7 +809,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         in_commit_timestamp: Option<i64>,
         new_protocol: Option<Protocol>,
         new_metadata: Option<Metadata>,
-        domain_metadata_changes: Vec<crate::actions::DomainMetadata>,
+        domain_metadata_changes: Vec<DomainMetadata>,
     ) -> KernelResult<CommitMetadata> {
         let log_root = LogRoot::new(self.effective_table_config.table_root().clone())?;
         let is_create = self.is_create_table();
@@ -1661,6 +1662,7 @@ mod tests {
     // (tests/manifest_commit_tests.rs) but as a submodule of `tests`, so they reuse this
     // module's private helpers (e.g. `create_existing_table_txn`) without widening their
     // visibility.
+    use crate::{engine, plans, unit_test_utils};
     #[cfg(feature = "adaptive-metadata-in-dev")]
     mod manifest_commit_tests;
 
@@ -3173,7 +3175,7 @@ mod tests {
         let state = helper.new_state(None);
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let schema = schema_ref! { nullable "id": INTEGER };
-        let engine = Arc::new(crate::engine::sync::SyncEngine::new());
+        let engine = Arc::new(engine::sync::SyncEngine::new());
         let mut txn = helper.build_txn(
             create_table(
                 tempdir.path().to_str().expect("valid temp path"),
@@ -3316,10 +3318,10 @@ mod tests {
         #[case] schema: SchemaRef,
         #[case] mode: ColumnMappingMode,
     ) -> Result<()> {
-        let (_engine, txn) = crate::unit_test_utils::setup_column_mapping_txn(schema, mode)?;
+        let (_engine, txn) = unit_test_utils::setup_column_mapping_txn(schema, mode)?;
         let write_state = txn.write_state().unwrap();
         let write_context = write_state.write_context_builder().build().unwrap();
-        crate::unit_test_utils::validate_physical_schema_column_mapping(
+        unit_test_utils::validate_physical_schema_column_mapping(
             write_context.logical_data_schema(),
             write_context.physical_data_schema(),
             mode,
@@ -3367,7 +3369,7 @@ mod tests {
     /// children.
     fn validate_logical_to_physical_transform(mode: ColumnMappingMode) -> Result<()> {
         let schema = test_schema_nested();
-        let (_engine, txn) = crate::unit_test_utils::setup_column_mapping_txn(schema, mode)?;
+        let (_engine, txn) = unit_test_utils::setup_column_mapping_txn(schema, mode)?;
         let write_state = txn.write_state().unwrap();
         let write_context = write_state.write_context_builder().build().unwrap();
         let logical_schema = write_context.logical_data_schema();
@@ -3547,7 +3549,7 @@ mod tests {
         let state = helper.new_state(None);
         let storage = Arc::new(InMemory::new());
         let table_root = url::Url::parse("memory:///").unwrap();
-        let engine = crate::engine::sync::SyncEngine::new_with_store(storage.clone());
+        let engine = engine::sync::SyncEngine::new_with_store(storage.clone());
 
         // Create a non-catalog-managed table (no catalogManaged feature)
         let actions = [
@@ -3585,7 +3587,7 @@ mod tests {
     ) {
         let state = helper.new_state(None);
         let storage = Arc::new(InMemory::new());
-        let engine = crate::engine::sync::SyncEngine::new_with_store(storage);
+        let engine = engine::sync::SyncEngine::new_with_store(storage);
 
         // Create a non-catalog-managed table using a catalog committer
         let schema = schema_ref! { nullable "id": INTEGER };
@@ -3635,8 +3637,8 @@ mod tests {
         #[cfg(feature = "declarative-plans")]
         fn commit_declarative(
             &self,
-            _executor: &dyn crate::plans::PlanExecutor,
-            _actions: Box<dyn Iterator<Item = crate::plans::RelationRef> + '_>,
+            _executor: &dyn plans::PlanExecutor,
+            _actions: Box<dyn Iterator<Item = plans::RelationRef> + '_>,
             commit_metadata: CommitMetadata,
         ) -> KernelResult<CommitResponse> {
             *self.captured.lock().unwrap() = Some(commit_metadata.in_commit_timestamp());

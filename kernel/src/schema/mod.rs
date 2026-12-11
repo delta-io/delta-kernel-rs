@@ -28,7 +28,7 @@ use crate::table_features::{
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::{CollectInto, require};
-use crate::{KernelError, KernelResult};
+use crate::{KernelError, KernelResult, struct_patch};
 
 pub(crate) mod column_default;
 pub use column_default::ColumnDefault;
@@ -193,7 +193,7 @@ where
 /// A [`StructPatchBuilder`](crate::struct_patch::StructPatchBuilder) whose emitted items are schema
 /// fields, lowered into an output [`StructType`] directly from an input schema via
 /// [`build`](crate::struct_patch::StructPatchBuilder::<StructField>::build).
-pub type SchemaStructPatchBuilder = crate::struct_patch::StructPatchBuilder<StructField>;
+pub type SchemaStructPatchBuilder = struct_patch::StructPatchBuilder<StructField>;
 
 /// Converts a type to a [`Schema`] that represents that type. Derivable for struct types using the
 /// [`delta_kernel_derive::ToSchema`] derive macro.
@@ -3201,6 +3201,7 @@ mod tests {
     use serde_json;
 
     use super::*;
+    use crate::reserved_field_ids;
     use crate::table_features::ColumnMappingMode;
     use crate::unit_test_utils::{
         assert_result_error_with_message, column_mapping_physical_name_dedup_fixtures as fixtures,
@@ -5073,7 +5074,7 @@ mod tests {
         );
         assert_eq!(
             MetadataColumnSpec::FilePath.reserved_field_id(),
-            Some(crate::reserved_field_ids::FILE_NAME)
+            Some(reserved_field_ids::FILE_NAME)
         );
 
         // Test from_str

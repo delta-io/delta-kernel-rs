@@ -34,3 +34,6 @@ repository = "https://github.com/delta-io/delta-kernel-rs"
 readme = "README.md"
 rust-version = "1.95"
 version = "0.31.0"
+
+[workspace.lints.clippy]
+absolute_paths = "warn"

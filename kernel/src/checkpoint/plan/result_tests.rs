@@ -13,10 +13,10 @@ use crate::engine::arrow_utils::parse_json_impl;
 use crate::expressions::TryFromStructRows;
 use crate::schema::{DataType, StructField, StructType, ToSchema};
 use crate::table_features::TableFeature;
-use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
+use crate::{EngineData, KernelError, KernelResult, KernelResultIterator, arrow, checkpoint};
 
 fn result_rows() -> KernelResult<Vec<Value>> {
-    let metadata = serde_json::to_value(crate::checkpoint::tests::create_metadata_action())?;
+    let metadata = serde_json::to_value(checkpoint::tests::create_metadata_action())?;
     Ok(vec![json!({
         "statistics": {"numActions": 2, "numOfAddFiles": 0, "sizeInBytes": 17},
         "root": {
@@ -141,7 +141,7 @@ fn checkpoint_result_rejects_hidden_children_of_null_payload(
     columns[index] = Arc::new(StructArray::new(
         payload.fields().clone(),
         payload.columns().to_vec(),
-        Some(crate::arrow::buffer::NullBuffer::new_null(1)),
+        Some(arrow::buffer::NullBuffer::new_null(1)),
     ));
     let batch = RecordBatch::try_new(batch.schema(), columns)?;
     // WHEN: the descriptor is decoded and its payloads are validated.

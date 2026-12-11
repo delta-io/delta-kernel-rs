@@ -1,3 +1,4 @@
+use crate::{cancellation, metrics};
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod plans;
 pub(crate) mod recording_reads;
@@ -96,7 +97,7 @@ impl CapturingReporter {
 #[cfg(feature = "declarative-plans")]
 pub(crate) fn assert_scan_plan_metrics<T>(
     generate: impl FnOnce() -> T,
-    check: impl FnOnce(&crate::metrics::ScanPlanReport),
+    check: impl FnOnce(&metrics::ScanPlanReport),
 ) -> T {
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -112,7 +113,7 @@ pub(crate) fn assert_scan_plan_metrics<T>(
     let [event] = reports.as_slice() else {
         panic!("expected one scan-plan report: {events:?}")
     };
-    assert_ne!(event.ctx.operation_id, crate::metrics::MetricId::nil());
+    assert_ne!(event.ctx.operation_id, metrics::MetricId::nil());
     check(event);
     result
 }
@@ -1992,11 +1993,11 @@ impl TestCancellationToken {
     }
 }
 
-impl crate::cancellation::CancellationToken for TestCancellationToken {
+impl cancellation::CancellationToken for TestCancellationToken {
     fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
-    fn cancelled_future(&self) -> crate::cancellation::CancelledFuture<'_> {
+    fn cancelled_future(&self) -> cancellation::CancelledFuture<'_> {
         Box::pin(std::future::ready(()))
     }
 }

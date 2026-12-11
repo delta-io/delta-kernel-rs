@@ -4,7 +4,7 @@ use url::Url;
 
 use super::Timestamp;
 use super::search::Bound;
-use crate::Version;
+use crate::{KernelError, Version};
 
 /// The nearest retained timestamp on the side of the search bound that an
 /// out-of-range search failed against. Engines surface this to users so the
@@ -98,7 +98,7 @@ pub enum LogHistoryError {
         context: &'static str,
         /// The underlying error, if any.
         #[source]
-        source: Option<Box<crate::KernelError>>,
+        source: Option<Box<KernelError>>,
     },
 }
 
@@ -110,12 +110,12 @@ impl LogHistoryError {
             Self::Internal {
                 source: Some(source),
                 ..
-            } if matches!(source.as_ref(), crate::KernelError::Cancelled)
+            } if matches!(source.as_ref(), KernelError::Cancelled)
         )
     }
 
     /// Creates an internal error with context and an underlying cause.
-    pub(crate) fn internal(context: &'static str, source: crate::KernelError) -> Self {
+    pub(crate) fn internal(context: &'static str, source: KernelError) -> Self {
         Self::Internal {
             context,
             source: Some(Box::new(source)),
@@ -144,13 +144,13 @@ impl LogHistoryError {
     }
 }
 
-impl From<LogHistoryError> for crate::KernelError {
+impl From<LogHistoryError> for KernelError {
     /// Preserves typed cancellation and wraps other timestamp-conversion failures with context.
     fn from(e: LogHistoryError) -> Self {
         if e.is_cancelled() {
-            return crate::KernelError::Cancelled;
+            return KernelError::Cancelled;
         }
-        crate::KernelError::LogHistory(Box::new(e))
+        KernelError::LogHistory(Box::new(e))
     }
 }
 

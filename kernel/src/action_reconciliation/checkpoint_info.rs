@@ -317,7 +317,9 @@ mod tests {
     use crate::unit_test_utils::{
         copy_test_table, create_log_path, create_log_path_with_size, load_test_table,
     };
-    use crate::{Engine, KernelError, KernelResult, Result, Snapshot};
+    use crate::{
+        Engine, EngineData, KernelError, KernelResult, Result, Snapshot, checkpoint, scan,
+    };
 
     /// Counts discovery I/O and batches, checks query filters, and can split batches or inject
     /// a one-shot batch failure or executor panic.
@@ -421,7 +423,7 @@ mod tests {
                                 batches.push(Ok(Box::new(ArrowEngineData::new(
                                     batch.slice(row, len),
                                 ))
-                                    as Box<dyn crate::EngineData>));
+                                    as Box<dyn EngineData>));
                             }
                         } else {
                             batches.push(Ok(batch));
@@ -770,9 +772,9 @@ mod tests {
             .clone()
             .scan_builder()
             .with_stats(if include_stats {
-                crate::scan::StatsOptions::all()
+                scan::StatsOptions::all()
             } else {
-                crate::scan::StatsOptions::none()
+                scan::StatsOptions::none()
             })
             .build()
             .unwrap();
@@ -954,7 +956,7 @@ mod tests {
             sidecar_file_schema,
         )]);
 
-        let (_store, log_root) = crate::checkpoint::tests::new_in_memory_store();
+        let (_store, log_root) = checkpoint::tests::new_in_memory_store();
         let selected = format!(
             "00000000000000000001.checkpoint.11111111-1111-1111-1111-111111111111.{extension}"
         );
@@ -1700,7 +1702,7 @@ mod tests {
         let plan = snapshot
             .clone()
             .scan_builder()
-            .with_stats(crate::scan::StatsOptions::none())
+            .with_stats(scan::StatsOptions::none())
             .build()
             .unwrap()
             .declarative_metadata_scan_plan(&counted)

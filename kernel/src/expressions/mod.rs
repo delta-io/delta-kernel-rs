@@ -31,7 +31,7 @@ use crate::schema::{MapType, SchemaRef};
 pub use crate::struct_patch::{ExpressionFieldPatch, ExpressionStructPatch};
 use crate::transforms::{ExpressionTransform, transform_output_type};
 use crate::utils::CollectInto;
-use crate::{DataType, DynPartialEq, KernelError, KernelResult};
+use crate::{DataType, DynPartialEq, KernelError, KernelResult, struct_patch};
 
 mod column_names;
 mod macros;
@@ -80,7 +80,7 @@ pub fn null_lit(data_type: impl Into<DataType>) -> Expression {
 /// A [`StructPatchBuilder`](crate::struct_patch::StructPatchBuilder) whose emitted items are
 /// expressions, lowered into an [`ExpressionStructPatch`] that can be embedded in an
 /// [`Expression`].
-pub type ExpressionStructPatchBuilder = crate::struct_patch::StructPatchBuilder<ExpressionRef>;
+pub type ExpressionStructPatchBuilder = struct_patch::StructPatchBuilder<ExpressionRef>;
 
 ////////////////////////////////////////////////////////////////////////
 // Operators

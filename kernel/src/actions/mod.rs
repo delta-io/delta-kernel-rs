@@ -2229,6 +2229,8 @@ mod tests {
     use crate::engine_data::FilteredEngineData;
     use crate::expressions::{Scalar, StructData};
     use crate::schema::{DataType, MapType, StructField, schema, schema_ref};
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils;
     use crate::unit_test_utils::assert_result_error_with_message;
     use crate::{DeltaErrorCondition, Error, create_row};
 
@@ -3846,7 +3848,7 @@ mod tests {
     fn test_try_new_from_data_returns_none_when_no_checkpoint_action() -> KernelResult<()> {
         // `action_batch` carries many action kinds but no `checkpoint` array, so parsing yields
         // `Ok(None)` rather than an error.
-        let data = crate::unit_test_utils::action_batch();
+        let data = unit_test_utils::action_batch();
         assert!(CheckpointAction::try_new_from_data(data.as_ref())?.is_none());
         Ok(())
     }
