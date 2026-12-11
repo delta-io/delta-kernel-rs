@@ -2915,24 +2915,8 @@ fn row_tracking_metadata_cases(
 #[apply(row_tracking_metadata_cases)]
 #[tokio::test]
 async fn commit_validates_remove_row_tracking_metadata(
-    case: RowTrackingMetadataCase,
-    value: Option<i64>,
-    field: &'static str,
-    cm_mode: &str,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    check_remove_row_tracking_metadata(imperative(), &case, value, field, cm_mode)?;
-    // Declarative commits validate row IDs on DV replacements. Only imperative commits also
-    // require valid row IDs on selected ordinary removes.
-    #[cfg(feature = "declarative-plans")]
-    if case.expected_error.is_none() {
-        check_remove_row_tracking_metadata(declarative(), &case, value, field, cm_mode)?;
-    }
-    Ok(())
-}
-
-fn check_remove_row_tracking_metadata(
     txn_mode: CommitMode<impl TransactionTestHelper>,
-    case: &RowTrackingMetadataCase,
+    case: RowTrackingMetadataCase,
     value: Option<i64>,
     field: &'static str,
     cm_mode: &str,
@@ -2941,7 +2925,7 @@ fn check_remove_row_tracking_metadata(
         row_tracking_state,
         selection_vector,
         expected_error,
-    } = *case;
+    } = case;
     // === Given a table with row tracking in the requested state ===
     let (_temp_dir, engine, snapshot) =
         create_row_tracking_table(&txn_mode, row_tracking_state, cm_mode)?;
