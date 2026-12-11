@@ -29,7 +29,6 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::Scalar;
-#[cfg(feature = "declarative-plans")]
 use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
@@ -1825,6 +1824,95 @@ async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: LastManif
         )
         .await
         .unwrap();
+}
+
+#[rstest]
+#[case::below_gap(3, false)]
+#[case::just_before_first_commit(4, true)]
+#[case::at_first_commit(5, true)]
+#[case::at_target(6, true)]
+#[case::max_version(u64::MAX, true)]
+#[tokio::test]
+async fn crc_base_must_reach_first_listed_commit(#[case] version: u64, #[case] retained: bool) {
+    let store = Arc::new(InMemory::new());
+    let table_root = Url::parse("memory:///").unwrap();
+    for commit_version in 5..=6 {
+        add_commit(
+            table_root.as_str(),
+            store.as_ref(),
+            commit_version,
+            txn_commit(),
+        )
+        .await
+        .unwrap();
+    }
+    let engine = non_plan_engine(store);
+    let segment = latest_log_segment(&table_root, &engine);
+    let base = Arc::new(Crc {
+        version,
+        ..Default::default()
+    });
+    let selected = segment
+        .pick_latest_base_crc(&engine, Some(&base), &SnapshotLoadMetricContext::for_test())
+        .unwrap();
+    assert_eq!(selected.map(|crc| crc.version), retained.then_some(version));
+}
+
+#[rstest]
+#[case::fresh(false)]
+#[case::incremental(true)]
+#[tokio::test]
+async fn snapshot_ignores_crc_before_manifest_commit_gap(#[case] incremental: bool) {
+    // GIVEN: A manifest commit after cleaned-up log files and a CRC older than the gap.
+    let store = Arc::new(InMemory::new());
+    let table_root = Url::parse("memory:///").unwrap();
+    let schema = test_schema_flat_with_column_mapping();
+    add_commit(
+        table_root.as_str(),
+        store.as_ref(),
+        5,
+        checkpoint_commit(5, &[], schema),
+    )
+    .await
+    .unwrap();
+    let engine = non_plan_engine(store.clone());
+    let base = Snapshot::builder_for(table_root.clone())
+        .build(&engine)
+        .unwrap();
+    let manifest = base.latest_checkpoint_action(&engine).unwrap().unwrap();
+    put_crc_with_pointer(&store, 3, pointer(0, 0)).await;
+    add_commit(
+        table_root.as_str(),
+        store.as_ref(),
+        6,
+        carrying_pointer(pointer(5, 5), txn_commit()),
+    )
+    .await
+    .unwrap();
+
+    // WHEN: Loading the latest snapshot without a _last_checkpoint hint.
+    let snapshot = if incremental {
+        Snapshot::builder_from(base.clone()).build(&engine)
+    } else {
+        Snapshot::builder_for(table_root).build(&engine)
+    }
+    .unwrap();
+
+    // THEN: The manifest commit supplies protocol and metadata, and the stale CRC is discarded.
+    assert_eq!(snapshot.version(), 6);
+    let segment = snapshot.log_segment();
+    assert_eq!(segment.checkpoint_version, None);
+    assert_eq!(segment.listed.ascending_commit_files[0].version, 5);
+    assert_eq!(segment.listed.latest_crc_file.as_ref().unwrap().version, 3);
+    assert!(snapshot.base_crc().is_none());
+    assert_eq!(
+        snapshot.table_configuration().protocol(),
+        &manifest.protocol
+    );
+    assert_eq!(
+        snapshot.table_configuration().metadata(),
+        &manifest.metadata
+    );
 }
 
 /// A manifest covers the missing prefix, but the checksum writer cannot read its file stats yet.
