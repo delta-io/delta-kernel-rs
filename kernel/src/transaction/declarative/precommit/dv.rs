@@ -89,6 +89,8 @@ impl DvInput<'_> {
                     col!("remove.deletionVector.pathOrInlineDv"),
                 ),
                 col!("add.clusteringProvider"),
+                col!("remove.baseRowId"),
+                col!("remove.defaultRowCommitVersion"),
                 Expression::case_when(errors, null_lit(DataType::STRING)),
                 col!("add.size"),
             ]),

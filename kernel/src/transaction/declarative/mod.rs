@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use precommit::{
     AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringProviderCheck, ClusteringStatsCheck,
     FileActionUniquenessCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    RowTrackingFieldsCheck,
 };
 use prepare::CommitBatches;
 use tracing::instrument;
@@ -249,7 +250,16 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(NumRecordsCheck));
         }
 
-        if self.staged_data_changes.add_files.is_empty() {
+        if !self.staged_data_changes.remove_files.is_empty()
+            && self
+                .effective_table_config
+                .is_feature_enabled(&TableFeature::RowTracking)
+        {
+            checks.push(Box::new(RowTrackingFieldsCheck));
+        }
+        if self.staged_data_changes.add_files.is_empty()
+            && self.staged_data_changes.dv_updates.is_empty()
+        {
             return Ok(checks);
         }
         let physical_schema = self.effective_table_config.physical_schema();

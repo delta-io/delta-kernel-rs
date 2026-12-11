@@ -15,10 +15,12 @@ use std::sync::{Arc, LazyLock};
 pub(super) use checks::{
     AddFileFieldsCheck, AppendOnlyCheck, ClusteringProviderCheck, ClusteringStatsCheck,
     FileActionUniquenessCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    RowTrackingFieldsCheck,
 };
 use checks::{
     AddFileFieldsError, AppendOnlyError, ClusteringProviderError, ClusteringStatsError,
     FileActionUniquenessError, NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
+    RowTrackingFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 pub(super) use dv::{DvInput, DvUpdateCheck};
@@ -41,6 +43,7 @@ pub(super) struct CheckResults {
     pub(super) num_dv_updates: i64,
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
+    row_tracking_fields: Option<RowTrackingFieldsError>,
     partition_values: Option<PartitionValuesError>,
     file_action_uniqueness: Option<FileActionUniquenessError>,
     append_only: Option<AppendOnlyError>,
@@ -268,6 +271,8 @@ fn build_input(
                     } else {
                         null_lit(DataType::STRING)
                     },
+                    null_lit(DataType::LONG),
+                    null_lit(DataType::LONG),
                     null_lit(DataType::STRING),
                     null_lit(DataType::LONG),
                 ])
@@ -280,11 +285,20 @@ fn build_input(
                 } else {
                     null_lit(DataType::BOOLEAN)
                 };
+                let row_tracking_value = |name| {
+                    if relation.schema().contains("fileConstantValues") {
+                        Expression::column(["fileConstantValues", name])
+                    } else {
+                        null_lit(DataType::LONG)
+                    }
+                };
                 Expression::struct_from([
                     null_lit(add_type.clone()),
                     remove_values.clone(),
                     dv_has_path,
                     null_lit(DataType::STRING),
+                    row_tracking_value("baseRowId"),
+                    row_tracking_value("defaultRowCommitVersion"),
                     null_lit(DataType::STRING),
                     null_lit(DataType::LONG),
                 ])
@@ -333,6 +347,8 @@ static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     },
     nullable "removeDvHasPath": BOOLEAN,
     nullable "clusteringProvider": STRING,
+    nullable "baseRowId": LONG,
+    nullable "defaultRowCommitVersion": LONG,
     nullable "dvMessage": STRING,
     nullable "dvMarker": LONG,
 };

@@ -225,6 +225,70 @@ impl StagedDataCheck for FileActionUniquenessCheck {
     }
 }
 
+/// Requires the existing row IDs and default commit version on ordinary removes from a row-tracked
+/// table.
+pub(in crate::transaction::declarative) struct RowTrackingFieldsCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct RowTrackingFieldsError {
+    path: Option<String>,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+}
+
+impl StagedDataCheck for RowTrackingFieldsCheck {
+    type ErrorInfo = RowTrackingFieldsError;
+    const NAME: &'static str = "rowTrackingFields";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.row_tracking_fields.as_ref()
+    }
+
+    fn project_error(&self) -> Expression {
+        let invalid =
+            |value: Expression| Predicate::or(value.clone().is_null(), value.lt(lit(0i64)));
+        let failed = Predicate::and_from([
+            col!("remove").is_not_null(),
+            col!("dvMarker").is_null(),
+            Predicate::or(
+                invalid(col!("baseRowId")),
+                invalid(col!("defaultRowCommitVersion")),
+            ),
+        ]);
+        Expression::struct_with_nullability_from(
+            [
+                col!("remove.path"),
+                col!("baseRowId"),
+                col!("defaultRowCommitVersion"),
+            ],
+            Expression::from(failed),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let path = sample.path.as_deref().unwrap_or("<null>");
+        for (name, value) in [
+            ("baseRowId", sample.base_row_id),
+            ("defaultRowCommitVersion", sample.default_row_commit_version),
+        ] {
+            match value {
+                None => {
+                    return Ok(KernelError::missing_data(format!(
+                        "File '{path}' is missing required row-tracking field '{name}' when row tracking is enabled"
+                    )));
+                }
+                Some(v) if v < 0 => {
+                    return Ok(KernelError::invalid_transaction_state(format!(
+                        "File '{path}' has negative row-tracking field '{name}': {v}; {name} must be non-negative"
+                    )));
+                }
+                _ => (),
+            }
+        }
+        Err(invalid_summary("Row-tracking fields passed their check"))
+    }
+}
+
 /// Rejects every staged remove when selected for an append-only, data-changing transaction.
 /// The materialized error contains the remove `path`, which may be null.
 pub(in crate::transaction::declarative) struct AppendOnlyCheck;
