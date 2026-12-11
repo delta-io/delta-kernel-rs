@@ -19,6 +19,7 @@ use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{Transaction, UpdateTable, UpdateTableOperation};
 use delta_kernel::{Engine, KernelError, Result};
 use rstest::rstest;
+use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
@@ -179,11 +180,12 @@ async fn with_schema_adds_drops_and_renames_in_one_commit(
     let v1 = write_ids(&v0, &engine, vec![1, 2]).await?;
     let old_max = max_column_id(&v1);
 
-    // WHEN: one commit renames `name` to `full_name`, drops `extra`, and adds a top-level column, a
-    // column inside the struct `s`, and a struct column `t` with two children
+    // WHEN: one commit renames `name` to `full_name`, drops `extra`, adds a top-level column, a
+    // column inside the struct `s`, and a struct column `t` with two children, and adds a comment
     let target = map_fields(&v1.schema(), |field| match field.name().as_str() {
         "extra" => None,
         "name" => Some(field.with_name("full_name")),
+        "id" => Some(field.clone().add_metadata([("comment", "row id")])),
         "s" => {
             let DataType::Struct(inner) = field.data_type() else {
                 panic!("s is a struct")
@@ -375,13 +377,24 @@ async fn with_schema_relaxes_nullability_and_rejects_tightening() -> Result<()> 
     Ok(())
 }
 
+#[rstest]
+#[case::paths_omitted(None, None)]
+#[case::paths_with_the_new_name(Some("d"), None)]
+#[case::paths_with_the_old_name(Some("c"), Some("__COLLATIONS"))]
 #[tokio::test]
-async fn with_schema_keeps_file_column_and_adds_a_field() -> Result<()> {
-    // GIVEN: a table with a file column
+async fn with_schema_renames_a_collated_column(
+    #[case] target_path: Option<&str>,
+    #[case] error_contains: Option<&str>,
+) -> Result<()> {
+    // GIVEN: a table with a collated string column `c`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let collated = StructField::nullable("c", DataType::STRING).add_metadata([(
+        ColumnMetadataKey::Collations.as_ref(),
+        MetadataValue::Other(json!({ "c": "icu.UNICODE_CI" })),
+    )]);
     let schema = Arc::new(StructType::try_new([
         StructField::nullable("id", DataType::INTEGER),
-        StructField::nullable("f", DataType::file_type()),
+        collated,
     ])?);
     let v0 = create_table_and_load_snapshot(
         &table_path,
@@ -390,14 +403,68 @@ async fn with_schema_keeps_file_column_and_adds_a_field() -> Result<()> {
         &[("delta.columnMapping.mode", "name")],
     )?;
 
-    // WHEN: the target schema has the same file column and a new field
+    // WHEN: `c` is renamed to `d`, and the target omits the collation paths or gives them with
+    // the new or the old name
+    let target = map_field(&v0.schema(), "c", |field| {
+        let mut renamed = field.with_name("d");
+        renamed
+            .metadata
+            .retain(|key, _| key.as_str() != ColumnMetadataKey::Collations.as_ref());
+        match target_path {
+            Some(path) => renamed.add_metadata([(
+                ColumnMetadataKey::Collations.as_ref(),
+                MetadataValue::Other(json!({ path: "icu.UNICODE_CI" })),
+            )]),
+            None => renamed,
+        }
+    });
+    let result = build_alter(&v0, target, engine.as_ref());
+
+    // THEN: the paths use the new name in a fresh snapshot, or the old name is rejected
+    if let Some(message) = error_contains {
+        assert_result_error_with_message(result, message);
+        return Ok(());
+    }
+    result?.commit(engine.as_ref())?.unwrap_committed();
+    let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        fresh
+            .schema()
+            .field("d")
+            .and_then(|field| field.get_config_value(&ColumnMetadataKey::Collations)),
+        Some(&MetadataValue::Other(json!({ "d": "icu.UNICODE_CI" })))
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::file(DataType::file_type())]
+#[case::variant(DataType::unshredded_variant())]
+#[tokio::test]
+async fn with_schema_keeps_a_file_or_variant_column_and_adds_a_field(
+    #[case] column_type: DataType,
+) -> Result<()> {
+    // GIVEN: a table with a column `f` of `column_type`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("id", DataType::INTEGER),
+        StructField::nullable("f", column_type),
+    ])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+
+    // WHEN: the target schema has the same `f` column and a new field
     let target = with_field_appended(
         &v0.schema(),
         new_field("c", DataType::STRING, true, max_column_id(&v0) + 1),
     );
     let v1 = alter_to(&v0, target, engine.as_ref())?;
 
-    // THEN: the file column does not change and the new field exists
+    // THEN: `f` does not change and the new field exists
     assert_eq!(v1.schema().field("f"), v0.schema().field("f"));
     assert!(v1.schema().contains("c"));
     Ok(())
@@ -677,6 +744,14 @@ fn add_identity_annotation(schema: &StructType, _max_id: i64) -> StructType {
     })
 }
 
+fn add_varchar_type(schema: &StructType, _max_id: i64) -> StructType {
+    map_field(schema, "name", |field| {
+        field
+            .clone()
+            .add_metadata([("__CHAR_VARCHAR_TYPE_STRING", "varchar(5)")])
+    })
+}
+
 fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
     map_field(schema, "id", |field| {
         field.clone().add_metadata([(
@@ -701,8 +776,9 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::change_string_to_int(change_string_to_int, "type changes are not supported")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
 #[case::wrap_existing_column_in_new_struct(wrap_existing_column_in_new_struct, "different parent")]
-#[case::add_current_default(add_current_default, "Cannot change the metadata")]
-#[case::add_identity_annotation(add_identity_annotation, "Cannot change the metadata")]
+#[case::add_current_default(add_current_default, "does not support allowColumnDefaults")]
+#[case::add_identity_annotation(add_identity_annotation, "delta.identity.start")]
+#[case::add_varchar_type(add_varchar_type, "__CHAR_VARCHAR_TYPE_STRING")]
 #[case::change_physical_name(change_physical_name, "inconsistent physical names")]
 #[tokio::test]
 async fn with_schema_rejects_invalid_target(
