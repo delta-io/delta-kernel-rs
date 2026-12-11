@@ -182,7 +182,7 @@ impl Snapshot {
         let segment_load_start = std::time::Instant::now();
         let (combined_log_segment, new_end_version) = match Self::build_new_segment(
             engine,
-            &existing_snapshot,
+            existing_snapshot.log_segment(),
             log_tail,
             requested_version,
             checkpoint_handling,
@@ -365,13 +365,12 @@ impl Snapshot {
     /// List the log and select the [`NewSegment`] for an incremental update (cases 3 through 8).
     fn build_new_segment(
         engine: &dyn Engine,
-        existing_snapshot: &Snapshot,
+        existing_log_segment: &LogSegment,
         log_tail: Vec<ParsedLogPath>,
         requested_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
     ) -> Result<NewSegment> {
-        let existing_log_segment = existing_snapshot.log_segment();
-        let existing_snapshot_version = existing_snapshot.version();
+        let existing_snapshot_version = existing_log_segment.end_version;
         existing_log_segment.require_original_commits()?;
         let log_root = existing_log_segment.log_root.clone();
         let storage = engine.storage_handler();
@@ -427,7 +426,7 @@ impl Snapshot {
                 new_listed_files,
                 log_root,
                 requested_version,
-                existing_snapshot.last_checkpoint_hint().cloned(),
+                existing_log_segment.last_checkpoint_metadata.clone(),
             )?;
             return Ok(NewSegment::Rebuild(segment));
         }
@@ -497,7 +496,7 @@ impl Snapshot {
             },
             log_root,
             requested_version,
-            existing_snapshot.last_checkpoint_hint().cloned(),
+            existing_log_segment.last_checkpoint_metadata.clone(),
         )?;
 
         Ok(NewSegment::Combined(combined_log_segment))
@@ -517,24 +516,10 @@ impl Snapshot {
         {
             return existing.clone();
         }
-        Arc::new(Self {
-            span: existing.span.clone(),
-            log_segment: existing.log_segment.clone(),
-            table_configuration: existing.table_configuration.clone(),
-            crc: existing.crc.clone(),
-            built_as_latest,
-            skipped_new_checkpoints,
-            retained_checkpoint_type: existing.retained_checkpoint_type,
-            published_checkpoint_hint: existing.published_checkpoint_hint.clone(),
-            #[cfg(feature = "declarative-plans")]
-            checkpoint_info: existing.checkpoint_info.clone(),
-            #[cfg(feature = "declarative-plans")]
-            checkpoint_info_init: Default::default(),
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            checkpoint_action: existing.checkpoint_action.clone(),
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            last_manifest_commit: existing.last_manifest_commit.clone(),
-        })
+        let mut snapshot = existing.copy_state();
+        snapshot.built_as_latest = built_as_latest;
+        snapshot.skipped_new_checkpoints = skipped_new_checkpoints;
+        Arc::new(snapshot)
     }
 
     /// Filters `files` to only those with version above `checkpoint_version`, or clones all if
