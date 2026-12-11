@@ -859,6 +859,7 @@ fn normalized_absolute_marker_and_path(
     }
 }
 
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
 pub(crate) fn widen_dv_stats<'a>(
     stats: Option<&'a str>,
     path: &str,
