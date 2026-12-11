@@ -17,9 +17,8 @@ use self::deletion_vector::DeletionVectorDescriptor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::Scalar;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::{ArrayData, StructData};
+use crate::expressions::ArrayData;
+use crate::expressions::{Scalar, StructData};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -126,6 +125,10 @@ pub(crate) const MAX_VALUES: &str = "maxValues";
 /// Whether the min/max/nullCount stats are tight or wide. Defaults to `true` when absent.
 #[internal_api]
 pub(crate) const TIGHT_BOUNDS: &str = "tightBounds";
+/// Per-column bounds under collations other than UTF-8 binary, keyed by versioned collation
+/// identifier.
+#[internal_api]
+pub(crate) const COLLATION_STATS: &str = "statsWithCollation";
 
 /// Struct-encoded per-file statistics column (checkpoints with `writeStatsAsStruct=true`).
 #[internal_api]
@@ -341,7 +344,16 @@ impl Default for Format {
 // downstream in `TableConfiguration::try_new` via `parse_schema()`. Caching the parsed schema
 // on `Metadata` would eliminate the round-trip.
 #[derive(
-    Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData,
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ToSchema,
+    IntoStructData,
+    TryFromStructData,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
@@ -613,16 +625,31 @@ pub struct Protocol {
     writer_features: Option<Vec<TableFeature>>,
 }
 
-/// Raw, unvalidated form of [`Protocol`] that serde reads before validation. Deserialize-only
-/// (never serialized): `Protocol`'s `#[serde(try_from)]` converts it via [`Protocol::try_new`],
-/// so every deserialization is validated.
-#[derive(Deserialize)]
+/// Raw protocol fields decoded by serde and typed plan results before [`Protocol::try_new`]
+/// validates the feature and version requirements.
+#[derive(Deserialize, ToSchema, TryFromStructData)]
 #[serde(rename_all = "camelCase")]
 struct ProtocolRaw {
     min_reader_version: i32,
     min_writer_version: i32,
     reader_features: Option<Vec<TableFeature>>,
     writer_features: Option<Vec<TableFeature>>,
+}
+
+impl TryFrom<StructData> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        ProtocolRaw::try_from(data)?.try_into()
+    }
+}
+
+impl TryFrom<Scalar> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
 }
 
 impl TryFrom<ProtocolRaw> for Protocol {
@@ -2985,6 +3012,25 @@ mod tests {
                 Err(KernelError::InvalidProtocol(_)),
             ));
         }
+    }
+
+    #[test]
+    fn raw_protocol_has_the_schema_of_protocol() {
+        // The summary plan scans with the schema of `Protocol`, and its rows decode through
+        // `ProtocolRaw`.
+        assert_eq!(ProtocolRaw::to_schema(), Protocol::to_schema());
+    }
+
+    #[test]
+    fn struct_row_with_unknown_feature_names_decodes_them_as_unknown_features() {
+        let protocol = Protocol::try_new_modern(["futureFeature"], ["futureFeature"]).unwrap();
+        let row: StructData = protocol.clone().into();
+
+        let decoded = Protocol::try_from(row).unwrap();
+
+        let unknown = vec![TableFeature::unknown("futureFeature")];
+        assert_eq!(decoded.reader_features(), Some(unknown.as_slice()));
+        assert_eq!(decoded, protocol);
     }
 
     #[rstest]

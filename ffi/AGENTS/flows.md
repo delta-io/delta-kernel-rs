@@ -113,8 +113,7 @@ don't fit a compact tag (struct, array, map, variant, void, and geometry/geograp
 
 ## Commit Range Flow
 
-A `CommitRange` describes a contiguous range of a table's commits. Build one via the commit range
-builder (`ffi/src/commit_range.rs`):
+Use a commit range builder (`ffi/src/commit_range.rs`) to read commit actions or list commit files:
 
 ```
 commit_range_builder_for(path, start_version, engine)
@@ -128,13 +127,31 @@ commit_range_builder_for(path, start_version, engine)
        // in the visitor: commit_action_version / commit_action_timestamp
        //                  commit_action_get_actions(action, engine) -> ExclusiveFileReadResultIterator
        //                    -> read_result_next(...) -> free_read_result_iter(...)
+
+// Alternative: create a separate builder and list files once without materializing a range.
+commit_range_builder_for(path, start_version, engine)
+  -> builder = commit_range_builder_with_end_version(builder, end_version) // optional
+  -> builder = commit_range_builder_with_commit_range_validation(builder, false) // required
+  -> commit_range_builder_into_commit_files(builder)             // consumes builder on success or error
+  -> commit_range_commit_files_next(iter, ctx, visitor)          // repeat until false or error
+  -> free_commit_files_iter(iter)
 ```
 
 Each `commit_range_builder_with_*` call consumes its input handle and returns the updated handle on
-success; on error, it drops the builder. The caller must pass the final returned handle to either
-`commit_range_builder_build` or `free_commit_range_builder`. Release the range with
-`free_commit_range` and the commits iterator with `free_commit_actions_iter`. Each
+success; on error, it drops the builder. The caller must pass the final returned handle to
+`commit_range_builder_build`, `commit_range_builder_into_commit_files`, or
+`free_commit_range_builder`. Release the range with `free_commit_range` and the commits iterator with `free_commit_actions_iter`. Each
 `SharedCommitAction` handed to the visitor must be released with `free_commit_action`.
+
+With the `declarative-cdf-in-dev` feature, a range can also summarize its commits with
+`commit_range_visit_commit_summaries`, or with its `_from_version_zero` variant for a range that
+starts at version 0. Kernel reads the commits through a declarative plan, which the engine's plan
+executor runs, validates the whole range, and then calls the visitor once with every summary.
+`commit_range_visit_commit_summaries` takes the table state before the range, which comes from
+`snapshot_table_state` or from the call for the range before; the `_from_version_zero` variant takes
+none. Both return the state at the range's end version. Release every table state with
+`free_table_state`. The module-level docs in `ffi/src/commit_range/summary.rs` are the source of
+truth for the call sequence, the callback and error contract, and the ownership of table states.
 
 ## Incremental Scan Flow
 

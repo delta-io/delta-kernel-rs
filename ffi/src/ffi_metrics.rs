@@ -9,6 +9,8 @@
 //! - Operation ids are UUIDs in kernel (see [`MetricId`]). Here we report the raw 16 bytes of the
 //!   UUID.
 
+mod declarative_checkpoint_write;
+pub use declarative_checkpoint_write::*;
 mod scan_plan;
 use delta_kernel::metrics as kernel;
 pub use scan_plan::*;
@@ -340,6 +342,35 @@ pub struct ProtocolMetadataLoadFailure {
     pub duration_ns: u64,
 }
 
+/// How the snapshot build used a conventional checkpoint hint.
+///
+/// cbindgen:prefix-with-name=true
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CheckpointHintOutcome {
+    NotEvaluated,
+    UsedHint,
+    UsedNewerCheckpoint,
+    UsedDifferentCheckpoint,
+    Recovered,
+    RecoveryFailed,
+    Unknown,
+}
+
+impl From<kernel::CheckpointHintOutcome> for CheckpointHintOutcome {
+    fn from(outcome: kernel::CheckpointHintOutcome) -> Self {
+        match outcome {
+            kernel::CheckpointHintOutcome::NotEvaluated => Self::NotEvaluated,
+            kernel::CheckpointHintOutcome::UsedHint => Self::UsedHint,
+            kernel::CheckpointHintOutcome::UsedNewerCheckpoint => Self::UsedNewerCheckpoint,
+            kernel::CheckpointHintOutcome::UsedDifferentCheckpoint => Self::UsedDifferentCheckpoint,
+            kernel::CheckpointHintOutcome::Recovered => Self::Recovered,
+            kernel::CheckpointHintOutcome::RecoveryFailed => Self::RecoveryFailed,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// A snapshot was built successfully.
 #[repr(C)]
 pub struct SnapshotBuildSuccess {
@@ -348,6 +379,8 @@ pub struct SnapshotBuildSuccess {
     pub load_type: SnapshotLoadType,
     pub version: u64,
     pub duration_ns: u64,
+    /// Outcome of checkpoint hint discovery for this build.
+    pub checkpoint_hint_outcome: CheckpointHintOutcome,
 }
 
 /// Building a snapshot failed.
@@ -358,6 +391,8 @@ pub struct SnapshotBuildFailure {
     pub load_type: SnapshotLoadType,
     /// Elapsed wall-clock time before failure, in nanoseconds.
     pub duration_ns: u64,
+    /// Outcome of checkpoint hint discovery for this build.
+    pub checkpoint_hint_outcome: CheckpointHintOutcome,
 }
 
 /// A transaction was committed successfully. `operation` is a slice into engine-supplied data
@@ -673,6 +708,92 @@ pub struct LastCheckpointReadCompleted {
     pub duration_ns: u64,
 }
 
+/// Final result of one `Snapshot::publish` call.
+///
+/// cbindgen:prefix-with-name=true
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum PublishOutcome {
+    /// Publication or the returned snapshot's commit-reference update succeeded.
+    Success,
+    /// The original snapshot was returned without submitting commits or changing references.
+    NoOp,
+    /// The API returned an error; publication may have partially or fully succeeded.
+    Fail,
+}
+
+impl From<kernel::PublishOutcome> for PublishOutcome {
+    fn from(outcome: kernel::PublishOutcome) -> Self {
+        match outcome {
+            kernel::PublishOutcome::Success => Self::Success,
+            kernel::PublishOutcome::NoOp => Self::NoOp,
+            kernel::PublishOutcome::Fail => Self::Fail,
+        }
+    }
+}
+
+/// Result of an entered publish phase, independently of the final API result.
+///
+/// cbindgen:prefix-with-name=true
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum PublishPhaseOutcome {
+    /// This phase returned successfully, even if a later phase failed.
+    Success,
+    /// This phase returned an error.
+    Fail,
+}
+
+impl From<kernel::PublishPhaseOutcome> for PublishPhaseOutcome {
+    fn from(outcome: kernel::PublishPhaseOutcome) -> Self {
+        match outcome {
+            kernel::PublishPhaseOutcome::Success => Self::Success,
+            kernel::PublishPhaseOutcome::Fail => Self::Fail,
+        }
+    }
+}
+
+/// Timing and result of an entered publish phase, retained through later failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct PublishPhaseMetrics {
+    /// Wall-clock time in nanoseconds, saturated at `u64::MAX`.
+    pub duration_ns: u64,
+    /// This phase's result, independently of the final API result.
+    pub outcome: PublishPhaseOutcome,
+}
+
+impl From<kernel::PublishPhaseMetrics> for PublishPhaseMetrics {
+    fn from(phase: kernel::PublishPhaseMetrics) -> Self {
+        Self {
+            duration_ns: duration_ns(phase.duration),
+            outcome: phase.outcome.into(),
+        }
+    }
+}
+
+/// One `Snapshot::publish` call completed, including errors and no-ops.
+/// See [`kernel::PublishCompleted`] for count and timing contracts.
+#[repr(C)]
+pub struct PublishCompleted {
+    /// Borrowed context, valid only during the metrics callback.
+    pub ctx: MetricContext,
+    /// Table type from the input snapshot's configuration.
+    pub table_type: TableType,
+    /// Final API result.
+    pub outcome: PublishOutcome,
+    /// Nanoseconds from first entry into the publish span until the span closes.
+    pub duration_ns: u64,
+    /// Time inside the committer, absent if it was skipped.
+    pub committer_phase_metrics: OptionalValue<PublishPhaseMetrics>,
+    /// Reference update and returned snapshot construction, absent if skipped.
+    pub snapshot_reference_update_phase_metrics: OptionalValue<PublishPhaseMetrics>,
+    /// Requested batch size, including resubmissions; zero when the committer was skipped.
+    pub num_commits_submitted: u64,
+    /// Actual reference-update HEAD attempts, including failures and excluding metadata reuse.
+    pub num_metadata_lookups: u64,
+}
+
 /// A `JsonHandler::read_json_files` call completed.
 #[repr(C)]
 pub struct JsonReadCompleted {
@@ -767,6 +888,10 @@ pub enum MetricEvent {
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
     /// Scan-plan report with callback-scoped borrowed fields.
     ScanPlanGenerationCompleted(ScanPlanReport),
+    /// Terminal report with callback-scoped borrowed fields for every outcome.
+    DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
+    /// Completion of a publish API invocation, including no-ops and errors.
+    PublishCompleted(PublishCompleted),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -782,11 +907,13 @@ impl MetricEvent {
     /// Build an FFI event from a kernel event. Note that this event is only valid as long as the
     /// passed argument is still alive, since we might make `KernelStringSlices` out of some
     /// fields.
-    /// Scan-plan events need temporary backing storage and are handled by `with_ffi_event`.
+    /// Compound completion reports need temporary backing storage via `with_ffi_event`.
     pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Option<Self> {
         use kernel::MetricEvent as K;
         Some(match event {
-            K::ScanPlanGenerationCompleted(_) => return None,
+            K::ScanPlanGenerationCompleted(_) | K::DeclarativeCheckpointWriteCompleted(_) => {
+                return None;
+            }
             K::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
                 ctx,
                 table_type,
@@ -849,23 +976,27 @@ impl MetricEvent {
                 load_type,
                 version,
                 duration,
+                checkpoint_hint_outcome,
             }) => Self::SnapshotBuildSuccess(SnapshotBuildSuccess {
                 ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
                 version: *version,
                 duration_ns: duration_ns(*duration),
+                checkpoint_hint_outcome: (*checkpoint_hint_outcome).into(),
             }),
             K::SnapshotBuildFailure(kernel::SnapshotBuildFailure {
                 ctx,
                 table_type,
                 load_type,
                 duration,
+                checkpoint_hint_outcome,
             }) => Self::SnapshotBuildFailure(SnapshotBuildFailure {
                 ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
                 duration_ns: duration_ns(*duration),
+                checkpoint_hint_outcome: (*checkpoint_hint_outcome).into(),
             }),
             K::TransactionCommitSuccess(kernel::TransactionCommitSuccess {
                 ctx,
@@ -964,6 +1095,27 @@ impl MetricEvent {
                 ctx: ctx.into(),
                 outcome: (*outcome).into(),
                 duration_ns: duration_ns(*duration),
+            }),
+            K::PublishCompleted(kernel::PublishCompleted {
+                ctx,
+                table_type,
+                outcome,
+                duration,
+                committer_phase_metrics,
+                snapshot_reference_update_phase_metrics,
+                num_commits_submitted,
+                num_metadata_lookups,
+            }) => Self::PublishCompleted(PublishCompleted {
+                ctx: ctx.into(),
+                table_type: (*table_type).into(),
+                outcome: (*outcome).into(),
+                duration_ns: duration_ns(*duration),
+                committer_phase_metrics: committer_phase_metrics.map(Into::into).into(),
+                snapshot_reference_update_phase_metrics: snapshot_reference_update_phase_metrics
+                    .map(Into::into)
+                    .into(),
+                num_commits_submitted: *num_commits_submitted,
+                num_metadata_lookups: *num_metadata_lookups,
             }),
             K::ChecksumWriteSuccess(kernel::ChecksumWriteSuccess {
                 ctx,
@@ -1100,12 +1252,20 @@ impl MetricEvent {
 
 /// Invoke `f` with the FFI [`MetricEvent`] built from `event`.
 ///
-/// If scan-plan checkpoint conversion fails, log a warning without invoking `f`.
+/// If a report's checkpoint conversion fails, log a warning without invoking `f`.
 pub(crate) fn with_ffi_event(event: &kernel::MetricEvent, f: impl FnOnce(MetricEvent)) {
-    if let kernel::MetricEvent::ScanPlanGenerationCompleted(report) = event {
-        scan_plan::with_event(report, f);
-    } else if let Some(event) = MetricEvent::from_kernel(event) {
-        f(event);
+    match event {
+        kernel::MetricEvent::ScanPlanGenerationCompleted(report) => {
+            scan_plan::with_event(report, f)
+        }
+        kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report) => {
+            declarative_checkpoint_write::with_event(report, f)
+        }
+        _ => {
+            if let Some(event) = MetricEvent::from_kernel(event) {
+                f(event);
+            }
+        }
     }
 }
 
@@ -1219,6 +1379,101 @@ mod tests {
                 .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
             assert_eq!(correlation.as_deref(), Some("lookup"));
         });
+    }
+
+    #[rstest]
+    #[case::success(
+        kernel::PublishOutcome::Success,
+        PublishOutcome::Success,
+        Some(kernel::PublishPhaseOutcome::Success),
+        Some(kernel::PublishPhaseOutcome::Success)
+    )]
+    #[case::no_op(kernel::PublishOutcome::NoOp, PublishOutcome::NoOp, None, None)]
+    #[case::committer_failure(
+        kernel::PublishOutcome::Fail,
+        PublishOutcome::Fail,
+        Some(kernel::PublishPhaseOutcome::Fail),
+        None
+    )]
+    #[case::reference_update_failure(
+        kernel::PublishOutcome::Fail,
+        PublishOutcome::Fail,
+        Some(kernel::PublishPhaseOutcome::Success),
+        Some(kernel::PublishPhaseOutcome::Fail)
+    )]
+    fn publish_conversion_preserves_phases_counts_and_context(
+        #[case] outcome: kernel::PublishOutcome,
+        #[case] expected: PublishOutcome,
+        #[case] committer: Option<kernel::PublishPhaseOutcome>,
+        #[case] update: Option<kernel::PublishPhaseOutcome>,
+    ) {
+        // GIVEN: completed publish work with optional phases, including partial failure.
+        let ctx = kernel::MetricContext {
+            correlation_id: Some("request".into()),
+            table_id: Some("table".into()),
+            table_path: Some("memory:///table/".into()),
+            ..kernel::MetricContext::new(kernel::MetricId::new())
+        };
+        let phase = |outcome| kernel::PublishPhaseMetrics {
+            duration: Duration::from_nanos(17),
+            outcome,
+        };
+        let event = kernel::MetricEvent::PublishCompleted(kernel::PublishCompleted {
+            ctx: ctx.clone(),
+            table_type: kernel::TableType::CatalogManaged,
+            outcome,
+            duration: Duration::from_nanos(23),
+            committer_phase_metrics: committer.map(phase),
+            snapshot_reference_update_phase_metrics: update.map(phase),
+            num_commits_submitted: u64::from(committer.is_some()) * 2,
+            num_metadata_lookups: u64::from(update.is_some()),
+        });
+
+        // WHEN: convert during the callback, while the source context is alive.
+        with_ffi_event(&event, |event| {
+            let MetricEvent::PublishCompleted(report) = event else {
+                panic!("expected PublishCompleted");
+            };
+
+            // THEN: retain phase presence, exact timings, both outcomes, and borrowed context.
+            assert_eq!(report.outcome, expected);
+            assert_eq!(report.table_type, TableType::CatalogManaged);
+            assert_eq!(report.duration_ns, 23);
+            for (actual, expected) in [
+                (&report.committer_phase_metrics, committer),
+                (&report.snapshot_reference_update_phase_metrics, update),
+            ] {
+                let actual: Option<&PublishPhaseMetrics> = actual.into();
+                assert_eq!(actual.map(|p| p.duration_ns), expected.map(|_| 17));
+                assert_eq!(actual.map(|p| p.outcome), expected.map(Into::into));
+            }
+            assert_eq!(
+                report.num_commits_submitted,
+                u64::from(committer.is_some()) * 2
+            );
+            assert_eq!(report.num_metadata_lookups, u64::from(update.is_some()));
+            assert_eq!(report.ctx.operation_id.bytes, ctx.operation_id.as_bytes());
+            for (actual, expected) in [
+                (&report.ctx.correlation_id, "request"),
+                (&report.ctx.table_id, "table"),
+                (&report.ctx.table_path, "memory:///table/"),
+            ] {
+                let actual: Option<&KernelStringSlice> = actual.into();
+                // SAFETY: the source event and its context remain alive through this callback.
+                let actual: &str =
+                    unsafe { TryFromStringSlice::try_from_slice(actual.unwrap()).unwrap() };
+                assert_eq!(actual, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn publish_phase_duration_saturates_at_u64_max() {
+        let phase = PublishPhaseMetrics::from(kernel::PublishPhaseMetrics {
+            duration: Duration::MAX,
+            outcome: kernel::PublishPhaseOutcome::Success,
+        });
+        assert_eq!(phase.duration_ns, u64::MAX);
     }
 
     #[rstest]
@@ -1828,6 +2083,7 @@ mod tests {
         });
     }
 
+    /// The C success event preserves the snapshot load type, version, and recovery outcome.
     #[test]
     fn from_kernel_snapshot_hint_load_type_maps_to_appended_ffi_variant() {
         let event = kernel::MetricEvent::SnapshotBuildSuccess(kernel::SnapshotBuildSuccess {
@@ -1835,6 +2091,7 @@ mod tests {
                 correlation_id: None,
                 ..kernel::MetricContext::new(kernel::MetricId::new())
             },
+            checkpoint_hint_outcome: kernel::CheckpointHintOutcome::Recovered,
             table_type: kernel::TableType::PathBased,
             load_type: kernel::SnapshotLoadType::SnapshotHint,
             version: 7,
@@ -1846,9 +2103,11 @@ mod tests {
             };
             assert_eq!(e.load_type, SnapshotLoadType::SnapshotHint);
             assert_eq!(e.version, 7);
+            assert_eq!(e.checkpoint_hint_outcome, CheckpointHintOutcome::Recovered);
         });
     }
 
+    /// C failure events preserve elapsed time and report failed recovery on the snapshot build.
     #[rstest]
     fn from_kernel_snapshot_lifecycle_failures_preserve_duration(
         #[values(0u64, 53, u64::MAX)] duration_ns: u64,
@@ -1860,6 +2119,7 @@ mod tests {
                 correlation_id: None,
                 ..kernel::MetricContext::new(id)
             },
+            checkpoint_hint_outcome: kernel::CheckpointHintOutcome::RecoveryFailed,
             table_type: kernel::TableType::PathBased,
             load_type: kernel::SnapshotLoadType::SnapshotHint,
             duration,
@@ -1868,7 +2128,9 @@ mod tests {
             assert!(matches!(
                 ffi,
                 MetricEvent::SnapshotBuildFailure(e)
-                    if e.load_type == SnapshotLoadType::SnapshotHint && e.duration_ns == duration_ns
+                    if e.load_type == SnapshotLoadType::SnapshotHint
+                        && e.checkpoint_hint_outcome == CheckpointHintOutcome::RecoveryFailed
+                        && e.duration_ns == duration_ns
             ));
         });
 

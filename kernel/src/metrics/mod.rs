@@ -76,6 +76,14 @@
 //!
 //! [`Engine`]: crate::Engine
 
+mod declarative_checkpoint_write;
+#[cfg(any(feature = "declarative-plans", test))]
+pub(crate) use declarative_checkpoint_write::emit_declarative_checkpoint_write_completed;
+pub use declarative_checkpoint_write::{
+    CheckpointHintWriteMetrics, CheckpointPlanningMetrics, CheckpointWriteMetrics,
+    DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
+    DeclarativeCheckpointWriteReport,
+};
 pub(crate) mod events;
 mod scan_plan;
 #[cfg(any(feature = "declarative-plans", test))]
@@ -96,14 +104,16 @@ mod streaming_metrics_iterator;
 use std::sync::Arc;
 
 pub use events::{
-    CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteFailure, CheckpointWriteMode,
-    CheckpointWriteOutcome, CheckpointWriteStats, CheckpointWriteSuccess, ChecksumWriteFailure,
-    ChecksumWriteOutcome, ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason,
-    CrcReadFailure, CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess,
-    JsonReadCompleted, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
-    LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent,
-    MetricId, ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
-    ProtocolMetadataSource, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,
+    CheckpointHintOutcome, CheckpointOutputStats, CheckpointProcessingStats,
+    CheckpointWriteFailure, CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats,
+    CheckpointWriteSuccess, ChecksumWriteFailure, ChecksumWriteOutcome,
+    ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason, CrcReadFailure,
+    CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted,
+    LastCheckpointReadCompleted, LastCheckpointReadOutcome, LogSegmentLoadFailure,
+    LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent, MetricId,
+    ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
+    ProtocolMetadataSource, PublishCompleted, PublishOutcome, PublishPhaseMetrics,
+    PublishPhaseOutcome, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,
     SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType,
     StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,
     TransactionCommitFailure, TransactionCommitSuccess, emit_json_read_completed,

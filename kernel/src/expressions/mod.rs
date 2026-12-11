@@ -27,7 +27,7 @@ use crate::kernel_predicates::{
     IndirectDataSkippingPredicateEvaluator,
 };
 use crate::mumbling::MumblingBitmap;
-use crate::schema::SchemaRef;
+use crate::schema::{MapType, SchemaRef};
 pub use crate::struct_patch::{ExpressionFieldPatch, ExpressionStructPatch};
 use crate::transforms::{ExpressionTransform, transform_output_type};
 use crate::utils::CollectInto;
@@ -436,6 +436,22 @@ pub struct VariadicExpression {
     pub exprs: Vec<Expression>,
 }
 
+/// Constructs a present map of the declared type from paired key/value expressions.
+///
+/// Keys must be non-null and unique within each row. Keys and values must have their declared
+/// types without implicit casts, and values must respect the declared nullability. These are
+/// producer preconditions; executors may assume valid input. The sync executor checks them and
+/// fails on violations. The Arrow evaluator, also used by sync, supports only
+/// [`DataType::STRING`] keys and values, including for empty maps. Entry order is not meaningful.
+/// Empty entries produce a present empty map.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MapExpression {
+    /// The declared key/value types and value nullability, including for empty maps.
+    pub map_type: MapType,
+    /// Key/value expressions evaluated for each input row.
+    pub entries: Vec<(Expression, Expression)>,
+}
+
 /// A searched SQL `CASE WHEN` expression.
 ///
 /// Conditions are checked in order. The first TRUE condition selects its result expression;
@@ -685,6 +701,8 @@ pub enum Expression {
     Binary(BinaryExpression),
     /// An expression that takes a variable number of expressions as input.
     Variadic(VariadicExpression),
+    /// A typed map constructor. See [`MapExpression`] for the input contract.
+    Map(MapExpression),
     /// A conditional expression with ordered WHEN branches and a required ELSE.
     CaseWhen(CaseWhenExpression),
     /// An expression that the engine defines and implements. Kernel interacts with the expression
@@ -1257,6 +1275,17 @@ impl Expression {
         Self::variadic(VariadicExpressionOp::Array, exprs)
     }
 
+    /// Creates a typed map from paired key/value expressions. See [`MapExpression`].
+    pub fn map_from_entries(
+        map_type: MapType,
+        entries: impl IntoIterator<Item = (Expression, Expression)>,
+    ) -> Self {
+        Self::Map(MapExpression {
+            map_type,
+            entries: entries.into_iter().collect(),
+        })
+    }
+
     /// Creates a searched CASE expression from ordered condition/result `branches` and an
     /// `else_expr` fallback. Empty `branches` return `else_expr` directly.
     /// All branch results and `else_expr` must have the same logical type, including typed NULLs;
@@ -1618,6 +1647,21 @@ impl Display for Expression {
             Variadic(VariadicExpression { op, exprs }) => {
                 write!(f, "{op}({})", format_child_list(exprs))
             }
+            Map(map) => {
+                write!(
+                    f,
+                    "MAP<{}, {}>(",
+                    map.map_type.key_type(),
+                    map.map_type.value_type()
+                )?;
+                for (index, (key, value)) in map.entries.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{key}: {value}")?;
+                }
+                write!(f, ")")
+            }
             CaseWhen(CaseWhenExpression {
                 branches,
                 else_expr,
@@ -1758,14 +1802,33 @@ mod tests {
 
     use super::{
         DataType, Expression as Expr, MapToStructOptions, Predicate as Pred, UnaryExpressionOp,
-        col, column_pred, expr, lit,
+        col, column_name, column_pred, expr, lit,
     };
+    use crate::schema::MapType;
 
     /// Helper function to verify roundtrip serialization/deserialization
     fn assert_roundtrip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
         let json = serde_json::to_string(value).expect("serialization should succeed");
         let deserialized: T = serde_json::from_str(&json).expect("deserialization should succeed");
         assert_eq!(value, &deserialized, "roundtrip should preserve value");
+    }
+
+    #[test]
+    fn typed_map_references_include_both_sides_of_every_entry() {
+        let map = Expr::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, true),
+            [
+                (col!("key"), Expr::cast(col!("count"), DataType::STRING)),
+                (col!("other_key"), col!("value")),
+            ],
+        );
+        let expected = [
+            column_name!("key"),
+            column_name!("count"),
+            column_name!("other_key"),
+            column_name!("value"),
+        ];
+        assert_eq!(map.references(), expected.iter().collect());
     }
 
     #[test]
@@ -1800,6 +1863,17 @@ mod tests {
                     col!("x"),
                 ),
                 "TO_JSON(Column(x), full_precision_timestamps)",
+            ),
+            (
+                Expr::map_from_entries(
+                    MapType::new(DataType::STRING, DataType::STRING, true),
+                    [(col!("key"), col!("value")), (col!("key2"), col!("value2"))],
+                ),
+                "MAP<string, string>(Column(key): Column(value), Column(key2): Column(value2))",
+            ),
+            (
+                Expr::map_from_entries(MapType::new(DataType::STRING, DataType::STRING, false), []),
+                "MAP<string, string>()",
             ),
             (Expr::map_len(col!("m")), "MAP_LEN(Column(m))"),
             (
@@ -2083,9 +2157,13 @@ mod tests {
             assert!(err.to_string().contains("bitmap does not parse"), "{err}");
         }
 
-        #[test]
-        fn test_variadic_expression_roundtrip() {
-            let expr = expr!(coalesce(col("a"), col("b"), "default"));
+        #[rstest::rstest]
+        #[case(expr!(coalesce(col("a"), col("b"), "default")))]
+        #[case(Expression::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, true),
+            [(lit("tag"), Expression::cast(col!("count"), DataType::STRING))]
+        ))]
+        fn test_composite_expression_roundtrip(#[case] expr: Expression) {
             assert_roundtrip(&expr);
         }
 
