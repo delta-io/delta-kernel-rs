@@ -106,6 +106,9 @@ pub enum UnaryPredicateOp {
     ///
     /// [RFC 3986 section 3.1]: https://datatracker.ietf.org/doc/html/rfc3986#section-3.1
     HasUriScheme,
+    /// Returns true when the input struct represents a valid Delta deletion-vector descriptor.
+    /// A null struct or invalid field value yields false. The DV payload is not read.
+    IsValidDeletionVector,
 }
 
 /// A binary predicate operator.
@@ -1716,6 +1719,9 @@ impl Display for Predicate {
             Binary(BinaryPredicate { op, left, right }) => write!(f, "{left} {op} {right}"),
             Unary(UnaryPredicate { op, expr }) => match op {
                 UnaryPredicateOp::IsNull => write!(f, "{expr} IS NULL"),
+                UnaryPredicateOp::IsValidDeletionVector => {
+                    write!(f, "IS_VALID_DELETION_VECTOR({expr})")
+                }
                 UnaryPredicateOp::HasUriScheme => write!(f, "HAS_URI_SCHEME({expr})"),
             },
             Junction(JunctionPredicate { op, preds }) => {

@@ -1,19 +1,24 @@
+use std::sync::Mutex;
+
 use rstest::rstest;
 use serde_json::json;
 use test_utils::assert_batches_sorted_eq;
 
 use super::*;
 use crate::Result;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::arrow::array::RecordBatch;
 use crate::committer::FileSystemCommitter;
+use crate::engine::arrow_conversion::TryIntoKernel;
 use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::Predicate;
-use crate::plans::{Operation, PlanExecutor};
+use crate::plans::{Operation, Plan, PlanExecutor, PlanResult};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
+use crate::scan::StatsOptions;
 use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
-use crate::schema::{ColumnName, StructType};
+use crate::schema::{ColumnName, StructField, StructType, ToSchema as _};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::transaction::declarative::test_utils::{
@@ -125,8 +130,12 @@ fn assembles_create_actions_with_commit_info_first(
     }
 
     // WHEN: Commit actions are assembled from the staged relations.
-    let batches =
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
+    let batches = txn.assemble_commit_batches(
+        &engine,
+        &executor,
+        &txn.prepare_nonfile_actions(&engine)?,
+        None,
+    )?;
     // THEN: CommitInfo comes first, adds preserve their stats, and row ID ranges are contiguous.
     assert_eq!(batches.actions.len(), 2);
     assert_eq!(batches.domain_metadata_changes.len(), 1);
@@ -213,7 +222,7 @@ fn assembles_create_actions_with_commit_info_first(
 }
 
 #[rstest]
-fn rejects_add_relations_with_different_optional_columns(
+fn assembles_add_relations_with_different_optional_columns(
     #[values(false, true)] row_tracking: bool,
 ) -> Result<()> {
     // GIVEN: Staged adds differ in their optional columns.
@@ -238,10 +247,22 @@ fn rejects_add_relations_with_different_optional_columns(
         &[add_with_stats("b", Stats::with_num_records(2)).with_tags(json!({"key": "value"}))],
     )?)?;
 
-    // WHEN/THEN: The raw union rejects incompatible input schemas during action preparation.
-    assert_result_error_with_message(
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?),
-        "schema differing from input 0",
+    let batches = txn.assemble_commit_batches(
+        &engine,
+        &executor,
+        &txn.prepare_nonfile_actions(&engine)?,
+        None,
+    )?;
+    assert_batches_sorted_eq!(
+        vec![
+            "+------+--------------+",
+            "| path | tags         |",
+            "+------+--------------+",
+            "| a    |              |",
+            "| b    | {key: value} |",
+            "+------+--------------+",
+        ],
+        &action_batches(&executor, &batches.actions, ADD_NAME, &["path", "tags"])?
     );
     Ok(())
 }
@@ -264,6 +285,7 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
         engine.as_ref(),
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
+        None,
     )?;
     assert!(batches.domain_metadata_changes.is_empty());
     assert_batches_sorted_eq!(
@@ -328,7 +350,7 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
     )?)?;
 
     // WHEN/THEN: Pre-commit validation rejects the invalid row count before action preparation.
-    assert_result_error_with_message(txn.validate_file_actions(&executor), "numRecords");
+    assert_result_error_with_message(txn.validate_file_actions(&executor, None), "numRecords");
     Ok(())
 }
 
@@ -345,6 +367,7 @@ fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()
         engine.as_ref(),
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
+        None,
     )?;
 
     assert_eq!(batches.actions.len(), 1);
@@ -439,8 +462,12 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
 
     // WHEN: A remove, optional add, and optional empty add relation are prepared with domain
     // removals.
-    let batches =
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
+    let batches = txn.assemble_commit_batches(
+        &engine,
+        &executor,
+        &txn.prepare_nonfile_actions(&engine)?,
+        None,
+    )?;
     // THEN: Domain tombstones and removes preserve their metadata and adds use fresh row IDs.
     assert_eq!(batches.actions.len(), 2);
     assert_eq!(
@@ -551,4 +578,444 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         )?
     );
     Ok(())
+}
+
+#[rstest]
+#[case::first_dv(0)]
+#[case::replace_dv(1)]
+fn commits_deletion_vector_replacement(
+    #[case] version: u64,
+    #[values(false, true)] extended_stats: bool,
+) -> Result<()> {
+    let (url, _dir) = crate::unit_test_utils::copy_test_table("table-with-dv-small")?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default();
+    if version == 0 {
+        let second_commit = url
+            .to_file_path()
+            .unwrap()
+            .join("_delta_log/00000000000000000001.json");
+        std::fs::remove_file(second_commit).map_err(KernelError::from)?;
+    }
+    let snapshot = crate::Snapshot::builder_for(url.clone()).build(&engine)?;
+    let old = test_utils::read_actions_from_commit(&url, version, "add")
+        .unwrap()
+        .remove(0);
+    let mut original: serde_json::Value =
+        serde_json::from_str(old["stats"].as_str().unwrap()).unwrap();
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_stats(StatsOptions::all_struct())
+        .build()?;
+    let mut inputs = Vec::new();
+    for batch in scan.scan_metadata(&engine)? {
+        let batch = batch?
+            .scan_files
+            .apply_selection_vector()?
+            .try_into_record_batch()?;
+        let schema: StructType = batch
+            .schema()
+            .try_into_kernel()
+            .map_err(KernelError::from)?;
+        inputs.push(PlanBuilder::relation_source(executor.create_ref(
+            "scan",
+            Arc::new(schema),
+            batch,
+        )?));
+    }
+    let mut files = PlanBuilder::union_all(inputs)?;
+    if extended_stats {
+        files = files.project_patch(|p| {
+            p.drop("stats")
+                .append_at(
+                    [STATS_PARSED_NAME],
+                    StructField::nullable("extension", DataType::STRING),
+                    lit("custom"),
+                )
+                .append_at(
+                    [STATS_PARSED_NAME, "minValues"],
+                    StructField::nullable("historical", DataType::LONG),
+                    lit(17i64),
+                )
+        })?;
+        original["extension"] = json!("custom");
+        original["minValues"]["historical"] = json!(17);
+    }
+    let files = executor.execute_and_retain("files", files.build()?)?;
+    let new_dv = json!({"storageType": "i", "pathOrInlineDv": "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L", "sizeInBytes": 44, "cardinality": 6});
+    let descriptors = stage_descriptors(
+        &executor,
+        [json!({"path":old["path"],"deletionVector":new_dv})],
+    )?;
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    txn.commit_timestamp = 1234;
+    txn.update_deletion_vectors_ref(descriptors, files)?;
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    let committed = crate::Snapshot::builder_for(url.clone()).build(&engine)?;
+    let adds = test_utils::read_actions_from_commit(&url, committed.version(), "add").unwrap();
+    let removes =
+        test_utils::read_actions_from_commit(&url, committed.version(), "remove").unwrap();
+    assert_eq!((adds.len(), removes.len()), (1, 1));
+    assert_eq!(adds[0]["deletionVector"], new_dv);
+    assert_eq!(adds[0]["dataChange"], true);
+    assert_eq!(removes[0]["dataChange"], true);
+    assert_eq!(removes[0]["deletionTimestamp"], 1234);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(removes[0]["stats"].as_str().unwrap()).unwrap(),
+        original
+    );
+    assert_eq!(removes[0]["deletionVector"], old["deletionVector"]);
+    for field in [
+        "path",
+        "size",
+        "modificationTime",
+        "tags",
+        "partitionValues",
+    ] {
+        assert_eq!(adds[0][field], old[field]);
+    }
+    let mut active = Vec::new();
+    for batch in committed.scan_builder().build()?.scan_metadata(&engine)? {
+        active = batch?.visit_scan_files(active, |files, file| files.push(file))?;
+    }
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].dv_info.cardinality()?, Some(6));
+    original["tightBounds"] = json!(false);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(adds[0]["stats"].as_str().unwrap()).unwrap(),
+        original,
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::missing(&["a"], &["b"], Some("Missing scan file"))]
+#[case::duplicate_requests(&["a","a"], &["a"], Some("Duplicate file path"))]
+#[case::duplicate_matches(&["a","b"], &["a","a"], Some("Duplicate file path"))]
+#[case::unrelated_duplicates(&["a"], &["a","b","b"], None)]
+#[case::empty(&[], &["b","b"], None)]
+fn validates_deletion_vector_paths_per_call(
+    #[case] requests: &[&str],
+    #[case] files: &[&str],
+    #[case] expected: Option<&str>,
+) -> Result<()> {
+    let (engine, snapshot, _dir) = load_test_table("table-with-dv-small")?;
+    let executor = SyncPlanExecutor::default();
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Delete, "test-engine", true)
+        .with_execution_mode::<Declarative>()
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let descriptors = stage_descriptors(
+        &executor,
+        requests.iter().map(|path| {
+            json!({"path":path, "deletionVector":{
+                "storageType":"i","pathOrInlineDv":"00000","sizeInBytes":4,"cardinality":1
+            }})
+        }),
+    )?;
+    let scan = stage_rows(
+        &executor,
+        scan_row_schema_with_parsed_columns(
+            Some(schema_ref! { nullable "numRecords": LONG }),
+            None,
+        )?,
+        files.iter().map(|path| {
+            json!({
+                "path":path, "size":10, "modificationTime":100,
+                "stats_parsed": (*path == "a").then(|| json!({"numRecords":2})),
+                "fileConstantValues":{"partitionValues":{}}
+            })
+        }),
+    )?;
+    txn.update_deletion_vectors_ref(descriptors, scan)?;
+    let result = txn
+        .prepare_dv_updates(&executor)
+        .and_then(|dvs| txn.validate_file_actions(&executor, dvs.as_ref()));
+    if let Some(expected) = expected {
+        assert_result_error_with_message(result, expected);
+    } else {
+        assert_eq!(result?, requests.len() as u64);
+    }
+    Ok(())
+}
+
+#[test]
+fn dv_replacements_preserve_row_ids_across_staging_calls() -> Result<()> {
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default();
+    let mut create = create_table(
+        dir.path().to_string_lossy(),
+        schema_ref! { not_null "id": LONG },
+        "test-engine",
+        true,
+    )
+    .with_table_properties([
+        ("delta.enableRowTracking", "true"),
+        ("delta.enableDeletionVectors", "true"),
+    ])
+    .with_execution_mode::<Declarative>()
+    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let stats_schema = create.stats_schema()?;
+    create.add_files_ref(make_ref(
+        &executor,
+        &["a", "b"].map(|path| {
+            add_with_stats(path, Stats::with_num_records(5)).with_stats_schema(stats_schema.clone())
+        }),
+    )?)?;
+    create
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    let url = url::Url::from_directory_path(dir.path()).unwrap();
+    let old = test_utils::read_actions_from_commit(&url, 0, ADD_NAME).unwrap();
+    let snapshot = crate::Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Update, "test-engine", true)
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    txn.ack_row_tracking_preservation();
+    txn.add_files_ref(make_ref(
+        &executor,
+        &[add_with_stats("fresh", Stats::with_num_records(2)).with_stats_schema(stats_schema)],
+    )?)?;
+    for (index, file) in old.iter().enumerate() {
+        let stats =
+            schema_ref! { nullable "numRecords": LONG, nullable (format!("extra{index}")): LONG };
+        let scan = stage_rows(
+            &executor,
+            scan_row_schema_with_parsed_columns(Some(stats), None)?,
+            [json!({
+                "path":file["path"], "modificationTime":file["modificationTime"], "size":file["size"],
+                "stats": r#"{"legacy":true}"#,
+                "stats_parsed":{"numRecords":5, (format!("extra{index}")):17},
+                "fileConstantValues":{"partitionValues":{}, "baseRowId":file["baseRowId"], "defaultRowCommitVersion":file["defaultRowCommitVersion"]}
+            })],
+        )?;
+        let descriptors = stage_descriptors(
+            &executor,
+            [
+                json!({"path":file["path"],"deletionVector":{"storageType":"i","pathOrInlineDv":"00000","sizeInBytes":4,"cardinality":1}}),
+            ],
+        )?;
+        txn.update_deletion_vectors_ref(descriptors, scan)?;
+    }
+    let executor = RecordingExecutor {
+        inner: executor,
+        calls: Mutex::default(),
+    };
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    let calls = executor.calls.lock().unwrap();
+    assert_eq!(&calls[..2], ["dv_updates", "precommit"]);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.as_str() == "dv_updates")
+            .count(),
+        1
+    );
+    let adds = test_utils::read_actions_from_commit(&url, 1, ADD_NAME).unwrap();
+    for (index, file) in old.into_iter().enumerate() {
+        let replacement = adds.iter().find(|add| add["path"] == file["path"]).unwrap();
+        let stats: serde_json::Value =
+            serde_json::from_str(replacement["stats"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            stats,
+            json!({"numRecords":5, "tightBounds":false, (format!("extra{index}")):17})
+        );
+        assert_eq!(replacement["baseRowId"], file["baseRowId"]);
+        assert_eq!(
+            replacement["defaultRowCommitVersion"],
+            file["defaultRowCommitVersion"]
+        );
+    }
+    let fresh = adds.iter().find(|add| add["path"] == "fresh").unwrap();
+    assert_eq!(fresh["baseRowId"], 10);
+    assert_eq!(fresh["defaultRowCommitVersion"], 1);
+    let domains = test_utils::read_actions_from_commit(&url, 1, DOMAIN_METADATA_NAME).unwrap();
+    let tracking = domains
+        .iter()
+        .find(|domain| domain["domain"] == ROW_TRACKING_DOMAIN_NAME)
+        .unwrap();
+    assert_eq!(
+        parse_row_tracking_high_water_mark(tracking["configuration"].as_str().unwrap())?,
+        11
+    );
+    Ok(())
+}
+
+fn stage_descriptors(
+    executor: &SyncPlanExecutor,
+    rows: impl IntoIterator<Item = serde_json::Value>,
+) -> KernelResult<RelationRef> {
+    stage_rows(
+        executor,
+        schema_ref! {
+            nullable "path": STRING,
+            nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+        },
+        rows,
+    )
+}
+
+#[rstest]
+#[case::unchanged("unchanged", "unchanged deletion vector")]
+#[case::empty_path("emptyPath", "Invalid deletion vector descriptor or path")]
+#[case::null_path("nullPath", "Invalid deletion vector descriptor or path")]
+#[case::null_descriptor("nullDv", "Invalid deletion vector descriptor or path")]
+#[case::invalid_descriptor("invalidDv", "Invalid deletion vector descriptor or path")]
+#[case::bad_stats("badStats", "numRecords")]
+#[case::missing_num_records("noCount", "numRecords")]
+#[case::negative_count("negativeCount", "numRecords")]
+#[case::explicit_remove("extraRemove", "Duplicate file action")]
+#[case::explicit_add("extraAdd", "Duplicate file action")]
+#[case::second_update("extraUpdate", "Duplicate file action")]
+fn invalid_deletion_vector_transaction_leaves_log_unchanged(
+    #[case] scenario: &str,
+    #[case] expected: &str,
+) -> Result<()> {
+    let (url, _dir) = crate::unit_test_utils::copy_test_table("table-with-dv-small")?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default();
+    let snapshot = crate::Snapshot::builder_for(url.clone()).build(&engine)?;
+    let version = snapshot.version();
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Delete, "test-engine", true)
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let dv = json!({"storageType":"i","pathOrInlineDv":"00000","sizeInBytes":4,"cardinality":1});
+    let path = match scenario {
+        "emptyPath" => json!(""),
+        "nullPath" => json!(null),
+        _ => json!("file"),
+    };
+    let new_dv = match scenario {
+        "nullDv" => json!(null),
+        "invalidDv" => {
+            json!({"storageType":"u","pathOrInlineDv":"invalid","sizeInBytes":4,"cardinality":1})
+        }
+        _ => dv.clone(),
+    };
+    let descriptors = stage_descriptors(&executor, [json!({"path":path,"deletionVector":new_dv})])?;
+    let stats = match scenario {
+        "badStats" => json!(null),
+        "noCount" => json!({}),
+        "negativeCount" => json!({"numRecords":-1}),
+        _ => json!({"numRecords":5}),
+    };
+    let scan = stage_rows(
+        &executor,
+        scan_row_schema_with_parsed_columns(
+            Some(schema_ref! { nullable "numRecords": LONG }),
+            None,
+        )?,
+        [json!({
+            "path":"file","size":10,"modificationTime":100,"stats_parsed":stats,
+            "deletionVector":(scenario=="unchanged").then_some(dv),
+            "fileConstantValues":{"partitionValues":{}}
+        })],
+    )?;
+    match scenario {
+        "extraRemove" => txn.remove_files_ref(scan.clone())?,
+        "extraUpdate" => txn.update_deletion_vectors_ref(descriptors.clone(), scan.clone())?,
+        "extraAdd" => txn.add_files_ref(make_ref(
+            &executor,
+            &[add_with_stats("file", Stats::with_num_records(5))
+                .with_stats_schema(txn.stats_schema()?)],
+        )?)?,
+        _ => {}
+    }
+    txn.update_deletion_vectors_ref(descriptors, scan)?;
+    assert_result_error_with_message(txn.commit_declarative(&engine, &executor), expected);
+    assert_eq!(
+        crate::Snapshot::builder_for(url).build(&engine)?.version(),
+        version
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::disabled_with_no_rows(false, false, true, false, Some("deletionVectors"))]
+#[case::append_only_with_rows(true, true, true, true, Some("Append-only"))]
+#[case::append_only_without_rows(true, true, true, false, None)]
+#[case::append_only_reorganization(true, true, false, true, None)]
+fn dv_commit_checks_effective_table_features(
+    #[case] dv_enabled: bool,
+    #[case] append_only: bool,
+    #[case] data_change: bool,
+    #[case] has_update: bool,
+    #[case] expected: Option<&str>,
+) -> Result<()> {
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default();
+    let snapshot = create_table(
+        dir.path().to_string_lossy(),
+        schema_ref! { not_null "id": LONG },
+        "test-engine",
+        true,
+    )
+    .with_table_properties([
+        ("delta.enableDeletionVectors", dv_enabled.to_string()),
+        ("delta.appendOnly", append_only.to_string()),
+    ])
+    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .commit(&engine)?
+    .unwrap_post_commit_snapshot();
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", data_change)
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let scan = stage_rows(
+        &executor,
+        scan_row_schema_with_parsed_columns(
+            Some(schema_ref! { nullable "numRecords": LONG }),
+            None,
+        )?,
+        [json!({
+            "path":"file","size":10,"modificationTime":100,"stats_parsed":{"numRecords":5},
+            "fileConstantValues":{"partitionValues":{}}
+        })],
+    )?;
+    let descriptors = stage_descriptors(&executor,has_update.then(||json!({
+        "path":"file","deletionVector":{"storageType":"i","pathOrInlineDv":"00000","sizeInBytes":4,"cardinality":1}
+    })))?;
+    txn.update_deletion_vectors_ref(descriptors, scan)?;
+    let result = txn.commit_declarative(&engine, &executor);
+    if let Some(expected) = expected {
+        assert_result_error_with_message(result, expected);
+    } else {
+        result?.unwrap_committed();
+    }
+    Ok(())
+}
+
+struct RecordingExecutor {
+    inner: SyncPlanExecutor,
+    calls: Mutex<Vec<String>>,
+}
+
+impl PlanExecutor for RecordingExecutor {
+    fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+        let name = match &op {
+            Operation::QueryPlan(plan)
+                if plan.schema == *super::super::precommit::CheckResults::schema_ref() =>
+            {
+                "precommit"
+            }
+            _ => "execute",
+        };
+        self.calls.lock().unwrap().push(name.to_owned());
+        self.inner.execute_op(op)
+    }
+
+    fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
+        self.calls.lock().unwrap().push(name.to_owned());
+        self.inner.execute_and_retain(name, plan)
+    }
 }

@@ -2,7 +2,8 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{CheckResults, StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
-use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
+use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit};
+use crate::plans::ir::nodes::Agg;
 use crate::schema::DataType;
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
@@ -148,6 +149,146 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
     }
 }
 
+/// Rejects duplicate adds, duplicate removes, and an add/remove pair with the same file identity.
+pub(in crate::transaction::declarative) struct FileActionUniquenessCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct FileActionUniquenessError {
+    path: String,
+    adds: i64,
+    removes: i64,
+    remove_dv_has_path: Option<bool>,
+}
+
+impl StagedDataCheck for FileActionUniquenessCheck {
+    type ErrorInfo = FileActionUniquenessError;
+
+    const NAME: &'static str = "fileActionUniqueness";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.file_action_uniqueness.as_ref()
+    }
+
+    fn path_aggregates(&self) -> Vec<(&'static str, Agg)> {
+        vec![
+            ("adds", Agg::count(column_name!("add.path"))),
+            ("removes", Agg::count(column_name!("remove.path"))),
+            (
+                "removeDvHasPath",
+                Agg::first_non_null(column_name!("removeDvHasPath")),
+            ),
+        ]
+    }
+
+    fn project_error(&self) -> Expression {
+        // DV replacements validate their old and new identities in DvUpdateCheck.
+        let same_identity = Predicate::and_from([
+            col!("adds").gt(lit(0i64)),
+            col!("removes").gt(lit(0i64)),
+            col!("removeDvHasPath").is_null(),
+            col!("dvMarker").is_null(),
+        ]);
+        let failed = Predicate::or_from([
+            col!("adds").gt(lit(1i64)),
+            col!("removes").gt(lit(1i64)),
+            same_identity,
+            col!("removeDvHasPath").eq(lit(false)),
+        ]);
+        Expression::struct_with_nullability_from(
+            [
+                col!("path"),
+                col!("adds"),
+                col!("removes"),
+                col!("removeDvHasPath"),
+            ],
+            Expression::from(failed),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        if sample.remove_dv_has_path == Some(false) {
+            return Ok(KernelError::missing_data(
+                "DeletionVector is missing required field 'pathOrInlineDv'",
+            ));
+        }
+        let path = &sample.path;
+        let message = if sample.adds > 1 {
+            format!("Transaction contains multiple AddFile actions for path '{path}'")
+        } else if sample.removes > 1 {
+            format!("Transaction contains multiple RemoveFile actions for path '{path}'")
+        } else {
+            format!(
+                "Transaction contains AddFile and RemoveFile actions for path '{path}' without a deletion vector"
+            )
+        };
+        Ok(KernelError::invalid_transaction_state(message))
+    }
+}
+
+/// Requires the existing row IDs and default commit version on ordinary removes from a row-tracked
+/// table.
+pub(in crate::transaction::declarative) struct RowTrackingFieldsCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct RowTrackingFieldsError {
+    path: Option<String>,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+}
+
+impl StagedDataCheck for RowTrackingFieldsCheck {
+    type ErrorInfo = RowTrackingFieldsError;
+    const NAME: &'static str = "rowTrackingFields";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.row_tracking_fields.as_ref()
+    }
+
+    fn project_error(&self) -> Expression {
+        let invalid =
+            |value: Expression| Predicate::or(value.clone().is_null(), value.lt(lit(0i64)));
+        let failed = Predicate::and_from([
+            col!("remove").is_not_null(),
+            col!("dvMarker").is_null(),
+            Predicate::or(
+                invalid(col!("baseRowId")),
+                invalid(col!("defaultRowCommitVersion")),
+            ),
+        ]);
+        Expression::struct_with_nullability_from(
+            [
+                col!("remove.path"),
+                col!("baseRowId"),
+                col!("defaultRowCommitVersion"),
+            ],
+            Expression::from(failed),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let path = sample.path.as_deref().unwrap_or("<null>");
+        for (name, value) in [
+            ("baseRowId", sample.base_row_id),
+            ("defaultRowCommitVersion", sample.default_row_commit_version),
+        ] {
+            match value {
+                None => {
+                    return Ok(KernelError::missing_data(format!(
+                        "File '{path}' is missing required row-tracking field '{name}' when row tracking is enabled"
+                    )));
+                }
+                Some(v) if v < 0 => {
+                    return Ok(KernelError::invalid_transaction_state(format!(
+                        "File '{path}' has negative row-tracking field '{name}': {v}; {name} must be non-negative"
+                    )));
+                }
+                _ => (),
+            }
+        }
+        Err(invalid_summary("Row-tracking fields passed their check"))
+    }
+}
+
 /// Rejects every staged remove when selected for an append-only, data-changing transaction.
 /// The materialized error contains the remove `path`, which may be null.
 pub(in crate::transaction::declarative) struct AppendOnlyCheck;
@@ -228,6 +369,38 @@ impl StagedDataCheck for NumRecordsCheck {
             ))),
             Some(_) => Err(invalid_summary("Record count is non-negative")),
         }
+    }
+}
+
+/// Rejects a non-null clustering provider when the clustering writer feature is absent.
+pub(in crate::transaction::declarative) struct ClusteringProviderCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct ClusteringProviderError {
+    provider: String,
+}
+
+impl StagedDataCheck for ClusteringProviderCheck {
+    type ErrorInfo = ClusteringProviderError;
+
+    const NAME: &'static str = "clusteringProviderError";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.clustering_provider_error.as_ref()
+    }
+
+    fn project_error(&self) -> Expression {
+        Expression::struct_with_nullability_from(
+            [col!("clusteringProvider")],
+            Expression::from(col!("clusteringProvider").is_not_null()),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "clusteringProvider requires the 'clustering' writer feature; got '{}'",
+            sample.provider
+        )))
     }
 }
 
@@ -379,6 +552,23 @@ impl PartitionValuesCheck {
         );
         Ok(Self { columns })
     }
+
+    pub(in crate::transaction::declarative) fn mismatch(&self, values: Expression) -> Predicate {
+        // `new` checks that the column count fits in an i32.
+        let num_columns = self.columns.len() as i32;
+        let mut mismatches = vec![
+            // `MAP_LEN` and `MAP_HAS_KEY` return NULL for a NULL map.
+            Predicate::is_null(values.clone()),
+            Predicate::ne(values.clone().map_len(), lit(num_columns)),
+        ];
+        for column in &self.columns {
+            mismatches.push(Predicate::not(Predicate::map_has_key(
+                values.clone(),
+                lit(column.as_str()),
+            )));
+        }
+        Predicate::or_from(mismatches)
+    }
 }
 
 impl StagedDataCheck for PartitionValuesCheck {
@@ -403,23 +593,9 @@ impl StagedDataCheck for PartitionValuesCheck {
     /// A map with exactly N entries that contains all N columns has no other keys, so this also
     /// rejects extra and duplicate keys.
     fn project_error(&self) -> Expression {
-        let partition_values = || col!("add.partitionValues");
-        // `new` checks that the column count fits in an i32.
-        let num_columns = self.columns.len() as i32;
-        let mut mismatches = vec![
-            // `MAP_LEN` and `MAP_HAS_KEY` return NULL for a NULL map.
-            Predicate::is_null(partition_values()),
-            Predicate::ne(partition_values().map_len(), lit(num_columns)),
-        ];
-        for column in &self.columns {
-            mismatches.push(Predicate::not(Predicate::map_has_key(
-                partition_values(),
-                lit(column.as_str()),
-            )));
-        }
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("add")),
-            Predicate::or_from(mismatches),
+            self.mismatch(col!("add.partitionValues")),
         );
         Expression::struct_with_nullability_from(
             [col!("add.path"), lit(self.columns.join(", "))],

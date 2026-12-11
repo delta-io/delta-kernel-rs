@@ -50,7 +50,7 @@ percent-encoding = "2"
 rand = "0.9"
 roaring = "0.11.2"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["unbounded_depth"] }
+serde_json = { version = "1", features = ["unbounded_depth", "raw_value"] }
 serde_stacker = "0.1"
 stacker = "0.1"
 strum = { version = "0.28", features = ["derive"] }
@@ -119,7 +119,7 @@ arrow-expression = ["need-arrow", "dep:chrono-tz"]
 schema-diff = []
 
 # Declarative plan IR (experimental).
-declarative-plans = ["internal-api", "dep:prost", "dep:prost-build"]
+declarative-plans = ["test_utils/declarative-plans", "internal-api", "dep:prost", "dep:prost-build"]
 
 # Experimental, temporary feature flag guarding the in-progress declarative plans for change data
 # feed. The APIs it enables may change without notice.

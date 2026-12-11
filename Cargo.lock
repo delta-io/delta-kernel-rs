@@ -1517,6 +1517,7 @@ dependencies = [
  "delta_kernel_default_engine",
  "reqwest 0.13.2",
  "rstest",
+ "rstest_reuse",
  "serde_json",
  "tempfile",
  "test_utils",

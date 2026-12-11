@@ -13,17 +13,20 @@ use delta_kernel::snapshot::{CheckpointWriteResult, ChecksumWriteResult};
 use delta_kernel::transaction::create_table::create_table;
 use rstest::rstest;
 use serde_json::json;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    CapturingReporter, add_commit, assert_result_error_with_message,
+    CapturingReporter, add_commit, assert_result_error_with_message, commit_modes,
     install_thread_local_metrics_reporter, test_table_setup_mt,
 };
 use url::Url;
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::v1_checkpoint(false)]
 #[case::v2_checkpoint(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_checkpoint_and_checksum_return_updated_snapshots(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] v2_checkpoint: bool,
 ) -> delta_kernel::Result<()> {
     // ===== GIVEN =====
@@ -33,11 +36,13 @@ async fn test_checkpoint_and_checksum_return_updated_snapshots(
     if v2_checkpoint {
         builder = builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")]);
     }
-    let committed = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap();
+    let snapshot = builder
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // Precondition: no checkpoint, no CRC
     let seg = snapshot.log_segment();
@@ -79,22 +84,27 @@ async fn test_checkpoint_and_checksum_return_updated_snapshots(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::v1_checkpoint(false)]
 #[case::v2_checkpoint(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_checkpoint_already_exists(#[case] v2_checkpoint: bool) -> delta_kernel::Result<()> {
+async fn test_checkpoint_already_exists(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+    #[case] v2_checkpoint: bool,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let schema = schema_ref! { nullable "id": INTEGER };
     let mut builder = create_table(&table_path, schema, "test_engine", true);
     if v2_checkpoint {
         builder = builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")]);
     }
-    let committed = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap();
+    let snapshot = builder
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // First checkpoint writes successfully
     let (result, snapshot_w_ckpt) = snapshot.checkpoint(engine.as_ref(), None)?;

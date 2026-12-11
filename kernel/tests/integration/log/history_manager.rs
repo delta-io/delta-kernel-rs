@@ -12,8 +12,10 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Snapshot, Version};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder, VersionTarget};
-use test_utils::{build_snapshot, test_table_setup};
+use test_utils::transaction::prelude::*;
+use test_utils::{build_snapshot, commit_modes, test_table_setup};
 use url::Url;
 
 use crate::common::write_utils::get_simple_int_schema;
@@ -68,29 +70,35 @@ async fn test_get_earliest_commit(
 /// explicit, distinct per-commit modification times, which the in-memory sweep can't provide
 /// (see `version_at_timestamp_max`). Resolution correctness across layouts is covered by the
 /// `history_manager` unit tests.
-#[test]
-fn test_at_timestamp_resolves_to_intermediate_version() -> delta_kernel::Result<()> {
+#[apply(commit_modes)]
+
+fn test_at_timestamp_resolves_to_intermediate_version(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // v0: CreateTable
     let schema = get_simple_int_schema();
     let mut snap = create_table(&table_path, schema, "AtTimestampTest/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // v1..=4: noop commits (each writes a metaData-free, add-free commit JSON).
     for _ in 1..=4 {
-        snap = test_utils::begin_transaction_with(
-            snap.clone(),
-            engine.as_ref(),
-            delta_kernel::transaction::UpdateTableOperation::Write,
-            "AtTimestampTest",
-            true,
-            |builder| builder,
-        )?
-        .commit(engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        snap = txn_mode
+            .begin_transaction_with(
+                snap.clone(),
+                engine.as_ref(),
+                delta_kernel::transaction::UpdateTableOperation::Write,
+                "AtTimestampTest",
+                true,
+                |builder| builder,
+            )?
+            .commit_and_load(&txn_mode, engine.as_ref())?;
     }
 
     // Set each commit's mtime to a distinct, monotonic value (in ms).

@@ -10,6 +10,7 @@ use update_table::intermediate_dv_schema;
 use write_validation::RowTrackingEnablement;
 
 use super::actions::{build_add_action_projection, build_remove_action_projection};
+use super::exec_mode::StagedDataChanges;
 use super::stats_verifier::StatsColumnVerifier;
 use super::{
     CommitResult, EngineDataResultIterator, Imperative, NonfileCommitActions, PostCommitInputs,
@@ -94,7 +95,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
-        self.validate_commit()?;
+        self.validate_commit(self.staged_data_changes.has_dv_updates())?;
         self.validate_file_actions()?;
 
         // === Action generation ===

@@ -23,10 +23,11 @@ use delta_kernel::{KernelError, KernelResult, Snapshot};
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::{Deserializer, json};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    AddFilePartitionKeyModify, assert_result_error_with_message, into_record_batch,
-    load_and_begin_transaction_with, modify_add_file_partition_keys, set_json_value,
-    setup_test_tables, test_read,
+    AddFilePartitionKeyModify, assert_result_error_with_message, commit_modes, into_record_batch,
+    modify_add_file_partition_keys, set_json_value, setup_test_tables, test_read,
 };
 
 use crate::common::write_utils::{
@@ -34,8 +35,11 @@ use crate::common::write_utils::{
     validate_txn_id, write_data_and_check_result_and_stats,
 };
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_append() -> KernelResult<(), Box<dyn std::error::Error>> {
+async fn test_append(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> KernelResult<(), Box<dyn std::error::Error>> {
     // setup tracing
     let _ = tracing_subscriber::fmt::try_init();
     // create a simple table: one int column named 'number'
@@ -44,10 +48,17 @@ async fn test_append() -> KernelResult<(), Box<dyn std::error::Error>> {
     for (table_url, engine, store, table_name) in
         setup_test_tables(schema.clone(), &[], None, "test_table").await?
     {
+        let txn_mode = txn_mode.for_store(store.clone());
         // write data out by spawning async tasks to simulate executors
         let engine = Arc::new(engine);
-        write_data_and_check_result_and_stats(table_url.clone(), schema.clone(), engine.clone(), 1)
-            .await?;
+        write_data_and_check_result_and_stats(
+            &txn_mode,
+            table_url.clone(),
+            schema.clone(),
+            engine.clone(),
+            1,
+        )
+        .await?;
 
         let commit1 = store
             .get(&Path::from(format!(
@@ -124,8 +135,11 @@ async fn test_append() -> KernelResult<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_no_add_actions() -> delta_kernel::Result<()> {
+async fn test_no_add_actions(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // setup tracing
     let _ = tracing_subscriber::fmt::try_init();
     // create a simple table: one int column named 'number'
@@ -134,7 +148,8 @@ async fn test_no_add_actions() -> delta_kernel::Result<()> {
     for (table_url, engine, store, table_name) in
         setup_test_tables(schema.clone(), &[], None, "test_table").await?
     {
-        let txn = load_and_begin_transaction_with(
+        let txn_mode = txn_mode.for_store(store.clone());
+        let txn = txn_mode.load_and_begin_transaction_with(
             table_url.clone(),
             &engine,
             UpdateTableOperation::Write,
@@ -144,7 +159,7 @@ async fn test_no_add_actions() -> delta_kernel::Result<()> {
         )?;
 
         // Commit without adding any add files
-        assert!(txn.commit(&engine)?.is_committed());
+        assert!(txn.commit_in(&txn_mode, &engine)?.is_committed());
 
         let commit1 = store
             .get(&Path::from(format!(
@@ -166,21 +181,37 @@ async fn test_no_add_actions() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_append_twice() -> delta_kernel::Result<()> {
+async fn test_append_twice(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // setup tracing
     let _ = tracing_subscriber::fmt::try_init();
     // create a simple table: one int column named 'number'
     let schema = get_simple_int_schema();
 
-    for (table_url, engine, _, _) in
+    for (table_url, engine, store, _) in
         setup_test_tables(schema.clone(), &[], None, "test_table").await?
     {
+        let txn_mode = txn_mode.for_store(store.clone());
         let engine = Arc::new(engine);
-        write_data_and_check_result_and_stats(table_url.clone(), schema.clone(), engine.clone(), 1)
-            .await?;
-        write_data_and_check_result_and_stats(table_url.clone(), schema.clone(), engine.clone(), 2)
-            .await?;
+        write_data_and_check_result_and_stats(
+            &txn_mode,
+            table_url.clone(),
+            schema.clone(),
+            engine.clone(),
+            1,
+        )
+        .await?;
+        write_data_and_check_result_and_stats(
+            &txn_mode,
+            table_url.clone(),
+            schema.clone(),
+            engine.clone(),
+            2,
+        )
+        .await?;
 
         test_read(
             &ArrowEngineData::new(
@@ -204,11 +235,12 @@ async fn test_append_twice() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::local_write_state(false)]
 #[case::transported_write_state(true)]
 #[tokio::test]
 async fn test_append_partitioned(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] transport_write_state: bool,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
     // setup tracing
@@ -227,7 +259,8 @@ async fn test_append_partitioned(
     for (table_url, engine, store, table_name) in
         setup_test_tables(table_schema.clone(), &[partition_col], None, "test_table").await?
     {
-        let mut txn = load_and_begin_transaction_with(
+        let txn_mode = txn_mode.for_store(store.clone());
+        let mut txn = txn_mode.load_and_begin_transaction_with(
             table_url.clone(),
             &engine,
             UpdateTableOperation::Write,
@@ -279,11 +312,11 @@ async fn test_append_partitioned(
 
         let add_files_metadata = futures::future::join_all(tasks).await.into_iter().flatten();
         for meta in add_files_metadata {
-            txn.add_files(meta?);
+            txn.add_files_in(&txn_mode, meta?)?;
         }
 
         // commit!
-        assert!(txn.commit(engine.as_ref())?.is_committed());
+        assert!(txn.commit_in(&txn_mode, engine.as_ref())?.is_committed());
 
         let commit1 = store
             .get(&Path::from(format!(
@@ -367,8 +400,11 @@ async fn test_append_partitioned(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_append_invalid_schema() -> delta_kernel::Result<()> {
+async fn test_append_invalid_schema(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // setup tracing
     let _ = tracing_subscriber::fmt::try_init();
     // create a simple table: one int column named 'number'
@@ -376,10 +412,11 @@ async fn test_append_invalid_schema() -> delta_kernel::Result<()> {
     // incompatible data schema: one string column named 'string'
     let data_schema = schema_ref! { nullable "string": STRING };
 
-    for (table_url, engine, _store, _table_name) in
+    for (table_url, engine, store, _table_name) in
         setup_test_tables(table_schema, &[], None, "test_table").await?
     {
-        let txn = load_and_begin_transaction_with(
+        let txn_mode = txn_mode.for_store(store.clone());
+        let txn = txn_mode.load_and_begin_transaction_with(
             table_url.clone(),
             &engine,
             UpdateTableOperation::Write,
@@ -426,20 +463,24 @@ async fn test_append_invalid_schema() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn commit_rejects_add_missing_required_field() -> delta_kernel::Result<()> {
+async fn commit_rejects_add_missing_required_field(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
     let schema = get_simple_int_schema();
 
     for field in ["path", "partitionValues", "size", "modificationTime"] {
-        let (table_url, engine, _store, _table_name) =
+        let (table_url, engine, store, _table_name) =
             setup_test_tables(schema.clone(), &[], None, "required_field_table")
                 .await?
                 .into_iter()
                 .next()
                 .expect("at least one test table");
+        let txn_mode = txn_mode.for_store(store.clone());
         let engine = Arc::new(engine);
-        let mut txn = load_and_begin_transaction_with(
+        let mut txn = txn_mode.load_and_begin_transaction_with(
             table_url,
             engine.as_ref(),
             UpdateTableOperation::Write,
@@ -464,7 +505,7 @@ async fn commit_rejects_add_missing_required_field() -> delta_kernel::Result<()>
 
         // Corrupt the addFile at the second batch.
         let valid_meta = engine.write_parquet(&data, &write_context).await?;
-        txn.add_files(valid_meta);
+        txn.add_files_in(&txn_mode, valid_meta)?;
         let to_be_corrupted_meta = engine.write_parquet(&data, &write_context).await?;
 
         let batch = into_record_batch(to_be_corrupted_meta);
@@ -484,10 +525,16 @@ async fn commit_rejects_add_missing_required_field() -> delta_kernel::Result<()>
         columns[index] = new_null_array(nullable_schema.field(index).data_type(), batch.num_rows());
         let corrupted =
             RecordBatch::try_new(nullable_schema, columns).map_err(KernelError::from)?;
-        txn.add_files(Box::new(ArrowEngineData::new(corrupted)));
+        // Declarative staging checks the relation schema before its rows are read.
+        let staged = txn.add_files_in(&txn_mode, Box::new(ArrowEngineData::new(corrupted)));
+        if txn_mode.uses_relations() {
+            assert_result_error_with_message(staged, "Unexpected staged schema");
+            continue;
+        }
+        staged?;
 
         let err = txn
-            .commit(engine.as_ref())
+            .commit_in(&txn_mode, engine.as_ref())
             .expect_err(&format!(
                 "commit should reject an add missing required field '{field}'"
             ))
@@ -500,7 +547,7 @@ async fn commit_rejects_add_missing_required_field() -> delta_kernel::Result<()>
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::missing(None, &[AddFilePartitionKeyModify::Drop { key: "p2" }])]
 #[case::extra(None, &[AddFilePartitionKeyModify::Insert {
     key: "p3",
@@ -529,6 +576,7 @@ async fn commit_rejects_add_missing_required_field() -> delta_kernel::Result<()>
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_rejects_add_with_invalid_partition_keys(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] column_mapping_mode: Option<&str>,
     #[case] modifications: &[AddFilePartitionKeyModify<'_>],
 ) -> delta_kernel::Result<()> {
@@ -546,9 +594,12 @@ async fn commit_rejects_add_with_invalid_partition_keys(
         builder = builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     let data_schema = schema! { nullable "d": INTEGER };
     let data_schema: Arc<ArrowSchema> =
@@ -590,11 +641,22 @@ async fn commit_rejects_add_with_invalid_partition_keys(
         .collect();
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
     let write_state = txn.write_state()?;
     let add = make_add(&write_state, "b", 6)?;
     let corrupted = modify_add_file_partition_keys(into_record_batch(add), &modifications);
-    txn.add_files(Box::new(ArrowEngineData::new(corrupted)));
-    assert_result_error_with_message(txn.commit(engine.as_ref()), "partitionValues keys");
+    txn.add_files_in(&txn_mode, Box::new(ArrowEngineData::new(corrupted)))?;
+    assert_result_error_with_message(
+        txn.commit_in(&txn_mode, engine.as_ref()),
+        if txn_mode.uses_relations() {
+            "partitionValues that do not match the table"
+        } else {
+            "partitionValues keys"
+        },
+    );
     Ok(())
 }

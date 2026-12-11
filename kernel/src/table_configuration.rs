@@ -20,8 +20,7 @@ use crate::actions::{COLLATION_STATS, MAX_VALUES, MIN_VALUES, Metadata, NULL_COU
 use crate::expressions::ColumnName;
 use crate::scan::column_lookup_error;
 use crate::scan::data_skipping::stats_schema::{
-    StatsConfig, StripFieldMetadataTransform, expected_stats_schema, is_skipping_eligible_datatype,
-    stats_column_names,
+    StatsConfig, StripFieldMetadataTransform, expected_stats_schema, stats_column_names,
 };
 use crate::schema::collation_utils::validate_collations_feature_support;
 pub(crate) use crate::schema::file_utils::validate_file_type_feature_support;
@@ -785,11 +784,12 @@ impl TableConfiguration {
     ///
     /// It leaves out the `file` sub-fields without min/max statistics whose type the gate would
     /// still treat as having them, so predicates on them skip no files. The gate decides min/max
-    /// eligibility by the compared value's type with [`is_skipping_eligible_datatype`], and this
-    /// set uses the same check: `checksum` is a string, so it is left out; `inline` is binary,
-    /// which the gate already treats as having no min/max, so it stays and its `nullCount` is used.
-    /// Leaving `checksum` out also gives up `IS NULL` skipping on it, though its `nullCount` is
-    /// collected.
+    /// eligibility by the compared value's type with
+    /// [`PrimitiveType::has_scalar_min_max_stats`](crate::schema::PrimitiveType::has_scalar_min_max_stats),
+    /// and this set uses the same check: `checksum` is a string, so it is left out; `inline` is
+    /// binary, which the gate already treats as having no min/max, so it stays and its
+    /// `nullCount` is used. Leaving `checksum` out also gives up `IS NULL` skipping on it,
+    /// though its `nullCount` is collected.
     pub(crate) fn physical_stats_columns_set(
         &self,
         required_columns: Option<&[ColumnName]>,
@@ -802,7 +802,7 @@ impl TableConfiguration {
                 is_null_count_only_file_sub_field(&path)
                     && path.last().is_some_and(|leaf| {
                         matches!(leaf.data_type(), DataType::Primitive(ptype)
-                            if is_skipping_eligible_datatype(ptype))
+                            if ptype.has_scalar_min_max_stats())
                     })
             })
         };

@@ -1,4 +1,5 @@
 use rstest::rstest;
+use serde_json::json;
 
 use super::*;
 use crate::EngineData;
@@ -7,10 +8,11 @@ use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, col, lit};
 use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
+use crate::scan::scan_row_schema;
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,
-    fields_input, make_ref, remove,
+    fields_input, make_ref, remove, stage_rows,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -34,7 +36,7 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
             StagedAction::Remove { .. } => removes.push(relation),
         }
     }
-    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
     let summary = executor.execute_plan_into(plan)?;
     validate_result(summary, &checks)
 }
@@ -51,6 +53,94 @@ fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> Kern
         result?;
     }
     Ok(())
+}
+
+#[rstest]
+#[case::empty(&[], None)]
+#[case::distinct(&[add(Some("a"), Some(1), Some(1)), remove(Some("b"), Some(1))], None)]
+#[case::repeat_add(&[add(Some("a"), Some(1), Some(1)), add(Some("a"), Some(2), Some(2))],
+    Some("multiple AddFile actions for path 'a'"))]
+#[case::repeat_remove(&[remove(Some("a"), Some(1)), remove(Some("a"), Some(1))],
+    Some("multiple RemoveFile actions for path 'a'"))]
+#[case::replacement(&[remove(Some("a"), Some(1)), add(Some("a"), Some(2), Some(2))],
+    Some("for path 'a' without a deletion vector"))]
+fn file_action_uniqueness(
+    #[case] actions: &[StagedAction],
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(FileActionUniquenessCheck)], actions),
+        error,
+    )
+}
+
+#[rstest]
+#[case::valid(Some("old"))]
+#[case::missing_path(None)]
+fn add_without_dv_can_replace_remove_with_dv(
+    #[case] old_dv_path: Option<&str>,
+    #[values(false, true)] check_uniqueness: bool,
+) -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default();
+    let add = make_ref(&executor, &[add(Some("part"), Some(1), Some(1))])?;
+    // A connector may return null in a required field; allow Arrow to represent the malformed row.
+    let scan_schema = SchemaStructPatchBuilder::new()
+        .replace_at(
+            ["deletionVector"],
+            "pathOrInlineDv",
+            StructField::nullable("pathOrInlineDv", DataType::STRING),
+        )
+        .build(&scan_row_schema())?;
+    let remove = stage_rows(
+        &executor,
+        Arc::new(scan_schema),
+        [json!({
+            "path": "part", "size": 1, "deletionVector": {
+                "storageType": "i", "pathOrInlineDv": old_dv_path, "sizeInBytes": 3, "cardinality": 1
+            }
+        })],
+    )?;
+    let mut checks: CheckList = vec![Box::new(RemoveFileFieldsCheck)];
+    if check_uniqueness {
+        checks.push(Box::new(FileActionUniquenessCheck));
+    }
+    let plan = build_plan(&[add], &[remove], &checks, &STATS_SCHEMA, None)?;
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+    if old_dv_path.is_none() && check_uniqueness {
+        assert_result_error_with_message(result, "missing required field 'pathOrInlineDv'");
+        Ok(())
+    } else {
+        result
+    }
+}
+
+#[rstest]
+#[case::absent(None, false)]
+#[case::null(None, true)]
+#[case::present(Some("liquid"), true)]
+fn clustering_provider(
+    #[case] provider: Option<&str>,
+    #[case] include_field: bool,
+) -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default();
+    let base = fields_input(Some("a"), Some(1), Some(1))?;
+    let input = if include_field {
+        base.project_patch(|patch| {
+            patch.append(
+                StructField::nullable("clusteringProvider", DataType::STRING),
+                lit(Scalar::from(provider.map(str::to_owned))),
+            )
+        })?
+    } else {
+        base
+    };
+    let source = executor.execute_and_retain("add", input.build()?)?;
+    let checks: CheckList = vec![Box::new(ClusteringProviderCheck)];
+    let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA, None)?;
+    assert_result(
+        validate_result(executor.execute_plan_into(plan)?, &checks),
+        provider.map(|_| "clusteringProvider requires the 'clustering' writer feature"),
+    )
 }
 
 #[rstest]
@@ -233,7 +323,7 @@ fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
     ];
     let adds = vec![make_ref(&executor, &actions)?];
     let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
-    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA, None)?;
     let summary = executor.execute_plan_into(plan)?;
     let error = validate_result(summary, &checks).unwrap_err();
     let is_partition_values_error = matches!(
@@ -268,7 +358,7 @@ fn partition_values_accept_non_nullable_map_values() -> KernelResult<()> {
     let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
 
     // WHEN: the pre-commit plan is built and executed.
-    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA, None)?;
     let results = executor.execute_plan_into(plan)?;
 
     // THEN: the input is accepted and the add passes the check.
@@ -353,7 +443,7 @@ fn clustering_statistics_identify_failing_physical_column(
             ),
         ])?),
     ];
-    let plan = build_plan(&[source], &[], &checks, &stats_schema)?;
+    let plan = build_plan(&[source], &[], &checks, &stats_schema, None)?;
     assert_eq!(plan.schema, *CheckResults::schema_ref());
     let summary = executor.execute_plan_into(plan)?;
     let result = validate_result(summary, &checks);
@@ -377,6 +467,10 @@ fn build_plan_rejects_unknown_check_name() {
             "append_only"
         }
 
+        fn path_aggregates(&self) -> Vec<(&'static str, Agg)> {
+            unreachable!()
+        }
+
         fn project_error(&self) -> Expression {
             panic!("unknown checks must be rejected before projection")
         }
@@ -387,7 +481,7 @@ fn build_plan_rejects_unknown_check_name() {
     }
     let checks: CheckList = vec![Box::new(UnknownCheck)];
     // WHEN: the plan validates its selected checks.
-    let result = build_plan(&[], &[], &checks, &STATS_SCHEMA);
+    let result = build_plan(&[], &[], &checks, &STATS_SCHEMA, None);
     // THEN: the diagnostic identifies the invalid check name.
     assert_result_error_with_message(result, r#"Unknown check: "append_only""#);
 }
@@ -410,7 +504,7 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         Box::new(AddFileFieldsCheck) as Box<dyn DynStagedDataCheck>,
         Box::new(AppendOnlyCheck),
     ] {
-        let plan = build_plan(&[], &[], &[check], &stats_schema)?;
+        let plan = build_plan(&[], &[], &[check], &stats_schema, None)?;
         assert_eq!(plan.schema, *CheckResults::schema_ref());
     }
     Ok(())
@@ -470,7 +564,7 @@ fn rejects_missing_or_mistyped_input_columns(
     } else {
         (vec![], vec![source])
     };
-    let error = build_plan(&adds, &removes, &checks, &STATS_SCHEMA).unwrap_err();
+    let error = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None).unwrap_err();
     assert!(error.to_string().contains(expected_error), "{error}");
     Ok(())
 }
@@ -488,7 +582,7 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     } else {
         vec![]
     };
-    let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA, None)?;
     let summary = executor.execute_plan_into(plan)?;
     validate_result(summary, &checks)
 }
@@ -527,7 +621,7 @@ fn summary_stream_cardinality_and_errors(
         )?
         .build()?,
     )?;
-    let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA, None)?;
     let template = executor
         .execute_plan(plan.clone())?
         .into_data()?

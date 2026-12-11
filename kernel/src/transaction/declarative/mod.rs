@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use precommit::{
-    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
-    PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringProviderCheck, ClusteringStatsCheck,
+    FileActionUniquenessCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    RowTrackingFieldsCheck,
 };
 use prepare::CommitBatches;
 use tracing::instrument;
@@ -19,6 +20,7 @@ use super::{
 };
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::actions::{NUM_RECORDS, TIGHT_BOUNDS};
 use crate::committer::{CommitMetadata, CommitResponse};
 use crate::crc::FileStatsDelta;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
@@ -42,7 +44,7 @@ impl<S> Transaction<S, Declarative> {
     /// prepare the commit.
     ///
     /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
-    /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
+    /// Load a new snapshot to read the committed table. Adaptive metadata
     /// and connector-supplied `EngineData` commit info are unsupported.
     // TODO: Make this public once all required pre-commit validations are implemented.
     #[cfg_attr(not(test), allow(dead_code))] // No production callers until validation is complete.
@@ -78,15 +80,16 @@ impl<S> Transaction<S, Declarative> {
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
-        self.validate_commit()?;
-        self.validate_file_actions(executor)?;
+        let dv_actions = self.prepare_dv_updates(executor)?;
+        let num_dv_updates = self.validate_file_actions(executor, dv_actions.as_ref())?;
+        self.validate_commit(num_dv_updates > 0)?;
 
         // === Action generation ===
         let nonfile = self.prepare_nonfile_actions(engine)?;
         let CommitBatches {
             actions,
             domain_metadata_changes: dm_changes,
-        } = self.assemble_commit_batches(engine, executor, &nonfile)?;
+        } = self.assemble_commit_batches(engine, executor, &nonfile, dv_actions.as_ref())?;
         let NonfileCommitActions {
             commit_version,
             kernel_commit_info,
@@ -111,7 +114,7 @@ impl<S> Transaction<S, Declarative> {
         let post_commit_inputs = PostCommitInputs {
             commit_info: kernel_commit_info,
             dm_changes,
-            num_dv_updates: 0,
+            num_dv_updates,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: None,
         };
@@ -132,9 +135,8 @@ impl<S> Transaction<S, Declarative> {
     /// by [`Transaction::stats_schema`] and optional nullable `tags` and `clusteringProvider`
     /// columns as described in [`Transaction::add_files_schema`]. Schema errors leave the staged
     /// relations unchanged. Field order is ignored, including within nested structs.
-    /// All add relations staged in a transaction must have identical schemas, including optional
-    /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
-    /// the table's physical partition column names.
+    /// Each relation may supply its own optional columns. The `partitionValues` keys of each
+    /// row must match the table's physical partition column names.
     ///
     /// Staging does not execute the relation or validate its rows. See [`Declarative`] for
     /// relation lifetime requirements.
@@ -182,22 +184,32 @@ impl<S> Transaction<S, Declarative> {
     /// Performs validation against this transaction's staged file actions by executing a
     /// declarative plan (containing the needed set of validations). See `precommit` module for
     /// plan-based check logic.
-    fn validate_file_actions(&self, executor: &dyn PlanExecutor) -> KernelResult<()> {
-        // TODO: DV updates is not yet supported
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported(
-                "Declarative validation of staged DV updates",
-            ));
+    fn validate_file_actions(
+        &self,
+        executor: &dyn PlanExecutor,
+        dvs: Option<&RelationRef>,
+    ) -> KernelResult<u64> {
+        let mut checks = self.file_action_checks()?;
+        if dvs.is_some() {
+            checks.insert(0, Box::new(precommit::DvUpdateCheck));
         }
-
-        let checks = self.file_action_checks()?;
         let plan = precommit::build_plan(
             &self.staged_data_changes.add_files,
             &self.staged_data_changes.remove_files,
             &checks,
             self.stats_schema()?.as_ref(),
+            dvs.map(|relation| precommit::DvInput {
+                relation,
+                dedup: !self.skip_dedup_validation,
+                row_tracking: self
+                    .effective_table_config
+                    .is_feature_enabled(&TableFeature::RowTracking),
+            }),
         )?;
-        precommit::validate_result(executor.execute_plan_into(plan)?, &checks)
+        let result: precommit::CheckResults = executor.execute_plan_into(plan)?;
+        let count = result.num_dv_updates;
+        precommit::validate_result(result, &checks)?;
+        u64::try_from(count).map_err(|_| KernelError::internal_error("Negative DV update count"))
     }
 
     /// Selects which pre-commit check should be run (based on the effective table configuration
@@ -210,6 +222,16 @@ impl<S> Transaction<S, Declarative> {
                 self.effective_table_config.physical_partition_columns(),
             )?),
         ];
+
+        if !self
+            .effective_table_config
+            .is_feature_supported(&TableFeature::ClusteredTable)
+        {
+            checks.push(Box::new(ClusteringProviderCheck));
+        }
+        if !self.skip_dedup_validation {
+            checks.push(Box::new(FileActionUniquenessCheck));
+        }
 
         if self.data_change
             && self
@@ -228,6 +250,18 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(NumRecordsCheck));
         }
 
+        if !self.staged_data_changes.remove_files.is_empty()
+            && self
+                .effective_table_config
+                .is_feature_enabled(&TableFeature::RowTracking)
+        {
+            checks.push(Box::new(RowTrackingFieldsCheck));
+        }
+        if self.staged_data_changes.add_files.is_empty()
+            && self.staged_data_changes.dv_updates.is_empty()
+        {
+            return Ok(checks);
+        }
         let physical_schema = self.effective_table_config.physical_schema();
         let columns = self
             .physical_clustering_columns
@@ -273,25 +307,65 @@ impl Transaction<UpdateTable, Declarative> {
     ///
     /// This method can be called multiple times to update deletion vectors for different sets of
     /// files. It stages relations to match by file path and generate remove/add actions at commit.
+    /// Commit requires deletion vectors to be enabled. Each requested path must be unique and
+    /// match exactly one scan row in the same call. Other scan rows are ignored. The replacement
+    /// Add preserves the file's row-tracking metadata and sets `stats.tightBounds` to false.
     /// Staging does not execute the relations or validate their rows.
     ///
     /// # Arguments
     ///
     /// * `new_dv_descriptors` - A relation with a string `path` column and a `deletionVector`
     ///   column containing the new [`DeletionVectorDescriptor`] for each file.
-    /// * `existing_data_files` - Scan file metadata using [`scan_row_schema`], covering every path
-    ///   in `new_dv_descriptors`. Every row in `existing_data_files` must have an accurate
-    ///   `stats.numRecords` value.
+    /// * `existing_data_files` - Selected [scan metadata](crate::scan::Scan::scan_metadata) rows
+    ///   covering every requested path. Request [structured
+    ///   stats](crate::scan::StatsOptions::all_struct) and include every statistic you want to
+    ///   carry forward, including required clustering stats. The nullable `stats_parsed` struct
+    ///   must contain a LONG `numRecords` with an accurate physical row count for each matched
+    ///   file. An optional `tightBounds` field must be BOOLEAN. Both actions serialize the supplied
+    ///   struct, including connector-specific fields. Fields omitted by the scan cannot be
+    ///   recovered. The legacy JSON `stats` column is optional and ignored. The scan's optional
+    ///   `partitionValues_parsed` column is accepted.
     ///
     /// See [`Declarative`] for the lifetime requirements of both relations.
     pub fn update_deletion_vectors_ref(
         &mut self,
         new_dv_descriptors: RelationRef,
         existing_data_files: RelationRef,
-    ) {
+    ) -> KernelResult<()> {
+        let actual = existing_data_files.schema();
+        let stats = parsed_column_schema(actual, STATS_PARSED_NAME)?
+            .ok_or_else(|| KernelError::schema("DV updates require structured stats_parsed"))?;
+        if stats.field(NUM_RECORDS).map(StructField::data_type) != Some(&DataType::LONG) {
+            return Err(KernelError::schema(
+                "DV updates require a LONG stats_parsed.numRecords",
+            ));
+        }
+        if stats
+            .field(TIGHT_BOUNDS)
+            .is_some_and(|f| f.data_type() != &DataType::BOOLEAN)
+        {
+            return Err(KernelError::schema(
+                "Expected BOOLEAN stats_parsed.tightBounds",
+            ));
+        }
+        let expected = scan_row_schema_with_parsed_columns(
+            Some(stats),
+            parsed_column_schema(actual, PARTITION_VALUES_PARSED_NAME)?,
+        )?;
+        let expected = if actual.contains(STATS_NAME) {
+            expected
+        } else {
+            Arc::new(
+                SchemaStructPatchBuilder::new()
+                    .drop(STATS_NAME)
+                    .build(&expected)?,
+            )
+        };
+        validate_staged_schema(actual, &expected)?;
         self.staged_data_changes
             .dv_updates
             .push((new_dv_descriptors, existing_data_files));
+        Ok(())
     }
 }
 
@@ -597,6 +671,47 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::json_only(None, "require structured stats_parsed")]
+    #[case::missing_count(Some(schema_ref! { nullable "tightBounds": BOOLEAN }), "numRecords")]
+    #[case::wrong_count(Some(schema_ref! { nullable "numRecords": STRING }), "numRecords")]
+    #[case::wrong_bounds(Some(schema_ref! { nullable "numRecords": LONG, nullable "tightBounds": STRING }), "tightBounds")]
+    fn rejects_invalid_dv_scan_schema_before_staging(
+        #[case] invalid_stats: Option<SchemaRef>,
+        #[case] error: &str,
+    ) -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-with-dv-small")?;
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let descriptors = RelationRef::new(
+            "dvs",
+            schema_ref! {
+                nullable "path": STRING,
+                nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+            },
+        );
+        let partitions = Some(schema_ref! { nullable "part": STRING });
+        let files = RelationRef::new(
+            "files",
+            scan_row_schema_with_parsed_columns(Some(txn.stats_schema()?), partitions.clone())?,
+        );
+        txn.update_deletion_vectors_ref(descriptors.clone(), files)?;
+        let invalid = RelationRef::new(
+            "invalid",
+            scan_row_schema_with_parsed_columns(invalid_stats, partitions)?,
+        );
+        assert_result_error_with_message(
+            txn.update_deletion_vectors_ref(descriptors, invalid),
+            error,
+        );
+        let staged = &txn.staged_data_changes.dv_updates;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].1.id(), "files");
+        Ok(())
+    }
+
     // This test only validates which checks are selected. The check logic is validated in
     // precommit/tests.rs.
     #[rstest]
@@ -631,7 +746,13 @@ mod tests {
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let checks = txn.file_action_checks()?;
-        let mut expected = vec!["addFields", "removeFields", "partitionValues"];
+        let mut expected = vec![
+            "addFields",
+            "removeFields",
+            "partitionValues",
+            "clusteringProviderError",
+            "fileActionUniqueness",
+        ];
         if append_only && data_change {
             expected.push("appendOnly");
         }
@@ -672,6 +793,22 @@ mod tests {
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let mut expected = vec!["addFields", "removeFields", "partitionValues"];
+        if columns.is_empty() {
+            expected.push("clusteringProviderError");
+        }
+        expected.push("fileActionUniqueness");
+        assert_eq!(
+            txn.file_action_checks()?
+                .iter()
+                .map(|check| check.name())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let source_schema = schema_ref! {
+            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+            nullable "stats": (txn.stats_schema()?),
+        };
+        txn.add_files_ref(RelationRef::new("adds", source_schema))?;
         if !columns.is_empty() {
             expected.push("clusteringStats");
         }
@@ -680,16 +817,12 @@ mod tests {
             checks.iter().map(|check| check.name()).collect::<Vec<_>>(),
             expected
         );
-        let source_schema = schema_ref! {
-            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
-            nullable "stats": (txn.stats_schema()?),
-        };
-        txn.add_files_ref(RelationRef::new("adds", source_schema))?;
         precommit::build_plan(
             &txn.staged_data_changes.add_files,
             &txn.staged_data_changes.remove_files,
             &checks,
             txn.stats_schema()?.as_ref(),
+            None,
         )?;
         Ok(())
     }
@@ -743,7 +876,7 @@ mod tests {
         txn.add_files_ref(adds)?;
 
         // WHEN: the transaction validates its staged file actions.
-        let result = txn.validate_file_actions(&executor);
+        let result = txn.validate_file_actions(&executor, None);
 
         // THEN: the add passes only when its key is the physical partition column name.
         if is_valid {
@@ -789,8 +922,11 @@ mod tests {
                         not_null "deletionVector": (DeletionVectorDescriptor::to_schema()),
                     },
                 ),
-                RelationRef::new("files", scan_row_schema()),
-            );
+                RelationRef::new(
+                    "files",
+                    scan_row_schema_with_parsed_columns(Some(txn.stats_schema()?), None)?,
+                ),
+            )?;
         }
 
         assert_eq!(txn.staged_data_changes.has_adds(), add_files);

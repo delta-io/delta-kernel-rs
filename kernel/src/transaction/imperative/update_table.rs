@@ -7,24 +7,19 @@ use delta_kernel_derive::internal_api;
 use tracing::instrument;
 
 use super::{Imperative, Transaction, UpdateTable};
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::actions::BackReference;
+use crate::actions::LOG_ADD_SCHEMA;
+#[cfg(test)]
+use crate::actions::NUM_RECORDS;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::actions::{LOG_ADD_SCHEMA, NUM_RECORDS, TIGHT_BOUNDS};
 use crate::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData,
 };
 use crate::error::KernelError;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::null_lit;
-use crate::expressions::{
-    ArrayData, ColumnName, ExpressionStructPatchBuilder, Scalar, StructData, col, column_name, lit,
-};
+use crate::expressions::{ArrayData, ColumnName, Scalar, StructData, col, column_name};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
-use crate::scan::log_replay::get_scan_metadata_transform_expr;
-use crate::scan::{ScanMetadata, restored_add_schema, scan_row_schema};
+use crate::scan::{ScanMetadata, scan_row_schema};
 use crate::schema::{ArrayType, SchemaRef, ToSchema, lazy_schema_ref};
-use crate::table_features::TableFeature;
+use crate::transaction::actions::build_dv_add_projection;
 use crate::{
     DataType, Engine, Error, Expression, KernelResult, KernelResultIterator, Result, ResultIterator,
 };
@@ -246,22 +241,6 @@ impl Transaction<UpdateTable, Imperative> {
         self.staged_data_changes.num_dv_updates += matched_dv_files;
         Ok(())
     }
-
-    /// Verify the table has deletion vectors *enabled* (feature supported in both reader and
-    /// writer features AND the `delta.enableDeletionVectors` table property set to `true`).
-    fn ensure_deletion_vectors_enabled(&self) -> KernelResult<()> {
-        if !self
-            .effective_table_config
-            .is_feature_enabled(&TableFeature::DeletionVectors)
-        {
-            return Err(KernelError::unsupported(
-                "Deletion vector writes require reader version 3, writer version 7, the \
-                 'deletionVectors' feature in both reader and writer features, and the \
-                 `delta.enableDeletionVectors` table property set to `true`",
-            ));
-        }
-        Ok(())
-    }
 }
 
 fn selection_vector_for_matches(num_rows: usize, matched_file_indexes: &[usize]) -> Vec<bool> {
@@ -302,26 +281,6 @@ static INTERMEDIATE_DV_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// Returns the intermediate schema with deletion vector column appended to scan row schema.
 pub(super) fn intermediate_dv_schema() -> &'static SchemaRef {
     &INTERMEDIATE_DV_SCHEMA
-}
-
-/// Schema for scan row data with nullable statistics fields.
-/// Used when generating remove actions to ensure statistics can be null if missing.
-static NULLABLE_SCAN_ROWS_SCHEMA: LazyLock<SchemaRef> =
-    LazyLock::new(|| schema_with_all_fields_nullable(scan_row_schema().as_ref()).into());
-
-/// Returns the nullable scan row schema.
-fn nullable_scan_rows_schema() -> &'static SchemaRef {
-    &NULLABLE_SCAN_ROWS_SCHEMA
-}
-
-/// Schema for restored add actions with nullable statistics fields.
-/// Used when transforming scan data back to add actions with potentially missing statistics.
-static NULLABLE_RESTORED_ADD_SCHEMA: LazyLock<SchemaRef> =
-    LazyLock::new(|| schema_with_all_fields_nullable(restored_add_schema()).into());
-
-/// Returns the nullable restored add action schema.
-fn nullable_restored_add_schema() -> &'static SchemaRef {
-    &NULLABLE_RESTORED_ADD_SCHEMA
 }
 
 /// Schema for add actions that is nullable for use in transforms as as a workaround to avoid issues
@@ -402,61 +361,22 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     where
         T: Iterator<Item = Arc<FilteredEngineData>> + Send + 'static,
     {
-        let evaluation_handler = engine.evaluation_handler();
-        // Struct patch to replace the deletionVector field with the new DV/stats from
-        // NEW_DELETION_VECTOR_NAME/NEW_STATS_NAME, then drop the
-        // NEW_DELETION_VECTOR_NAME/NEW_STATS_NAME columns.
-        let with_new_dv_expr = Expression::struct_patch(
-            ExpressionStructPatchBuilder::new()
-                .replace("deletionVector", col!(NEW_DELETION_VECTOR_NAME))
-                .replace("stats", col!(NEW_STATS_NAME))
-                .drop(NEW_DELETION_VECTOR_NAME)
-                .drop(NEW_STATS_NAME),
-        )?;
-        // TODO(#3263): `file_metadata_batch` may contain `stats_parsed` and
-        // `partitionValues_parsed`; provide its full schema to both evaluators.
-        let with_new_dv_eval = evaluation_handler.new_expression_evaluator(
+        let add = build_dv_add_projection(
+            self.data_change,
+            col!(NEW_DELETION_VECTOR_NAME),
+            col!(NEW_STATS_NAME),
+        );
+        let evaluator = engine.evaluation_handler().new_expression_evaluator(
             intermediate_dv_schema().clone(),
-            Arc::new(with_new_dv_expr),
-            nullable_scan_rows_schema().clone().into(),
-        )?;
-        let restored_add_eval = evaluation_handler.new_expression_evaluator(
-            nullable_scan_rows_schema().clone(),
-            get_scan_metadata_transform_expr(),
-            nullable_restored_add_schema().clone().into(),
-        )?;
-        #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_mut))]
-        // The written add takes the transaction's `data_change`, not the scan row's stored value.
-        let mut add_patch = ExpressionStructPatchBuilder::new_nested(["add"])
-            .replace("dataChange", lit(self.data_change));
-        // Kernel does not populate adaptive-metadata-tree back references on writes, so emit a null
-        // to keep the produced struct aligned with the `backReference` field of LOG_ADD_SCHEMA.
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        {
-            add_patch = add_patch.append(null_lit(BackReference::to_schema()));
-        }
-        let with_data_change_patch = Expression::struct_patch(add_patch)?;
-        let with_data_change_expr = Arc::new(Expression::struct_from([with_data_change_patch]));
-        let with_data_change_eval = evaluation_handler.new_expression_evaluator(
-            nullable_restored_add_schema().clone(),
-            with_data_change_expr,
+            Arc::new(Expression::struct_from([add])),
             nullable_add_log_schema().clone().into(),
         )?;
-        Ok(file_metadata_batch.map(
-            move |file_metadata_batch| -> KernelResult<FilteredEngineData> {
-                let with_new_dv_data = with_new_dv_eval.evaluate(file_metadata_batch.data())?;
-
-                let as_partial_add_data = restored_add_eval.evaluate(with_new_dv_data.as_ref())?;
-
-                let with_data_change_data =
-                    with_data_change_eval.evaluate(as_partial_add_data.as_ref())?;
-
-                FilteredEngineData::try_new(
-                    with_data_change_data,
-                    file_metadata_batch.selection_vector().to_vec(),
-                )
-            },
-        ))
+        Ok(file_metadata_batch.map(move |batch| {
+            FilteredEngineData::try_new(
+                evaluator.evaluate(batch.data())?,
+                batch.selection_vector().to_vec(),
+            )
+        }))
     }
 }
 
@@ -550,49 +470,8 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                 // DVs require an accurate numRecords stat per the Delta protocol.
                 let stats: Option<String> =
                     getters[Self::STATS_INDEX].get_opt(row_index, "stats")?;
-                let stats = stats.ok_or_else(|| {
-                    KernelError::generic(format!(
-                        "update_deletion_vectors: file {path} has no stats; \
-                         deletion vectors require an accurate {NUM_RECORDS}"
-                    ))
-                })?;
-                let mut parsed: serde_json::Value = serde_json::from_str(&stats).map_err(|e| {
-                    KernelError::generic(format!(
-                        "update_deletion_vectors: stats for {path} is not valid JSON: {e}"
-                    ))
-                })?;
-                let stats_obj = parsed.as_object_mut().ok_or_else(|| {
-                    KernelError::generic(format!(
-                        "update_deletion_vectors: stats for {path} is not a JSON object"
-                    ))
-                })?;
-                if stats_obj
-                    .get(NUM_RECORDS)
-                    .and_then(serde_json::Value::as_u64)
-                    .is_none()
-                {
-                    return Err(KernelError::generic(format!(
-                        "update_deletion_vectors: stats for {path} is missing {NUM_RECORDS} \
-                         or it is not a non-negative integer"
-                    )));
-                }
-
-                // Widen tightBounds to false (unless already false) instead of recomputing the
-                // stats.
-                let already_wide = stats_obj
-                    .get(TIGHT_BOUNDS)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false);
-                let new_stats = if already_wide {
-                    stats
-                } else {
-                    stats_obj.insert(TIGHT_BOUNDS.to_string(), serde_json::Value::Bool(false));
-                    serde_json::to_string(&parsed).map_err(|e| {
-                        KernelError::generic(format!(
-                            "update_deletion_vectors: failed to re-serialize stats for {path}: {e}"
-                        ))
-                    })?
-                };
+                let new_stats =
+                    crate::actions::deletion_vector::widen_dv_stats(stats.as_deref(), &path)?;
                 let deletion_vector = Scalar::Struct(StructData::try_new(
                     DeletionVectorDescriptor::schema_ref().clone(),
                     vec![
@@ -605,7 +484,7 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                 )?);
                 self.new_entries.push(DvUpdateEntry {
                     deletion_vector,
-                    stats: Scalar::from(new_stats),
+                    stats: Scalar::from(new_stats.into_owned()),
                 });
                 self.matched_file_indexes.push(row_index);
             } else {

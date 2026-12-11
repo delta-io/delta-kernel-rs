@@ -11,18 +11,21 @@ use delta_kernel::metrics::{MetricEvent, TableType};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Engine, Snapshot};
 use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    CapturingReporter, TestCatalogCommitter, add_commit, engine_store_setup, insert_data_with,
+    CapturingReporter, TestCatalogCommitter, add_commit, commit_modes, engine_store_setup,
     install_thread_local_metrics_reporter, test_table_setup_mt,
 };
 
 use super::simple_schema;
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::path_based(false)]
 #[case::catalog_managed(true)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_metric_events_carry_table_type(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] catalog_managed: bool,
 ) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
@@ -39,18 +42,19 @@ async fn test_metric_events_carry_table_type(
     };
 
     // Given: a table (path-based or catalog-managed) with one appended row.
-    create_simple_table(engine.as_ref(), &table_path, catalog_managed)?;
-    insert_data_with(
-        build_snapshot(0)?,
-        &engine,
-        vec![Arc::new(Int32Array::from(vec![1]))],
-        make_committer(catalog_managed),
-        "WRITE",
-        /* data_change */ true,
-        /* is_blind_append */ false,
-    )
-    .await?
-    .unwrap_committed();
+    create_simple_table(&txn_mode, engine.as_ref(), &table_path, catalog_managed)?;
+    txn_mode
+        .insert_data_with(
+            build_snapshot(0)?,
+            &engine,
+            vec![Arc::new(Int32Array::from(vec![1]))],
+            make_committer(catalog_managed),
+            "WRITE",
+            /* data_change */ true,
+            /* is_blind_append */ false,
+        )
+        .await?
+        .unwrap_committed();
 
     // When: a fresh snapshot is built and scanned with a metrics reporter installed.
     let reporter = Arc::new(CapturingReporter::default());
@@ -135,11 +139,12 @@ async fn test_protocol_metadata_load_failure_carries_table_type(#[case] catalog_
 }
 
 /// Events carry the requested discovery mode, even when it differs from the resolved protocol.
-#[rstest]
+#[apply(commit_modes)]
 #[case::catalog_version_on_path_based(false, true, TableType::CatalogManaged)]
 #[case::no_catalog_version_on_catalog_managed(true, false, TableType::PathBased)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_build_events_carry_requested_table_type_across_protocol_mismatch(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] create_catalog_managed: bool,
     #[case] request_catalog_version: bool,
     #[case] expected: TableType,
@@ -148,7 +153,12 @@ async fn test_build_events_carry_requested_table_type_across_protocol_mismatch(
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
-    create_simple_table(engine.as_ref(), &table_path, create_catalog_managed)?;
+    create_simple_table(
+        &txn_mode,
+        engine.as_ref(),
+        &table_path,
+        create_catalog_managed,
+    )?;
 
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -189,7 +199,8 @@ pub(super) fn make_committer(catalog_managed: bool) -> Box<dyn Committer> {
     }
 }
 
-pub(super) fn create_simple_table(
+pub(super) fn create_simple_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     engine: &dyn Engine,
     table_path: &str,
     catalog_managed: bool,
@@ -205,8 +216,8 @@ pub(super) fn create_simple_table(
         builder
     };
     builder
-        .build(engine, make_committer(catalog_managed))?
-        .commit(engine)?
+        .build_in(txn_mode, engine, make_committer(catalog_managed))?
+        .commit_in(txn_mode, engine)?
         .unwrap_committed();
     Ok(())
 }

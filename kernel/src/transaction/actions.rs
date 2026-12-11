@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use crate::KernelResult;
-use crate::actions::REMOVE_SCHEMA;
+use crate::actions::{ADD_SCHEMA, REMOVE_SCHEMA};
 use crate::expressions::{
     Expression, ExpressionRef, Predicate, UnaryExpressionOp, col, lit, null_lit,
 };
@@ -36,6 +36,30 @@ pub(super) fn build_add_action_projection(
             Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
         )
         .build()
+}
+
+/// Reconstructs the Add action for an existing file with a replacement deletion vector.
+pub(super) fn build_dv_add_projection(
+    data_change: bool,
+    deletion_vector: Expression,
+    stats: Expression,
+) -> Expression {
+    Expression::struct_from(
+        ADD_SCHEMA
+            .fields()
+            .map(|field| match field.name().as_str() {
+                "deletionVector" => deletion_vector.clone(),
+                "stats" => stats.clone(),
+                "dataChange" => lit(data_change),
+                name @ ("partitionValues"
+                | "tags"
+                | "baseRowId"
+                | "defaultRowCommitVersion"
+                | "clusteringProvider") => Expression::column(["fileConstantValues", name]),
+                "backReference" => null_lit(field.data_type().clone()),
+                name => Expression::column([name]),
+            }),
+    )
 }
 
 /// Builds the projection for converting scan row metadata into a Remove action.

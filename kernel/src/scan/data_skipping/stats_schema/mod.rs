@@ -49,9 +49,9 @@ use crate::transforms::{SchemaTransform, transform_output_type};
 /// counts are still meaningful for those types.
 ///
 /// The `minValues`/`maxValues` struct fields are also nested structures mirroring the table's
-/// column hierarchy. Scalar fields are filtered via [`is_skipping_eligible_datatype`] (excluding
-/// e.g. Boolean and Binary). Variant and Geometry are governed by their separate options above;
-/// including their statistics does not make them eligible for scalar min/max pruning.
+/// column hierarchy. Scalar fields are filtered via [`PrimitiveType::has_scalar_min_max_stats`]
+/// (excluding e.g. Boolean and Binary). Variant and Geometry are governed by their separate options
+/// above; including their statistics does not make them eligible for scalar min/max pruning.
 ///
 /// ## Stats value rules
 ///
@@ -420,38 +420,10 @@ impl<'a> SchemaTransform<'a> for MinMaxStatsTransform {
         if matches!(ptype, PrimitiveType::Geometry(_)) {
             return self.geometry_min_max.then_some(Cow::Borrowed(ptype));
         }
-        is_skipping_eligible_datatype(ptype).then_some(Cow::Borrowed(ptype))
+        ptype
+            .has_scalar_min_max_stats()
+            .then_some(Cow::Borrowed(ptype))
     }
-}
-
-/// Checks if a data type is eligible for min/max file skipping.
-///
-/// This is also used to validate clustering column types, since clustering requires
-/// per-file statistics on clustering columns.
-///
-/// Note: Boolean, Binary, and Interval are intentionally excluded as min/max statistics provide
-/// minimal skipping benefit or do not have stable protocol-level ordering semantics.
-///
-/// Void is also excluded: void columns are never materialized to Parquet, so min/max are not
-/// meaningful. When `nullCount` stats are present for a void column, `eval_pred_is_null` can
-/// use them for `IS NULL` / `IS NOT NULL` file skipping.
-///
-/// See: <https://github.com/delta-io/delta/blob/143ab3337121248d2ca6a7d5bc31deae7c8fe4be/kernel/kernel-api/src/main/java/io/delta/kernel/internal/skipping/StatsSchemaHelper.java#L61>
-pub(crate) fn is_skipping_eligible_datatype(data_type: &PrimitiveType) -> bool {
-    matches!(
-        data_type,
-        &PrimitiveType::Byte
-            | &PrimitiveType::Short
-            | &PrimitiveType::Integer
-            | &PrimitiveType::Long
-            | &PrimitiveType::Float
-            | &PrimitiveType::Double
-            | &PrimitiveType::Date
-            | &PrimitiveType::Timestamp
-            | &PrimitiveType::TimestampNtz
-            | &PrimitiveType::String
-            | PrimitiveType::Decimal(_)
-    )
 }
 
 #[cfg(test)]
@@ -473,7 +445,7 @@ mod tests {
         GeographyType::try_new("EPSG:4326", EdgeInterpolationAlgorithm::Spherical).unwrap()
     )))]
     fn test_geo_types_are_not_skipping_eligible(#[case] ptype: PrimitiveType) {
-        assert!(!is_skipping_eligible_datatype(&ptype));
+        assert!(!ptype.has_scalar_min_max_stats());
     }
 
     fn stats_config_from_table_properties(properties: &TableProperties) -> StatsConfig<'_> {

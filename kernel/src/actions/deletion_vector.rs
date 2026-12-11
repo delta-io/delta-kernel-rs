@@ -1,5 +1,6 @@
 //! Code relating to parsing and using deletion vectors
 
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use delta_kernel::schema::derive_macro_utils::ToDataType;
 use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData, internal_api};
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use url::Url;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -855,6 +857,59 @@ fn normalized_absolute_marker_and_path(
         Some(relative) => ("r", relative),
         None => ("p", original.to_string()),
     }
+}
+
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+pub(crate) fn widen_dv_stats<'a>(
+    stats: Option<&'a str>,
+    path: &str,
+) -> KernelResult<std::borrow::Cow<'a, str>> {
+    let stats = stats.ok_or_else(|| {
+        KernelError::generic(format!(
+            "update_deletion_vectors: file {path} has no stats; \
+             deletion vectors require an accurate numRecords"
+        ))
+    })?;
+    let mut stats_obj: BTreeMap<String, &RawValue> =
+        serde_json::from_str(stats).map_err(|e: serde_json::Error| {
+            if e.is_data() {
+                KernelError::generic(format!(
+                    "update_deletion_vectors: stats for {path} is not a JSON object"
+                ))
+            } else {
+                KernelError::generic(format!(
+                    "update_deletion_vectors: stats for {path} is not valid JSON: {e}"
+                ))
+            }
+        })?;
+    if stats_obj
+        .get(crate::actions::NUM_RECORDS)
+        .and_then(|v| serde_json::from_str::<u64>(v.get()).ok())
+        .is_none()
+    {
+        return Err(KernelError::generic(format!(
+            "update_deletion_vectors: stats for {path} is missing numRecords \
+             or it is not a non-negative integer"
+        )));
+    }
+
+    // Widen tightBounds to false (unless already false) instead of recomputing the
+    // stats.
+    let already_wide = stats_obj
+        .get(crate::actions::TIGHT_BOUNDS)
+        .is_some_and(|v| v.get() == "false");
+    Ok(if already_wide {
+        stats.into()
+    } else {
+        stats_obj.insert(crate::actions::TIGHT_BOUNDS.to_string(), RawValue::FALSE);
+        serde_json::to_string(&stats_obj)
+            .map_err(|e| {
+                KernelError::generic(format!(
+                    "update_deletion_vectors: failed to re-serialize stats for {path}: {e}"
+                ))
+            })?
+            .into()
+    })
 }
 
 #[cfg(test)]
