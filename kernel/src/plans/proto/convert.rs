@@ -236,7 +236,7 @@ impl From<&WriteJson> for proto_plan::WriteJsonNode {
             file_path: node.file_path.to_string(),
             overwrite: node.overwrite,
             ordered: node.ordered,
-            schema: Some(node.schema.as_ref().into()),
+            write_schema: Some(node.write_schema.as_ref().into()),
             stats_agg: node.stats_agg.iter().map(Into::into).collect(),
         }
     }
@@ -1559,9 +1559,9 @@ mod tests {
         "prefix_sum"
     )]
     #[case(Operator::UnionAll(UnionAll), "union_all")]
-    #[case(Operator::WriteJson(WriteJson::new(
-        sample_schema(), Url::parse("memory:///out.json").unwrap(),
-    ).with_ordered(true)), "write_json")]
+    #[case(Operator::WriteJson(
+        WriteJson::new(Url::parse("memory:///out.json").unwrap()).with_ordered(true),
+    ), "write_json")]
     #[case(Operator::WriteParquet(WriteParquet::new(
         sample_schema(), Url::parse("memory:///out.parquet").unwrap(),
     )), "write_parquet")]
@@ -1603,7 +1603,7 @@ mod tests {
         let plan = match file_type {
             FileType::Json => PlanBuilder::write_json(
                 [input],
-                WriteJson::new(sample_schema(), file_path.clone())
+                WriteJson::new(file_path.clone())
                     .with_stats_agg(stats_agg)
                     .with_overwrite(overwrite)
                     .with_ordered(ordered),
@@ -1628,7 +1628,7 @@ mod tests {
                     n.file_path,
                     n.overwrite,
                     n.ordered,
-                    n.schema,
+                    n.write_schema,
                     n.stats_agg,
                     n.output_schema,
                 ),

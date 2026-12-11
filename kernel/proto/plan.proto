@@ -80,7 +80,8 @@ message StatsAgg {
 
 message WriteJsonNode {
   string file_path = 1;
-  delta.kernel.schema.StructType schema = 2;
+  // The common schema of all inputs; resolved by PlanBuilder::write_json.
+  delta.kernel.schema.StructType write_schema = 2;
   bool overwrite = 3;
   bool ordered = 4;
   repeated StatsAgg stats_agg = 5;

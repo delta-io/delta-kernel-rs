@@ -287,13 +287,13 @@ impl SyncPlanExecutor {
         let WriteJson {
             output_schema,
             stats_agg: _,
-            schema,
+            write_schema,
             file_path,
             overwrite,
             // This executor preserves input order even when `ordered` is false.
             ordered: _ordered,
         } = write;
-        let arrow_schema: ArrowSchema = schema
+        let arrow_schema: ArrowSchema = write_schema
             .as_ref()
             .try_into_arrow()
             .map_err(|err| KernelError::schema(format!("Unsupported write schema: {err}")))?;
@@ -831,7 +831,7 @@ mod tests {
         match file_type {
             FileType::Json => PlanBuilder::write_json(
                 inputs,
-                WriteJson::new(schema, path.clone())
+                WriteJson::new(path.clone())
                     .with_overwrite(overwrite)
                     .with_ordered(ordered),
             ),
@@ -858,7 +858,7 @@ mod tests {
         );
         let output_schema: ArrowSchema = plan.schema.as_ref().try_into_arrow()?;
         let (file_type, path, schema) = match &plan.nodes.last().unwrap().op {
-            Operator::WriteJson(write) => (FileType::Json, &write.file_path, &write.schema),
+            Operator::WriteJson(write) => (FileType::Json, &write.file_path, &write.write_schema),
             Operator::WriteParquet(write) => {
                 (FileType::Parquet, &write.file_path, &write.write_schema)
             }
@@ -1056,10 +1056,9 @@ mod tests {
 
         // WHEN: one write with action counts and byte sums consumes all three inputs
         let plan = match file_type {
-            FileType::Json => PlanBuilder::write_json(
-                inputs,
-                WriteJson::new(schema, path).with_stats_agg(stats_agg),
-            ),
+            FileType::Json => {
+                PlanBuilder::write_json(inputs, WriteJson::new(path).with_stats_agg(stats_agg))
+            }
             FileType::Parquet => PlanBuilder::write_parquet(
                 inputs,
                 WriteParquet::new(schema, path).with_stats_agg(stats_agg),
@@ -1113,7 +1112,7 @@ mod tests {
         let mut plan = match file_type {
             FileType::Json => PlanBuilder::write_json(
                 [input],
-                WriteJson::new(schema, path.clone()).with_stats_agg(resolved),
+                WriteJson::new(path.clone()).with_stats_agg(resolved),
             ),
             FileType::Parquet => PlanBuilder::write_parquet(
                 [input],

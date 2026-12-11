@@ -1763,8 +1763,7 @@ impl Snapshot {
             })?;
         let path =
             ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
-        let write = WriteJson::new(actions.schema().clone(), path.location);
-        let plan = PlanBuilder::write_json([actions], write)?
+        let plan = PlanBuilder::write_json([actions], WriteJson::new(path.location))?
             .project_file_meta()?
             .build()?;
         match executor.execute_plan_into::<FileMeta>(plan) {

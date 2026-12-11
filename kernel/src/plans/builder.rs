@@ -281,19 +281,26 @@ impl PlanBuilder {
 
     /// Writes `inputs` to one newline-delimited JSON file with the supplied configuration.
     ///
-    /// Every input schema must equal the declared schema, including field metadata. Absent inputs
-    /// are dropped; no remaining inputs is an error. Returns one row of [`FILE_META_SCHEMA`]
-    /// followed by the named statistics. Missing operands and duplicate output names are errors.
+    /// Every input must have the first input's schema, including field metadata and the order of
+    /// fields at every nesting level; that schema becomes the write schema. Absent inputs are
+    /// dropped; no remaining inputs is an error. Returns one row of [`FILE_META_SCHEMA`] followed
+    /// by the named statistics. Missing operands and duplicate output names are errors.
     /// See [`WriteJson`] for the execution contract.
     pub fn write_json(
         inputs: impl IntoIterator<Item = PlanBuilder>,
         mut write: WriteJson,
     ) -> KernelResult<Self> {
+        let inputs = Vec::from_iter(inputs);
+        let Some(schema) = inputs.first().map(|input| input.schema().clone()) else {
+            return Err(KernelError::generic(
+                "WriteJson requires at least one input",
+            ));
+        };
         let mut present = Vec::new();
         for (i, input) in inputs.into_iter().enumerate() {
-            if !schemas_identical(input.schema(), &write.schema) {
+            if !schemas_identical(input.schema(), &schema) {
                 return Err(KernelError::schema(format!(
-                    "WriteJson input {i} has a schema differing from the declared schema"
+                    "WriteJson input {i} has a schema differing from input 0"
                 )));
             }
             if let PlanBuilderRoot::Present(node) = input.0 {
@@ -305,6 +312,7 @@ impl PlanBuilder {
                 "WriteJson requires at least one input row",
             ));
         }
+        write.write_schema = schema;
         write.output_schema = write_output_schema(&present, &write.stats_agg)?;
         Ok(Self::present(write.output_schema.clone(), write, present))
     }
@@ -1134,7 +1142,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn write_json_preserves_inputs_and_declares_schema(
+    fn write_json_preserves_inputs_and_resolves_write_schema(
         #[values(false, true)] overwrite: bool,
         #[values(false, true)] ordered: bool,
     ) -> KernelResult<()> {
@@ -1143,7 +1151,7 @@ mod tests {
         let path = Url::parse("memory:///output")?;
         let builder = PlanBuilder::write_json(
             [first.clone(), absent_src(), second, first],
-            WriteJson::new(id_schema(), path.clone())
+            WriteJson::new(path.clone())
                 .with_overwrite(overwrite)
                 .with_ordered(ordered),
         )?;
@@ -1155,7 +1163,7 @@ mod tests {
         let Operator::WriteJson(node) = &plan.nodes[2].op else {
             panic!("expected WriteJson");
         };
-        assert_eq!(node.schema, id_schema());
+        assert_eq!(node.write_schema, id_schema());
         assert_eq!(node.output_schema.as_ref(), FILE_META_SCHEMA.as_ref());
         assert!(node.stats_agg.is_empty());
         assert_eq!(node.file_path, path);
@@ -1186,7 +1194,7 @@ mod tests {
         // WHEN: the builder resolves the write
         let builder = match file_type {
             FileType::Json => {
-                PlanBuilder::write_json(inputs, WriteJson::new(schema, path).with_stats_agg(stats))
+                PlanBuilder::write_json(inputs, WriteJson::new(path).with_stats_agg(stats))
             }
             FileType::Parquet => PlanBuilder::write_parquet(
                 inputs,
@@ -1221,7 +1229,7 @@ mod tests {
     ) -> KernelResult<()> {
         let path = Url::parse("memory:///output")?;
         let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(id_schema(), path)),
+            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(path)),
             FileType::Parquet => {
                 PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
             }
@@ -1247,7 +1255,7 @@ mod tests {
         let path = Url::parse("memory:///output")?;
         let inputs = [vals(id_schema()), other];
         let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(id_schema(), path)),
+            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(path)),
             FileType::Parquet => {
                 PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
             }
@@ -1274,10 +1282,9 @@ mod tests {
         let path = Url::parse("memory:///output")?;
         let inputs = [vals(id_schema())];
         let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(
-                inputs,
-                WriteJson::new(id_schema(), path).with_stats_agg(stats),
-            ),
+            FileType::Json => {
+                PlanBuilder::write_json(inputs, WriteJson::new(path).with_stats_agg(stats))
+            }
             FileType::Parquet => PlanBuilder::write_parquet(
                 inputs,
                 WriteParquet::new(id_schema(), path).with_stats_agg(stats),
@@ -1301,21 +1308,29 @@ mod tests {
             schema! { nullable "a": STRING, nullable "b": LONG },
             schema! { not_null "a": LONG, nullable "b": LONG }
         )]
-        target: StructType,
+        other: StructType,
         #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
+        // GIVEN: an input over fields `a, b`, and another schema that reorders them, adds a field,
+        // or changes a type or nullability, either at the top level or within a struct, array, or
+        // map. `StructType` equality accepts the reordered variant, so it exercises the ordered
+        // comparison at every nesting level.
         let source = Arc::new(wrap(schema! { nullable "a": LONG, nullable "b": LONG }));
-        let (inputs, target, path) = (
-            [vals(source)],
-            Arc::new(wrap(target)),
-            Url::parse("memory:///output")?,
-        );
+        let other = Arc::new(wrap(other));
+        let path = Url::parse("memory:///output")?;
+
+        // WHEN: a JSON write combines the input with a second input of the other schema, or a
+        // Parquet write declares the other schema as its write schema
         let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(target, path)),
+            FileType::Json => {
+                PlanBuilder::write_json([vals(source), vals(other)], WriteJson::new(path))
+            }
             FileType::Parquet => {
-                PlanBuilder::write_parquet(inputs, WriteParquet::new(target, path))
+                PlanBuilder::write_parquet([vals(source)], WriteParquet::new(other, path))
             }
         };
+
+        // THEN: the builder rejects the mismatch as a schema error
         assert!(matches!(result, Err(KernelError::Schema(_))));
         Ok(())
     }

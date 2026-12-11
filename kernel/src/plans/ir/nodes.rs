@@ -15,6 +15,7 @@ use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, Struct
 use crate::schema::compare::fields_equal_ignoring_metadata;
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
+    schema_ref,
 };
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
@@ -71,13 +72,13 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// Outputs exactly one row after the write succeeds: [`FILE_META_SCHEMA`] followed by the named
 /// `stats_agg` results in list order (see [`StatsAgg`]).
 /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json) validates input schemas and resolves
-/// the output schema.
+/// the write and output schemas.
 ///
 /// # Implementation Contract
 ///
-/// - The declared `schema` supplies the JSON field names and types. Every input batch must match
-///   it, including field order, nullability, and metadata. A schema mismatch is an error and must
-///   leave the destination untouched.
+/// - `write_schema` supplies the JSON field names and types. Every input batch must match it,
+///   including field order, nullability, and metadata. A schema mismatch is an error and must leave
+///   the destination untouched.
 /// - When `overwrite` is false, the destination must be created atomically without replacing an
 ///   existing or otherwise return a FileAlreadyExists error. When true, existing files may be
 ///   replaced.
@@ -111,7 +112,7 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///
 /// # Errors
 ///
-/// - [`KernelError::Schema`] if the declared schema is unsupported or an input batch does not match
+/// - [`KernelError::Schema`] if the write schema is unsupported or an input batch does not match
 ///   it.
 /// - [`KernelError::FileAlreadyExists`] if the destination exists and `overwrite` is false.
 #[derive(Debug, Clone)]
@@ -121,8 +122,9 @@ pub struct WriteJson {
     pub output_schema: SchemaRef,
     /// Named aggregate statistics over all input rows, in output-column order.
     pub stats_agg: Vec<StatsAgg>,
-    /// Declared schema for the written rows.
-    pub schema: SchemaRef,
+    /// Schema of the written rows: the common schema of the inputs, resolved by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub write_schema: SchemaRef,
     /// Fully qualified URL of the destination file.
     pub file_path: Url,
     /// Whether an existing destination may be replaced.
@@ -134,13 +136,14 @@ pub struct WriteJson {
 }
 
 impl WriteJson {
-    /// Configures a single-file write of rows matching `schema`, with no statistics, overwrite, or
-    /// input ordering.
-    pub fn new(schema: SchemaRef, file_path: Url) -> Self {
+    /// Configures a single-file write with no statistics, overwrite, or input ordering. The write
+    /// and output schemas are resolved from the inputs by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub fn new(file_path: Url) -> Self {
         Self {
             output_schema: FILE_META_SCHEMA.clone(),
             stats_agg: Vec::new(),
-            schema,
+            write_schema: schema_ref! {},
             file_path,
             overwrite: false,
             ordered: false,
@@ -169,7 +172,7 @@ impl WriteJson {
     /// output schema does not match the statistics, for example when `stats_agg` was set without
     /// resolving the node through [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
     pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        stats_aggregate(&self.stats_agg, &self.schema, &self.output_schema)
+        stats_aggregate(&self.stats_agg, &self.write_schema, &self.output_schema)
     }
 }
 
