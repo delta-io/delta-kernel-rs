@@ -10,42 +10,67 @@ use std::sync::Arc;
 use super::build_evolved_table_config;
 use crate::schema::diff::{FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
-use crate::schema::{StructField, StructType};
+use crate::schema::{SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{ColumnMappingMode, Operation, TableFeature};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
 use crate::{KernelError, KernelResult, Result};
 
-/// Validates the change from the current schema of `table_config` to `target` and returns the
-/// table configuration with the new schema.
-pub(crate) fn evolve_table_config_to_schema(
+/// Changes the schema of `table_config` to `target` and returns the new table configuration.
+pub(crate) fn evolve_to_target_schema(
     table_config: &TableConfiguration,
     target: &StructType,
 ) -> Result<TableConfiguration> {
-    let column_mapping_mode = table_config.column_mapping_mode();
-    require!(
-        column_mapping_mode != ColumnMappingMode::None,
-        KernelError::unsupported(
-            "Replacing the table schema requires column mapping to be enabled",
-        )
-        .into()
-    );
-    let current = table_config.logical_schema();
-    let diff = SchemaDiff::new(&current, target)
+    let context = EvolutionContext::try_new(table_config)?;
+    let evolved_schema = evolve_schema(&table_config.logical_schema(), target, &context)?;
+    let evolved = build_evolved_table_config(table_config, evolved_schema, None)?;
+    evolved.ensure_operation_supported(Operation::Write)?;
+    Ok(evolved)
+}
+
+/// The facts about a table that decide which schema changes are valid.
+struct EvolutionContext {
+    column_mapping_mode: ColumnMappingMode,
+    change_data_feed_enabled: bool,
+}
+
+impl EvolutionContext {
+    fn try_new(table_config: &TableConfiguration) -> Result<Self> {
+        let column_mapping_mode = table_config.column_mapping_mode();
+        require!(
+            column_mapping_mode != ColumnMappingMode::None,
+            KernelError::unsupported(
+                "Replacing the table schema requires column mapping to be enabled",
+            )
+            .into()
+        );
+        Ok(Self {
+            column_mapping_mode,
+            change_data_feed_enabled: table_config
+                .is_feature_enabled(&TableFeature::ChangeDataFeed),
+        })
+    }
+}
+
+/// Validates the change from `current` to `target` and returns the new schema.
+fn evolve_schema(
+    current: &StructType,
+    target: &StructType,
+    context: &EvolutionContext,
+) -> Result<SchemaRef> {
+    let diff = SchemaDiff::new(current, target)
         .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
     validate_schema_diff(&diff)?;
-    validate_unchanged_metadata(&current, target)?;
+    validate_unchanged_metadata(current, target)?;
 
     let evolved_schema = Arc::new(target.clone());
     validate_schema(
         &evolved_schema,
-        column_mapping_mode,
-        table_config.is_feature_enabled(&TableFeature::ChangeDataFeed),
+        context.column_mapping_mode,
+        context.change_data_feed_enabled,
     )?;
-    let evolved = build_evolved_table_config(table_config, evolved_schema, None)?;
-    evolved.ensure_operation_supported(Operation::Write)?;
-    Ok(evolved)
+    Ok(evolved_schema)
 }
 
 // === Validation ===

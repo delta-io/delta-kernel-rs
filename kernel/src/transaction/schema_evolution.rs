@@ -23,7 +23,7 @@ use crate::utils::FoldWithOption as _;
 use crate::{KernelResult, Result};
 
 mod target_schema;
-pub(crate) use target_schema::evolve_table_config_to_schema;
+pub(crate) use target_schema::evolve_to_target_schema;
 
 /// A schema evolution operation to be applied to a table.
 ///
