@@ -122,11 +122,8 @@ async fn table_loads_retry_but_ratification_requests_do_not(
         .load_table("main", "default", "table")
         .await
         .unwrap_err();
-    // THEN: The load reports HTTP 503 after the two GET attempts expected by the mock.
-    assert!(matches!(
-        load_error,
-        ApiError::Generic(message) if message == "HTTP error (status 503): Server error"
-    ));
+    // THEN: The load reports service unavailability after the two expected GET attempts.
+    assert!(matches!(load_error, ApiError::ServiceUnavailable(_)));
 
     // WHEN: Send a ratification request with the same retry-enabled client.
     let request = UpdateTableRequest::new(
@@ -140,11 +137,8 @@ async fn table_loads_retry_but_ratification_requests_do_not(
         .update_table(&TableIdentifier::new("main", "default", "table"), request)
         .await
         .unwrap_err();
-    // THEN: The single POST expected by the mock produces a generic API error.
-    assert!(matches!(
-        update_error,
-        ApiError::Generic(message) if message == "HTTP error (status 503): "
-    ));
+    // THEN: The single POST expected by the mock reports service unavailability.
+    assert!(matches!(update_error, ApiError::ServiceUnavailable(_)));
 }
 
 async fn update_table_error(status: u16, body: &str) -> ApiError {
