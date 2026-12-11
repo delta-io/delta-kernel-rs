@@ -199,10 +199,7 @@ impl CheckpointWriter {
         let mut metrics = CheckpointHintWriteMetrics::default();
         let stage = Instant::now();
         let published = (|| {
-            if let Some(hint_version) = self
-                .snapshot
-                .last_checkpoint_hint()
-                .map(|hint| hint.version)
+            if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
                 && hint_version > self.snapshot.version()
             {
                 return Ok(None);

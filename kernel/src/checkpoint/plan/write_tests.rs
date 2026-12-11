@@ -134,10 +134,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     // WHEN: the explicit plan API writes the checkpoint and its hint together.
     let published = writer.write_declarative_checkpoint(&engine)?;
     // THEN: the returned snapshot preserves state and caches while the original stays unchanged.
-    assert_eq!(
-        snapshot.last_checkpoint_hint(),
-        original_segment.last_checkpoint_metadata.as_ref()
-    );
     assert!(!Arc::ptr_eq(&snapshot, &published));
     assert_eq!(published.version(), snapshot.version());
     assert_eq!(
@@ -156,11 +152,10 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         published.known_checkpoint_type(),
         snapshot.known_checkpoint_type()
     );
-    if let Some(crc) = snapshot.base_crc() {
-        assert!(Arc::ptr_eq(crc, published.base_crc().unwrap()));
-    } else {
-        assert!(published.base_crc().is_none());
-    }
+    assert_eq!(
+        published.base_crc().map(Arc::as_ptr),
+        snapshot.base_crc().map(Arc::as_ptr)
+    );
     assert_eq!(
         published.cached_checkpoint_info(),
         snapshot.cached_checkpoint_info()
@@ -239,7 +234,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         (!oversized_schema).then_some(disk_schema)
     );
     assert!(hint.applies_to(&[ParsedLogPath::new(stored.clone()).unwrap()]));
-    assert_eq!(published.last_checkpoint_hint(), Some(&hint));
     let mut published_segment = original_segment.clone();
     published_segment.last_checkpoint_metadata = Some(hint.clone());
     assert_eq!(published.log_segment(), &published_segment);

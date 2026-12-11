@@ -389,7 +389,7 @@ impl Snapshot {
     }
 
     /// Returns the retained hint, which may be newer than this snapshot's version.
-    #[cfg(any(test, feature = "declarative-plans"))]
+    #[cfg(test)]
     pub(crate) fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
         self.log_segment.last_checkpoint_metadata.as_ref()
     }
