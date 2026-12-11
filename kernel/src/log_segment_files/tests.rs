@@ -726,9 +726,14 @@ async fn backward_scan_single_checkpoint_cases(
     let (storage, log_root) = create_storage(log_files).await;
     let counter = CountingStorageHandler::new(storage);
 
-    let result =
-        LogSegmentFiles::list_with_backward_checkpoint_scan(&counter, &log_root, vec![], 1005)
-            .unwrap();
+    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counter,
+        &log_root,
+        vec![],
+        1005,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+    )
+    .unwrap();
 
     assert_eq!(counter.call_count(), expected_listings);
 
@@ -857,6 +862,7 @@ async fn backward_scan_multipart_checkpoint_cases(
         &log_root,
         vec![],
         end_version,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
     )
     .unwrap();
 
@@ -909,6 +915,7 @@ async fn backward_scan_with_log_tail_derives_lower_bound_from_checkpoint() {
         &log_root,
         log_tail,
         10,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
     )
     .unwrap();
 
@@ -959,6 +966,7 @@ async fn backward_scan_with_log_tail_starting_before_checkpoint() {
         &log_root,
         log_tail,
         8,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
     )
     .unwrap();
 
@@ -1001,6 +1009,7 @@ async fn backward_scan_log_tail_defines_latest_version() {
         &log_root,
         log_tail,
         5,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
     )
     .unwrap();
 
@@ -1087,8 +1096,14 @@ async fn test_zero_byte_compaction_skipped_commits_used(#[case] use_backward_sca
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
 
     let result = if use_backward_scan {
-        LogSegmentFiles::list_with_backward_checkpoint_scan(storage.as_ref(), &log_root, vec![], 4)
-            .unwrap()
+        LogSegmentFiles::list_with_backward_checkpoint_scan(
+            storage.as_ref(),
+            &log_root,
+            vec![],
+            4,
+            DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+        )
+        .unwrap()
     } else {
         LogSegmentFiles::list(storage.as_ref(), &log_root, vec![], Some(0), Some(4)).unwrap()
     };
@@ -1127,8 +1142,14 @@ async fn test_zero_byte_checkpoint_skipped_older_used(#[case] use_backward_scan:
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
 
     let result = if use_backward_scan {
-        LogSegmentFiles::list_with_backward_checkpoint_scan(storage.as_ref(), &log_root, vec![], 10)
-            .unwrap()
+        LogSegmentFiles::list_with_backward_checkpoint_scan(
+            storage.as_ref(),
+            &log_root,
+            vec![],
+            10,
+            DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+        )
+        .unwrap()
     } else {
         LogSegmentFiles::list(storage.as_ref(), &log_root, vec![], Some(0), Some(10)).unwrap()
     };
@@ -1179,9 +1200,14 @@ async fn test_zero_byte_checkpoint_backward_scan_crosses_windows() {
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
     let counter = CountingStorageHandler::new(storage);
 
-    let result =
-        LogSegmentFiles::list_with_backward_checkpoint_scan(&counter, &log_root, vec![], 1005)
-            .unwrap();
+    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counter,
+        &log_root,
+        vec![],
+        1005,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+    )
+    .unwrap();
 
     // Needed 2 windows because the 0-byte checkpoint at v1005 was skipped
     assert_eq!(counter.call_count(), 2);
@@ -1660,6 +1686,7 @@ async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hi
         root,
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     );
     assert_eq!(storage.call_count(), 3);
@@ -1678,9 +1705,10 @@ async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hi
 /// Recovery searches below the hint and stops at the first window with a complete checkpoint.
 #[tokio::test]
 async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() {
-    let v = BACKWARD_SCAN_WINDOW_SIZE * 3;
-    let tip = v + 2 * BACKWARD_SCAN_WINDOW_SIZE;
-    let checkpoint = v - BACKWARD_SCAN_WINDOW_SIZE - 1;
+    let window = DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE.get();
+    let v = window * 3;
+    let tip = v + 2 * window;
+    let checkpoint = v - window - 1;
     let mut files = (0..100)
         .map(|i| (i, Commit, CommitSource::Filesystem))
         .collect_vec();
@@ -1701,6 +1729,7 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
         &root,
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -1715,8 +1744,8 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
             .eq(checkpoint + 1..=tip)
     );
     let backward_ranges = (1..=2).map(|i| {
-        let lower = v - i * BACKWARD_SCAN_WINDOW_SIZE;
-        (lower, lower + BACKWARD_SCAN_WINDOW_SIZE - 1)
+        let lower = v - i * window;
+        (lower, lower + window - 1)
     });
     let expected_ranges = std::iter::once((v, Version::MAX))
         .chain(backward_ranges)
@@ -1753,6 +1782,7 @@ async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
         &root,
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -1787,6 +1817,7 @@ async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_th
         &root,
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     );
     assert!(
@@ -1799,7 +1830,11 @@ async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_th
 /// The scan stops in the first window if it has a complete checkpoint or is empty and uncovered.
 #[rstest]
 #[case::catalog_covers_only_start_of_window(5, 1006, Some(8))]
-#[case::empty_window_at_max_version(5, Version::MAX, Some(Version::MAX - (BACKWARD_SCAN_WINDOW_SIZE - 1)))]
+#[case::empty_window_at_max_version(
+    5,
+    Version::MAX,
+    Some(Version::MAX - (DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE.get() - 1))
+)]
 #[case::max_version(Version::MAX - 7, Version::MAX, None)]
 #[tokio::test]
 async fn backward_scan_stops_at_an_uncovered_empty_window(
@@ -1817,7 +1852,13 @@ async fn backward_scan_stops_at_an_uncovered_empty_window(
     let tail = (checkpoint - 1..=checkpoint + 2)
         .map(|v| make_parsed_log_path_with_source(v, StagedCommit, CommitSource::Catalog))
         .collect();
-    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(&counted, &root, tail, target);
+    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counted,
+        &root,
+        tail,
+        target,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+    );
     assert_eq!(counted.call_count(), 1);
     if let Some(missing) = missing {
         assert!(
@@ -1840,8 +1881,9 @@ async fn backward_scan_stops_at_an_uncovered_empty_window(
 /// Catalog commits bridge empty windows so the scan can reach a checkpoint and skip older files.
 #[tokio::test]
 async fn backward_scan_skips_old_history_across_catalog_only_windows() {
-    let gap = 8 * BACKWARD_SCAN_WINDOW_SIZE;
-    let checkpoint = BACKWARD_SCAN_WINDOW_SIZE * 4;
+    let window = DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE.get();
+    let gap = 8 * window;
+    let checkpoint = window * 4;
     let target = checkpoint + gap;
     let mut stored = (0..100)
         .map(|v| (v, Commit, CommitSource::Filesystem))
@@ -1857,10 +1899,16 @@ async fn backward_scan_skips_old_history_across_catalog_only_windows() {
     let tail = (checkpoint + 1..=target)
         .map(|v| make_parsed_log_path_with_source(v, StagedCommit, CommitSource::Catalog))
         .collect();
-    let files =
-        LogSegmentFiles::list_with_backward_checkpoint_scan(&counted, &root, tail, target).unwrap();
+    let files = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counted,
+        &root,
+        tail,
+        target,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+    )
+    .unwrap();
     // Each catalog-covered window is listed once, including the window containing the checkpoint.
-    assert_eq!(counted.call_count(), gap / BACKWARD_SCAN_WINDOW_SIZE + 1);
+    assert_eq!(counted.call_count(), gap / window + 1);
     assert!(counted.items_listed() <= 2);
     assert_eq!(files.checkpoint_parts[0].version, checkpoint);
     assert!(
@@ -1928,6 +1976,7 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
         &log_root,
         vec![],
         end_version,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
