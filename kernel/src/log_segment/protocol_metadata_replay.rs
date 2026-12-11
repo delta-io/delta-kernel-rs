@@ -16,8 +16,6 @@ use super::{
     require_pointed_checkpoint_action,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::Version;
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::visitors::LastManifestCommitVisitor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CHECKPOINT_ACTION_FIELD, CheckpointAction, LastManifestCommit};
@@ -51,6 +49,8 @@ use crate::schema::{
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::TableFeature;
 use crate::{Engine, EngineData, KernelError, KernelResult, KernelResultIterator, version_as_i64};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::{Version, as_version};
 
 impl LogSegment {
     /// Read the latest Protocol and Metadata from this log segment, using CRC when available.
@@ -59,9 +59,9 @@ impl LogSegment {
     /// The `crc` parameter is the CRC eagerly resolved by the caller; it is used to
     /// short-circuit or seed the replay.
     ///
-    /// Under `adaptive-metadata-in-dev`, the result's `captured_checkpoint_action` is the latest
-    /// AMT checkpoint action when replay captured it, for the caller to store on the
-    /// [`Snapshot`](crate::Snapshot).
+    /// Under `adaptive-metadata-in-dev`, the result's `captured_checkpoint_action` is the
+    /// checkpoint action that `lastManifestCommit` names, when replay read it, for the caller
+    /// to store on the [`Snapshot`](crate::Snapshot).
     #[instrument(name = "log_seg.load_p_m", skip_all, fields(enable_call_frame), err)]
     pub(crate) fn read_protocol_metadata_opt(
         &self,
@@ -127,11 +127,10 @@ impl LogSegment {
 
         // Case 3: Full P&M log replay.
         // A listed checkpoint file truncates the log listing and holds the P&M as of where the
-        // replay starts. Without one, the P&M may be only in the checkpoint action that the newest
-        // commit's `lastManifestCommit` points at.
+        // replay starts. Without one, P&M may come from a manifest commit or the hint's action.
         let candidate = match self.checkpoint_version {
             Some(_) => self.replay_for_pm(engine)?,
-            None => self.replay_for_pm_with_unbounded_segment(engine)?,
+            None => self.seed_with_amt_base(self.replay_for_pm_with_unbounded_segment(engine)?),
         };
         #[cfg(feature = "adaptive-metadata-in-dev")]
         let newest_commit_info_read = self.replay_read_newest_commit_info(&candidate)?;
@@ -162,6 +161,22 @@ impl LogSegment {
             PmReplaySegment::WholeSegment,
             PmCandidate::default(),
         )
+    }
+
+    /// Uses the AMT base's protocol and metadata when replay found no newer values.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn seed_with_amt_base(&self, mut candidate: PmCandidate) -> PmCandidate {
+        if let Some(action) = self.amt_base().and_then(|base| base.checkpoint_action) {
+            let (protocol, metadata) = checkpoint_pm(action);
+            candidate.protocol = newer(Some(protocol), candidate.protocol);
+            candidate.metadata = newer(Some(metadata), candidate.metadata);
+        }
+        candidate
+    }
+
+    #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+    fn seed_with_amt_base(&self, candidate: PmCandidate) -> PmCandidate {
+        candidate
     }
 
     /// [`Self::replay_for_pm`] for a segment that no CRC or checkpoint file bounds, whose P&M may
@@ -710,7 +725,8 @@ pub(crate) struct PmResolution {
     /// How the Protocol and Metadata were resolved.
     pub(crate) source: ProtocolMetadataSource,
     /// The AMT `checkpoint` action that `lastManifestCommit` names, if replay read it. This only
-    /// saves a read: when it is `None`, the snapshot follows `lastManifestCommit` to the action.
+    /// saves a read: when it is `None`, the snapshot resolves the action in
+    /// [`Snapshot::latest_checkpoint_action`](crate::Snapshot::latest_checkpoint_action).
     #[cfg(feature = "adaptive-metadata-in-dev")]
     pub(crate) captured_checkpoint_action: Option<Arc<CheckpointAction>>,
     /// How the segment's `lastManifestCommit` was resolved. See [`LastManifestCommitResolution`].
@@ -996,14 +1012,6 @@ fn checkpoint_pm(checkpoint: &CheckpointAction) -> ((i64, Protocol), (i64, Metad
         (version, checkpoint.protocol().clone()),
         (version, checkpoint.metadata().clone()),
     )
-}
-
-/// Converts a log version read as `i64` to a [`Version`].
-#[cfg(feature = "adaptive-metadata-in-dev")]
-fn as_version(version: i64) -> KernelResult<Version> {
-    Version::try_from(version).map_err(|_| {
-        KernelError::invalid_log_segment(format!("Delta log version {version} is negative"))
-    })
 }
 
 /// The higher-versioned of `a` and `b`; on a tie, `b` wins.
