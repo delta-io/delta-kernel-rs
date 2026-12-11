@@ -42,7 +42,23 @@ Review all documentation touched by or relevant to recent code changes in the PR
    - Architecture docs
    - Any doc that references renamed/removed/changed items
 
-5. **Cross-reference consistency**: Ensure documentation is consistent across locations. If a concept is documented in multiple places, all instances should agree.
+5. **Check operation support changes**: When code changes add or remove a table feature, or change
+   which operations support it, read `docs/operation-support.md` at the reviewed PR revision, even
+   when the Markdown file is unchanged in the diff.
+   - Trace the affected operation's validation and execution paths, not just generic feature
+     registry support markers.
+   - Compare the changed behavior with the affected cells and caveats, including relevant table
+     properties, build flags, and connector obligations. Newly supported combinations, removed
+     support, and changed restrictions require a same-PR matrix update when its documented facts
+     change.
+   - Report a concrete omission or contradiction with the changed-code evidence and the affected
+     cell or caveat. Limit this check to support changes introduced or worsened by the PR; do not
+     demand unrelated matrix cleanup or an edit when the matrix remains accurate.
+   - Keep the matrix as the single connector-facing compatibility inventory. Link to it rather
+     than requiring copies in other documentation.
+
+6. **Cross-reference consistency**: Check that documentation agrees across locations. If a concept
+   is documented in multiple places, all instances should agree.
 
 ## Project-Specific Style Rules (MUST enforce)
 
