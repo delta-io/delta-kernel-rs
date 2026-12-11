@@ -1,7 +1,7 @@
 //! StateInfo handles the state that we use through log-replay in order to correctly construct all
 //! the physical->logical transforms needed for each add file
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use tracing::{Level, debug, enabled, trace, warn};
@@ -258,6 +258,21 @@ fn build_data_skipping_schemas(
     let predicate_refs_physical =
         resolve_physical_columns(table_configuration, predicate_column_names_logical);
 
+    // Only a predicate reads collation bounds, so a scan without one requests none. The bounds
+    // alone never yield a stats schema (see the `nullCount` check below), so a request never
+    // changes which statistics scan metadata returns.
+    let collation_stats: Option<BTreeMap<_, _>> =
+        matches!(physical_predicate, PhysicalPredicate::Some(..)).then(|| {
+            stats
+                .collation_stats
+                .iter()
+                .map(|(collation, columns)| {
+                    let columns = resolve_physical_columns(table_configuration, columns);
+                    (collation.clone(), columns)
+                })
+                .collect()
+        });
+
     // A stats schema with only `numRecords` and `tightBounds` (the bookkeeping fields the stats
     // schema builder always emits) has nothing to prune by. Return `None` in that case so the
     // caller skips building a `DataSkippingFilter`. `nullCount` is the per-column stats wrapper,
@@ -271,7 +286,8 @@ fn build_data_skipping_schemas(
             .stats_schema_builder()
             .with_required_physical_columns(required)
             .with_requested_physical_columns(requested)
-            .with_variant_min_max(stats.variant_min_max);
+            .with_variant_min_max(stats.variant_min_max)
+            .with_collation_stats(collation_stats.as_ref());
         #[cfg(feature = "geo-type-in-dev")]
         let builder = builder.with_geometry_min_max(stats.geometry_min_max);
         let stats_schema = builder.build()?;
@@ -306,7 +322,6 @@ fn build_data_skipping_schemas(
 }
 
 /// Resolves logical column names best-effort, warning and omitting names that cannot be resolved.
-/// Used for predicate references.
 fn resolve_physical_columns(
     table_configuration: &TableConfiguration,
     logical: &[ColumnName],

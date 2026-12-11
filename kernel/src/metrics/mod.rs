@@ -76,6 +76,14 @@
 //!
 //! [`Engine`]: crate::Engine
 
+mod declarative_checkpoint_write;
+#[cfg(any(feature = "declarative-plans", test))]
+pub(crate) use declarative_checkpoint_write::emit_declarative_checkpoint_write_completed;
+pub use declarative_checkpoint_write::{
+    CheckpointHintWriteMetrics, CheckpointPlanningMetrics, CheckpointWriteMetrics,
+    DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
+    DeclarativeCheckpointWriteReport,
+};
 pub(crate) mod events;
 mod scan_plan;
 #[cfg(any(feature = "declarative-plans", test))]
@@ -104,7 +112,8 @@ pub use events::{
     LastCheckpointReadCompleted, LastCheckpointReadOutcome, LogSegmentLoadFailure,
     LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent, MetricId,
     ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
-    ProtocolMetadataSource, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,
+    ProtocolMetadataSource, PublishCompleted, PublishOutcome, PublishPhaseMetrics,
+    PublishPhaseOutcome, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,
     SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType,
     StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,
     TransactionCommitFailure, TransactionCommitSuccess, emit_json_read_completed,

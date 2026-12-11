@@ -6,7 +6,7 @@ use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, col, lit};
-use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult, ScopedPlanExecutor};
+use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,
@@ -24,7 +24,7 @@ impl PlanExecutor for StreamPlanExecutor {
 }
 
 fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut adds = Vec::new();
     let mut removes = Vec::new();
     for action in actions {
@@ -226,7 +226,7 @@ fn partition_values_match_partition_columns(
 
 #[test]
 fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let actions = [
         add_with_partition_values("valid", Some(&[("p1", Some("a"))])),
         add_with_partition_values("invalid", Some(&[])),
@@ -263,7 +263,7 @@ fn partition_values_accept_non_nullable_map_values() -> KernelResult<()> {
             lit(Scalar::Map(partition_values)),
         )
     })?;
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let adds = vec![executor.execute_and_retain("adds", input.build()?)?];
     let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
 
@@ -341,7 +341,7 @@ fn clustering_statistics_identify_failing_physical_column(
     } else {
         input
     };
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let source = executor.execute_and_retain("adds", input.build()?)?;
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
@@ -477,7 +477,7 @@ fn rejects_missing_or_mistyped_input_columns(
 
 #[rstest]
 fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
         Box::new(RemoveFileFieldsCheck),
@@ -517,7 +517,7 @@ fn summary_stream_cardinality_and_errors(
 ) -> KernelResult<()> {
     // GIVEN: a valid or failing summary split into batches, with an optional later stream error.
     let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let source = executor.execute_and_retain(
         "adds",
         fields_input(

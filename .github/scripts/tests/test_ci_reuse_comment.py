@@ -24,8 +24,8 @@ class CommentTest(unittest.TestCase):
         cases = [
             ("observe", "skipped", "👀 **[Merge Queue CI Result]** · Observe mode · "
              "**2 of 3 jobs** matched passing PR results. The queue ran them again."),
-            ("enforce", "success", "⚡ **[Merge Queue CI Result]** · Enforce mode · "
-             "**1 of 3 jobs** reused passing PR results."),
+            ("enforce", "success", "🚀 **[Merge Queue CI Result]** · "
+             "**1 of 3 jobs** reused passing PR results. Those jobs skipped fresh validation."),
         ]
         for mode, reuse, expected in cases:
             with self.subTest(mode=mode):
@@ -46,6 +46,7 @@ class CommentTest(unittest.TestCase):
                 verified = job("Find reusable PR build", (f"Verified PR build: {mode}", "success"))
                 body = summary([verified, worker("docs"), worker("build")])
                 self.assertTrue(body.endswith(f"**0 of 2 jobs** {verb} passing PR results."), body)
+                self.assertNotIn("🚀", body)
                 self.assertIsNone(summary([verified, worker("docs", probe="skipped")]))
 
     def test_only_a_successful_verification_can_trigger_a_comment(self):
