@@ -32,6 +32,8 @@ use crate::content_tree::{AmtStatsRequest, read_checkpoint_action};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint};
 use crate::log_replay::ActionsBatch;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::log_segment_files::LastCheckpointHintListing;
 #[internal_api]
 use crate::log_segment_files::LogSegmentFiles;
 use crate::metrics::{
@@ -177,6 +179,17 @@ pub(crate) struct LogSegment {
     /// [`Self::checkpoint_hint_sidecars`] accessors built on it). Read this field directly only
     /// when the raw hint is wanted as-is -- e.g. re-threading it into a derived segment.
     pub(crate) last_checkpoint_metadata: Option<LastCheckpointHint>,
+}
+
+/// The AMT checkpoint a [`LogSegment`]'s commits build on in place of a checkpoint file. See
+/// [`LogSegment::amt_base`].
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AmtBase<'a> {
+    /// The checkpoint content root version. The segment's commits start at or after it.
+    pub(crate) version: Version,
+    /// The checkpoint action embedded in the `_last_checkpoint` hint, if any.
+    pub(crate) checkpoint_action: Option<&'a CheckpointAction>,
 }
 
 /// Validate the invariants shared by catalog-managed snapshot and commit-range log tails.
@@ -468,6 +481,31 @@ impl LogSegment {
             .filter(|hint| hint.applies_to(&self.listed.checkpoint_parts))
     }
 
+    /// The AMT checkpoint this segment's commits build on in place of a checkpoint file, or `None`
+    /// if the segment has a checkpoint file or was not listed from an AMT `_last_checkpoint` hint.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn amt_base(&self) -> Option<AmtBase<'_>> {
+        if self.checkpoint_version.is_some() {
+            return None;
+        }
+        let hint = self.last_checkpoint_metadata.as_ref()?;
+        // Listing ignores a hint after the end version.
+        if hint.amt_manifest_commit_version().is_none() || hint.version > self.end_version {
+            return None;
+        }
+        Some(AmtBase {
+            version: hint.version,
+            checkpoint_action: hint.amt_checkpoint_action(),
+        })
+    }
+
+    /// The segment's AMT hint when it embeds the checkpoint action.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn amt_hint_with_action(&self) -> Option<&LastCheckpointHint> {
+        self.amt_base()?.checkpoint_action?;
+        self.last_checkpoint_metadata.as_ref()
+    }
+
     /// Returns the matching hint's schema when available, or `None` for classic-named checkpoints
     /// so callers read the selected file's Parquet footer.
     ///
@@ -558,18 +596,19 @@ impl LogSegment {
         err
     )]
     pub(crate) fn for_snapshot(
-        storage: &dyn StorageHandler,
+        engine: &dyn Engine,
         log_root: Url,
         log_tail: Vec<ParsedLogPath>,
         time_travel_version: impl Into<Option<Version>>,
         metric_context: SnapshotLoadMetricContext,
     ) -> Result<Self> {
         let start = std::time::Instant::now();
+        let storage = engine.storage_handler();
         let build = || {
             let checkpoint_hint =
-                LastCheckpointHint::try_read(storage, &log_root, &metric_context)?;
+                LastCheckpointHint::try_read(storage.as_ref(), &log_root, &metric_context)?;
             Self::discover_for_snapshot(
-                storage,
+                engine,
                 log_root,
                 log_tail,
                 checkpoint_hint,
@@ -598,24 +637,28 @@ impl LogSegment {
     /// Selects the files for a fresh snapshot and validates that they reach the target chosen
     /// before any recovery listing.
     fn discover_for_snapshot(
-        storage: &dyn StorageHandler,
+        engine: &dyn Engine,
         log_root: Url,
         log_tail: Vec<ParsedLogPath>,
         checkpoint_hint: Option<LastCheckpointHint>,
         end_version: Option<Version>,
         metric_context: &SnapshotLoadMetricContext,
     ) -> Result<Self> {
+        let storage = engine.storage_handler();
         let (listed_files, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
             // Cases 1 and 2: list from the hint through the requested version, or to the tip.
             (Some(hint), bound) if bound.is_none_or(|v| hint.version <= v) => {
                 let listing = LogSegmentFiles::list_with_checkpoint_hint(
                     hint,
-                    storage,
+                    storage.as_ref(),
                     &log_root,
-                    log_tail,
+                    log_tail.clone(),
                     bound,
                     metric_context,
                 )?;
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                let listing =
+                    Self::relist_before_manifest_commit(engine, &log_root, log_tail, listing)?;
                 (
                     listing.files,
                     Some(listing.target_version),
@@ -625,14 +668,17 @@ impl LogSegment {
             // Case 3: no usable hint and a requested version. Search backward for a checkpoint.
             (hint, Some(end)) => (
                 LogSegmentFiles::list_with_backward_checkpoint_scan(
-                    storage, &log_root, log_tail, end,
+                    storage.as_ref(),
+                    &log_root,
+                    log_tail,
+                    end,
                 )?,
                 Some(end),
                 hint,
             ),
             // Case 4: no hint and no version bound. List the log from version zero.
             (hint, None) => (
-                LogSegmentFiles::list(storage, &log_root, log_tail, None, None)?,
+                LogSegmentFiles::list(storage.as_ref(), &log_root, log_tail, None, None)?,
                 None,
                 hint,
             ),
@@ -694,6 +740,57 @@ impl LogSegment {
             } else {
                 Error::Kernel(error)
             }
+        })
+    }
+
+    /// Relists a snapshot before the hint's manifest commit unless the hint's action is preferred.
+    /// A pointer selects the content root; without one, search for a checkpoint file.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn relist_before_manifest_commit(
+        engine: &dyn Engine,
+        log_root: &Url,
+        log_tail: Vec<ParsedLogPath>,
+        listing: LastCheckpointHintListing,
+    ) -> KernelResult<LastCheckpointHintListing> {
+        let Some(hint) = listing.retained_hint.as_ref() else {
+            return Ok(listing);
+        };
+        if !listing.files.checkpoint_parts.is_empty()
+            || hint
+                .amt_manifest_commit_version()
+                .is_none_or(|version| version <= listing.target_version)
+        {
+            return Ok(listing);
+        }
+        let newest_commit = listing.files.ascending_commit_files.last().ok_or_else(|| {
+            KernelError::internal_error(
+                "AMT hint listing before its manifest commit has no commits",
+            )
+        })?;
+        let (_, pointer) = newest_commit.read_ict_and_last_manifest_commit(engine)?;
+        if hint.preferred_amt_action(pointer.as_ref())?.is_some() {
+            return Ok(listing);
+        }
+        let storage = engine.storage_handler();
+        let files = match pointer {
+            Some(pointer) => LogSegmentFiles::list_from_last_manifest_commit(
+                storage.as_ref(),
+                log_root,
+                log_tail,
+                &pointer,
+                listing.target_version,
+            )?,
+            None => LogSegmentFiles::list_with_backward_checkpoint_scan(
+                storage.as_ref(),
+                log_root,
+                log_tail,
+                listing.target_version,
+            )?,
+        };
+        Ok(LastCheckpointHintListing {
+            files,
+            target_version: listing.target_version,
+            retained_hint: None,
         })
     }
 
