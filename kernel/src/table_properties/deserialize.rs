@@ -21,9 +21,9 @@ const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
 const MICROS_PER_WEEK: i64 = 7 * MICROS_PER_DAY;
 const NANOS_PER_SECOND: i128 = MICROS_PER_SECOND as i128 * NANOS_PER_MICROSECOND;
 
-/// Legacy interval parsing error retained for public API compatibility.
+/// Why a retention interval could not be parsed.
 ///
-/// Kernel reports invalid retention settings as table property errors on CREATE and ALTER.
+/// CREATE and ALTER include this diagnostic in the table property validation error.
 #[derive(thiserror::Error, Debug)]
 pub enum ParseIntervalError {
     /// The input string is not a valid interval
@@ -32,10 +32,10 @@ pub enum ParseIntervalError {
     /// Couldn't parse the input string as an integer
     #[error("Unable to parse '{0}' as an integer")]
     ParseIntError(String),
-    /// Negative intervals aren't supported
+    /// The total duration is negative
     #[error("Interval '{0}' cannot be negative")]
     NegativeInterval(String),
-    /// Unsupported interval
+    /// The interval uses unsupported units or fractions, or exceeds the supported duration range
     #[error("Unsupported interval '{0}'")]
     UnsupportedInterval(String),
     /// Unknown unit
@@ -186,11 +186,12 @@ pub(crate) fn parse_column_names(s: &str) -> Option<Vec<ColumnName>> {
 }
 
 /// Parses a complete retention duration for table property validation.
-pub(crate) fn parse_interval(value: &str) -> Option<Duration> {
-    parse_interval_duration(value).or_else(|| {
+pub(crate) fn parse_interval(value: &str) -> Result<Duration, ParseIntervalError> {
+    parse_interval_duration(value).or_else(|error| {
         // Preserve complete intervals that match the legacy single-component syntax.
-        let (duration, mut rest) = parse_legacy_interval(value)?;
-        rest.next().is_none().then_some(duration)
+        parse_legacy_interval(value)
+            .and_then(|(duration, mut rest)| rest.next().is_none().then_some(duration))
+            .ok_or(error)
     })
 }
 
@@ -198,6 +199,7 @@ fn parse_stored_interval(value: &str) -> Option<Duration> {
     // Honor a legacy first component if full parsing fails so that the default retention
     // cannot shorten the retention period of an existing table in this case.
     parse_interval_duration(value)
+        .ok()
         .or_else(|| parse_legacy_interval(value).map(|(duration, _rest)| duration))
 }
 
@@ -224,25 +226,27 @@ fn parse_legacy_interval(value: &str) -> Option<(Duration, SplitWhitespace<'_>)>
 /// microseconds.
 ///
 /// [Spark interval parser]: https://github.com/apache/spark/blob/5a57efdcee9e6569d8de4272bda258788cf349e3/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkIntervalUtils.scala#L134
-fn parse_interval_duration(value: &str) -> Option<Duration> {
+fn parse_interval_duration(value: &str) -> Result<Duration, ParseIntervalError> {
+    let not_an_interval = || ParseIntervalError::NotAnInterval(value.to_owned());
+    let unsupported_interval = || ParseIntervalError::UnsupportedInterval(value.to_owned());
     // Delta uses Java's trim and recognizes the prefix only with a literal space. When it adds
     // a prefix to the value, any leading DEL byte becomes interior to Spark's input.
-    let value = value.trim_matches(|c| c <= ' ');
+    let trimmed = value.trim_matches(|c| c <= ' ');
     let prefix = "interval ";
-    let body = if value
+    let body = if trimmed
         .get(..prefix.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
     {
-        &value[prefix.len()..]
+        &trimmed[prefix.len()..]
     } else {
-        value
+        trimmed
     };
     let mut tokens = body
         .trim_end_matches(|c: char| c == ' ' || c.is_ascii_control())
         .split(|c| matches!(c, ' ' | '\t'..='\r' | '\x1c'..='\x1f'))
         .filter(|token| !token.is_empty())
         .peekable();
-    tokens.peek()?;
+    tokens.peek().ok_or_else(not_an_interval)?;
 
     // Keep Spark's separate accumulators and bounds until the full duration is known.
     let mut months = 0_i32;
@@ -255,52 +259,64 @@ fn parse_interval_duration(value: &str) -> Option<Duration> {
             _ => (None, number),
         };
         let digits = if digits.is_empty() {
-            tokens.next()?
+            tokens.next().ok_or_else(not_an_interval)?
         } else {
             digits
         };
-        let (whole, fraction) = parse_interval_number(digits, sign.is_some())?;
+        let (whole, fraction) = parse_interval_number(digits, sign.is_some())
+            .ok_or_else(|| ParseIntervalError::ParseIntError(digits.to_owned()))?;
         let sign = sign.unwrap_or(1);
         let whole = sign * whole;
-        let unit = tokens.next()?.to_lowercase();
+        let raw_unit = tokens.next().ok_or_else(not_an_interval)?;
+        let unit = raw_unit.to_lowercase();
         let unit = unit.strip_suffix('s').unwrap_or(&unit);
         if fraction.is_some() && unit != "second" {
-            return None;
+            return Err(unsupported_interval());
         }
 
         match unit {
             "month" => {
-                let component = i32::try_from(whole).ok()?;
-                months = months.checked_add(component)?;
+                let component = i32::try_from(whole).map_err(|_| unsupported_interval())?;
+                months = months
+                    .checked_add(component)
+                    .ok_or_else(unsupported_interval)?;
             }
             "day" => {
-                let component = i32::try_from(whole).ok()?;
-                days = days.checked_add(component)?;
+                let component = i32::try_from(whole).map_err(|_| unsupported_interval())?;
+                days = days
+                    .checked_add(component)
+                    .ok_or_else(unsupported_interval)?;
             }
             "year" => {
                 // Spark narrows the running month total after adding the scaled year value.
-                months = i32::try_from(i128::from(months) + i128::from(whole) * 12).ok()?;
+                months = i32::try_from(i128::from(months) + i128::from(whole) * 12)
+                    .map_err(|_| unsupported_interval())?;
             }
             "week" => {
-                days = i32::try_from(i128::from(days) + i128::from(whole) * 7).ok()?;
+                days = i32::try_from(i128::from(days) + i128::from(whole) * 7)
+                    .map_err(|_| unsupported_interval())?;
             }
             _ => {
-                let scale = fixed_unit_micros(unit)?;
-                let component = whole.checked_mul(scale)?;
+                let scale = fixed_unit_micros(unit)
+                    .ok_or_else(|| ParseIntervalError::UnknownUnit(raw_unit.to_owned()))?;
+                let component = whole.checked_mul(scale).ok_or_else(unsupported_interval)?;
                 micros = micros
-                    .checked_add(component)?
-                    .checked_add(sign * fraction.unwrap_or(0))?;
+                    .checked_add(component)
+                    .and_then(|total| total.checked_add(sign * fraction.unwrap_or(0)))
+                    .ok_or_else(unsupported_interval)?;
             }
         }
     }
 
     if months != 0 {
-        return None;
+        return Err(unsupported_interval());
     }
     // Delta Spark combines the day and microsecond totals in a signed Long.
     let fixed_micros = i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(micros);
-    let fixed_micros = i64::try_from(fixed_micros).ok()?;
-    Some(Duration::from_micros(fixed_micros.try_into().ok()?))
+    let fixed_micros = i64::try_from(fixed_micros).map_err(|_| unsupported_interval())?;
+    let fixed_micros = u64::try_from(fixed_micros)
+        .map_err(|_| ParseIntervalError::NegativeInterval(value.to_owned()))?;
+    Ok(Duration::from_micros(fixed_micros))
 }
 
 fn fixed_unit_micros(unit: &str) -> Option<i64> {
@@ -480,7 +496,7 @@ mod tests {
         #[values("", "+", "+\t")] sign: &str,
     ) {
         let input = format!("{prefix}{sign}0007 {unit}{plural}");
-        assert_eq!(parse_interval(&input), Some(duration * 7), "{input:?}");
+        assert_eq!(parse_interval(&input).unwrap(), duration * 7, "{input:?}");
     }
 
     #[rstest]
@@ -493,7 +509,7 @@ mod tests {
     #[case::microsecond("microsecond")]
     fn signed_fixed_units_cancel(#[case] unit: &str, #[values("", "\n")] after_sign: &str) {
         let input = format!("-2 {unit}s +{after_sign}3 {unit}s -{after_sign}1 {unit}");
-        assert_eq!(parse_interval(&input), Some(Duration::ZERO), "{input:?}");
+        assert_eq!(parse_interval(&input).unwrap(), Duration::ZERO, "{input:?}");
     }
 
     #[rstest]
@@ -517,7 +533,7 @@ mod tests {
     #[case::negative_year("-1 YEAR 3 MONTHS 9 Month 1 day", Duration::from_secs(86_400))]
     #[case::unicode_case_fold("1 wee\u{212a}", Duration::from_secs(604_800))]
     fn parses_complete_intervals(#[case] input: &str, #[case] expected: Duration) {
-        assert_eq!(parse_interval(input), Some(expected));
+        assert_eq!(parse_interval(input).unwrap(), expected);
     }
 
     #[rstest]
@@ -529,8 +545,8 @@ mod tests {
             "{separator}interval {separator}+{separator}1{separator}day{separator}2{separator}hours{separator}"
         );
         assert_eq!(
-            parse_interval(&input),
-            Some(Duration::from_secs(26 * 3_600))
+            parse_interval(&input).unwrap(),
+            Duration::from_secs(26 * 3_600)
         );
     }
 
@@ -540,7 +556,7 @@ mod tests {
     #[case::trailing_del("interval 1 day\x7f")]
     #[case::trailing_controls("1 day\x7f\x01\x7f")]
     fn trims_interval_edge_controls(#[case] input: &str) {
-        assert_eq!(parse_interval(input), Some(Duration::from_secs(86_400)));
+        assert_eq!(parse_interval(input).unwrap(), Duration::from_secs(86_400));
     }
 
     #[rstest]
@@ -550,7 +566,7 @@ mod tests {
     #[case::leading_del_without_prefix("\x7f7 days")]
     #[case::del_after_prefix("interval \x7f7 days")]
     fn rejects_invalid_delta_interval_prefixes(#[case] input: &str) {
-        assert_eq!(parse_interval(input), None);
+        assert!(parse_interval(input).is_err(), "{input:?}");
     }
 
     #[rstest]
@@ -565,7 +581,7 @@ mod tests {
     ) {
         let (before, after) = tokens;
         let input = format!("{before}{separator}{after}");
-        assert_eq!(parse_interval_duration(&input), None, "{input:?}");
+        assert!(parse_interval_duration(&input).is_err(), "{input:?}");
     }
 
     #[rstest]
@@ -587,7 +603,10 @@ mod tests {
     #[case::negative_submicrosecond("-0.000000999 seconds", 0)]
     #[case::truncates_each_fraction("0.000000999 seconds .000000999 seconds", 0)]
     fn parses_fractional_seconds(#[case] input: &str, #[case] micros: u64) {
-        assert_eq!(parse_interval(input), Some(Duration::from_micros(micros)));
+        assert_eq!(
+            parse_interval(input).unwrap(),
+            Duration::from_micros(micros)
+        );
     }
 
     #[rstest]
@@ -607,7 +626,7 @@ mod tests {
         #[values("1.", ".1", "0.0", "+.")] fraction: &str,
     ) {
         let input = format!("{fraction} {unit}s");
-        assert_eq!(parse_interval(&input), None, "{input:?}");
+        assert!(parse_interval(&input).is_err(), "{input:?}");
     }
 
     #[rstest]
@@ -654,7 +673,16 @@ mod tests {
     #[case::overflow_number("9223372036854775808 seconds")]
     #[case::overflow_large_component("9223372036854775807 days")]
     fn rejects_invalid_intervals(#[case] input: &str) {
-        assert_eq!(parse_interval(input), None);
+        assert!(parse_interval(input).is_err(), "{input:?}");
+    }
+
+    #[test]
+    fn reports_invalid_number_after_separate_sign() {
+        let error = parse_interval("interval - two weeks").unwrap_err();
+        assert!(
+            matches!(&error, ParseIntervalError::ParseIntError(digits) if digits == "two"),
+            "{error:?}"
+        );
     }
 
     #[rstest]
@@ -674,11 +702,11 @@ mod tests {
         let at_limit = format!("{first}{max} {unit}s {second}{max} {unit}s");
         let over_limit = format!("{first}{overflow} {unit}s {second}{overflow} {unit}s");
         assert_eq!(
-            parse_interval(&at_limit),
-            Some(Duration::ZERO),
+            parse_interval(&at_limit).unwrap(),
+            Duration::ZERO,
             "{at_limit}"
         );
-        assert_eq!(parse_interval(&over_limit), None, "{over_limit}");
+        assert!(parse_interval(&over_limit).is_err(), "{over_limit}");
     }
 
     #[rstest]
@@ -703,7 +731,7 @@ mod tests {
         Duration::ZERO
     )]
     fn accepts_in_range_field_totals(#[case] input: &str, #[case] expected: Duration) {
-        assert_eq!(parse_interval(input), Some(expected));
+        assert_eq!(parse_interval(input).unwrap(), expected);
     }
 
     #[rstest]
@@ -726,7 +754,7 @@ mod tests {
         "-9223372036854.775809 seconds 9223372036854775807 microseconds 2 microseconds"
     )]
     fn rejects_out_of_range_field_totals(#[case] input: &str) {
-        assert_eq!(parse_interval(input), None);
+        assert!(parse_interval(input).is_err(), "{input:?}");
     }
 
     #[rstest]
@@ -738,7 +766,7 @@ mod tests {
     )]
     #[case::legacy_unicode_separator("interval 1\u{a0}day", Duration::from_secs(86_400))]
     fn preserves_kernel_interval_forms(#[case] input: &str, #[case] expected: Duration) {
-        assert_eq!(parse_interval(input), Some(expected));
+        assert_eq!(parse_interval(input).unwrap(), expected);
     }
 
     #[rstest]
@@ -750,7 +778,7 @@ mod tests {
     #[case::wide_seconds_with_tail("interval 9223372036854775807 seconds 0 seconds")]
     #[case::legacy_separator_with_tail("interval 1\u{a0}day 1 hour")]
     fn rejects_invalid_kernel_interval_forms(#[case] input: &str) {
-        assert_eq!(parse_interval(input), None);
+        assert!(parse_interval(input).is_err(), "{input:?}");
     }
 
     #[rstest]

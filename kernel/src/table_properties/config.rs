@@ -18,7 +18,7 @@ use super::{
     ENABLE_ROW_TRACKING, ENABLE_TYPE_WIDENING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
     IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ISOLATION_LEVEL, LOG_RETENTION_DURATION,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, OPTIMIZE_WRITE,
-    PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec,
+    PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec, ParseIntervalError,
     RANDOM_PREFIX_LENGTH, RANDOMIZE_FILE_PREFIXES, ROW_TRACKING_SUSPENDED,
     SET_TRANSACTION_RETENTION_DURATION, TARGET_FILE_SIZE, TUNE_FILE_SIZES_FOR_REWRITES,
     strip_check_constraint_prefix,
@@ -30,13 +30,19 @@ use crate::{KernelError, KernelResult};
 pub(crate) const DEFAULT_LOG_RETENTION_DURATION: &str = "interval 30 days";
 pub(crate) const DEFAULT_DELETED_FILE_RETENTION_DURATION: &str = "interval 1 week";
 
+#[derive(Clone, Copy)]
+enum ValueValidator {
+    Predicate(fn(&str) -> bool),
+    RetentionInterval,
+}
+
 /// Where a recognized property may be set.
 #[derive(Clone, Copy)]
 enum PropertyAccess {
     /// Accepted on CREATE and UPDATE with value validation.
-    Editable(fn(&str) -> bool),
+    Editable(ValueValidator),
     /// Accepted on CREATE with value validation; rejected on UPDATE until protocol prep exists.
-    CreateOnly(fn(&str) -> bool),
+    CreateOnly(ValueValidator),
     /// Known to kernel but not settable through property APIs. Either kernel owns the value (for
     /// example `delta.columnMapping.maxColumnId`, which kernel advances itself when columns are
     /// added) or kernel does not yet support the behavior the key controls (for example
@@ -54,14 +60,21 @@ struct TablePropertyDef {
 const fn editable(key: &'static str, validate: fn(&str) -> bool) -> TablePropertyDef {
     TablePropertyDef {
         key,
-        access: PropertyAccess::Editable(validate),
+        access: PropertyAccess::Editable(ValueValidator::Predicate(validate)),
+    }
+}
+
+const fn editable_retention_interval(key: &'static str) -> TablePropertyDef {
+    TablePropertyDef {
+        key,
+        access: PropertyAccess::Editable(ValueValidator::RetentionInterval),
     }
 }
 
 const fn create_only(key: &'static str, validate: fn(&str) -> bool) -> TablePropertyDef {
     TablePropertyDef {
         key,
-        access: PropertyAccess::CreateOnly(validate),
+        access: PropertyAccess::CreateOnly(ValueValidator::Predicate(validate)),
     }
 }
 
@@ -80,12 +93,12 @@ const EDITABLE_CONFIG_PROPERTIES: &[TablePropertyDef] = &[
         validate_data_skipping_num_indexed_cols,
     ),
     editable(DATA_SKIPPING_STATS_COLUMNS, validate_column_names),
-    editable(LOG_RETENTION_DURATION, validate_interval),
-    editable(DELETED_FILE_RETENTION_DURATION, validate_interval),
+    editable_retention_interval(LOG_RETENTION_DURATION),
+    editable_retention_interval(DELETED_FILE_RETENTION_DURATION),
     editable(ENABLE_EXPIRED_LOG_CLEANUP, validate_bool),
     editable(CHECKPOINT_INTERVAL, validate_positive_int),
     editable(PARQUET_COMPRESSION_CODEC, validate_compression_codec),
-    editable(SET_TRANSACTION_RETENTION_DURATION, validate_interval),
+    editable_retention_interval(SET_TRANSACTION_RETENTION_DURATION),
     editable(PARQUET_FORMAT_VERSION, validate_parquet_format_version),
 ];
 
@@ -254,6 +267,22 @@ impl PropertySetOperation {
             Self::Update => format!("Cannot modify the table property '{key}'"),
         })
     }
+
+    fn invalid_value(
+        self,
+        key: &str,
+        value: &str,
+        cause: Option<ParseIntervalError>,
+    ) -> KernelError {
+        let message = match self {
+            Self::Create => format!("Invalid value '{value}' for '{key}'"),
+            Self::Update => format!("Invalid value '{value}' for table property '{key}'"),
+        };
+        self.error(match cause {
+            Some(error) => format!("{message}: {error}"),
+            None => message,
+        })
+    }
 }
 
 fn find_property_def(key: &str) -> Option<&'static TablePropertyDef> {
@@ -307,7 +336,7 @@ fn canonicalize_property_key(key: String, operation: PropertySetOperation) -> Ke
 fn value_validator(
     def: &TablePropertyDef,
     operation: PropertySetOperation,
-) -> Option<fn(&str) -> bool> {
+) -> Option<ValueValidator> {
     match (operation, def.access) {
         (
             PropertySetOperation::Create,
@@ -327,18 +356,17 @@ fn validate_property_value(
     if !is_delta_property_key(key) {
         return Ok(());
     }
-    let validate = find_property_def(key)
+    let validator = find_property_def(key)
         .and_then(|def| value_validator(def, operation))
         .ok_or_else(|| operation.cannot_set(key))?;
-    if validate(value) {
-        return Ok(());
+    match validator {
+        ValueValidator::Predicate(validate) => validate(value)
+            .then_some(())
+            .ok_or_else(|| operation.invalid_value(key, value, None)),
+        ValueValidator::RetentionInterval => parse_interval(value)
+            .map(|_| ())
+            .map_err(|error| operation.invalid_value(key, value, Some(error))),
     }
-    Err(operation.error(match operation {
-        PropertySetOperation::Create => format!("Invalid value '{value}' for '{key}'"),
-        PropertySetOperation::Update => {
-            format!("Invalid value '{value}' for table property '{key}'")
-        }
-    }))
 }
 
 fn validate_property_values(
@@ -452,14 +480,15 @@ fn retention_or_default(
     operation: PropertySetOperation,
 ) -> KernelResult<(String, std::time::Duration)> {
     let Some(raw) = table_properties.get(key) else {
-        let duration = parse_interval(default).ok_or_else(|| {
-            KernelError::internal_error(format!("invalid built-in retention default '{default}'"))
+        let duration = parse_interval(default).map_err(|error| {
+            KernelError::internal_error(format!(
+                "invalid built-in retention default '{default}': {error}"
+            ))
         })?;
         return Ok((default.to_string(), duration));
     };
-    let duration = parse_interval(raw).ok_or_else(|| {
-        operation.error(format!("Invalid value '{raw}' for table property '{key}'"))
-    })?;
+    let duration =
+        parse_interval(raw).map_err(|error| operation.invalid_value(key, raw, Some(error)))?;
     Ok((raw.clone(), duration))
 }
 
@@ -469,10 +498,6 @@ fn validate_bool(value: &str) -> bool {
 
 fn validate_positive_int(value: &str) -> bool {
     parse_positive_int(value).is_some()
-}
-
-fn validate_interval(value: &str) -> bool {
-    parse_interval(value).is_some()
 }
 
 fn validate_column_names(value: &str) -> bool {
@@ -836,17 +861,29 @@ mod tests {
     }
 
     #[rstest]
-    #[case::invalid_log("two weeks", DELETED_FILE_RETENTION_DURATION, "interval 20 days")]
-    #[case::invalid_deleted("interval 60 days 1 month", LOG_RETENTION_DURATION, "interval 30 days")]
+    #[case::invalid_log(
+        "two weeks",
+        DELETED_FILE_RETENTION_DURATION,
+        "interval 20 days",
+        "Unable to parse 'two' as an integer"
+    )]
+    #[case::invalid_deleted(
+        "interval 60 days 1 month",
+        LOG_RETENTION_DURATION,
+        "interval 30 days",
+        "Unsupported interval 'interval 60 days 1 month'"
+    )]
     #[case::trailing_garbage(
         "interval 7 days foo",
         DELETED_FILE_RETENTION_DURATION,
-        "interval 1 day"
+        "interval 1 day",
+        "Unable to parse 'foo' as an integer"
     )]
     fn update_retention_check_rejects_unparseable_existing_untouched_side(
         #[case] existing_value: &str,
         #[case] key_being_set: &str,
         #[case] new_value: &str,
+        #[case] reason: &str,
     ) {
         let existing_key = if key_being_set == LOG_RETENTION_DURATION {
             DELETED_FILE_RETENTION_DURATION
@@ -860,7 +897,9 @@ mod tests {
             matches!(
                 error.without_backtrace(),
                 KernelError::InvalidTransactionState(message)
-                if message.contains(&format!("Invalid value '{existing_value}' for table property '{existing_key}'"))
+                    if message == &format!(
+                        "Invalid value '{existing_value}' for table property '{existing_key}': {reason}"
+                    )
             ),
             "error={error}"
         );

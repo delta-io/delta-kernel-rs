@@ -981,10 +981,17 @@ async fn test_snapshot_reads_invalid_retention_properties() -> delta_kernel::Res
 }
 
 #[rstest]
-#[case::trailing_garbage("interval 7 days foo")]
-#[case::combined_overflow("9223372036854775807 microseconds 1 day")]
+#[case::trailing_garbage("interval 7 days foo", "Unable to parse 'foo' as an integer")]
+#[case::combined_overflow(
+    "9223372036854775807 microseconds 1 day",
+    "Unsupported interval '9223372036854775807 microseconds 1 day'"
+)]
+#[case::unknown_unit("interval 2 fortnight", "Unknown interval unit 'fortnight'")]
+#[case::negative_total(" 1 day -25 hours ", "Interval ' 1 day -25 hours ' cannot be negative")]
+#[case::missing_unit("interval 2", "'interval 2' is not an interval")]
 fn test_create_and_alter_reject_invalid_transaction_retention(
     #[case] value: &str,
+    #[case] reason: &str,
 ) -> delta_kernel::Result<()> {
     // GIVEN: an invalid transaction retention value and a location for a new table
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -995,8 +1002,15 @@ fn test_create_and_alter_reject_invalid_transaction_retention(
         .with_table_properties([(key, value)])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
 
-    // THEN: building the create transaction reports the invalid property
-    assert_result_error_with_message(create, &format!("Invalid value '{value}' for '{key}'"));
+    // THEN: the CREATE error identifies the property and reports why parsing failed
+    let error = create.expect_err("CREATE accepted an invalid retention interval");
+    let delta_kernel::Error::Kernel(KernelError::Generic(message)) = &error else {
+        panic!("unexpected CREATE error: {error}");
+    };
+    assert_eq!(
+        message,
+        &format!("Invalid value '{value}' for '{key}': {reason}")
+    );
 
     // WHEN: ALTER tries to set the property on a valid table
     let snapshot =
@@ -1006,10 +1020,14 @@ fn test_create_and_alter_reject_invalid_transaction_retention(
         .with_table_properties_added([(key, value)])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
 
-    // THEN: building the alter transaction also reports the invalid property
-    assert_result_error_with_message(
-        alter,
-        &format!("Invalid value '{value}' for table property '{key}'"),
+    // THEN: the ALTER error preserves the parser reason in the transaction state error
+    let error = alter.expect_err("ALTER accepted an invalid retention interval");
+    let delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(message)) = &error else {
+        panic!("unexpected ALTER error: {error}");
+    };
+    assert_eq!(
+        message,
+        &format!("Invalid value '{value}' for table property '{key}': {reason}")
     );
     Ok(())
 }
