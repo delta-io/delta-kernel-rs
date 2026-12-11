@@ -1,6 +1,7 @@
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod plans;
 pub(crate) mod recording_reads;
+pub(crate) mod shaped_parquet;
 
 use std::borrow::Borrow;
 use std::collections::HashMap;

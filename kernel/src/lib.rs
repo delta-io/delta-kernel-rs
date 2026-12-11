@@ -1123,12 +1123,10 @@ pub trait ParquetHandler: AsAny {
     /// contains rows from `files` after any predicate push-down and must match the provided
     /// `physical_schema`.
     ///
-    /// Note: The [`FileDataReadResultIterator`] must emit data from files in the order that `files`
-    /// is given. For example if files ["a", "b"] is provided, then the engine data iterator must
-    /// first return all the engine data from file "a", _then_ all the engine data from file "b".
-    /// Moreover, for a given file, all of its [`EngineData`] and constituent rows must be in order
-    /// that they occur in the file. Consider a file with rows
-    /// (1, 2, 3). The following are legal iterator batches:
+    /// Files may be emitted in any order, and batches from different files may be interleaved.
+    /// For each file, its [`EngineData`] batches and constituent rows must be emitted in the order
+    /// they occur in that file. Consider a file with rows (1, 2, 3). The following are legal
+    /// sequences of batches from that file (batches from other files may appear between them):
     ///    iter: [EngineData(1, 2), EngineData(3)]
     ///    iter: [EngineData(1), EngineData(2, 3)]
     ///    iter: [EngineData(1, 2, 3)]
@@ -1137,7 +1135,9 @@ pub trait ParquetHandler: AsAny {
     ///    iter: [EngineData(1), EngineData(3, 2)]
     ///    iter: [EngineData(2, 1, 3)]
     ///
-    /// Additionally, engines must not merge engine data across file boundaries.
+    /// Engines must not merge engine data across file boundaries. Callers that need to identify
+    /// the source file should request the `_file` metadata column using
+    /// [`schema::MetadataColumnSpec::FilePath`].
     ///
     /// [`ColumnMetadataKey::ParquetFieldId`]: crate::schema::ColumnMetadataKey
     fn read_parquet_files(

@@ -37,6 +37,8 @@ use crate::object_store::path::Path;
 use crate::parquet::arrow::ArrowWriter;
 use crate::path::tests::multipart_checkpoint_name;
 use crate::path::{LogPathFileType, ParsedLogPath};
+use crate::scan::log_replay::{ScanPartitionValuesOptions, ScanStatsOptions, scan_action_iter};
+use crate::scan::state_info::tests::get_simple_state_info;
 use crate::scan::test_utils::{
     add_batch_simple, add_batch_with_remove, adds_only_batch, remove_only_batch,
     sidecar_batch_with_given_paths, sidecar_batch_with_given_paths_and_sizes,
@@ -52,9 +54,10 @@ use crate::unit_test_utils::adaptive_metadata_fixtures::{
     adaptive_metadata_protocol_and_metadata, minimal_checkpoint_action, setup_table,
     write_manifest_commit, write_manifest_commit_keeping_pm,
 };
+use crate::unit_test_utils::shaped_parquet::{self, ReadShape};
 use crate::unit_test_utils::{
     Action, assert_batch_matches, assert_result_error_with_message, create_log_path,
-    create_log_path_with_size, load_test_table, string_array_to_engine_data,
+    create_log_path_with_size, load_test_table, parse_json_batch, string_array_to_engine_data,
 };
 #[cfg(feature = "geo-type-in-dev")]
 use crate::unit_test_utils::{geography_type, geometry_type};
@@ -1480,6 +1483,117 @@ fn test_checkpoint_batch_with_no_sidecars_returns_none() -> KernelResult<()> {
     // Assert no batches are returned
     assert!(iter.next().is_none());
 
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn checkpoint_replay_handles_unordered_parts_and_sidecars(
+    #[values(false, true)] sidecars: bool,
+    #[values(
+        ReadShape::AsIs,
+        ReadShape::Split,
+        ReadShape::Reverse,
+        ReadShape::Interleave
+    )]
+    shape: ReadShape,
+) -> Result<()> {
+    // GIVEN: a two-part classic checkpoint or a V2 checkpoint referencing two sidecars, read
+    // through a handler that optionally reverses or interleaves file batches.
+    let (store, log_root) = new_in_memory_store();
+    let engine = shaped_parquet::engine(Arc::new(SyncEngine::new_with_store(store.clone())), shape);
+    let rows = [
+        vec![
+            r#"{"add":{"path":"a.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":false}}"#,
+            r#"{"add":{"path":"b.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":false}}"#,
+        ],
+        vec![
+            r#"{"add":{"path":"c.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":false}}"#,
+            r#"{"add":{"path":"d.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":false}}"#,
+        ],
+    ];
+    let mut parts = Vec::new();
+    if sidecars {
+        let mut descriptors = Vec::new();
+        for (index, batch) in rows.iter().enumerate() {
+            let name = format!("sidecar{index}.parquet");
+            let meta =
+                add_sidecar_to_store(&store, parse_json_batch(batch.clone().into()), &name).await?;
+            descriptors.push((name, meta.size));
+        }
+        let checkpoint = "00000000000000000001.checkpoint.parquet";
+        let descriptors = descriptors
+            .iter()
+            .map(|(name, size)| (name.as_str(), *size))
+            .collect();
+        add_checkpoint_to_store(
+            &store,
+            sidecar_batch_with_given_paths_and_sizes(descriptors, get_all_actions_schema().clone()),
+            checkpoint,
+        )
+        .await?;
+        let size = get_file_size(&store, &format!("_delta_log/{checkpoint}")).await;
+        parts.push(create_log_path_with_size(
+            log_root
+                .join(checkpoint)
+                .map_err(KernelError::from)?
+                .as_str(),
+            size,
+        ));
+    } else {
+        for (index, batch) in rows.iter().enumerate() {
+            let checkpoint = multipart_checkpoint_name(1, index as u32 + 1, 2);
+            add_checkpoint_to_store(&store, parse_json_batch(batch.clone().into()), &checkpoint)
+                .await?;
+            let size = get_file_size(&store, &format!("_delta_log/{checkpoint}")).await;
+            parts.push(create_log_path_with_size(
+                log_root
+                    .join(&checkpoint)
+                    .map_err(KernelError::from)?
+                    .as_str(),
+                size,
+            ));
+        }
+    }
+
+    // WHEN: checkpoint actions are replayed into scan metadata.
+    let segment = LogSegment::try_new(
+        LogSegmentFiles {
+            checkpoint_parts: parts,
+            latest_commit_file: Some(create_log_path("file:///00000000000000000001.json")),
+            ..Default::default()
+        },
+        log_root,
+        None,
+        None,
+    )?;
+    let actions = segment.read_actions_with_projected_checkpoint_actions(
+        &engine,
+        COMMIT_READ_SCHEMA.clone(),
+        CHECKPOINT_READ_SCHEMA.clone(),
+        CheckpointReadOptions::default(),
+        true,
+    )?;
+    let state = Arc::new(get_simple_state_info(
+        schema_ref! { nullable "value": INTEGER },
+        vec![],
+    )?);
+    let (scan, _) = scan_action_iter(
+        &engine,
+        actions.actions,
+        state,
+        actions.checkpoint_info,
+        ScanStatsOptions::default(),
+        ScanPartitionValuesOptions::default(),
+    )?;
+    let mut paths = Vec::new();
+    for result in scan {
+        result?.visit_scan_files(&mut paths, |paths, file| paths.push(file.path))?;
+    }
+
+    // THEN: every active file is recovered regardless of part/sidecar ordering or interleaving.
+    paths.sort();
+    assert_eq!(paths, ["a.parquet", "b.parquet", "c.parquet", "d.parquet"]);
     Ok(())
 }
 

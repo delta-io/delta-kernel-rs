@@ -265,8 +265,9 @@ impl<E> DefaultEngineBuilder<E> {
     /// `read_*_files` paths. This is the file-level I/O readahead depth: higher values overlap more
     /// object-store requests to hide latency, at the cost of more in-flight memory.
     ///
-    /// Defaults to the handlers' built-in value when unset. Ordering of returned data is preserved
-    /// regardless of this value.
+    /// Defaults to the handlers' built-in value when unset. JSON reads preserve input file order
+    /// regardless of this value; Parquet reads may emit files in any order while preserving row
+    /// order within each file.
     pub fn with_buffer_size(mut self, buffer_size: NonZero<usize>) -> Self {
         self.io_config.buffer_size = Some(buffer_size);
         self

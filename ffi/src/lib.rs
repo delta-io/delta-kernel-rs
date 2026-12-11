@@ -997,8 +997,9 @@ pub unsafe extern "C" fn builder_with_multithreaded_executor(
 
 /// Configure read-path I/O concurrency for the engine's JSON and Parquet handlers.
 ///
-/// These control the `read_*_files` paths used during log replay and scans. Returned data ordering
-/// is preserved regardless of these values.
+/// These control the `read_*_files` paths used during log replay and scans. JSON reads preserve
+/// input file order regardless of these values; Parquet reads may emit files in any order while
+/// preserving row order within each file.
 ///
 /// # Parameters
 /// - `builder`: The engine builder to configure.

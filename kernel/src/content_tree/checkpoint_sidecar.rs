@@ -63,6 +63,7 @@ mod tests {
     use crate::expressions::Scalar;
     use crate::schema::StructType;
     use crate::unit_test_utils::adaptive_metadata_fixtures::write_sidecar;
+    use crate::unit_test_utils::shaped_parquet::{self, ReadShape};
     use crate::unit_test_utils::{TestCancellationToken, assert_result_error_with_message};
 
     fn table_root() -> Url {
@@ -109,10 +110,20 @@ mod tests {
         #[case] key: &str,
         #[case] row: fn(&str) -> Scalar,
         #[case] other_schema: SchemaRef,
+        #[values(ReadShape::AsIs, ReadShape::Reverse, ReadShape::Interleave)] shape: ReadShape,
     ) {
-        let engine = SyncEngine::in_memory();
-        let write =
-            |name, rows| write_sidecar(&engine, &table_root(), name, source_schema.clone(), rows);
+        // GIVEN: two sidecars for the same action type read through a handler shaped as-is,
+        // reversed, or interleaved, with a read schema carrying an unrelated action column.
+        let sync = Arc::new(SyncEngine::in_memory());
+        let write = |name, rows| {
+            write_sidecar(
+                sync.as_ref(),
+                &table_root(),
+                name,
+                source_schema.clone(),
+                rows,
+            )
+        };
         let sidecars = [
             write("a.parquet", vec![row("x"), row("y")]),
             write("b.parquet", vec![row("z")]),
@@ -121,7 +132,9 @@ mod tests {
             StructType::try_new(source_schema.fields().chain(other_schema.fields()).cloned())
                 .unwrap(),
         );
+        let engine = shaped_parquet::engine(sync, shape);
 
+        // WHEN: all sidecar actions are projected onto the combined read schema.
         let batches: Vec<_> = read_sidecar_actions(
             &engine,
             &log_root(),
@@ -138,7 +151,10 @@ mod tests {
         })
         .collect();
 
-        let all_keys: Vec<_> = batches.iter().flat_map(|b| keys(b, action, key)).collect();
+        // THEN: all keys across both sidecars are returned regardless of file order/interleaving,
+        // and the unrelated action columns are null in every batch.
+        let mut all_keys: Vec<_> = batches.iter().flat_map(|b| keys(b, action, key)).collect();
+        all_keys.sort();
         assert_eq!(all_keys, ["x", "y", "z"]);
         for batch in &batches {
             for field in other_schema.fields() {
