@@ -702,13 +702,23 @@ mod tests {
             )]))
             .contains("value of type")
         );
-        assert!(
-            error_for(HashMap::from([(
+        // WHEN: a physical partition value serializes to null.
+        let error = state
+            .write_context_builder()
+            .with_physical_partition_values(HashMap::from([(
                 physical_name.clone(),
                 Scalar::Null(DataType::INTEGER),
             )]))
-            .contains("NOT NULL constraint violated")
-        );
+            .build()
+            .unwrap_err();
+        // THEN: the NOT NULL diagnostic names the logical column in every mapping mode.
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");
+        assert_eq!(error.parameters()[0].name(), "columnName");
+        assert_eq!(error.parameters()[0].value(), "year");
+        assert!(error.to_string().contains("NOT NULL constraint violated"));
         if column_mapping_mode != ColumnMappingMode::None {
             assert_ne!(physical_name, "year");
             assert!(

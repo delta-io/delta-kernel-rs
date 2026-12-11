@@ -350,7 +350,7 @@ mod tests {
     #[case::feature_status(|source| DeltaError::unsupported_feature_status("domainMetadata", "invalid", source))]
     #[case::not_null(|source| DeltaError::not_null_constraint_violated("p", source))]
     #[case::empty_schema(DeltaError::cannot_write_table_without_columns)]
-    #[case::domains(|source| DeltaError::domain_metadata_not_supported(&["app.first", "app.second"], source))]
+    #[case::domains(|source| DeltaError::domain_metadata_not_supported(["app.first", "app.second"], source))]
     fn transaction_conditions_preserve_ffi_fields_and_legacy_source(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
     ) {

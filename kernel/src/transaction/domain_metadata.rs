@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use delta_kernel_derive::internal_api;
+use itertools::Itertools;
 
 use super::{CreateTable, ExecutionMode, Transaction};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX};
@@ -100,21 +101,20 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             let source = KernelError::unsupported(
                 "Domain metadata operations require writer version 7 and the 'domainMetadata' writer feature",
             );
-            let mut domains: Vec<_> = self
+            let domains = self
                 .system_domain_metadata_additions
                 .iter()
                 .chain(self.user_domain_metadata_additions.iter())
                 .map(|metadata| metadata.domain())
                 .chain(self.user_domain_removals.iter().map(String::as_str))
-                .collect();
-            if self.provided_row_tracking_high_water_mark.is_some() {
-                domains.push(ROW_TRACKING_DOMAIN_NAME);
-            }
-            return Err(DeltaError::domain_metadata_not_supported(
-                &domains,
-                Some(Box::new(source)),
-            )
-            .into());
+                .chain(
+                    self.provided_row_tracking_high_water_mark
+                        .map(|_| ROW_TRACKING_DOMAIN_NAME),
+                )
+                .unique();
+            return Err(
+                DeltaError::domain_metadata_not_supported(domains, Some(Box::new(source))).into(),
+            );
         }
 
         let is_create = self.is_create_table();

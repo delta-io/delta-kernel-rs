@@ -186,15 +186,17 @@ impl DeltaError {
 
     /// Reports domain metadata additions or removals on a table without domainMetadata support.
     pub fn domain_metadata_not_supported(
-        domain_names: &[&str],
+        domain_names: impl IntoIterator<Item = impl AsRef<str>>,
         source: Option<BoxedError>,
     ) -> Self {
+        let domain_names = domain_names
+            .into_iter()
+            .map(|name| name.as_ref().to_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
         Self::new(
             DeltaErrorCondition::DeltaDomainMetadataNotSupported,
-            vec![DeltaErrorParameter::new(
-                "domainNames",
-                domain_names.join(", "),
-            )],
+            vec![DeltaErrorParameter::new("domainNames", domain_names)],
             source,
         )
     }
@@ -850,6 +852,9 @@ mod tests {
     ))]
     #[case::invalid_version(|source| DeltaError::invalid_version(-1, source))]
     #[case::duplicate_partition(|source| DeltaError::duplicate_partition_column("p", source))]
+    #[case::domains(|source| DeltaError::domain_metadata_not_supported(
+        ["app.first", "app.second"].map(String::from), source
+    ))]
     #[case::missing_partition(|source| DeltaError::partition_column_not_found(
         "p", &StructType::try_new([]).unwrap(), source
     ))]

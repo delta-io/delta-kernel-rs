@@ -58,6 +58,8 @@ use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative
 use crate::utils::{current_time_ms, try_parse_uri};
 use crate::{DeltaError, Engine, KernelError, KernelResult, Result, StorageHandler};
 
+const PARTITIONED_BY_OPERATION: &str = "PARTITIONED BY";
+
 /// Table features allowed to be enabled via `delta.feature.*=supported` during CREATE TABLE.
 ///
 /// Feature signals (`delta.feature.X=supported`) are validated against this list.
@@ -284,17 +286,7 @@ fn validate_partition_columns(schema: &StructType, partition_columns: &[ColumnNa
                 col
             ));
             return Err(DeltaError::unsupported_nested_field_in_operation(
-                "PARTITIONED BY",
-                &col.to_string(),
-                Some(Box::new(source)),
-            )
-            .into());
-        }
-
-        if !seen.insert(col) {
-            // TODO(#3421): Remove the generic error following the migration.
-            let source = KernelError::generic(format!("Duplicate partition column: '{col}'"));
-            return Err(DeltaError::duplicate_partition_column(
+                PARTITIONED_BY_OPERATION,
                 &col.to_string(),
                 Some(Box::new(source)),
             )
@@ -303,6 +295,14 @@ fn validate_partition_columns(schema: &StructType, partition_columns: &[ColumnNa
 
         // Safety: path.len() == 1 is enforced by the top-level check above
         let col_name = &path[0];
+        if !seen.insert(col) {
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!("Duplicate partition column: '{col}'"));
+            return Err(
+                DeltaError::duplicate_partition_column(col_name, Some(Box::new(source))).into(),
+            );
+        }
+
         let field = schema.field(col_name).ok_or_else(|| {
             // TODO(#3421): Remove the generic error following the migration.
             let source =
@@ -1482,6 +1482,7 @@ mod tests {
         #[case] property: Option<(&str, &str)>,
         #[case] expected: &str,
     ) -> KernelResult<()> {
+        // GIVEN: domain metadata with either missing feature support or a reserved domain name.
         let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
         std::fs::create_dir(&table_path)?;
@@ -1496,9 +1497,12 @@ mod tests {
             builder = builder.with_table_properties([property]);
         }
 
+        // WHEN: the create-table transaction is built.
         let error = builder
             .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
             .unwrap_err();
+        // THEN: missing support preserves the Kernel cause, while reserved names stay Kernel
+        // errors.
         assert!(error.to_string().contains(expected), "{error}");
         if property.is_none() {
             let crate::Error::Delta(error) = error else {
@@ -2478,6 +2482,29 @@ mod tests {
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), crate::Error::Delta(error)
             if error.name() == "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION"));
+    }
+
+    #[rstest]
+    #[case::simple("id")]
+    #[case::space("my col")]
+    #[case::leading_digit("1col")]
+    fn duplicate_partition_columns_report_raw_names(#[case] col_name: &str) {
+        let schema = schema! {
+            not_null col_name: INTEGER,
+            nullable "value": STRING,
+            nullable "other": STRING,
+        };
+        let column = ColumnName::new([col_name]);
+        let error = validate_partition_columns(&schema, &[column.clone(), column]).unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS"
+        );
+        assert_eq!(error.parameters()[0].name(), "duplicateCols");
+        assert_eq!(error.parameters()[0].value(), col_name);
     }
 
     #[rstest::rstest]
