@@ -2440,7 +2440,10 @@ mod tests {
 
     #[rstest::rstest]
     #[case::clustered_invalid_col(DataLayout::clustered(["nonexistent"]), "not found in schema")]
-    #[case::partitioned_invalid_col(DataLayout::partitioned(["nonexistent"]), "Partition column")]
+    #[case::partitioned_invalid_col(
+        DataLayout::partitioned(["nonexistent"]),
+        "Partition column nonexistent not found in schema",
+    )]
     #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "The duplicate was found in the partition columns.")]
     #[case::partitioned_empty(DataLayout::Partitioned { columns: vec![] }, "at least one column")]
     #[case::partitioned_all_columns(DataLayout::partitioned(["id", "name", "date"]), "at least one non-partition column")]

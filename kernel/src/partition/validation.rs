@@ -162,7 +162,7 @@ fn validate_keys(
                 expected.input_name
             ));
             return Err(DeltaError::duplicate_partition_column(
-                expected.input_name,
+                expected.logical_name,
                 Some(Box::new(source)),
             )
             .into());
@@ -173,10 +173,15 @@ fn validate_keys(
         .map(|expected| expected.input_name)
         .collect::<Vec<_>>()
         .join(", ");
-    let provided_names = partition_values.keys().cloned().collect::<Vec<_>>();
+    let mut entries = partition_values.into_iter().collect::<Vec<_>>();
+    entries.sort_unstable_by(|(left_name, _), (right_name, _)| left_name.cmp(right_name));
+    let provided_names = entries
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
 
-    let mut normalized = HashMap::with_capacity(partition_values.len());
-    for (key, value) in partition_values {
+    let mut normalized = HashMap::with_capacity(entries.len());
+    for (key, value) in entries {
         let lookup_key = matching.lookup_key(&key);
         let expected = schema_lookup.get(&lookup_key).ok_or_else(|| {
             KernelError::invalid_partition_values(format!(
@@ -236,7 +241,9 @@ fn validate_types(
     logical_schema: &StructType,
     logical_partition_values: &HashMap<String, Scalar>,
 ) -> Result<()> {
-    for (col_name, value) in logical_partition_values {
+    let mut entries = logical_partition_values.iter().collect::<Vec<_>>();
+    entries.sort_unstable_by_key(|(name, _)| *name);
+    for (col_name, value) in entries {
         let field = logical_schema.field(col_name).ok_or_else(|| {
             let source = KernelError::invalid_partition_values(format!(
                 "partition column '{col_name}' not found in table schema"
@@ -418,7 +425,13 @@ mod tests {
             error.name(),
             "DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS"
         );
-        assert_eq!(error.parameters()[0].value(), second_name);
+        assert_eq!(error.parameters()[0].value(), "other");
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .to_string()
+                .contains(&format!("partition column '{second_name}' in table schema"))
+        );
         assert!(matches!(
             std::error::Error::source(&error)
                 .unwrap()
@@ -446,7 +459,7 @@ mod tests {
         );
         assert_eq!(error.sql_state(), Some("42711"));
         assert_eq!(error.parameters()[0].name(), "duplicateCols");
-        assert!(matches!(error.parameters()[0].value(), "COL" | "col"));
+        assert_eq!(error.parameters()[0].value(), "col");
         let source = std::error::Error::source(&error)
             .unwrap()
             .downcast_ref::<KernelError>()
@@ -455,6 +468,86 @@ mod tests {
             source.without_backtrace(),
             KernelError::InvalidPartitionValues(_)
         ));
+    }
+
+    #[rstest]
+    #[case::duplicate_first("z", true)]
+    #[case::unknown_first("a", false)]
+    fn test_validate_keys_reports_first_violation_in_sorted_order(
+        #[case] unknown_column: &str,
+        #[case] duplicate_first: bool,
+    ) {
+        let columns = vec!["b".to_string()];
+        for _ in 0..32 {
+            // GIVEN: duplicate and unknown keys in an independently seeded map.
+            let values = HashMap::from([
+                ("B".to_string(), Scalar::Integer(1)),
+                ("b".to_string(), Scalar::Integer(2)),
+                (unknown_column.to_string(), Scalar::Integer(3)),
+            ]);
+            // WHEN: key validation encounters competing violations.
+            let error = validate_logical_keys(&columns, values).unwrap_err();
+            // THEN: key order determines the error class and rejected column.
+            if duplicate_first {
+                let crate::Error::Delta(error) = error else {
+                    panic!("expected Delta error")
+                };
+                assert_eq!(
+                    error.name(),
+                    "DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS"
+                );
+                assert_eq!(error.parameters()[0].value(), "b");
+            } else {
+                let crate::Error::Kernel(error) = error else {
+                    panic!("expected Kernel error")
+                };
+                assert!(matches!(
+                    error.without_backtrace(),
+                    KernelError::InvalidPartitionValues(_)
+                ));
+                assert!(error.to_string().contains("unknown partition column 'a'"));
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::not_null_first(true)]
+    #[case::type_mismatch_first(false)]
+    fn test_validate_types_reports_first_violation_in_sorted_order(#[case] not_null_first: bool) {
+        let schema = schema! { not_null "a": INTEGER, not_null "b": INTEGER };
+        for _ in 0..32 {
+            // GIVEN: nullability and type violations in an independently seeded map.
+            let null_value = Scalar::Null(DataType::INTEGER);
+            let wrong_type = Scalar::String("wrong".into());
+            let (first_value, second_value) = if not_null_first {
+                (null_value, wrong_type)
+            } else {
+                (wrong_type, null_value)
+            };
+            let values = HashMap::from([
+                ("a".to_string(), first_value),
+                ("b".to_string(), second_value),
+            ]);
+            // WHEN: type validation encounters competing violations.
+            let error = validate_types(&schema, &values).unwrap_err();
+            // THEN: the alphabetically first column determines the error class.
+            if not_null_first {
+                let crate::Error::Delta(error) = error else {
+                    panic!("expected Delta error")
+                };
+                assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");
+                assert_eq!(error.parameters()[0].value(), "a");
+            } else {
+                let crate::Error::Kernel(error) = error else {
+                    panic!("expected Kernel error")
+                };
+                assert!(matches!(
+                    error.without_backtrace(),
+                    KernelError::InvalidPartitionValues(_)
+                ));
+                assert!(error.to_string().contains("partition column 'a' has type"));
+            }
+        }
     }
 
     // ============================================================================

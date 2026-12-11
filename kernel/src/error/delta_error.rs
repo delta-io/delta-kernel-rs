@@ -105,6 +105,8 @@ impl DeltaError {
     }
 
     /// Reports an existing table at the requested create-table location.
+    ///
+    /// Kernel create-table has no catalog identifier, so `table_name` is the table location.
     pub fn table_already_exists(table_name: &str, source: Option<BoxedError>) -> Self {
         Self::new(
             DeltaErrorCondition::DeltaTableAlreadyExists,
@@ -162,6 +164,9 @@ impl DeltaError {
     }
 
     /// Reports a null-equivalent value supplied for a NOT NULL column.
+    ///
+    /// For partition values, a null scalar, an empty string, and empty binary are all
+    /// null-equivalent because they serialize to null.
     pub fn not_null_constraint_violated(column_name: &str, source: Option<BoxedError>) -> Self {
         Self::new(
             DeltaErrorCondition::DeltaNotNullConstraintViolated,
