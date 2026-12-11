@@ -670,7 +670,7 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 }
 
 #[rstest]
-#[case::add_metadata_column(add_metadata_column, "Metadata columns")]
+#[case::add_metadata_column(add_metadata_column, "cannot have metadata columns")]
 #[case::add_timestamp_ntz_without_feature(add_timestamp_ntz_without_feature, "timestampNtz")]
 #[case::add_not_null(add_not_null, "non-nullable")]
 #[case::add_id_above_32_bits(add_id_above_32_bits, "32-bit")]
@@ -726,6 +726,34 @@ async fn with_schema_rejects_a_column_name_reserved_for_change_data_feed() -> Re
         build_alter(&v0, target, engine.as_ref()),
         "reserved for Change Data Feed",
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_rejects_a_physical_name_used_by_row_tracking() -> Result<()> {
+    // GIVEN: a table with row tracking
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(
+        &table_path,
+        engine.as_ref(),
+        "name",
+        &[("delta.enableRowTracking", "true")],
+    )?;
+    let row_id_column = v0
+        .table_properties()
+        .materialized_row_id_column_name
+        .clone()
+        .expect("row tracking sets a materialized row ID column name");
+
+    // WHEN: the target adds a column with the physical name of the materialized row ID column
+    let field = new_field("c", DataType::STRING, true, max_column_id(&v0) + 1).add_metadata([(
+        ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+        row_id_column,
+    )]);
+    let target = with_field_appended(&v0.schema(), field);
+
+    // THEN: the physical name is rejected
+    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), "already used");
     Ok(())
 }
 

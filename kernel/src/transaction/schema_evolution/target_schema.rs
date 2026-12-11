@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::build_evolved_table_config;
-use crate::expressions::ColumnName;
 use crate::schema::diff::{FieldChange, FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
 use crate::schema::{ColumnMetadataKey, SchemaRef, StructField, StructType};
@@ -62,12 +61,13 @@ struct EvolutionContext<'a> {
     stored_max_column_id: i64,
     /// The larger of `stored_max_column_id` and the largest ID in the current schema.
     current_max_column_id: i64,
-    /// All physical names in the current schema, at all levels.
+    /// The physical names that an added field cannot use: all physical names in the current
+    /// schema, at all levels, and the materialized row tracking column names.
     current_physical_names: HashSet<&'a str>,
 }
 
 impl<'a> EvolutionContext<'a> {
-    fn try_new(table_config: &TableConfiguration, current: &'a StructType) -> Result<Self> {
+    fn try_new(table_config: &'a TableConfiguration, current: &'a StructType) -> Result<Self> {
         let column_mapping_mode = table_config.column_mapping_mode();
         require!(
             column_mapping_mode != ColumnMappingMode::None,
@@ -76,15 +76,13 @@ impl<'a> EvolutionContext<'a> {
             )
             .into()
         );
-        let stored_max_column_id = table_config
-            .table_properties()
-            .column_mapping_max_column_id
-            .ok_or_else(|| {
-                KernelError::invalid_protocol(
-                    "Column mapping is enabled but delta.columnMapping.maxColumnId is not set \
+        let properties = table_config.table_properties();
+        let stored_max_column_id = properties.column_mapping_max_column_id.ok_or_else(|| {
+            KernelError::invalid_protocol(
+                "Column mapping is enabled but delta.columnMapping.maxColumnId is not set \
                      in table properties",
-                )
-            })?;
+            )
+        })?;
         validate_column_mapping_id(stored_max_column_id).map_err(|e| {
             KernelError::invalid_protocol(format!(
                 "Table property `delta.columnMapping.maxColumnId`: {e}"
@@ -99,6 +97,16 @@ impl<'a> EvolutionContext<'a> {
             current_physical_names.insert(field.physical_name(column_mapping_mode));
             Ok(())
         })?;
+        // Row tracking writes these columns to data files, so a data column cannot use them.
+        current_physical_names.extend(
+            [
+                &properties.materialized_row_id_column_name,
+                &properties.materialized_row_commit_version_column_name,
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+        );
         Ok(Self {
             column_mapping_mode,
             change_data_feed_enabled: table_config
@@ -117,7 +125,16 @@ fn evolve_schema(
     target: &StructType,
     context: &EvolutionContext<'_>,
 ) -> Result<(SchemaRef, Option<i64>)> {
-    StructType::ensure_no_metadata_columns(&mut target.fields())?;
+    try_for_each_schema_field(target, &mut |field| {
+        require!(
+            !field.is_metadata_column(),
+            KernelError::schema(format!(
+                "Cannot add metadata column '{}': a table schema cannot have metadata columns",
+                field.name()
+            ))
+        );
+        Ok(())
+    })?;
     let diff = SchemaDiff::new(current, target)
         .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
     validate_schema_diff(context, &diff)?;
@@ -176,24 +193,28 @@ fn validate_added_field(context: &EvolutionContext<'_>, added: &FieldChange) -> 
         ))
     );
     try_for_each_field(&added.field, &mut |field| {
-        validate_added_field_annotations(context, path, field)
+        // Name the added field by its path, and a field nested in it by name and path.
+        let column = if std::ptr::eq(field, &added.field) {
+            format!("'{path}'")
+        } else {
+            format!("'{}' under '{path}'", field.name())
+        };
+        validate_added_field_annotations(context, &column, field)
     })
 }
 
 fn validate_added_field_annotations(
     context: &EvolutionContext<'_>,
-    path: &ColumnName,
+    column: &str,
     field: &StructField,
 ) -> KernelResult<()> {
-    let name = field.name();
     let id = column_mapping_id(field)?;
-    validate_column_mapping_id(id).map_err(|e| {
-        KernelError::schema(format!("Cannot add column '{name}' under '{path}': {e}"))
-    })?;
+    validate_column_mapping_id(id)
+        .map_err(|e| KernelError::schema(format!("Cannot add column {column}: {e}")))?;
     require!(
         id > context.current_max_column_id,
         KernelError::schema(format!(
-            "Cannot add column '{name}' under '{path}': ID {id} must be greater than the \
+            "Cannot add column {column}: ID {id} must be greater than the \
              table's current maximum column ID {}",
             context.current_max_column_id
         ))
@@ -201,20 +222,20 @@ fn validate_added_field_annotations(
     require!(
         field.has_physical_name_annotation(),
         KernelError::schema(format!(
-            "Cannot add column '{name}' under '{path}': a column mapping physical name is required"
+            "Cannot add column {column}: a column mapping physical name is required"
         ))
     );
     let physical = field.physical_name(context.column_mapping_mode);
     require!(
         !physical.is_empty() && !context.current_physical_names.contains(physical),
         KernelError::schema(format!(
-            "Cannot add column '{name}' under '{path}': physical name '{physical}' is empty or \
-             already used by the table schema"
+            "Cannot add column {column}: physical name '{physical}' is empty or \
+             already used by the table"
         ))
     );
     if let Some(key) = rejected_on_add_keys().find(|key| field.metadata().contains_key(*key)) {
         return Err(KernelError::schema(format!(
-            "Cannot add column '{name}' under '{path}': metadata annotation '{key}' is not \
+            "Cannot add column {column}: metadata annotation '{key}' is not \
              supported on added columns"
         )));
     }

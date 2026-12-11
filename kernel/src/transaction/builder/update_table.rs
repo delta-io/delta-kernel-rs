@@ -159,6 +159,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// be larger than `delta.columnMapping.maxColumnId`. The caller must make sure that no version
     /// of the table used its physical name. Kernel rejects only the names in the current schema.
     /// If a new field reuses the name of a dropped column, it can read that column's old data.
+    /// A new field, and each field nested in it, cannot have defaults, generation expressions,
+    /// identity, invariants, nested IDs, or `delta.typeChanges`. Kernel raises
+    /// `delta.columnMapping.maxColumnId` to cover the new IDs.
     ///
     /// Kernel accepts these changes:
     /// - Add nullable columns.
