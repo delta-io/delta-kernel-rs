@@ -58,7 +58,10 @@ async fn update_table_reports_full_commit_queue() {
     )
     .await;
 
-    assert!(matches!(error, ApiError::MaxUnpublishedCommitsExceeded(None)));
+    assert!(matches!(
+        error,
+        ApiError::MaxUnpublishedCommitsExceeded(None)
+    ));
 }
 
 #[rstest]
@@ -298,4 +301,3 @@ async fn table_loads_retry_but_ratification_requests_do_not(
     // THEN: The single POST expected by the mock reports service unavailability.
     assert!(matches!(update_error, ApiError::ServiceUnavailable(_)));
 }
-

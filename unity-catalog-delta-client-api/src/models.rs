@@ -138,7 +138,7 @@ impl UpdateTableRequest {
                     .to_string(),
             ));
         }
-        request.sole_staged_commit()?;
+        request.try_staged_commit()?;
         let num_updates = |is_variant: fn(&DeltaTableUpdate) -> bool| {
             request.updates.iter().filter(|u| is_variant(u)).count()
         };
@@ -172,7 +172,7 @@ impl UpdateTableRequest {
     /// Returns the staged commit, or `None` if there is no `AddCommit` update.
     ///
     /// Returns an error if more than one `AddCommit` update is present.
-    pub fn sole_staged_commit(&self) -> crate::error::Result<Option<&Commit>> {
+    pub fn try_staged_commit(&self) -> crate::error::Result<Option<&Commit>> {
         let mut commits = self.updates.iter().filter_map(|update| match update {
             DeltaTableUpdate::AddCommit { commit } => Some(commit),
             _ => None,
