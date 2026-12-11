@@ -1378,6 +1378,41 @@ impl TableConfiguration {
         }
     }
 
+    /// Returns the timestamp of commit `version`, in milliseconds since the epoch: its in-commit
+    /// timestamp from the enablement version on, else `last_modified`, its commit file's
+    /// modification time. A table that enabled in-commit timestamps at its start uses them for
+    /// every commit.
+    ///
+    /// The rule follows this configuration's enablement. With the configuration at `version`, it
+    /// is the commit's own rule; with a later one, it differs only if in-commit timestamps were
+    /// disabled or re-enabled in between.
+    ///
+    /// Returns an error if the enablement properties are inconsistent, or if in-commit timestamps
+    /// apply to `version` and `in_commit_timestamp` is `None`, which the protocol forbids.
+    #[internal_api]
+    pub(crate) fn commit_timestamp(
+        &self,
+        version: Version,
+        last_modified: i64,
+        in_commit_timestamp: Option<i64>,
+    ) -> KernelResult<i64> {
+        let in_commit_timestamp_applies = match self.in_commit_timestamp_enablement()? {
+            InCommitTimestampEnablement::NotEnabled => false,
+            InCommitTimestampEnablement::Enabled { enablement: None } => true,
+            InCommitTimestampEnablement::Enabled {
+                enablement: Some((enablement_version, _)),
+            } => version >= enablement_version,
+        };
+        if !in_commit_timestamp_applies {
+            return Ok(last_modified);
+        }
+        in_commit_timestamp.ok_or_else(|| {
+            KernelError::generic(
+                "in-commit timestamp is enabled but missing ICT timestamp field in commit",
+            )
+        })
+    }
+
     /// Returns `true` if row tracking is suspended for this table.
     ///
     /// Row tracking is suspended when the `delta.rowTrackingSuspended` table property is set to
@@ -1532,7 +1567,8 @@ mod test {
     use crate::table_properties::{
         ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
         ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-        ENABLE_ROW_TRACKING, TableProperties,
+        ENABLE_ROW_TRACKING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, TableProperties,
     };
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -1542,7 +1578,7 @@ mod test {
         test_schema_with_array_and_column_mapping, test_schema_with_map,
         test_schema_with_map_and_column_mapping,
     };
-    use crate::{DeltaErrorCondition, Error, KernelError};
+    use crate::{DeltaErrorCondition, Error, KernelError, Version};
 
     #[rstest]
     fn collations_feature_without_annotations_requires_only_domain_metadata_for_writes(
@@ -2492,6 +2528,71 @@ mod test {
         let info = table_config.in_commit_timestamp_enablement().unwrap();
         assert_eq!(info, InCommitTimestampEnablement::NotEnabled);
     }
+
+    const ICT_FROM_START: &[(&str, &str)] = &[(ENABLE_IN_COMMIT_TIMESTAMPS, "true")];
+
+    const ICT_FROM_VERSION_5: &[(&str, &str)] = &[
+        (ENABLE_IN_COMMIT_TIMESTAMPS, "true"),
+        (IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, "5"),
+        (IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, "100"),
+    ];
+
+    fn ict_table_config(properties: &[(&str, &str)]) -> TableConfiguration {
+        MockTableConfigurationBuilder::new()
+            .with_properties(properties)
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::InCommitTimestamp])
+                    .build(),
+            )
+            .build()
+    }
+
+    #[rstest]
+    #[case::not_enabled(&[], 7, Some(2_000), 1_000)]
+    #[case::disabled(&[(ENABLE_IN_COMMIT_TIMESTAMPS, "false")], 7, Some(2_000), 1_000)]
+    #[case::before_enablement(ICT_FROM_VERSION_5, 4, Some(2_000), 1_000)]
+    #[case::before_enablement_without_ict(ICT_FROM_VERSION_5, 4, None, 1_000)]
+    #[case::at_enablement(ICT_FROM_VERSION_5, 5, Some(2_000), 2_000)]
+    #[case::after_enablement(ICT_FROM_VERSION_5, 6, Some(2_000), 2_000)]
+    #[case::from_start(ICT_FROM_START, 0, Some(2_000), 2_000)]
+    fn commit_timestamp_follows_the_in_commit_timestamp_enablement(
+        #[case] properties: &[(&str, &str)],
+        #[case] version: Version,
+        #[case] in_commit_timestamp: Option<i64>,
+        #[case] expected: i64,
+    ) {
+        let table_config = ict_table_config(properties);
+        let timestamp = table_config.commit_timestamp(version, 1_000, in_commit_timestamp);
+        assert_eq!(timestamp.unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case::at_enablement(ICT_FROM_VERSION_5, 5)]
+    #[case::from_start(ICT_FROM_START, 0)]
+    fn commit_timestamp_without_an_in_commit_timestamp_where_one_applies_fails(
+        #[case] properties: &[(&str, &str)],
+        #[case] version: Version,
+    ) {
+        let table_config = ict_table_config(properties);
+        assert_result_error_with_message(
+            table_config.commit_timestamp(version, 1_000, None),
+            "in-commit timestamp is enabled but missing ICT timestamp field in commit",
+        );
+    }
+
+    #[test]
+    fn commit_timestamp_with_an_inconsistent_enablement_fails() {
+        let table_config = ict_table_config(&[
+            (ENABLE_IN_COMMIT_TIMESTAMPS, "true"),
+            (IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, "5"),
+        ]);
+        assert_result_error_with_message(
+            table_config.commit_timestamp(5, 1_000, Some(2_000)),
+            "In-commit timestamp enabled, but enablement timestamp is missing",
+        );
+    }
+
     #[test]
     fn fails_on_unsupported_feature() {
         let unknown = TableFeature::unknown("unknown");

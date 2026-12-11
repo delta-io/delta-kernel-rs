@@ -9,9 +9,9 @@ use crate::commit_range::with_version_context;
 use crate::engine_data::RowVisitor as _;
 use crate::path::ParsedLogPath;
 use crate::schema::{SchemaRef, lazy_schema_ref};
-use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration};
+use crate::table_configuration::TableConfiguration;
 use crate::table_features::{Operation, ensure_table_can_be_read};
-use crate::{Engine, FileDataReadResultIterator, KernelError, KernelResult, Result, Version};
+use crate::{Engine, FileDataReadResultIterator, KernelResult, Result, Version};
 
 /// A Delta log action kind.
 ///
@@ -199,13 +199,11 @@ impl CommitAction {
 }
 
 /// Resolves a commit's timestamp from the effective table configuration and the commit's
-/// in-commit timestamp, following the in-commit timestamp protocol rules.
+/// in-commit timestamp.
 ///
-/// When the configuration is known and ICT is enabled, commits at or after the enablement
-/// version use the in-commit timestamp (erroring if absent, which the protocol forbids);
-/// commits before it use `last_modified`. When the configuration is unknown (protocol or
-/// metadata not yet observed), this is best-effort: the in-commit timestamp if present, else
-/// `last_modified`.
+/// When the configuration is known, this is [`TableConfiguration::commit_timestamp`]. When it is
+/// unknown (protocol or metadata not yet observed), this is best-effort: the in-commit timestamp
+/// if present, else `last_modified`.
 pub(super) fn resolve_commit_timestamp(
     version: Version,
     last_modified: i64,
@@ -215,24 +213,12 @@ pub(super) fn resolve_commit_timestamp(
     let Some(table_config) = table_config else {
         return Ok(extracted_ict.unwrap_or(last_modified));
     };
-    let ict_applies = match table_config.in_commit_timestamp_enablement()? {
-        InCommitTimestampEnablement::NotEnabled => false,
-        InCommitTimestampEnablement::Enabled { enablement: None } => true,
-        InCommitTimestampEnablement::Enabled {
-            enablement: Some((enablement_version, _)),
-        } => version >= enablement_version,
-    };
-    if !ict_applies {
-        return Ok(last_modified);
-    }
-    extracted_ict.ok_or_else(|| {
-        with_version_context(
-            version,
-            KernelError::generic(
-                "in-commit timestamp is enabled but missing ICT timestamp field in commit",
-            ),
-        )
-    })
+    // An inconsistent enablement fails as `in_commit_timestamp_enablement` reports it, so only a
+    // missing in-commit timestamp gets the commit's version.
+    table_config.in_commit_timestamp_enablement()?;
+    table_config
+        .commit_timestamp(version, last_modified, extracted_ict)
+        .map_err(|error| with_version_context(version, error))
 }
 
 /// Validates that the kernel can read a commit, given its effective `table_config` (present iff
