@@ -1095,20 +1095,35 @@ mod tests {
     }
 
     #[rstest]
-    fn write_rejects_unresolved_statistics_without_writing(
+    #[case::unresolved(vec![], vec![StatsAgg::new("n", Agg::CountStar)])]
+    #[case::changed_type(vec![StatsAgg::new("n", Agg::CountStar)],
+        vec![StatsAgg::new("n", Agg::min(column_name!("name")))])]
+    fn write_rejects_inconsistent_statistics_without_writing(
+        #[case] resolved: Vec<StatsAgg>,
+        #[case] replacement: Vec<StatsAgg>,
         #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
-        // GIVEN: a write whose statistics were set after the builder resolved its output schema,
-        // so the output schema has no statistics columns
+        // GIVEN: a write whose statistics were replaced after the builder resolved its output
+        // schema, so the output schema lacks a statistics column or declares it with the type and
+        // nullability of a different statistic of the same name
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
         let path = Url::parse("memory:///output")?;
-        let input =
-            PlanBuilder::values(schema_ref! { not_null "id": LONG }, vec![vec![1i64.into()]])?;
-        let mut plan = write_plan([input], &path, false, false, file_type)?;
-        let stats_agg = vec![StatsAgg::new("count", Agg::CountStar)];
+        let schema = schema_ref! { not_null "id": LONG, nullable "name": STRING };
+        let input = PlanBuilder::values(schema.clone(), vec![vec![1i64.into(), "a".into()]])?;
+        let mut plan = match file_type {
+            FileType::Json => PlanBuilder::write_json(
+                [input],
+                WriteJson::new(schema, path.clone()).with_stats_agg(resolved),
+            ),
+            FileType::Parquet => PlanBuilder::write_parquet(
+                [input],
+                WriteParquet::new(schema, path.clone()).with_stats_agg(resolved),
+            ),
+        }?
+        .build()?;
         match &mut plan.nodes.last_mut().unwrap().op {
-            Operator::WriteJson(write) => write.stats_agg = stats_agg,
-            Operator::WriteParquet(write) => write.stats_agg = stats_agg,
+            Operator::WriteJson(write) => write.stats_agg = replacement,
+            Operator::WriteParquet(write) => write.stats_agg = replacement,
             _ => panic!("expected a write"),
         }
 

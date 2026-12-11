@@ -12,6 +12,7 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
+use crate::schema::compare::fields_equal_ignoring_metadata;
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
 };
@@ -168,7 +169,7 @@ impl WriteJson {
     /// output schema does not match the statistics, for example when `stats_agg` was set without
     /// resolving the node through [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
     pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        stats_aggregate(&self.stats_agg, &self.output_schema)
+        stats_aggregate(&self.stats_agg, &self.schema, &self.output_schema)
     }
 }
 
@@ -239,7 +240,7 @@ impl WriteParquet {
     /// resolving the node through
     /// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet).
     pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        stats_aggregate(&self.stats_agg, &self.output_schema)
+        stats_aggregate(&self.stats_agg, &self.write_schema, &self.output_schema)
     }
 }
 
@@ -1590,10 +1591,21 @@ impl JoinKeyType {
 pub struct UnionAll;
 
 /// Builds the ungrouped aggregate computing a write's `stats_agg` from its resolved
-/// `output_schema`. Errors unless `output_schema` is [`FILE_META_SCHEMA`] followed by one field per
-/// statistic in `stats_agg` order, so executors can reject an inconsistent node before writing.
-fn stats_aggregate(stats_agg: &[StatsAgg], output_schema: &SchemaRef) -> KernelResult<Aggregate> {
+/// `output_schema`. Errors unless `output_schema` is [`FILE_META_SCHEMA`] followed by each
+/// statistic's output field over `write_schema`, in `stats_agg` order and ignoring field metadata,
+/// so executors can reject an inconsistent node before writing.
+fn stats_aggregate(
+    stats_agg: &[StatsAgg],
+    write_schema: &StructType,
+    output_schema: &SchemaRef,
+) -> KernelResult<Aggregate> {
     let file_fields = FILE_META_SCHEMA.num_fields();
+    let resolves = |(field, stats): (&StructField, &StatsAgg)| {
+        stats
+            .agg
+            .output_field(write_schema, Some(stats.name.clone()))
+            .is_ok_and(|expected| fields_equal_ignoring_metadata(field, &expected))
+    };
     let consistent = output_schema.num_fields() == file_fields + stats_agg.len()
         && output_schema
             .fields()
@@ -1603,7 +1615,7 @@ fn stats_aggregate(stats_agg: &[StatsAgg], output_schema: &SchemaRef) -> KernelR
             .fields()
             .skip(file_fields)
             .zip(stats_agg)
-            .all(|(field, stats)| field.name() == &stats.name);
+            .all(resolves);
     if !consistent {
         return Err(KernelError::schema(
             "Write output schema must be file metadata followed by its statistics",
