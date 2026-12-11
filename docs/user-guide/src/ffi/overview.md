@@ -379,6 +379,15 @@ catalog-aware committer without implementing the committer trait from scratch.
 | `get_uc_committer` | Produce a `MutableCommitter` bound to a specific `table_id`, ready to pass to `update_table_txn_builder_build_with_committer` |
 | `free_uc_commit_client` / `free_uc_committer` | Release the corresponding handles |
 
+**Log compaction**
+
+Requires the `declarative-plans` feature and an engine from `get_plan_based_engine`. See
+[log compaction](../maintenance/checkpointing.md#log-compaction) for the Rust workflow.
+
+| Function | Purpose |
+|----------|---------|
+| `snapshot_compact_log` | Write a minor log compaction (`<start>.<end>.compacted.json`) for a version range and report the written file's metadata to a callback |
+
 **Expressions and predicates**
 
 Kernel's expression system is exposed through two parallel surfaces:

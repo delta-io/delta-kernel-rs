@@ -85,6 +85,8 @@ pub mod ffi_metrics;
 #[cfg(feature = "tracing")]
 pub mod ffi_tracing;
 pub mod incremental_scan;
+#[cfg(feature = "declarative-plans")]
+pub mod log_compaction;
 pub mod log_path;
 pub mod log_segment;
 #[cfg(feature = "declarative-plans")]

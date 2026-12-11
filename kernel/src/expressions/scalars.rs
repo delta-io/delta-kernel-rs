@@ -2751,6 +2751,16 @@ mod tests {
         display_names: Vec<String>,
     }
 
+    #[derive(Debug, PartialEq, ToSchema, IntoStructData, TryFromStructData)]
+    #[schema_snake_case]
+    struct SnakeCaseNullableMaps {
+        first_row_id: i64,
+        #[allow_null_container_values]
+        required_values: HashMap<String, String>,
+        #[allow_null_container_values]
+        optional_values: Option<HashMap<String, String>>,
+    }
+
     #[derive(ToSchema, IntoStructData)]
     struct OptionalFeatures {
         features: Option<Vec<TableFeature>>,
@@ -2797,6 +2807,50 @@ mod tests {
     #[test]
     fn derived_struct_conversions_round_trip() {
         assert_round_trip(test_person(), Person::to_schema());
+    }
+
+    #[rstest]
+    #[case::absent(false)]
+    #[case::present(true)]
+    fn snake_case_struct_conversion_drops_null_map_values(#[case] present: bool) {
+        // GIVEN: snake_case fields and nullable map values, including a null entry.
+        let values = HashMap::from([
+            ("kept".to_string(), Some("value".to_string())),
+            ("dropped".to_string(), None),
+        ]);
+        let optional = if present {
+            Scalar::from(values.clone())
+        } else {
+            Scalar::null(MapType::new(DataType::STRING, DataType::STRING, true))
+        };
+        let data = StructData::try_new(
+            SnakeCaseNullableMaps::schema_ref().clone(),
+            vec![1i64.into(), Scalar::from(values), optional],
+        )
+        .unwrap();
+
+        // WHEN: decoding the struct and encoding it again.
+        let decoded = SnakeCaseNullableMaps::try_from(data).unwrap();
+        let encoded: StructData = SnakeCaseNullableMaps {
+            first_row_id: decoded.first_row_id,
+            required_values: decoded.required_values.clone(),
+            optional_values: decoded.optional_values.clone(),
+        }
+        .into();
+
+        // THEN: null entries are removed, absent maps stay absent, and field names stay snake_case.
+        let expected = HashMap::from([("kept".to_string(), "value".to_string())]);
+        assert_eq!(decoded.first_row_id, 1);
+        assert_eq!(decoded.required_values, expected);
+        assert_eq!(decoded.optional_values, present.then_some(expected));
+        assert_eq!(
+            encoded
+                .fields()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            vec!["first_row_id", "required_values", "optional_values"]
+        );
+        assert_eq!(SnakeCaseNullableMaps::try_from(encoded).unwrap(), decoded);
     }
 
     #[rstest]
