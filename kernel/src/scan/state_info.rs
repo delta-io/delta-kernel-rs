@@ -1,7 +1,7 @@
 //! StateInfo handles the state that we use through log-replay in order to correctly construct all
 //! the physical->logical transforms needed for each add file
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tracing::{Level, debug, enabled, trace, warn};
@@ -258,20 +258,12 @@ fn build_data_skipping_schemas(
     let predicate_refs_physical =
         resolve_physical_columns(table_configuration, predicate_column_names_logical);
 
-    // Only a predicate reads collation bounds, so a scan without one requests none. The bounds
-    // alone never yield a stats schema (see the `nullCount` check below), so a request never
-    // changes which statistics scan metadata returns.
-    let collation_stats: Option<BTreeMap<_, _>> =
-        matches!(physical_predicate, PhysicalPredicate::Some(..)).then(|| {
-            stats
-                .collation_stats
-                .iter()
-                .map(|(collation, columns)| {
-                    let columns = resolve_physical_columns(table_configuration, columns);
-                    (collation.clone(), columns)
-                })
-                .collect()
-        });
+    // Collation bounds are read for a predicate to skip files with, or to be returned with the
+    // struct stats. Alone they never yield a stats schema (see the `nullCount` check below).
+    let reads_collation_stats = matches!(physical_predicate, PhysicalPredicate::Some(..))
+        || stats.struct_stats != StructStats::None;
+    let collation_stats = reads_collation_stats
+        .then(|| table_configuration.physical_collation_stats(&stats.collation_stats));
 
     // A stats schema with only `numRecords` and `tightBounds` (the bookkeeping fields the stats
     // schema builder always emits) has nothing to prune by. Return `None` in that case so the

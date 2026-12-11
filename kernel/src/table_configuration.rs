@@ -233,53 +233,12 @@ impl<'a> StatsSchemaBuilder<'a> {
             self.required_physical_columns,
             self.requested_physical_columns,
         )?;
-        if let Some(collation_stats) = self.collation_stats_field(&physical_data_schema, &config)? {
-            physical_stats_schema = physical_stats_schema.add([collation_stats])?;
+        if let Some(collation_stats) = self.collation_stats
+            && let Some(field) = collation_stats_field(&physical_data_schema, collation_stats)?
+        {
+            physical_stats_schema = physical_stats_schema.add([field])?;
         }
         Ok(strip_metadata(Arc::new(physical_stats_schema)))
-    }
-
-    /// Builds the `statsWithCollation` field, or `None` if no requested column records bounds.
-    fn collation_stats_field(
-        &self,
-        physical_data_schema: &StructType,
-        config: &StatsConfig<'_>,
-    ) -> KernelResult<Option<StructField>> {
-        let mut collations = Vec::new();
-        for (collation, columns) in self.collation_stats.into_iter().flatten() {
-            let columns: Vec<_> = columns
-                .iter()
-                .filter(|column| {
-                    physical_data_schema
-                        .field_at(column)
-                        .is_ok_and(|field| field.data_type() == &DataType::STRING)
-                })
-                .cloned()
-                .collect();
-            // Skip a collation with no STRING columns: `expected_stats_schema` treats an empty
-            // requested list as no filter, which would add the bounds of every column.
-            if columns.is_empty() {
-                continue;
-            }
-            let bounds = expected_stats_schema(
-                physical_data_schema,
-                config,
-                Some(&columns),
-                Some(&columns),
-            )?;
-            // Some STRING columns, such as a file checksum, record no bounds.
-            let (Some(min), Some(max)) = (bounds.field(MIN_VALUES), bounds.field(MAX_VALUES))
-            else {
-                continue;
-            };
-            let min_max = StructType::try_new([min.clone(), max.clone()])?;
-            collations.push(StructField::nullable(collation, min_max));
-        }
-        if collations.is_empty() {
-            return Ok(None);
-        }
-        let collations = StructType::try_new(collations)?;
-        Ok(Some(StructField::nullable(COLLATION_STATS, collations)))
     }
 }
 
@@ -332,6 +291,44 @@ fn build_stats_schema_for_columns(
         requested_columns,
     )?);
     Ok(strip_metadata(schema))
+}
+
+/// Builds the `statsWithCollation` field holding the min/max bounds of `collation_stats`, whose
+/// columns are named as in `data_schema`. Returns `None` if no requested column records bounds.
+fn collation_stats_field(
+    data_schema: &StructType,
+    collation_stats: &BTreeMap<String, Vec<ColumnName>>,
+) -> KernelResult<Option<StructField>> {
+    let mut collations = Vec::new();
+    for (collation, columns) in collation_stats {
+        let columns: Vec<_> = columns
+            .iter()
+            .filter(|column| {
+                data_schema
+                    .field_at(column)
+                    .is_ok_and(|field| field.data_type() == &DataType::STRING)
+            })
+            .cloned()
+            .collect();
+        let bounds = build_stats_schema_for_columns(
+            data_schema,
+            &columns,
+            false,
+            #[cfg(feature = "geo-type-in-dev")]
+            false,
+        )?;
+        // Some STRING columns, such as a file checksum, record no bounds.
+        let (Some(min), Some(max)) = (bounds.field(MIN_VALUES), bounds.field(MAX_VALUES)) else {
+            continue;
+        };
+        let min_max = StructType::try_new([min.clone(), max.clone()])?;
+        collations.push(StructField::nullable(collation, min_max));
+    }
+    if collations.is_empty() {
+        return Ok(None);
+    }
+    let collations = StructType::try_new(collations)?;
+    Ok(Some(StructField::nullable(COLLATION_STATS, collations)))
 }
 
 fn validate_partition_columns(metadata: &Metadata, logical_schema: &StructType) -> Result<()> {
@@ -710,6 +707,57 @@ impl TableConfiguration {
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max,
         )?)
+    }
+
+    /// Adds to `schemas` the min/max bounds of `collation_stats`, which names logical columns by
+    /// collation identifier.
+    pub(crate) fn add_collation_stats_output(
+        &self,
+        schemas: StatsOutputSchemas,
+        collation_stats: &BTreeMap<String, Vec<ColumnName>>,
+    ) -> KernelResult<StatsOutputSchemas> {
+        if collation_stats.is_empty() {
+            return Ok(schemas);
+        }
+        let logical = collation_stats_field(
+            &self.logical_schema_without_partition_columns(),
+            collation_stats,
+        )?;
+        let physical = collation_stats_field(
+            &self.physical_data_schema_without_partition_columns(),
+            &self.physical_collation_stats(collation_stats),
+        )?;
+        StatsOutputSchemas::try_new(
+            Arc::new(schemas.logical.add(logical)?),
+            Arc::new(schemas.physical.add(physical)?),
+        )
+    }
+
+    /// Resolves the columns of each collation in `collation_stats` to physical names, skipping
+    /// with a warning those that cannot be resolved.
+    pub(crate) fn physical_collation_stats(
+        &self,
+        collation_stats: &BTreeMap<String, Vec<ColumnName>>,
+    ) -> BTreeMap<String, Vec<ColumnName>> {
+        let logical_schema = self.logical_schema();
+        let mode = self.column_mapping_mode();
+        let physical = |column: &ColumnName| {
+            get_any_level_column_physical_name(&logical_schema, column, mode)
+                .inspect_err(|e| {
+                    warn!(
+                        "Couldn't translate collation stats column '{column}' to a physical \
+                         name: {e}; skipping"
+                    );
+                })
+                .ok()
+        };
+        collation_stats
+            .iter()
+            .map(|(collation, columns)| {
+                let columns = columns.iter().filter_map(physical).collect();
+                (collation.clone(), columns)
+            })
+            .collect()
     }
 
     fn build_stats_output_schemas_for_resolved_columns(

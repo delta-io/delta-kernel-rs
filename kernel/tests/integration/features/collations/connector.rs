@@ -11,34 +11,43 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
-    AsArray as _, BooleanArray, Int32Array, RecordBatch, StringArray,
+    Array as _, AsArray as _, BooleanArray, Int32Array, RecordBatch, StringArray, StructArray,
 };
-use delta_kernel::arrow::compute::cast;
+use delta_kernel::arrow::compute::{cast, filter_record_batch};
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::engine::arrow_expression::evaluate_expression::evaluate_expression;
 use delta_kernel::engine::arrow_expression::opaque::{
     ArrowOpaquePredicate as _, ArrowOpaquePredicateOp,
 };
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::engine::sync::SyncEngine;
 use delta_kernel::expressions::{
-    Expression, Predicate, Scalar, ScalarExpressionEvaluator, col, column_name, lit,
+    ColumnName, Expression, Predicate, Scalar, ScalarExpressionEvaluator, col, column_name, lit,
 };
 use delta_kernel::kernel_predicates::{
     DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
     IndirectDataSkippingPredicateEvaluator,
 };
-use delta_kernel::scan::StatsOptions;
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::plans::Operation as PlanOperation;
+use delta_kernel::scan::{Scan, StatsOptions};
 use delta_kernel::schema::{DataType, schema_ref};
 use delta_kernel::table_changes::TableChanges;
-use delta_kernel::{KernelError, KernelResult, Snapshot};
+use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, SnapshotRef};
 use rstest::rstest;
 use serde_json::{Value, json};
-use test_utils::{read_add_infos, read_scan, test_table_setup, test_table_setup_mt};
+use test_utils::delta_kernel_default_engine::DefaultEngine;
+use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
+use test_utils::{
+    into_record_batch, read_add_infos, read_scan, test_table_setup, test_table_setup_mt,
+};
 
 use super::{
-    CollationStats, CollationTable, annotated_field, create_fixture, generated_table, simple_batch,
+    CollationStats, CollationTable, annotated_field, create_fixture, generated_table,
+    physical_path, simple_batch,
 };
-use crate::common::read_utils::collect_scan_paths;
+use crate::common::read_utils::{collect_scan_metadata, collect_scan_paths};
 
 const SYNTHETIC_ID: &str = "test.ASCII_CI.1";
 
@@ -426,6 +435,36 @@ async fn conservative_predicates_prune_files_without_losing_original_matches(
     Ok(())
 }
 
+/// Creates `fixture` with column mapping mode `mapping`, then checkpoints it as `checkpoint` with
+/// either struct or JSON stats.
+async fn create_checkpointed_fixture(
+    path: &str,
+    engine: &DefaultEngine<impl TaskExecutor>,
+    fixture: &CollationTable,
+    mapping: &str,
+    checkpoint: Option<&CheckpointSpec>,
+    struct_stats: bool,
+) -> Result<SnapshotRef, Box<dyn std::error::Error>> {
+    let (as_struct, as_json) = if struct_stats {
+        ("true", "false")
+    } else {
+        ("false", "true")
+    };
+    let mut properties = vec![
+        ("delta.columnMapping.mode", mapping),
+        ("delta.checkpoint.writeStatsAsStruct", as_struct),
+        ("delta.checkpoint.writeStatsAsJson", as_json),
+    ];
+    if matches!(checkpoint, Some(CheckpointSpec::V2(_))) {
+        properties.push(("delta.feature.v2Checkpoint", "supported"));
+    }
+    let snapshot = create_fixture(path, engine, fixture, &properties).await?;
+    if let Some(checkpoint) = checkpoint {
+        snapshot.checkpoint(engine, Some(checkpoint))?;
+    }
+    Ok(Snapshot::builder_for(path).build(engine)?)
+}
+
 /// Skips only with the predicate's exact collation (RFC: "Reader Requirements for Collations").
 #[rstest]
 #[case::commits("none", None, true, SYNTHETIC_ID)]
@@ -474,24 +513,15 @@ async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_los
             }),
         }),
     ));
-    let (as_struct, as_json) = if struct_stats {
-        ("true", "false")
-    } else {
-        ("false", "true")
-    };
-    let mut properties = vec![
-        ("delta.columnMapping.mode", mapping),
-        ("delta.checkpoint.writeStatsAsStruct", as_struct),
-        ("delta.checkpoint.writeStatsAsJson", as_json),
-    ];
-    if matches!(checkpoint, Some(CheckpointSpec::V2(_))) {
-        properties.push(("delta.feature.v2Checkpoint", "supported"));
-    }
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
-    if let Some(checkpoint) = &checkpoint {
-        snapshot.checkpoint(engine.as_ref(), Some(checkpoint))?;
-    }
-    let snapshot = Snapshot::builder_for(&path).build(engine.as_ref())?;
+    let snapshot = create_checkpointed_fixture(
+        &path,
+        engine.as_ref(),
+        &fixture,
+        mapping,
+        checkpoint.as_ref(),
+        struct_stats,
+    )
+    .await?;
     let all_rows = rows(&read_scan(
         &snapshot.clone().scan_builder().build()?,
         engine.clone(),
@@ -548,6 +578,171 @@ async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_los
         };
         assert_eq!(matching(&candidates), matching(&all_rows), "{original:?}");
     }
+    Ok(())
+}
+
+/// The `(min, max)` bounds of a file, or `None` if it has none.
+type FileBounds = Option<(String, String)>;
+
+/// The sorted bounds of the one column that each row of `stats_parsed` holds under
+/// [`SYNTHETIC_ID`].
+fn collation_bounds(
+    stats_parsed: &[StructArray],
+) -> Result<Vec<FileBounds>, Box<dyn std::error::Error>> {
+    let child = |parent: &StructArray, name: &str| {
+        let child = parent.column_by_name(name).ok_or(format!("no {name}"))?;
+        Ok::<_, String>(child.as_struct().clone())
+    };
+    let mut bounds = Vec::new();
+    for stats in stats_parsed {
+        let collation = child(&child(stats, "statsWithCollation")?, SYNTHETIC_ID)?;
+        let bound = |name: &str| -> Result<StringArray, Box<dyn std::error::Error>> {
+            let values = cast(child(&collation, name)?.column(0), &ArrowDataType::Utf8)?;
+            Ok(values.as_string::<i32>().clone())
+        };
+        let (min, max) = (bound("minValues")?, bound("maxValues")?);
+        for row in 0..min.len() {
+            let file = min
+                .is_valid(row)
+                .then(|| (min.value(row).to_string(), max.value(row).to_string()));
+            bounds.push(file);
+        }
+    }
+    bounds.sort();
+    Ok(bounds)
+}
+
+/// The `stats_parsed` column of the files that `scan` keeps in sequential or parallel scan
+/// metadata.
+fn scan_metadata_stats(
+    scan: &Scan,
+    engine: Arc<dyn Engine>,
+    parallel: bool,
+) -> Result<Vec<StructArray>, Box<dyn std::error::Error>> {
+    let mut stats = Vec::new();
+    for metadata in collect_scan_metadata(scan, engine, parallel)? {
+        let (data, mut selection) = metadata.scan_files.into_parts();
+        selection.resize(data.len(), true);
+        let batch = filter_record_batch(&into_record_batch(data), &BooleanArray::from(selection))?;
+        let stats_parsed = batch
+            .column_by_name("stats_parsed")
+            .ok_or("no stats_parsed")?;
+        stats.push(stats_parsed.as_struct().clone());
+    }
+    Ok(stats)
+}
+
+/// The `add.stats_parsed` column of the files that the declarative metadata plan of `scan` keeps.
+#[cfg(feature = "declarative-plans")]
+fn declarative_metadata_stats(scan: &Scan) -> Result<Vec<StructArray>, Box<dyn std::error::Error>> {
+    let engine = SyncEngine::new();
+    let plan = scan
+        .declarative_metadata_scan_plan(&engine)?
+        .ok_or("no metadata plan")?;
+    let executor = engine.plan_executor().ok_or("no plan executor")?;
+    let mut stats = Vec::new();
+    for batch in executor
+        .execute_op(PlanOperation::QueryPlan(plan))?
+        .into_data()?
+    {
+        let batch = into_record_batch(batch?);
+        let add = batch.column_by_name("add").ok_or("no add")?.as_struct();
+        let stats_parsed = add
+            .column_by_name("stats_parsed")
+            .ok_or("no stats_parsed")?;
+        stats.push(stats_parsed.as_struct().clone());
+    }
+    Ok(stats)
+}
+
+/// A connector that skips files from scan metadata needs the bounds in `stats_parsed`.
+#[rstest]
+#[case::commits("none", None, true)]
+#[case::json_stats_v1_checkpoint("none", Some(CheckpointSpec::V1), false)]
+#[case::name_mapped_v1_checkpoint("name", Some(CheckpointSpec::V1), true)]
+#[case::id_mapped_v2_sidecars(
+    "id",
+    Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+        file_actions_per_sidecar_hint: Some(1),
+    })),
+    true
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
+    #[case] mapping: &str,
+    #[case] checkpoint: Option<CheckpointSpec>,
+    #[case] struct_stats: bool,
+    #[values(
+        StatsOptions::all_struct(),
+        StatsOptions::struct_columns(vec![column_name!("id")]),
+        StatsOptions::all()
+    )]
+    stats: StatsOptions,
+    #[values(false, true)] with_predicate: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: one-row files with bounds under `SYNTHETIC_ID`, and an older file without collation
+    // bounds.
+    let (_temp, path, engine) = test_table_setup_mt()?;
+    let mut fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
+    fixture
+        .files
+        .insert(0, (simple_batch(vec![8], vec!["ALICE"]), None));
+    let snapshot = create_checkpointed_fixture(
+        &path,
+        engine.as_ref(),
+        &fixture,
+        mapping,
+        checkpoint.as_ref(),
+        struct_stats,
+    )
+    .await?;
+
+    // WHEN: a scan that returns struct stats requests the bounds of `name`, with or without a
+    // predicate that skips files with them.
+    let name = column_name!("name");
+    let stats = stats.with_collation_stats(SYNTHETIC_ID, [name.clone()]);
+    let mut builder = snapshot.clone().scan_builder().with_stats(stats);
+    if with_predicate {
+        let alice = Filter::CaseInsensitiveEqual("alice").kernel_predicate();
+        builder = builder.with_predicate(Arc::new(alice));
+    }
+
+    // THEN: the output schemas name the bounds logically and physically.
+    let schemas = builder.stats_output_schemas()?.ok_or("no stats output")?;
+    let bounds_of = |column: &[String]| {
+        let prefix = ["statsWithCollation", SYNTHETIC_ID, "minValues"].map(String::from);
+        ColumnName::new(prefix.into_iter().chain(column.iter().cloned()))
+    };
+    assert!(schemas.logical.field_at(&bounds_of(name.path())).is_ok());
+    let physical_name = physical_path(&snapshot, &name);
+    assert!(
+        schemas
+            .physical
+            .field_at(&bounds_of(&physical_name))
+            .is_ok()
+    );
+
+    // THEN: every file that the scan keeps returns its bounds, or NULL if it records none.
+    let bounds = |name: &str| Some((name.to_string(), name.to_string()));
+    let mut kept = vec![None, bounds("Alice"), bounds("alice")];
+    let mut all = kept.clone();
+    all.extend([bounds("Bob"), bounds("Zoe")]);
+    all.sort();
+    if !with_predicate {
+        kept = all.clone();
+    }
+    let scan = builder.build()?;
+    let returned = scan_metadata_stats(&scan, engine.clone(), false)?;
+    assert_eq!(collation_bounds(&returned)?, kept);
+    // Parallel scan metadata reads only the JSON stats of a checkpoint.
+    if checkpoint.is_none() || !struct_stats {
+        let returned = scan_metadata_stats(&scan, engine.clone(), true)?;
+        assert_eq!(collation_bounds(&returned)?, kept);
+    }
+
+    // THEN: a declarative metadata plan returns the bounds too, without skipping files by them.
+    #[cfg(feature = "declarative-plans")]
+    assert_eq!(collation_bounds(&declarative_metadata_stats(&scan)?)?, all);
     Ok(())
 }
 

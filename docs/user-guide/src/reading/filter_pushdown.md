@@ -178,13 +178,15 @@ let scan = snapshot
 To execute a collation-aware query, your connector owns the string comparison rules and
 the original row filter. Kernel preserves `__COLLATIONS` schema annotations. Existing
 `statsWithCollation` bounds reach your connector when you request JSON statistics.
-Structured statistics omit these bounds. `StatsOptions::all_struct()` disables JSON synthesis.
+Structured statistics include only the bounds you request with
+[`StatsOptions::with_collation_stats`]. `StatsOptions::all_struct()` disables JSON synthesis.
 Kernel's predicates and internal [data skipping](#how-data-skipping-works) use UTF-8 binary semantics.
 An ordinary equality predicate for `"alice"` can skip a file containing `"Alice"`.
 Evaluating a case-insensitive comparison later cannot recover that file.
 
 For connector-owned skipping, [request JSON stats](#controlling-statistics) with
-`StatsOptions::json_only()` or `StatsOptions::all()` and select the bounds that match the
+`StatsOptions::json_only()` or `StatsOptions::all()`, or request the bounds in structured
+statistics as shown below. Select the bounds that match the
 filtering operation's collation exactly: provider, name, and version. The operation determines
 the collation, which can differ from the schema's default. Use those bounds only with a
 comparison you implement for that exact collation. If the matching entry or required bounds
@@ -199,7 +201,7 @@ Kernel combines those results conservatively. Scalar evaluation has a different 
 Opaque predicates can't be serialized; reconstruct them on each worker when distributing a scan.
 
 To let an opaque predicate skip files with collation bounds, request the bounds it compares
-with [`StatsOptions::with_collation_stats`], naming the collation by its exact
+with `StatsOptions::with_collation_stats`, naming the collation by its exact
 `provider.name.version` identifier:
 
 ```rust
@@ -217,6 +219,19 @@ compares them under the collation. If either method returns `None`, return `None
 back to `get_min_stat` or `get_max_stat`, whose bounds follow UTF-8 byte order. A file that
 records no bounds under that identifier reads them as NULL, so your predicate must evaluate to
 NULL for a NULL bound. Otherwise Kernel skips that file.
+
+The same request also returns the bounds when the scan returns structured statistics, with or
+without a predicate. Each file's `stats_parsed` then holds them at
+`statsWithCollation.<identifier>.minValues` and `maxValues`, which lets you skip files yourself
+from scan metadata:
+
+```rust
+# extern crate delta_kernel;
+# use delta_kernel::expressions::column_name;
+# use delta_kernel::scan::StatsOptions;
+let stats = StatsOptions::all_struct()
+    .with_collation_stats("icu.UNICODE_CI.75.1", [column_name!("name")]);
+```
 
 [`StatsOptions::with_collation_stats`]: https://docs.rs/delta_kernel/latest/delta_kernel/scan/struct.StatsOptions.html#method.with_collation_stats
 
