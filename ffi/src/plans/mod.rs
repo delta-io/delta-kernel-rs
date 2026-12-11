@@ -12,6 +12,7 @@ use crate::plans::executor::{CExecuteOpFn, FfiPlanExecutor, SharedPlanExecutor};
 use crate::{ErrorAllocators, NullableCvoid, OptionalValue, SharedExternEngine, engine_to_handle};
 
 pub mod executor;
+pub mod file_namer;
 pub mod iter;
 pub mod result;
 

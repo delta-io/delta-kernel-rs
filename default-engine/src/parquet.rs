@@ -17,6 +17,7 @@ use delta_kernel::engine::arrow_utils::{
 use delta_kernel::engine::parquet_row_group_skipping::ParquetRowGroupSkipping;
 use delta_kernel::engine::{data_file_writer_options, reader_options, writer_options};
 use delta_kernel::expressions::ColumnName;
+use delta_kernel::file_namer::FileNamer;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
 use delta_kernel::parquet::arrow::arrow_reader::{
@@ -39,7 +40,6 @@ use delta_kernel::{
 };
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
-use uuid::Uuid;
 
 use crate::UrlExt;
 use crate::executor::TaskExecutor;
@@ -217,7 +217,7 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
             .len()
             .try_into()
             .map_err(|_| KernelError::generic("unable to convert usize to u64"))?;
-        let name: String = format!("{}.parquet", Uuid::new_v4());
+        let name = FileNamer::UuidParquet { prefix: None }.next_path()?;
         // fail if path does not end with a trailing slash
         if !path.path().ends_with('/') {
             return Err(KernelError::generic(format!(
@@ -638,6 +638,7 @@ mod tests {
     };
     use test_utils::record_batch_to_bytes;
     use url::Url;
+    use uuid::Uuid;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1213,6 +1214,8 @@ mod tests {
         let now: i64 = current_time_ms().unwrap();
 
         let filename = location.path().split('/').next_back().unwrap();
+        let uuid = Uuid::parse_str(filename.strip_suffix(".parquet").unwrap()).unwrap();
+        assert_eq!(uuid.get_version_num(), 4);
         assert_eq!(&expected_location.join(filename).unwrap(), location);
         assert_eq!(expected_size, size);
         assert!(now - last_modified < 10_000);
