@@ -8,7 +8,6 @@ version = "0.31.0"
 dependencies = [
  "datatest-stable",
  "delta_kernel",
- "delta_kernel_default_engine",
  "delta_kernel_workloads",
  "flate2",
  "itertools 0.14.0",

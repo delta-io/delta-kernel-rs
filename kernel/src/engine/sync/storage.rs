@@ -350,6 +350,14 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn deleting_missing_local_file_is_idempotent() {
+        let storage = SyncStorageHandler::new(None);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let url = Url::from_file_path(temp_dir.path().join("missing.json")).unwrap();
+        storage.delete(&url).unwrap();
+    }
+
     #[tokio::test]
     async fn delete_missing_is_ok() {
         let store = std::sync::Arc::new(InMemory::new());

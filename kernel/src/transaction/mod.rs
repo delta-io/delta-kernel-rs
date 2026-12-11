@@ -1662,7 +1662,9 @@ mod tests {
     // (tests/manifest_commit_tests.rs) but as a submodule of `tests`, so they reuse this
     // module's private helpers (e.g. `create_existing_table_txn`) without widening their
     // visibility.
-    use crate::{engine, plans, unit_test_utils};
+    #[cfg(feature = "declarative-plans")]
+    use crate::plans;
+    use crate::{engine, unit_test_utils};
     #[cfg(feature = "adaptive-metadata-in-dev")]
     mod manifest_commit_tests;
 

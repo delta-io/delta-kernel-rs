@@ -178,6 +178,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn winning_commits_are_unsupported_by_default() {
+        let engine = SyncEngine::new();
+        let root = Url::parse("memory:///").unwrap();
+        let error = FileSystemCommitter
+            .get_winning_commits(&engine, &root, 0)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not support winning commit discovery")
+        );
+    }
+
     #[tokio::test]
     async fn disallow_filesystem_committer_for_catalog_managed_tables() {
         let storage = Arc::new(InMemory::new());

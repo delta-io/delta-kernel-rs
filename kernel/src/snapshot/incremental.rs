@@ -572,6 +572,8 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
     use crate::commit_range::CommitRange;
+    #[cfg(feature = "declarative-plans")]
+    use crate::engine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::metrics::{
@@ -589,7 +591,7 @@ mod tests {
         string_array_to_engine_data,
     };
     use crate::{
-        DeltaErrorCondition, Engine, Error, FileMeta, KernelResult, Result, actions, engine,
+        DeltaErrorCondition, Engine, Error, FileMeta, KernelResult, Result, actions,
         unit_test_utils,
     };
 

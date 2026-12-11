@@ -596,24 +596,25 @@ jobs:
           - ubuntu-24.04-arm
           - ubuntu-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup cmake
-        uses: jwlawson/actions-setup-cmake@0d6a7d60b009d01c9e7523be22153ff8f19460d3 # v2.2.0
-        with:
-          cmake-version: "3.30.x"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cmake-venv"
+          "$RUNNER_TEMP/cmake-venv/bin/python" -m pip install --no-deps --only-binary=:all: cmake==3.30.9
+          echo "$RUNNER_TEMP/cmake-venv/bin" >> "$GITHUB_PATH"
       - name: Install arrow-glib-linux
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
-              sudo apt update
-              sudo apt install -y -V ca-certificates lsb-release wget
+              sudo apt-get update
+              sudo apt-get install -y -V ca-certificates lsb-release wget
               wget https://apache.jfrog.io/artifactory/arrow/$(lsb_release --id --short | tr 'A-Z' 'a-z')/apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
               wget https://apache.jfrog.io/artifactory/arrow/$(lsb_release --id --short | tr 'A-Z' 'a-z')/apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb.sha512
               sha512sum -c apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb.sha512 || exit 1
-              sudo apt install -y -V ./apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
-              sudo apt update
-              sudo apt install -y -V libarrow-dev # For C++
-              sudo apt install -y -V libarrow-glib-dev # For GLib (C)
-              sudo apt install -y -V valgrind # For memory leak test
+              sudo apt-get install -y -V ./apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
+              sudo apt-get update
+              sudo apt-get install -y -V libarrow-dev # For C++
+              sudo apt-get install -y -V libarrow-glib-dev # For GLib (C)
+              sudo apt-get install -y -V valgrind # For memory leak test
            fi
       # TODO (#2707): This step's cache misses 100% of runs, wasting ~4.5 min per macOS run on a
       #               fresh `brew install`. See the issue for root cause and fix options.

@@ -24,7 +24,7 @@ use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::engine_data::FilteredEngineData;
 use crate::object_store::DynObjectStore;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::RelationRef;
+use crate::plans::{self, RelationRef};
 #[cfg(feature = "declarative-plans")]
 use crate::schema::StructType;
 use crate::schema::schema_ref;
@@ -37,7 +37,7 @@ use crate::transaction::{
 use crate::unit_test_utils::create_valid_add_file_batch;
 use crate::{
     Engine, EngineData, KernelError, KernelResult, KernelResultIterator, Result, Snapshot,
-    SnapshotRef, arrow, plans,
+    SnapshotRef, arrow,
 };
 
 /// Runs transaction scenarios against either opaque batches or retained relations.

@@ -175,6 +175,8 @@ mod tests {
     };
 
     use super::*;
+    #[cfg(feature = "delta-kernel-unity-catalog")]
+    use crate::ExclusiveRustString;
     use crate::engine_funcs::{free_expression_evaluator, new_expression_evaluator};
     use crate::expressions::free_kernel_expression;
     #[cfg(feature = "geo-type-in-dev")]
@@ -183,8 +185,8 @@ mod tests {
         visit_field_integer, visit_field_long, visit_field_string, visit_field_struct,
     };
     use crate::{
-        ExclusiveRustString, KernelStringSlice, NullableCvoid, OptionalValue, Url, delta_types,
-        expressions, ffi_test_utils, free_engine, free_schema, free_snapshot, kernel_bytes_slice,
+        KernelStringSlice, NullableCvoid, OptionalValue, Url, delta_types, expressions,
+        ffi_test_utils, free_engine, free_schema, free_snapshot, kernel_bytes_slice,
         kernel_string_slice, logical_schema, snapshot_physical_schema, version,
     };
 

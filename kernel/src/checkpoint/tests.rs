@@ -36,6 +36,8 @@ use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
+#[cfg(feature = "declarative-plans")]
+use crate::unit_test_utils;
 use crate::unit_test_utils::Action;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
@@ -44,7 +46,6 @@ use crate::unit_test_utils::{
 pub(super) use crate::unit_test_utils::{create_add_action, create_remove_action};
 use crate::{
     Engine, Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot, schema,
-    unit_test_utils,
 };
 
 fn checkpoint_engine(engine: SyncEngine, declarative: bool) -> DelegatingEngine {

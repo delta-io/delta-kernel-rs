@@ -235,10 +235,12 @@ mod tests {
     use crate::engine_data::FilteredEngineData;
     use crate::object_store::DynObjectStore;
     use crate::object_store::memory::InMemory;
+    #[cfg(feature = "declarative-plans")]
+    use crate::plans;
     use crate::scan::StatsOptions;
     use crate::schema::{ColumnMetadataKey, MetadataValue, schema, schema_ref};
     use crate::snapshot::SnapshotRef;
-    use crate::{Engine, EngineData, Result, plans, unit_test_utils, version_as_i64};
+    use crate::{Engine, EngineData, Result, unit_test_utils, version_as_i64};
 
     #[rstest]
     #[case::missing(None, vec![])]

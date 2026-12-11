@@ -1092,13 +1092,15 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    #[cfg(feature = "udt-in-dev")]
+    use crate::delta_types;
     use crate::error::FFIKernelError;
     use crate::ffi_test_utils::{
         TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains,
         assert_extern_result_error_with_message, ok_or_panic,
     };
     use crate::scan::visit_metadata_map;
-    use crate::{KernelStringSlice, NullableCvoid, delta_types, error};
+    use crate::{KernelStringSlice, NullableCvoid, error};
 
     /// Verifies annotation validation and ownership of parent and physical-field attributes.
     #[cfg(feature = "udt-in-dev")]
