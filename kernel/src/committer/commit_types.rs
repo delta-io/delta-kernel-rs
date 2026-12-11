@@ -368,6 +368,25 @@ mod tests {
     use crate::path::LogRoot;
 
     #[test]
+    fn commit_protocol_metadata_rejects_incomplete_state() {
+        let protocol = Protocol::try_new_modern(Vec::<&str>::new(), Vec::<&str>::new()).unwrap();
+        let metadata =
+            Metadata::try_new(None, None, schema_ref! {}, vec![], 0, HashMap::new()).unwrap();
+
+        let error =
+            CommitProtocolMetadata::try_new(Some(protocol.clone()), None, None, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("read_protocol and read_metadata")
+        );
+        let error = CommitProtocolMetadata::try_new(None, None, None, Some(metadata)).unwrap_err();
+        assert!(error.to_string().contains("at least one protocol"));
+        let error = CommitProtocolMetadata::try_new(None, None, Some(protocol), None).unwrap_err();
+        assert!(error.to_string().contains("at least one metadata"));
+    }
+
+    #[test]
     fn test_commit_metadata() {
         let table_root = Url::parse("s3://my-bucket/path/to/table/").unwrap();
         let log_root = LogRoot::new(table_root).unwrap();

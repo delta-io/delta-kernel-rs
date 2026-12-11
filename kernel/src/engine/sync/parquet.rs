@@ -160,6 +160,18 @@ mod tests {
     }
 
     #[test]
+    fn write_parquet_rejects_empty_input_without_creating_file() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("empty.parquet");
+        let url = Url::from_file_path(&file_path).unwrap();
+        let error = SyncParquetHandler::new(None)
+            .write_parquet_file(url, Box::new(std::iter::empty()))
+            .unwrap_err();
+        assert!(error.to_string().contains("empty data iterator"));
+        assert!(!file_path.exists());
+    }
+
+    #[test]
     fn test_sync_write_parquet_file() {
         let handler = SyncParquetHandler::new(None);
         let temp_dir = tempdir().unwrap();
