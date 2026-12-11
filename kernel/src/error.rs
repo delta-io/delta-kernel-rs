@@ -300,6 +300,14 @@ pub enum KernelError {
         source: BoxedError,
     },
 
+    /// A catalog read failed or returned an invalid response. The source identifies the cause;
+    /// not every catalog read failure is retryable.
+    #[error("Catalog read error: {source}")]
+    CatalogReadError {
+        /// The original catalog request or response validation error.
+        source: BoxedError,
+    },
+
     /// An error involving the maximum catalog-ratified version when building a snapshot.
     #[error("Max catalog version error: {0}")]
     MaxCatalogVersion(String),

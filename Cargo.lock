@@ -1520,6 +1520,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "test_utils",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "unity-catalog-delta-client-api",
