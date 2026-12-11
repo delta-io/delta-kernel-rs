@@ -1,8 +1,12 @@
 //! REST endpoint configuration for [`RestObjectStore`](super::RestObjectStore): URL path prefixes
 //! and JSON field names for list/put request and response shapes.
 
+use std::time::{Duration, SystemTime};
+
+use chrono::DateTime;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{ObjectMeta, Result as ObjectStoreResult};
+use serde_json::{Value, from_slice};
 
 use super::generic_error;
 
@@ -111,7 +115,7 @@ impl RestEndpointConfig {
     /// re-sort: it checks the order as it streams pages and fails the listing with an error if an
     /// entry arrives out of order, rather than silently producing a wrong snapshot.
     pub(crate) fn parse_list(&self, body: &[u8]) -> ObjectStoreResult<RestListPage> {
-        let root: serde_json::Value = serde_json::from_slice(body).map_err(generic_error)?;
+        let root: Value = from_slice(body).map_err(generic_error)?;
         let mut objects = Vec::new();
         if let Some(entries) = root.get(&self.contents_field).and_then(|v| v.as_array()) {
             for entry in entries {
@@ -149,7 +153,7 @@ impl RestEndpointConfig {
                     })?,
                 };
                 let last_modified = match entry.get(&self.entry_last_modified_field) {
-                    None => chrono::DateTime::UNIX_EPOCH,
+                    None => DateTime::UNIX_EPOCH,
                     Some(v) => {
                         let ms = v.as_u64().ok_or_else(|| {
                             generic_error(format!(
@@ -157,8 +161,7 @@ impl RestEndpointConfig {
                                 self.entry_last_modified_field
                             ))
                         })?;
-                        (std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms))
-                            .into()
+                        (SystemTime::UNIX_EPOCH + Duration::from_millis(ms)).into()
                     }
                 };
                 // Fail loudly on an unparseable path rather than silently dropping it, so a

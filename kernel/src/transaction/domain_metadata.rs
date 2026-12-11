@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use delta_kernel_derive::internal_api;
+use serde_json::{Value, from_str};
 
 use super::{CreateTable, ExecutionMode, Transaction};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX};
@@ -42,7 +43,7 @@ impl<MODE: ExecutionMode> Transaction<CreateTable, MODE> {
             })?;
         let pre_transform_config = metadata.configuration();
         let post_transform_config = transform(pre_transform_config)?;
-        if !serde_json::from_str::<serde_json::Value>(&post_transform_config)?.is_object() {
+        if !from_str::<Value>(&post_transform_config)?.is_object() {
             return Err(KernelError::generic(
                 "Clustering metadata configuration must be a JSON object",
             ));

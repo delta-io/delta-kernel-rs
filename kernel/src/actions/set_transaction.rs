@@ -95,9 +95,11 @@ fn replay_for_app_ids(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
 
     use itertools::Itertools;
+    use url::Url;
 
     use super::*;
     use crate::arrow::array::StringArray;
@@ -108,8 +110,8 @@ mod tests {
         path: &str,
         app_id: &str,
     ) -> (SetTransactionMap, Option<SetTransaction>) {
-        let path = std::fs::canonicalize(PathBuf::from(path)).unwrap();
-        let url = url::Url::from_directory_path(path).unwrap();
+        let path = fs::canonicalize(PathBuf::from(path)).unwrap();
+        let url = Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -157,8 +159,8 @@ mod tests {
 
     #[test]
     fn test_replay_for_app_ids() {
-        let path = std::fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
-        let url = url::Url::from_directory_path(path.unwrap()).unwrap();
+        let path = fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
+        let url = Url::from_directory_path(path.unwrap()).unwrap();
         let engine = SyncEngine::new();
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -173,8 +175,8 @@ mod tests {
 
     #[test]
     fn test_get_all_returns_every_txn_unfiltered() {
-        let path = std::fs::canonicalize(PathBuf::from("./tests/data/app-txn-with-last-updated/"));
-        let url = url::Url::from_directory_path(path.unwrap()).unwrap();
+        let path = fs::canonicalize(PathBuf::from("./tests/data/app-txn-with-last-updated/"));
+        let url = Url::from_directory_path(path.unwrap()).unwrap();
         let engine = SyncEngine::new();
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();

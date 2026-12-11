@@ -9,7 +9,7 @@ use delta_kernel::delta_kernel_derive::{
 };
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::expressions::StructData;
-use delta_kernel::schema::ToSchema;
+use delta_kernel::schema::{StructType, ToSchema};
 use delta_kernel::{KernelError, KernelResult};
 use rstest::rstest;
 use test_utils::IntoArray;
@@ -176,7 +176,7 @@ fn empty_top_level_rows_remain_supported(#[values(0, 1, 2)] count: usize) -> Ker
 )]
 fn supported_nested_schemas_accept_empty_sources_and_propagate_stream_errors<T: Debug>(
     #[case] convert: fn(Vec<KernelResult<RecordBatch>>) -> KernelResult<Vec<T>>,
-    #[case] schema: fn() -> delta_kernel::schema::StructType,
+    #[case] schema: fn() -> StructType,
     #[values(0, 1, 2)] source: usize,
 ) -> KernelResult<()> {
     let batches = match source {

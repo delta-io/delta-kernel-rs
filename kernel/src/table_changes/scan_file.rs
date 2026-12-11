@@ -485,6 +485,7 @@ mod tests {
 
     use itertools::Itertools;
     use rstest::rstest;
+    use url::Url;
 
     use super::{CdfScanFile, CdfScanFileType, TableChangesFileAction, scan_metadata_to_scan_file};
     use crate::Engine as _;
@@ -545,7 +546,7 @@ mod tests {
         engine: Arc<SyncEngine>,
         mock_table: &LocalMockTable,
     ) -> Vec<CdfScanFile> {
-        let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root = Url::from_directory_path(mock_table.table_root()).unwrap();
         let log_segment = LogSegment::for_table_changes(
             engine.storage_handler().as_ref(),
             table_root.join("_delta_log/").unwrap(),
@@ -648,7 +649,7 @@ mod tests {
             .commit([Action::Remove(remove_no_partition.clone())])
             .await;
 
-        let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root = Url::from_directory_path(mock_table.table_root()).unwrap();
         let log_root = table_root.join("_delta_log/").unwrap();
         let log_segment =
             LogSegment::for_table_changes(engine.storage_handler().as_ref(), log_root, 0, None)

@@ -4,15 +4,20 @@ use std::backtrace::{Backtrace, BacktraceStatus};
 use std::convert::Infallible;
 use std::num::ParseIntError;
 use std::str::Utf8Error;
+use std::{error, fmt, io, result};
 
 use delta_kernel_derive::internal_api;
+#[cfg(feature = "default-engine-base")]
+use reqwest::Error as ReqwestError;
+use serde_json::Error as JsonError;
+use url::ParseError;
 
 #[cfg(feature = "default-engine-base")]
 use crate::arrow::error::ArrowError;
 #[cfg(feature = "default-engine-base")]
 use crate::object_store;
 #[cfg(feature = "default-engine-base")]
-use crate::parquet;
+use crate::parquet::errors::ParquetError;
 use crate::schema::{DataType, StructType};
 use crate::table_properties::ParseIntervalError;
 use crate::{Version, history_manager};
@@ -75,8 +80,8 @@ impl ScalarConversionError {
     }
 }
 
-impl std::fmt::Display for ScalarConversionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ScalarConversionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut target = self.path_string();
         if target.is_empty() {
             target.push_str("scalar");
@@ -89,7 +94,7 @@ impl std::fmt::Display for ScalarConversionError {
     }
 }
 
-impl std::error::Error for ScalarConversionError {}
+impl error::Error for ScalarConversionError {}
 
 /// Adds an outer path element to a scalar conversion error as nested conversion unwinds.
 ///
@@ -109,7 +114,7 @@ pub(crate) fn add_scalar_path_context(
 }
 
 /// An owned, thread-safe error used as a diagnostic source.
-pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub type BoxedError = Box<dyn error::Error + Send + Sync + 'static>;
 
 /// A result whose error is the top-level [`Error`].
 ///
@@ -123,7 +128,7 @@ pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// it back into a [`KernelError`]. Foreign errors that convert to [`KernelError`] but not
 /// directly to [`Error`] need `.map_err(KernelError::from)?` because `?` applies only one
 /// conversion.
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = result::Result<T, Error>;
 
 /// A `Send` iterator of [`Result<T>`] items.
 ///
@@ -151,7 +156,7 @@ impl<T, I> ResultIterator<T> for I where I: Iterator<Item = Result<T>> + Send {}
 /// helpers whose callers add context to construct a Delta error. New public fallible APIs use
 /// [`Result`] by default. Contract or caller requirements, or a disproportionate migration, can
 /// justify retaining this type. See [`Result`] for return-type selection.
-pub type KernelResult<T, E = KernelError> = std::result::Result<T, E>;
+pub type KernelResult<T, E = KernelError> = result::Result<T, E>;
 
 /// A `Send` iterator of [`KernelResult<T>`] items.
 ///
@@ -315,9 +320,9 @@ pub enum KernelError {
         second_version: Version,
     },
 
-    /// Some kind of [`std::io::Error`]
+    /// Some kind of [`io::Error`]
     #[error(transparent)]
-    IOError(std::io::Error),
+    IOError(io::Error),
 
     /// An internal error that means kernel found an unexpected situation, which is likely a bug
     #[error("Internal error {0}. This is a kernel bug, please report.")]
@@ -326,7 +331,7 @@ pub enum KernelError {
     /// An error enountered while working with parquet data
     #[cfg(feature = "default-engine-base")]
     #[error("Arrow error: {0}")]
-    Parquet(#[from] parquet::errors::ParquetError),
+    Parquet(#[from] ParquetError),
 
     /// An error interacting with the object_store crate
     // We don't use [#from] object_store::Error here as our From impl transforms
@@ -342,7 +347,7 @@ pub enum KernelError {
 
     #[cfg(feature = "default-engine-base")]
     #[error("Reqwest Error: {0}")]
-    Reqwest(#[from] reqwest::Error),
+    Reqwest(#[from] ReqwestError),
 
     /// A specified file could not be found
     #[error("File not found: {0}")]
@@ -424,11 +429,11 @@ pub enum KernelError {
 
     /// A specified URL was invalid
     #[error("Invalid url: {0}")]
-    InvalidUrl(#[from] url::ParseError),
+    InvalidUrl(#[from] ParseError),
 
     /// serde encountered malformed json
     #[error(transparent)]
-    MalformedJson(serde_json::Error),
+    MalformedJson(JsonError),
 
     /// There was no metadata action in the delta log
     #[error("No table metadata found in delta log.")]
@@ -773,10 +778,7 @@ macro_rules! from_with_backtrace(
     };
 );
 
-from_with_backtrace!(
-    (serde_json::Error, MalformedJson),
-    (std::io::Error, IOError)
-);
+from_with_backtrace!((JsonError, MalformedJson), (io::Error, IOError));
 
 #[cfg(feature = "default-engine-base")]
 impl From<ArrowError> for KernelError {

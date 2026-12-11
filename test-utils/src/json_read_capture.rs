@@ -1,13 +1,14 @@
 //! Captures the shared JSON handler's terminal read tracing events for I/O assertions.
 
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use tracing::field::{Field, Visit};
 use tracing::subscriber::DefaultGuard;
-use tracing::{Event, Subscriber};
-use tracing_subscriber::Layer;
+use tracing::{Event, Metadata, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
 use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{Layer, registry};
 use url::Url;
 
 use crate::ensure_metrics_compatible_global_subscriber;
@@ -24,9 +25,7 @@ impl JsonReadCapture {
     pub fn new() -> Self {
         ensure_metrics_compatible_global_subscriber();
         let reads = Arc::new(Mutex::new(Vec::new()));
-        let guard = tracing_subscriber::registry()
-            .with(ReadLayer(reads.clone()))
-            .set_default();
+        let guard = registry().with(ReadLayer(reads.clone())).set_default();
         Self {
             reads,
             _guard: guard,
@@ -89,7 +88,7 @@ struct ReadEvent {
 struct ReadLayer(Arc<Mutex<Vec<ReadEvent>>>);
 
 impl<S: Subscriber> Layer<S> for ReadLayer {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>, _: Context<'_, S>) -> bool {
+    fn enabled(&self, metadata: &Metadata<'_>, _: Context<'_, S>) -> bool {
         metadata.name() == "json_read_finished"
             && metadata.target() == "delta_kernel::metrics::metered_json"
     }
@@ -118,5 +117,5 @@ impl Visit for ReadVisitor {
         }
     }
 
-    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
 }

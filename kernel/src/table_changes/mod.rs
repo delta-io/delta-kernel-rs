@@ -557,11 +557,14 @@ impl TableChanges {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use bytes::Bytes;
+    use delta_kernel::try_parse_uri;
     use itertools::{Itertools, assert_equal};
+    use tempfile::tempdir;
 
     use super::*;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
@@ -711,7 +714,7 @@ mod tests {
         // Table with CDF enabled, then disabled at version 2 and enabled at version 3
         let path = "./tests/data/table-with-cdf";
         let engine = Box::new(SyncEngine::new());
-        let url = delta_kernel::try_parse_uri(path).unwrap();
+        let url = try_parse_uri(path).unwrap();
 
         let valid_ranges = [(0, 1), (0, 0), (1, 1)];
         for (start_version, end_version) in valid_ranges {
@@ -744,7 +747,7 @@ mod tests {
     fn schema_evolution_fails() {
         let path = "./tests/data/table-with-cdf";
         let engine = Box::new(SyncEngine::new());
-        let url = delta_kernel::try_parse_uri(path).unwrap();
+        let url = try_parse_uri(path).unwrap();
         let expected_msg = "Failed to build TableChanges: Start and end version schemas are different. Found start version schema StructType { type_name: \"struct\", fields: {\"part\": StructField { name: \"part\", data_type: Primitive(Integer), nullable: true, metadata: {} }, \"id\": StructField { name: \"id\", data_type: Primitive(Integer), nullable: true, metadata: {} }}, metadata_columns: {} } and end version schema StructType { type_name: \"struct\", fields: {\"part\": StructField { name: \"part\", data_type: Primitive(Integer), nullable: true, metadata: {} }, \"id\": StructField { name: \"id\", data_type: Primitive(Integer), nullable: false, metadata: {} }}, metadata_columns: {} }";
 
         // A field in the schema goes from being nullable to non-nullable
@@ -782,7 +785,7 @@ mod tests {
 
         let table_changes = TableChanges::try_new(table_root, &engine, 0, Some(1)).unwrap();
         let expected_root =
-            Url::from_directory_path(std::fs::canonicalize("./tests/data/table-with-cdf").unwrap())
+            Url::from_directory_path(fs::canonicalize("./tests/data/table-with-cdf").unwrap())
                 .unwrap();
         assert_eq!(table_changes.table_root(), &expected_root);
         assert_eq!(table_changes.start_version(), 0);
@@ -794,7 +797,7 @@ mod tests {
     #[case::local_path(false)]
     #[case::file_url(true)]
     fn table_changes_rejects_nonexistent_local_path(#[case] as_file_url: bool) {
-        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_dir = tempdir().unwrap();
         let path = temp_dir.path().join("missing");
         let table_root = if as_file_url {
             Url::from_directory_path(&path).unwrap().to_string()
@@ -814,7 +817,7 @@ mod tests {
         // row-tracking listing API.
         let path = "./tests/data/table-with-cdf";
         let engine: Arc<dyn Engine> = Arc::new(SyncEngine::new());
-        let url = delta_kernel::try_parse_uri(path).unwrap();
+        let url = try_parse_uri(path).unwrap();
         let table_changes =
             Arc::new(TableChanges::try_new(url, engine.as_ref(), 0, Some(1)).unwrap());
         assert_result_error_with_message(
@@ -852,7 +855,7 @@ mod tests {
             ])
             .await;
 
-        let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root = Url::from_directory_path(mock_table.table_root()).unwrap();
         assert_result_error_with_message(
             TableChanges::try_new_row_tracking_cdf_listing(table_root, engine.as_ref(), 0, Some(0)),
             missing_property,
@@ -865,7 +868,7 @@ mod tests {
         // must be rejected at construction.
         let path = "./tests/data/table-with-cdf";
         let engine = Box::new(SyncEngine::new());
-        let url = delta_kernel::try_parse_uri(path).unwrap();
+        let url = try_parse_uri(path).unwrap();
         let res = TableChanges::try_new_row_tracking_cdf_listing(url, engine.as_ref(), 0, Some(1));
         assert!(
             matches!(
@@ -918,7 +921,7 @@ mod tests {
             )])
             .await;
 
-        let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root = Url::from_directory_path(mock_table.table_root()).unwrap();
         let res =
             TableChanges::try_new_row_tracking_cdf_listing(table_root, engine.as_ref(), 1, Some(2));
         assert!(
@@ -963,7 +966,7 @@ mod tests {
             .await;
         mock_table.commit([Action::Add(add_v1)]).await;
 
-        let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root = Url::from_directory_path(mock_table.table_root()).unwrap();
         let table_changes = Arc::new(
             TableChanges::try_new_row_tracking_cdf_listing(table_root, engine.as_ref(), 0, Some(1))
                 .unwrap(),
@@ -1025,7 +1028,7 @@ mod tests {
             ])
             .await;
 
-        let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root = Url::from_directory_path(mock_table.table_root()).unwrap();
         let table_changes = Arc::new(
             TableChanges::try_new_row_tracking_cdf_listing(table_root, engine.as_ref(), 0, Some(0))
                 .unwrap(),
@@ -1137,7 +1140,7 @@ mod tests {
             }
         };
 
-        let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root = Url::from_directory_path(mock_table.table_root()).unwrap();
         let table_changes = Arc::new(
             TableChanges::try_new_row_tracking_cdf_listing(
                 table_root,
@@ -1201,7 +1204,7 @@ mod tests {
             .commit(row_tracking_setup_actions(listing_test_schema()))
             .await;
 
-        let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root = Url::from_directory_path(mock_table.table_root()).unwrap();
         let table_changes =
             TableChanges::try_new_row_tracking_cdf_listing(table_root, engine.as_ref(), 0, Some(0))
                 .unwrap();
@@ -1227,7 +1230,7 @@ mod tests {
             .commit(row_tracking_setup_actions(listing_test_schema()))
             .await;
 
-        let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root = Url::from_directory_path(mock_table.table_root()).unwrap();
         let table_changes = Arc::new(
             TableChanges::try_new_row_tracking_cdf_listing(table_root, engine.as_ref(), 0, Some(0))
                 .unwrap(),

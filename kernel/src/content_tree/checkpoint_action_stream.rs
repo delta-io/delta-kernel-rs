@@ -194,6 +194,7 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
+    use serde_json::to_string;
     use url::Url;
 
     use super::*;
@@ -369,7 +370,7 @@ mod tests {
             "{compaction_start:020}.{:020}.compacted.json",
             TWO_ADDS_VERSION + 1
         );
-        let compacted = serde_json::to_string(&Action::Add(Add {
+        let compacted = to_string(&Action::Add(Add {
             path: "compacted.parquet".to_string(),
             size: 1,
             modification_time: 1,

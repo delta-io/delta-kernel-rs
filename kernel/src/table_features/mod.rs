@@ -1296,6 +1296,7 @@ fn check_iceberg_native_v4_allowed_writer_features(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::{from_str, to_string};
     use strum::IntoEnumIterator as _;
 
     use super::*;
@@ -1313,8 +1314,8 @@ mod tests {
             TableFeature::AppendOnly,
         ];
 
-        let reader_string = serde_json::to_string(mixed_reader).unwrap();
-        let writer_string = serde_json::to_string(mixed_writer).unwrap();
+        let reader_string = to_string(mixed_reader).unwrap();
+        let writer_string = to_string(mixed_writer).unwrap();
 
         assert_eq!(
             &reader_string,
@@ -1325,8 +1326,8 @@ mod tests {
             "[\"deletionVectors\",\"cool_feature\",\"appendOnly\"]"
         );
 
-        let typed_reader: Vec<TableFeature> = serde_json::from_str(&reader_string).unwrap();
-        let typed_writer: Vec<TableFeature> = serde_json::from_str(&writer_string).unwrap();
+        let typed_reader: Vec<TableFeature> = from_str(&reader_string).unwrap();
+        let typed_writer: Vec<TableFeature> = from_str(&writer_string).unwrap();
 
         assert_eq!(typed_reader.len(), 3);
         assert_eq!(&typed_reader, mixed_reader);
@@ -1448,11 +1449,11 @@ mod tests {
         );
 
         assert_eq!(
-            serde_json::from_str::<TableFeature>("\"timestampNtz\"").unwrap(),
+            from_str::<TableFeature>("\"timestampNtz\"").unwrap(),
             TableFeature::TimestampWithoutTimezone
         );
         assert_eq!(
-            serde_json::from_str::<TableFeature>("\"timestampWithoutTimezone\"").unwrap(),
+            from_str::<TableFeature>("\"timestampWithoutTimezone\"").unwrap(),
             TableFeature::TimestampWithoutTimezone
         );
 
@@ -1465,7 +1466,7 @@ mod tests {
             "timestampNtz"
         );
         assert_eq!(
-            serde_json::to_string(&TableFeature::TimestampWithoutTimezone).unwrap(),
+            to_string(&TableFeature::TimestampWithoutTimezone).unwrap(),
             "\"timestampNtz\""
         );
     }
@@ -1522,10 +1523,10 @@ mod tests {
             assert_eq!(feature, TableFeature::from(expected));
 
             // json
-            let serialized = serde_json::to_string(&feature).unwrap();
+            let serialized = to_string(&feature).unwrap();
             assert_eq!(serialized, format!("\"{expected}\""));
 
-            let deserialized: TableFeature = serde_json::from_str(&serialized).unwrap();
+            let deserialized: TableFeature = from_str(&serialized).unwrap();
             assert_eq!(deserialized, feature);
         }
     }

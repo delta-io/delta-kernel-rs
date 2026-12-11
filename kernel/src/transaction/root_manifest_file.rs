@@ -92,10 +92,12 @@ impl RootManifestFile {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::{iter, slice};
 
     use itertools::Itertools as _;
     use rstest::rstest;
     use serde_json::json;
+    use url::Url;
 
     use super::*;
     use crate::actions::{
@@ -120,14 +122,14 @@ mod tests {
 
     fn manifest_file(location: &str, size: u64) -> KernelResult<FileMeta> {
         Ok(FileMeta {
-            location: url::Url::parse(location)?,
+            location: Url::parse(location)?,
             last_modified: 0,
             size,
         })
     }
 
     fn root_manifest(
-        table_root: &url::Url,
+        table_root: &Url,
         name: &str,
         size: u64,
         snapshot: SnapshotRef,
@@ -237,7 +239,7 @@ mod tests {
         compute_at_latest(&engine, &table_root)
     }
 
-    fn compute_at_latest(engine: &SyncEngine, table_root: &url::Url) -> Result<CheckpointAction> {
+    fn compute_at_latest(engine: &SyncEngine, table_root: &Url) -> Result<CheckpointAction> {
         let snapshot = Snapshot::builder_for(table_root.clone()).build(engine)?;
         let manifest = root_manifest(table_root, "metadata/root.parquet", 2048, snapshot.clone());
         Ok(manifest.compute_checkpoint_action(
@@ -349,7 +351,7 @@ mod tests {
                 .map_err(KernelError::from)?;
             engine
                 .parquet_handler()
-                .write_parquet_file(location, Box::new(std::iter::once(Ok(data))))?;
+                .write_parquet_file(location, Box::new(iter::once(Ok(data))))?;
         }
         write_commit_after_manifest_commit(&engine, &table_root, 4, 2, txn(4))?;
 
@@ -422,8 +424,8 @@ mod tests {
             &engine,
             3,
             snapshot.table_configuration(),
-            std::slice::from_ref(&new_domain_metadata),
-            std::slice::from_ref(&new_transaction),
+            slice::from_ref(&new_domain_metadata),
+            slice::from_ref(&new_transaction),
         )?;
 
         assert_eq!(checkpoint.domain_metadata, vec![new_domain_metadata]);
@@ -589,7 +591,7 @@ mod tests {
     #[test]
     fn scan_non_content_metadata_uses_crc_fast_path_with_existing_checkpoint() -> Result<()> {
         let engine = SyncEngine::in_memory();
-        let table_root = url::Url::parse("memory:///").map_err(KernelError::from)?;
+        let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
         let (protocol, metadata) = adaptive_metadata_protocol_and_metadata();
         let commit_info = |ict: i64, last_manifest_commit: Option<i64>| {
             let mut commit_info = serde_json::json!({ "timestamp": ict, "inCommitTimestamp": ict });

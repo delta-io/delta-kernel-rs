@@ -806,6 +806,7 @@ mod tests {
     use std::sync::Arc;
 
     use test_utils::{LoggingTest, add_commit, assert_result_error_with_message};
+    use url::Url;
 
     use super::*;
     use crate::crc::{DomainMetadataState, FileStats, FileStatsState, SetTransactionState};
@@ -1353,7 +1354,7 @@ mod tests {
 {"commitInfo":{"timestamp":2,"operation":"WRITE","inCommitTimestamp":9999}}
 "#.to_string()).await.unwrap();
 
-        let log_root = url::Url::parse(root).unwrap().join("_delta_log/").unwrap();
+        let log_root = Url::parse(root).unwrap().join("_delta_log/").unwrap();
         let segment = LogSegment::for_snapshot_impl(
             engine.storage_handler().as_ref(),
             log_root,
@@ -1432,7 +1433,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let log_root = url::Url::parse(root).unwrap().join("_delta_log/").unwrap();
+        let log_root = Url::parse(root).unwrap().join("_delta_log/").unwrap();
         let segment = LogSegment::for_snapshot_impl(
             engine.storage_handler().as_ref(),
             log_root,
@@ -1462,7 +1463,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let log_root = url::Url::parse(root).unwrap().join("_delta_log/").unwrap();
+        let log_root = Url::parse(root).unwrap().join("_delta_log/").unwrap();
         let segment = LogSegment::for_snapshot_impl(
             engine.storage_handler().as_ref(),
             log_root,

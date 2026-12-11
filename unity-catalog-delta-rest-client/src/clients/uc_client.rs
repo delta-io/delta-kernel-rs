@@ -1,11 +1,15 @@
+use std::fmt;
+
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::StatusCode;
+use reqwest::{Client, StatusCode};
 use serde::Deserialize;
+use serde_json::from_str;
 use tracing::instrument;
 use unity_catalog_delta_client_api::{
     CatalogConfig, CommitReport, CreateStagingTableRequest, CreateStagingTableResponse,
-    CreateTableRequest, CredentialsResponse, LoadTableResponse, MetricsReport, Operation,
-    ReportMetricsRequest, TableIdentifier, UpdateTableClient, UpdateTableRequest,
+    CreateTableRequest, CredentialsResponse, Error as CatalogError, LoadTableResponse,
+    MetricsReport, Operation, ReportMetricsRequest, Result as CatalogResult, TableIdentifier,
+    UpdateTableClient, UpdateTableRequest,
 };
 use url::Url;
 
@@ -18,7 +22,7 @@ use crate::http::{
 };
 
 /// Percent-encodes a name for use as a single URL path segment.
-fn encode_segment(name: &str) -> impl std::fmt::Display + '_ {
+fn encode_segment(name: &str) -> impl fmt::Display + '_ {
     utf8_percent_encode(name, NON_ALPHANUMERIC)
 }
 
@@ -40,7 +44,7 @@ fn table_path(catalog: &str, schema: &str, table: &str) -> String {
 /// ratification requests. Clones share the underlying HTTP connection pool.
 #[derive(Debug, Clone)]
 pub struct UCDeltaTableClient {
-    http_client: reqwest::Client,
+    http_client: Client,
     config: ClientConfig,
     base_url: Url,
 }
@@ -56,7 +60,7 @@ impl UCDeltaTableClient {
     }
 
     /// Create from existing reqwest Client.
-    pub fn with_http_client(http_client: reqwest::Client, config: ClientConfig) -> Self {
+    pub fn with_http_client(http_client: Client, config: ClientConfig) -> Self {
         Self {
             base_url: config.workspace_url.clone(),
             http_client,
@@ -79,10 +83,9 @@ impl UCDeltaTableClient {
         let response =
             execute_with_retry(&self.config, || self.http_client.get(url.clone()).send()).await?;
         match response.status() {
-            StatusCode::NOT_FOUND => Err(unity_catalog_delta_client_api::Error::TableNotFound(
-                format!("{catalog}.{schema}.{table}"),
-            )
-            .into()),
+            StatusCode::NOT_FOUND => {
+                Err(CatalogError::TableNotFound(format!("{catalog}.{schema}.{table}")).into())
+            }
             _ => handle_response(response).await,
         }
     }
@@ -210,7 +213,7 @@ impl UpdateTableClient for UCDeltaTableClient {
         &self,
         target: &TableIdentifier,
         request: UpdateTableRequest,
-    ) -> unity_catalog_delta_client_api::Result<()> {
+    ) -> CatalogResult<()> {
         let result: error::Result<()> = async {
             let path = format!(
                 "delta/v1/catalogs/{}/schemas/{}/tables/{}",
@@ -230,11 +233,11 @@ impl UpdateTableClient for UCDeltaTableClient {
             // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
             Error::HttpStatusError { status, message }
                 if *status == StatusCode::TOO_MANY_REQUESTS.as_u16()
-                    && serde_json::from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {
+                    && from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {
                         body.error.error_type == "ResourceExhaustedException"
                     }) =>
             {
-                unity_catalog_delta_client_api::Error::MaxUnpublishedCommitsExceeded(None)
+                CatalogError::MaxUnpublishedCommitsExceeded(None)
             }
             _ => error.into(),
         })

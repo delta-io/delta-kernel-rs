@@ -5,10 +5,11 @@ use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
 use rstest::rstest;
+use tempfile::NamedTempFile;
 
 use super::*;
 use crate::arrow::array::{
-    ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, StringArray, StructArray,
+    Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, StringArray, StructArray,
 };
 use crate::arrow::compute::{CastOptions, cast, cast_with_options};
 use crate::arrow::datatypes::{
@@ -30,13 +31,14 @@ use crate::parquet::arrow::ArrowWriter;
 use crate::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use crate::parquet::basic::Type as PhysicalType;
 use crate::parquet::data_type::{ByteArray, FixedLenByteArray};
+use crate::parquet::file::metadata::ParquetMetaData;
 use crate::parquet::file::properties::WriterProperties;
 use crate::parquet::file::reader::{ChunkReader, FileReader};
 use crate::parquet::file::serialized_reader::SerializedFileReader;
 use crate::parquet::schema::types::{ColumnPath, Type};
 use crate::scan::data_skipping::as_checkpoint_skipping_predicate;
 use crate::schema::PrimitiveType;
-use crate::{KernelResult, Predicate, arrow, parquet};
+use crate::{KernelResult, Predicate};
 
 /// Empty partition column set for tests that don't need partition columns.
 static NO_PARTITIONS: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
@@ -1598,7 +1600,7 @@ fn build_stat_column(
     stat_name: &str,
     col_path: &[&str],
     values: Arc<Int64Array>,
-) -> (Arc<Field>, Arc<dyn arrow::array::Array>) {
+) -> (Arc<Field>, Arc<dyn Array>) {
     let (col_field, col_array) = wrap_in_nested_struct(col_path, values);
     let stat_struct = StructArray::from(vec![(col_field.clone(), col_array)]);
     let stat_field = Arc::new(Field::new(
@@ -1623,7 +1625,7 @@ fn write_checkpoint_parquet(
     null_counts: &[Option<i64>],
     col_path: &[&str],
     part_values: Option<&[Option<&str>]>,
-) -> tempfile::NamedTempFile {
+) -> NamedTempFile {
     let (min_f, min_a) = build_stat_column(
         MIN_VALUES,
         col_path,
@@ -1651,7 +1653,7 @@ fn write_checkpoint_parquet(
         true,
     ));
 
-    let mut add_children: Vec<(Arc<Field>, Arc<dyn arrow::array::Array>)> =
+    let mut add_children: Vec<(Arc<Field>, Arc<dyn Array>)> =
         vec![(stats_parsed_field, Arc::new(stats_struct))];
 
     if let Some(part_values) = part_values {
@@ -1673,7 +1675,7 @@ fn write_checkpoint_parquet(
 
     let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(add_struct)]).unwrap();
 
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = NamedTempFile::new().unwrap();
     let file = tmp.as_file().try_clone().unwrap();
     let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
     writer.write(&batch).unwrap();
@@ -1681,9 +1683,7 @@ fn write_checkpoint_parquet(
     tmp
 }
 
-fn checkpoint_row_group_metadata(
-    tmp: &tempfile::NamedTempFile,
-) -> parquet::file::metadata::ParquetMetaData {
+fn checkpoint_row_group_metadata(tmp: &NamedTempFile) -> ParquetMetaData {
     let file = File::open(tmp.path()).unwrap();
     let reader = SerializedFileReader::new(file).unwrap();
     reader.metadata().clone()
@@ -2174,7 +2174,7 @@ fn checkpoint_filter_multi_row_group_skipping() {
 
     // RG0: x in [10, 100] -> pruned by "x > 500"
     // RG1: x in [400, 600] -> kept by "x > 500"
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = NamedTempFile::new().unwrap();
     let file = tmp.as_file().try_clone().unwrap();
     let props = WriterProperties::builder()
         .set_max_row_group_row_count(Some(2))

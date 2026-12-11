@@ -179,6 +179,7 @@ impl<'a> StagedDataValidator<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -349,7 +350,7 @@ mod tests {
         };
         let mut uniqueness_validator = FileActionUniquenessValidator::default();
         let result = StagedDataValidator::for_dv_updates(
-            std::iter::empty(),
+            iter::empty(),
             RowTrackingEnablement::Disabled,
             dedup_validation_enabled.then_some(&mut uniqueness_validator),
         )
@@ -379,7 +380,7 @@ mod tests {
         )];
         let mut uniqueness_validator = FileActionUniquenessValidator::default();
         StagedDataValidator::for_dv_updates(
-            std::iter::empty(),
+            iter::empty(),
             RowTrackingEnablement::Disabled,
             Some(&mut uniqueness_validator),
         )
@@ -418,7 +419,7 @@ mod tests {
         let mut uniqueness_validator = FileActionUniquenessValidator::default();
         assert_result_error_with_message(
             StagedDataValidator::for_dv_updates(
-                std::iter::empty(),
+                iter::empty(),
                 RowTrackingEnablement::Disabled,
                 Some(&mut uniqueness_validator),
             )

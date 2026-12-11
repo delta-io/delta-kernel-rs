@@ -1,6 +1,7 @@
 //! Builder for transactions against an existing table.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::marker::PhantomData;
 
 use delta_kernel_derive::internal_api;
@@ -87,8 +88,8 @@ impl UpdateTableBuilderState {
     }
 }
 
-impl<MODE: ExecutionMode> std::fmt::Debug for TransactionBuilder<UpdateTable, MODE> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<MODE: ExecutionMode> fmt::Debug for TransactionBuilder<UpdateTable, MODE> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UpdateTableTransactionBuilder")
             .field("snapshot_version", &self.local_state.snapshot.version())
             .field("operation", &self.local_state.operation)
@@ -648,6 +649,7 @@ fn validate_properties_added_removed_no_overlap(
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -1367,7 +1369,7 @@ mod tests {
             load_test_table("table-without-dv-small").expect("load test table");
         let error = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .with_schema_changes(std::iter::from_fn(|| None::<SchemaOperation>))
+            .with_schema_changes(iter::from_fn(|| None::<SchemaOperation>))
             .unwrap_err();
 
         assert!(matches!(&error, KernelError::Generic(message)
@@ -1575,7 +1577,7 @@ mod tests {
         .into_iter();
         let builder = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .with_schema_changes(std::iter::from_fn(move || changes.next()))
+            .with_schema_changes(iter::from_fn(move || changes.next()))
             .expect("non-empty iterator must be accepted")
             .with_schema_changes([SchemaOperation::SetNullable {
                 column: column_name!("new_column"),

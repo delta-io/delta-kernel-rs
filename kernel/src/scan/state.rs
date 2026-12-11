@@ -6,7 +6,9 @@ use std::sync::LazyLock;
 use derive_more::From;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
+use serde_json::from_str;
 use tracing::warn;
+use url::Url;
 
 use super::ScanMetadata;
 use super::log_replay::SCAN_ROW_SCHEMA;
@@ -63,7 +65,7 @@ impl DvInfo {
     pub(crate) fn get_treemap(
         &self,
         engine: &dyn Engine,
-        table_root: &url::Url,
+        table_root: &Url,
     ) -> Result<Option<RoaringTreemap>> {
         self.deletion_vector
             .as_ref()
@@ -77,7 +79,7 @@ impl DvInfo {
     pub fn get_selection_vector(
         &self,
         engine: &dyn Engine,
-        table_root: &url::Url,
+        table_root: &Url,
     ) -> Result<Option<Vec<bool>>> {
         let dv_treemap = self.get_treemap(engine, table_root)?;
         Ok(dv_treemap.map(deletion_treemap_to_bools))
@@ -87,7 +89,7 @@ impl DvInfo {
     pub fn get_row_indexes(
         &self,
         engine: &dyn Engine,
-        table_root: &url::Url,
+        table_root: &Url,
     ) -> Result<Option<Vec<u64>>> {
         self.deletion_vector
             .as_ref()
@@ -208,14 +210,13 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
                 let size = getters[1].get(row_index, "scanFile.size")?;
                 let modification_time: i64 = getters[2].get(row_index, "add.modificationTime")?;
                 let stats: Option<String> = getters[3].get_opt(row_index, "scanFile.stats")?;
-                let stats: Option<Stats> =
-                    stats.and_then(|json| match serde_json::from_str(json.as_str()) {
-                        Ok(stats) => Some(stats),
-                        Err(e) => {
-                            warn!("Invalid stats string in Add file {json}: {}", e);
-                            None
-                        }
-                    });
+                let stats: Option<Stats> = stats.and_then(|json| match from_str(json.as_str()) {
+                    Ok(stats) => Some(stats),
+                    Err(e) => {
+                        warn!("Invalid stats string in Add file {json}: {}", e);
+                        None
+                    }
+                });
 
                 let dv_index = SCAN_ROW_SCHEMA
                     .index_of("deletionVector")
@@ -243,6 +244,7 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::{from_str, to_string};
 
     use crate::KernelError;
     use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
@@ -274,9 +276,9 @@ mod tests {
     fn dv_info_serde_json_round_trips() {
         // The absent case serializes as a `deletion_vector: null` wrapper and round-trips to None.
         let empty = DvInfo::default();
-        let empty_json = serde_json::to_string(&empty).unwrap();
+        let empty_json = to_string(&empty).unwrap();
         assert_eq!(empty_json, r#"{"deletion_vector":null}"#);
-        assert_eq!(serde_json::from_str::<DvInfo>(&empty_json).unwrap(), empty);
+        assert_eq!(from_str::<DvInfo>(&empty_json).unwrap(), empty);
 
         // The present case pins the exact wire shape: snake_case wrapper, camelCase descriptor.
         let dv_info = DvInfo::from(DeletionVectorDescriptor {
@@ -287,12 +289,12 @@ mod tests {
             size_in_bytes: 40,
             cardinality: 6,
         });
-        let json = serde_json::to_string(&dv_info).unwrap();
+        let json = to_string(&dv_info).unwrap();
         assert_eq!(
             json,
             r#"{"deletion_vector":{"storageType":"p","pathOrInlineDv":"s3://mytable/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin","offset":4,"sizeInBytes":40,"cardinality":6}}"#
         );
-        assert_eq!(serde_json::from_str::<DvInfo>(&json).unwrap(), dv_info);
+        assert_eq!(from_str::<DvInfo>(&json).unwrap(), dv_info);
     }
 
     #[test]
@@ -300,7 +302,7 @@ mod tests {
         // Validation runs through `DeletionVectorDescriptor::try_from`, so an inline descriptor
         // carrying an offset (forbidden by the protocol) must fail to deserialize.
         let invalid = r#"{"deletion_vector":{"storageType":"i","pathOrInlineDv":"","offset":1,"sizeInBytes":0,"cardinality":0}}"#;
-        assert!(serde_json::from_str::<DvInfo>(invalid).is_err());
+        assert!(from_str::<DvInfo>(invalid).is_err());
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -315,8 +317,8 @@ mod tests {
         )
         .unwrap();
         let dv_info = DvInfo::from(descriptor);
-        let json = serde_json::to_string(&dv_info).unwrap();
-        assert_eq!(serde_json::from_str::<DvInfo>(&json).unwrap(), dv_info);
+        let json = to_string(&dv_info).unwrap();
+        assert_eq!(from_str::<DvInfo>(&json).unwrap(), dv_info);
     }
 
     #[derive(Clone)]

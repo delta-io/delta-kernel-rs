@@ -1,5 +1,9 @@
 //! Conversions from the kernel plan IR into the prost-generated proto wire types.
 
+use std::collections::HashMap;
+
+use serde_json::from_str;
+
 use super::plan::join_key_type::Kind as JoinKeyTypeKind;
 use super::plan::{JoinKeyPrimitiveType as JoinKeyPrimitive, agg as proto_agg};
 #[cfg(feature = "geo-type-in-dev")]
@@ -995,7 +999,7 @@ impl TryFrom<proto_schema::StructField> for StructField {
             .metadata
             .into_iter()
             .map(|(key, value)| Ok::<_, KernelError>((key.into(), MetadataValue::try_from(value)?)))
-            .collect::<KernelResult<std::collections::HashMap<_, _>>>()?;
+            .collect::<KernelResult<HashMap<_, _>>>()?;
         Ok(StructField {
             name: proto.name,
             data_type: DataType::try_from(data_type)?,
@@ -1200,9 +1204,7 @@ impl TryFrom<proto_schema::MetadataValue> for MetadataValue {
             MetadataValueKind::Number(n) => MetadataValue::Number(n),
             MetadataValueKind::String(s) => MetadataValue::String(s),
             MetadataValueKind::Boolean(b) => MetadataValue::Boolean(b),
-            MetadataValueKind::OtherJson(json) => {
-                MetadataValue::Other(serde_json::from_str(&json)?)
-            }
+            MetadataValueKind::OtherJson(json) => MetadataValue::Other(from_str(&json)?),
         };
         Ok(metadata)
     }
@@ -1210,10 +1212,13 @@ impl TryFrom<proto_schema::MetadataValue> for MetadataValue {
 
 #[cfg(test)]
 mod tests {
+    use std::ops;
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use prost::Message;
     use rstest::rstest;
+    use serde_json::{from_value, to_value};
     use url::Url;
 
     #[cfg(feature = "geo-type-in-dev")]
@@ -1321,7 +1326,7 @@ mod tests {
 
     fn decode(op: &Operation) -> proto_op::Operation {
         let bytes = op.to_proto_bytes();
-        prost::Message::decode(bytes.as_slice()).expect("decode succeeds")
+        Message::decode(bytes.as_slice()).expect("decode succeeds")
     }
 
     fn io_op(op: &Operation) -> proto_op::io_operation::Op {
@@ -1450,7 +1455,7 @@ mod tests {
     #[case(Some(0u64..10u64), Some(0), Some(10))]
     #[case(None, None, None)]
     fn from_file_slice(
-        #[case] range: Option<std::ops::Range<u64>>,
+        #[case] range: Option<ops::Range<u64>>,
         #[case] expected_start: Option<u64>,
         #[case] expected_end: Option<u64>,
     ) {
@@ -2123,8 +2128,8 @@ mod tests {
         };
         // WHEN: the typed expression crosses the protobuf wire.
         let proto = proto_expr::Expression::from(&expression);
-        let bytes = prost::Message::encode_to_vec(&proto);
-        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        let bytes = Message::encode_to_vec(&proto);
+        let decoded: proto_expr::Expression = Message::decode(bytes.as_slice()).unwrap();
         // THEN: the operand, target and mode survive without an opaque fallback.
         let Some(ExprKind::Cast(cast)) = decoded.kind else {
             panic!("expected typed CAST");
@@ -2272,10 +2277,10 @@ mod tests {
         );
         // WHEN: the producer encodes a MAP on the wire.
         let proto = proto_expr::Expression::from(&expr);
-        let bytes = prost::Message::encode_to_vec(&proto);
+        let bytes = Message::encode_to_vec(&proto);
         // THEN: field 15 identifies typed MAP; existing fields are not repurposed.
         assert_eq!(bytes[0], 0x7a);
-        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        let decoded: proto_expr::Expression = Message::decode(bytes.as_slice()).unwrap();
         assert_eq!(decoded, proto);
         let Some(proto_expr::expression::Kind::Map(map)) = decoded.kind else {
             panic!("expected typed MAP");
@@ -2299,8 +2304,8 @@ mod tests {
         let proto =
             proto_expr::Expression::from(&Expression::map_from_entries(map_type.clone(), []));
         // WHEN: the typed map crosses the wire.
-        let bytes = prost::Message::encode_to_vec(&proto);
-        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        let bytes = Message::encode_to_vec(&proto);
+        let decoded: proto_expr::Expression = Message::decode(bytes.as_slice()).unwrap();
         // THEN: the declared type remains present and paired entries remain empty.
         let Some(proto_expr::expression::Kind::Map(map)) = decoded.kind else {
             panic!("expected typed MAP");
@@ -2744,9 +2749,9 @@ mod tests {
             "type": "udt", "sqlType": "long", "class": "Id", "pyClass": null,
             "extension": "opaque"
         });
-        let data_type: DataType = serde_json::from_value(value.clone()).unwrap();
+        let data_type: DataType = from_value(value.clone()).unwrap();
         let decoded = DataType::try_from(proto_schema::DataType::from(&data_type)).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        assert_eq!(to_value(decoded).unwrap(), value);
     }
 
     #[test]

@@ -1,5 +1,9 @@
 // Scan-metadata cancellation is a read-path concern, so its coverage lives alongside the other
 // read tests.
+use std::{error, fs};
+
+use delta_kernel::arrow::array::{Int32Array, StringArray, StructArray};
+use test_utils::create_default_engine;
 mod scan_cancellation;
 mod schema_nullability;
 #[cfg(feature = "udt-in-dev")]
@@ -62,7 +66,7 @@ fn make_top_level_fields_nullable(batch: &RecordBatch) -> RecordBatch {
 }
 
 #[tokio::test]
-async fn single_commit_two_add_files() -> Result<(), Box<dyn std::error::Error>> {
+async fn single_commit_two_add_files() -> Result<(), Box<dyn error::Error>> {
     let batch = generate_simple_batch()?;
     let storage = Arc::new(InMemory::new());
     let table_root = "memory:///";
@@ -112,7 +116,7 @@ async fn single_commit_two_add_files() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[tokio::test]
-async fn two_commits() -> Result<(), Box<dyn std::error::Error>> {
+async fn two_commits() -> Result<(), Box<dyn error::Error>> {
     let batch = generate_simple_batch()?;
     let storage = Arc::new(InMemory::new());
     let table_root = "memory:///";
@@ -172,7 +176,7 @@ async fn two_commits() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn remove_action() -> Result<(), Box<dyn std::error::Error>> {
+async fn remove_action() -> Result<(), Box<dyn error::Error>> {
     let batch = generate_simple_batch()?;
     let storage = Arc::new(InMemory::new());
     let table_root = "memory:///";
@@ -235,7 +239,7 @@ async fn remove_action() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn stats() -> Result<(), Box<dyn std::error::Error>> {
+async fn stats() -> Result<(), Box<dyn error::Error>> {
     fn generate_commit2(actions: Vec<TestAction>) -> String {
         actions
             .into_iter()
@@ -365,7 +369,7 @@ fn read_with_execute(
     engine: Arc<dyn Engine>,
     scan: &Scan,
     expected: &[String],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let result_schema = Arc::new(ArrowSchema::try_from_kernel(
         scan.logical_schema().as_ref(),
     )?);
@@ -389,7 +393,7 @@ fn read_with_scan_metadata(
     engine: &dyn Engine,
     scan: &Scan,
     expected: &[String],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let result_schema = Arc::new(ArrowSchema::try_from_kernel(
         scan.logical_schema().as_ref(),
     )?);
@@ -407,7 +411,7 @@ fn read_scan_metadata(
     location: &Url,
     engine: &dyn Engine,
     scan: &Scan,
-) -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>> {
+) -> Result<Vec<RecordBatch>, Box<dyn error::Error>> {
     let scan_metadata = scan.scan_metadata(engine)?;
     let mut scan_files = vec![];
     for res in scan_metadata {
@@ -469,11 +473,11 @@ fn read_table_data(
     select_cols: Option<&[&str]>,
     predicate: Option<Pred>,
     mut expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::fs::canonicalize(PathBuf::from(path))?;
+) -> Result<(), Box<dyn error::Error>> {
+    let path = fs::canonicalize(PathBuf::from(path))?;
     let predicate = predicate.map(Arc::new);
-    let url = url::Url::from_directory_path(path).unwrap();
-    let engine = test_utils::create_default_engine(&url)?;
+    let url = Url::from_directory_path(path).unwrap();
+    let engine = create_default_engine(&url)?;
 
     let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
 
@@ -503,7 +507,7 @@ fn read_table_data_str(
     select_cols: Option<&[&str]>,
     predicate: Option<Pred>,
     expected: Vec<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     read_table_data(
         path,
         select_cols,
@@ -513,7 +517,7 @@ fn read_table_data_str(
 }
 
 #[test]
-fn data() -> Result<(), Box<dyn std::error::Error>> {
+fn data() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+--------+--------+---------+",
         "| letter | number | a_float |",
@@ -532,7 +536,7 @@ fn data() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn column_ordering() -> Result<(), Box<dyn std::error::Error>> {
+fn column_ordering() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+---------+--------+--------+",
         "| a_float | letter | number |",
@@ -556,7 +560,7 @@ fn column_ordering() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn column_ordering_and_projection() -> Result<(), Box<dyn std::error::Error>> {
+fn column_ordering_and_projection() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+---------+--------+",
         "| a_float | number |",
@@ -644,7 +648,7 @@ fn table_for_letters(letters: &[char]) -> Vec<String> {
 fn predicate_on_number(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     read_table_data(
         "./tests/data/basic_partitioned",
         Some(&["a_float", "number"]),
@@ -699,7 +703,7 @@ fn predicate_on_number(
 fn predicate_on_letter(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     // Test basic column pruning. Note that the actual predicate machinery is already well-tested,
     // so we're just testing wiring here.
     read_table_data(
@@ -752,7 +756,7 @@ fn predicate_on_letter(
 fn predicate_on_letter_and_number(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     // Unified data skipping evaluates partition + data predicates together in a single
     // columnar pass, enabling pruning for mixed predicates including OR expressions.
     read_table_data(
@@ -813,7 +817,7 @@ fn predicate_on_letter_and_number(
 fn predicate_on_unprojected_column(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     read_table_data(
         "./tests/data/basic_partitioned",
         Some(&["a_float"]),
@@ -882,7 +886,7 @@ fn predicate_on_unprojected_column(
 fn partition_pruning_with_checkpoint_parsed_values(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     read_table_data(
         "./tests/data/app-txn-checkpoint",
         Some(&["id", "modified", "value"]),
@@ -996,7 +1000,7 @@ fn partition_pruning_with_checkpoint_parsed_values(
 fn mixed_predicate_with_checkpoint_parsed_columns(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     // Exercises the unified data skipping path that reads both `partitionValues_parsed` and
     // `stats_parsed` from the checkpoint parquet file in a single columnar pass.
     read_table_data(
@@ -1047,7 +1051,7 @@ async fn test_partition_pruning_with_column_mapping(
     #[case] predicate: Arc<Pred>,
     #[case] select_cols: Option<Vec<&'static str>>,
     #[case] expected_files: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let batch = generate_batch(vec![("phys_val", vec!["x", "y", "z"].into_arrow_array())])?;
 
     let storage = Arc::new(InMemory::new());
@@ -1168,7 +1172,7 @@ async fn test_partition_pruning_with_column_mapping(
 fn predicate_on_number_not(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     read_table_data(
         "./tests/data/basic_partitioned",
         Some(&["a_float", "number"]),
@@ -1179,7 +1183,7 @@ fn predicate_on_number_not(
 }
 
 #[test]
-fn predicate_on_number_with_not_null() -> Result<(), Box<dyn std::error::Error>> {
+fn predicate_on_number_with_not_null() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+---------+--------+",
         "| a_float | number |",
@@ -1201,7 +1205,7 @@ fn predicate_on_number_with_not_null() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
-fn predicate_null() -> Result<(), Box<dyn std::error::Error>> {
+fn predicate_null() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![]; // number is never null
     read_table_data_str(
         "./tests/data/basic_partitioned",
@@ -1213,7 +1217,7 @@ fn predicate_null() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn mixed_null() -> Result<(), Box<dyn std::error::Error>> {
+fn mixed_null() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+------+--------------+",
         "| part | n            |",
@@ -1240,7 +1244,7 @@ fn mixed_null() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn mixed_not_null() -> Result<(), Box<dyn std::error::Error>> {
+fn mixed_not_null() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+------+--------------+",
         "| part | n            |",
@@ -1286,7 +1290,7 @@ fn mixed_not_null() -> Result<(), Box<dyn std::error::Error>> {
 fn and_or_predicates(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     read_table_data(
         "./tests/data/basic_partitioned",
         Some(&["a_float", "number"]),
@@ -1316,7 +1320,7 @@ fn and_or_predicates(
 fn not_and_or_predicates(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     read_table_data(
         "./tests/data/basic_partitioned",
         Some(&["a_float", "number"]),
@@ -1367,7 +1371,7 @@ fn not_and_or_predicates(
 fn invalid_skips_none_predicates(
     #[case] pred: Pred,
     #[case] expected: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     read_table_data(
         "./tests/data/basic_partitioned",
         Some(&["a_float", "number"]),
@@ -1378,7 +1382,7 @@ fn invalid_skips_none_predicates(
 }
 
 #[test]
-fn with_predicate_and_removes() -> Result<(), Box<dyn std::error::Error>> {
+fn with_predicate_and_removes() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+-------+",
         "| value |",
@@ -1403,7 +1407,7 @@ fn with_predicate_and_removes() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn predicate_on_non_nullable_partition_column() -> Result<(), Box<dyn std::error::Error>> {
+async fn predicate_on_non_nullable_partition_column() -> Result<(), Box<dyn error::Error>> {
     // Test for https://github.com/delta-io/delta-kernel-rs/issues/698
     let batch = generate_batch(vec![("val", vec!["a", "b", "c"].into_arrow_array())])?;
 
@@ -1454,8 +1458,7 @@ async fn predicate_on_non_nullable_partition_column() -> Result<(), Box<dyn std:
 }
 
 #[tokio::test]
-async fn predicate_on_non_nullable_column_missing_stats() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn predicate_on_non_nullable_column_missing_stats() -> Result<(), Box<dyn error::Error>> {
     let batch_1 = generate_batch(vec![("val", vec!["a", "b", "c"].into_arrow_array())])?;
     let batch_2 = generate_batch(vec![("val", vec!["d", "e", "f"].into_arrow_array())])?;
 
@@ -1513,7 +1516,7 @@ async fn predicate_on_non_nullable_column_missing_stats() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn short_dv() -> Result<(), Box<dyn std::error::Error>> {
+fn short_dv() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+----+-------+--------------------------+---------------------+",
         "| id | value | timestamp                | rand                |",
@@ -1532,7 +1535,7 @@ fn short_dv() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn basic_decimal() -> Result<(), Box<dyn std::error::Error>> {
+fn basic_decimal() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+----------------+---------+--------------+------------------------+",
         "| part           | col1    | col2         | col3                   |",
@@ -1548,7 +1551,7 @@ fn basic_decimal() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
+fn timestamp_ntz() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+----+----------------------------+----------------------------+",
         "| id | tsNtz                      | tsNtzPartition             |",
@@ -1574,7 +1577,7 @@ fn timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn type_widening_basic() -> Result<(), Box<dyn std::error::Error>> {
+fn type_widening_basic() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+---------------------+---------------------+--------------------+----------------+----------------+----------------+----------------------------+",
         "| byte_long           | int_long            | float_double       | byte_double    | short_double   | int_double     | date_timestamp_ntz         |",
@@ -1597,7 +1600,7 @@ fn type_widening_basic() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn array_element_type_widening_reads_older_files() -> Result<(), Box<dyn std::error::Error>> {
+async fn array_element_type_widening_reads_older_files() -> Result<(), Box<dyn error::Error>> {
     let table_root = "memory:///";
     let file_name = "part-v0.parquet";
     let storage = Arc::new(InMemory::new());
@@ -1694,7 +1697,7 @@ async fn array_element_type_widening_reads_older_files() -> Result<(), Box<dyn s
 }
 
 #[test]
-fn type_widening_decimal() -> Result<(), Box<dyn std::error::Error>> {
+fn type_widening_decimal() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+----------------------------+-------------------------------+--------------+---------------+--------------+----------------------+",
         "| decimal_decimal_same_scale | decimal_decimal_greater_scale | byte_decimal | short_decimal | int_decimal  | long_decimal         |",
@@ -1726,10 +1729,10 @@ fn type_widening_decimal_predicate_keeps_older_scale_file(
     #[case] precision: u8,
     #[case] scale: u8,
     #[values(false, true)] use_scan_metadata: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::fs::canonicalize("./tests/data/type-widening/")?;
+) -> Result<(), Box<dyn error::Error>> {
+    let path = fs::canonicalize("./tests/data/type-widening/")?;
     let url = Url::from_directory_path(path).unwrap();
-    let engine = test_utils::create_default_engine(&url)?;
+    let engine = create_default_engine(&url)?;
     let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
     let field = snapshot.schema().field(column).unwrap().clone();
     let schema = Arc::new(Schema::new_unchecked([field]));
@@ -1757,7 +1760,7 @@ fn type_widening_decimal_predicate_keeps_older_scale_file(
 
 // Verify that predicates over invalid/missing columns do not cause skipping.
 #[test]
-fn predicate_references_invalid_missing_column() -> Result<(), Box<dyn std::error::Error>> {
+fn predicate_references_invalid_missing_column() -> Result<(), Box<dyn error::Error>> {
     // Attempted skipping over a logically valid but physically missing column. We should be able to
     // skip the data file because the missing column is inferred to be all-null.
     //
@@ -1818,7 +1821,7 @@ fn predicate_references_invalid_missing_column() -> Result<(), Box<dyn std::erro
 // the name.
 #[cfg(not(windows))]
 #[test]
-fn timestamp_partitioned_table() -> Result<(), Box<dyn std::error::Error>> {
+fn timestamp_partitioned_table() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+----+-----+---+----------------------+",
         "| id | x   | s | time                 |",
@@ -1833,7 +1836,7 @@ fn timestamp_partitioned_table() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn compacted_log_files_table() -> Result<(), Box<dyn std::error::Error>> {
+fn compacted_log_files_table() -> Result<(), Box<dyn error::Error>> {
     let expected = vec![
         "+----+--------------------+",
         "| id | comment            |",
@@ -1852,7 +1855,7 @@ fn compacted_log_files_table() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn unshredded_variant_table() -> Result<(), Box<dyn std::error::Error>> {
+fn unshredded_variant_table() -> Result<(), Box<dyn error::Error>> {
     let expected = include!("../../data/unshredded-variant.expected.in");
     let test_name = "unshredded-variant";
     let test_dir = load_test_data("./tests/data", test_name).unwrap();
@@ -1861,7 +1864,7 @@ fn unshredded_variant_table() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn test_row_index_metadata_column() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_row_index_metadata_column() -> Result<(), Box<dyn error::Error>> {
     // Setup up an in-memory table with different numbers of rows in each file
     let batch1 = generate_batch(vec![
         ("id", vec![1i32, 2, 3, 4, 5].into_arrow_array()),
@@ -1962,7 +1965,7 @@ async fn test_row_index_metadata_column() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[tokio::test]
-async fn test_file_path_metadata_column() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_file_path_metadata_column() -> Result<(), Box<dyn error::Error>> {
     use delta_kernel::arrow::array::{Array, StringArray};
 
     // Set up an in-memory table with multiple data files
@@ -2071,7 +2074,7 @@ async fn test_file_path_metadata_column() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[tokio::test]
-async fn test_unsupported_metadata_columns() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_unsupported_metadata_columns() -> Result<(), Box<dyn error::Error>> {
     // Prepare an in-memory table with some data
     let batch = generate_simple_batch()?;
     let storage = Arc::new(InMemory::new());
@@ -2132,7 +2135,7 @@ async fn test_unsupported_metadata_columns() -> Result<(), Box<dyn std::error::E
 }
 
 #[tokio::test]
-async fn test_invalid_files_are_skipped() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_invalid_files_are_skipped() -> Result<(), Box<dyn error::Error>> {
     let batch = generate_simple_batch()?;
     let storage = Arc::new(InMemory::new());
     let table_root = "memory:///";
@@ -2254,7 +2257,7 @@ fn checkpoint_stats_skipping(
         "v2-classic-parquet"
     )]
     checkpoint_type: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let table_path = format!("./tests/data/{checkpoint_type}-struct-stats-only/");
     let expected = vec![
         "+----+---------+",
@@ -2292,11 +2295,11 @@ fn struct_stats_surfaced_in_scan_file(
     checkpoint_type: &str,
     #[case] stats: StatsOptions,
     #[case] expect_json_stats: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let table_path = format!("./tests/data/{checkpoint_type}-struct-stats-only/");
-    let path = std::fs::canonicalize(PathBuf::from(table_path))?;
-    let url = url::Url::from_directory_path(path).unwrap();
-    let engine = test_utils::create_default_engine(&url)?;
+    let path = fs::canonicalize(PathBuf::from(table_path))?;
+    let url = Url::from_directory_path(path).unwrap();
+    let engine = create_default_engine(&url)?;
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let scan = snapshot.scan_builder().with_stats(stats).build()?;
@@ -2339,10 +2342,10 @@ fn struct_stats_surfaced_in_scan_file(
 #[rstest::rstest]
 fn struct_stats_only_no_op_on_json_only_table(
     #[values(StatsOptions::default(), StatsOptions::all_struct())] stats: StatsOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::fs::canonicalize(PathBuf::from("./tests/data/basic_partitioned/"))?;
-    let url = url::Url::from_directory_path(path).unwrap();
-    let engine = test_utils::create_default_engine(&url)?;
+) -> Result<(), Box<dyn error::Error>> {
+    let path = fs::canonicalize(PathBuf::from("./tests/data/basic_partitioned/"))?;
+    let url = Url::from_directory_path(path).unwrap();
+    let engine = create_default_engine(&url)?;
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let scan = snapshot.scan_builder().with_stats(stats).build()?;
@@ -2377,11 +2380,11 @@ fn struct_stats_only_preserves_data_skipping(
         "v2-classic-parquet"
     )]
     checkpoint_type: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let table_path = format!("./tests/data/{checkpoint_type}-struct-stats-only/");
-    let path = std::fs::canonicalize(PathBuf::from(table_path))?;
-    let url = url::Url::from_directory_path(path).unwrap();
-    let engine = test_utils::create_default_engine(&url)?;
+    let path = fs::canonicalize(PathBuf::from(table_path))?;
+    let url = Url::from_directory_path(path).unwrap();
+    let engine = create_default_engine(&url)?;
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
 
     let predicate: PredicateRef = Arc::new(Pred::from_expr(expr!(col("id") > 3i64)));
@@ -2416,7 +2419,7 @@ fn struct_stats_only_preserves_data_skipping(
 // Schema: (id: long, value: string, part: int) partitioned by part.
 // Each commit inserts one row with part = i % 3 (parts 0, 1, 2).
 #[test]
-fn partition_values_parsed_skipping() -> Result<(), Box<dyn std::error::Error>> {
+fn partition_values_parsed_skipping() -> Result<(), Box<dyn error::Error>> {
     // Predicate part = 0 should skip partitions 1 and 2, returning rows with part=0.
     // i % 3 == 0: i=3 -> (3, "value_3", 0)
     let expected = vec![
@@ -2446,8 +2449,7 @@ fn partition_values_parsed_skipping() -> Result<(), Box<dyn std::error::Error>> 
 //   file 2: truncated max=4s > adjusted predicate (3_999_401) -> kept (truncation safe)
 //   file 3: max=8s >> adjusted predicate -> kept
 #[tokio::test]
-async fn timestamp_max_stat_truncation_does_not_over_prune()
--> Result<(), Box<dyn std::error::Error>> {
+async fn timestamp_max_stat_truncation_does_not_over_prune() -> Result<(), Box<dyn error::Error>> {
     let ts_metadata = "{\
         \"id\":\"test-ts-table\",\
         \"format\":{\"provider\":\"parquet\",\"options\":{}},\
@@ -2461,10 +2463,7 @@ async fn timestamp_max_stat_truncation_does_not_over_prune()
 
     let ts_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "ts_col",
-        delta_kernel::arrow::datatypes::DataType::Timestamp(
-            TimeUnit::Microsecond,
-            Some("UTC".into()),
-        ),
+        ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
         true,
     )]));
 
@@ -2545,7 +2544,7 @@ async fn timestamp_max_stat_truncation_does_not_over_prune()
     let engine = Arc::new(DefaultEngineBuilder::new(storage.clone()).build());
     let snapshot = Snapshot::builder_for(table_root).build(engine.as_ref())?;
 
-    let row_count = |predicate_us: i64| -> Result<usize, Box<dyn std::error::Error>> {
+    let row_count = |predicate_us: i64| -> Result<usize, Box<dyn error::Error>> {
         let predicate = Arc::new(Pred::from_expr(expr!(
             col("ts_col") > lit(Scalar::Timestamp(predicate_us))
         )));
@@ -2600,7 +2599,7 @@ async fn timestamp_max_stat_truncation_does_not_over_prune()
 // Regression test for https://github.com/delta-io/delta-kernel-rs/issues/739
 // Void columns should be present in scan results as all-null columns.
 #[tokio::test]
-async fn read_table_with_void_column() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_table_with_void_column() -> Result<(), Box<dyn error::Error>> {
     // Parquet batch has only the non-void column (parquet cannot represent void)
     let batch = generate_batch(vec![("id", vec![1, 2, 3].into_arrow_array())])?;
 
@@ -2663,7 +2662,7 @@ async fn read_table_with_void_column() -> Result<(), Box<dyn std::error::Error>>
 
 // GT: file1 pruned (max=2s < adjusted 3.999401s), file2+3 kept
 #[test]
-fn timestamp_truncation_real_table_gt() -> Result<(), Box<dyn std::error::Error>> {
+fn timestamp_truncation_real_table_gt() -> Result<(), Box<dyn error::Error>> {
     read_table_data_str(
         "./tests/data/timestamp-truncation-stats",
         None,
@@ -2685,8 +2684,7 @@ fn timestamp_truncation_real_table_gt() -> Result<(), Box<dyn std::error::Error>
 
 // Verify that an explicit projection including a void column returns it as null.
 #[tokio::test]
-async fn explicit_projection_with_void_column_returns_nulls()
--> Result<(), Box<dyn std::error::Error>> {
+async fn explicit_projection_with_void_column_returns_nulls() -> Result<(), Box<dyn error::Error>> {
     let batch = generate_batch(vec![("id", vec![1, 2, 3].into_arrow_array())])?;
 
     let storage = Arc::new(InMemory::new());
@@ -2738,23 +2736,13 @@ async fn explicit_projection_with_void_column_returns_nulls()
 // Parquet schema: {id: int, info: struct<name: string>} (void field missing from Parquet)
 // Result: void field appears as all-null in the returned data.
 #[tokio::test]
-async fn read_table_with_void_in_nested_struct() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_table_with_void_in_nested_struct() -> Result<(), Box<dyn error::Error>> {
     // Parquet batch: {id: int, info: struct<name: string>} (without the void field)
-    let name_array: ArrayRef = Arc::new(delta_kernel::arrow::array::StringArray::from(vec![
-        "alice", "bob",
-    ]));
-    let inner_fields = vec![delta_kernel::arrow::datatypes::Field::new(
-        "name",
-        ArrowDataType::Utf8,
-        true,
-    )];
-    let struct_array =
-        delta_kernel::arrow::array::StructArray::new(inner_fields.into(), vec![name_array], None);
+    let name_array: ArrayRef = Arc::new(StringArray::from(vec!["alice", "bob"]));
+    let inner_fields = vec![ArrowField::new("name", ArrowDataType::Utf8, true)];
+    let struct_array = StructArray::new(inner_fields.into(), vec![name_array], None);
     let batch = RecordBatch::try_from_iter(vec![
-        (
-            "id",
-            Arc::new(delta_kernel::arrow::array::Int32Array::from(vec![1, 2])) as ArrayRef,
-        ),
+        ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
         ("info", Arc::new(struct_array) as ArrayRef),
     ])?;
 
@@ -2818,7 +2806,7 @@ async fn read_table_with_void_in_nested_struct() -> Result<(), Box<dyn std::erro
     let info_col = batches[0].column_by_name("info").expect("info column");
     let info_struct = info_col
         .as_any()
-        .downcast_ref::<delta_kernel::arrow::array::StructArray>()
+        .downcast_ref::<StructArray>()
         .expect("info should be struct");
     assert_eq!(info_struct.num_columns(), 2);
     assert_eq!(info_struct.column_by_name("name").unwrap().len(), 2);
@@ -2834,7 +2822,7 @@ async fn read_table_with_void_in_nested_struct() -> Result<(), Box<dyn std::erro
 // Integration test using a real Delta table created by Spark with a void column.
 // Verifies that the kernel returns void column as all-null on reads.
 #[test]
-fn read_spark_table_with_void_column() -> Result<(), Box<dyn std::error::Error>> {
+fn read_spark_table_with_void_column() -> Result<(), Box<dyn error::Error>> {
     read_table_data_str(
         "./tests/data/void-column",
         None, // SELECT * -- void column should appear as null
@@ -2853,7 +2841,7 @@ fn read_spark_table_with_void_column() -> Result<(), Box<dyn std::error::Error>>
 
 // GE: file1 pruned (max=2s < adjusted 3.999401s), file2+3 kept
 #[test]
-fn timestamp_truncation_real_table_ge() -> Result<(), Box<dyn std::error::Error>> {
+fn timestamp_truncation_real_table_ge() -> Result<(), Box<dyn error::Error>> {
     read_table_data_str(
         "./tests/data/timestamp-truncation-stats",
         None,
@@ -2875,7 +2863,7 @@ fn timestamp_truncation_real_table_ge() -> Result<(), Box<dyn std::error::Error>
 
 // LT: file3 pruned (min=7s > 4.000400s), file1+2 kept
 #[test]
-fn timestamp_truncation_real_table_lt() -> Result<(), Box<dyn std::error::Error>> {
+fn timestamp_truncation_real_table_lt() -> Result<(), Box<dyn error::Error>> {
     read_table_data_str(
         "./tests/data/timestamp-truncation-stats",
         None,
@@ -2897,7 +2885,7 @@ fn timestamp_truncation_real_table_lt() -> Result<(), Box<dyn std::error::Error>
 
 // LE: file3 pruned (min=7s > 4.000400s), file1+2 kept
 #[test]
-fn timestamp_truncation_real_table_le() -> Result<(), Box<dyn std::error::Error>> {
+fn timestamp_truncation_real_table_le() -> Result<(), Box<dyn error::Error>> {
     read_table_data_str(
         "./tests/data/timestamp-truncation-stats",
         None,
@@ -2920,7 +2908,7 @@ fn timestamp_truncation_real_table_le() -> Result<(), Box<dyn std::error::Error>
 // EQ: file1 pruned (max=2s < adjusted 3.999401s), file3 pruned (min=7s > 4.000400s).
 // Only file2 kept (ids 3,4).
 #[test]
-fn timestamp_truncation_real_table_eq() -> Result<(), Box<dyn std::error::Error>> {
+fn timestamp_truncation_real_table_eq() -> Result<(), Box<dyn error::Error>> {
     read_table_data_str(
         "./tests/data/timestamp-truncation-stats",
         None,
@@ -2942,7 +2930,7 @@ async fn scan_with_void_schema(
     schema_string: &str,
     table_id: &str,
     num_rows: i32,
-) -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>> {
+) -> Result<Vec<RecordBatch>, Box<dyn error::Error>> {
     let batch = generate_batch(vec![(
         "id",
         (1..=num_rows).collect::<Vec<_>>().into_arrow_array(),
@@ -2979,7 +2967,7 @@ async fn scan_with_void_schema(
 // The arr column is absent from the Parquet schema; kernel synthesizes a null column at read
 // time (the entire column is NULL, not an array of null elements).
 #[tokio::test]
-async fn read_void_in_array_type_ok() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_void_in_array_type_ok() -> Result<(), Box<dyn error::Error>> {
     let schema_string = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"arr\",\"type\":{\"type\":\"array\",\"elementType\":\"void\",\"containsNull\":true},\"nullable\":true,\"metadata\":{}}]}"#;
     let batches = scan_with_void_schema(schema_string, "test-void-array", 2).await?;
     assert_eq!(batches.len(), 1);
@@ -3006,7 +2994,7 @@ async fn read_void_in_array_type_ok() -> Result<(), Box<dyn std::error::Error>> 
 // The m column is absent from the Parquet schema; kernel synthesizes a null column at read
 // time (the entire column is NULL, not a map with null entries).
 #[tokio::test]
-async fn read_void_in_map_type_ok() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_void_in_map_type_ok() -> Result<(), Box<dyn error::Error>> {
     let schema_string = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"m\",\"type\":{\"type\":\"map\",\"keyType\":\"string\",\"valueType\":\"void\",\"valueContainsNull\":true},\"nullable\":true,\"metadata\":{}}]}"#;
     let batches = scan_with_void_schema(schema_string, "test-void-map", 2).await?;
     assert_eq!(batches.len(), 1);
@@ -3041,7 +3029,7 @@ async fn read_void_in_map_type_ok() -> Result<(), Box<dyn std::error::Error>> {
 // Delta schema: {id: int, s: struct<x: void, y: void>}
 // Parquet has only {id} — the entire struct is missing and must materialize as null.
 #[tokio::test]
-async fn read_all_void_struct() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_all_void_struct() -> Result<(), Box<dyn error::Error>> {
     let schema_string = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"s\",\"type\":{\"type\":\"struct\",\"fields\":[{\"name\":\"x\",\"type\":\"void\",\"nullable\":true,\"metadata\":{}},{\"name\":\"y\",\"type\":\"void\",\"nullable\":true,\"metadata\":{}}]},\"nullable\":true,\"metadata\":{}}]}"#;
     let batches = scan_with_void_schema(schema_string, "test-all-void-struct", 3).await?;
     assert_eq!(batches.len(), 1);
@@ -3050,7 +3038,7 @@ async fn read_all_void_struct() -> Result<(), Box<dyn std::error::Error>> {
     let s_col = batches[0].column_by_name("s").expect("s column");
     let s_struct = s_col
         .as_any()
-        .downcast_ref::<delta_kernel::arrow::array::StructArray>()
+        .downcast_ref::<StructArray>()
         .expect("s should be struct");
     assert_eq!(s_struct.num_columns(), 2);
 
@@ -3067,7 +3055,7 @@ async fn read_all_void_struct() -> Result<(), Box<dyn std::error::Error>> {
 // Verify that a table where ALL field are void can still be read (returns all-null rows).
 // Reads always succeed; only writes fail for all-void tables.
 #[tokio::test]
-async fn read_all_void_table() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_all_void_table() -> Result<(), Box<dyn error::Error>> {
     // Empty Parquet file (no columns) — the row count comes from the Parquet metadata
     let batch = RecordBatch::new_empty(Arc::new(ArrowSchema::empty()));
 
@@ -3113,7 +3101,7 @@ async fn read_all_void_table() -> Result<(), Box<dyn std::error::Error>> {
 // Verify that a void column used as a partition column works on reads.
 // The partition value is missing (null), so parse_partition_value_raw returns Scalar::Null(VOID).
 #[tokio::test]
-async fn read_table_with_void_partition_column() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_table_with_void_partition_column() -> Result<(), Box<dyn error::Error>> {
     // Parquet file has only the non-partition, non-void column
     let batch = generate_batch(vec![("id", vec![1, 2].into_arrow_array())])?;
 
@@ -3159,7 +3147,7 @@ async fn read_table_with_void_partition_column() -> Result<(), Box<dyn std::erro
 // Verify that predicate pushdown on a void column works correctly.
 // A predicate like `void_col IS NULL` is always true for void columns, so no rows are skipped.
 #[tokio::test]
-async fn read_with_predicate_on_void_column() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_with_predicate_on_void_column() -> Result<(), Box<dyn error::Error>> {
     let batch = generate_batch(vec![("id", vec![1, 2, 3].into_arrow_array())])?;
 
     let storage = Arc::new(InMemory::new());
@@ -3234,7 +3222,7 @@ async fn read_with_predicate_on_void_column() -> Result<(), Box<dyn std::error::
 fn void_predicate_skips_via_null_count(
     #[case] predicate: Pred,
     #[case] expected: Vec<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     read_table_data_str("./tests/data/void-column", None, Some(predicate), expected)
 }
 
@@ -3248,10 +3236,10 @@ fn void_predicate_skips_via_null_count(
 fn void_predicate_pruning_scan_file_count(
     #[case] predicate: Pred,
     #[case] expected_files: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::fs::canonicalize(PathBuf::from("./tests/data/void-column"))?;
+) -> Result<(), Box<dyn error::Error>> {
+    let path = fs::canonicalize(PathBuf::from("./tests/data/void-column"))?;
     let url = Url::from_directory_path(path).unwrap();
-    let engine = test_utils::create_default_engine(&url)?;
+    let engine = create_default_engine(&url)?;
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let scan = snapshot
         .scan_builder()

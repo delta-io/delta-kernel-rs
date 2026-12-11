@@ -3,6 +3,7 @@
 //! The default engine cannot write geospatial Parquet data, so add-file metadata is staged
 //! directly.
 
+use delta_kernel::Result;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
     DataType, EdgeInterpolationAlgorithm, GeographyType, GeometryType, schema_ref,
@@ -14,7 +15,7 @@ use delta_kernel::transaction::create_table::create_table;
 use test_utils::{create_add_files_metadata, test_table_setup_mt};
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_write_and_checkpoint_on_geospatial_table() -> delta_kernel::Result<()> {
+async fn test_write_and_checkpoint_on_geospatial_table() -> Result<()> {
     let geometry: DataType = GeometryType::try_new("OGC:CRS84")?.into();
     let geography: DataType =
         GeographyType::try_new("OGC:CRS84", EdgeInterpolationAlgorithm::Spherical)?.into();

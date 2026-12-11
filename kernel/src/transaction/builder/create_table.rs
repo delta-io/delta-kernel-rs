@@ -1268,9 +1268,12 @@ fn try_new_create_table<MODE: ExecutionMode>(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
 
     use rstest::rstest;
+    use serde_json::{Value, from_str};
+    use tempfile::tempdir;
 
     use super::*;
     use crate::arrow::array::StringArray;
@@ -1334,9 +1337,9 @@ mod tests {
         #[values(false, true)] expected_data_change: bool,
         #[values(false, true)] skip_dedup_validation: bool,
     ) -> Result<()> {
-        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let tempdir = tempdir().map_err(KernelError::from)?;
         let table_path = tempdir.path().join("table");
-        std::fs::create_dir(&table_path).map_err(KernelError::from)?;
+        fs::create_dir(&table_path).map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -1392,9 +1395,9 @@ mod tests {
     #[case(0)]
     #[case(2)]
     fn builder_rejects_non_single_row_commit_info(#[case] row_count: usize) -> KernelResult<()> {
-        let tempdir = tempfile::tempdir()?;
+        let tempdir = tempdir()?;
         let table_path = tempdir.path().join("table");
-        std::fs::create_dir(&table_path)?;
+        fs::create_dir(&table_path)?;
         let commit_info_schema = schema_ref! { nullable "tag": STRING };
         let arrow_schema: ArrowSchema = commit_info_schema.as_ref().try_into_arrow()?;
         let commit_info = Box::new(ArrowEngineData::new(RecordBatch::try_new(
@@ -1422,9 +1425,9 @@ mod tests {
 
     #[test]
     fn duplicate_transaction_ids_are_rejected() -> KernelResult<()> {
-        let tempdir = tempfile::tempdir()?;
+        let tempdir = tempdir()?;
         let table_path = tempdir.path().join("table");
-        std::fs::create_dir(&table_path)?;
+        fs::create_dir(&table_path)?;
         let error = CreateTableTransactionBuilder::new(
             table_path.to_string_lossy(),
             test_schema(),
@@ -1456,9 +1459,9 @@ mod tests {
         #[case] property: Option<(&str, &str)>,
         #[case] expected: &str,
     ) -> KernelResult<()> {
-        let tempdir = tempfile::tempdir()?;
+        let tempdir = tempdir()?;
         let table_path = tempdir.path().join("table");
-        std::fs::create_dir(&table_path)?;
+        fs::create_dir(&table_path)?;
         let mut builder = CreateTableTransactionBuilder::new(
             table_path.to_string_lossy(),
             test_schema(),
@@ -1479,9 +1482,9 @@ mod tests {
 
     #[test]
     fn user_domain_cannot_conflict_with_generated_clustering_domain() -> KernelResult<()> {
-        let tempdir = tempfile::tempdir()?;
+        let tempdir = tempdir()?;
         let table_path = tempdir.path().join("table");
-        std::fs::create_dir(&table_path)?;
+        fs::create_dir(&table_path)?;
         let error = CreateTableTransactionBuilder::new(
             table_path.to_string_lossy(),
             test_schema(),
@@ -1555,9 +1558,9 @@ mod tests {
 
     #[test]
     fn create_table_rejects_generation_expressions() -> KernelResult<()> {
-        let tempdir = tempfile::tempdir()?;
+        let tempdir = tempdir()?;
         let table_path = tempdir.path().join("table");
-        std::fs::create_dir(&table_path)?;
+        fs::create_dir(&table_path)?;
         let schema = schema_ref! {
             nullable "event_time": TIMESTAMP,
             (field_with_generation_expression("event_year", DataType::INTEGER, "YEAR(event_time)")),
@@ -1984,7 +1987,7 @@ mod tests {
         .unwrap();
 
         // Verify domain metadata contains both columns with correct names
-        let config: serde_json::Value = serde_json::from_str(dm.configuration()).unwrap();
+        let config: Value = from_str(dm.configuration()).unwrap();
         let clustering_cols = config["clusteringColumns"].as_array().unwrap();
         assert_eq!(clustering_cols.len(), 2);
         assert_eq!(clustering_cols[0], serde_json::json!(["id"]));
@@ -3123,9 +3126,9 @@ mod tests {
         schema: SchemaRef,
         properties: &[(&str, &str)],
     ) -> Result<CreateTableTransaction> {
-        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let tempdir = tempdir().map_err(KernelError::from)?;
         let table_path = tempdir.path().join("table");
-        std::fs::create_dir(&table_path).map_err(KernelError::from)?;
+        fs::create_dir(&table_path).map_err(KernelError::from)?;
         CreateTableTransactionBuilder::new(
             table_path.to_string_lossy(),
             schema,
@@ -3349,7 +3352,7 @@ mod tests {
 
     /// Extracts the `delta.columnMapping.nested.ids` JSON object from a field, panicking if
     /// it's missing or wrongly typed.
-    fn extract_nested_ids(field: &StructField) -> serde_json::Value {
+    fn extract_nested_ids(field: &StructField) -> Value {
         let MetadataValue::Other(value) = field
             .metadata
             .get(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())

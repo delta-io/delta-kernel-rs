@@ -1,3 +1,5 @@
+use std::fmt;
+
 use derive_more::Deref;
 
 use crate::arrow::array::{ArrayRef, BooleanArray, RecordBatch};
@@ -18,7 +20,7 @@ use crate::{DynPartialEq, KernelResult};
 /// that implements this trait. Doing so would "clip" it [`&dyn OpaqueExpressionOp`], and we would
 /// not be able to recover a [`&dyn ArrowOpaqueExpressionOp`] from it later. Instead, we use
 /// [`ArrowOpaqueExpression::arrow_opaque`] to safely convert it to an [`OpaqueExpressionOp`].
-pub trait ArrowOpaqueExpressionOp: DynPartialEq + std::fmt::Debug {
+pub trait ArrowOpaqueExpressionOp: DynPartialEq + fmt::Debug {
     /// Evaluates this expression over the provided input expressions, returning `Err` in case of an
     /// incorrect or unsupported invocation (e.g. wrong number and/or types of arguments.
     fn eval_expr(
@@ -46,7 +48,7 @@ pub trait ArrowOpaqueExpressionOp: DynPartialEq + std::fmt::Debug {
 /// that implements this trait. Doing so would "clip" it [`&dyn OpaquePredicateOp`], and we would
 /// not be able to recover a [`&dyn ArrowOpaquePredicateOp`] from it later. Instead, we use
 /// [`ArrowOpaquePredicate::arrow_opaque`] to safely convert it to an [`OpaquePredicateOp`].
-pub trait ArrowOpaquePredicateOp: DynPartialEq + std::fmt::Debug {
+pub trait ArrowOpaquePredicateOp: DynPartialEq + fmt::Debug {
     /// Evaluates this (possibly inverted) predicate over the provided input args, returning `Err`
     /// in case of an incorrect or unsupported invocation (e.g. wrong number and/or types of
     /// arguments.

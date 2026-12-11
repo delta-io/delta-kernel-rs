@@ -1,3 +1,5 @@
+use std::result;
+
 use thiserror::Error;
 
 /// Errors for Unity Catalog client API traits.
@@ -36,4 +38,4 @@ pub enum Error {
 /// A type alias for [`Result`] using [`enum@Error`].
 ///
 /// [`Result`]: std::result::Result
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = result::Result<T, Error>;

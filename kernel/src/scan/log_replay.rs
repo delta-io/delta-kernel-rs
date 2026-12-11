@@ -1,10 +1,12 @@
 use std::clone::Clone;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
+use std::time;
 
 use delta_kernel_derive::internal_api;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, to_vec};
 use url::Url;
 
 use super::data_skipping::DataSkippingFilter;
@@ -457,7 +459,7 @@ impl ScanLogReplayProcessor {
             skip_row_transforms,
             dv_normalization_root,
         };
-        let internal_state_blob = serde_json::to_vec(&internal_state).map_err(|e| {
+        let internal_state_blob = to_vec(&internal_state).map_err(|e| {
             KernelError::generic(format!("Failed to serialize internal state: {e}"))
         })?;
 
@@ -489,8 +491,8 @@ impl ScanLogReplayProcessor {
         state: SerializableScanState,
     ) -> KernelResult<Self> {
         // Deserialize internal state from json
-        let internal_state: InternalScanState = serde_json::from_slice(&state.internal_state_blob)
-            .map_err(KernelError::MalformedJson)?;
+        let internal_state: InternalScanState =
+            from_slice(&state.internal_state_blob).map_err(KernelError::MalformedJson)?;
         if let Some(schemas) = &internal_state.physical_stats_schemas {
             schemas.validate()?;
         }
@@ -554,7 +556,7 @@ impl ScanLogReplayProcessor {
         } else {
             &self.checkpoint_transform
         };
-        let start = std::time::Instant::now();
+        let start = time::Instant::now();
         let transformed = transform.evaluate(actions);
         self.metrics
             .add_action_transform_time_ns(start.elapsed().as_nanos() as u64);
@@ -824,7 +826,7 @@ impl<D: Deduplicator> RowVisitor for AddRemoveDedupVisitor<'_, D> {
     }
 
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        let start = std::time::Instant::now();
+        let start = time::Instant::now();
 
         let is_log_batch = self.deduplicator.is_log_batch();
         let expected_getters = if is_log_batch { 12 } else { 8 };
@@ -1355,9 +1357,11 @@ mod tests {
     use std::error::Error as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
     use std::time::Duration;
 
     use rstest::rstest;
+    use serde_json::{Value, from_slice, from_str, to_string, to_vec};
     use url::Url;
 
     use super::{
@@ -1413,7 +1417,7 @@ mod tests {
     impl ExpressionEvaluator for RetryOnceEvaluator {
         /// Delays each attempt for deterministic timing, then triggers exactly one retry.
         fn evaluate(&self, batch: &dyn EngineData) -> KernelResult<Box<dyn EngineData>> {
-            std::thread::sleep(self.delay);
+            thread::sleep(self.delay);
             if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 Err(KernelError::ParseError(
                     "retry".to_string(),
@@ -1431,8 +1435,8 @@ mod tests {
             parsed_struct: true,
             timestamp_timezone: Some("America/Los_Angeles".to_string()),
         };
-        let encoded = serde_json::to_string(&options).unwrap();
-        let decoded: ScanPartitionValuesOptions = serde_json::from_str(&encoded).unwrap();
+        let encoded = to_string(&options).unwrap();
+        let decoded: ScanPartitionValuesOptions = from_str(&encoded).unwrap();
         assert!(decoded.parsed_struct);
         assert_eq!(
             decoded.timestamp_timezone.as_deref(),
@@ -1442,8 +1446,7 @@ mod tests {
 
     #[test]
     fn partition_values_options_serde_defaults_timezone_when_absent() {
-        let old: ScanPartitionValuesOptions =
-            serde_json::from_str(r#"{"parsed_struct":true}"#).unwrap();
+        let old: ScanPartitionValuesOptions = from_str(r#"{"parsed_struct":true}"#).unwrap();
         assert!(old.parsed_struct);
         assert_eq!(old.timestamp_timezone, None);
     }
@@ -2400,15 +2403,14 @@ mod tests {
         let mut state = processor_with_dv_normalization_root(&engine, Some(root))
             .into_serializable_state()
             .unwrap();
-        let mut blob: serde_json::Value =
-            serde_json::from_slice(&state.internal_state_blob).unwrap();
+        let mut blob: Value = from_slice(&state.internal_state_blob).unwrap();
         assert!(
             blob.as_object_mut()
                 .unwrap()
                 .remove("dv_normalization_root")
                 .is_some()
         );
-        state.internal_state_blob = serde_json::to_vec(&blob).unwrap();
+        state.internal_state_blob = to_vec(&blob).unwrap();
         let deserialized = ScanLogReplayProcessor::from_serializable_state(&engine, state).unwrap();
         assert_eq!(deserialized.state_info.dv_normalization_root, None);
     }
@@ -2450,7 +2452,7 @@ mod tests {
             dv_normalization_root: None,
         };
         let predicate = Arc::new(crate::expressions::column_pred!("id"));
-        let invalid_blob = serde_json::to_vec(&invalid_internal_state).unwrap();
+        let invalid_blob = to_vec(&invalid_internal_state).unwrap();
         let invalid_state = SerializableScanState {
             predicate: Some(predicate), // Predicate exists but schema is None
             internal_state_blob: invalid_blob,
@@ -2483,12 +2485,12 @@ mod tests {
             skip_row_transforms: false,
             dv_normalization_root: None,
         };
-        let blob = serde_json::to_string(&invalid_internal_state).unwrap();
-        let mut obj: serde_json::Value = serde_json::from_str(&blob).unwrap();
+        let blob = to_string(&invalid_internal_state).unwrap();
+        let mut obj: Value = from_str(&blob).unwrap();
         obj["new_field"] = serde_json::json!("my_new_value");
         let invalid_blob = obj.to_string();
 
-        let res: KernelResult<InternalScanState, _> = serde_json::from_str(&invalid_blob);
+        let res: KernelResult<InternalScanState, _> = from_str(&invalid_blob);
         assert_result_error_with_message(res, "unknown field");
     }
 
@@ -2500,12 +2502,12 @@ mod tests {
             seen_file_keys: HashSet::new(),
             checkpoint_info: test_checkpoint_info(),
         };
-        let blob = serde_json::to_string(&state).unwrap();
-        let mut obj: serde_json::Value = serde_json::from_str(&blob).unwrap();
+        let blob = to_string(&state).unwrap();
+        let mut obj: Value = from_str(&blob).unwrap();
         obj["new_field"] = serde_json::json!("my_new_value");
         let invalid_blob = obj.to_string();
 
-        let res: KernelResult<SerializableScanState, _> = serde_json::from_str(&invalid_blob);
+        let res: KernelResult<SerializableScanState, _> = from_str(&invalid_blob);
         assert_result_error_with_message(res, "unknown field");
     }
 
@@ -2526,7 +2528,7 @@ mod tests {
         };
 
         // Serialization should fail because opaque expressions cannot be serialized
-        let result = serde_json::to_string(&state);
+        let result = to_string(&state);
         assert_result_error_with_message(result, "Cannot serialize an Opaque Predicate");
     }
 

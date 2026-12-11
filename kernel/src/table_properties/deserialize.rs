@@ -3,6 +3,7 @@
 //! 'simple' types to the user in the [`TableProperties`] struct. E.g. we can expose a `bool`
 //! directly instead of a `BoolConfig` type that we implement `Deserialize` for.
 use std::num::NonZero;
+use std::str;
 use std::time::Duration;
 
 use tracing::warn;
@@ -207,7 +208,7 @@ pub enum ParseIntervalError {
 /// See issue delta-kernel-rs/#507 for details: https://github.com/delta-io/delta-kernel-rs/issues/507
 fn parse_interval_prefix(
     value: &str,
-) -> Result<(Duration, std::str::SplitWhitespace<'_>), ParseIntervalError> {
+) -> Result<(Duration, str::SplitWhitespace<'_>), ParseIntervalError> {
     let mut it = value.split_whitespace();
     if it.next() != Some("interval") {
         return Err(ParseIntervalError::NotAnInterval(value.to_string()));

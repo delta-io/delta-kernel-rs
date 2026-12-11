@@ -22,6 +22,7 @@
 #![cfg(feature = "integration-test")]
 
 use std::sync::Arc;
+use std::{env, fs};
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array, StringArray, StructArray};
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field};
@@ -36,18 +37,20 @@ use delta_kernel_unity_catalog::{
     UCCommitter, aws_object_store_options, build_uc_create_table_request,
     get_required_properties_for_disk, log_tail_from_commits, snapshot_builder_from_load_table,
 };
+use serde_json::from_value;
 use test_utils::{insert_data_with, read_scan};
 use unity_catalog_delta_client_api::{
     CreateStagingTableRequest, LoadTableResponse, TableIdentifier,
 };
 use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
 use url::Url;
+use uuid::Uuid;
 
 /// Returns `(server_url, token)` from the environment, or `None` to signal the caller to skip.
 /// `UC_TOKEN` defaults to a dummy value since a dev-mode server runs with auth disabled.
 fn server_env() -> Option<(String, String)> {
-    let url = std::env::var("UC_SERVER_URL").ok()?;
-    let token = std::env::var("UC_TOKEN").unwrap_or_else(|_| "not-used".to_string());
+    let url = env::var("UC_SERVER_URL").ok()?;
+    let token = env::var("UC_TOKEN").unwrap_or_else(|_| "not-used".to_string());
     Some((url, token))
 }
 
@@ -88,12 +91,12 @@ async fn live_load_table_builds_log_tail() {
         eprintln!("UC_SERVER_URL unset; skipping live_load_table_builds_log_tail");
         return;
     };
-    let Some(table) = std::env::var("UC_TEST_TABLE").ok() else {
+    let Some(table) = env::var("UC_TEST_TABLE").ok() else {
         eprintln!("UC_TEST_TABLE unset; skipping live_load_table_builds_log_tail");
         return;
     };
-    let catalog = std::env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
-    let schema = std::env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
+    let catalog = env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
+    let schema = env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
 
     let resp = client(&url, &token)
         .load_table(&catalog, &schema, &table)
@@ -132,11 +135,11 @@ async fn live_create_table() {
         eprintln!("UC_SERVER_URL unset; skipping live_create_table");
         return;
     };
-    let catalog = std::env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
-    let schema_name = std::env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
+    let catalog = env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
+    let schema_name = env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
     // Unique per run so reruns never collide on the staging-tables POST (which 409s on a name
     // already present).
-    let name = format!("kernel_rs_create_test_{}", uuid::Uuid::new_v4().simple());
+    let name = format!("kernel_rs_create_test_{}", Uuid::new_v4().simple());
     let name = name.as_str();
 
     let uc_client = client(&url, &token);
@@ -170,7 +173,7 @@ async fn live_create_table() {
     if table_root.scheme() == "file"
         && let Ok(path) = table_root.to_file_path()
     {
-        std::fs::create_dir_all(&path).expect("failed to create local table directory");
+        fs::create_dir_all(&path).expect("failed to create local table directory");
     }
 
     // ===== Step 3: Define the schema =====
@@ -234,10 +237,9 @@ async fn live_create_table() {
         Some(-1),
         "empty create should forward the initial watermark"
     );
-    let clustering: Vec<Vec<String>> = serde_json::from_value(
-        req.domain_metadata["delta.clustering"]["clusteringColumns"].clone(),
-    )
-    .expect("clusteringColumns should deserialize");
+    let clustering: Vec<Vec<String>> =
+        from_value(req.domain_metadata["delta.clustering"]["clusteringColumns"].clone())
+            .expect("clusteringColumns should deserialize");
     assert_eq!(clustering, vec![vec!["name"], vec!["address", "city"]]);
     for (key, value) in [
         ("delta.checkpoint.writeStatsAsStruct", "true"),

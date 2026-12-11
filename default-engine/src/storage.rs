@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::iter::empty;
 use std::sync::{Arc, LazyLock, RwLock};
 
-use delta_kernel::KernelError as DeltaError;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{self, Error, ObjectStore};
+use delta_kernel::{KernelError as DeltaError, KernelResult};
 use url::Url;
 
 /// Alias for convenience
@@ -55,8 +56,8 @@ pub fn insert_url_handler(
 /// # Ok(())
 /// # }
 /// ```
-pub fn store_from_url(url: &Url) -> delta_kernel::KernelResult<Arc<dyn ObjectStore>> {
-    store_from_url_opts(url, std::iter::empty::<(&str, &str)>())
+pub fn store_from_url(url: &Url) -> KernelResult<Arc<dyn ObjectStore>> {
+    store_from_url_opts(url, empty::<(&str, &str)>())
 }
 
 /// Create an [`ObjectStore`] from a URL with custom options.
@@ -80,10 +81,7 @@ pub fn store_from_url(url: &Url) -> delta_kernel::KernelResult<Arc<dyn ObjectSto
 /// # Ok(())
 /// # }
 /// ```
-pub fn store_from_url_opts<I, K, V>(
-    url: &Url,
-    options: I,
-) -> delta_kernel::KernelResult<Arc<dyn ObjectStore>>
+pub fn store_from_url_opts<I, K, V>(url: &Url, options: I) -> KernelResult<Arc<dyn ObjectStore>>
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
@@ -119,7 +117,7 @@ mod tests {
     #[cfg(feature = "arrow-60")]
     use hdfs_native_object_store_14::HdfsObjectStoreBuilder;
 
-    use super::{URL_REGISTRY, insert_url_handler, store_from_url_opts};
+    use super::{DeltaError, URL_REGISTRY, insert_url_handler, store_from_url_opts};
     use crate::*;
 
     /// Example funciton of doing testing of a custom [HdfsObjectStore] construction
@@ -166,10 +164,7 @@ mod tests {
         // to connect to, so the only way to really verify that we got the object store we
         // expected is to inspect the `store` on the error v_v
         match store_from_url_opts(&url, options) {
-            Err(delta_kernel::KernelError::ObjectStore(object_store::Error::Generic {
-                store,
-                source: _,
-            })) => {
+            Err(DeltaError::ObjectStore(object_store::Error::Generic { store, source: _ })) => {
                 assert_eq!(store, "HdfsObjectStore");
             }
             Err(unexpected) => panic!("Unexpected error happened: {unexpected:?}"),

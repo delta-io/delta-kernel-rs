@@ -3,15 +3,23 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+#[cfg(feature = "default-engine-base")]
+use std::ptr;
+use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::Engine;
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::Operation::QueryPlan;
 #[cfg(feature = "tracing")]
 use delta_kernel::scan::StructStats;
 use delta_kernel::scan::state::{DvInfo, ScanFile};
 use delta_kernel::scan::{PartitionValuesOptions, Scan, ScanBuilder, ScanMetadata, StatsOptions};
 use delta_kernel::schema::{MetadataKey, MetadataValue};
 use delta_kernel::snapshot::SnapshotRef;
-use delta_kernel::{Expression, ExpressionRef, KernelError, KernelResult, Result, ResultIterator};
+use delta_kernel::{
+    Expression, ExpressionRef, KernelError, KernelResult, Predicate, Result, ResultIterator,
+};
 use delta_kernel_ffi_macros::handle_descriptor;
 use derive_more::From;
 use tracing::{debug, trace};
@@ -247,13 +255,11 @@ pub unsafe extern "C" fn scan(
 /// Returns an error if the visitor fails to produce a valid predicate (i.e. returns an invalid
 /// expression ID). A `None` result from the visitor indicates the engine-side predicate
 /// construction failed, which would silently widen to a full scan if ignored.
-pub(crate) fn decode_engine_predicate(
-    predicate: &mut EnginePredicate,
-) -> KernelResult<delta_kernel::Predicate> {
+pub(crate) fn decode_engine_predicate(predicate: &mut EnginePredicate) -> KernelResult<Predicate> {
     let mut visitor_state = KernelExpressionVisitorState::default();
     let pred_id = (predicate.visitor)(predicate.predicate, &mut visitor_state);
     unwrap_kernel_predicate(&mut visitor_state, pred_id).ok_or_else(|| {
-        delta_kernel::KernelError::generic(
+        KernelError::generic(
             "engine predicate visitor returned an invalid expression ID; \
              predicate could not be decoded",
         )
@@ -288,7 +294,7 @@ fn scan_impl(
     snapshot: SnapshotRef,
     predicate: Option<&mut EnginePredicate>,
     schema: Option<&EngineSchema>,
-) -> delta_kernel::Result<Handle<SharedScan>> {
+) -> Result<Handle<SharedScan>> {
     let mut scan_builder = snapshot.scan_builder();
     if let Some(predicate) = predicate {
         scan_builder = apply_predicate(scan_builder, predicate)?;
@@ -564,15 +570,11 @@ pub unsafe extern "C" fn scan_declarative_metadata_plan(
 #[cfg(feature = "declarative-plans")]
 fn scan_declarative_metadata_plan_impl(
     scan: &Scan,
-    engine: &dyn delta_kernel::Engine,
+    engine: &dyn Engine,
 ) -> KernelResult<OptionalValue<KernelOwnedBytes>> {
     let plan = scan.declarative_metadata_scan_plan(engine)?;
     Ok(plan
-        .map(|plan| {
-            delta_kernel::Operation::QueryPlan(plan)
-                .to_proto_bytes()
-                .into()
-        })
+        .map(|plan| QueryPlan(plan).to_proto_bytes().into())
         .into())
 }
 
@@ -595,7 +597,7 @@ pub struct ScanMetadataIterator {
 impl ScanMetadataIterator {
     /// Acquire the iterator's mutex, returning a guard the caller can drain. While the
     /// guard is alive, concurrent `scan_metadata_next` calls on the same handle block.
-    pub(crate) fn lock_iter(&self) -> KernelResult<std::sync::MutexGuard<'_, ScanMetadataIter>> {
+    pub(crate) fn lock_iter(&self) -> KernelResult<MutexGuard<'_, ScanMetadataIter>> {
         self.data
             .lock()
             .map_err(|_| KernelError::generic("poisoned scan-metadata iterator mutex"))
@@ -1197,7 +1199,7 @@ fn scan_metadata_next_arrow_impl(
             });
             Ok(Box::into_raw(result))
         }
-        None => Ok(std::ptr::null_mut()),
+        None => Ok(ptr::null_mut()),
     }
 }
 
@@ -1232,12 +1234,21 @@ pub unsafe extern "C" fn free_scan_metadata_arrow_result(result: *mut ScanMetada
 mod scan_builder_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    #[cfg(feature = "geo-type-in-dev")]
+    use std::error::Error;
     use std::ffi::{c_char, c_void};
+    #[cfg(feature = "geo-type-in-dev")]
+    use std::fs;
+    use std::ptr;
     use std::sync::Arc;
 
+    #[cfg(feature = "geo-type-in-dev")]
+    use delta_kernel::KernelError;
     use delta_kernel::metrics::MetricEvent;
+    use delta_kernel::schema::DataType;
     use rstest::rstest;
-    use test_utils::{CapturingReporter, TestAction, actions_to_string};
+    use serde_json::{Value, from_str};
+    use test_utils::{CapturingReporter, METADATA, TestAction, actions_to_string};
     #[cfg(feature = "geo-type-in-dev")]
     use url::Url;
 
@@ -1275,7 +1286,7 @@ mod scan_builder_tests {
     #[case::preserves_id(false, None)]
     #[case::clears_id(true, None)]
     #[case::invalid_utf8(false, Some(b"\xff".as_ptr().cast()))]
-    #[case::null_pointer(false, Some(std::ptr::null()))]
+    #[case::null_pointer(false, Some(ptr::null()))]
     #[tokio::test]
     async fn scan_builder_correlation_id_copies_input_and_consumes_builder_on_error(
         #[case] clear: bool,
@@ -1321,7 +1332,7 @@ mod scan_builder_tests {
                         builder,
                         engine.shallow_copy(),
                         KernelStringSlice {
-                            ptr: std::ptr::null(),
+                            ptr: ptr::null(),
                             len: 0,
                         },
                     ))
@@ -1371,10 +1382,10 @@ mod scan_builder_tests {
         let scan = unsafe { ok_or_panic(scan_builder_build(builder, engine.shallow_copy())) };
         let first = unsafe { scan_snapshot(scan.shallow_copy()) };
         let second = unsafe { scan_snapshot(scan.shallow_copy()) };
-        assert!(std::ptr::eq(unsafe { source.as_ref() }, unsafe {
+        assert!(ptr::eq(unsafe { source.as_ref() }, unsafe {
             first.as_ref()
         }));
-        assert!(std::ptr::eq(unsafe { first.as_ref() }, unsafe {
+        assert!(ptr::eq(unsafe { first.as_ref() }, unsafe {
             second.as_ref()
         }));
         unsafe { free_snapshot(source) };
@@ -1406,7 +1417,7 @@ mod scan_builder_tests {
                 state,
                 kernel_string_slice!(id),
                 true,
-                std::ptr::null(),
+                ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         };
@@ -1419,7 +1430,7 @@ mod scan_builder_tests {
                 field_ids.as_ptr(),
                 1,
                 false,
-                std::ptr::null(),
+                ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         }
@@ -1438,7 +1449,7 @@ mod scan_builder_tests {
                 kernel_string_slice!(geom),
                 kernel_string_slice!(crs),
                 true,
-                std::ptr::null(),
+                ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         };
@@ -1451,7 +1462,7 @@ mod scan_builder_tests {
                 kernel_string_slice!(crs),
                 kernel_string_slice!(algorithm),
                 true,
-                std::ptr::null(),
+                ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         };
@@ -1464,7 +1475,7 @@ mod scan_builder_tests {
                 field_ids.as_ptr(),
                 field_ids.len(),
                 false,
-                std::ptr::null(),
+                ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         }
@@ -1513,7 +1524,7 @@ mod scan_builder_tests {
             .unwrap();
         let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
         let mut predicate = EnginePredicate {
-            predicate: std::ptr::null_mut(),
+            predicate: ptr::null_mut(),
             visitor: visit_id_lt_10,
         };
         let builder = unsafe {
@@ -1541,7 +1552,7 @@ mod scan_builder_tests {
             .unwrap();
         let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
         let schema_arg = EngineSchema {
-            schema: std::ptr::null_mut(),
+            schema: ptr::null_mut(),
             visitor: visit_id_only_schema,
         };
         let builder = unsafe {
@@ -1565,17 +1576,17 @@ mod scan_builder_tests {
 
     #[cfg(feature = "geo-type-in-dev")]
     #[test]
-    fn test_scan_builder_with_geo_schema() -> Result<(), Box<dyn std::error::Error>> {
-        let table_path = std::fs::canonicalize("../kernel/tests/data/table-with-geo/")?;
+    fn test_scan_builder_with_geo_schema() -> Result<(), Box<dyn Error>> {
+        let table_path = fs::canonicalize("../kernel/tests/data/table-with-geo/")?;
         let table_root = Url::from_directory_path(&table_path)
-            .map_err(|()| delta_kernel::KernelError::generic("invalid table path"))?
+            .map_err(|()| KernelError::generic("invalid table path"))?
             .to_string();
         let engine = get_default_engine(&table_root);
         let snapshot =
             unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
         let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
         let schema_arg = EngineSchema {
-            schema: std::ptr::null_mut(),
+            schema: ptr::null_mut(),
             visitor: visit_geo_schema,
         };
         let builder = unsafe {
@@ -1604,7 +1615,7 @@ mod scan_builder_tests {
             .unwrap();
         let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
         let mut predicate = EnginePredicate {
-            predicate: std::ptr::null_mut(),
+            predicate: ptr::null_mut(),
             visitor: visit_id_lt_10,
         };
         let builder = unsafe {
@@ -1615,7 +1626,7 @@ mod scan_builder_tests {
             ))
         };
         let schema_arg = EngineSchema {
-            schema: std::ptr::null_mut(),
+            schema: ptr::null_mut(),
             visitor: visit_id_only_schema,
         };
         let builder = unsafe {
@@ -1649,7 +1660,7 @@ mod scan_builder_tests {
                 state,
                 kernel_string_slice!(bare_field),
                 true,
-                std::ptr::null(),
+                ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         }
@@ -1663,7 +1674,7 @@ mod scan_builder_tests {
             .unwrap();
         let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
         let schema_arg = EngineSchema {
-            schema: std::ptr::null_mut(),
+            schema: ptr::null_mut(),
             visitor: visit_id_only_schema,
         };
         let builder = unsafe {
@@ -1674,7 +1685,7 @@ mod scan_builder_tests {
             ))
         };
         let mut predicate = EnginePredicate {
-            predicate: std::ptr::null_mut(),
+            predicate: ptr::null_mut(),
             visitor: visit_id_lt_10,
         };
         let builder = unsafe {
@@ -1704,7 +1715,7 @@ mod scan_builder_tests {
             .unwrap();
         let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
         let schema_arg = EngineSchema {
-            schema: std::ptr::null_mut(),
+            schema: ptr::null_mut(),
             visitor: visit_invalid_schema_not_struct,
         };
         let result =
@@ -1749,7 +1760,7 @@ mod scan_builder_tests {
         #[case] extra_indexed: bool,
         #[case] expected_fields: Vec<&str>,
     ) {
-        let field = |name: &str, data_type: serde_json::Value| serde_json::json!({"name": name, "type": data_type, "nullable": true, "metadata": {}});
+        let field = |name: &str, data_type: Value| serde_json::json!({"name": name, "type": data_type, "nullable": true, "metadata": {}});
         let schema = serde_json::json!({"type": "struct", "fields": [
             field("id", serde_json::json!("integer")),
             field("s", serde_json::json!({"type": "struct", "fields": [
@@ -1758,10 +1769,10 @@ mod scan_builder_tests {
             field("a.b", serde_json::json!("integer")),
             field("unrequested", serde_json::json!("integer"))
         ]});
-        let metadata = test_utils::METADATA
+        let metadata = METADATA
             .lines()
             .map(|line| {
-                let mut action: serde_json::Value = serde_json::from_str(line).unwrap();
+                let mut action: Value = from_str(line).unwrap();
                 if let Some(metadata) = action.get_mut("metaData") {
                     metadata["schemaString"] = serde_json::json!(schema.to_string());
                     metadata["configuration"] =
@@ -1812,13 +1823,11 @@ mod scan_builder_tests {
             .unwrap();
         for name in ["minValues", "maxValues", "nullCount"] {
             let field = schemas.logical.field(name).unwrap();
-            let delta_kernel::schema::DataType::Struct(fields) = field.data_type() else {
+            let DataType::Struct(fields) = field.data_type() else {
                 panic!("expected struct for {name}")
             };
             assert_eq!(fields.field_names().collect::<Vec<_>>(), expected_fields);
-            let delta_kernel::schema::DataType::Struct(nested) =
-                fields.field("s").unwrap().data_type()
-            else {
+            let DataType::Struct(nested) = fields.field("s").unwrap().data_type() else {
                 panic!("expected nested struct")
             };
             assert_eq!(nested.field_names().collect::<Vec<_>>(), vec!["a"]);
@@ -1892,9 +1901,7 @@ mod scan_builder_tests {
         #[case] expected: ColumnStatsExpected,
     ) {
         // GIVEN: requested or extra statistics columns encoded as valid or malformed FFI arrays.
-        let (engine, snapshot) = setup_snapshot(test_utils::METADATA.to_string())
-            .await
-            .unwrap();
+        let (engine, snapshot) = setup_snapshot(METADATA.to_string()).await.unwrap();
         let invalid_utf8 = [0xffu8];
         let missing_name = "missing";
         let missing = [kernel_string_slice!(missing_name)];
@@ -1904,7 +1911,7 @@ mod scan_builder_tests {
         }];
         let path = match input {
             ColumnStatsInput::NullPath => FfiSlice {
-                ptr: std::ptr::null(),
+                ptr: ptr::null(),
                 len: 1,
             },
             ColumnStatsInput::InvalidUtf8 => unsafe { FfiSlice::new_unsafe(&invalid_string) },
@@ -1913,11 +1920,11 @@ mod scan_builder_tests {
         let columns = [FfiColumnName { path }];
         let columns = match input {
             ColumnStatsInput::Empty => FfiColumnNameArray {
-                ptr: std::ptr::null(),
+                ptr: ptr::null(),
                 len: 0,
             },
             ColumnStatsInput::NullColumns => FfiColumnNameArray {
-                ptr: std::ptr::null(),
+                ptr: ptr::null(),
                 len: 1,
             },
             _ => unsafe { FfiColumnNameArray::new_unsafe(&columns) },
@@ -1944,7 +1951,7 @@ mod scan_builder_tests {
                             assert!(schemas.unwrap().is_none());
                         } else {
                             let schemas = schemas.unwrap().unwrap();
-                            let delta_kernel::schema::DataType::Struct(fields) =
+                            let DataType::Struct(fields) =
                                 schemas.logical.field("minValues").unwrap().data_type()
                             else {
                                 panic!("expected struct")
@@ -1983,12 +1990,16 @@ mod scan_builder_tests {
 mod scan_metadata_arrow_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use std::ptr;
+
     use delta_kernel::arrow::array::ffi::from_ffi;
     use delta_kernel::arrow::array::{
         Array, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
     };
     use rstest::rstest;
-    use test_utils::{TestAction, actions_to_string};
+    use test_utils::{
+        METADATA_WITH_PARTITION_COLS, TestAction, actions_to_string, actions_to_string_partitioned,
+    };
 
     use super::{
         CTransforms, FfiPartitionValuesOptions, FfiStatsOptions, ScanMetadataArrowResult,
@@ -2238,7 +2249,7 @@ mod scan_metadata_arrow_tests {
     ) {
         let actions = format!(
             "{}\n{}",
-            test_utils::METADATA_WITH_PARTITION_COLS,
+            METADATA_WITH_PARTITION_COLS,
             r#"{"add":{"path":"val=a/file1.parquet","partitionValues":{"val":"a"},"size":262,"modificationTime":1587968586000,"dataChange":true}}"#
         );
         let (engine, snapshot) = setup_snapshot(actions).await.unwrap();
@@ -2370,7 +2381,7 @@ mod scan_metadata_arrow_tests {
 
     #[tokio::test]
     async fn partitioned_table_has_transforms() {
-        let (engine, snapshot) = setup_snapshot(test_utils::actions_to_string_partitioned(vec![
+        let (engine, snapshot) = setup_snapshot(actions_to_string_partitioned(vec![
             TestAction::Metadata,
             TestAction::Add("val=a/file1.parquet".into()),
         ]))
@@ -2418,13 +2429,16 @@ mod scan_metadata_arrow_tests {
 
     #[test]
     fn free_null_is_safe() {
-        unsafe { free_scan_metadata_arrow_result(std::ptr::null_mut()) };
+        unsafe { free_scan_metadata_arrow_result(ptr::null_mut()) };
     }
 }
 
 #[cfg(test)]
 mod tests {
+
     use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::fs;
     use std::ptr::NonNull;
     use std::sync::Arc;
 
@@ -2435,7 +2449,9 @@ mod tests {
     use delta_kernel::scan::state::DvInfo;
     use delta_kernel::schema::{MetadataKey, MetadataValue};
     use rstest::rstest;
+    use tempfile::tempdir;
     use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+    use url::Url;
 
     use super::{cardinality_from_dv, row_indexes_from_dv, selection_vector_from_dv};
     use crate::error::allocation::{DeltaErrorInfo, KernelErrorInfo};
@@ -2455,9 +2471,9 @@ mod tests {
     }
 
     unsafe extern "C" fn capture_scan_delta(
-        _: *mut std::ffi::c_void,
+        _: *mut c_void,
         info: *const DeltaErrorInfo,
-    ) -> *mut std::ffi::c_void {
+    ) -> *mut c_void {
         let info = unsafe { &*info };
         let captured = CapturedDelta {
             condition: unsafe { info.condition.try_to_string().unwrap() },
@@ -2479,9 +2495,9 @@ mod tests {
     }
 
     unsafe extern "C" fn capture_scan_kernel(
-        _: *mut std::ffi::c_void,
+        _: *mut c_void,
         _: *const KernelErrorInfo,
-    ) -> *mut std::ffi::c_void {
+    ) -> *mut c_void {
         Box::into_raw(Box::new(CapturedDelta {
             condition: "KERNEL".into(),
             sql_state: None,
@@ -2500,8 +2516,8 @@ mod tests {
     ) {
         // GIVEN: a DV with corrupted size or checksum and callbacks that capture its FFI error
         // metadata.
-        let directory = tempfile::tempdir().unwrap();
-        let root = url::Url::from_directory_path(directory.path()).unwrap();
+        let directory = tempdir().unwrap();
+        let root = Url::from_directory_path(directory.path()).unwrap();
         let descriptor = DeletionVectorDescriptor {
             storage_type: DeletionVectorStorageType::PersistedRelative,
             path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".into(),
@@ -2510,7 +2526,7 @@ mod tests {
             cardinality: 2,
         };
         let path = descriptor.absolute_path(&root).unwrap().unwrap();
-        let mut bytes = std::fs::read(
+        let mut bytes = fs::read(
             "../kernel/tests/data/table-with-dv-small/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"
         ).unwrap();
         if failure == 0 {
@@ -2518,7 +2534,7 @@ mod tests {
         } else {
             bytes[41] ^= 1;
         }
-        std::fs::write(path.to_file_path().unwrap(), bytes).unwrap();
+        fs::write(path.to_file_path().unwrap(), bytes).unwrap();
         let allocators = ErrorAllocators {
             allocate_delta_error: capture_scan_delta,
             allocate_kernel_error: capture_scan_kernel,
@@ -2642,6 +2658,7 @@ mod tests {
     #[cfg(feature = "declarative-plans")]
     mod declarative_metadata_plan {
         use std::ffi::c_void;
+        use std::ptr;
 
         use delta_kernel::plans::proto::operation as proto_op;
         use prost::Message as _;
@@ -2742,7 +2759,7 @@ mod tests {
 
             let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
             let mut predicate = EnginePredicate {
-                predicate: std::ptr::null_mut(),
+                predicate: ptr::null_mut(),
                 visitor: visit_false,
             };
             let builder = unsafe {

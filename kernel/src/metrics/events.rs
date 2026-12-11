@@ -20,9 +20,9 @@ use std::time::Duration;
 
 use delta_kernel_derive::internal_api;
 use strum::{AsRefStr, Display as StrumDisplay, EnumString, IntoStaticStr};
-use tracing::field::{Field, Visit};
+use tracing::field::{self, Empty, Field, Visit};
 use tracing::span::Attributes;
-use tracing::warn;
+use tracing::{Level, Span, warn};
 use uuid::Uuid;
 
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
@@ -2346,7 +2346,7 @@ impl fmt::Display for TableType {
 #[derive(Debug, Clone)]
 pub struct SnapshotLoadMetricContext {
     /// Build span that emits the final hint outcome together with snapshot success or failure.
-    pub(crate) build_span: tracing::Span,
+    pub(crate) build_span: Span,
     pub(crate) operation_id: MetricId,
     pub(crate) correlation_id: Option<Arc<str>>,
     pub(crate) is_catalog_managed: bool,
@@ -2367,7 +2367,7 @@ impl SnapshotLoadMetricContext {
     /// asserting on the id.
     pub(crate) fn for_test() -> Self {
         Self {
-            build_span: tracing::Span::none(),
+            build_span: Span::none(),
             operation_id: MetricId::nil(),
             correlation_id: None,
             is_catalog_managed: false,
@@ -2811,9 +2811,9 @@ impl fmt::Display for StorageCopyCompleted {
 /// drop. Create `operation_id` when the read begins and retain it with the iterator.
 pub fn emit_json_read_completed(operation_id: MetricId, num_files: u64, bytes_read: u64) {
     let _span = tracing::span!(
-        tracing::Level::INFO,
+        Level::INFO,
         JsonReadCompleted::SPAN_NAME,
-        report = tracing::field::Empty,
+        report = Empty,
         operation_id = %operation_id,
         num_files,
         bytes_read,
@@ -2826,9 +2826,9 @@ pub fn emit_json_read_completed(operation_id: MetricId, num_files: u64, bytes_re
 /// or drop. Create `operation_id` when the read begins and retain it with the iterator.
 pub fn emit_parquet_read_completed(operation_id: MetricId, num_files: u64, bytes_read: u64) {
     let _span = tracing::span!(
-        tracing::Level::INFO,
+        Level::INFO,
         ParquetReadCompleted::SPAN_NAME,
-        report = tracing::field::Empty,
+        report = Empty,
         operation_id = %operation_id,
         num_files,
         bytes_read,
@@ -2839,9 +2839,9 @@ pub fn emit_parquet_read_completed(operation_id: MetricId, num_files: u64, bytes
 /// iterator is exhausted or dropped.
 pub(crate) fn emit_scan_metadata_completed(e: &ScanMetadataCompleted) {
     let _span = tracing::span!(
-        tracing::Level::INFO,
+        Level::INFO,
         ScanMetadataCompleted::SPAN_NAME,
-        report = tracing::field::Empty,
+        report = Empty,
         operation_id = %e.ctx.operation_id,
         is_catalog_managed = e.table_type.is_catalog_managed(),
         correlation_id = e.ctx.correlation_id.as_deref().unwrap_or(""),
@@ -2870,9 +2870,9 @@ pub(crate) fn emit_log_segment_load(
     duration: Duration,
 ) {
     tracing::span!(
-        tracing::Level::INFO,
+        Level::INFO,
         LogSegmentLoadSuccess::SPAN_NAME,
-        report = tracing::field::Empty,
+        report = Empty,
         operation_id = %ctx.operation_id,
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
@@ -2891,9 +2891,9 @@ pub(crate) fn emit_log_segment_load(
 /// Pass the elapsed time of the failed operation; it is preserved when the helper span closes.
 pub(crate) fn emit_log_segment_load_failure(ctx: &SnapshotLoadMetricContext, duration: Duration) {
     let span = tracing::span!(
-        tracing::Level::INFO,
+        Level::INFO,
         LogSegmentLoadSuccess::SPAN_NAME,
-        report = tracing::field::Empty,
+        report = Empty,
         operation_id = %ctx.operation_id,
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
@@ -2901,7 +2901,7 @@ pub(crate) fn emit_log_segment_load_failure(ctx: &SnapshotLoadMetricContext, dur
         duration_ns = duration.as_nanos() as u64,
     );
     let _enter = span.enter();
-    tracing::info!(error = tracing::field::debug("log segment load failed"));
+    tracing::info!(error = field::debug("log segment load failed"));
 }
 
 /// Emit a [`MetricEvent::ProtocolMetadataLoadSuccess`]. Call once per snapshot load on the P&M
@@ -2912,9 +2912,9 @@ pub(crate) fn emit_protocol_metadata_load(
     duration: Duration,
 ) {
     let _span = tracing::span!(
-        tracing::Level::INFO,
+        Level::INFO,
         ProtocolMetadataLoadSuccess::SPAN_NAME,
-        report = tracing::field::Empty,
+        report = Empty,
         operation_id = %ctx.operation_id,
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
@@ -2933,9 +2933,9 @@ pub(crate) fn emit_protocol_metadata_load_failure(
     duration: Duration,
 ) {
     let span = tracing::span!(
-        tracing::Level::INFO,
+        Level::INFO,
         ProtocolMetadataLoadSuccess::SPAN_NAME,
-        report = tracing::field::Empty,
+        report = Empty,
         operation_id = %ctx.operation_id,
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
@@ -2943,7 +2943,7 @@ pub(crate) fn emit_protocol_metadata_load_failure(
         duration_ns = duration.as_nanos() as u64,
     );
     let _enter = span.enter();
-    tracing::info!(error = tracing::field::debug("protocol/metadata load failed"));
+    tracing::info!(error = field::debug("protocol/metadata load failed"));
 }
 
 #[cfg(test)]

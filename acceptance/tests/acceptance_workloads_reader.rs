@@ -5,8 +5,10 @@
 
 use std::path::Path;
 
-use acceptance::acceptance_workloads::LoadedTestCase;
 use acceptance::acceptance_workloads::workload::execute_and_validate_workload;
+use acceptance::acceptance_workloads::{LoadedTestCase, TestCase};
+use datatest_stable::Result as DatatestResult;
+use test_utils::create_default_engine;
 
 const UNSUPPORTED_SPEC_TYPES: &[&str] = &["cdf", "checkpoint", "crc", "write"];
 
@@ -498,7 +500,7 @@ fn expected_kernel_failure(spec_id: &str) -> Option<(&'static str, &'static str)
         .map(|failure| (failure.reason, failure.expected_error))
 }
 
-fn acceptance_workloads_test(spec_path: &Path) -> datatest_stable::Result<()> {
+fn acceptance_workloads_test(spec_path: &Path) -> DatatestResult<()> {
     let manifest_root = Path::new(env!["CARGO_MANIFEST_DIR"]);
     let corpus_root = manifest_root.join("workloads");
     let spec_path_abs = manifest_root.join(spec_path);
@@ -510,7 +512,7 @@ fn acceptance_workloads_test(spec_path: &Path) -> datatest_stable::Result<()> {
 
     // A workload directory can contain several specs for the same table. Skip unsupported
     // operations individually so companion read and snapshot specs still exercise that table.
-    let test_case = match acceptance::acceptance_workloads::TestCase::load(&spec_path_abs)? {
+    let test_case = match TestCase::load(&spec_path_abs)? {
         LoadedTestCase::Supported(test_case) => test_case,
         LoadedTestCase::Unsupported(spec_type)
             if UNSUPPORTED_SPEC_TYPES.contains(&spec_type.as_str()) =>
@@ -534,7 +536,7 @@ fn acceptance_workloads_test(spec_path: &Path) -> datatest_stable::Result<()> {
     }
 
     let table_root = test_case.table_root().expect("Failed to get table URL");
-    let engine = test_utils::create_default_engine(&table_root).expect("Failed to create engine");
+    let engine = create_default_engine(&table_root).expect("Failed to create engine");
     let result = execute_and_validate_workload(
         engine,
         &table_root,

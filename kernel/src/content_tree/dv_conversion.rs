@@ -411,6 +411,7 @@ impl RowVisitor for DecodedDvVisitor {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use rstest::rstest;
     use test_utils::assert_result_error_with_message;
     use url::Url;
@@ -1000,7 +1001,7 @@ mod tests {
 
     #[rstest]
     #[case::key_metadata(
-        DeletionVectorInfo { key_metadata: Some(bytes::Bytes::from_static(b"k")), ..test_dv_info() },
+        DeletionVectorInfo { key_metadata: Some(Bytes::from_static(b"k")), ..test_dv_info() },
         "Encrypted deletion vectors are not supported"
     )]
     #[case::size_below_framing(

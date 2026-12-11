@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt::{Debug, Display, Formatter};
+use std::fmt::{self, Debug, Display, Formatter};
 use std::iter::{DoubleEndedIterator, FusedIterator};
 use std::ops::Deref;
 use std::str::FromStr;
@@ -12,8 +12,12 @@ use IntervalDayToSecondType::*;
 use delta_kernel_derive::internal_api;
 use derive_more::From;
 use indexmap::IndexMap;
+use indexmap::map::{IntoValues, Values};
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Value, to_string};
+use serde_stacker::Deserializer as StackerDeserializer;
 #[cfg(feature = "geo-type-in-dev")]
 use strum::{Display as StrumDisplay, EnumString};
 use tracing::warn;
@@ -63,7 +67,7 @@ pub(crate) const DUPLICATE_FIELD_NAME_ERROR_PREFIX: &str =
     "Duplicate field name (case-insensitive)";
 
 /// Builds the serde custom error for a Delta type the kernel does not support.
-fn unsupported_delta_type_error<E: serde::de::Error>(name: &str) -> E {
+fn unsupported_delta_type_error<E: Error>(name: &str) -> E {
     E::custom(format!("{UNSUPPORTED_DELTA_TYPE_ERROR_PREFIX}: '{name}'"))
 }
 
@@ -224,11 +228,11 @@ pub enum MetadataValue {
     // only that the metadata is "A JSON map containing information about this column.", so we can
     // actually have any valid json here. `Other` is therefore a catchall for things we don't need
     // to handle.
-    Other(serde_json::Value),
+    Other(Value),
 }
 
 impl Display for MetadataValue {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             MetadataValue::Number(n) => write!(f, "{n}"),
             MetadataValue::String(s) => write!(f, "{s}"),
@@ -838,7 +842,7 @@ impl StructField {
 }
 
 impl Display for StructField {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut metadata_str = String::from("{");
         let mut first = true;
         for (k, v) in self.metadata.iter() {
@@ -1431,7 +1435,7 @@ impl StructType {
     }
 }
 
-fn write_indent(f: &mut Formatter<'_>, levels: &[bool]) -> std::fmt::Result {
+fn write_indent(f: &mut Formatter<'_>, levels: &[bool]) -> fmt::Result {
     let mut it = levels.iter().peekable();
 
     while let Some(is_last) = it.next() {
@@ -1452,7 +1456,7 @@ fn write_struct_type(
     st: &StructType,
     f: &mut Formatter<'_>,
     levels: &mut Vec<bool>,
-) -> std::fmt::Result {
+) -> fmt::Result {
     let len = st.fields.len();
 
     for (i, (_, field)) in st.fields.iter().enumerate() {
@@ -1470,7 +1474,7 @@ fn write_struct_type(
 }
 
 impl Display for StructType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         writeln!(f, "{}:", self.type_name)?;
         let mut levels = Vec::new();
         write_struct_type(self, f, &mut levels)
@@ -1527,7 +1531,7 @@ impl<'a> IntoIterator for &'a StructType {
 /// [`IndexMap`]: indexmap::IndexMap
 #[derive(Debug)]
 pub struct StructFieldIntoIter {
-    inner: indexmap::map::IntoValues<String, Arc<StructField>>,
+    inner: IntoValues<String, Arc<StructField>>,
 }
 
 impl Iterator for StructFieldIntoIter {
@@ -1609,7 +1613,7 @@ impl DoubleEndedIterator for StructFieldIntoIter {
 /// [`IndexMap`]: indexmap::IndexMap
 #[derive(Debug, Clone)]
 pub struct StructFieldRefIter<'a> {
-    inner: indexmap::map::Values<'a, String, Arc<StructField>>,
+    inner: Values<'a, String, Arc<StructField>>,
 }
 
 impl<'a> Iterator for StructFieldRefIter<'a> {
@@ -1754,13 +1758,13 @@ impl ColumnNamesAndTypes {
 impl<'de> Deserialize<'de> for StructField {
     fn deserialize<D>(deserializer: D) -> KernelResult<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         let field = StructFieldDeHelper::deserialize(deserializer)?;
         let nullable = match field.nullable {
             Some(nullable) => nullable,
             None if field.metadata.is_none() => true,
-            None => return Err(serde::de::Error::missing_field("nullable")),
+            None => return Err(Error::missing_field("nullable")),
         };
         Ok(Self {
             name: field.name,
@@ -1790,7 +1794,7 @@ struct StructFieldDeHelper {
 /// Option's default deserializer would let null booleans or maps take the omission defaults.
 fn deserialize_present<'de, D, T>(deserializer: D) -> KernelResult<Option<T>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
@@ -1807,7 +1811,7 @@ struct StructTypeSerDeHelper {
 impl Serialize for StructType {
     fn serialize<S>(&self, serializer: S) -> KernelResult<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         StructTypeSerDeHelper {
             type_name: self.type_name.clone(),
@@ -1820,11 +1824,11 @@ impl Serialize for StructType {
 impl<'de> Deserialize<'de> for StructType {
     fn deserialize<D>(deserializer: D) -> KernelResult<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
         Self: Sized,
     {
         let helper = StructTypeSerDeHelper::deserialize(deserializer)?;
-        StructType::try_new(helper.fields).map_err(serde::de::Error::custom)
+        StructType::try_new(helper.fields).map_err(Error::custom)
     }
 }
 
@@ -2005,7 +2009,7 @@ impl GeometryType {
 
 #[cfg(feature = "geo-type-in-dev")]
 impl Display for GeometryType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "geometry({})", self.crs)
     }
 }
@@ -2043,7 +2047,7 @@ impl GeographyType {
 
 #[cfg(feature = "geo-type-in-dev")]
 impl Display for GeographyType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "geography({}, {})", self.crs, self.algorithm)
     }
 }
@@ -2231,7 +2235,7 @@ pub(crate) enum CheckpointFieldKind {
     PartitionValues,
 }
 
-fn serialize_decimal<S: serde::Serializer>(
+fn serialize_decimal<S: Serializer>(
     dtype: &DecimalType,
     serializer: S,
 ) -> KernelResult<S::Ok, S::Error> {
@@ -2253,7 +2257,7 @@ pub enum IntervalYearToMonthType {
 }
 
 impl Display for IntervalYearToMonthType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::IntervalYear => write!(f, "interval year"),
             Self::IntervalMonth => write!(f, "interval month"),
@@ -2302,7 +2306,7 @@ impl IntervalDayToSecondType {
 }
 
 impl Display for IntervalDayToSecondType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let name = match self {
             Self::IntervalDay => "interval day",
             Self::IntervalHour => "interval hour",
@@ -2319,14 +2323,14 @@ impl Display for IntervalDayToSecondType {
     }
 }
 
-fn serialize_interval_day_time<S: serde::Serializer>(
+fn serialize_interval_day_time<S: Serializer>(
     dtype: &IntervalDayToSecondType,
     serializer: S,
 ) -> KernelResult<S::Ok, S::Error> {
     serializer.serialize_str(&dtype.to_string())
 }
 
-fn serialize_interval_year_month<S: serde::Serializer>(
+fn serialize_interval_year_month<S: Serializer>(
     dtype: &IntervalYearToMonthType,
     serializer: S,
 ) -> KernelResult<S::Ok, S::Error> {
@@ -2334,21 +2338,21 @@ fn serialize_interval_year_month<S: serde::Serializer>(
 }
 
 #[cfg(feature = "geo-type-in-dev")]
-fn serialize_geotype<T: std::fmt::Display, S: serde::Serializer>(
+fn serialize_geotype<T: Display, S: Serializer>(
     value: &T,
     serializer: S,
 ) -> KernelResult<S::Ok, S::Error> {
     serializer.serialize_str(&value.to_string())
 }
 
-fn serialize_variant<S: serde::Serializer>(
+fn serialize_variant<S: Serializer>(
     _: &StructType,
     serializer: S,
 ) -> KernelResult<S::Ok, S::Error> {
     serializer.serialize_str("variant")
 }
 
-fn serialize_file<S: serde::Serializer>(_: &StructType, serializer: S) -> Result<S::Ok, S::Error> {
+fn serialize_file<S: Serializer>(_: &StructType, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str("file")
 }
 
@@ -2444,10 +2448,10 @@ fn normalize_interval_type(s: &str) -> Option<PrimitiveType> {
 // Custom Deserialize to provide clear error messages for unsupported types.
 // The derived impl would produce: "unknown variant `unknown type`, expected one of ..."
 // This impl produces: "Unsupported Delta table type: 'unknown type'"
-impl<'de> serde::Deserialize<'de> for PrimitiveType {
+impl<'de> Deserialize<'de> for PrimitiveType {
     fn deserialize<D>(deserializer: D) -> KernelResult<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         let str_value = String::deserialize(deserializer)?;
 
@@ -2476,25 +2480,23 @@ impl<'de> serde::Deserialize<'de> for PrimitiveType {
                     .next()
                     .and_then(|part| part.trim().parse::<u8>().ok())
                     .ok_or_else(|| {
-                        serde::de::Error::custom(format!(
-                            "Invalid precision in decimal: {decimal_str}"
-                        ))
+                        Error::custom(format!("Invalid precision in decimal: {decimal_str}"))
                     })?;
                 let scale = parts
                     .next()
                     .and_then(|part| part.trim().parse::<u8>().ok())
                     .ok_or_else(|| {
-                        serde::de::Error::custom(format!("Invalid scale in decimal: {decimal_str}"))
+                        Error::custom(format!("Invalid scale in decimal: {decimal_str}"))
                     })?;
                 // Reject extra parts (e.g., decimal(10,2,99))
                 if parts.next().is_some() {
-                    return Err(serde::de::Error::custom(format!(
+                    return Err(Error::custom(format!(
                         "Invalid decimal format (expected 2 parts): {decimal_str}"
                     )));
                 }
                 DecimalType::try_new(precision, scale)
                     .map(PrimitiveType::Decimal)
-                    .map_err(serde::de::Error::custom)
+                    .map_err(Error::custom)
             }
             #[cfg(feature = "geo-type-in-dev")]
             geo_str if geo_str.starts_with("geometry(") && geo_str.ends_with(')') => {
@@ -2502,7 +2504,7 @@ impl<'de> serde::Deserialize<'de> for PrimitiveType {
                 GeometryType::try_new(crs.trim())
                     .map(Box::new)
                     .map(PrimitiveType::Geometry)
-                    .map_err(serde::de::Error::custom)
+                    .map_err(Error::custom)
             }
             #[cfg(feature = "geo-type-in-dev")]
             geo_str if geo_str.starts_with("geography(") && geo_str.ends_with(')') => {
@@ -2514,13 +2516,13 @@ impl<'de> serde::Deserialize<'de> for PrimitiveType {
                 match inner.split_once(',') {
                     Some((crs, algo_str)) => {
                         let algorithm: EdgeInterpolationAlgorithm =
-                            algo_str.trim().parse().map_err(serde::de::Error::custom)?;
+                            algo_str.trim().parse().map_err(Error::custom)?;
                         GeographyType::try_new(crs.trim(), algorithm)
                             .map(Box::new)
                             .map(PrimitiveType::Geography)
-                            .map_err(serde::de::Error::custom)
+                            .map_err(Error::custom)
                     }
-                    None => Err(serde::de::Error::custom(format!(
+                    None => Err(Error::custom(format!(
                         "Invalid geography type '{geo_str}': expected \
                          'geography(<crs>, <algorithm>)'"
                     ))),
@@ -2532,7 +2534,7 @@ impl<'de> serde::Deserialize<'de> for PrimitiveType {
 }
 
 impl Display for PrimitiveType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             PrimitiveType::String => write!(f, "string"),
             PrimitiveType::Long => write!(f, "long"),
@@ -2617,14 +2619,11 @@ impl From<SchemaRef> for DataType {
 // Serde's untagged enum only reports the last variant's error, discarding PrimitiveType's
 // clear "Unsupported Delta table type: 'X'" message. We deserialize to Value first, then
 // dispatch based on structure (string -> Primitive/Variant, object -> Array/Struct/Map).
-impl<'de> serde::Deserialize<'de> for DataType {
+impl<'de> Deserialize<'de> for DataType {
     fn deserialize<D>(deserializer: D) -> KernelResult<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
-        use serde::de::Error;
-        use serde_json::Value;
-
         let value = Value::deserialize(deserializer)?;
 
         // String values are either primitive types, "variant" or "file"
@@ -2651,17 +2650,17 @@ impl<'de> serde::Deserialize<'de> for DataType {
         {
             // Value-to-type conversion recurses outside the JSON decoder's stack-growth adapter.
             return match type_str.as_str() {
-                "array" => ArrayType::deserialize(serde_stacker::Deserializer::new(value))
+                "array" => ArrayType::deserialize(StackerDeserializer::new(value))
                     .map(DataType::from)
                     .map_err(|e| Error::custom(e.to_string())),
-                "struct" => StructType::deserialize(serde_stacker::Deserializer::new(value))
+                "struct" => StructType::deserialize(StackerDeserializer::new(value))
                     .map(DataType::from)
                     .map_err(|e| Error::custom(e.to_string())),
-                "map" => MapType::deserialize(serde_stacker::Deserializer::new(value))
+                "map" => MapType::deserialize(StackerDeserializer::new(value))
                     .map(DataType::from)
                     .map_err(|e| Error::custom(e.to_string())),
                 #[cfg(feature = "udt-in-dev")]
-                "udt" => UserDefinedType::deserialize(serde_stacker::Deserializer::new(value))
+                "udt" => UserDefinedType::deserialize(StackerDeserializer::new(value))
                     .map(DataType::UserDefined)
                     .map_err(Error::custom),
                 _ => Err(unsupported_delta_type_error(type_str)),
@@ -2671,7 +2670,7 @@ impl<'de> serde::Deserialize<'de> for DataType {
         // Fallback error with the actual value that failed
         Err(Error::custom(format!(
             "Invalid data type: {}",
-            serde_json::to_string(&value).unwrap_or_else(|_| format!("{value:?}"))
+            to_string(&value).unwrap_or_else(|_| format!("{value:?}"))
         )))
     }
 }
@@ -2917,7 +2916,7 @@ impl DataType {
         }
     }
 
-    fn fmt_recursive(&self, f: &mut Formatter<'_>, levels: &mut Vec<bool>) -> std::fmt::Result {
+    fn fmt_recursive(&self, f: &mut Formatter<'_>, levels: &mut Vec<bool>) -> fmt::Result {
         match self {
             DataType::Struct(inner) => write_struct_type(inner, f, levels),
 
@@ -2953,7 +2952,7 @@ impl DataType {
 }
 
 impl Display for DataType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             DataType::Primitive(p) => write!(f, "{p}"),
             DataType::Array(a) => write!(f, "array<{}>", a.element_type),
@@ -3197,8 +3196,12 @@ impl<'a> SchemaTransform<'a> for MaterializePhysical {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::iter::empty;
+    use std::ptr;
+
     use rstest::rstest;
-    use serde_json;
+    use serde_json::{self, from_reader, from_str, from_value, to_value};
 
     use super::*;
     use crate::reserved_field_ids;
@@ -3224,10 +3227,7 @@ mod tests {
         assert!(Arc::ptr_eq(&schema.fields["data"], &subset.fields["data"]));
         let expected = StructType::try_new([schema.field("data").unwrap().clone()]).unwrap();
         assert_eq!(subset, expected);
-        assert_eq!(
-            serde_json::to_value(&subset).unwrap(),
-            serde_json::to_value(&expected).unwrap()
-        );
+        assert_eq!(to_value(&subset).unwrap(), to_value(&expected).unwrap());
     }
 
     #[test]
@@ -3253,7 +3253,7 @@ mod tests {
         assert_eq!(schema, cloned);
         assert!(!Arc::ptr_eq(&schema.fields["data"], &cloned.fields["data"]));
         let path = ["data".into(), "nested".into()];
-        assert!(!std::ptr::eq(
+        assert!(!ptr::eq(
             schema.field_at_path(&path),
             cloned.field_at_path(&path)
         ));
@@ -3347,10 +3347,10 @@ mod tests {
         #[case] expected: PrimitiveType,
         #[case] canonical: &str,
     ) {
-        let field: StructField = serde_json::from_str(&geo_field_json(type_str)).unwrap();
+        let field: StructField = from_str(&geo_field_json(type_str)).unwrap();
         assert_eq!(field.data_type, DataType::Primitive(expected));
 
-        let json_str = serde_json::to_string(&field).unwrap();
+        let json_str = to_string(&field).unwrap();
         assert_eq!(json_str, geo_field_json(canonical));
     }
 
@@ -3368,8 +3368,7 @@ mod tests {
     #[case("geography(vincenty)", "expected 'geography(<crs>, <algorithm>)'")]
     #[case("geography(EPSG:4326, vincenty, karney)", "Matching variant not found")]
     fn test_invalid_geo_format(#[case] invalid_type: &str, #[case] expected_error: &str) {
-        let result: KernelResult<StructField, _> =
-            serde_json::from_str(&geo_field_json(invalid_type));
+        let result: KernelResult<StructField, _> = from_str(&geo_field_json(invalid_type));
         let err = result.expect_err(&format!("expected '{invalid_type}' to be rejected"));
         assert!(
             err.to_string().contains(expected_error),
@@ -3448,22 +3447,20 @@ mod tests {
     fn test_serde_file_in_array_and_map() {
         let array: DataType = ArrayType::new(DataType::file_type(), true).into();
         let json = r#"{"type":"array","elementType":"file","containsNull":true}"#;
-        assert_eq!(serde_json::to_string(&array).unwrap(), json);
-        assert_eq!(serde_json::from_str::<DataType>(json).unwrap(), array);
+        assert_eq!(to_string(&array).unwrap(), json);
+        assert_eq!(from_str::<DataType>(json).unwrap(), array);
 
         let map: DataType = MapType::new(DataType::STRING, DataType::file_type(), true).into();
         let json =
             r#"{"type":"map","keyType":"string","valueType":"file","valueContainsNull":true}"#;
-        assert_eq!(serde_json::to_string(&map).unwrap(), json);
-        assert_eq!(serde_json::from_str::<DataType>(json).unwrap(), map);
+        assert_eq!(to_string(&map).unwrap(), json);
+        assert_eq!(from_str::<DataType>(json).unwrap(), map);
 
         for json in [
             r#"{"type":"file"}"#,
             r#"{"type":"array","elementType":{"type":"file"},"containsNull":true}"#,
         ] {
-            let err = serde_json::from_str::<DataType>(json)
-                .unwrap_err()
-                .to_string();
+            let err = from_str::<DataType>(json).unwrap_err().to_string();
             assert!(err.contains("'file'"), "{json}: {err}");
         }
     }
@@ -3471,8 +3468,8 @@ mod tests {
     #[test]
     fn test_serde_file_type() {
         let file = DataType::file_type();
-        assert_eq!(serde_json::to_string(&file).unwrap(), "\"file\"");
-        assert_eq!(serde_json::from_str::<DataType>("\"file\"").unwrap(), file);
+        assert_eq!(to_string(&file).unwrap(), "\"file\"");
+        assert_eq!(from_str::<DataType>("\"file\"").unwrap(), file);
 
         // The canonical file has exactly the six protocol-defined, nullable fields.
         let DataType::File(fields) = &file else {
@@ -3511,25 +3508,22 @@ mod tests {
             json["nullable"] = nullable.into();
         }
         if let Some(metadata) = metadata {
-            json["metadata"] = serde_json::from_str(metadata).unwrap();
+            json["metadata"] = from_str(metadata).unwrap();
         }
         let expected = StructField {
-            metadata: serde_json::from_str(metadata.unwrap_or("{}")).unwrap(),
+            metadata: from_str(metadata.unwrap_or("{}")).unwrap(),
             ..StructField::new("value", DataType::LONG, nullable.unwrap_or(true))
         };
 
-        let field: StructField = serde_json::from_value(json).unwrap();
+        let field: StructField = from_value(json).unwrap();
         assert_eq!(field, expected);
-        let serialized = serde_json::to_value(&field).unwrap();
+        let serialized = to_value(&field).unwrap();
         assert_eq!(
             serialized["metadata"],
-            serde_json::to_value(&expected.metadata).unwrap()
+            to_value(&expected.metadata).unwrap()
         );
         assert_eq!(serialized["nullable"], expected.nullable);
-        assert_eq!(
-            serde_json::from_value::<StructField>(serialized).unwrap(),
-            expected
-        );
+        assert_eq!(from_value::<StructField>(serialized).unwrap(), expected);
     }
 
     /// Struct fields use the same omission defaults inside structs, array elements, and maps.
@@ -3561,7 +3555,7 @@ mod tests {
             )])
             .unwrap(),
         );
-        let mut json = serde_json::to_value(&expected).unwrap();
+        let mut json = to_value(&expected).unwrap();
         let field = json
             .pointer_mut(field_path)
             .unwrap()
@@ -3571,7 +3565,7 @@ mod tests {
         if nullable.is_none() {
             field.remove("nullable");
         }
-        assert_eq!(serde_json::from_value::<DataType>(json).unwrap(), expected);
+        assert_eq!(from_value::<DataType>(json).unwrap(), expected);
     }
 
     /// Defaults apply only to omitted keys; nulls and invalid types must remain errors.
@@ -3606,10 +3600,7 @@ mod tests {
     ) {
         // Raw JSON preserves duplicate keys so the deserializer can reject them.
         let json = format!(r#"{{"name":"value","type":"long",{fields}}}"#);
-        assert_result_error_with_message(
-            serde_json::from_str::<StructField>(&json),
-            expected_error,
-        );
+        assert_result_error_with_message(from_str::<StructField>(&json), expected_error);
     }
 
     #[test]
@@ -3622,7 +3613,7 @@ mod tests {
             "metadata": {}
         }
         "#;
-        let field: StructField = serde_json::from_str(data).unwrap();
+        let field: StructField = from_str(data).unwrap();
         assert!(matches!(field.data_type, DataType::INTEGER));
 
         let data = r#"
@@ -3637,7 +3628,7 @@ mod tests {
             "metadata": {}
         }
         "#;
-        let field: StructField = serde_json::from_str(data).unwrap();
+        let field: StructField = from_str(data).unwrap();
         assert!(matches!(field.data_type, DataType::Array(_)));
 
         let data = r#"
@@ -3662,7 +3653,7 @@ mod tests {
             "metadata": {}
         }
         "#;
-        let field: StructField = serde_json::from_str(data).unwrap();
+        let field: StructField = from_str(data).unwrap();
         assert!(matches!(field.data_type, DataType::Array(_)));
         match field.data_type {
             DataType::Array(array) => assert!(matches!(array.element_type, DataType::Struct(_))),
@@ -3682,7 +3673,7 @@ mod tests {
             "metadata": {}
         }
         "#;
-        let field: StructField = serde_json::from_str(data).unwrap();
+        let field: StructField = from_str(data).unwrap();
         assert!(matches!(field.data_type, DataType::Map(_)));
     }
 
@@ -3696,10 +3687,10 @@ mod tests {
             "metadata": {}
         }
         "#;
-        let field: StructField = serde_json::from_str(data).unwrap();
+        let field: StructField = from_str(data).unwrap();
         assert_eq!(field.data_type, DataType::decimal(10, 2).unwrap());
 
-        let json_str = serde_json::to_string(&field).unwrap();
+        let json_str = to_string(&field).unwrap();
         assert_eq!(
             json_str,
             r#"{"name":"a","type":"decimal(10,2)","nullable":false,"metadata":{}}"#
@@ -3716,10 +3707,10 @@ mod tests {
             "metadata": {}
         }
         "#;
-        let field: StructField = serde_json::from_str(data).unwrap();
+        let field: StructField = from_str(data).unwrap();
         assert_eq!(field.data_type, DataType::unshredded_variant());
 
-        let json_str = serde_json::to_string(&field).unwrap();
+        let json_str = to_string(&field).unwrap();
         assert_eq!(
             json_str,
             r#"{"name":"v","type":"variant","nullable":false,"metadata":{}}"#
@@ -3736,10 +3727,10 @@ mod tests {
             "metadata": {}
         }
         "#;
-        let field: StructField = serde_json::from_str(data).unwrap();
+        let field: StructField = from_str(data).unwrap();
         assert_eq!(field.data_type, DataType::VOID);
 
-        let json_str = serde_json::to_string(&field).unwrap();
+        let json_str = to_string(&field).unwrap();
         assert_eq!(
             json_str,
             r#"{"name":"v","type":"void","nullable":true,"metadata":{}}"#
@@ -3756,11 +3747,11 @@ mod tests {
             "metadata": {}
         }
         "#;
-        let field: StructField = serde_json::from_str(data).unwrap();
+        let field: StructField = from_str(data).unwrap();
         assert_eq!(field.data_type, DataType::VOID);
         assert!(!field.nullable);
 
-        let json_str = serde_json::to_string(&field).unwrap();
+        let json_str = to_string(&field).unwrap();
         assert_eq!(
             json_str,
             r#"{"name":"v","type":"void","nullable":false,"metadata":{}}"#
@@ -3816,7 +3807,7 @@ mod tests {
                 "metadata": {{}}
             }}"#
         );
-        let result: KernelResult<StructField, _> = serde_json::from_str(&data);
+        let result: KernelResult<StructField, _> = from_str(&data);
         assert!(result.is_err());
         let err = result.unwrap_err();
         let expected_msg = format!("Unsupported Delta table type: '{unsupported_type}'");
@@ -3875,7 +3866,7 @@ mod tests {
                 "metadata": {{}}
             }}"#
         );
-        let field: StructField = serde_json::from_str(&data).unwrap();
+        let field: StructField = from_str(&data).unwrap();
         assert_eq!(field.data_type, expected_type);
     }
 
@@ -3892,7 +3883,7 @@ mod tests {
                 "metadata": {{}}
             }}"#
         );
-        let field: StructField = serde_json::from_str(&data).unwrap();
+        let field: StructField = from_str(&data).unwrap();
         assert_eq!(
             field.data_type,
             DataType::decimal(precision, scale).unwrap()
@@ -3913,7 +3904,7 @@ mod tests {
                 "metadata": {{}}
             }}"#
         );
-        let result: KernelResult<StructField, _> = serde_json::from_str(&data);
+        let result: KernelResult<StructField, _> = from_str(&data);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(
@@ -3965,7 +3956,7 @@ mod tests {
     #[case("\"interval minute to second\"", DataType::INTERVAL_MINUTE_SECOND)]
     #[case("\"variant\"", DataType::unshredded_variant())]
     fn test_data_type_deserialization(#[case] type_json: &str, #[case] expected: DataType) {
-        let data_type: DataType = serde_json::from_str(type_json).unwrap();
+        let data_type: DataType = from_str(type_json).unwrap();
         assert_eq!(data_type, expected);
     }
 
@@ -4024,12 +4015,9 @@ mod tests {
     )]
     fn test_interval_type_name_round_trips(#[case] ptype: PrimitiveType, #[case] name: &str) {
         assert_eq!(ptype.to_string(), name);
+        assert_eq!(to_string(&ptype).unwrap(), format!("\"{name}\""));
         assert_eq!(
-            serde_json::to_string(&ptype).unwrap(),
-            format!("\"{name}\"")
-        );
-        assert_eq!(
-            serde_json::from_str::<PrimitiveType>(&format!("\"{name}\"")).unwrap(),
+            from_str::<PrimitiveType>(&format!("\"{name}\"")).unwrap(),
             ptype
         );
     }
@@ -4049,11 +4037,11 @@ mod tests {
         ])
         .unwrap();
 
-        let json = serde_json::to_string(&schema).unwrap();
+        let json = to_string(&schema).unwrap();
         assert!(json.contains(r#""type":"interval year""#));
         assert!(json.contains(r#""elementType":"interval month""#));
         assert!(json.contains(r#""valueType":"interval year to month""#));
-        assert_eq!(serde_json::from_str::<StructType>(&json).unwrap(), schema);
+        assert_eq!(from_str::<StructType>(&json).unwrap(), schema);
     }
 
     #[test]
@@ -4068,11 +4056,11 @@ mod tests {
         ])
         .unwrap();
 
-        let json = serde_json::to_string(&schema).unwrap();
+        let json = to_string(&schema).unwrap();
         assert!(json.contains(r#""type":"interval day""#));
         assert!(json.contains(r#""elementType":"interval hour""#));
         assert!(json.contains(r#""valueType":"interval minute to second""#));
-        assert_eq!(serde_json::from_str::<StructType>(&json).unwrap(), schema);
+        assert_eq!(from_str::<StructType>(&json).unwrap(), schema);
     }
 
     #[test]
@@ -4173,7 +4161,7 @@ mod tests {
         // tolerates them: the field keeps its logical name and the CM keys are dropped from the
         // physical metadata, leaving a schema indistinguishable from a table that never had them.
         let data = example_schema_metadata();
-        let field: StructField = serde_json::from_str(data).unwrap();
+        let field: StructField = from_str(data).unwrap();
         let schema = schema! { (field.clone()) };
         MakePhysical::validate_read_column_mapping(ColumnMappingMode::None, &schema).unwrap();
         assert!(
@@ -4327,7 +4315,7 @@ mod tests {
             .for_each(|mode| {
                 let data = example_schema_metadata();
 
-                let field: StructField = serde_json::from_str(data).unwrap();
+                let field: StructField = from_str(data).unwrap();
 
                 let col_id = field
                     .get_config_value(&ColumnMetadataKey::ColumnMappingId)
@@ -4448,12 +4436,12 @@ mod tests {
 
     #[test]
     fn test_read_schemas() {
-        let file = std::fs::File::open("./tests/serde/schema.json").unwrap();
-        let schema: KernelResult<Schema, _> = serde_json::from_reader(file);
+        let file = File::open("./tests/serde/schema.json").unwrap();
+        let schema: KernelResult<Schema, _> = from_reader(file);
         assert!(schema.is_ok());
 
-        let file = std::fs::File::open("./tests/serde/checkpoint_schema.json").unwrap();
-        let schema: KernelResult<Schema, _> = serde_json::from_reader(file);
+        let file = File::open("./tests/serde/checkpoint_schema.json").unwrap();
+        let schema: KernelResult<Schema, _> = from_reader(file);
         assert!(schema.is_ok())
     }
 
@@ -4467,7 +4455,7 @@ mod tests {
             "metadata": {}
         }
         "#;
-        assert!(serde_json::from_str::<StructField>(data).is_err());
+        assert!(from_str::<StructField>(data).is_err());
 
         let data = r#"
         {
@@ -4477,7 +4465,7 @@ mod tests {
             "metadata": {}
         }
         "#;
-        assert!(serde_json::from_str::<StructField>(data).is_err());
+        assert!(from_str::<StructField>(data).is_err());
     }
 
     #[test]
@@ -4763,7 +4751,7 @@ mod tests {
 
     #[test]
     fn test_empty_struct_type_iterator() {
-        let struct_type = StructType::new_unchecked(std::iter::empty::<StructField>());
+        let struct_type = StructType::new_unchecked(empty::<StructField>());
 
         // Test all iterator methods with empty struct
         assert_eq!(struct_type.fields().count(), 0);
@@ -5002,7 +4990,7 @@ mod tests {
 
     #[test]
     fn test_fused_double_ended_iterator_empty() {
-        let struct_type = StructType::new_unchecked(std::iter::empty::<StructField>());
+        let struct_type = StructType::new_unchecked(empty::<StructField>());
 
         // Test both forward and backward iteration on empty iterator
         let mut iter = struct_type.fields();
@@ -5307,8 +5295,8 @@ mod tests {
         let field = StructField::create_metadata_column("test_row_id", MetadataColumnSpec::RowId);
 
         // Test that serialization works
-        let json = serde_json::to_string(&field)?;
-        let deserialized: StructField = serde_json::from_str(&json)?;
+        let json = to_string(&field)?;
+        let deserialized: StructField = from_str(&json)?;
 
         assert_eq!(deserialized.name(), field.name());
         assert_eq!(deserialized.data_type(), field.data_type());
@@ -5360,7 +5348,7 @@ mod tests {
                 "delta.columnMapping.physicalName": "physical_name_col123"
             }
         }"#;
-        let field: StructField = serde_json::from_str(field_json).unwrap();
+        let field: StructField = from_str(field_json).unwrap();
 
         // With ColumnMappingMode::None, should return logical name even though physical name exists
         assert_eq!(field.physical_name(ColumnMappingMode::None), "logical_name");
@@ -5377,7 +5365,7 @@ mod tests {
                 "delta.columnMapping.physicalName": "physical_name_col123"
             }
         }"#;
-        let field: StructField = serde_json::from_str(field_json).unwrap();
+        let field: StructField = from_str(field_json).unwrap();
 
         // With ColumnMappingMode::Id, should return physical name
         assert_eq!(
@@ -5396,7 +5384,7 @@ mod tests {
                 "delta.columnMapping.physicalName": "physical_name_col456"
             }
         }"#;
-        let field: StructField = serde_json::from_str(field_json).unwrap();
+        let field: StructField = from_str(field_json).unwrap();
 
         // With ColumnMappingMode::Name, should return physical name
         assert_eq!(
@@ -5413,7 +5401,7 @@ mod tests {
             "nullable": true,
             "metadata": {}
         }"#;
-        let field: StructField = serde_json::from_str(field_json).unwrap();
+        let field: StructField = from_str(field_json).unwrap();
 
         // With ColumnMappingMode::Id but no physical name, should fallback to logical name
         assert_eq!(field.physical_name(ColumnMappingMode::Id), "logical_name");
@@ -5427,7 +5415,7 @@ mod tests {
             "nullable": true,
             "metadata": {}
         }"#;
-        let field: StructField = serde_json::from_str(field_json).unwrap();
+        let field: StructField = from_str(field_json).unwrap();
 
         // With ColumnMappingMode::Name but no physical name, should fallback to logical name
         assert_eq!(field.physical_name(ColumnMappingMode::Name), "logical_name");

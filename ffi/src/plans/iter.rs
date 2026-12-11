@@ -35,13 +35,15 @@
 //! The engine is responsible for ensuring that all `state`, `next`, and `free` pointers
 //! are safe to send between threads.
 
+use std::vec::IntoIter;
+
 use bytes::Bytes;
 use delta_kernel::arrow::array::ffi::{self as arrow_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use delta_kernel::arrow::array::{
     self as arrow_array, Array, BinaryArray, Int64Array, StringArray, StructArray, UInt64Array,
 };
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Fields};
-use delta_kernel::{EngineData, KernelError, KernelResult};
+use delta_kernel::{EngineData, FileMeta as KernelFileMeta, KernelError, KernelResult};
 use derive_more::Constructor;
 use url::Url;
 
@@ -253,7 +255,7 @@ pub(crate) struct FfiFileMetaIter {
     next: CIterNextFn<FFI_ArrowArray>,
     cleanup: IterCleanup,
     // Decoded rows from the most recent engine batch
-    buffer: std::vec::IntoIter<delta_kernel::FileMeta>,
+    buffer: IntoIter<KernelFileMeta>,
     terminated: bool,
 }
 
@@ -280,9 +282,7 @@ impl FfiFileMetaIter {
     }
 
     /// Decodes a single engine batch into a `Vec<FileMeta>`.
-    fn arrow_array_to_file_metas(
-        array: FFI_ArrowArray,
-    ) -> KernelResult<Vec<delta_kernel::FileMeta>> {
+    fn arrow_array_to_file_metas(array: FFI_ArrowArray) -> KernelResult<Vec<KernelFileMeta>> {
         let schema = Self::arrow_schema()?;
         let array_data = unsafe { arrow_ffi::from_ffi(array, &schema) }?;
         let array = arrow_array::make_array(array_data);
@@ -336,7 +336,7 @@ impl FfiFileMetaIter {
 
         (0..struct_array.len())
             .map(|i| {
-                Ok(delta_kernel::FileMeta {
+                Ok(KernelFileMeta {
                     location: Url::parse(location_col.value(i))?,
                     last_modified: last_modified_col.value(i),
                     size: size_col.value(i),
@@ -347,7 +347,7 @@ impl FfiFileMetaIter {
 }
 
 impl Iterator for FfiFileMetaIter {
-    type Item = KernelResult<delta_kernel::FileMeta>;
+    type Item = KernelResult<KernelFileMeta>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {

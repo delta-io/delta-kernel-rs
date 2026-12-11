@@ -204,7 +204,8 @@ mod execution_tests;
 mod tests {
     use ::test_utils::record_batch_to_bytes;
     use delta_kernel_derive::{ToSchema, TryFromStructData};
-    use serde_json::json;
+    use futures::executor::block_on;
+    use serde_json::{Value, from_str, from_value, json};
     use url::Url;
 
     use super::execution_tests::{declarative_metadata, metadata_row_count};
@@ -426,7 +427,7 @@ mod tests {
         let mut writer = ArrowWriter::try_new(&mut buf, schema, None)?;
         writer.write(&batch)?;
         writer.close()?;
-        futures::executor::block_on(store.put(&Path::from(path), buf.into()))?;
+        block_on(store.put(&Path::from(path), buf.into()))?;
         Ok(())
     }
 
@@ -722,7 +723,7 @@ mod tests {
             .iter()
             .map(|add| json!({"add": add}).to_string())
             .collect::<Vec<_>>();
-        futures::executor::block_on(async {
+        block_on(async {
             store
                 .put(
                     &Path::from("_delta_log/00000000000000000000.json"),
@@ -775,7 +776,7 @@ mod tests {
             .with_table_root("memory:///")
             .with_version(1)
             .try_build()?;
-        let all_files = serde_json::from_value(json!(adds)).map_err(KernelError::from)?;
+        let all_files = from_value(json!(adds)).map_err(KernelError::from)?;
         let crc = (base == "crc").then(|| {
             Arc::new(Crc {
                 version: 0,
@@ -852,7 +853,7 @@ mod tests {
         #[case] native_type: DataType,
         #[case] expected: &str,
         #[case] expected_native: &str,
-        #[case] source_json: Option<serde_json::Value>,
+        #[case] source_json: Option<Value>,
         #[case] native_is_null: bool,
         #[case] output_stats: StatsOptions,
     ) -> Result<()> {
@@ -871,7 +872,7 @@ mod tests {
                 )?),
             },
         };
-        let stats = |value: serde_json::Value| {
+        let stats = |value: Value| {
             serde_json::json!({
                 "numRecords": 1,
                 "minValues": {"x": value},
@@ -888,7 +889,7 @@ mod tests {
             "stats_parsed": (!native_is_null).then(|| stats(1.into())),
         }});
         let batch = parse_json_impl(&StringArray::from(vec![add.to_string()]), file_schema)?;
-        futures::executor::block_on(store.put(
+        block_on(store.put(
             &Path::from("_delta_log/00000000000000000000.checkpoint.parquet"),
             record_batch_to_bytes(&batch).into(),
         ))
@@ -904,12 +905,11 @@ mod tests {
         let expected_native = StructArray::from(parse_json_impl(&native, stats_schema)?);
         for batch in batches {
             let json = batch.column_by_name(STATS).unwrap().as_string::<i32>();
-            if source_json.as_ref().is_some_and(serde_json::Value::is_null) {
+            if source_json.as_ref().is_some_and(Value::is_null) {
                 assert!(json.is_null(0));
             } else {
                 assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(json.value(0))
-                        .map_err(KernelError::from)?,
+                    from_str::<Value>(json.value(0)).map_err(KernelError::from)?,
                     source_json
                         .clone()
                         .unwrap_or_else(|| stats(expected.into())),
@@ -985,7 +985,7 @@ mod tests {
         let json = StringArray::from(vec![add.to_string()]);
         let batch = parse_json_impl(&json, file_schema)?;
         let store = Arc::new(InMemory::new());
-        futures::executor::block_on(store.put(
+        block_on(store.put(
             &Path::from("_delta_log/00000000000000000000.checkpoint.parquet"),
             record_batch_to_bytes(&batch).into(),
         ))

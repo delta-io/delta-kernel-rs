@@ -2,6 +2,7 @@
 //!
 //! run with `cargo test -p mem-test dhat_large_table_log -- --ignored --nocapture`
 
+use std::error;
 use std::fs::{File, create_dir_all};
 use std::io::Write;
 use std::path::Path;
@@ -10,19 +11,20 @@ use std::sync::Arc;
 use delta_kernel::Snapshot;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel_default_engine::DefaultEngineBuilder;
+use dhat::{Alloc, HeapStats, Profiler};
 use serde_json::json;
 use tempfile::tempdir;
 use tracing::info;
 use url::Url;
 
 #[global_allocator]
-static ALLOC: dhat::Alloc = dhat::Alloc;
+static ALLOC: Alloc = Alloc;
 
 const NUM_COMMITS: u64 = 1_000; // number of commit files to generate
 const TOTAL_ACTIONS: u64 = 1_000_000; // total add/remove actions across all commits
 
 /// Generate a delta log with NUM_COMMITS commit files and TOTAL_ACTIONS add/remove action pairs
-fn generate_delta_log(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn generate_delta_log(path: &Path) -> Result<(), Box<dyn error::Error>> {
     let delta_log_path = path.join("_delta_log");
     create_dir_all(&delta_log_path)?;
 
@@ -97,7 +99,7 @@ fn generate_delta_log(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 #[ignore = "mem-test - run manually"]
 #[test]
-fn test_dhat_large_table_log() -> Result<(), Box<dyn std::error::Error>> {
+fn test_dhat_large_table_log() -> Result<(), Box<dyn error::Error>> {
     let dir = tempdir()?;
     let table_path = dir.path();
 
@@ -107,7 +109,7 @@ fn test_dhat_large_table_log() -> Result<(), Box<dyn std::error::Error>> {
     );
     generate_delta_log(table_path)?;
 
-    let _profiler = dhat::Profiler::builder().testing().build();
+    let _profiler = Profiler::builder().testing().build();
     let store = Arc::new(LocalFileSystem::new());
     let url = Url::from_directory_path(table_path).unwrap();
     let engine = DefaultEngineBuilder::new(store).build();
@@ -116,7 +118,7 @@ fn test_dhat_large_table_log() -> Result<(), Box<dyn std::error::Error>> {
         .build(&engine)
         .expect("Failed to get latest snapshot");
 
-    let stats = dhat::HeapStats::get();
+    let stats = HeapStats::get();
     println!("Heap stats after PM replay:\n{stats:?}");
 
     let scan = snapshot
@@ -130,7 +132,7 @@ fn test_dhat_large_table_log() -> Result<(), Box<dyn std::error::Error>> {
         let _scan_metadata = res.expect("Failed to read scan metadata");
     }
 
-    let stats = dhat::HeapStats::get();
+    let stats = HeapStats::get();
     println!("Heap stats after Scan replay:\n{stats:?}");
 
     Ok(())

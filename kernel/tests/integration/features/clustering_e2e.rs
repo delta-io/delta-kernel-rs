@@ -5,6 +5,7 @@
 //! are preserved throughout.
 
 use std::collections::HashMap;
+use std::error;
 use std::sync::Arc;
 
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
@@ -16,6 +17,7 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::transaction::CommitResult;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::try_parse_uri;
 use rstest::rstest;
 use test_utils::{
     IntoArray, generate_batch, read_add_infos, read_scan, test_table_setup_mt, write_batch_to_table,
@@ -31,7 +33,7 @@ use test_utils::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_clustered_table_write_and_checkpoint(
     #[case] use_fresh_snapshot: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let schema = schema_ref! {
         nullable "id": INTEGER,
@@ -50,7 +52,7 @@ async fn test_clustered_table_write_and_checkpoint(
 
     let snapshot = if use_fresh_snapshot {
         // Open a fresh snapshot (as if a different process is writing)
-        let table_url = delta_kernel::try_parse_uri(&table_path)?;
+        let table_url = try_parse_uri(&table_path)?;
         Snapshot::builder_for(table_url).build(engine.as_ref())?
     } else {
         match create_result {
@@ -111,7 +113,7 @@ async fn test_clustered_table_write_and_checkpoint(
     snapshot.checkpoint(engine.as_ref(), None)?;
 
     // Load fresh snapshot from checkpoint and verify everything survived
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let fresh = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     assert_eq!(fresh.version(), 2);
     let scan = fresh.clone().scan_builder().build()?;

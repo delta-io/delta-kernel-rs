@@ -2,6 +2,7 @@
 //! partitioned appends, and schema-mismatch rejection).
 
 use std::collections::HashMap;
+use std::error;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{Int32Array, StringArray, new_null_array};
@@ -19,15 +20,19 @@ use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{UpdateTableOperation, WriteState};
-use delta_kernel::{KernelError, KernelResult, Snapshot};
+use delta_kernel::{KernelError, KernelResult, Result, Snapshot};
+use futures::executor::block_on;
+use futures::future::join_all;
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::{Deserializer, json};
+use serde_json::{Deserializer, Value, json};
 use test_utils::{
     AddFilePartitionKeyModify, assert_result_error_with_message, into_record_batch,
     load_and_begin_transaction_with, modify_add_file_partition_keys, set_json_value,
-    setup_test_tables, test_read,
+    setup_test_tables, test_read, test_table_setup_mt,
 };
+use tokio::task::spawn;
+use tracing_subscriber::fmt::try_init;
 
 use crate::common::write_utils::{
     ZERO_UUID, check_action_timestamps, get_and_check_all_parquet_sizes, get_simple_int_schema,
@@ -35,9 +40,9 @@ use crate::common::write_utils::{
 };
 
 #[tokio::test]
-async fn test_append() -> KernelResult<(), Box<dyn std::error::Error>> {
+async fn test_append() -> KernelResult<(), Box<dyn error::Error>> {
     // setup tracing
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
     // create a simple table: one int column named 'number'
     let schema = get_simple_int_schema();
 
@@ -56,7 +61,7 @@ async fn test_append() -> KernelResult<(), Box<dyn std::error::Error>> {
             .await?;
 
         let mut parsed_commits: Vec<_> = Deserializer::from_slice(&commit1.bytes().await?)
-            .into_iter::<serde_json::Value>()
+            .into_iter::<Value>()
             .try_collect()?;
 
         let size =
@@ -125,9 +130,9 @@ async fn test_append() -> KernelResult<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn test_no_add_actions() -> delta_kernel::Result<()> {
+async fn test_no_add_actions() -> Result<()> {
     // setup tracing
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
     // create a simple table: one int column named 'number'
     let schema = get_simple_int_schema();
 
@@ -155,7 +160,7 @@ async fn test_no_add_actions() -> delta_kernel::Result<()> {
 
         let parsed_actions: Vec<_> =
             Deserializer::from_slice(&commit1.bytes().await.map_err(KernelError::from)?)
-                .into_iter::<serde_json::Value>()
+                .into_iter::<Value>()
                 .try_collect()
                 .map_err(KernelError::from)?;
 
@@ -167,9 +172,9 @@ async fn test_no_add_actions() -> delta_kernel::Result<()> {
 }
 
 #[tokio::test]
-async fn test_append_twice() -> delta_kernel::Result<()> {
+async fn test_append_twice() -> Result<()> {
     // setup tracing
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
     // create a simple table: one int column named 'number'
     let schema = get_simple_int_schema();
 
@@ -210,9 +215,9 @@ async fn test_append_twice() -> delta_kernel::Result<()> {
 #[tokio::test]
 async fn test_append_partitioned(
     #[case] transport_write_state: bool,
-) -> KernelResult<(), Box<dyn std::error::Error>> {
+) -> KernelResult<(), Box<dyn error::Error>> {
     // setup tracing
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     let partition_col = "partition";
 
@@ -270,14 +275,14 @@ async fn test_append_partitioned(
                     .build()
                     .unwrap();
                 let engine = engine.clone();
-                tokio::task::spawn(async move {
+                spawn(async move {
                     engine
                         .write_parquet(data.as_ref().unwrap(), &write_context)
                         .await
                 })
             });
 
-        let add_files_metadata = futures::future::join_all(tasks).await.into_iter().flatten();
+        let add_files_metadata = join_all(tasks).await.into_iter().flatten();
         for meta in add_files_metadata {
             txn.add_files(meta?);
         }
@@ -292,7 +297,7 @@ async fn test_append_partitioned(
             .await?;
 
         let mut parsed_commits: Vec<_> = Deserializer::from_slice(&commit1.bytes().await?)
-            .into_iter::<serde_json::Value>()
+            .into_iter::<Value>()
             .try_collect()?;
 
         let size =
@@ -368,9 +373,9 @@ async fn test_append_partitioned(
 }
 
 #[tokio::test]
-async fn test_append_invalid_schema() -> delta_kernel::Result<()> {
+async fn test_append_invalid_schema() -> Result<()> {
     // setup tracing
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
     // create a simple table: one int column named 'number'
     let table_schema = schema_ref! { nullable "number": INTEGER };
     // incompatible data schema: one string column named 'string'
@@ -404,14 +409,14 @@ async fn test_append_invalid_schema() -> delta_kernel::Result<()> {
             // arc clones
             let engine = engine.clone();
             let write_context = write_context.clone();
-            tokio::task::spawn(async move {
+            spawn(async move {
                 engine
                     .write_parquet(data.as_ref().unwrap(), write_context.as_ref())
                     .await
             })
         });
 
-        let mut add_files_metadata = futures::future::join_all(tasks).await.into_iter().flatten();
+        let mut add_files_metadata = join_all(tasks).await.into_iter().flatten();
         assert!(add_files_metadata.all(|res| match res {
             Err(KernelError::Arrow(ArrowError::InvalidArgumentError(_))) => true,
             Err(KernelError::Backtraced { source, .. })
@@ -427,8 +432,8 @@ async fn test_append_invalid_schema() -> delta_kernel::Result<()> {
 }
 
 #[tokio::test]
-async fn commit_rejects_add_missing_required_field() -> delta_kernel::Result<()> {
-    let _ = tracing_subscriber::fmt::try_init();
+async fn commit_rejects_add_missing_required_field() -> Result<()> {
+    let _ = try_init();
     let schema = get_simple_int_schema();
 
     for field in ["path", "partitionValues", "size", "modificationTime"] {
@@ -531,15 +536,15 @@ async fn commit_rejects_add_missing_required_field() -> delta_kernel::Result<()>
 async fn commit_rejects_add_with_invalid_partition_keys(
     #[case] column_mapping_mode: Option<&str>,
     #[case] modifications: &[AddFilePartitionKeyModify<'_>],
-) -> delta_kernel::Result<()> {
-    let _ = tracing_subscriber::fmt::try_init();
+) -> Result<()> {
+    let _ = try_init();
 
     let table_schema = schema_ref! {
         nullable "d": INTEGER,
         nullable "p1": STRING,
         nullable "p2": INTEGER,
     };
-    let (_tmp_dir, table_path, engine) = test_utils::test_table_setup_mt()?;
+    let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let mut builder = create_table(&table_path, table_schema, "test/1.0", true)
         .with_data_layout(DataLayout::partitioned(["p1", "p2"]));
     if let Some(mode) = column_mapping_mode {
@@ -565,7 +570,7 @@ async fn commit_rejects_add_with_invalid_partition_keys(
             data_schema.clone(),
             vec![Arc::new(Int32Array::from(vec![1]))],
         )?;
-        futures::executor::block_on(engine.write_parquet(&ArrowEngineData::new(data), &wc))
+        block_on(engine.write_parquet(&ArrowEngineData::new(data), &wc))
     };
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;

@@ -1,6 +1,7 @@
 //! Various utility functions/macros used throughout the kernel
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::fs;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -87,7 +88,7 @@ pub(crate) fn try_parse_uri(uri: impl AsRef<str>) -> KernelResult<Url> {
                     "{path:?} is not a directory"
                 )));
             }
-            let path = std::fs::canonicalize(path).map_err(|err| {
+            let path = fs::canonicalize(path).map_err(|err| {
                 let msg = format!("Invalid table location: {uri} Error: {err:?}");
                 KernelError::InvalidTableLocation(msg)
             })?;

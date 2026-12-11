@@ -7,6 +7,7 @@
 //! let engine: Arc<dyn Engine> = Arc::new(MeteredDeltaEngine::new(inner));
 //! ```
 
+use std::fmt;
 use std::sync::Arc;
 
 use crate::metrics::{MeteredJsonHandler, MeteredParquetHandler, MeteredStorageHandler};
@@ -60,8 +61,8 @@ impl MeteredDeltaEngine {
     }
 }
 
-impl std::fmt::Debug for MeteredDeltaEngine {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for MeteredDeltaEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MeteredDeltaEngine").finish_non_exhaustive()
     }
 }
@@ -86,6 +87,7 @@ impl Engine for MeteredDeltaEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::sync::Arc;
 
     use bytes::Bytes;
@@ -117,7 +119,7 @@ mod tests {
             &self,
             _files: Vec<FileSlice>,
         ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
-            Ok(Box::new(std::iter::empty()))
+            Ok(Box::new(iter::empty()))
         }
         fn copy_atomic(&self, _src: &Url, _dest: &Url) -> KernelResult<()> {
             Ok(())

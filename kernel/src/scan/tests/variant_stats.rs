@@ -1,4 +1,7 @@
+use std::iter;
+
 use ::test_utils::add_commit;
+use serde_json::{Value, from_str, to_string};
 
 use super::*;
 use crate::actions::{TIGHT_BOUNDS, get_commit_schema};
@@ -83,7 +86,7 @@ async fn setup_variant_stats_table() -> (DelegatingEngine, String) {
             inner: sync.evaluation_handler(),
         },
     ));
-    let commit = |actions: &[serde_json::Value]| {
+    let commit = |actions: &[Value]| {
         actions
             .iter()
             .map(ToString::to_string)
@@ -104,13 +107,13 @@ async fn setup_variant_stats_table() -> (DelegatingEngine, String) {
     let metadata = serde_json::json!({"metaData": {
         "id": "variant-stats",
         "format": {"provider": "parquet", "options": {}},
-        "schemaString": serde_json::to_string(&table_schema).unwrap(),
+        "schemaString": to_string(&table_schema).unwrap(),
         "partitionColumns": [],
         "configuration": {},
         "createdTime": 1,
     }});
     // Each bound of `v` is the variant int8 equal to the `id` bound, rendered by `variant`.
-    let stats = |min: u8, max: u8, variant: fn(u8) -> serde_json::Value| {
+    let stats = |min: u8, max: u8, variant: fn(u8) -> Value| {
         serde_json::json!({
             "numRecords": 3,
             "nullCount": {"id": 0, "v": 0},
@@ -120,7 +123,7 @@ async fn setup_variant_stats_table() -> (DelegatingEngine, String) {
         })
     };
     let connector_variant = |n: u8| serde_json::json!(n);
-    let add = |path: &str, stats_field: &str, stats: serde_json::Value| {
+    let add = |path: &str, stats_field: &str, stats: Value| {
         serde_json::json!({"add": {
             "path": path,
             "partitionValues": {},
@@ -201,7 +204,7 @@ async fn setup_variant_stats_table() -> (DelegatingEngine, String) {
                 .unwrap()
                 .join("_delta_log/00000000000000000001.checkpoint.parquet")
                 .unwrap(),
-            Box::new(std::iter::once(Ok(checkpoint))),
+            Box::new(iter::once(Ok(checkpoint))),
         )
         .unwrap();
     add_commit(
@@ -336,7 +339,7 @@ impl ArrowOpaqueExpressionOp for DecodeVariantStatsOp {
             .as_string::<i32>()
             .iter()
             .map(|stats| {
-                let mut stats: serde_json::Value = serde_json::from_str(stats?).unwrap();
+                let mut stats: Value = from_str(stats?).unwrap();
                 for bound in [MIN_VALUES, MAX_VALUES] {
                     if let Some(n) = stats[bound]["v"].as_u64() {
                         stats[bound]["v"] = physical_variant_int8_json(n.try_into().unwrap());
@@ -359,6 +362,6 @@ impl ArrowOpaqueExpressionOp for DecodeVariantStatsOp {
 
 /// The physical `{metadata, value}` struct of the variant int8 `n` with an empty dictionary. Each
 /// binary is a hex string, which is how the default engine's JSON reader reads BINARY.
-fn physical_variant_int8_json(n: u8) -> serde_json::Value {
+fn physical_variant_int8_json(n: u8) -> Value {
     serde_json::json!({"metadata": "010000", "value": format!("0c{n:02x}")})
 }

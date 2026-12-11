@@ -10,6 +10,7 @@ use delta_kernel::{
 use futures::future::ready;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use itertools::Itertools;
+use reqwest::get;
 use url::Url;
 
 use crate::UrlExt;
@@ -144,7 +145,7 @@ async fn read_files_impl(
             };
             if url.is_presigned() {
                 // have to annotate type here or rustc can't figure it out
-                Ok::<bytes::Bytes, KernelError>(reqwest::get(url).await?.bytes().await?)
+                Ok::<Bytes, KernelError>(get(url).await?.bytes().await?)
             } else if let Some(rng) = range {
                 Ok(store.get_range(&path, rng).await?)
             } else {
@@ -331,18 +332,21 @@ mod tests {
     use delta_kernel::{Engine as _, Snapshot};
     use delta_kernel_default_engine_test_utils::current_time_duration;
     use itertools::Itertools;
-    use test_utils::{create_table_and_load_snapshot, delta_path_for_version};
+    use tempfile::{TempDir, tempdir};
+    use test_utils::{
+        TestCancellationToken, create_table_and_load_snapshot, delta_path_for_version,
+    };
 
     use super::*;
     use crate::DefaultEngineBuilder;
     use crate::executor::tokio::TokioBackgroundExecutor;
 
     fn setup_test() -> (
-        tempfile::TempDir,
+        TempDir,
         Arc<LocalFileSystem>,
         ObjectStoreStorageHandler<TokioBackgroundExecutor>,
     ) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempdir().unwrap();
         let store = Arc::new(LocalFileSystem::new());
         let executor = Arc::new(TokioBackgroundExecutor::new());
         let handler = ObjectStoreStorageHandler::new(store.clone(), executor);
@@ -371,7 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempdir().unwrap();
         let tmp_store = LocalFileSystem::new_with_prefix(tmp.path()).unwrap();
 
         let data = Bytes::from("kernel-data");
@@ -465,7 +469,7 @@ mod tests {
     }
     #[tokio::test]
     async fn test_default_engine_listing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempdir().unwrap();
         let tmp_store = LocalFileSystem::new_with_prefix(tmp.path()).unwrap();
         let data = Bytes::from("kernel-data");
 
@@ -880,7 +884,7 @@ mod tests {
     fn precancelled_token_short_circuits_list_and_read() {
         let (tempdir, _store, handler) = setup_test();
         let url = Url::from_directory_path(tempdir.path()).unwrap();
-        let token: CancellationTokenRef = Arc::new(test_utils::TestCancellationToken::cancelled());
+        let token: CancellationTokenRef = Arc::new(TestCancellationToken::cancelled());
 
         let listed = handler.list_from_with_cancellation(&url, None, Some(token.clone()));
         assert!(matches!(listed, Err(KernelError::Cancelled)));

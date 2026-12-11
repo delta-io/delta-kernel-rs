@@ -1511,8 +1511,10 @@ mod test {
 
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
+    use std::{error, iter, ptr};
 
     use rstest::rstest;
+    use serde_json::from_str;
 
     use super::{InCommitTimestampEnablement, StatsOutputSchemas, TableConfiguration};
     use crate::actions::{COLLATION_STATS, MAX_VALUES, MIN_VALUES, Metadata, Protocol};
@@ -1547,7 +1549,7 @@ mod test {
         #[values(false, true)] domain_metadata: bool,
     ) {
         let features =
-            std::iter::once(feature).chain(domain_metadata.then_some(TableFeature::DomainMetadata));
+            iter::once(feature).chain(domain_metadata.then_some(TableFeature::DomainMetadata));
         let config = MockTableConfigurationBuilder::new()
             .with_schema(schema! { nullable "value": STRING })
             .with_protocol(
@@ -1804,7 +1806,7 @@ mod test {
         assert_eq!(error.sql_state(), Some("42703"));
         assert_eq!(error.parameters()[0].value(), "missing");
         assert!(!error.parameters()[1].value().is_empty());
-        assert!(std::error::Error::source(&error).is_some());
+        assert!(error::Error::source(&error).is_some());
     }
 
     #[derive(Debug, PartialEq)]
@@ -2200,7 +2202,7 @@ mod test {
         );
         assert_eq!(error.sql_state(), Some("42711"));
         assert_eq!(error.parameters()[0].value(), "part");
-        assert!(std::error::Error::source(&error).is_some());
+        assert!(error::Error::source(&error).is_some());
     }
 
     #[test]
@@ -3378,7 +3380,7 @@ mod test {
 
     /// Helper to create a schema with column mapping metadata using JSON deserialization
     fn schema_with_column_mapping() -> SchemaRef {
-        let field_a: StructField = serde_json::from_str(
+        let field_a: StructField = from_str(
             r#"{
                 "name": "col_a",
                 "type": "long",
@@ -3391,7 +3393,7 @@ mod test {
         )
         .unwrap();
 
-        let field_b: StructField = serde_json::from_str(
+        let field_b: StructField = from_str(
             r#"{
                 "name": "col_b",
                 "type": "string",
@@ -3527,7 +3529,7 @@ mod test {
     /// data_col (long) -> phys_data, part_a (string) -> phys_part_a, part_b (integer) ->
     /// phys_part_b
     fn partitioned_schema_with_column_mapping() -> SchemaRef {
-        let data_col: StructField = serde_json::from_str(
+        let data_col: StructField = from_str(
             r#"{
                 "name": "data_col",
                 "type": "long",
@@ -3539,7 +3541,7 @@ mod test {
             }"#,
         )
         .unwrap();
-        let part_a: StructField = serde_json::from_str(
+        let part_a: StructField = from_str(
             r#"{
                 "name": "part_a",
                 "type": "string",
@@ -3551,7 +3553,7 @@ mod test {
             }"#,
         )
         .unwrap();
-        let part_b: StructField = serde_json::from_str(
+        let part_b: StructField = from_str(
             r#"{
                 "name": "part_b",
                 "type": "integer",
@@ -3713,8 +3715,8 @@ mod test {
                 assert!(retained_logical.is_none());
                 assert!(retained_physical.is_none());
             } else {
-                assert!(std::ptr::eq(retained_logical.unwrap(), logical_field));
-                assert!(std::ptr::eq(retained_physical.unwrap(), physical_field));
+                assert!(ptr::eq(retained_logical.unwrap(), logical_field));
+                assert!(ptr::eq(retained_physical.unwrap(), physical_field));
             }
         }
     }
@@ -4329,18 +4331,16 @@ mod test {
     ) {
         // Reader+writer features (adaptiveMetadata-preview itself, columnMapping, deletionVectors)
         // must appear in both protocol lists to count as supported.
-        let reader_features: Vec<TableFeature> =
-            std::iter::once(TableFeature::AdaptiveMetadataPreview)
-                .chain(
-                    deps.iter()
-                        .filter(|f| f.feature_type() == FeatureType::ReaderWriter)
-                        .cloned(),
-                )
-                .collect();
-        let writer_features: Vec<TableFeature> =
-            std::iter::once(TableFeature::AdaptiveMetadataPreview)
-                .chain(deps.iter().cloned())
-                .collect();
+        let reader_features: Vec<TableFeature> = iter::once(TableFeature::AdaptiveMetadataPreview)
+            .chain(
+                deps.iter()
+                    .filter(|f| f.feature_type() == FeatureType::ReaderWriter)
+                    .cloned(),
+            )
+            .collect();
+        let writer_features: Vec<TableFeature> = iter::once(TableFeature::AdaptiveMetadataPreview)
+            .chain(deps.iter().cloned())
+            .collect();
         let config = MockTableConfigurationBuilder::new()
             .with_schema(test_schema_for_column_mapping(cm_mode))
             .with_column_mapping(cm_mode)
@@ -4387,7 +4387,7 @@ mod test {
                     ("mode", stored_mode.unwrap()),
                 ]
             );
-            assert!(std::error::Error::source(&error).is_some());
+            assert!(error::Error::source(&error).is_some());
             return;
         }
         match expected_error_substring {

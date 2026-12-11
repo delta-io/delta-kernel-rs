@@ -3,6 +3,7 @@
 //! These tests also verify that snapshot and scan schemas retain the logical UDT and annotation.
 
 use std::collections::HashMap;
+use std::error;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use delta_kernel::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use delta_kernel::schema::{ArrayType, DataType, MapType, UserDefinedType, schema, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, assign_column_mapping_metadata};
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{json, to_string, to_value};
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::{add_commit, read_scan, record_batch_to_bytes};
 
@@ -103,7 +104,7 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
         ColumnMappingMode::Id
     )]
     mapping_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let PhysicalCase {
         file_type,
         expected_type,
@@ -113,7 +114,7 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
         nullable "id": LONG,
         nullable "value": (logical_type),
     };
-    let make_batch = |value_type| -> Result<RecordBatch, Box<dyn std::error::Error>> {
+    let make_batch = |value_type| -> Result<RecordBatch, Box<dyn error::Error>> {
         let arrow_schema = ArrowSchema::new(vec![
             Field::new("id", ArrowType::Int64, true),
             Field::new("value", value_type, true),
@@ -243,7 +244,7 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
         json!({"protocol":protocol}),
         json!({"metaData":{
             "id":"udt-read", "format":{"provider":"parquet","options":{}},
-            "schemaString":serde_json::to_string(&kernel_schema)?,
+            "schemaString":to_string(&kernel_schema)?,
             "partitionColumns":[], "configuration":configuration, "createdTime":0,
         }}),
         json!({"add":{
@@ -265,10 +266,7 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
     store.put(&Path::from("data.parquet"), bytes.into()).await?;
     let engine = Arc::new(DefaultEngineBuilder::new(store).build());
     let snapshot = Snapshot::builder_for(table_root).build(engine.as_ref())?;
-    assert_eq!(
-        serde_json::to_value(snapshot.schema())?,
-        serde_json::to_value(&kernel_schema)?
-    );
+    assert_eq!(to_value(snapshot.schema())?, to_value(&kernel_schema)?);
     let requested = if project {
         kernel_schema.project(&["value"])?
     } else {
@@ -278,10 +276,7 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
         .scan_builder()
         .with_schema(requested.clone())
         .build()?;
-    assert_eq!(
-        serde_json::to_value(scan.logical_schema())?,
-        serde_json::to_value(requested)?
-    );
+    assert_eq!(to_value(scan.logical_schema())?, to_value(requested)?);
     let batches = read_scan(&scan, engine)?;
     let expected = if project {
         expected.project(&[1])?

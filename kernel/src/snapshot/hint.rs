@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
+use url::Url;
 
 use crate::actions::{Metadata, Protocol};
 use crate::checkpoint::SelectedCheckpointType;
@@ -431,7 +432,7 @@ impl SnapshotHint {
 /// Validates that hinted log locations are beneath the given log root.
 fn validate_snapshot_hint_paths<'a>(
     mut paths: impl Iterator<Item = &'a ParsedLogPath>,
-    log_root: &url::Url,
+    log_root: &Url,
 ) -> KernelResult<()> {
     let log_root = log_root.as_str();
     if let Some(path) = paths.find(|path| !path.location.location.as_str().starts_with(log_root)) {
@@ -450,8 +451,15 @@ mod tests {
     use std::sync::Arc;
     #[cfg(feature = "declarative-plans")]
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(feature = "declarative-plans")]
+    use std::time;
+    use std::{error, iter};
 
     use itertools::Itertools;
+    #[cfg(feature = "declarative-plans")]
+    use serde_json::from_value;
+    #[cfg(feature = "declarative-plans")]
+    use serde_json::to_value;
     #[cfg(feature = "declarative-plans")]
     use test_utils::log_compaction::write_compaction_from_commits;
     #[cfg(feature = "declarative-plans")]
@@ -460,6 +468,7 @@ mod tests {
         TestAction, actions_to_string, actions_to_string_catalog_managed, add_commit,
         add_staged_commit, assert_result_error_with_message,
     };
+    use url::Url;
 
     use super::*;
     use crate::cancellation::CancellationTokenRef;
@@ -503,10 +512,8 @@ mod tests {
 
     async fn snapshot_and_hint(
         freshness: SnapshotHintFreshness,
-    ) -> KernelResult<
-        (Arc<SyncEngine>, String, SnapshotRef, SnapshotHint),
-        Box<dyn std::error::Error>,
-    > {
+    ) -> KernelResult<(Arc<SyncEngine>, String, SnapshotRef, SnapshotHint), Box<dyn error::Error>>
+    {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
         let snapshot = SnapshotBuilder::new_for(&table_root).build(engine.as_ref())?;
@@ -555,7 +562,7 @@ mod tests {
     async fn snapshot_to_hint_preserves_build_time_freshness(
         #[case] version: Option<Version>,
         #[case] expected: SnapshotHintFreshness,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
         let mut builder = Snapshot::builder_for(&table_root);
@@ -577,7 +584,7 @@ mod tests {
     async fn snapshot_to_hint_retains_only_matching_checkpoint_hint(
         #[case] hint_version: Version,
         #[case] expected_present: bool,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         hint.log_segment_files.checkpoint_parts = vec![create_log_path(&format!(
@@ -660,9 +667,9 @@ mod tests {
             .get_checkpoint_info(&no_executor)?
             .unwrap();
         assert!(Arc::ptr_eq(resolved, &cached));
-        let portable = serde_json::to_value(exported.last_checkpoint_hint().unwrap()).unwrap();
-        let parsed: LastCheckpointHint = serde_json::from_value(portable.clone()).unwrap();
-        assert_eq!(serde_json::to_value(&parsed).unwrap(), portable);
+        let portable = to_value(exported.last_checkpoint_hint().unwrap()).unwrap();
+        let parsed: LastCheckpointHint = from_value(portable.clone()).unwrap();
+        assert_eq!(to_value(&parsed).unwrap(), portable);
 
         // When: a new snapshot is built using only the portable hint.
         exported.last_checkpoint_hint = Some(parsed);
@@ -679,16 +686,13 @@ mod tests {
         assert_eq!(recovered.kind(), resolved.kind());
         assert_eq!(recovered.leaf_schema(), resolved.leaf_schema());
         assert_eq!(recovered.leaf_file_count(), resolved.leaf_file_count());
-        assert_eq!(
-            serde_json::to_value(recovered.last_checkpoint()).unwrap(),
-            portable
-        );
+        assert_eq!(to_value(recovered.last_checkpoint()).unwrap(), portable);
         Ok(())
     }
 
     #[test_log::test(tokio::test)]
-    async fn snapshot_to_hint_preserves_log_compaction()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    async fn snapshot_to_hint_preserves_log_compaction() -> KernelResult<(), Box<dyn error::Error>>
+    {
         let (_engine, table_root, snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         hint.log_segment_files
@@ -909,13 +913,12 @@ mod tests {
             unit_test_utils::test_schema_flat_with_column_mapping(),
             &[],
         );
-        let names =
-            std::iter::once("00000000000000000000.00000000000000000002.compacted.json".into())
-                .chain(
-                    (0..=2)
-                        .filter(|_| originals)
-                        .map(|v| format!("{v:020}.json")),
-                );
+        let names = iter::once("00000000000000000000.00000000000000000002.compacted.json".into())
+            .chain(
+                (0..=2)
+                    .filter(|_| originals)
+                    .map(|v| format!("{v:020}.json")),
+            );
         let paths = names
             .map(|name| {
                 LogPath::try_new(
@@ -968,7 +971,7 @@ mod tests {
         #[values(false, true)] use_plan: bool,
         #[values(false, true)] retain_latest_commit: bool,
         #[values(None, Some(2), Some(3))] crc_version: Option<Version>,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         // Given a table with adds, a remove, transaction/domain state, and optional ICT/checkpoint.
         let table = TestTableBuilder::new()
             .with_log_state(
@@ -983,8 +986,8 @@ mod tests {
         let root = table.table_root();
         let store = table.store().as_ref();
         let timestamp = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
+            time::SystemTime::now()
+                .duration_since(time::UNIX_EPOCH)?
                 .as_millis(),
         )? + 100;
         for version in [2, 3] {
@@ -1088,7 +1091,7 @@ mod tests {
             let cache_used = Arc::new(AtomicBool::new(false));
             let cache_used_by_scan = cache_used.clone();
             let mut cached = cached.into_iter();
-            let cached = std::iter::from_fn(move || {
+            let cached = iter::from_fn(move || {
                 cache_used_by_scan.store(true, Ordering::Relaxed);
                 cached.next()
             });
@@ -1502,10 +1505,8 @@ mod tests {
             SnapshotHintPathField::LatestCommit => files.latest_commit_file = Some(path),
         }
 
-        let result = validate_snapshot_hint_paths(
-            files.iter_all_paths(),
-            &url::Url::parse(LOG_ROOT).unwrap(),
-        );
+        let result =
+            validate_snapshot_hint_paths(files.iter_all_paths(), &Url::parse(LOG_ROOT).unwrap());
         if expected_valid {
             result.unwrap();
         } else {
@@ -1534,7 +1535,7 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn snapshot_hint_build_rejects_a_log_path_outside_the_table_log_root()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, _snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         let path = hint
@@ -1543,7 +1544,7 @@ mod tests {
             .first_mut()
             .unwrap();
         let supplied = format!("memory:///other/_delta_log/{}", path.filename);
-        path.location.location = url::Url::parse(&supplied)?;
+        path.location.location = Url::parse(&supplied)?;
         let expected_log_root = format!("{table_root}_delta_log/");
 
         let result = SnapshotBuilder::new_for(&table_root)
@@ -1570,7 +1571,7 @@ mod tests {
     async fn complete_snapshot_hint_matches_storage_snapshot_without_child_loads(
         #[case] freshness: SnapshotHintFreshness,
         #[case] expected_built_as_latest: bool,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, storage_snapshot, hint) = snapshot_and_hint(freshness).await?;
         assert!(storage_snapshot.crc_at_version().is_some());
 
@@ -1621,8 +1622,8 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn complete_snapshot_hint_without_crc_succeeds()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    async fn complete_snapshot_hint_without_crc_succeeds() -> KernelResult<(), Box<dyn error::Error>>
+    {
         let (engine, table_root, _snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         hint.crc = None;
@@ -1656,7 +1657,7 @@ mod tests {
         #[case] protocol: Protocol,
         #[case] expected_error: Option<&str>,
         #[values(false, true)] with_crc: bool,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         hint.protocol = protocol.clone();
@@ -1679,7 +1680,7 @@ mod tests {
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn complete_snapshot_hint_preserves_checkpoint_state()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
         let snapshot = SnapshotBuilder::new_for(&table_root).build(engine.as_ref())?;
@@ -1722,7 +1723,7 @@ mod tests {
     #[test_log::test(tokio::test)]
     async fn snapshot_hint_trusts_retained_staged_ratification_without_catalog_version(
         #[case] include_replay_commit: bool,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, _snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         let staged = create_log_path(concat!(
@@ -1759,7 +1760,7 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn snapshot_hint_rejects_published_version_after_hint_version()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, _snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         hint.log_segment_files.max_published_version = Some(Version::MAX);
@@ -1774,7 +1775,7 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn snapshot_hint_rejects_malformed_log_segment_and_incompatible_table_state()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, _snapshot, hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
 
@@ -1827,7 +1828,7 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn snapshot_hint_rejects_checkpoint_free_history_not_starting_at_version_zero()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, _snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         hint.crc = None;
@@ -1844,7 +1845,7 @@ mod tests {
 
     #[test_log::test(tokio::test(flavor = "multi_thread"))]
     async fn snapshot_hint_internal_log_invariant_preserves_source()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
         let snapshot = SnapshotBuilder::new_for(&table_root).build(engine.as_ref())?;
@@ -1874,8 +1875,8 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn snapshot_hint_rejects_mismatched_crc_state()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    async fn snapshot_hint_rejects_mismatched_crc_state() -> KernelResult<(), Box<dyn error::Error>>
+    {
         let (engine, table_root, _snapshot, hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         let matching_crc = hint.crc.as_ref().unwrap().as_ref().clone();
@@ -1921,7 +1922,7 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn snapshot_hint_rejects_conflicting_builder_options_and_reports_failure()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, snapshot, hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         let log_path = LogPath::try_new(
@@ -1986,7 +1987,7 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn snapshot_hint_version_must_match_log_segment_end_version()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, table_root, _snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         hint.version -= 1;
@@ -2003,7 +2004,7 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn time_travel_snapshot_hint_accepts_later_max_catalog_version()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, store, table_root) = setup_test();
         add_commit(
             &table_root,
@@ -2085,11 +2086,11 @@ mod tests {
         #[values(false, true)] skip_new_checkpoints: bool,
         #[values(IncrementalReplay::Disabled, IncrementalReplay::Unlimited)]
         replay: IncrementalReplay,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         let (engine, store, table_root) = setup_catalog_managed_test().await;
         let engine = Arc::new(MeteredDeltaEngine::new(engine));
         let downgrade_protocol = Protocol::try_new_modern(
-            std::iter::empty::<TableFeature>(),
+            iter::empty::<TableFeature>(),
             [TableFeature::InCommitTimestamp],
         )?;
         let commit_actions = |version: Version| {
@@ -2326,7 +2327,7 @@ mod tests {
         #[values(false, true)] downgrade: bool,
         #[values(false, true)] published: bool,
         #[values(false, true)] checkpointed: bool,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         // GIVEN a latest snapshot retaining a ratified catalog commit or downgrade.
         let (engine, store, table_root) = setup_catalog_managed_test().await;
         let engine = Arc::new(MeteredDeltaEngine::new(engine));
@@ -2339,7 +2340,7 @@ mod tests {
         let actions = if downgrade {
             serde_json::json!({
                 "protocol": Protocol::try_new_modern(
-                    std::iter::empty::<TableFeature>(),
+                    iter::empty::<TableFeature>(),
                     [TableFeature::InCommitTimestamp],
                 )?
             })
@@ -2447,7 +2448,7 @@ mod tests {
         #[case] source_version: Version,
         #[case] requested_version: Version,
         #[values(false, true)] use_hint: bool,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         // GIVEN a CM snapshot marked latest and a fresh build at the requested version below MCV 3.
         let (engine, store, table_root) = setup_catalog_managed_test().await;
         for version in 1..=2 {
@@ -2514,7 +2515,7 @@ mod tests {
 
     async fn catalog_snapshot_with_checkpoint_and_crc(
         originally_latest: bool,
-    ) -> KernelResult<(Arc<SyncEngine>, String, SnapshotRef), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(Arc<SyncEngine>, String, SnapshotRef), Box<dyn error::Error>> {
         let (engine, store, table_root) = setup_catalog_managed_test().await;
         let base = SnapshotBuilder::new_for(&table_root)
             .with_max_catalog_version(0)
@@ -2560,7 +2561,7 @@ mod tests {
         #[case] use_hint: bool,
         #[values(false, true)] originally_latest: bool,
         #[values(None, Some(0), Some(1), Some(2))] bound: Option<Version>,
-    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<(), Box<dyn error::Error>> {
         // GIVEN version 1 with checkpoint 0, CRC 1, and the requested source freshness.
         let (engine, table_root, source) =
             catalog_snapshot_with_checkpoint_and_crc(originally_latest).await?;

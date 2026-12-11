@@ -1,5 +1,7 @@
 //! Callback-scoped views of declarative checkpoint write metrics.
 
+use std::ptr::{from_ref, null};
+
 use delta_kernel::metrics as kernel;
 
 use super::{MetricContext, MetricEvent};
@@ -154,9 +156,7 @@ pub(super) fn with_event(
             total_parquet_bytes: event.planning.total_parquet_bytes,
             commit_start_version: event.planning.commit_start_version.into(),
             commit_end_version: event.planning.commit_end_version.into(),
-            checkpoint: checkpoint
-                .as_ref()
-                .map_or(std::ptr::null(), std::ptr::from_ref),
+            checkpoint: checkpoint.as_ref().map_or(null(), from_ref),
             num_actions: output.map_or(0, |output| output.num_actions),
             num_add_files: output.map_or(0, |output| output.num_add_files),
             size_in_bytes: output.map_or(0, |output| output.size_in_bytes),

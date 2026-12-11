@@ -186,8 +186,11 @@ mod tests {
     use std::ffi::c_void;
     use std::process::Command;
     use std::sync::Arc;
+    use std::{env, ptr};
 
-    use delta_kernel::{DeltaError, DeltaErrorCondition, Engine, Error, KernelError};
+    use delta_kernel::{
+        DeltaError, DeltaErrorCondition, Engine, Error, KernelError, KernelResult, Result,
+    };
     use rstest::rstest;
 
     use super::{DeltaErrorInfo, ErrorAllocators, KernelErrorInfo};
@@ -213,7 +216,7 @@ mod tests {
         output.fields = fields;
         output.calls += 1;
         if output.fail {
-            std::ptr::null_mut()
+            ptr::null_mut()
         } else {
             context
         }
@@ -303,7 +306,7 @@ mod tests {
             (Some("0"), Some("1"), false),
             (Some("1"), Some("0"), true),
         ] {
-            let mut command = Command::new(std::env::current_exe().unwrap());
+            let mut command = Command::new(env::current_exe().unwrap());
             command
                 .args([
                     "error::allocation::tests::allocation_copies_backtrace_and_source_chain::",
@@ -362,7 +365,7 @@ mod tests {
             fail,
             ..Default::default()
         });
-        let context = std::ptr::from_mut(output.as_mut()).cast();
+        let context = ptr::from_mut(output.as_mut()).cast();
         let allocators = ErrorAllocators {
             context,
             allocate_kernel_error: kernel,
@@ -413,16 +416,16 @@ mod tests {
                 ExternResult::Err(unsafe { allocators.allocate_kernel_error(error) })
             }
             (EntryPoint::KernelResult, Error::Kernel(error)) => {
-                let result: delta_kernel::KernelResult<()> = Err(error);
+                let result: KernelResult<()> = Err(error);
                 unsafe { result.into_extern_result(&allocators) }
             }
             (EntryPoint::Result, error) => {
-                let result: delta_kernel::Result<()> = Err(error);
+                let result: Result<()> = Err(error);
                 unsafe { result.into_extern_result(&allocators) }
             }
             (EntryPoint::EngineResult, error) => {
                 let engine = AllocationOnlyEngine { allocators };
-                let result: delta_kernel::Result<()> = Err(error);
+                let result: Result<()> = Err(error);
                 unsafe { result.into_extern_result(&&engine) }
             }
             (EntryPoint::Direct, error) => {
@@ -433,7 +436,7 @@ mod tests {
         let ExternResult::Err(pointer) = result else {
             panic!("expected an error");
         };
-        assert_eq!(pointer, if fail { std::ptr::null_mut() } else { context });
+        assert_eq!(pointer, if fail { ptr::null_mut() } else { context });
         assert_eq!(output.calls, 1);
         assert_eq!(output.fields, expected);
         assert_eq!(output.backtrace, expected_backtrace);
@@ -455,7 +458,7 @@ mod tests {
     ) {
         let mut output = Capture::default();
         let allocators = ErrorAllocators {
-            context: std::ptr::from_mut(&mut output).cast(),
+            context: ptr::from_mut(&mut output).cast(),
             allocate_kernel_error: kernel,
             allocate_delta_error: delta,
         };
@@ -489,7 +492,7 @@ mod tests {
         };
         let expected_backtrace = if let Error::Delta(error) = &error {
             let captured = error.backtrace().status() == BacktraceStatus::Captured;
-            if let Ok(expected) = std::env::var("DELTA_KERNEL_TEST_CAPTURE_BACKTRACE") {
+            if let Ok(expected) = env::var("DELTA_KERNEL_TEST_CAPTURE_BACKTRACE") {
                 assert_eq!(captured, expected.parse::<bool>().unwrap());
             }
             captured.then(|| error.backtrace().to_string())
@@ -506,15 +509,15 @@ mod tests {
     fn successful_result_does_not_allocate(#[values(false, true)] top_level: bool) {
         let mut output = Capture::default();
         let allocators = ErrorAllocators {
-            context: std::ptr::from_mut(&mut output).cast(),
+            context: ptr::from_mut(&mut output).cast(),
             allocate_kernel_error: kernel,
             allocate_delta_error: delta,
         };
         let result = if top_level {
-            let result: delta_kernel::Result<_> = Ok(7);
+            let result: Result<_> = Ok(7);
             unsafe { result.into_extern_result(&allocators) }
         } else {
-            let result: delta_kernel::KernelResult<_> = Ok(7);
+            let result: KernelResult<_> = Ok(7);
             unsafe { result.into_extern_result(&allocators) }
         };
         assert!(matches!(result, ExternResult::Ok(7)));
@@ -523,7 +526,7 @@ mod tests {
     #[test]
     fn standalone_export_forwards_context_and_returns_callback_pointer() {
         let mut output = Capture::default();
-        let context = std::ptr::from_mut(&mut output).cast();
+        let context = ptr::from_mut(&mut output).cast();
         let allocators = ErrorAllocators {
             context,
             allocate_kernel_error: kernel,
@@ -547,7 +550,7 @@ mod tests {
     #[test]
     fn builder_retains_callback_table_after_registration_returns() {
         let mut output = Capture::default();
-        let context = std::ptr::from_mut(&mut output).cast();
+        let context = ptr::from_mut(&mut output).cast();
         let path = "memory:///";
         let value = "value";
         let builder = {

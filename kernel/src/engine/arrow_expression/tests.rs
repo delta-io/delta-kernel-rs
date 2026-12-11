@@ -11,6 +11,8 @@ use crate::arrow::array::{
     StringArray, StringBuilder, StringViewArray, StructArray, TimestampNanosecondArray,
     create_array,
 };
+#[cfg(feature = "geo-type-in-dev")]
+use crate::arrow::array::{ArrayBuilder, BinaryBuilder};
 use crate::arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use crate::arrow::compute::kernels::cmp::{gt_eq, lt};
 use crate::arrow::datatypes::{
@@ -41,7 +43,7 @@ use crate::schema::{
 use crate::unit_test_utils::assert_result_error_with_message;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::unit_test_utils::{geography_type, geometry_type};
-use crate::{KernelResult, arrow, expressions};
+use crate::{KernelResult, expressions};
 
 #[test]
 fn test_array_column() {
@@ -1006,9 +1008,7 @@ fn test_to_json_with_null_struct() {
     let struct_array = StructArray::new(
         vec![int_field].into(),
         vec![int_array],
-        Some(arrow::buffer::NullBuffer::new(
-            arrow::buffer::BooleanBuffer::from(vec![true, false]),
-        )),
+        Some(NullBuffer::new(BooleanBuffer::from(vec![true, false]))),
     );
 
     // Test the to_json function
@@ -1941,8 +1941,7 @@ fn test_interval_scalar_to_array(#[case] scalar: Scalar, #[case] arrow_type: Dat
 #[case(geometry_type("EPSG:4326"))]
 #[case(geography_type("EPSG:4326", EdgeInterpolationAlgorithm::Spherical))]
 fn test_geo_append_null_unsupported(#[case] dt: KernelDataType) {
-    let mut builder: Box<dyn arrow::array::ArrayBuilder> =
-        Box::new(arrow::array::BinaryBuilder::new());
+    let mut builder: Box<dyn ArrayBuilder> = Box::new(BinaryBuilder::new());
     let err = Scalar::append_null(builder.as_mut(), &dt, 1).unwrap_err();
     assert!(
         matches!(err, KernelError::Unsupported(_)),

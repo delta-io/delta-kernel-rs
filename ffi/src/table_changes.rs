@@ -1,5 +1,6 @@
 //! TableChanges related ffi code
 
+use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 
 use delta_kernel::arrow::array::{Array, ArrayData, StructArray};
@@ -80,7 +81,7 @@ fn table_changes_impl(
     extern_engine: &dyn ExternEngine,
     start_version: Version,
     end_version: Option<Version>,
-) -> delta_kernel::Result<Handle<ExclusiveTableChanges>> {
+) -> Result<Handle<ExclusiveTableChanges>> {
     let table_changes = TableChanges::try_new(
         url?,
         extern_engine.engine().as_ref(),
@@ -243,8 +244,7 @@ pub unsafe extern "C" fn table_changes_scan_physical_schema(
     table_changes_scan.physical_schema().clone().into()
 }
 
-type TableChangesData =
-    Mutex<Box<dyn Iterator<Item = delta_kernel::Result<Box<dyn EngineData>>> + Send>>;
+type TableChangesData = Mutex<Box<dyn Iterator<Item = Result<Box<dyn EngineData>>> + Send>>;
 
 pub struct ScanTableChangesIterator {
     data: TableChangesData,
@@ -283,7 +283,7 @@ pub unsafe extern "C" fn table_changes_scan_execute(
 fn table_changes_scan_execute_impl(
     table_changes_scan: &TableChangesScan,
     engine: Arc<dyn ExternEngine>,
-) -> delta_kernel::Result<Handle<SharedScanTableChangesIterator>> {
+) -> Result<Handle<SharedScanTableChangesIterator>> {
     let table_changes_iter = table_changes_scan.execute(engine.engine().clone())?;
     let data = ScanTableChangesIterator {
         data: Mutex::new(Box::new(table_changes_iter)),
@@ -326,23 +326,21 @@ pub unsafe extern "C" fn scan_table_changes_next(
     unsafe { result.into_extern_result(&data.engine.as_ref()) }
 }
 
-fn scan_table_changes_next_impl(
-    data: &ScanTableChangesIterator,
-) -> delta_kernel::Result<*mut ArrowFFIData> {
+fn scan_table_changes_next_impl(data: &ScanTableChangesIterator) -> Result<*mut ArrowFFIData> {
     let mut data = data
         .data
         .lock()
         .map_err(|_| KernelError::generic("poisoned scan table changes iterator mutex"))?;
 
     let Some(data) = data.next().transpose()? else {
-        return Ok(std::ptr::null_mut());
+        return Ok(null_mut());
     };
 
     let record_batch = data.try_into_record_batch()?;
 
     let batch_struct_array: StructArray = record_batch.into();
     let array_data: ArrayData = batch_struct_array.into_data();
-    let (out_array, out_schema) = to_ffi(&array_data).map_err(delta_kernel::KernelError::from)?;
+    let (out_array, out_schema) = to_ffi(&array_data).map_err(KernelError::from)?;
     Ok(Box::into_raw(Box::new(ArrowFFIData {
         array: out_array,
         schema: out_schema,
@@ -364,7 +362,7 @@ mod tests {
     use delta_kernel::object_store::path::Path;
     use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
     use delta_kernel::schema::{StructType, schema_ref};
-    use delta_kernel::{Engine, KernelResult};
+    use delta_kernel::{Engine, Error, KernelResult, Result};
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use delta_kernel_ffi::engine_data::get_engine_data;
     use itertools::Itertools;
@@ -505,13 +503,10 @@ mod tests {
         fields.iter().all(|f| schema.contains(f))
     }
 
-    fn read_scan(
-        scan: &TableChangesScan,
-        engine: Arc<dyn Engine>,
-    ) -> delta_kernel::Result<Vec<RecordBatch>> {
+    fn read_scan(scan: &TableChangesScan, engine: Arc<dyn Engine>) -> Result<Vec<RecordBatch>> {
         let scan_results = scan.execute(engine)?;
         scan_results
-            .map(|data| Ok::<_, delta_kernel::Error>(data?.try_into_record_batch()?))
+            .map(|data| Ok::<_, Error>(data?.try_into_record_batch()?))
             .try_collect()
     }
 

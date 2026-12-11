@@ -5,6 +5,7 @@
 //! validate_schema_column_mapping). This ensures the written schema is valid and
 //! readable by kernel.
 
+use std::fs;
 use std::sync::Arc;
 
 use delta_kernel::committer::FileSystemCommitter;
@@ -16,6 +17,8 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::{Result, try_parse_uri};
+use serde_json::{Value, from_str};
 use test_utils::{
     column_mapping_fixtures as fixtures, create_table_and_load_snapshot, test_table_setup,
 };
@@ -138,7 +141,7 @@ pub(super) fn assert_column_mapping_config(snapshot: &Snapshot, expected_mode: C
 }
 
 #[test]
-fn test_create_table_with_column_mapping_name_mode() -> delta_kernel::Result<()> {
+fn test_create_table_with_column_mapping_name_mode() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
@@ -171,7 +174,7 @@ fn test_create_table_with_column_mapping_name_mode() -> delta_kernel::Result<()>
 }
 
 #[test]
-fn test_create_table_with_column_mapping_id_mode() -> delta_kernel::Result<()> {
+fn test_create_table_with_column_mapping_id_mode() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! { nullable "id": INTEGER };
@@ -197,7 +200,7 @@ fn test_create_table_with_column_mapping_id_mode() -> delta_kernel::Result<()> {
 }
 
 #[test]
-fn test_column_mapping_mode_none_no_annotations() -> delta_kernel::Result<()> {
+fn test_column_mapping_mode_none_no_annotations() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
@@ -229,7 +232,7 @@ fn test_column_mapping_mode_none_no_annotations() -> delta_kernel::Result<()> {
 /// is in the protocol but column mapping is not active (mode resolves to `None`).
 /// The schema should NOT have column mapping IDs or physical names.
 #[test]
-fn test_column_mapping_feature_only_without_mode() -> delta_kernel::Result<()> {
+fn test_column_mapping_feature_only_without_mode() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
@@ -240,7 +243,7 @@ fn test_column_mapping_feature_only_without_mode() -> delta_kernel::Result<()> {
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     // Feature IS in the protocol (the feature signal put it there)
@@ -292,7 +295,7 @@ fn test_create_table_strips_stale_column_mapping_when_disabled(
         ColumnMetadataKey::ParquetFieldNestedIds
     )]
     key: ColumnMetadataKey,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -326,7 +329,7 @@ fn test_create_table_column_mapping_strip_is_none_mode_only(
     #[case] expected_mode: ColumnMappingMode,
     #[case] properties: &[(&str, &str)],
     #[case] annotation_kept: bool,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -356,7 +359,7 @@ fn test_create_table_column_mapping_strip_is_none_mode_only(
 fn test_create_clustered_table_with_column_mapping(
     #[case] clustering_cols: &[&str],
     #[case] description: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
@@ -369,7 +372,7 @@ fn test_create_clustered_table_with_column_mapping(
         .commit(engine.as_ref())?;
 
     // Load snapshot (validates column mapping annotations on read)
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     // Verify column mapping configuration
@@ -408,7 +411,7 @@ fn test_create_clustered_table_with_column_mapping(
 }
 
 #[test]
-fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
+fn test_column_mapping_nested_schema() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Create nested schema
@@ -467,7 +470,7 @@ fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
 /// E2E test: create a table with column mapping on a schema containing map and array types,
 /// then read it back via snapshot and verify column mapping metadata survives the roundtrip.
 #[test]
-fn test_column_mapping_schema_with_maps_and_arrays() -> delta_kernel::Result<()> {
+fn test_column_mapping_schema_with_maps_and_arrays() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Schema:
@@ -536,7 +539,7 @@ fn clustering_cm_test_schema() -> Arc<StructType> {
 fn test_create_clustered_table_nested_with_column_mapping(
     #[case] col_paths: Vec<Vec<&str>>,
     #[case] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     use delta_kernel::expressions::ColumnName;
 
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -554,7 +557,7 @@ fn test_create_clustered_table_nested_with_column_mapping(
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     let table_configuration = snapshot.table_configuration();
@@ -606,7 +609,7 @@ fn test_create_clustered_table_nested_with_column_mapping(
 #[case::multiple_columns(&["id", "date"])]
 fn test_partitioned_table_stores_logical_column_names_with_column_mapping(
     #[case] partition_cols: &[&str],
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = super::partition_test_schema()?;
 
@@ -616,16 +619,16 @@ fn test_partitioned_table_stores_logical_column_names_with_column_mapping(
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Name);
 
     let log_file_path = format!("{table_path}/_delta_log/00000000000000000000.json");
-    let log_contents = std::fs::read_to_string(&log_file_path).expect("Failed to read log file");
-    let actions: Vec<serde_json::Value> = log_contents
+    let log_contents = fs::read_to_string(&log_file_path).expect("Failed to read log file");
+    let actions: Vec<Value> = log_contents
         .lines()
-        .map(|line| serde_json::from_str(line).expect("Failed to parse JSON"))
+        .map(|line| from_str(line).expect("Failed to parse JSON"))
         .collect();
 
     let metadata_action = actions
@@ -676,7 +679,7 @@ fn test_create_table_dup_physical_name(
     #[case] schema: StructType,
     #[case] expected_error_substring: Option<&str>,
     #[values("name", "id")] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let result = create_table(&table_path, Arc::new(schema), "Test/1.0", true)
         .with_table_properties([("delta.columnMapping.mode", cm_mode)])
@@ -724,7 +727,7 @@ fn test_create_table_preserves_or_fills_cm_metadata(
     #[case] field: StructField,
     #[case] expected_id: Option<i64>,
     #[case] expected_physical: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { (field) };
 
@@ -763,7 +766,7 @@ fn test_create_table_preserves_or_fills_cm_metadata(
 /// preserved max, in field order, and `maxColumnId` (checked by `assert_column_mapping_config`)
 /// lands on the largest assigned id.
 #[test]
-fn test_create_table_sparse_preserved_ids_seed_assignment() -> delta_kernel::Result<()> {
+fn test_create_table_sparse_preserved_ids_seed_assignment() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -808,7 +811,7 @@ fn test_create_table_sparse_preserved_ids_seed_assignment() -> delta_kernel::Res
 /// Preserved CM metadata under a nested struct is kept verbatim; bare fields elsewhere are
 /// assigned ids strictly above the nested preserved max, in field order.
 #[test]
-fn test_create_table_preserves_preexisting_metadata_in_nested_types() -> delta_kernel::Result<()> {
+fn test_create_table_preserves_preexisting_metadata_in_nested_types() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Nested struct with one fully-annotated leaf preserved at id=42.

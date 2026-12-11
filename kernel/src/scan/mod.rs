@@ -36,6 +36,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -574,8 +575,8 @@ pub struct ScanBuilder {
     cancellation_token: Option<CancellationTokenRef>,
 }
 
-impl std::fmt::Debug for ScanBuilder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> KernelResult<(), std::fmt::Error> {
+impl fmt::Debug for ScanBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> KernelResult<(), fmt::Error> {
         f.debug_struct("ScanBuilder")
             .field("logical_read_schema", &self.logical_read_schema)
             .field("predicate", &self.predicate)
@@ -1136,8 +1137,8 @@ pub(crate) fn build_stats_output_schemas(
     }
 }
 
-impl std::fmt::Debug for Scan {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> KernelResult<(), std::fmt::Error> {
+impl fmt::Debug for Scan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> KernelResult<(), fmt::Error> {
         f.debug_struct("Scan")
             .field("schema", &self.state_info.logical_schema)
             .field("predicate", &self.state_info.physical_predicate)

@@ -4,6 +4,7 @@
 //! [`crate::metrics::CheckpointOutputStats`] for the timing and counting boundaries.
 //! A report guard records the accumulated values when the attempt ends, including on early returns.
 
+use std::iter;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -83,7 +84,7 @@ impl CheckpointMetrics {
         };
         let input_duration_ns = Arc::new(AtomicU64::default());
         let input_elapsed = input_duration_ns.clone();
-        let data = std::iter::from_fn(move || {
+        let data = iter::from_fn(move || {
             let _timer = CheckpointTimer {
                 elapsed: &input_elapsed,
                 start: Instant::now(),

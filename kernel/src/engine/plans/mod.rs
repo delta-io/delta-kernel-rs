@@ -95,6 +95,7 @@ impl Engine for PlanBasedEngine {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::{fs, iter};
 
     use rstest::rstest;
     use tempfile::tempdir;
@@ -196,14 +197,14 @@ mod tests {
             .json_handler()
             .write_json_file(
                 &json_location,
-                Box::new(std::iter::once(Ok(
-                    FilteredEngineData::with_all_rows_selected(json_data),
-                ))),
+                Box::new(iter::once(Ok(FilteredEngineData::with_all_rows_selected(
+                    json_data,
+                )))),
                 false,
             )
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(json_location.to_file_path().unwrap()).unwrap(),
+            fs::read_to_string(json_location.to_file_path().unwrap()).unwrap(),
             "{\"value\":\"one\"}\n"
         );
 
@@ -219,11 +220,11 @@ mod tests {
             .parquet_handler()
             .write_parquet_file(
                 parquet_location.clone(),
-                Box::new(std::iter::once(Ok(parquet_data))),
+                Box::new(iter::once(Ok(parquet_data))),
             )
             .unwrap();
         assert!(
-            std::fs::metadata(parquet_location.to_file_path().unwrap())
+            fs::metadata(parquet_location.to_file_path().unwrap())
                 .unwrap()
                 .len()
                 > 0
@@ -237,13 +238,13 @@ mod tests {
 
         let json_err = engine
             .json_handler()
-            .write_json_file(&location, Box::new(std::iter::empty()), false)
+            .write_json_file(&location, Box::new(iter::empty()), false)
             .expect_err("no fallback is configured");
         assert!(matches!(json_err, KernelError::Unsupported(_)));
 
         let parquet_err = engine
             .parquet_handler()
-            .write_parquet_file(location, Box::new(std::iter::empty()))
+            .write_parquet_file(location, Box::new(iter::empty()))
             .expect_err("no fallback is configured");
         assert!(matches!(parquet_err, KernelError::Unsupported(_)));
     }

@@ -1,5 +1,6 @@
 use std::io::Cursor;
 use std::sync::{Arc, LazyLock};
+use std::{error, fs, result};
 
 use delta_kernel::actions::{Metadata, Protocol, get_commit_schema};
 use delta_kernel::arrow::compute::{concat_batches, filter_record_batch, is_not_null};
@@ -11,10 +12,10 @@ use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::schema::{SchemaRef, schema_ref};
 use delta_kernel::table_features::TableFeature;
-use delta_kernel::{KernelError, Snapshot, Version};
+use delta_kernel::{Error, KernelError, Snapshot, Version};
 use itertools::Itertools as _;
 use rstest::rstest;
-use serde_json::Value;
+use serde_json::{Deserializer, Result as JsonResult, Value, from_value, to_string};
 use test_utils::table_builder::{FeatureSet, TestTableBuilder, VersionTarget};
 use test_utils::{
     add_commit, build_snapshot, engine_store_setup, load_test_data, read_actions_from_commit,
@@ -83,7 +84,7 @@ fn compaction_matches_existing_compaction_intervals(
     #[case] interval: (Version, Version),
     #[case] stored: bool,
     #[case] expected_actions: &[(Version, &str)],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let tempdir = load_test_data(
         if stored {
             "tests/data"
@@ -97,15 +98,15 @@ fn compaction_matches_existing_compaction_intervals(
     let log = root.join("_delta_log/")?.to_file_path().unwrap();
     let (start, end) = interval;
     if stored {
-        std::fs::remove_file(log.join(format!("{start:020}.{end:020}.compacted.json")))?;
+        fs::remove_file(log.join(format!("{start:020}.{end:020}.compacted.json")))?;
     }
     // Exercise the commit windows before checkpoint publication.
-    for entry in std::fs::read_dir(&log)? {
+    for entry in fs::read_dir(&log)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.contains(".checkpoint.") || name == "_last_checkpoint" {
-            std::fs::remove_file(entry.path())?;
+            fs::remove_file(entry.path())?;
         }
     }
     let (store, engine, _) = engine_store_setup("", Some(&root));
@@ -139,11 +140,11 @@ fn compaction_matches_existing_compaction_intervals(
         path,
     );
     // Parse both sides through Value so map entries have the same display order.
-    let before = std::fs::read(path.to_file_path().unwrap())?;
-    let written = serde_json::Deserializer::from_slice(&before)
+    let before = fs::read(path.to_file_path().unwrap())?;
+    let written = Deserializer::from_slice(&before)
         .into_iter::<Value>()
         .map_ok(|row| row.to_string())
-        .collect::<serde_json::Result<Vec<_>>>()?;
+        .collect::<JsonResult<Vec<_>>>()?;
     let written = ReaderBuilder::new(arrow_schema)
         .build(Cursor::new(written.join("\n")))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -154,11 +155,9 @@ fn compaction_matches_existing_compaction_intervals(
 
     assert!(matches!(
         write_log_compaction(&snapshot, &engine, store.clone(), start, end),
-        Err(delta_kernel::Error::Kernel(KernelError::FileAlreadyExists(
-            _
-        )))
+        Err(Error::Kernel(KernelError::FileAlreadyExists(_)))
     ));
-    assert_eq!(std::fs::read(path.to_file_path().unwrap())?, before);
+    assert_eq!(fs::read(path.to_file_path().unwrap())?, before);
     Ok(())
 }
 
@@ -174,7 +173,7 @@ fn compaction_matches_existing_compaction_intervals(
 async fn action_reconciliation_round_trip(
     #[case] start: Version,
     #[values(None, Some(0), Some(i64::MAX))] deletion_timestamp: Option<i64>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let end = 3;
     let table = TestTableBuilder::new()
         .with_schema(schema_ref! { nullable "id": LONG })
@@ -225,7 +224,7 @@ async fn action_reconciliation_round_trip(
 {{"remove":{{"path":"restored","dataChange":true,"deletionTimestamp":9223372036854775807}}}}
 {{"txn":{{"appId":"app","version":9,"lastUpdated":0}}}}
 {{"domainMetadata":{{"domain":"test","configuration":"deleted","removed":true}}}}"#,
-                serde_json::to_string(&deletion_timestamp)?),
+                to_string(&deletion_timestamp)?),
             _ => r#"{"add":{"path":"restored","size":0,"modificationTime":0,"partitionValues":{},"dataChange":true}}"#.to_string(),
         };
         add_commit(
@@ -234,8 +233,8 @@ async fn action_reconciliation_round_trip(
             version as u64,
             format!(
                 "{{\"protocol\":{}}}\n{{\"metaData\":{}}}\n{actions}",
-                serde_json::to_string(&protocol)?,
-                serde_json::to_string(&metadata)?
+                to_string(&protocol)?,
+                to_string(&metadata)?
             ),
         )
         .await?;
@@ -259,23 +258,23 @@ async fn action_reconciliation_round_trip(
         .await?
         .bytes()
         .await?;
-    let actions = serde_json::Deserializer::from_slice(&bytes)
+    let actions = Deserializer::from_slice(&bytes)
         .into_iter::<Value>()
-        .collect::<serde_json::Result<Vec<_>>>()?;
+        .collect::<JsonResult<Vec<_>>>()?;
     assert_eq!(
         actions
             .iter()
             .filter_map(|action| action.get("protocol").cloned())
-            .map(serde_json::from_value::<Protocol>)
-            .collect::<serde_json::Result<Vec<_>>>()?,
+            .map(from_value::<Protocol>)
+            .collect::<JsonResult<Vec<_>>>()?,
         [protocol],
     );
     assert_eq!(
         actions
             .iter()
             .filter_map(|action| action.get("metaData").cloned())
-            .map(serde_json::from_value::<Metadata>)
-            .collect::<serde_json::Result<Vec<_>>>()?,
+            .map(from_value::<Metadata>)
+            .collect::<JsonResult<Vec<_>>>()?,
         [metadata],
     );
     let schema = Arc::<ArrowSchema>::new(COMPACTION_ACTIONS_SCHEMA.as_ref().try_into_arrow()?);
@@ -347,7 +346,7 @@ async fn action_reconciliation_round_trip(
         let columns = fields
             .iter()
             .map(|field| actual.schema_ref().index_of(field))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<result::Result<Vec<_>, _>>()?;
         let batch = filter_record_batch(
             &actual.project(&columns)?,
             &is_not_null(actual.column_by_name(fields[0]).unwrap())?,

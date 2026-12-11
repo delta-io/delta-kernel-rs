@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use delta_kernel::schema::MetadataColumnSpec;
-use delta_kernel::snapshot::ChecksumWriteResult;
+use delta_kernel::snapshot::{ChecksumWriteResult, SnapshotRef};
 use delta_kernel::{Engine, Result, Snapshot};
 use rstest::rstest;
 use rstest_reuse::apply;
@@ -91,7 +91,7 @@ fn test_cross_product_read_write(
 /// stats. The sweep exercises neither, so the write succeeds unless a CRC already exists at this
 /// version, which is exactly known from the sweep.
 fn write_and_assert_checksum(
-    snap: &delta_kernel::snapshot::SnapshotRef,
+    snap: &SnapshotRef,
     log_state: &LogState,
     version: u64,
     engine: &dyn Engine,

@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, from_slice};
 
 use super::into_record_batch;
 use crate::arrow::json::WriterBuilder;
@@ -57,7 +57,7 @@ pub(crate) fn json_rows(batches: &[RecordBatch], explicit_nulls: bool) -> Kernel
         .build::<_, JsonArray>(Vec::new());
     writer.write_batches(&batches.iter().collect::<Vec<_>>())?;
     writer.finish()?;
-    let mut rows: Vec<Value> = serde_json::from_slice(&writer.into_inner())?;
+    let mut rows: Vec<Value> = from_slice(&writer.into_inner())?;
     rows.iter_mut().for_each(Value::sort_all_objects);
     rows.sort_by_cached_key(Value::to_string);
     Ok(rows)

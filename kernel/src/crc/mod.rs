@@ -18,6 +18,8 @@
 
 use std::collections::HashSet;
 
+use serde_json::from_slice;
+
 mod delta;
 mod file_size_histogram;
 mod file_stats;
@@ -38,7 +40,7 @@ pub(crate) use reader::read_crc_file_or_none;
 #[cfg(test)]
 pub(crate) use reader::try_read_crc_file;
 use serde::de::Deserializer;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, de, ser};
 pub use state::{DomainMetadataState, FileStatsState, SetTransactionState};
 #[allow(unused)]
 pub(crate) use writer::try_write_crc_file;
@@ -229,9 +231,9 @@ impl Crc {
 /// Refuses to serialize a degraded (non-`Complete`) CRC, so an invalid state can never
 /// round-trip through disk.
 impl Serialize for Crc {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> KernelResult<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> KernelResult<S::Ok, S::Error> {
         CrcRaw::try_from(self)
-            .map_err(serde::ser::Error::custom)?
+            .map_err(ser::Error::custom)?
             .serialize(serializer)
     }
 }
@@ -300,7 +302,7 @@ impl Crc {
     /// Returns an error for malformed JSON or invalid counts, statistics, or histogram fields.
     #[internal_api]
     pub(crate) fn try_from_json_bytes(bytes: &[u8], version: Version) -> KernelResult<Self> {
-        let raw: CrcRaw = serde_json::from_slice(bytes)?;
+        let raw: CrcRaw = from_slice(bytes)?;
         // Per the Delta protocol spec, numMetadata and numProtocol MUST be 1 in any CRC file.
         // Reject malformed files at the deserialization boundary so callers can trust the value.
         for (name, value) in [
@@ -416,7 +418,7 @@ where
                 .zip(&hist.total_bytes)
                 .position(|(count, bytes)| *count < 0 || *bytes < 0)
             {
-                return Err(serde::de::Error::custom(format!(
+                return Err(de::Error::custom(format!(
                     "CRC fileSizeHistogram has negative counts or bytes at bin {bin}"
                 )));
             }
@@ -426,7 +428,7 @@ where
                 hist.total_bytes,
             )
             .map(Some)
-            .map_err(serde::de::Error::custom)
+            .map_err(de::Error::custom)
         }
         None => Ok(None),
     }
@@ -732,6 +734,7 @@ mod tests {
     use std::collections::HashMap;
 
     use rstest::rstest;
+    use serde_json::{Value, from_str, to_string, to_value};
 
     use super::{
         Crc, CrcRaw, DeletedRecordCountsHistogram, DomainMetadataState,
@@ -877,7 +880,7 @@ mod tests {
             SetTransactionState::Partial(HashMap::new()),
             DomainMetadataState::Partial(HashMap::new()),
         );
-        let json = serde_json::to_value(&crc).unwrap();
+        let json = to_value(&crc).unwrap();
         // Partial is not authoritative for misses; persisting it would falsely promote
         // to `Complete(empty)` on the next read.
         assert!(json["setTransactions"].is_null());
@@ -895,7 +898,7 @@ mod tests {
             SetTransactionState::Partial(HashMap::new()),
             DomainMetadataState::Partial(partial),
         );
-        let json = serde_json::to_value(&crc).unwrap();
+        let json = to_value(&crc).unwrap();
         // Even non-empty Partial maps drop on serialize.
         assert!(json["domainMetadata"].is_null());
     }
@@ -911,7 +914,7 @@ mod tests {
             SetTransactionState::Partial(partial),
             DomainMetadataState::Partial(HashMap::new()),
         );
-        let json = serde_json::to_value(&crc).unwrap();
+        let json = to_value(&crc).unwrap();
         // Even non-empty Partial maps drop on serialize.
         assert!(json["setTransactions"].is_null());
     }
@@ -939,7 +942,7 @@ mod tests {
             DomainMetadataState::Complete(domains),
         );
 
-        let json_str = serde_json::to_string(&original).unwrap();
+        let json_str = to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
 
         assert_eq!(original, deserialized);
@@ -952,13 +955,13 @@ mod tests {
             DomainMetadataState::Complete(HashMap::new()),
         );
 
-        let json_str = serde_json::to_string(&original).unwrap();
+        let json_str = to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
 
         assert_eq!(original, deserialized);
 
         // Verify the JSON has empty arrays (not null)
-        let json_value = serde_json::to_value(&original).unwrap();
+        let json_value = to_value(&original).unwrap();
         assert_eq!(json_value["setTransactions"], serde_json::json!([]));
         assert_eq!(json_value["domainMetadata"], serde_json::json!([]));
     }
@@ -975,7 +978,7 @@ mod tests {
             DomainMetadataState::Partial(partial),
         );
 
-        let json_str = serde_json::to_string(&original).unwrap();
+        let json_str = to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
 
         assert_eq!(
@@ -996,7 +999,7 @@ mod tests {
             DomainMetadataState::Partial(HashMap::new()),
         );
 
-        let json_str = serde_json::to_string(&original).unwrap();
+        let json_str = to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
 
         assert_eq!(
@@ -1051,7 +1054,7 @@ mod tests {
         };
 
         // Round-trip through JSON
-        let json_str = serde_json::to_string(&crc).unwrap();
+        let json_str = to_string(&crc).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
 
         // Verify scalar fields survive the round-trip
@@ -1094,7 +1097,7 @@ mod tests {
             ..Default::default()
         };
 
-        let json = serde_json::to_value(&crc).unwrap();
+        let json = to_value(&crc).unwrap();
         assert_eq!(json["lastManifestCommit"]["version"], 5);
         assert_eq!(json["lastManifestCommit"]["contentRootVersion"], 3);
 
@@ -1119,7 +1122,7 @@ mod tests {
             file_stats_state: FileStatsState::Complete(FileStats::try_new(0, 0, None).unwrap()),
             ..Default::default()
         };
-        let mut json = serde_json::to_value(&crc).unwrap();
+        let mut json = to_value(&crc).unwrap();
         json["lastManifestCommit"] = serde_json::json!({
             "version": 3,
             "contentRootVersion": 5,
@@ -1143,7 +1146,7 @@ mod tests {
             version: 5,
             ..Default::default()
         };
-        let json = serde_json::to_value(&crc).unwrap();
+        let json = to_value(&crc).unwrap();
 
         let err = Crc::try_from_json_bytes(json.to_string().as_bytes(), 4).unwrap_err();
         assert!(
@@ -1229,8 +1232,7 @@ mod tests {
         #[case] file_counts: Vec<i64>,
         #[case] total_bytes: Vec<i64>,
     ) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc["fileSizeHistogram"] = serde_json::json!({
             "sortedBinBoundaries": [0, 1],
             "fileCounts": file_counts,
@@ -1266,11 +1268,10 @@ mod tests {
     )]
     fn de_duplicate_complete_state_is_rejected(
         #[case] field: &str,
-        #[case] value: serde_json::Value,
+        #[case] value: Value,
         #[case] message: &str,
     ) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc[field] = value;
         let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
@@ -1278,8 +1279,7 @@ mod tests {
 
     #[test]
     fn de_complete_domain_tombstone_is_rejected() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc["domainMetadata"] = serde_json::json!([
             {"domain": "example", "configuration": "{}", "removed": true}
         ]);
@@ -1296,8 +1296,7 @@ mod tests {
         #[case] total_bytes: Vec<i64>,
         #[case] message: &str,
     ) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
         crc["fileSizeHistogram"] = serde_json::json!({
             "sortedBinBoundaries": [0, 10],
             "fileCounts": file_counts,
@@ -1315,8 +1314,7 @@ mod tests {
         #[case] bins: Vec<i64>,
         #[case] message: &str,
     ) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc["deletedRecordCountsHistogramOpt"] = serde_json::json!({"deletedRecordCounts": bins});
         let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
@@ -1326,8 +1324,7 @@ mod tests {
     #[case::deleted_records("numDeletedRecordsOpt")]
     #[case::deletion_vectors("numDeletionVectorsOpt")]
     fn de_negative_deletion_total_is_rejected(#[case] field: &str) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc[field] = (-1).into();
         let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
         assert!(error.to_string().contains(field), "{error}");
@@ -1341,8 +1338,7 @@ mod tests {
         #[case] expected_deleted_records: Option<i64>,
         #[case] expected_deletion_vectors: Option<i64>,
     ) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc[field] = 0.into();
 
         let crc = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
@@ -1352,8 +1348,7 @@ mod tests {
 
     #[test]
     fn de_deleted_record_histogram_sum_overflow_is_rejected() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, i64::MAX, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, i64::MAX, 1, 1)).unwrap();
         crc["deletedRecordCountsHistogramOpt"] = serde_json::json!({
             "deletedRecordCounts": [i64::MAX, 1, 0, 0, 0, 0, 0, 0, 0, 0]
         });
@@ -1363,8 +1358,7 @@ mod tests {
 
     #[test]
     fn de_deleted_record_histogram_file_count_mismatch_is_rejected() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 2, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 2, 1, 1)).unwrap();
         crc["deletedRecordCountsHistogramOpt"] = serde_json::json!({
             "deletedRecordCounts": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         });
@@ -1384,8 +1378,7 @@ mod tests {
         #[case] num_deleted_records: Option<i64>,
         #[case] num_deletion_vectors: Option<i64>,
     ) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(table_size, num_files, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(table_size, num_files, 1, 1)).unwrap();
         crc["allFiles"] = serde_json::json!([{
             "path": "part.parquet",
             "partitionValues": {},
@@ -1405,8 +1398,7 @@ mod tests {
 
     #[test]
     fn de_all_files_rejects_duplicate_paths() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(10, 2, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(10, 2, 1, 1)).unwrap();
         let add = serde_json::json!({
             "path": "part.parquet", "partitionValues": {}, "size": 5,
             "modificationTime": 0, "dataChange": false
@@ -1456,8 +1448,7 @@ mod tests {
 
     #[test]
     fn de_all_files_file_size_histogram_bins_are_validated() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
         crc["allFiles"] = serde_json::json!([{
             "path": "part.parquet", "partitionValues": {}, "size": 5,
             "modificationTime": 0, "dataChange": false
@@ -1471,8 +1462,7 @@ mod tests {
 
     #[test]
     fn de_all_files_matching_file_size_histogram_is_accepted() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
         crc["allFiles"] = serde_json::json!([{
             "path": "part.parquet", "partitionValues": {}, "size": 5,
             "modificationTime": 0, "dataChange": false
@@ -1485,8 +1475,7 @@ mod tests {
 
     #[test]
     fn de_all_files_drops_null_partition_values() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
         crc["allFiles"] = serde_json::json!([{
             "path": "part.parquet",
             "partitionValues": {"null_part": null, "value_part": "x"},
@@ -1505,12 +1494,8 @@ mod tests {
     #[rstest]
     #[case::absent(None, false)]
     #[case::present_empty(Some(serde_json::json!([])), true)]
-    fn de_all_files_preserves_absent_vs_empty(
-        #[case] value: Option<serde_json::Value>,
-        #[case] present: bool,
-    ) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
+    fn de_all_files_preserves_absent_vs_empty(#[case] value: Option<Value>, #[case] present: bool) {
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         if let Some(value) = value {
             crc["allFiles"] = value;
         }
@@ -1549,11 +1534,10 @@ mod tests {
         "Unsupported deletion vector format option"
     )]
     fn de_all_files_validates_deletion_vector(
-        #[case] deletion_vector: serde_json::Value,
+        #[case] deletion_vector: Value,
         #[case] message: &str,
     ) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(5, 1, 1, 1)).unwrap();
         crc["allFiles"] = serde_json::json!([{
             "path": "part.parquet", "partitionValues": {}, "size": 5,
             "modificationTime": 0, "dataChange": false,
@@ -1583,7 +1567,7 @@ mod tests {
             ..Default::default()
         };
 
-        let json = serde_json::to_value(crc).unwrap();
+        let json = to_value(crc).unwrap();
         for field in [
             "txnId",
             "allFiles",
@@ -1602,9 +1586,8 @@ mod tests {
     #[case::negative(vec![-1], "negative file size")]
     #[case::overflow(vec![i64::MAX, 1], "allFiles table size overflow")]
     fn de_invalid_all_file_sizes_are_rejected(#[case] sizes: Vec<i64>, #[case] message: &str) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, sizes.len() as i64, 1, 1)).unwrap();
-        crc["allFiles"] = serde_json::Value::Array(
+        let mut crc: Value = from_str(&crc_json_with_counts(0, sizes.len() as i64, 1, 1)).unwrap();
+        crc["allFiles"] = Value::Array(
             sizes
                 .into_iter()
                 .enumerate()
@@ -1622,8 +1605,7 @@ mod tests {
 
     #[test]
     fn de_all_files_deleted_record_total_overflow_is_rejected() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(2, 2, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(2, 2, 1, 1)).unwrap();
         crc["allFiles"] = serde_json::json!([
             {
                 "path": "part-0.parquet", "partitionValues": {}, "size": 1,
@@ -1656,8 +1638,7 @@ mod tests {
         #[case] cardinality: i64,
         #[case] bin: usize,
     ) {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 1, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 1, 1, 1)).unwrap();
         crc["numDeletedRecordsOpt"] = cardinality.into();
         crc["numDeletionVectorsOpt"] = 1.into();
         crc["allFiles"] = serde_json::json!([{
@@ -1676,8 +1657,7 @@ mod tests {
 
     #[test]
     fn de_ict_enabled_metadata_requires_crc_timestamp() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc["metadata"]["configuration"]["delta.enableInCommitTimestamps"] =
             serde_json::json!("true");
         let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
@@ -1689,8 +1669,7 @@ mod tests {
 
     #[test]
     fn de_ict_enablement_value_is_case_sensitive() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
+        let mut crc: Value = from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
         crc["metadata"]["configuration"][ENABLE_IN_COMMIT_TIMESTAMPS] = serde_json::json!("True");
         Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
     }
@@ -1746,7 +1725,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let err = serde_json::to_string(&crc).unwrap_err().to_string();
+        let err = to_string(&crc).unwrap_err().to_string();
         assert!(
             err.contains("Cannot serialize CRC"),
             "expected serialize-rejection error, got: {err}"
@@ -1850,7 +1829,7 @@ mod tests {
         );
         let crc = Crc::try_from_json_bytes(legacy_json.as_bytes(), 0).unwrap();
 
-        let serialized = serde_json::to_value(&crc).unwrap();
+        let serialized = to_value(&crc).unwrap();
         assert!(serialized.get("fileSizeHistogram").is_some());
         assert!(serialized.get("histogramOpt").is_none());
     }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +11,8 @@ pub enum Operation {
     ReadWrite,
 }
 
-impl std::fmt::Display for Operation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Operation::Read => write!(f, "READ"),
             Operation::ReadWrite => write!(f, "READ_WRITE"),
@@ -43,8 +44,8 @@ pub struct StorageCredential {
 
 // Manual `Debug` that redacts `config`: it holds live secrets (`s3.secret-access-key`,
 // `azure.sas-token`, `gcs.oauth-token`) that must not leak into logs or error output.
-impl std::fmt::Debug for StorageCredential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for StorageCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StorageCredential")
             .field("prefix", &self.prefix)
             .field("operation", &self.operation)
@@ -59,6 +60,8 @@ impl std::fmt::Debug for StorageCredential {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::from_str;
+
     use super::*;
 
     #[test]
@@ -66,7 +69,7 @@ mod tests {
         // Local `file://` storage: the server sends an empty `config` object (no cloud keys
         // apply) and omits the nullable `expiration-time-ms`.
         let json = r#"{"prefix":"file:///tmp/t/","operation":"READ_WRITE","config":{}}"#;
-        let cred: StorageCredential = serde_json::from_str(json).unwrap();
+        let cred: StorageCredential = from_str(json).unwrap();
         assert_eq!(cred.operation, Operation::ReadWrite);
         assert_eq!(cred.expiration_time_ms, None);
         assert!(cred.config.is_empty());
@@ -99,7 +102,7 @@ mod tests {
             "expiration-time-ms":123,
             "config":{"s3.access-key-id":"ak","s3.secret-access-key":"sk"}
         }]}"#;
-        let resp: CredentialsResponse = serde_json::from_str(json).unwrap();
+        let resp: CredentialsResponse = from_str(json).unwrap();
         assert_eq!(resp.storage_credentials.len(), 1);
         let cred = &resp.storage_credentials[0];
         assert_eq!(cred.prefix, "s3://b/t/");

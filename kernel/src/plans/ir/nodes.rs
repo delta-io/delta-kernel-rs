@@ -4,6 +4,7 @@
 //! below.
 
 use std::collections::HashMap;
+use std::iter;
 use std::sync::{Arc, LazyLock};
 
 use derive_more::From;
@@ -912,7 +913,7 @@ impl Aggregate {
     /// (e.g. [`max`](AggregateBuilder::max)), and finalize the aggregate by calling
     /// [`build`](AggregateBuilder::build). The output schema follows aggregator insertion order.
     pub fn ungrouped(input_schema: SchemaRef) -> AggregateBuilder {
-        Self::group_by(input_schema, std::iter::empty::<ColumnName>())
+        Self::group_by(input_schema, iter::empty::<ColumnName>())
     }
 
     /// Starts building an [`Aggregate`] over `input_schema`, grouped by `grouping_keys`. Add
@@ -1569,6 +1570,8 @@ pub struct UnionAll;
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData};
 
     use super::*;
@@ -1763,7 +1766,7 @@ mod tests {
 
     #[test]
     fn values_from_iter_empty_still_carries_schema() {
-        let values: Values = std::iter::empty::<Person>().collect();
+        let values: Values = iter::empty::<Person>().collect();
         assert!(values.rows.is_empty());
         assert_eq!(values.schema.num_fields(), 2);
     }

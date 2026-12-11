@@ -173,7 +173,7 @@ fn contains_metadata_column(data_type: &DataType) -> bool {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use serde_json::{Value, json};
+    use serde_json::{Value, from_value, json, to_value};
 
     use super::*;
     #[cfg(feature = "declarative-plans")]
@@ -192,8 +192,8 @@ mod tests {
          "nullable":true, "metadata":{}}
     ]}, "class":"VectorUDT", "extension":null}))]
     fn round_trip(#[case] value: Value) {
-        let data_type: DataType = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(data_type).unwrap(), value);
+        let data_type: DataType = from_value(value.clone()).unwrap();
+        assert_eq!(to_value(data_type).unwrap(), value);
     }
 
     #[rstest]
@@ -223,7 +223,7 @@ mod tests {
              "metadata":{"delta.metadataSpec":"row_commit_version"}}
         ]}, "valueContainsNull":false}}), "metadata column")]
     fn reject_invalid(#[case] value: Value, #[case] message: &str) {
-        let error = serde_json::from_value::<DataType>(value).unwrap_err();
+        let error = from_value::<DataType>(value).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
     }
 
@@ -268,11 +268,8 @@ mod tests {
     ) {
         let with_annotation = |annotation| {
             DataType::from(
-                UserDefinedType::try_new(
-                    physical_type.clone(),
-                    serde_json::from_value(annotation).unwrap(),
-                )
-                .unwrap(),
+                UserDefinedType::try_new(physical_type.clone(), from_value(annotation).unwrap())
+                    .unwrap(),
             )
         };
         let source = wrap(with_annotation(source_annotation));

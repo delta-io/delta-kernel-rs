@@ -32,7 +32,9 @@
 //! so decoding older-commit rows against the target snapshot's names reads them wrong.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+#[cfg(feature = "default-engine-base")]
+use std::ptr;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use delta_kernel::incremental_scan::{IncrementalScanStream, IncrementalScanSummary};
 use delta_kernel::log_replay::FileActionKey;
@@ -263,7 +265,7 @@ fn next_arrow_batch(
     stream: &mut IncrementalScanStream,
 ) -> KernelResult<*mut ScanMetadataArrowResult> {
     let Some(filtered) = stream.next().transpose()? else {
-        return Ok(std::ptr::null_mut());
+        return Ok(ptr::null_mut());
     };
     let (engine_data, selection_vector) = filtered.into_parts();
     let arrow_data = ArrowFFIData::try_from_engine_data(engine_data)?;
@@ -313,7 +315,7 @@ fn incremental_scan_stream_into_summary_impl(
 
 fn lock_stream(
     stream: &FfiIncrementalScanStream,
-) -> KernelResult<std::sync::MutexGuard<'_, Option<IncrementalScanStream>>> {
+) -> KernelResult<MutexGuard<'_, Option<IncrementalScanStream>>> {
     stream
         .stream
         .lock()
@@ -436,12 +438,14 @@ pub unsafe extern "C" fn free_incremental_scan_summary(
 mod tests {
     use std::cell::RefCell;
     use std::ffi::c_void;
+    use std::ptr;
     use std::sync::Arc;
 
     use delta_kernel::KernelResult;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use test_utils::{TestAction, actions_to_string, add_commit};
+    use tokio::runtime::Handle as TokioHandle;
 
     use super::*;
     use crate::error::FFIKernelError;
@@ -533,7 +537,7 @@ mod tests {
         summary: &Handle<SharedIncrementalScanSummary>,
     ) -> Vec<(String, Option<String>)> {
         let keys = RefCell::new(Vec::new());
-        let ctx = Some(std::ptr::NonNull::from_ref(&keys).cast());
+        let ctx = Some(ptr::NonNull::from_ref(&keys).cast());
         unsafe {
             incremental_scan_summary_visit_live_adds(summary.shallow_copy(), ctx, collect_key)
         };
@@ -544,7 +548,7 @@ mod tests {
         summary: &Handle<SharedIncrementalScanSummary>,
     ) -> Vec<(String, Option<String>)> {
         let keys = RefCell::new(Vec::new());
-        let ctx = Some(std::ptr::NonNull::from_ref(&keys).cast());
+        let ctx = Some(ptr::NonNull::from_ref(&keys).cast());
         unsafe { incremental_scan_summary_visit_removes(summary.shallow_copy(), ctx, collect_key) };
         keys.into_inner()
     }
@@ -877,7 +881,7 @@ mod tests {
             snapshot_incremental_scan_builder(snapshot.shallow_copy(), 0, engine.shallow_copy())
         };
         let mut predicate = EnginePredicate {
-            predicate: std::ptr::null_mut(),
+            predicate: ptr::null_mut(),
             visitor: visit_id_gt_25,
         };
         let builder = unsafe {
@@ -920,7 +924,7 @@ mod tests {
         };
         // `id > 25` is fine to decode, but we point the visitor at a missing column below.
         let mut predicate = EnginePredicate {
-            predicate: std::ptr::null_mut(),
+            predicate: ptr::null_mut(),
             visitor: visit_nonexistent_gt_25,
         };
         let builder = unsafe {
@@ -986,7 +990,7 @@ mod tests {
             snapshot_incremental_scan_builder(snapshot.shallow_copy(), 0, engine.shallow_copy())
         };
         let mut predicate = EnginePredicate {
-            predicate: std::ptr::null_mut(),
+            predicate: ptr::null_mut(),
             visitor: visit_id_gt_25,
         };
         let builder = unsafe {
@@ -1073,9 +1077,7 @@ mod tests {
             .unwrap();
         }
 
-        let executor = Arc::new(TokioMultiThreadExecutor::new(
-            tokio::runtime::Handle::current(),
-        ));
+        let executor = Arc::new(TokioMultiThreadExecutor::new(TokioHandle::current()));
         let engine = engine_to_handle(
             Arc::new(
                 DefaultEngineBuilder::new(storage.clone())

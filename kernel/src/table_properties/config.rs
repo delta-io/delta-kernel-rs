@@ -5,6 +5,7 @@
 //! by create-table separately and are rejected on update.
 
 use std::collections::HashMap;
+use std::time;
 
 use super::deserialize::{
     parse_bool, parse_column_names, parse_interval_strict, parse_positive_int,
@@ -452,7 +453,7 @@ fn retention_or_default(
     key: &str,
     default: &str,
     operation: PropertySetOperation,
-) -> KernelResult<(String, std::time::Duration)> {
+) -> KernelResult<(String, time::Duration)> {
     let Some(raw) = table_properties.get(key) else {
         let duration = parse_interval_strict(default).ok_or_else(|| {
             KernelError::internal_error(format!("invalid built-in retention default '{default}'"))

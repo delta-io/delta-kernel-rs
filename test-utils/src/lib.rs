@@ -197,7 +197,9 @@ define_sweeps! {
 }
 use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::{error, fs, io, path, str};
 
 pub use counting_reporter::{
     CapturingReporter, CountingReporter, RelaxedCounter, SnapshotCompletionStatus,
@@ -214,7 +216,7 @@ use delta_kernel::arrow::array::{
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::compute::concat;
 use delta_kernel::arrow::datatypes::{
-    DataType as ArrowDataType, Field, Int64Type, Schema as ArrowSchema,
+    DataType as ArrowDataType, Field, Fields, Int64Type, Schema as ArrowSchema,
 };
 use delta_kernel::arrow::error::ArrowError;
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
@@ -234,7 +236,8 @@ use delta_kernel::parquet::arrow::arrow_writer::ArrowWriter;
 use delta_kernel::parquet::file::properties::WriterProperties;
 use delta_kernel::scan::Scan;
 use delta_kernel::schema::{
-    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructType, ToSchema, schema_ref,
+    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType, ToSchema,
+    schema_ref,
 };
 use delta_kernel::table_features::{assign_column_mapping_metadata, find_max_column_id_in_schema};
 use delta_kernel::transaction::{
@@ -257,18 +260,24 @@ use delta_kernel_default_engine::storage::store_from_url;
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use itertools::Itertools;
 pub use json_read_capture::JsonReadCapture;
-use serde_json::{Deserializer, json, to_vec};
-use tracing::subscriber::DefaultGuard;
+use serde_json::{Deserializer, Map, Value, from_str, from_value, json, to_string, to_vec};
+use tar::Archive;
+use tempfile::{TempDir, tempdir};
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tracing::subscriber::{DefaultGuard, set_default};
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{fmt, registry};
 use url::Url;
+use uuid::Uuid;
 
 /// unpack the test data from {test_parent_dir}/{test_name}.tar.zst into a temp dir, and return the
 /// dir it was unpacked into
-pub fn load_test_data(test_parent_dir: &str, test_name: &str) -> KernelResult<tempfile::TempDir> {
+pub fn load_test_data(test_parent_dir: &str, test_name: &str) -> KernelResult<TempDir> {
     let path = format!("{test_parent_dir}/{test_name}.tar.zst");
-    let tar = zstd::Decoder::new(std::fs::File::open(path)?)?;
-    let mut archive = tar::Archive::new(tar);
-    let temp_dir = tempfile::tempdir()?;
+    let tar = zstd::Decoder::new(fs::File::open(path)?)?;
+    let mut archive = Archive::new(tar);
+    let temp_dir = tempdir()?;
     archive.unpack(temp_dir.path())?;
     Ok(temp_dir)
 }
@@ -289,10 +298,10 @@ pub fn load_test_data(test_parent_dir: &str, test_name: &str) -> KernelResult<te
 /// This function copies ALL files and subdirectories, including any test artifacts
 /// that may have been created in the source directory. Ensure the source directory
 /// contains only the intended baseline data.
-pub fn copy_directory(source: &std::path::Path, dest: &std::path::Path) -> KernelResult<()> {
-    std::fs::create_dir_all(dest)?;
+pub fn copy_directory(source: &path::Path, dest: &path::Path) -> KernelResult<()> {
+    fs::create_dir_all(dest)?;
 
-    for entry in std::fs::read_dir(source)? {
+    for entry in fs::read_dir(source)? {
         let entry = entry?;
         let path = entry.path();
         let file_name = entry.file_name();
@@ -301,7 +310,7 @@ pub fn copy_directory(source: &std::path::Path, dest: &std::path::Path) -> Kerne
         if path.is_dir() {
             copy_directory(&path, &dest_path)?;
         } else {
-            std::fs::copy(&path, &dest_path)?;
+            fs::copy(&path, &dest_path)?;
         }
     }
 
@@ -473,7 +482,7 @@ pub fn create_log_path(table_root: impl AsRef<str>, commit_path: Path) -> LogPat
 }
 
 pub fn staged_commit_path_for_version(version: u64) -> Path {
-    let uuid = uuid::Uuid::new_v4();
+    let uuid = Uuid::new_v4();
     let path = format!("_delta_log/_staged_commits/{version:020}.{uuid}.json");
     Path::from(path.as_str())
 }
@@ -717,7 +726,7 @@ pub fn replace_column(batch: &RecordBatch, field: &str, column: ArrayRef) -> Rec
 }
 
 pub fn create_default_engine(
-    table_root: &url::Url,
+    table_root: &Url,
 ) -> KernelResult<Arc<DefaultEngine<TokioBackgroundExecutor>>> {
     create_default_engine_with_batch(table_root, None)
 }
@@ -726,7 +735,7 @@ pub fn create_default_engine(
 ///
 /// Uses `TokioBackgroundExecutor` as the default executor.
 pub fn create_default_engine_with_batch(
-    table_root: &url::Url,
+    table_root: &Url,
     batch_size: Option<usize>,
 ) -> KernelResult<Arc<DefaultEngine<TokioBackgroundExecutor>>> {
     let store = store_from_url(table_root)?;
@@ -741,12 +750,10 @@ pub fn create_default_engine_with_batch(
 ///
 /// Uses `TokioBackgroundExecutor` as the default executor.
 pub fn create_default_engine_mt_executor(
-    table_root: &url::Url,
+    table_root: &Url,
 ) -> KernelResult<Arc<DefaultEngine<TokioMultiThreadExecutor>>> {
     let store = store_from_url(table_root)?;
-    let task_executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let task_executor = Arc::new(TokioMultiThreadExecutor::new(Handle::current()));
     Ok(Arc::new(
         DefaultEngineBuilder::new(store)
             .with_task_executor(task_executor)
@@ -765,20 +772,16 @@ pub fn create_default_engine_mt_executor(
 /// ```ignore
 /// let (_temp_dir, table_path, engine) = test_table_setup()?;
 /// ```
-pub fn test_table_setup() -> KernelResult<(
-    tempfile::TempDir,
-    String,
-    Arc<DefaultEngine<TokioBackgroundExecutor>>,
-)> {
-    let temp_dir =
-        tempfile::tempdir().map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
+pub fn test_table_setup()
+-> KernelResult<(TempDir, String, Arc<DefaultEngine<TokioBackgroundExecutor>>)> {
+    let temp_dir = tempdir().map_err(|e| KernelError::generic(e.to_string()))?;
     let table_path = temp_dir
         .path()
         .to_str()
-        .ok_or_else(|| delta_kernel::KernelError::generic("Invalid path"))?
+        .ok_or_else(|| KernelError::generic("Invalid path"))?
         .to_string();
-    let table_url = url::Url::from_directory_path(&table_path)
-        .map_err(|_| delta_kernel::KernelError::generic("Invalid URL"))?;
+    let table_url =
+        Url::from_directory_path(&table_path).map_err(|_| KernelError::generic("Invalid URL"))?;
     let engine = create_default_engine(&table_url)?;
     Ok((temp_dir, table_path, engine))
 }
@@ -789,19 +792,18 @@ pub fn test_table_setup() -> KernelResult<(
 /// Returns `(temp_dir, table_path, engine)` for use in integration tests.
 /// The `temp_dir` must be kept alive for the duration of the test to prevent cleanup.
 pub fn test_table_setup_mt() -> KernelResult<(
-    tempfile::TempDir,
+    TempDir,
     String,
     Arc<DefaultEngine<TokioMultiThreadExecutor>>,
 )> {
-    let temp_dir =
-        tempfile::tempdir().map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
+    let temp_dir = tempdir().map_err(|e| KernelError::generic(e.to_string()))?;
     let table_path = temp_dir
         .path()
         .to_str()
-        .ok_or_else(|| delta_kernel::KernelError::generic("Invalid path"))?
+        .ok_or_else(|| KernelError::generic("Invalid path"))?
         .to_string();
-    let table_url = url::Url::from_directory_path(&table_path)
-        .map_err(|_| delta_kernel::KernelError::generic("Invalid URL"))?;
+    let table_url =
+        Url::from_directory_path(&table_path).map_err(|_| KernelError::generic("Invalid URL"))?;
     let engine = create_default_engine_mt_executor(&table_url)?;
     Ok((temp_dir, table_path, engine))
 }
@@ -937,7 +939,7 @@ async fn create_table_impl(
     } else {
         (schema, 0i64)
     };
-    let schema = serde_json::to_string(&schema)?;
+    let schema = to_string(&schema)?;
 
     let protocol = if use_37_protocol {
         json!({
@@ -958,7 +960,7 @@ async fn create_table_impl(
     };
 
     let configuration = {
-        let mut config = serde_json::Map::new();
+        let mut config = Map::new();
 
         if reader_features.contains(&"columnMapping") {
             config.insert(
@@ -1228,11 +1230,7 @@ pub fn read_scan(scan: &Scan, engine: Arc<dyn Engine>) -> Result<Vec<RecordBatch
         .try_collect()
 }
 
-pub fn test_read(
-    expected: &ArrowEngineData,
-    url: &Url,
-    engine: Arc<dyn Engine>,
-) -> delta_kernel::Result<()> {
+pub fn test_read(expected: &ArrowEngineData, url: &Url, engine: Arc<dyn Engine>) -> Result<()> {
     let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
     let scan = snapshot.scan_builder().build()?;
     let batches = read_scan(&scan, engine)?;
@@ -1290,10 +1288,10 @@ pub async fn insert_data_with<E: TaskExecutor>(
     data_change: bool,
     is_blind_append: bool,
 ) -> Result<CommitResult> {
-    let arrow_schema = TryFromKernel::try_from_kernel(snapshot.schema().as_ref())
-        .map_err(delta_kernel::KernelError::from)?;
+    let arrow_schema =
+        TryFromKernel::try_from_kernel(snapshot.schema().as_ref()).map_err(KernelError::from)?;
     let batch = RecordBatch::try_new(Arc::new(arrow_schema), columns)
-        .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
+        .map_err(|e| KernelError::generic(e.to_string()))?;
     let operation = match operation {
         "WRITE" => UpdateTableOperation::Write,
         "STREAMING UPDATE" => UpdateTableOperation::StreamingUpdate,
@@ -1388,7 +1386,7 @@ impl Committer for TestCatalogCommitter {
 pub fn load_and_begin_transaction(
     table_url: impl AsRef<str>,
     engine: &dyn Engine,
-) -> delta_kernel::Result<Transaction> {
+) -> Result<Transaction> {
     load_and_begin_transaction_with(
         table_url,
         engine,
@@ -1411,7 +1409,7 @@ pub fn load_and_begin_transaction_with(
     engine_info: impl Into<String>,
     data_change: bool,
     configure: impl FnOnce(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuilder,
-) -> delta_kernel::Result<Transaction> {
+) -> Result<Transaction> {
     let snapshot = Snapshot::builder_for(table_url).build(engine)?;
     begin_transaction_with(
         snapshot,
@@ -1425,10 +1423,10 @@ pub fn load_and_begin_transaction_with(
 
 // Helper function to set json values in a serde_json Values
 pub fn set_json_value(
-    value: &mut serde_json::Value,
+    value: &mut Value,
     path: &str,
-    new_value: serde_json::Value,
-) -> KernelResult<(), Box<dyn std::error::Error>> {
+    new_value: Value,
+) -> KernelResult<(), Box<dyn error::Error>> {
     let mut path_string = path.replace(".", "/");
     path_string.insert(0, '/');
     let v = value
@@ -1598,9 +1596,9 @@ pub fn cm_properties(mode: &str) -> Vec<(&str, &str)> {
 /// Resolves a nested field in a [`StructType`] schema by path. Returns an error if any
 /// segment is missing or a non-terminal segment is not a struct type.
 pub fn resolve_field<'a>(
-    schema: &'a delta_kernel::schema::StructType,
+    schema: &'a StructType,
     path: &[impl AsRef<str>],
-) -> KernelResult<&'a delta_kernel::schema::StructField, String> {
+) -> KernelResult<&'a StructField, String> {
     let path_str: Vec<&str> = path.iter().map(|s| s.as_ref()).collect();
     let display = path_str.join(".");
     let (last, rest) = path.split_last().ok_or_else(|| "empty path".to_string())?;
@@ -1610,7 +1608,7 @@ pub fn resolve_field<'a>(
             .field(name.as_ref())
             .ok_or_else(|| format!("schema missing field '{display}'"))?;
         current = match field.data_type() {
-            delta_kernel::schema::DataType::Struct(s) => s,
+            DataType::Struct(s) => s,
             _ => return Err(format!("expected struct at '{display}'")),
         };
     }
@@ -1628,7 +1626,7 @@ pub fn resolve_field<'a>(
 /// // Given schema: { address: { street: string, city: string } }
 /// assert_schema_has_field(&schema, &["address".into(), "street".into()]);
 /// ```
-pub fn assert_schema_has_field(schema: &delta_kernel::schema::StructType, path: &[String]) {
+pub fn assert_schema_has_field(schema: &StructType, path: &[String]) {
     resolve_field(schema, path).unwrap();
 }
 
@@ -1679,7 +1677,7 @@ pub fn assert_row_ids_unique(batches: &[RecordBatch]) {
 pub fn create_add_files_metadata(
     add_files_schema: &SchemaRef,
     files: Vec<(&str, i64, i64, Option<i64>)>,
-) -> KernelResult<Box<dyn delta_kernel::EngineData>> {
+) -> KernelResult<Box<dyn EngineData>> {
     let num_files = files.len();
 
     // Build arrays for each file
@@ -1724,8 +1722,7 @@ pub fn create_add_files_metadata(
 
     // Build stats struct with all fields: numRecords, nullCount, minValues, maxValues, tightBounds
     // nullCount, minValues, maxValues are empty structs (structure depends on data schema)
-    let empty_struct_fields: delta_kernel::arrow::datatypes::Fields =
-        Vec::<Arc<Field>>::new().into();
+    let empty_struct_fields: Fields = Vec::<Arc<Field>>::new().into();
     let empty_struct = StructArray::new_empty_fields(num_files, None);
     let tight_bounds_array = BooleanArray::from(vec![true; num_files]);
 
@@ -1782,7 +1779,7 @@ pub fn create_add_files_metadata(
 /// snapshot.
 pub async fn write_batch_to_table(
     snapshot: &Arc<Snapshot>,
-    engine: &DefaultEngine<impl delta_kernel_default_engine::executor::TaskExecutor>,
+    engine: &DefaultEngine<impl TaskExecutor>,
     data: RecordBatch,
     partition_values: HashMap<String, Scalar>,
 ) -> Result<Arc<Snapshot>> {
@@ -1809,7 +1806,7 @@ pub async fn write_batch_to_table(
         .await?;
     txn.add_files(add_meta);
     match txn.commit(engine)? {
-        delta_kernel::transaction::CommitResult::Committed(c) => Ok(c
+        CommitResult::Committed(c) => Ok(c
             .post_commit_snapshot()
             .expect("Failed to get post_commit_snapshot")
             .clone()),
@@ -1820,7 +1817,7 @@ pub async fn write_batch_to_table(
 /// An add info extracted from the log segment.
 pub struct AddInfo {
     pub path: String,
-    pub stats: Option<serde_json::Value>,
+    pub stats: Option<Value>,
 }
 
 /// A [`CancellationToken`] for tests. Start uncancelled and flip it with
@@ -1833,8 +1830,8 @@ pub struct AddInfo {
 /// `is_cancelled` poll.
 #[derive(Debug, Default)]
 pub struct TestCancellationToken {
-    cancelled: std::sync::atomic::AtomicBool,
-    notify: tokio::sync::Notify,
+    cancelled: AtomicBool,
+    notify: Notify,
 }
 
 impl TestCancellationToken {
@@ -1848,15 +1845,14 @@ impl TestCancellationToken {
     /// Request cancellation, waking any future returned by
     /// [`cancelled_future`](CancellationToken::cancelled_future).
     pub fn cancel(&self) {
-        self.cancelled
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 }
 
 impl CancellationToken for TestCancellationToken {
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        self.cancelled.load(Ordering::SeqCst)
     }
 
     fn cancelled_future(&self) -> CancelledFuture<'_> {
@@ -2067,7 +2063,7 @@ pub fn read_add_infos(snapshot: &Snapshot, engine: &impl Engine) -> KernelResult
             if let Some(path) = path_arr.and_then(|a| (!a.is_null(i)).then(|| a.value(i))) {
                 let stats = stats_arr
                     .and_then(|a| (!a.is_null(i)).then(|| a.value(i)))
-                    .map(serde_json::from_str)
+                    .map(from_str)
                     .transpose()?;
                 actions.push(AddInfo {
                     path: path.to_string(),
@@ -2085,7 +2081,7 @@ pub fn create_table_and_load_snapshot(
     schema: SchemaRef,
     engine: &dyn Engine,
     properties: &[(&str, &str)],
-) -> delta_kernel::Result<Arc<Snapshot>> {
+) -> Result<Arc<Snapshot>> {
     use delta_kernel::committer::FileSystemCommitter;
     use delta_kernel::transaction::create_table::create_table;
 
@@ -2094,18 +2090,18 @@ pub fn create_table_and_load_snapshot(
         .build(engine, Box::new(FileSystemCommitter::new()))?
         .commit(engine)?;
 
-    let table_url = delta_kernel::try_parse_uri(table_path)?;
+    let table_url = try_parse_uri(table_path)?;
     Snapshot::builder_for(table_url).build(engine)
 }
 
 // Writer that captures log output into a shared buffer for test assertions
 pub struct LogWriter(pub Arc<Mutex<Vec<u8>>>);
 
-impl std::io::Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+impl io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().write(buf)
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.0.lock().unwrap().flush()
     }
 }
@@ -2127,9 +2123,9 @@ impl LoggingTest {
     pub fn new() -> Self {
         let logs = Arc::new(Mutex::new(Vec::new()));
         let logs_clone = logs.clone();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::registry().with(
-                tracing_subscriber::fmt::layer()
+        let _guard = set_default(
+            registry().with(
+                fmt::layer()
                     .with_writer(move || LogWriter(logs_clone.clone()))
                     .with_ansi(false),
             ),
@@ -2147,12 +2143,12 @@ pub fn read_actions_from_commit(
     table_url: &Url,
     version: u64,
     action_type: &str,
-) -> KernelResult<Vec<serde_json::Value>> {
+) -> KernelResult<Vec<Value>> {
     let table_path = table_url.to_file_path().expect("should be a file URL");
     let commit_path = table_path.join(format!("_delta_log/{version:020}.json"));
-    let content = std::fs::read_to_string(commit_path)?;
-    let parsed: Vec<serde_json::Value> = Deserializer::from_str(&content)
-        .into_iter::<serde_json::Value>()
+    let content = fs::read_to_string(commit_path)?;
+    let parsed: Vec<Value> = Deserializer::from_str(&content)
+        .into_iter::<Value>()
         .try_collect()?;
     Ok(parsed
         .into_iter()
@@ -2206,7 +2202,7 @@ pub fn get_materialized_row_tracking_column_names(
         .first()
         .and_then(|m| m.get("configuration"))
         .cloned()
-        .unwrap_or(serde_json::Value::Object(Default::default()));
+        .unwrap_or(Value::Object(Default::default()));
     Ok(MaterializedRowTrackingColumnNames {
         row_id_column_name: config["delta.rowTracking.materializedRowIdColumnName"]
             .as_str()
@@ -2230,17 +2226,16 @@ pub async fn read_metadata_configuration_from_store(
     store: &DynObjectStore,
     version: u64,
 ) -> KernelResult<HashMap<String, String>> {
-    let path =
-        delta_kernel::object_store::path::Path::from(format!("_delta_log/{version:020}.json"));
+    let path = Path::from(format!("_delta_log/{version:020}.json"));
     let get_result = store.get(&path).await?;
     let bytes = get_result.bytes().await?;
     let mut config = HashMap::new();
-    for line in std::str::from_utf8(&bytes)?.lines() {
-        let v: serde_json::Value = serde_json::from_str(line)?;
+    for line in str::from_utf8(&bytes)?.lines() {
+        let v: Value = from_str(line)?;
         if let Some(c) = v.get("metaData").and_then(|m| m.get("configuration"))
             && c.is_object()
         {
-            let entries: HashMap<String, String> = serde_json::from_value(c.clone())?;
+            let entries: HashMap<String, String> = from_value(c.clone())?;
             config.extend(entries);
         }
     }
@@ -2253,7 +2248,7 @@ pub fn remove_all_and_get_remove_actions(
     snapshot: &Arc<Snapshot>,
     table_url: &Url,
     engine: &impl Engine,
-) -> Result<Vec<serde_json::Value>> {
+) -> Result<Vec<Value>> {
     let scan = snapshot.clone().scan_builder().build()?;
     let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>>>()?;
 
@@ -2282,16 +2277,16 @@ pub fn remove_all_and_get_remove_actions(
 /// ```json
 /// { "array_in_map.key": 100 }
 /// ```
-pub fn nested_ids_json(entries: &[(&str, i64)]) -> serde_json::Value {
-    let obj: serde_json::Map<String, serde_json::Value> = entries
+pub fn nested_ids_json(entries: &[(&str, i64)]) -> Value {
+    let obj: Map<String, Value> = entries
         .iter()
-        .map(|(k, v)| (k.to_string(), serde_json::Value::from(*v)))
+        .map(|(k, v)| (k.to_string(), Value::from(*v)))
         .collect();
-    serde_json::Value::Object(obj)
+    Value::Object(obj)
 }
 
 /// Asserts that `action["partitionValues"]` contains the given key with the expected value.
-pub fn assert_partition_values(action: &serde_json::Value, key: &str, expected_value: &str) {
+pub fn assert_partition_values(action: &Value, key: &str, expected_value: &str) {
     let pv = action["partitionValues"]
         .as_object()
         .expect("action should have partitionValues");

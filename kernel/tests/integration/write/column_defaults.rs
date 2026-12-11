@@ -1,9 +1,9 @@
 //! Integration tests for the `allowColumnDefaults` writer feature.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::{error, fs, result};
 
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use delta_kernel::arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
@@ -23,8 +23,10 @@ use delta_kernel::table_features::{
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table as kernel_create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{Engine, KernelError, KernelResult, Snapshot};
+use delta_kernel::{Engine, KernelError, KernelResult, Result, Snapshot};
 use rstest::rstest;
+use serde_json::{Value, from_str, to_string};
+use tempfile::tempdir;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
@@ -65,7 +67,7 @@ fn add_column_defaults_feature_commit(
         fs::read_to_string(table_path.join("_delta_log/00000000000000000000.json"))?;
     let mut actions = initial_commit
         .lines()
-        .map(serde_json::from_str::<serde_json::Value>)
+        .map(from_str::<Value>)
         .collect::<KernelResult<Vec<_>, _>>()?;
     let protocol = {
         let protocol = actions
@@ -85,17 +87,12 @@ fn add_column_defaults_feature_commit(
             .find(|action| action.get("metaData").is_some())
             .expect("initial commit must contain a metadata action");
         if let Some(schema) = schema {
-            metadata["metaData"]["schemaString"] =
-                serde_json::json!(serde_json::to_string(schema)?);
+            metadata["metaData"]["schemaString"] = serde_json::json!(to_string(schema)?);
         }
         metadata.clone()
     };
 
-    let commit = format!(
-        "{}\n{}\n",
-        serde_json::to_string(&protocol)?,
-        serde_json::to_string(&metadata)?,
-    );
+    let commit = format!("{}\n{}\n", to_string(&protocol)?, to_string(&metadata)?,);
     fs::write(
         table_path.join(format!("_delta_log/{version:020}.json")),
         commit,
@@ -108,7 +105,7 @@ fn assert_top_level_default(
     engine: &dyn Engine,
     column: &str,
     expected: Scalar,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
@@ -208,7 +205,7 @@ fn test_schema_with_column_defaults_overwrites_existing_default() {
 }
 
 #[tokio::test]
-async fn test_blind_append_to_column_defaults_table_is_supported() -> delta_kernel::Result<()> {
+async fn test_blind_append_to_column_defaults_table_is_supported() -> Result<()> {
     let schema = schema_ref! {
         nullable "id": LONG,
         nullable "name": STRING,
@@ -276,7 +273,7 @@ async fn write_state_acknowledgement_depends_on_column_defaults(
     #[case] label: &str,
     #[case] partition_columns: &[&str],
     #[values(false, true)] has_default: bool,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let base = schema! {
         nullable "c": INTEGER,
         nullable "p": INTEGER,
@@ -317,10 +314,7 @@ async fn write_state_acknowledgement_depends_on_column_defaults(
         let error = txn
             .write_state()
             .expect_err("inspecting defaults must not implicitly acknowledge them");
-        assert!(matches!(
-            &error,
-            delta_kernel::KernelError::InvalidTransactionState(_)
-        ));
+        assert!(matches!(&error, KernelError::InvalidTransactionState(_)));
         assert!(error.to_string().contains("ack_column_defaults"));
 
         txn.ack_column_defaults();
@@ -343,7 +337,7 @@ async fn write_state_acknowledgement_depends_on_column_defaults(
 async fn assert_materialized_column_default_round_trips(
     data_type: DataType,
     default_sql: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let extra_features: &[&str] = if data_type == DataType::TIMESTAMP_NTZ {
         &["timestampNtz"]
     } else {
@@ -432,7 +426,7 @@ async fn assert_materialized_column_default_round_trips(
 async fn test_materialized_primitive_column_default_round_trips(
     #[case] data_type: DataType,
     #[case] default_sql: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     assert_materialized_column_default_round_trips(data_type, default_sql).await
 }
 
@@ -442,7 +436,7 @@ async fn test_materialized_primitive_column_default_round_trips(
 #[tokio::test]
 async fn test_transaction_top_level_column_defaults_excludes_nested_defaults(
     #[case] partition_columns: &[&str],
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let nested_default = StructField::nullable("inner", DataType::INTEGER).add_metadata([(
         ColumnMetadataKey::CurrentDefault.as_ref().to_string(),
         MetadataValue::String("7".to_string()),
@@ -522,7 +516,7 @@ async fn test_load_and_write_tolerate_v3_unverifiable_default(
     #[case] field_type: DataType,
     #[case] default_sql: &str,
     #[case] warning_text: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let base = schema! { nullable "c": (field_type) };
     let schema = schema_with_column_defaults(&base, HashMap::from([("c", default_sql)]))?;
 
@@ -578,7 +572,7 @@ async fn test_load_rejects_non_string_column_default() -> KernelResult<()> {
 /// Orphaned column-default metadata (a `CURRENT_DEFAULT` without the `allowColumnDefaults`
 /// feature) is tolerated: the snapshot loads and a write context builds without error.
 #[tokio::test]
-async fn test_load_and_write_allow_orphan_default() -> delta_kernel::Result<()> {
+async fn test_load_and_write_allow_orphan_default() -> Result<()> {
     let base = schema! { nullable "c": INTEGER };
     let schema = schema_with_column_defaults(&base, HashMap::from([("c", "42")]))?;
 
@@ -609,7 +603,7 @@ async fn test_variant_column_default_validation_at_snapshot_load(
     #[case] label: &str,
     #[case] default_sql: &str,
     #[case] expected_error: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let variant_type = DataType::unshredded_variant();
     let base = schema! { nullable "v": (variant_type) };
     let schema = schema_with_column_defaults(&base, HashMap::from([("v", default_sql)]))?;
@@ -664,7 +658,7 @@ async fn test_file_column_default_validation_at_snapshot_load(
     #[case] label: &str,
     #[case] default_sql: &str,
     #[case] expected_error: Option<&str>,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+) -> result::Result<(), Box<dyn error::Error>> {
     let file_type = DataType::file_type();
     let base = schema! { nullable "f": (file_type) };
     let schema = schema_with_column_defaults(&base, HashMap::from([("f", default_sql)]))?;
@@ -723,7 +717,7 @@ async fn test_load_tolerates_unmaterializable_default(
     #[case] label: &str,
     #[case] data_type: DataType,
     #[case] default_sql: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let base = schema! { nullable "c": (data_type) };
     let schema = schema_with_column_defaults(&base, HashMap::from([("c", default_sql)]))?;
 
@@ -752,10 +746,10 @@ async fn test_load_tolerates_unmaterializable_default(
 }
 
 #[test]
-fn test_column_default_composes_with_deletion_vectors() -> delta_kernel::Result<()> {
+fn test_column_default_composes_with_deletion_vectors() -> Result<()> {
     let source_path =
         fs::canonicalize("./tests/data/table-with-dv-small/").map_err(KernelError::from)?;
-    let temp_dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let temp_dir = tempdir().map_err(KernelError::from)?;
     let table_path = temp_dir.path().join("table-with-dv-and-column-default");
     copy_directory(&source_path, &table_path)?;
 
@@ -782,7 +776,7 @@ fn test_column_default_composes_with_deletion_vectors() -> delta_kernel::Result<
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_defaulted_clustering_column_round_trips_with_stats() -> delta_kernel::Result<()> {
+async fn test_defaulted_clustering_column_round_trips_with_stats() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let base = schema! {
         nullable "id": LONG,
@@ -818,7 +812,7 @@ async fn test_defaulted_clustering_column_round_trips_with_stats() -> delta_kern
     write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
 
     let add_actions = read_actions_from_commit(&table_url, 2, "add")?;
-    let stats: serde_json::Value = serde_json::from_str(
+    let stats: Value = from_str(
         add_actions[0]["stats"]
             .as_str()
             .expect("clustered write must include stats"),
@@ -849,7 +843,7 @@ async fn test_defaulted_clustering_column_round_trips_with_stats() -> delta_kern
 #[tokio::test(flavor = "multi_thread")]
 async fn test_column_default_round_trips_with_column_mapping_and_checkpoint(
     #[case] column_mapping_mode: &str,
-) -> KernelResult<(), Box<dyn std::error::Error>> {
+) -> KernelResult<(), Box<dyn error::Error>> {
     let base = schema! {
         nullable "id": LONG,
         nullable "c": INTEGER,
@@ -966,7 +960,7 @@ async fn test_column_default_round_trips_with_column_mapping_and_checkpoint(
 }
 
 #[tokio::test]
-async fn test_partition_column_default_round_trips_on_read() -> delta_kernel::Result<()> {
+async fn test_partition_column_default_round_trips_on_read() -> Result<()> {
     let base = schema! {
         nullable "id": LONG,
         nullable "p": INTEGER,
@@ -1024,7 +1018,7 @@ async fn test_partition_column_default_round_trips_on_read() -> delta_kernel::Re
 /// the column-mapping transform (so it is still discoverable by its logical name), and a write
 /// that materializes the default round-trips on read.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_column_default_with_iceberg_compat_v3_e2e() -> delta_kernel::Result<()> {
+async fn test_column_default_with_iceberg_compat_v3_e2e() -> Result<()> {
     let base = schema! {
         nullable "id": LONG,
         nullable "c": INTEGER,

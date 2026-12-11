@@ -5,7 +5,8 @@ use std::sync::Arc;
 use delta_kernel::committer::{CommitMetadata, CommitResponse, Committer, PublishMetadata};
 use delta_kernel::metrics::{MetricEvent, PublishOutcome, PublishPhaseOutcome, TableType};
 use delta_kernel::{
-    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, LogPath, Snapshot,
+    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, LogPath, Result,
+    Snapshot,
 };
 use test_utils::{
     CapturingReporter, TestCatalogCommitter, add_staged_commit, engine_store_setup,
@@ -40,7 +41,7 @@ impl Committer for PublishingCommitter {
 }
 
 #[tokio::test]
-async fn publish_reports_success_and_repeated_call_no_op() -> delta_kernel::Result<()> {
+async fn publish_reports_success_and_repeated_call_no_op() -> Result<()> {
     // GIVEN: a catalog-managed table with a ratified staged commit at version 1.
     let (store, engine, table_url) = engine_store_setup("publish_metrics", None);
     create_simple_table(&engine, table_url.as_str(), true)?;

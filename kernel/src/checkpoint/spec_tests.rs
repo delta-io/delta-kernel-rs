@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
+use futures::executor::block_on;
 use rstest::rstest;
+use serde_json::to_value;
 
 use crate::arrow::array::StringArray;
 use crate::checkpoint::SelectedCheckpointType::{self, V1, V2};
@@ -64,7 +66,7 @@ fn checkpoint_metadata(version: u64) -> String {
 }
 
 fn put(store: &InMemory, path: &str, bytes: Vec<u8>) {
-    futures::executor::block_on(store.put(&Path::from(path), bytes.into())).unwrap();
+    block_on(store.put(&Path::from(path), bytes.into())).unwrap();
 }
 
 /// Writes JSON action lines as Parquet with the all-actions schema projected to `fields`.
@@ -193,7 +195,7 @@ fn write_table(
         let stale = actions::get_all_actions_schema()
             .project(&["protocol", "metaData", "add"])
             .unwrap();
-        last_checkpoint["checkpointSchema"] = serde_json::to_value(stale.as_ref()).unwrap();
+        last_checkpoint["checkpointSchema"] = to_value(stale.as_ref()).unwrap();
     }
     put(
         &store,

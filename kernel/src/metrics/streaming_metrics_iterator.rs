@@ -7,9 +7,12 @@
 //!
 //! [`MeteredStorageHandler`]: crate::metrics::MeteredStorageHandler
 
+use std::time;
 use std::time::Instant;
 
 use bytes::Bytes;
+use tracing::Level;
+use tracing::field::Empty;
 
 use crate::metrics::MetricId;
 use crate::metrics::events::STORAGE_SPAN;
@@ -73,17 +76,17 @@ impl<I, T> Drop for MetricsIterator<I, T> {
 pub(crate) fn emit_storage_span(
     operation_id: MetricId,
     name: &'static str,
-    elapsed: std::time::Duration,
+    elapsed: time::Duration,
     num_files: u64,
     bytes_read: u64,
 ) {
     // Storage ops > 584 years (u64::MAX nanos) imply a bug, not a metric we care about.
     let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
     let _span = tracing::span!(
-        tracing::Level::INFO,
+        Level::INFO,
         STORAGE_SPAN,
         operation_id = %operation_id,
-        report = tracing::field::Empty,
+        report = Empty,
         name = name,
         num_files = num_files,
         bytes_read = bytes_read,
@@ -123,9 +126,13 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::array::IntoIter;
     use std::sync::Arc;
+    use std::thread;
 
     use rstest::rstest;
+    use tracing::dispatcher::{get_default, with_default};
+    use url::Url;
 
     use super::*;
     use crate::metrics::{MetricEvent, StorageListCompleted, StorageReadCompleted};
@@ -150,10 +157,10 @@ mod tests {
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let operation_id = MetricId::new();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let dispatch = get_default(Clone::clone);
         let start = Instant::now();
         let file = FileMeta {
-            location: url::Url::parse("memory:///file").unwrap(),
+            location: Url::parse("memory:///file").unwrap(),
             last_modified: 0,
             size: 8,
         };
@@ -170,7 +177,7 @@ mod tests {
                     exhaust,
                 );
             } else {
-                let values: std::array::IntoIter<KernelResult<FileMeta>, 2> =
+                let values: IntoIter<KernelResult<FileMeta>, 2> =
                     [Ok(file), Err(KernelError::generic("list failed"))].into_iter();
                 finish(
                     MetricsIterator::<_, FileMeta>::new(
@@ -187,7 +194,7 @@ mod tests {
 
         // WHEN: consumption and drop happen on the originating or another thread.
         if other_thread {
-            std::thread::spawn(move || tracing::dispatcher::with_default(&dispatch, work))
+            thread::spawn(move || with_default(&dispatch, work))
                 .join()
                 .unwrap();
         } else {

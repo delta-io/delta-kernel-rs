@@ -1,6 +1,7 @@
 //! Integration tests verifying stats collection for complex-typed columns.
 
 use std::collections::HashMap;
+use std::error;
 use std::sync::Arc;
 
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
@@ -8,6 +9,7 @@ use delta_kernel::arrow::array::{
     ArrayRef, BinaryArray, Int64Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
 };
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
+use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -15,10 +17,12 @@ use delta_kernel::expressions::{ColumnName, expr};
 use delta_kernel::schema::{DataType, StructType, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
 use delta_kernel::{Predicate as Pred, Snapshot};
+use serde_json::{Value, from_str};
 use test_utils::{
     create_table_and_load_snapshot, read_actions_from_commit, test_table_setup,
     test_table_setup_mt, write_batch_to_table,
 };
+use tracing_subscriber::fmt::try_init;
 use url::Url;
 
 use crate::common::write_utils::set_table_properties;
@@ -128,8 +132,8 @@ async fn test_write_stats_for_complex_type_columns(
     )]
     cm_mode: ColumnMappingMode,
     #[values(false, true)] use_checkpoint: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt::try_init();
+) -> Result<(), Box<dyn error::Error>> {
+    let _ = try_init();
 
     let schema = schema_ref! {
         nullable "id": LONG,
@@ -183,7 +187,7 @@ async fn test_write_stats_for_complex_type_columns(
     let add_actions = read_actions_from_commit(&table_url, 1, "add")?;
     assert_eq!(add_actions.len(), 1);
 
-    let stats: serde_json::Value = serde_json::from_str(
+    let stats: Value = from_str(
         add_actions[0]
             .get("stats")
             .and_then(|s| s.as_str())
@@ -250,7 +254,7 @@ async fn test_write_stats_for_complex_type_columns(
     );
 
     let result_schema = batches[0].schema();
-    let combined = delta_kernel::arrow::compute::concat_batches(&result_schema, &batches)?;
+    let combined = concat_batches(&result_schema, &batches)?;
     let ids: Vec<i64> = combined
         .column_by_name("id")
         .unwrap()
@@ -272,8 +276,8 @@ async fn test_write_stats_for_complex_type_columns(
 /// 4th leaf (data.props) is excluded because the limit is reached.
 #[tokio::test]
 async fn test_write_stats_nested_complex_types_respect_column_limit()
--> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt::try_init();
+-> Result<(), Box<dyn error::Error>> {
+    let _ = try_init();
 
     let schema = schema_ref! {
         nullable "id": LONG,
@@ -375,7 +379,7 @@ async fn test_write_stats_nested_complex_types_respect_column_limit()
 
     // Version 0=create, 1=set properties, 2=data write
     let add_actions = read_actions_from_commit(&table_url, 2, "add")?;
-    let stats: serde_json::Value = serde_json::from_str(
+    let stats: Value = from_str(
         add_actions[0]
             .get("stats")
             .and_then(|s| s.as_str())

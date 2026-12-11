@@ -9,20 +9,21 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::expressions::Scalar;
 use delta_kernel::schema::schema_ref;
-use delta_kernel::transaction::CommitResult;
 use delta_kernel::transaction::create_table::create_table as create_table_txn;
-use delta_kernel::{KernelError, Snapshot};
+use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
+use delta_kernel::{KernelError, Result, Snapshot};
 use tempfile::tempdir;
 use test_utils::{
     begin_transaction_with, create_default_engine, setup_test_tables, write_batch_to_table,
 };
+use tracing_subscriber::fmt::try_init;
 use url::Url;
 
 use crate::common::write_utils::get_simple_int_schema;
 
 #[tokio::test]
-async fn test_post_commit_snapshot_create_then_insert() -> delta_kernel::Result<()> {
-    let _ = tracing_subscriber::fmt::try_init();
+async fn test_post_commit_snapshot_create_then_insert() -> Result<()> {
+    let _ = try_init();
 
     let temp_dir = tempdir().unwrap();
     let table_url = Url::from_directory_path(temp_dir.path()).unwrap();
@@ -60,7 +61,7 @@ async fn test_post_commit_snapshot_create_then_insert() -> delta_kernel::Result<
         let txn = begin_transaction_with(
             current_snapshot.clone(),
             engine.as_ref(),
-            delta_kernel::transaction::UpdateTableOperation::Write,
+            UpdateTableOperation::Write,
             "test",
             true,
             |builder| builder,
@@ -87,7 +88,7 @@ async fn test_post_commit_snapshot_create_then_insert() -> delta_kernel::Result<
 }
 
 #[tokio::test]
-async fn test_write_parquet_succeed_with_logical_partition_names() -> delta_kernel::Result<()> {
+async fn test_write_parquet_succeed_with_logical_partition_names() -> Result<()> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "letter": STRING,
@@ -133,8 +134,8 @@ async fn test_write_parquet_succeed_with_logical_partition_names() -> delta_kern
 }
 
 #[tokio::test]
-async fn test_write_context_builder_rejects_partition_values_on_unpartitioned_table()
--> delta_kernel::Result<()> {
+async fn test_write_context_builder_rejects_partition_values_on_unpartitioned_table() -> Result<()>
+{
     let schema = get_simple_int_schema();
 
     for (table_url, engine, _store, _table_name) in
@@ -144,7 +145,7 @@ async fn test_write_context_builder_rejects_partition_values_on_unpartitioned_ta
         let txn = begin_transaction_with(
             snapshot.clone(),
             &engine,
-            delta_kernel::transaction::UpdateTableOperation::Write,
+            UpdateTableOperation::Write,
             "test",
             true,
             |builder| builder,

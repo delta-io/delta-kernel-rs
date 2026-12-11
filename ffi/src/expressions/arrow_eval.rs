@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use delta_kernel::arrow::array::ffi::from_ffi;
 use delta_kernel::arrow::array::{
-    Array, ArrayRef, BooleanArray, RecordBatch, StructArray, make_array,
+    Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, StructArray, make_array,
 };
 use delta_kernel::arrow::datatypes::{Field, Fields, Schema};
 use delta_kernel::engine::arrow_expression::evaluate_expression::evaluate_expression;
@@ -128,7 +128,7 @@ fn evaluate_args(args: &[Expression], batch: &RecordBatch) -> KernelResult<Recor
         return RecordBatch::try_new_with_options(
             Arc::new(Schema::empty()),
             vec![],
-            &delta_kernel::arrow::array::RecordBatchOptions::new().with_row_count(Some(n_rows)),
+            &RecordBatchOptions::new().with_row_count(Some(n_rows)),
         )
         .map_err(|e| {
             KernelError::Generic(format!("zero-arg opaque eval batch construction: {e}"))

@@ -536,7 +536,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{fs, iter};
 
+    use bytes::Bytes;
     use test_utils::{
         assert_result_error_with_message, compacted_log_path_for_versions, delta_path_for_version,
     };
@@ -599,7 +601,7 @@ mod tests {
             let error = self.listing_error.map(|msg| Err(KernelError::generic(msg)));
             Ok(Box::new(
                 counted.map(Ok).chain(error).chain(
-                    std::iter::once_with(|| {
+                    iter::once_with(|| {
                         panic!(
                             "listing must stop at the requested end or the first commit after it"
                         )
@@ -612,7 +614,7 @@ mod tests {
         fn read_files(
             &self,
             _files: Vec<FileSlice>,
-        ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
+        ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
             panic!("commit range construction must not read files");
         }
 
@@ -620,7 +622,7 @@ mod tests {
             panic!("unexpected copy");
         }
 
-        fn put(&self, _path: &Url, _data: bytes::Bytes, _overwrite: bool) -> KernelResult<()> {
+        fn put(&self, _path: &Url, _data: Bytes, _overwrite: bool) -> KernelResult<()> {
             panic!("unexpected write");
         }
 
@@ -635,8 +637,7 @@ mod tests {
 
     /// `table-with-dv-small` has versions 0 and 1 (snapshot version = 1).
     fn dv_small_table_root() -> Url {
-        let path =
-            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
         Url::from_directory_path(path).unwrap()
     }
 
@@ -1143,7 +1144,7 @@ mod tests {
 
     #[test]
     fn test_build_snapshot_based_reports_start_trimmed_by_checkpoint() {
-        let path = std::fs::canonicalize(PathBuf::from(
+        let path = fs::canonicalize(PathBuf::from(
             "./tests/data/with_checkpoint_no_last_checkpoint/",
         ))
         .unwrap();

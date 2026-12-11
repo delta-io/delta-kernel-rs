@@ -2,6 +2,7 @@ use std::borrow::Borrow;
 use std::fmt::{Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::iter::Peekable;
+use std::{fmt, str, vec};
 
 use delta_kernel_derive::pub_macro;
 use derive_more::Deref;
@@ -156,7 +157,7 @@ impl FromIterator<ColumnName> for ColumnName {
 
 impl IntoIterator for ColumnName {
     type Item = String;
-    type IntoIter = std::vec::IntoIter<Self::Item>;
+    type IntoIter = vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.path.into_iter()
@@ -215,7 +216,7 @@ impl Hash for ColumnName {
 ///
 /// [`FromStr`]: std::str::FromStr
 impl Display for ColumnName {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         for (i, s) in self.iter().enumerate() {
             use std::fmt::Write as _;
 
@@ -272,7 +273,7 @@ fn drop_leading_whitespace(iter: &mut Peekable<impl Iterator<Item = char>>) {
 /// let parsed: ColumnName = " `a` . `b.``c``.d` . `e` ".parse().unwrap();
 /// assert_eq!(parsed.to_string(), "a.`b.``c``.d`.e");
 /// ```
-impl std::str::FromStr for ColumnName {
+impl str::FromStr for ColumnName {
     type Err = KernelError;
 
     fn from_str(s: &str) -> KernelResult<Self> {
@@ -285,7 +286,7 @@ impl std::str::FromStr for ColumnName {
     }
 }
 
-type Chars<'a> = Peekable<std::str::Chars<'a>>;
+type Chars<'a> = Peekable<str::Chars<'a>>;
 
 // What comes after the end of the field we just parsed?
 #[derive(PartialEq)]

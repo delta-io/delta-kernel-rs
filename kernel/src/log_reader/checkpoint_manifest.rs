@@ -1,5 +1,6 @@
 //! Manifest phase for log replay - processes single-part checkpoints and manifest checkpoints.
 
+use std::slice;
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -44,12 +45,12 @@ impl CheckpointManifestReader {
     ) -> KernelResult<Self> {
         let actions = match manifest.extension.as_str() {
             "json" => engine.json_handler().read_json_files(
-                std::slice::from_ref(&manifest.location),
+                slice::from_ref(&manifest.location),
                 read_schema.clone(),
                 None,
             )?,
             "parquet" => engine.parquet_handler().read_parquet_files(
-                std::slice::from_ref(&manifest.location),
+                slice::from_ref(&manifest.location),
                 read_schema,
                 None,
             )?,

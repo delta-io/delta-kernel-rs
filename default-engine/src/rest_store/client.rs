@@ -3,11 +3,15 @@
 
 use std::net::SocketAddr;
 use std::time::Duration;
+#[cfg(any(feature = "rustls", feature = "native-tls"))]
+use std::{error, fs};
 
 use delta_kernel::object_store::Result as ObjectStoreResult;
 use reqwest::Client;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 use reqwest::{Certificate, ClientBuilder, Identity};
+#[cfg(feature = "rustls")]
+use rustls_native_certs::{CertificateResult, load_native_certs};
 
 use super::generic_error;
 
@@ -45,16 +49,16 @@ fn configure_mtls(
     cert: &str,
     key: &str,
     ca: &str,
-) -> Result<ClientBuilder, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<ClientBuilder, Box<dyn error::Error + Send + Sync>> {
     #[cfg(feature = "rustls")]
     let identity = {
-        let mut bundle = std::fs::read(cert)?;
-        bundle.extend_from_slice(&std::fs::read(key)?);
+        let mut bundle = fs::read(cert)?;
+        bundle.extend_from_slice(&fs::read(key)?);
         Identity::from_pem(&bundle)?
     };
     #[cfg(all(feature = "native-tls", not(feature = "rustls")))]
-    let identity = Identity::from_pkcs8_pem(&std::fs::read(cert)?, &std::fs::read(key)?)?;
-    let ca_cert = Certificate::from_pem(&std::fs::read(ca)?)?;
+    let identity = Identity::from_pkcs8_pem(&fs::read(cert)?, &fs::read(key)?)?;
+    let ca_cert = Certificate::from_pem(&fs::read(ca)?)?;
     Ok(builder.identity(identity).add_root_certificate(ca_cert))
 }
 
@@ -74,10 +78,7 @@ fn pin_tls_backend(
             // tls_danger_accept_invalid_hostnames(true) is set; otherwise build() fails.
             // This selects its webpki verifier instead of the platform verifier, so load system
             // roots explicitly to keep validating the server's certificate chain.
-            let roots = hostname_bypass_roots(
-                rustls_native_certs::load_native_certs(),
-                opts.ca_path.is_some(),
-            )?;
+            let roots = hostname_bypass_roots(load_native_certs(), opts.ca_path.is_some())?;
             builder = builder.tls_certs_only(roots);
         }
     }
@@ -148,7 +149,7 @@ pub fn build_rest_client(opts: &RestClientOptions) -> ObjectStoreResult<Client> 
 // reads ca_path and appends that CA to the same builder before build().
 #[cfg(feature = "rustls")]
 fn hostname_bypass_roots(
-    roots: rustls_native_certs::CertificateResult,
+    roots: CertificateResult,
     has_ca_certificate: bool,
 ) -> ObjectStoreResult<Vec<Certificate>> {
     for error in &roots.errors {
@@ -171,6 +172,8 @@ fn hostname_bypass_roots(
 
 #[cfg(all(test, feature = "rustls"))]
 mod tests {
+    use std::io;
+
     use rstest::rstest;
     use rustls_native_certs::{CertificateResult, Error, ErrorKind};
 
@@ -185,9 +188,7 @@ mod tests {
         if load_error {
             roots.errors.push(Error {
                 context: "cannot read test root store",
-                kind: ErrorKind::Os(
-                    std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
-                ),
+                kind: ErrorKind::Os(io::Error::from(io::ErrorKind::PermissionDenied).into()),
             });
         }
         let result = hostname_bypass_roots(roots, has_ca_certificate);

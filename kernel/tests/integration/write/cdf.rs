@@ -1,6 +1,7 @@
 //! Integration tests for change-data-feed aware write paths.
 
 use std::collections::HashMap;
+use std::error;
 use std::sync::Arc;
 
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
@@ -10,7 +11,7 @@ use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::schema::{DataType, SchemaRef, StructField};
-use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
+use delta_kernel::transaction::{CommitResult, Transaction, UpdateTableOperation};
 use delta_kernel::{Snapshot, Version};
 use rstest::rstest;
 use tempfile::{TempDir, tempdir};
@@ -21,6 +22,7 @@ use test_utils::{
     create_add_files_metadata, create_table, create_table_and_load_snapshot, engine_store_setup,
     into_record_batch, load_and_begin_transaction_with, read_actions_from_commit, test_table_setup,
 };
+use tracing_subscriber::fmt::try_init;
 use url::Url;
 
 use crate::common::write_utils::{get_scan_files, get_simple_int_schema, resolve_struct_field};
@@ -29,8 +31,7 @@ use crate::common::write_utils::{get_scan_files, get_simple_int_schema, resolve_
 async fn create_cdf_table(
     table_name: &str,
     schema: SchemaRef,
-) -> Result<(Url, Arc<DefaultEngine<TokioBackgroundExecutor>>, TempDir), Box<dyn std::error::Error>>
-{
+) -> Result<(Url, Arc<DefaultEngine<TokioBackgroundExecutor>>, TempDir), Box<dyn error::Error>> {
     let tmp_dir = tempdir()?;
     let tmp_test_dir_url = Url::from_directory_path(tmp_dir.path()).unwrap();
 
@@ -56,7 +57,7 @@ async fn write_data_to_table(
     engine: &Arc<DefaultEngine<TokioBackgroundExecutor>>,
     schema: SchemaRef,
     values: Vec<i32>,
-) -> Result<Version, Box<dyn std::error::Error>> {
+) -> Result<Version, Box<dyn error::Error>> {
     let mut txn = load_and_begin_transaction_with(
         table_url.clone(),
         engine.as_ref(),
@@ -77,11 +78,11 @@ async fn write_data_to_table(
 
 // Helper function to add files to an existing transaction
 async fn add_files_to_transaction(
-    txn: &mut delta_kernel::transaction::Transaction,
+    txn: &mut Transaction,
     engine: &Arc<DefaultEngine<TokioBackgroundExecutor>>,
     schema: SchemaRef,
     values: Vec<i32>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let data = RecordBatch::try_new(
         Arc::new(schema.as_ref().try_into_arrow()?),
         vec![Arc::new(Int32Array::from(values))],
@@ -96,9 +97,9 @@ async fn add_files_to_transaction(
 }
 
 #[tokio::test]
-async fn test_cdf_write_all_adds_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_cdf_write_all_adds_succeeds() -> Result<(), Box<dyn error::Error>> {
     // This test verifies that add-only transactions work with CDF enabled
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -113,9 +114,9 @@ async fn test_cdf_write_all_adds_succeeds() -> Result<(), Box<dyn std::error::Er
 }
 
 #[tokio::test]
-async fn test_cdf_write_all_removes_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_cdf_write_all_removes_succeeds() -> Result<(), Box<dyn error::Error>> {
     // This test verifies that remove-only transactions work with CDF enabled
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -154,11 +155,11 @@ async fn test_cdf_write_all_removes_succeeds() -> Result<(), Box<dyn std::error:
 }
 
 #[tokio::test]
-async fn test_cdf_write_mixed_no_data_change_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_cdf_write_mixed_no_data_change_succeeds() -> Result<(), Box<dyn error::Error>> {
     // This test verifies that mixed add+remove transactions work when dataChange=false.
     // It's allowed because the transaction does not contain any logical data changes.
     // This can happen when a table is being optimized/compacted.
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -201,10 +202,10 @@ async fn test_cdf_write_mixed_no_data_change_succeeds() -> Result<(), Box<dyn st
 }
 
 #[tokio::test]
-async fn test_cdf_write_mixed_with_data_change_fails() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_cdf_write_mixed_with_data_change_fails() -> Result<(), Box<dyn error::Error>> {
     // This test verifies that mixed add+remove transactions fail with helpful error when
     // dataChange=true
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -256,7 +257,7 @@ async fn test_file_rewrite_validates_explicit_data_change(
     )]
     schema_change_operation: Option<UpdateTableOperation>,
     #[values(false, true)] use_dv: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,

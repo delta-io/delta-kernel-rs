@@ -1,8 +1,8 @@
 //! Defines [`KernelExpressionVisitorState`]. This is a visitor that can be used to convert an
 //! engine's native expressions into kernel's [`Expression`] and [`Predicate`] types.
+use std::slice;
 use std::sync::Arc;
 
-use delta_kernel::KernelResult;
 #[cfg(feature = "default-engine-base")]
 use delta_kernel::engine::arrow_expression::opaque::ArrowOpaquePredicate;
 use delta_kernel::expressions::{
@@ -10,6 +10,7 @@ use delta_kernel::expressions::{
     Scalar, UnaryPredicateOp, lit, null_lit,
 };
 use delta_kernel::schema::{DataType, PrimitiveType};
+use delta_kernel::{KernelError, KernelResult};
 
 #[cfg(feature = "default-engine-base")]
 use crate::expressions::FfiOpaquePredicateOp;
@@ -254,20 +255,18 @@ unsafe fn visit_expression_column_impl(
     parts_len: usize,
 ) -> KernelResult<usize> {
     if parts_len == 0 {
-        return Err(delta_kernel::KernelError::generic(
+        return Err(KernelError::generic(
             "column must have at least one field part",
         ));
     }
 
-    let slices = unsafe { std::slice::from_raw_parts(parts, parts_len) };
+    let slices = unsafe { slice::from_raw_parts(parts, parts_len) };
     let fields = slices
         .iter()
         .map(|slice| unsafe { String::try_from_slice(slice) })
         .collect::<KernelResult<Vec<String>>>()?;
     if fields.iter().any(|field| field.is_empty()) {
-        return Err(delta_kernel::KernelError::generic(
-            "column field part must not be empty",
-        ));
+        return Err(KernelError::generic("column field part must not be empty"));
     }
     let name = ColumnName::new(fields);
     Ok(wrap_expression(state, name))
@@ -430,7 +429,7 @@ pub unsafe extern "C" fn visit_expression_literal_binary(
     value: *const u8,
     len: usize,
 ) -> usize {
-    let bytes = unsafe { std::slice::from_raw_parts(value, len) };
+    let bytes = unsafe { slice::from_raw_parts(value, len) };
     wrap_expression(state, lit(bytes))
 }
 
@@ -525,7 +524,7 @@ pub(crate) enum NullTypeTag {
 }
 
 impl TryFrom<u8> for NullTypeTag {
-    type Error = delta_kernel::KernelError;
+    type Error = KernelError;
 
     fn try_from(value: u8) -> KernelResult<Self> {
         match value {
@@ -545,7 +544,7 @@ impl TryFrom<u8> for NullTypeTag {
             13 => Ok(Self::IntervalYearMonth),
             14 => Ok(Self::IntervalDayTime),
             255 => Ok(Self::NonPrimitive),
-            other => Err(delta_kernel::KernelError::generic(format!(
+            other => Err(KernelError::generic(format!(
                 "Unrecognized null type tag: {other}"
             ))),
         }
@@ -620,7 +619,7 @@ impl NullTypeTag {
             Self::Decimal => Ok(DataType::Primitive(PrimitiveType::decimal(
                 precision, scale,
             )?)),
-            Self::NonPrimitive => Err(delta_kernel::KernelError::generic(
+            Self::NonPrimitive => Err(KernelError::generic(
                 "Non-primitive null types (struct, array, map, variant) cannot be reconstructed \
                  from a type tag. Use opaque expressions or a schema visitor instead.",
             )),
@@ -758,7 +757,7 @@ fn visit_engine_expression_impl(
     let expr_id = (engine_expression.visitor)(engine_expression.expression, &mut visitor_state);
 
     let expr = unwrap_kernel_expression(&mut visitor_state, expr_id).ok_or_else(|| {
-        delta_kernel::KernelError::generic(format!(
+        KernelError::generic(format!(
             "Invalid expression ID {expr_id} returned from engine visitor"
         ))
     })?;
@@ -793,7 +792,7 @@ fn visit_engine_predicate_impl(
     let pred_id = (engine_predicate.visitor)(engine_predicate.predicate, &mut visitor_state);
 
     let pred = unwrap_kernel_predicate(&mut visitor_state, pred_id).ok_or_else(|| {
-        delta_kernel::KernelError::generic(format!(
+        KernelError::generic(format!(
             "Invalid predicate ID {pred_id} returned from engine visitor"
         ))
     })?;
@@ -919,6 +918,8 @@ fn visit_predicate_opaque_with_eval_impl(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::ptr;
 
     use delta_kernel::expressions::{MapToStructOptions, Scalar, col, lit};
     use delta_kernel::schema::{
@@ -1308,7 +1309,7 @@ mod tests {
         // `IterState`; the iterator is single-threaded and never re-entered.
         let state = unsafe { &mut *(data.as_ptr() as *mut IterState) };
         if state.idx >= state.ids.len() {
-            return std::ptr::null();
+            return ptr::null();
         }
         let id = state.ids[state.idx];
         state.idx += 1;
@@ -1424,7 +1425,7 @@ mod tests {
         }
         fn callbacks() -> COpaqueEvalCallbacks {
             COpaqueEvalCallbacks {
-                engine_state: std::ptr::null_mut(),
+                engine_state: ptr::null_mut(),
                 eval_pred_rows: stub_eval,
                 eval_pred_stats: stub_eval,
                 free_state: counting_free,
@@ -1577,7 +1578,7 @@ mod tests {
                 kernel_string_slice!(name),
                 &mut it,
                 COpaqueEvalCallbacks {
-                    engine_state: std::ptr::null_mut(),
+                    engine_state: ptr::null_mut(),
                     eval_pred_rows: engine_in_range,
                     eval_pred_stats: engine_in_range,
                     free_state: noop_free,
@@ -1706,7 +1707,7 @@ mod tests {
                 kernel_string_slice!(name),
                 &mut it,
                 COpaqueEvalCallbacks {
-                    engine_state: std::ptr::null_mut(),
+                    engine_state: ptr::null_mut(),
                     eval_pred_rows: engine_skip_null_bounds,
                     eval_pred_stats: engine_skip_null_bounds,
                     free_state: noop_free,

@@ -2,6 +2,7 @@
 //! [`IncrementalScanBuilder`] for the entry point.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::{Arc, LazyLock};
 
 use url::Url;
@@ -509,8 +510,8 @@ impl IncrementalScanStream {
     }
 }
 
-impl std::fmt::Debug for IncrementalScanStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for IncrementalScanStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IncrementalScanStream")
             .field("base_version", &self.base_version)
             .field("target_version", &self.target_version)
@@ -560,8 +561,8 @@ pub struct IncrementalListing {
     pub add_files: Vec<FilteredEngineData>,
 }
 
-impl std::fmt::Debug for IncrementalListing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for IncrementalListing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IncrementalListing")
             .field("summary", &self.summary)
             .field("add_files_batch_count", &self.add_files.len())
@@ -605,8 +606,8 @@ pub struct IncrementalListingAgainstBase {
     pub add_files: Vec<FilteredEngineData>,
 }
 
-impl std::fmt::Debug for IncrementalListingAgainstBase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for IncrementalListingAgainstBase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IncrementalListingAgainstBase")
             .field("summary", &self.summary)
             .field("add_files_batch_count", &self.add_files.len())

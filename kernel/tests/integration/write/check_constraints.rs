@@ -1,14 +1,16 @@
 //! Integration tests for the `checkConstraints` writer feature: constraint discovery on `Snapshot`
 //! and `Transaction`, and the `ack_check_constraints` gate on commits and `write_state`.
 
+use std::fmt;
+
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{DataType, StructField, schema_ref};
 use delta_kernel::table_properties::CheckConstraint;
 use delta_kernel::transaction::{Transaction, UpdateTableOperation};
-use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, SnapshotRef};
+use delta_kernel::{Engine, Error, KernelError, KernelResult, Result, Snapshot, SnapshotRef};
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Map, Value, json, to_string};
 use test_utils::{add_commit, create_add_files_metadata, test_table_setup, test_table_setup_mt};
 use url::Url;
 
@@ -27,10 +29,7 @@ enum GatedOp {
 }
 
 /// Builds a data-changing write transaction on `snapshot`.
-fn build_write_txn(
-    snapshot: &SnapshotRef,
-    engine: &dyn Engine,
-) -> delta_kernel::Result<Transaction> {
+fn build_write_txn(snapshot: &SnapshotRef, engine: &dyn Engine) -> Result<Transaction> {
     snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "Test/1.0", true)
@@ -47,11 +46,11 @@ fn stage_one_file(txn: &mut Transaction) -> KernelResult<()> {
 }
 
 /// Asserts `result` failed with the acknowledgement gate error.
-fn assert_gate_error<T: std::fmt::Debug>(result: delta_kernel::Result<T>) {
+fn assert_gate_error<T: fmt::Debug>(result: Result<T>) {
     let err = result.expect_err("acknowledgement gate must reject this operation");
     let is_gate_error = matches!(
         &err,
-        delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(msg)) if msg.contains("ack_check_constraints")
+        Error::Kernel(KernelError::InvalidTransactionState(msg)) if msg.contains("ack_check_constraints")
     );
     assert!(
         is_gate_error,
@@ -80,7 +79,7 @@ async fn write_table(
         nullable "amount": LONG,
         nullable "name": STRING,
     };
-    let configuration: serde_json::Map<String, serde_json::Value> = constraints
+    let configuration: Map<String, Value> = constraints
         .iter()
         .map(|(name, sql)| (format!("delta.constraints.{name}"), json!(sql)))
         .collect();
@@ -93,7 +92,7 @@ async fn write_table(
     let metadata = json!({"metaData": {
         "id": "test-id",
         "format": {"provider": "parquet", "options": {}},
-        "schemaString": serde_json::to_string(schema.as_ref())?,
+        "schemaString": to_string(schema.as_ref())?,
         "partitionColumns": [],
         "configuration": configuration,
         "createdTime": 1_700_000_000_000_i64,
@@ -112,7 +111,7 @@ async fn write_table(
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_and_transaction_return_stored_constraints_in_name_order(
     #[values(false, true)] checkpoint: bool,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
     let constraints = [
         ("NonEmptyName", "name != ''"),
@@ -153,7 +152,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
     #[values(true, false)] declares_constraints: bool,
     #[values(true, false)] acknowledge: bool,
     #[values(true, false)] discover_first: bool,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let constraints = if declares_constraints {
         POSITIVE_AMOUNT
@@ -199,7 +198,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
     let result = if op == GatedOp::WriteState {
         txn.write_state()
             .map(|_write_state| ())
-            .map_err(delta_kernel::Error::from)
+            .map_err(Error::from)
     } else {
         txn.commit(engine.as_ref()).map(|committed| {
             let _committed = committed.unwrap_committed();
@@ -214,8 +213,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
 }
 
 #[tokio::test]
-async fn constraints_without_feature_are_discoverable_but_txn_build_fails()
--> delta_kernel::Result<()> {
+async fn constraints_without_feature_are_discoverable_but_txn_build_fails() -> Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let table_url = write_table(&table_path, &[], POSITIVE_AMOUNT).await?;
 
@@ -224,10 +222,8 @@ async fn constraints_without_feature_are_discoverable_but_txn_build_fails()
     assert_eq!(from_snapshot, POSITIVE_AMOUNT);
 
     let result = build_write_txn(&snapshot, engine.as_ref());
-    let rejected_as_malformed = matches!(
-        result,
-        Err(delta_kernel::Error::Kernel(KernelError::InvalidProtocol(_)))
-    );
+    let rejected_as_malformed =
+        matches!(result, Err(Error::Kernel(KernelError::InvalidProtocol(_))));
     assert!(rejected_as_malformed);
     Ok(())
 }
@@ -236,7 +232,7 @@ async fn constraints_without_feature_are_discoverable_but_txn_build_fails()
 #[tokio::test]
 async fn alter_table_commit_succeeds_only_with_ack_and_keeps_constraints(
     #[values(true, false)] acknowledge: bool,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let table_url = write_table(&table_path, CHECK_CONSTRAINTS_FEATURE, POSITIVE_AMOUNT).await?;
 

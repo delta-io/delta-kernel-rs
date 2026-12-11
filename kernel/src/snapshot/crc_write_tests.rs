@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{str, thread};
 
 use bytes::Bytes;
 use rstest::rstest;
@@ -109,7 +110,7 @@ fn crc_write_reports_utf8_bytes_and_completes_while_snapshot_is_alive(
     let data = engine
         .storage_handler()
         .read_small_file((path.location, None))?;
-    let text = std::str::from_utf8(&data).unwrap();
+    let text = str::from_utf8(&data).unwrap();
     assert!(text.contains("café"));
     assert!(text.len() > text.chars().count());
     assert_eq!(
@@ -258,7 +259,7 @@ impl StorageHandler for PutStorage {
     }
 
     fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
-        std::thread::sleep(self.delay);
+        thread::sleep(self.delay);
         if self.fail {
             return Err(KernelError::generic("CRC storage write failed"));
         }

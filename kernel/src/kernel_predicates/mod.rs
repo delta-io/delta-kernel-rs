@@ -4,6 +4,7 @@
 //! but data skipping "evaluation" actually produces a transformed predicate that replaces column
 //! references with stats column references, which log replay will instruct the engine to evaluate.
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use tracing::{trace, warn};
 
@@ -682,7 +683,7 @@ impl ResolveColumnAsScalar for EmptyColumnResolver {
     }
 }
 
-impl ResolveColumnAsScalar for std::collections::HashMap<ColumnName, Scalar> {
+impl ResolveColumnAsScalar for HashMap<ColumnName, Scalar> {
     fn resolve_column(&self, col: &ColumnName) -> Option<Scalar> {
         self.get(col).cloned()
     }

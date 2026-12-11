@@ -1,3 +1,4 @@
+use std::iter;
 use std::sync::Arc;
 
 use rstest::rstest;
@@ -709,7 +710,7 @@ fn dummy_struct() -> DataType {
     "'remove' field must be nullable"
 )]
 fn test_splitter_rejects_invalid_schema(#[case] schema: StructType, #[case] expected_msg: &str) {
-    let iter = ActionReconciliationIterator::new(Box::new(std::iter::empty()));
+    let iter = ActionReconciliationIterator::new(Box::new(iter::empty()));
     let result = SidecarSplitter::new(
         iter,
         &ArrowEvaluationHandler,
@@ -730,7 +731,7 @@ fn test_single_sidecar_data_iterator_rejects_zero_max_file_actions_hint() {
         nullable "add": (dummy_struct()),
         nullable "remove": (dummy_struct()),
     };
-    let iter = ActionReconciliationIterator::new(Box::new(std::iter::empty()));
+    let iter = ActionReconciliationIterator::new(Box::new(iter::empty()));
     let splitter =
         SidecarSplitter::new_mut_shared(iter, &ArrowEvaluationHandler, schema, Default::default())
             .unwrap();

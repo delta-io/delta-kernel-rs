@@ -10,9 +10,11 @@
 
 use std::hint::black_box;
 use std::sync::Arc;
+use std::{env, error};
 
 use delta_kernel::expressions::PredicateRef;
 use delta_kernel::object_store::local::LocalFileSystem;
+use delta_kernel::object_store::{DynObjectStore, parse_url_opts};
 use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata, StatsOptions};
 use delta_kernel::{Engine, Snapshot};
 use delta_kernel_default_engine::DefaultEngine;
@@ -22,14 +24,16 @@ use delta_kernel_workloads::models::{
     ReadOperation, ReadSpec, SnapshotConstructionSpec, TableInfo, TimeTravel,
 };
 use delta_kernel_workloads::predicate_parser::parse_predicate;
-use unity_catalog_delta_client_api::Operation;
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use tokio::runtime::Runtime;
+use unity_catalog_delta_client_api::{Operation, StorageCredential};
 use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
 use url::Url;
 
 use crate::registry::{ParallelScan, ReadConfig};
 
 pub trait WorkloadRunner {
-    fn execute(&self) -> Result<(), Box<dyn std::error::Error>>;
+    fn execute(&self) -> Result<(), Box<dyn error::Error>>;
     fn name(&self) -> &str;
 }
 
@@ -47,10 +51,7 @@ pub fn configured_benchmark_name(
     format!("{}/{case_name}/{config_name}", table_info.name)
 }
 
-fn build_engine(
-    store: Arc<delta_kernel::object_store::DynObjectStore>,
-    runtime: Arc<tokio::runtime::Runtime>,
-) -> Arc<dyn Engine> {
+fn build_engine(store: Arc<DynObjectStore>, runtime: Arc<Runtime>) -> Arc<dyn Engine> {
     let executor = TokioMultiThreadExecutor::new(runtime.handle().clone());
     Arc::new(
         DefaultEngine::builder(store)
@@ -78,9 +79,9 @@ impl SnapshotStrategy {
     fn load_snapshot(
         &self,
         engine: &dyn Engine,
-        runtime: &tokio::runtime::Runtime,
+        runtime: &Runtime,
         time_travel: Option<&TimeTravel>,
-    ) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
+    ) -> Result<Arc<Snapshot>, Box<dyn error::Error>> {
         match self {
             SnapshotStrategy::Standard { url } => {
                 let mut builder = Snapshot::builder_for(url.clone());
@@ -105,7 +106,7 @@ impl SnapshotStrategy {
 }
 
 /// Splits a `"catalog.schema.table"` name into its three parts.
-fn parse_three_part_name(name: &str) -> Result<(&str, &str, &str), Box<dyn std::error::Error>> {
+fn parse_three_part_name(name: &str) -> Result<(&str, &str, &str), Box<dyn error::Error>> {
     match name.split('.').collect::<Vec<_>>()[..] {
         [catalog, schema, table] => Ok((catalog, schema, table)),
         _ => Err(
@@ -122,16 +123,16 @@ fn parse_three_part_name(name: &str) -> Result<(&str, &str, &str), Box<dyn std::
 /// otherwise).
 fn resolve_snapshot_strategy(
     table_info: &TableInfo,
-    runtime: Arc<tokio::runtime::Runtime>,
-) -> Result<(Arc<dyn Engine>, SnapshotStrategy), Box<dyn std::error::Error>> {
+    runtime: Arc<Runtime>,
+) -> Result<(Arc<dyn Engine>, SnapshotStrategy), Box<dyn error::Error>> {
     let Some(cm) = &table_info.catalog_info else {
         let url = table_info.resolved_table_root();
         let engine = resolve_engine_for_url(&url, runtime)?;
         return Ok((engine, SnapshotStrategy::Standard { url }));
     };
 
-    let endpoint = std::env::var("UC_WORKSPACE").map_err(|_| "UC_WORKSPACE required")?;
-    let token = std::env::var("UC_TOKEN").map_err(|_| "UC_TOKEN required")?;
+    let endpoint = env::var("UC_WORKSPACE").map_err(|_| "UC_WORKSPACE required")?;
+    let token = env::var("UC_TOKEN").map_err(|_| "UC_TOKEN required")?;
     let config = ClientConfig::build(&endpoint, &token).build()?;
     let client = Box::new(UCDeltaTableClient::new(config)?);
 
@@ -146,7 +147,7 @@ fn resolve_snapshot_strategy(
     let table_url = Url::parse(&resp.metadata.location)?;
 
     let opts = object_store_options(&creds.storage_credentials);
-    let (store, _) = delta_kernel::object_store::parse_url_opts(&table_url, opts)?;
+    let (store, _) = parse_url_opts(&table_url, opts)?;
     let engine = build_engine(store.into(), runtime);
 
     Ok((
@@ -159,9 +160,7 @@ fn resolve_snapshot_strategy(
 }
 
 /// Maps vended UC storage credentials into `object_store` option keys.
-fn object_store_options(
-    creds: &[unity_catalog_delta_client_api::StorageCredential],
-) -> Vec<(String, String)> {
+fn object_store_options(creds: &[StorageCredential]) -> Vec<(String, String)> {
     let mut opts = Vec::new();
     for cred in creds {
         for (key, value) in &cred.config {
@@ -174,7 +173,7 @@ fn object_store_options(
             opts.push((mapped.to_string(), value.clone()));
         }
     }
-    if let Ok(region) = std::env::var("UC_AWS_REGION") {
+    if let Ok(region) = env::var("UC_AWS_REGION") {
         opts.push(("region".to_string(), region));
     }
     opts
@@ -183,23 +182,22 @@ fn object_store_options(
 /// Builds an engine from the table URL scheme and env vars (S3 or local).
 fn resolve_engine_for_url(
     url: &Url,
-    runtime: Arc<tokio::runtime::Runtime>,
-) -> Result<Arc<dyn Engine>, Box<dyn std::error::Error>> {
+    runtime: Arc<Runtime>,
+) -> Result<Arc<dyn Engine>, Box<dyn error::Error>> {
     match url.scheme() {
         "s3" | "s3a" => {
-            let region =
-                std::env::var("AWS_REGION").map_err(|_| "AWS_REGION required for S3 tables")?;
+            let region = env::var("AWS_REGION").map_err(|_| "AWS_REGION required for S3 tables")?;
             let mut opts: Vec<(&str, String)> = vec![("region", region)];
             for (env_key, opt_key) in [
                 ("AWS_ACCESS_KEY_ID", "access_key_id"),
                 ("AWS_SECRET_ACCESS_KEY", "secret_access_key"),
                 ("AWS_SESSION_TOKEN", "session_token"),
             ] {
-                if let Ok(v) = std::env::var(env_key) {
+                if let Ok(v) = env::var(env_key) {
                     opts.push((opt_key, v));
                 }
             }
-            let (store, _) = delta_kernel::object_store::parse_url_opts(url, opts)?;
+            let (store, _) = parse_url_opts(url, opts)?;
             Ok(build_engine(store.into(), runtime))
         }
         "file" => Ok(build_engine(Arc::new(LocalFileSystem::new()), runtime)),
@@ -215,8 +213,8 @@ pub struct ReadMetadataRunner {
     engine: Arc<dyn Engine>,
     name: String,
     config: ReadConfig,
-    thread_pool: Option<rayon::ThreadPool>, /* None for serial configuration, Some for parallel
-                                             * configuration */
+    thread_pool: Option<ThreadPool>, /* None for serial configuration, Some for parallel
+                                      * configuration */
     predicate: Option<PredicateRef>,
 }
 
@@ -226,8 +224,8 @@ impl ReadMetadataRunner {
         read_spec: &ReadSpec,
         config: ReadConfig,
         table_info: &TableInfo,
-        runtime: Arc<tokio::runtime::Runtime>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+        runtime: Arc<Runtime>,
+    ) -> Result<Self, Box<dyn error::Error>> {
         let (engine, strategy) = resolve_snapshot_strategy(table_info, runtime.clone())?;
         let snapshot =
             strategy.load_snapshot(engine.as_ref(), &runtime, read_spec.time_travel.as_ref())?;
@@ -244,9 +242,7 @@ impl ReadMetadataRunner {
                 if *num_threads == 0 {
                     return Err("num_threads in ReadConfig must be greater than 0".into());
                 }
-                let thread_pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(*num_threads)
-                    .build()?;
+                let thread_pool = ThreadPoolBuilder::new().num_threads(*num_threads).build()?;
                 Some(thread_pool)
             }
             ParallelScan::Disabled => None,
@@ -262,7 +258,7 @@ impl ReadMetadataRunner {
         })
     }
 
-    fn execute_serial(&self) -> Result<(), Box<dyn std::error::Error>> {
+    fn execute_serial(&self) -> Result<(), Box<dyn error::Error>> {
         let scan = self
             .snapshot
             .clone()
@@ -277,7 +273,7 @@ impl ReadMetadataRunner {
         Ok(())
     }
 
-    fn execute_parallel(&self) -> Result<(), Box<dyn std::error::Error>> {
+    fn execute_parallel(&self) -> Result<(), Box<dyn error::Error>> {
         let pool = self
             .thread_pool
             .as_ref()
@@ -335,7 +331,7 @@ impl ReadMetadataRunner {
 }
 
 impl WorkloadRunner for ReadMetadataRunner {
-    fn execute(&self) -> Result<(), Box<dyn std::error::Error>> {
+    fn execute(&self) -> Result<(), Box<dyn error::Error>> {
         match &self.config.parallel_scan {
             ParallelScan::Disabled => self.execute_serial(),
             ParallelScan::Enabled { .. } => self.execute_parallel(),
@@ -355,8 +351,8 @@ pub fn create_read_runner(
     operation: ReadOperation,
     config: ReadConfig,
     table_info: &TableInfo,
-    runtime: Arc<tokio::runtime::Runtime>,
-) -> Result<Box<dyn WorkloadRunner>, Box<dyn std::error::Error>> {
+    runtime: Arc<Runtime>,
+) -> Result<Box<dyn WorkloadRunner>, Box<dyn error::Error>> {
     match operation {
         ReadOperation::ReadMetadata => Ok(Box::new(ReadMetadataRunner::setup(
             name, read_spec, config, table_info, runtime,
@@ -367,7 +363,7 @@ pub fn create_read_runner(
 
 pub struct SnapshotConstructionRunner {
     engine: Arc<dyn Engine>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Arc<Runtime>,
     snapshot_strategy: SnapshotStrategy,
     time_travel: Option<TimeTravel>,
     name: String,
@@ -378,8 +374,8 @@ impl SnapshotConstructionRunner {
         name: String,
         snapshot_spec: &SnapshotConstructionSpec,
         table_info: &TableInfo,
-        runtime: Arc<tokio::runtime::Runtime>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+        runtime: Arc<Runtime>,
+    ) -> Result<Self, Box<dyn error::Error>> {
         let (engine, snapshot_strategy) = resolve_snapshot_strategy(table_info, runtime.clone())?;
 
         Ok(Self {
@@ -393,7 +389,7 @@ impl SnapshotConstructionRunner {
 }
 
 impl WorkloadRunner for SnapshotConstructionRunner {
-    fn execute(&self) -> Result<(), Box<dyn std::error::Error>> {
+    fn execute(&self) -> Result<(), Box<dyn error::Error>> {
         let snapshot = self.snapshot_strategy.load_snapshot(
             self.engine.as_ref(),
             &self.runtime,
@@ -416,15 +412,16 @@ mod tests {
     use std::sync::LazyLock;
 
     use delta_kernel_workloads::models::{ReadSpec, Spec, TableInfo, TimeTravel, Workload};
+    use serde_json::from_str;
+    use tokio::runtime::Runtime;
 
     use super::*;
     use crate::registry::BenchRegistry;
     use crate::utils::load_all_workloads;
 
-    fn test_runtime() -> Arc<tokio::runtime::Runtime> {
-        static RT: LazyLock<Arc<tokio::runtime::Runtime>> = LazyLock::new(|| {
-            Arc::new(tokio::runtime::Runtime::new().expect("failed to create runtime"))
-        });
+    fn test_runtime() -> Arc<Runtime> {
+        static RT: LazyLock<Arc<Runtime>> =
+            LazyLock::new(|| Arc::new(Runtime::new().expect("failed to create runtime")));
         RT.clone()
     }
 
@@ -460,7 +457,7 @@ mod tests {
             }}"#,
             Url::from_file_path(path).unwrap()
         );
-        serde_json::from_str(&json).expect("failed to build test TableInfo")
+        from_str(&json).expect("failed to build test TableInfo")
     }
 
     fn test_read_spec() -> ReadSpec {

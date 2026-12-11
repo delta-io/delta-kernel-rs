@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
+use std::{env, fs, iter, path};
 
 use delta_kernel::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
@@ -45,9 +46,7 @@ pub fn make_temp_json_file(lines: &[&str]) -> (NamedTempFile, FileMeta) {
     }
     let path = temp_file.path();
     let file_url = Url::from_file_path(path).expect("Failed to create file URL");
-    let size = std::fs::metadata(path)
-        .expect("Failed to stat temp file")
-        .len();
+    let size = fs::metadata(path).expect("Failed to stat temp file").len();
     let file_meta = FileMeta {
         location: file_url,
         last_modified: 0,
@@ -57,9 +56,9 @@ pub fn make_temp_json_file(lines: &[&str]) -> (NamedTempFile, FileMeta) {
 }
 
 /// Builds a [`FileMeta`] for a local file path, reading the actual size from the filesystem.
-pub fn file_meta_for(path: &std::path::Path) -> FileMeta {
+pub fn file_meta_for(path: &path::Path) -> FileMeta {
     let url = Url::from_file_path(path).unwrap();
-    let size = std::fs::metadata(path).unwrap().len();
+    let size = fs::metadata(path).unwrap().len();
     FileMeta {
         location: url,
         last_modified: 0,
@@ -130,9 +129,9 @@ pub fn test_json_handler_file_path_contract(handler: &dyn JsonHandler) {
 /// (kernel ships a fixture under `kernel/tests/data/`).
 pub fn test_parquet_handler_reads_footer(
     handler: &dyn ParquetHandler,
-    checkpoint_path: &std::path::Path,
+    checkpoint_path: &path::Path,
 ) {
-    let path = std::fs::canonicalize(checkpoint_path).unwrap();
+    let path = fs::canonicalize(checkpoint_path).unwrap();
     let file_meta = file_meta_for(&path);
     let footer = handler.read_parquet_footer(&file_meta).unwrap();
     validate_checkpoint_schema(&footer.schema);
@@ -211,7 +210,7 @@ fn validate_checkpoint_schema(schema: &SchemaRef) {
 /// Contract: [`ParquetHandler::read_parquet_footer`] must return an error for a
 /// non-existent file.
 pub fn test_parquet_handler_footer_errors_on_missing_file(handler: &dyn ParquetHandler) {
-    let mut temp_path = std::env::temp_dir();
+    let mut temp_path = env::temp_dir();
     temp_path.push("non_existent_kernel_test_file.parquet");
     let file_meta = FileMeta {
         location: Url::from_file_path(&temp_path).unwrap(),
@@ -248,7 +247,7 @@ pub fn test_parquet_handler_footer_preserves_field_ids(handler: &dyn ParquetHand
         ],
     )
     .unwrap();
-    let file = std::fs::File::create(&file_path).unwrap();
+    let file = fs::File::create(&file_path).unwrap();
     let mut writer = ArrowWriter::try_new(file, arrow_schema, None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
@@ -291,13 +290,13 @@ pub fn test_parquet_handler_write_always_overwrites(handler: &dyn ParquetHandler
     handler
         .write_parquet_file(
             url.clone(),
-            Box::new(std::iter::once(Ok(make_data(vec![1, 2, 3])))),
+            Box::new(iter::once(Ok(make_data(vec![1, 2, 3])))),
         )
         .unwrap();
     handler
         .write_parquet_file(
             url.clone(),
-            Box::new(std::iter::once(Ok(make_data(vec![10, 20])))),
+            Box::new(iter::once(Ok(make_data(vec![10, 20])))),
         )
         .unwrap();
 
@@ -348,11 +347,11 @@ pub fn test_parquet_handler_write_omits_arrow_schema(handler: &dyn ParquetHandle
         .unwrap(),
     ));
     handler
-        .write_parquet_file(url, Box::new(std::iter::once(Ok(data))))
+        .write_parquet_file(url, Box::new(iter::once(Ok(data))))
         .unwrap();
 
     let builder =
-        ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&file_path).unwrap()).unwrap();
+        ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&file_path).unwrap()).unwrap();
     let kv = builder.metadata().file_metadata().key_value_metadata();
     let has = kv
         .map(|kv| kv.iter().any(|e| e.key == ARROW_SCHEMA_META_KEY))
@@ -375,12 +374,8 @@ pub fn test_parquet_handler_reads_file_with_arrow_schema(handler: &dyn ParquetHa
         Arc::new(Int64Array::from(vec![10, 20, 30])) as Arc<dyn Array>,
     )])
     .unwrap();
-    let mut writer = ArrowWriter::try_new(
-        std::fs::File::create(&file_path).unwrap(),
-        batch.schema(),
-        None,
-    )
-    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(&file_path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
@@ -426,7 +421,7 @@ fn test_list_from_should_sort_and_filter(
     let get_data = || {
         let data = engine_data();
         let filtered_data = FilteredEngineData::with_all_rows_selected(data);
-        Box::new(std::iter::once(Ok(filtered_data)))
+        Box::new(iter::once(Ok(filtered_data)))
     };
 
     let expected_names: Vec<Path> = (1..4)

@@ -589,7 +589,8 @@ fn render_template(
 mod tests {
     use std::backtrace::{Backtrace, BacktraceStatus};
     use std::error::Error as StdError;
-    use std::{fmt, io};
+    use std::io::Error as IoError;
+    use std::{fmt, io, ptr};
 
     use rstest::rstest;
 
@@ -613,7 +614,7 @@ mod tests {
         let original_payload = payload.as_ptr();
         let kernel = KernelError::Generic(payload);
         let backtrace = Box::new(Backtrace::force_capture());
-        let original_backtrace = std::ptr::from_ref(backtrace.as_ref());
+        let original_backtrace = ptr::from_ref(backtrace.as_ref());
         let kernel = if backtraced {
             KernelError::Backtraced {
                 source: Box::new(kernel),
@@ -642,7 +643,7 @@ mod tests {
             let KernelError::Backtraced { backtrace, .. } = kernel else {
                 panic!("expected retained backtrace");
             };
-            assert!(std::ptr::eq(backtrace.as_ref(), original_backtrace));
+            assert!(ptr::eq(backtrace.as_ref(), original_backtrace));
         } else {
             assert!(matches!(kernel, KernelError::Generic(_)));
         }
@@ -664,7 +665,7 @@ mod tests {
             delta = delta.with_context("operation".into());
         }
         let debug = format!("{delta:?}");
-        let source_address = delta.source().map(std::ptr::from_ref);
+        let source_address = delta.source().map(ptr::from_ref);
 
         // WHEN: extraction cannot reach an owned Kernel error through supported frames.
         let original = delta.try_into_kernel_error().unwrap_err();
@@ -672,7 +673,7 @@ mod tests {
         // THEN: the returned Delta error retains its diagnostic fields and source allocation.
         assert_eq!(format!("{original:?}"), debug);
         match (source_address, original.source()) {
-            (Some(address), Some(source)) => assert!(std::ptr::eq(source, address)),
+            (Some(address), Some(source)) => assert!(ptr::eq(source, address)),
             (None, None) => {}
             _ => panic!("source changed"),
         }
@@ -712,9 +713,9 @@ mod tests {
             0 => None,
             1 => Some(Box::new(KernelError::Backtraced {
                 source: Box::new(KernelError::generic("original scan cause")),
-                backtrace: Box::new(std::backtrace::Backtrace::capture()),
+                backtrace: Box::new(Backtrace::capture()),
             })),
-            _ => Some(Box::new(std::io::Error::other("original foreign cause"))),
+            _ => Some(Box::new(IoError::other("original foreign cause"))),
         };
         // WHEN: the condition constructor receives the selected source.
         let error = make_error(source);
@@ -735,11 +736,7 @@ mod tests {
                 "Generic delta kernel error: original scan cause"
             );
         } else if source_kind == 2 {
-            let source = error
-                .source()
-                .unwrap()
-                .downcast_ref::<std::io::Error>()
-                .unwrap();
+            let source = error.source().unwrap().downcast_ref::<IoError>().unwrap();
             assert_eq!(source.to_string(), "original foreign cause");
         } else {
             assert!(error.source().is_none());
@@ -920,7 +917,7 @@ mod tests {
     #[test]
     fn envelope_preserves_original_cause_without_exposing_it_in_display() {
         let source = Box::new(io::Error::other("private cause"));
-        let original_source = std::ptr::from_ref(source.as_ref());
+        let original_source = ptr::from_ref(source.as_ref());
         let delta = version_gap_error("0, 2", Some(source));
         let error = Error::from(delta);
         let Error::Delta(delta) = &error else {
@@ -929,11 +926,8 @@ mod tests {
         assert_eq!(error.to_string(), delta.message());
         assert!(!error.to_string().contains("private cause"));
         assert!(format!("{error:?}").contains("private cause"));
-        assert!(std::ptr::eq(
-            error.source().unwrap(),
-            delta.source().unwrap()
-        ));
-        assert!(std::ptr::eq(
+        assert!(ptr::eq(error.source().unwrap(), delta.source().unwrap()));
+        assert!(ptr::eq(
             error.source().unwrap().downcast_ref::<io::Error>().unwrap(),
             original_source,
         ));

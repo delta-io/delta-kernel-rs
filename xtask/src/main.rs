@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod codegen;
@@ -27,7 +28,7 @@ enum Command {
     GenerateDeltaErrorConditions(delta_error_catalog::GenerateArgs),
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<()> {
     match Xtask::parse().command {
         Command::UpdateDeltaErrorCatalog => delta_error_catalog::download(&project_root()),
         Command::GenerateDeltaErrorConditions(args) => {

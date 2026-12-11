@@ -312,6 +312,8 @@ impl PlanResult {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use rstest::rstest;
     use url::Url;
 
@@ -368,7 +370,7 @@ mod tests {
 
     #[rstest]
     #[case::unit(PlanResult::Unit)]
-    #[case::listing(PlanResult::FileMeta(Box::new(std::iter::empty())))]
+    #[case::listing(PlanResult::FileMeta(Box::new(iter::empty())))]
     fn written_file_metadata_rejects_other_results(#[case] result: PlanResult) {
         assert!(matches!(
             result.into_data().and_then(FileMeta::collect_batches),

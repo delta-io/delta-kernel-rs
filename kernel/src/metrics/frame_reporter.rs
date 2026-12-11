@@ -1,5 +1,6 @@
 //! Tracing layer for reporting the dynamic lifetime of call-frame-enabled spans.
 
+use std::fmt;
 use std::sync::Arc;
 
 use tracing::span::Id;
@@ -16,7 +17,7 @@ pub const ENABLE_CALL_FRAME_FIELD: &str = "enable_call_frame";
 ///
 /// Calls are synchronous and may occur concurrently on multiple threads. Profile consumers should
 /// capture time in these methods and maintain a separate event stack for each calling thread.
-pub trait FrameReporter: Send + Sync + std::fmt::Debug {
+pub trait FrameReporter: Send + Sync + fmt::Debug {
     /// Reports that the current thread entered `name`, identified by `span_id`.
     ///
     /// The `name` comes from the span's static tracing metadata. A later [`Self::exit`] call uses
@@ -84,6 +85,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
 
+    use test_utils::ensure_metrics_compatible_global_subscriber;
     use tracing::field::Empty;
     use tracing::subscriber::with_default;
     use tracing::{Span, info_span, trace_span};
@@ -128,7 +130,7 @@ mod tests {
     }
 
     fn capture(f: impl FnOnce()) -> Vec<FrameEvent> {
-        test_utils::ensure_metrics_compatible_global_subscriber();
+        ensure_metrics_compatible_global_subscriber();
         let reporter = Arc::new(CapturingFrameReporter::default());
         let subscriber = Registry::default().with(FrameReporterLayer::new(reporter.clone()));
         with_default(subscriber, f);

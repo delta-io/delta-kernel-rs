@@ -1,3 +1,4 @@
+use std::error;
 use std::sync::Arc;
 
 use delta_kernel::Snapshot;
@@ -25,7 +26,7 @@ use test_utils::{add_commit, assert_result_error_with_message, read_scan, record
 #[tokio::test]
 async fn read_nullable_struct_with_required_child(
     #[case] struct_is_valid: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let schema = schema_ref! {
         nullable "s": {
             not_null "c": INTEGER,

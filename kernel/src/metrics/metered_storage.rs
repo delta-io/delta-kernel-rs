@@ -4,6 +4,7 @@
 //!
 //! [`MeteredDeltaEngine`]: crate::metrics::MeteredDeltaEngine
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,8 +37,8 @@ impl MeteredStorageHandler {
     }
 }
 
-impl std::fmt::Debug for MeteredStorageHandler {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for MeteredStorageHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MeteredStorageHandler")
             .finish_non_exhaustive()
     }
@@ -181,6 +182,9 @@ impl StorageHandler for MeteredStorageHandler {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::{iter, sync};
+
+    use tracing::subscriber::DefaultGuard;
 
     use super::*;
     use crate::metrics::MetricEvent;
@@ -241,7 +245,7 @@ mod tests {
         }
     }
 
-    fn install_capture() -> (Arc<CapturingReporter>, tracing::subscriber::DefaultGuard) {
+    fn install_capture() -> (Arc<CapturingReporter>, DefaultGuard) {
         let reporter = Arc::new(CapturingReporter::default());
         let guard = install_thread_local_metrics_reporter(reporter.clone());
         (reporter, guard)
@@ -332,7 +336,7 @@ mod tests {
     /// Records the token it is handed, so a test can check what survived the metered wrapper.
     #[derive(Default)]
     struct TokenCapturingStorageHandler {
-        seen: std::sync::Mutex<Option<CancellationTokenRef>>,
+        seen: sync::Mutex<Option<CancellationTokenRef>>,
     }
 
     impl StorageHandler for TokenCapturingStorageHandler {
@@ -341,7 +345,7 @@ mod tests {
             _path: &Url,
             _end: Option<&Url>,
         ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-            Ok(Box::new(std::iter::empty()))
+            Ok(Box::new(iter::empty()))
         }
 
         fn list_from_with_cancellation(
@@ -351,14 +355,14 @@ mod tests {
             cancellation_token: Option<CancellationTokenRef>,
         ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
             *self.seen.lock().unwrap() = cancellation_token;
-            Ok(Box::new(std::iter::empty()))
+            Ok(Box::new(iter::empty()))
         }
 
         fn read_files(
             &self,
             _files: Vec<FileSlice>,
         ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
-            Ok(Box::new(std::iter::empty()))
+            Ok(Box::new(iter::empty()))
         }
 
         fn read_files_with_cancellation(
@@ -367,7 +371,7 @@ mod tests {
             cancellation_token: Option<CancellationTokenRef>,
         ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
             *self.seen.lock().unwrap() = cancellation_token;
-            Ok(Box::new(std::iter::empty()))
+            Ok(Box::new(iter::empty()))
         }
 
         fn copy_atomic(&self, _src: &Url, _dest: &Url) -> KernelResult<()> {

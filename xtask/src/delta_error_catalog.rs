@@ -7,13 +7,15 @@
 //! its parent's SQLSTATE unless it sets its own, and only subclasses of a family are conditions.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::str::from_utf8;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, Result as AnyhowResult, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, from_str, to_string_pretty};
 use sha2::{Digest, Sha256};
 
 use crate::codegen::{add_preamble, ensure_file_contents};
@@ -36,7 +38,7 @@ pub(crate) struct GenerateArgs {
 
 /// Generates selected conditions in the workspace rooted at `root`.
 /// Returns an error for invalid inputs, failed file operations, or stale output in check mode.
-pub(crate) fn generate(root: &Path, args: GenerateArgs) -> anyhow::Result<()> {
+pub(crate) fn generate(root: &Path, args: GenerateArgs) -> AnyhowResult<()> {
     let (catalog, source) = load_vendored(root)?;
     let selection_path = root.join(SELECTION);
     let selection = fs::read(&selection_path)
@@ -55,7 +57,7 @@ pub(crate) fn generate(root: &Path, args: GenerateArgs) -> anyhow::Result<()> {
 /// Downloads the latest catalog from Delta master into the workspace rooted at `root`.
 /// Records its resolved commit and hash without changing the allowlist or generated Rust.
 /// Returns an error if git, curl, catalog validation, or file operations fail.
-pub(crate) fn download(root: &Path) -> anyhow::Result<()> {
+pub(crate) fn download(root: &Path) -> AnyhowResult<()> {
     let remote = run(
         "git",
         &[
@@ -65,7 +67,7 @@ pub(crate) fn download(root: &Path) -> anyhow::Result<()> {
             BRANCH,
         ],
     )?;
-    let commit = parse_ls_remote(std::str::from_utf8(&remote)?)?;
+    let commit = parse_ls_remote(from_utf8(&remote)?)?;
     let url = format!("https://raw.githubusercontent.com/delta-io/delta/{commit}/{UPSTREAM_PATH}");
     let catalog = run(
         "curl",
@@ -109,15 +111,15 @@ struct Condition {
     template: String,
 }
 
-fn load_vendored(root: &Path) -> anyhow::Result<(Vec<u8>, Source)> {
+fn load_vendored(root: &Path) -> AnyhowResult<(Vec<u8>, Source)> {
     let catalog_path = root.join(CATALOG);
     let catalog =
         fs::read(&catalog_path).with_context(|| format!("reading {}", catalog_path.display()))?;
     let source_path = root.join(SOURCE);
     let source = fs::read_to_string(&source_path)
         .with_context(|| format!("reading {}", source_path.display()))?;
-    let source: Source = serde_json::from_str(&source)
-        .with_context(|| format!("parsing {}", source_path.display()))?;
+    let source: Source =
+        from_str(&source).with_context(|| format!("parsing {}", source_path.display()))?;
     ensure!(
         source.repository == REPOSITORY
             && source.path == UPSTREAM_PATH
@@ -139,7 +141,7 @@ fn load_vendored(root: &Path) -> anyhow::Result<(Vec<u8>, Source)> {
 }
 
 /// Validates a downloaded snapshot before replacing the catalog and its source metadata.
-fn write_catalog(root: &Path, commit: &str, catalog: &[u8]) -> anyhow::Result<()> {
+fn write_catalog(root: &Path, commit: &str, catalog: &[u8]) -> AnyhowResult<()> {
     parse_catalog(catalog)?;
     let source = Source {
         repository: REPOSITORY.to_string(),
@@ -155,7 +157,7 @@ fn write_catalog(root: &Path, commit: &str, catalog: &[u8]) -> anyhow::Result<()
     fs::write(&catalog_path, catalog)
         .with_context(|| format!("writing {}", catalog_path.display()))?;
     let source_path = root.join(SOURCE);
-    let source_json = format!("{}\n", serde_json::to_string_pretty(&source)?);
+    let source_json = format!("{}\n", to_string_pretty(&source)?);
     fs::write(&source_path, source_json)
         .with_context(|| format!("writing {}", source_path.display()))?;
     eprintln!("downloaded Delta error catalog from delta-io/delta@{commit}");
@@ -163,7 +165,7 @@ fn write_catalog(root: &Path, commit: &str, catalog: &[u8]) -> anyhow::Result<()
 }
 
 /// Resolves master to a full commit SHA before constructing the immutable catalog URL.
-fn parse_ls_remote(output: &str) -> anyhow::Result<String> {
+fn parse_ls_remote(output: &str) -> AnyhowResult<String> {
     let commit = output
         .lines()
         .find_map(|line| {
@@ -182,7 +184,7 @@ fn parse_ls_remote(output: &str) -> anyhow::Result<String> {
 }
 
 /// Returns command stdout, reporting missing tools and nonzero exits as errors.
-fn run(program: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+fn run(program: &str, args: &[&str]) -> AnyhowResult<Vec<u8>> {
     let output = Command::new(program)
         .args(args)
         .output()
@@ -198,9 +200,9 @@ fn run(program: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Flattens and validates the catalog into leaf conditions, ordered by name.
-fn parse_catalog(catalog: &[u8]) -> anyhow::Result<Vec<Condition>> {
+fn parse_catalog(catalog: &[u8]) -> AnyhowResult<Vec<Condition>> {
     let classes: BTreeMap<String, ErrorClass> =
-        serde_json::from_slice(catalog).context("parsing the Delta error catalog")?;
+        from_slice(catalog).context("parsing the Delta error catalog")?;
     let mut conditions = Vec::new();
     for (class_name, class) in classes {
         validate_name_part(&class_name)?;
@@ -228,12 +230,9 @@ fn parse_catalog(catalog: &[u8]) -> anyhow::Result<Vec<Condition>> {
 
 /// Selects exact leaf names, rejecting duplicate or unknown entries and Rust variant collisions.
 /// The output retains catalog order so reordering the allowlist does not change generated code.
-fn select_conditions(
-    conditions: Vec<Condition>,
-    selection: &[u8],
-) -> anyhow::Result<Vec<Condition>> {
+fn select_conditions(conditions: Vec<Condition>, selection: &[u8]) -> AnyhowResult<Vec<Condition>> {
     let names: Vec<String> =
-        serde_json::from_slice(selection).context("parsing the Delta error condition selection")?;
+        from_slice(selection).context("parsing the Delta error condition selection")?;
     let mut selected = BTreeSet::new();
     for name in names {
         ensure!(
@@ -262,11 +261,7 @@ fn select_conditions(
     Ok(conditions)
 }
 
-fn condition(
-    name: String,
-    sql_state: Option<String>,
-    template: String,
-) -> anyhow::Result<Condition> {
+fn condition(name: String, sql_state: Option<String>, template: String) -> AnyhowResult<Condition> {
     if let Some(sql_state) = &sql_state {
         ensure!(
             sql_state.len() == 5
@@ -286,7 +281,7 @@ fn condition(
 }
 
 /// A class or subclass name must match `[A-Z][A-Z0-9_]*`.
-fn validate_name_part(part: &str) -> anyhow::Result<()> {
+fn validate_name_part(part: &str) -> AnyhowResult<()> {
     let mut bytes = part.bytes();
     ensure!(
         bytes.next().is_some_and(|b| b.is_ascii_uppercase())
@@ -340,7 +335,7 @@ fn parameter_names(template: &str) -> Vec<String> {
     names
 }
 
-fn render(source: &Source, conditions: &[Condition]) -> Result<String, std::fmt::Error> {
+fn render(source: &Source, conditions: &[Condition]) -> Result<String, fmt::Error> {
     let mut out = String::new();
     writeln!(out, "//!")?;
     writeln!(
@@ -424,6 +419,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use tempfile::tempdir;
 
     use super::*;
     use crate::project_root;
@@ -625,7 +621,7 @@ mod tests {
 
     #[test]
     fn downloading_updates_only_catalog_and_provenance() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         write_fixture(dir.path());
         let before = read_all(dir.path());
         let catalog = FIXTURE
@@ -646,7 +642,7 @@ mod tests {
 
     #[test]
     fn invalid_download_preserves_existing_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         write_fixture(dir.path());
         let before = read_all(dir.path());
         assert!(write_catalog(dir.path(), COMMIT, b"invalid catalog").is_err());
@@ -700,7 +696,7 @@ mod tests {
         generate_local(root, false).unwrap();
     }
 
-    fn generate_local(root: &Path, check: bool) -> anyhow::Result<()> {
+    fn generate_local(root: &Path, check: bool) -> AnyhowResult<()> {
         generate(root, GenerateArgs { check })
     }
 
@@ -712,11 +708,11 @@ mod tests {
 
     #[test]
     fn generates_from_local_inputs_and_check_passes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         write_fixture(dir.path());
         let [catalog, source, _, generated]: [String; 4] = read_all(dir.path()).try_into().unwrap();
         assert_eq!(catalog, FIXTURE);
-        let source: Source = serde_json::from_str(&source).unwrap();
+        let source: Source = from_str(&source).unwrap();
         assert_eq!(source.commit, COMMIT);
         assert_eq!(source.sha256, sha256_hex(FIXTURE.as_bytes()));
         assert_eq!(
@@ -728,7 +724,7 @@ mod tests {
 
     #[test]
     fn regeneration_does_not_change_inputs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         write_fixture(dir.path());
         let before = read_all(dir.path());
         generate(dir.path(), GenerateArgs { check: false }).unwrap();
@@ -737,7 +733,7 @@ mod tests {
 
     #[test]
     fn selection_change_requires_regeneration_and_check_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         write_fixture(dir.path());
         fs::write(dir.path().join(SELECTION), r#"["FAMILY.INHERITS"]"#).unwrap();
         let before = read_all(dir.path());
@@ -754,7 +750,7 @@ mod tests {
 
     #[test]
     fn check_fails_when_catalog_edited_by_hand() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         write_fixture(dir.path());
         fs::write(
             dir.path().join(CATALOG),
@@ -770,7 +766,7 @@ mod tests {
 
     #[test]
     fn check_fails_when_generated_code_edited_by_hand() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         write_fixture(dir.path());
         let generated = dir.path().join(DESTINATION);
         let edited = fs::read_to_string(&generated)

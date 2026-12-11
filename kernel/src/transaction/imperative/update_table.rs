@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
+use serde_json::{Value, from_str, to_string};
 use tracing::instrument;
 
 use super::{Imperative, Transaction, UpdateTable};
@@ -557,7 +558,7 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                          deletion vectors require an accurate {NUM_RECORDS}"
                     ))
                 })?;
-                let mut parsed: serde_json::Value = serde_json::from_str(&stats).map_err(|e| {
+                let mut parsed: Value = from_str(&stats).map_err(|e| {
                     KernelError::generic(format!(
                         "update_deletion_vectors: stats for {path} is not valid JSON: {e}"
                     ))
@@ -567,11 +568,7 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                         "update_deletion_vectors: stats for {path} is not a JSON object"
                     ))
                 })?;
-                if stats_obj
-                    .get(NUM_RECORDS)
-                    .and_then(serde_json::Value::as_u64)
-                    .is_none()
-                {
+                if stats_obj.get(NUM_RECORDS).and_then(Value::as_u64).is_none() {
                     return Err(KernelError::generic(format!(
                         "update_deletion_vectors: stats for {path} is missing {NUM_RECORDS} \
                          or it is not a non-negative integer"
@@ -580,15 +577,13 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
 
                 // Widen tightBounds to false (unless already false) instead of recomputing the
                 // stats.
-                let already_wide = stats_obj
-                    .get(TIGHT_BOUNDS)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false);
+                let already_wide =
+                    stats_obj.get(TIGHT_BOUNDS).and_then(Value::as_bool) == Some(false);
                 let new_stats = if already_wide {
                     stats
                 } else {
-                    stats_obj.insert(TIGHT_BOUNDS.to_string(), serde_json::Value::Bool(false));
-                    serde_json::to_string(&parsed).map_err(|e| {
+                    stats_obj.insert(TIGHT_BOUNDS.to_string(), Value::Bool(false));
+                    to_string(&parsed).map_err(|e| {
                         KernelError::generic(format!(
                             "update_deletion_vectors: failed to re-serialize stats for {path}: {e}"
                         ))

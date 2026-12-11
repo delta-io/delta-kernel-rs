@@ -16,6 +16,8 @@
 //! Only the operations kernel needs are implemented (read, head, list, write, delete); the rest
 //! return [`ObjectStoreError::NotSupported`].
 
+use std::error;
+
 use delta_kernel::object_store::Error as ObjectStoreError;
 
 mod auth;
@@ -37,7 +39,7 @@ pub use store::RestObjectStore;
 
 /// Build a generic [`ObjectStoreError`] from a source error or message.
 pub(crate) fn generic_error(
-    source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    source: impl Into<Box<dyn error::Error + Send + Sync>>,
 ) -> ObjectStoreError {
     ObjectStoreError::Generic {
         store: "RestObjectStore",

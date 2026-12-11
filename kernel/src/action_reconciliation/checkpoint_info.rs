@@ -7,6 +7,10 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
+use serde_json::from_str;
+use tracing::Span;
+use tracing::field::{self, Empty};
+
 use crate::actions::{
     CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG,
     CheckpointMetadata, SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
@@ -33,7 +37,7 @@ impl CheckpointInfo {
     #[tracing::instrument(
         name = "checkpoint_info.resolve",
         skip_all,
-        fields(enable_call_frame, metrics = tracing::field::Empty)
+        fields(enable_call_frame, metrics = Empty)
     )]
     pub(crate) fn resolve(
         exec: &dyn PlanExecutor,
@@ -57,7 +61,7 @@ impl CheckpointInfo {
             None
         };
         metrics.duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        tracing::Span::current().record("metrics", tracing::field::debug(&metrics));
+        Span::current().record("metrics", field::debug(&metrics));
         if let Err(error) = &result {
             tracing::error!(error = %error);
         }
@@ -123,7 +127,7 @@ impl CheckpointInfo {
                     .as_ref()
                     .and_then(|m| m.tags.as_ref())
                     .and_then(|tags| tags.get(SIDECAR_FILE_SCHEMA_TAG))
-                    .and_then(|json| serde_json::from_str::<StructType>(json).ok())
+                    .and_then(|json| from_str::<StructType>(json).ok())
             });
             match tagged {
                 Some(schema) => Arc::new(schema),
@@ -294,8 +298,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+    use std::{collections, fs, mem, thread};
 
     use rstest::rstest;
+    use serde_json::{Value, from_str, from_value, to_string, to_value};
 
     use super::*;
     use crate::actions::{
@@ -949,9 +955,8 @@ mod tests {
         } else {
             schema! { nullable "path": STRING }
         };
-        let sidecar_file_schema =
-            serde_json::to_string(&schema! { nullable ADD_NAME: (add) }).unwrap();
-        let tags = std::collections::HashMap::from([(
+        let sidecar_file_schema = to_string(&schema! { nullable ADD_NAME: (add) }).unwrap();
+        let tags = collections::HashMap::from([(
             SIDECAR_FILE_SCHEMA_TAG.to_string(),
             sidecar_file_schema,
         )]);
@@ -1140,7 +1145,7 @@ mod tests {
         let without_executor = DelegatingEngine::new(engine).without_plan_executor();
         let scan = snapshot.clone().scan_builder().build().unwrap();
 
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             let first = scope.spawn(|| snapshot.reader().get_checkpoint_info(&counted));
             entered_rx.recv_timeout(timeout).unwrap();
 
@@ -1213,7 +1218,7 @@ mod tests {
         );
         assert!(
             snapshot.estimated_owned_heap_size_bytes()
-                >= cold_heap + std::mem::size_of_val(info.sidecars.as_ref())
+                >= cold_heap + mem::size_of_val(info.sidecars.as_ref())
         );
 
         let roots = &snapshot.log_segment().listed.checkpoint_parts;
@@ -1430,13 +1435,13 @@ mod tests {
                 lines.push(duplicate);
             }
             "version_mismatch" => metadata["version"] = serde_json::json!(root.version + 1),
-            "null_metadata_version" => metadata["version"] = serde_json::Value::Null,
+            "null_metadata_version" => metadata["version"] = Value::Null,
             "null_sidecar_path" => {
                 let sidecar = lines
                     .iter_mut()
                     .find_map(|action| action.get_mut(SIDECAR_NAME))
                     .unwrap();
-                sidecar["path"] = serde_json::Value::Null;
+                sidecar["path"] = Value::Null;
             }
             "multiple_actions" => {
                 let metadata = metadata.clone();
@@ -1593,7 +1598,7 @@ mod tests {
             if let Some(metadata) = action.get_mut(CHECKPOINT_METADATA_NAME) {
                 metadata["tags"] = serde_json::json!({
                     "numOfAddFiles": if malformed_tags { "-1" } else { "123" },
-                    "sidecarFileSchema": if malformed_tags { "invalid schema".to_string() } else { serde_json::to_string(&tagged_schema).unwrap() },
+                    "sidecarFileSchema": if malformed_tags { "invalid schema".to_string() } else { to_string(&tagged_schema).unwrap() },
                 });
             }
         }
@@ -1606,8 +1611,7 @@ mod tests {
             .to_file_path()
             .unwrap();
         if hint_kind != "missing" {
-            let mut hint: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&hint_path).unwrap()).unwrap();
+            let mut hint: Value = from_str(&fs::read_to_string(&hint_path).unwrap()).unwrap();
             if hint_kind == "stale" {
                 hint["version"] = serde_json::json!(0);
             } else {
@@ -1616,9 +1620,9 @@ mod tests {
                     root.version
                 ));
             }
-            std::fs::write(&hint_path, serde_json::to_string(&hint).unwrap()).unwrap();
+            fs::write(&hint_path, to_string(&hint).unwrap()).unwrap();
         } else {
-            std::fs::remove_file(&hint_path).unwrap();
+            fs::remove_file(&hint_path).unwrap();
         }
         let snapshot = Snapshot::builder_for(&table_root).build(&engine).unwrap();
         let exec = Arc::new(CountingExecutor {
@@ -1680,10 +1684,8 @@ mod tests {
                 .is_none()
         );
         let portable = snapshot.to_snapshot_hint().unwrap();
-        let parsed: LastCheckpointHint = serde_json::from_value(
-            serde_json::to_value(portable.last_checkpoint_hint().unwrap()).unwrap(),
-        )
-        .unwrap();
+        let parsed: LastCheckpointHint =
+            from_value(to_value(portable.last_checkpoint_hint().unwrap()).unwrap()).unwrap();
         assert!(parsed.v2_checkpoint().unwrap().sidecar_files().is_none());
         assert_eq!(
             parsed.size_in_bytes(),
@@ -1694,7 +1696,7 @@ mod tests {
             .filter_map(|action| action.get(SIDECAR_NAME))
             .map(|sidecar| sidecar["sizeInBytes"].as_u64().unwrap())
             .sum();
-        let root_bytes = std::fs::metadata(path).unwrap().len();
+        let root_bytes = fs::metadata(path).unwrap().len();
         assert_eq!(info.size_in_bytes(), root_bytes + sidecar_bytes);
 
         // When: a subsequent scan plans from the cache whose exported hint omitted the list.
@@ -1741,7 +1743,7 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(expected.len(), 2);
-        std::fs::remove_file(
+        fs::remove_file(
             snapshot
                 .log_segment()
                 .log_root
@@ -1812,20 +1814,20 @@ mod tests {
             .unwrap()
     }
 
-    fn read_checkpoint_actions(path: &Path) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(path)
+    fn read_checkpoint_actions(path: &Path) -> Vec<Value> {
+        fs::read_to_string(path)
             .unwrap()
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(|line| from_str(line).unwrap())
             .collect()
     }
 
-    fn write_checkpoint_actions(path: &Path, actions: &[serde_json::Value]) {
+    fn write_checkpoint_actions(path: &Path, actions: &[Value]) {
         let content = actions
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        std::fs::write(path, content).unwrap();
+        fs::write(path, content).unwrap();
     }
 }

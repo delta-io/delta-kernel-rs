@@ -6,10 +6,12 @@
 use std::backtrace::Backtrace;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{fmt, io};
 
 use rstest_reuse::template;
 
 use crate::arrow::array::{RecordBatch, new_null_array};
+use crate::arrow::datatypes::Schema as ArrowSchema;
 use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
@@ -37,7 +39,7 @@ use crate::transaction::{
 use crate::unit_test_utils::create_valid_add_file_batch;
 use crate::{
     Engine, EngineData, KernelError, KernelResult, KernelResultIterator, Result, Snapshot,
-    SnapshotRef, arrow,
+    SnapshotRef,
 };
 
 /// Runs transaction scenarios against either opaque batches or retained relations.
@@ -73,7 +75,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
     ) -> KernelResult<()>;
 
     /// Reloads the committed version for assertions shared by both execution modes.
-    fn commit_and_reload<S: std::fmt::Debug + 'static>(
+    fn commit_and_reload<S: fmt::Debug + 'static>(
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
@@ -129,7 +131,7 @@ impl TransactionTestHelper for Imperative {
         Ok(())
     }
 
-    fn commit_and_reload<S: std::fmt::Debug + 'static>(
+    fn commit_and_reload<S: fmt::Debug + 'static>(
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
@@ -293,7 +295,7 @@ pub(super) fn dummy_add_file<S, M: ExecutionMode>(
         ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
         nullable "stats": (txn.stats_schema()?),
     };
-    let arrow_schema: Arc<arrow::datatypes::Schema> = Arc::new(schema.as_ref().try_into_arrow()?);
+    let arrow_schema: Arc<ArrowSchema> = Arc::new(schema.as_ref().try_into_arrow()?);
     let columns = arrow_schema
         .fields()
         .iter()
@@ -350,7 +352,7 @@ impl FailingCommitter {
             return commit();
         }
         let error = if self.retryable {
-            KernelError::IOError(std::io::Error::other("simulated IO error"))
+            KernelError::IOError(io::Error::other("simulated IO error"))
         } else {
             KernelError::generic("simulated commit error")
         };

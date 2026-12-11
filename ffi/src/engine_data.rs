@@ -5,11 +5,9 @@ use delta_kernel::EngineData;
 #[cfg(feature = "default-engine-base")]
 use delta_kernel::KernelResult;
 #[cfg(feature = "default-engine-base")]
-use delta_kernel::arrow;
-#[cfg(feature = "default-engine-base")]
 use delta_kernel::arrow::array::{
     ArrayData, RecordBatch, StructArray,
-    ffi::{FFI_ArrowArray, FFI_ArrowSchema},
+    ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi},
 };
 #[cfg(feature = "default-engine-base")]
 use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
@@ -179,7 +177,7 @@ unsafe fn get_engine_data_impl(
     array: FFI_ArrowArray,
     schema: &FFI_ArrowSchema,
 ) -> KernelResult<Handle<ExclusiveEngineData>> {
-    let array_data = unsafe { arrow::array::ffi::from_ffi(array, schema) };
+    let array_data = unsafe { from_ffi(array, schema) };
     let record_batch: RecordBatch = StructArray::from(array_data?).into();
     let arrow_engine_data: ArrowEngineData = record_batch.into();
     let engine_data: Box<dyn EngineData> = Box::new(arrow_engine_data);
@@ -189,6 +187,7 @@ unsafe fn get_engine_data_impl(
 #[cfg(all(test, feature = "default-engine-base"))]
 mod tests {
     use std::sync::Arc;
+    use std::{mem, ptr};
 
     use delta_kernel::arrow::array::{Array, Int32Array, StructArray};
     use delta_kernel::arrow::datatypes::{DataType, Field};
@@ -211,7 +210,7 @@ mod tests {
     #[test]
     fn free_null_is_safe() {
         // Mirrors the convention enforced by `free_scan_metadata_arrow_result`.
-        unsafe { free_arrow_ffi_data(std::ptr::null_mut()) };
+        unsafe { free_arrow_ffi_data(ptr::null_mut()) };
     }
 
     #[test]
@@ -239,10 +238,10 @@ mod tests {
         // Move the array+schema out via from_ffi -- this is what an engine does to import
         // the data into its own arrow runtime. After this, `data.array` and `data.schema`
         // have been replaced with empty stand-ins whose Drop impls are no-ops.
-        let array = std::mem::replace(&mut data.array, FFI_ArrowArray::empty());
-        let schema = std::mem::replace(&mut data.schema, FFI_ArrowSchema::empty());
+        let array = mem::replace(&mut data.array, FFI_ArrowArray::empty());
+        let schema = mem::replace(&mut data.schema, FFI_ArrowSchema::empty());
         // Consume them to release the underlying arrow allocations.
-        let _ = unsafe { arrow::array::ffi::from_ffi(array, &schema) }.expect("from_ffi");
+        let _ = unsafe { from_ffi(array, &schema) }.expect("from_ffi");
         // Now free the now-empty box.
         let ptr = Box::into_raw(Box::new(data));
         unsafe { free_arrow_ffi_data(ptr) };

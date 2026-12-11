@@ -362,7 +362,10 @@ pub enum CommitResponse {
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
+
     use url::Url;
+    use uuid::Uuid;
 
     use super::*;
     use crate::path::LogRoot;
@@ -513,7 +516,7 @@ mod tests {
             )
             .and_then(|s| s.strip_suffix(".json"))
             .expect("Staged path should have expected format");
-        uuid::Uuid::parse_str(uuid_str).expect("Staged path should contain a valid UUID");
+        Uuid::parse_str(uuid_str).expect("Staged path should contain a valid UUID");
     }
 
     #[test]
@@ -543,11 +546,11 @@ mod tests {
             protocol_metadata,
             vec![],
         );
-        assert!(std::ptr::eq(
+        assert!(ptr::eq(
             commit_metadata.effective_protocol().unwrap(),
             commit_metadata.protocol_metadata().new_protocol().unwrap()
         ));
-        assert!(std::ptr::eq(
+        assert!(ptr::eq(
             commit_metadata.effective_metadata().unwrap(),
             commit_metadata.protocol_metadata().new_metadata().unwrap()
         ));

@@ -3,6 +3,8 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use std::ops;
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
@@ -875,16 +877,16 @@ impl RowVisitor for CheckpointVisitor {
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[derive(Default)]
 struct CheckpointElementRanges {
-    checkpoint_metadata: std::ops::Range<usize>,
-    content_root: std::ops::Range<usize>,
-    protocol: std::ops::Range<usize>,
-    metadata: std::ops::Range<usize>,
-    domain_metadata: std::ops::Range<usize>,
-    txn: std::ops::Range<usize>,
+    checkpoint_metadata: ops::Range<usize>,
+    content_root: ops::Range<usize>,
+    protocol: ops::Range<usize>,
+    metadata: ops::Range<usize>,
+    domain_metadata: ops::Range<usize>,
+    txn: ops::Range<usize>,
     /// Index of the sidecar element's leading `type` leaf.
     sidecar_type: usize,
     /// The [`Sidecar`] leaves following `type` (`path`, `sizeInBytes`, ...).
-    sidecar: std::ops::Range<usize>,
+    sidecar: ops::Range<usize>,
 }
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -1067,6 +1069,11 @@ fn visit_content_root_at<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use std::iter;
+
+    use serde_json::{Map, Value, to_value};
+
     use super::*;
     use crate::Engine;
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -1157,15 +1164,10 @@ mod tests {
     fn test_parse_metadata_format_options(
         #[case] format_options: Option<HashMap<String, String>>,
     ) -> KernelResult<()> {
-        let mut format = serde_json::Map::from_iter([(
-            "provider".to_string(),
-            serde_json::Value::String("parquet".to_string()),
-        )]);
+        let mut format =
+            Map::from_iter([("provider".to_string(), Value::String("parquet".to_string()))]);
         if let Some(options) = &format_options {
-            format.insert(
-                "options".to_string(),
-                serde_json::to_value(options).unwrap(),
-            );
+            format.insert("options".to_string(), to_value(options).unwrap());
         }
         let metadata_json = serde_json::json!({
             "metaData": {
@@ -1291,9 +1293,9 @@ mod tests {
         let engine = SyncEngine::new();
         let scalar = action.clone().try_into_scalar()?;
         let data = create_row(&engine, LOG_CHECKPOINT_SCHEMA.clone(), scalar)?;
-        let bytes = to_json_bytes(std::iter::once(Ok(
-            FilteredEngineData::with_all_rows_selected(data),
-        )))?;
+        let bytes = to_json_bytes(iter::once(Ok(FilteredEngineData::with_all_rows_selected(
+            data,
+        ))))?;
         let commit_json = String::from_utf8(bytes).unwrap();
 
         let data = parse_json_batch(StringArray::from(vec![commit_json]));

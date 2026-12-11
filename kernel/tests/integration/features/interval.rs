@@ -1,5 +1,7 @@
 //! Reader-side behavior for ANSI interval columns.
 
+use std::error;
+
 use delta_kernel::Snapshot;
 use delta_kernel::schema::{DataType, schema_ref};
 use test_utils::{create_table, engine_store_setup};
@@ -11,7 +13,7 @@ use test_utils::{create_table, engine_store_setup};
 async fn test_build_scan_over_interval_table(
     #[case] name: &str,
     #[case] interval: DataType,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let schema = schema_ref! { nullable "iv": (interval) };
     let (store, engine, table_location) = engine_store_setup(name, None);
     let table_url = create_table(store, table_location, schema, &[], true, vec![], vec![]).await?;

@@ -1,6 +1,7 @@
 //! End-to-end nested parquet field id propagation tests for `DefaultParquetHandler`.
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::{iter, path};
 
 use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
@@ -11,6 +12,7 @@ use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, StructType, schema,
 };
 use delta_kernel::{EngineData, KernelResultIterator, ParquetHandler};
+use tempfile::tempdir;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::delta_kernel_default_engine::parquet::DefaultParquetHandler;
 use test_utils::nested_ids_json;
@@ -111,8 +113,8 @@ fn build_kernel_schema(nested_ids_meta_key: &str) -> StructType {
 
 /// Write `record_batch` via the `ParquetHandler::write_parquet_file` trait method to a
 /// temp directory and return the resulting on-disk path.
-fn write_via_default_engine(record_batch: RecordBatch) -> std::path::PathBuf {
-    let temp_dir = tempfile::tempdir().unwrap();
+fn write_via_default_engine(record_batch: RecordBatch) -> path::PathBuf {
+    let temp_dir = tempdir().unwrap();
     // Keep the tempdir so the file outlives this function; the OS cleans it up on test exit.
     let dir_path = temp_dir.keep();
     let file_path = dir_path.join("data.parquet");
@@ -120,7 +122,7 @@ fn write_via_default_engine(record_batch: RecordBatch) -> std::path::PathBuf {
 
     let store = Arc::new(LocalFileSystem::new());
     let handler = DefaultParquetHandler::new(store, Arc::new(TokioBackgroundExecutor::new()));
-    let data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> = Box::new(std::iter::once(Ok(
+    let data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> = Box::new(iter::once(Ok(
         Box::new(ArrowEngineData::new(record_batch)) as Box<dyn EngineData>,
     )));
 

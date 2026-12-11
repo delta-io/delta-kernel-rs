@@ -6,14 +6,16 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 pub use delta_kernel::engine::RelaxedCounter;
 use delta_kernel::metrics::{
     CommitFailureReason, LastCheckpointReadOutcome, MetricEvent, MetricsReporter, SnapshotLoadType,
     WithMetricsReporterLayer as _,
 };
+use tracing::callsite::rebuild_interest_cache;
 use tracing::subscriber::DefaultGuard;
+use tracing_subscriber::registry;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// Install `reporter` as a thread-local metrics-collecting subscriber, with the safety net
@@ -45,7 +47,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 /// [`set_default`]: tracing_subscriber::util::SubscriberInitExt::set_default
 pub fn install_thread_local_metrics_reporter(reporter: Arc<dyn MetricsReporter>) -> DefaultGuard {
     ensure_metrics_compatible_global_subscriber();
-    tracing_subscriber::registry()
+    registry()
         .with_metrics_reporter_layer(reporter)
         .set_default()
 }
@@ -87,8 +89,8 @@ pub fn ensure_metrics_compatible_global_subscriber() {
         // success. If a global default is already installed (e.g. by a test runner via
         // `RUST_LOG`), respect it and rebuild the cache ourselves so any callsites that
         // were registered before this call are re-evaluated against the current dispatcher.
-        if tracing_subscriber::registry().try_init().is_err() {
-            tracing::callsite::rebuild_interest_cache();
+        if registry().try_init().is_err() {
+            rebuild_interest_cache();
         }
     });
 }
@@ -113,9 +115,7 @@ impl<L> Default for LabeledCounter<L> {
 
 impl<L: Eq + Hash> LabeledCounter<L> {
     fn counts(&self) -> MutexGuard<'_, HashMap<L, u64>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn get(&self, labels: &L) -> u64 {
@@ -470,11 +470,12 @@ mod tests {
     use std::time::Duration;
 
     use delta_kernel::metrics::{
-        CrcReadSuccess, DomainMetadataLoadSuccess, LogSegmentLoadSuccess, LogSegmentLoadType,
-        MetricContext, MetricId, ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
-        SetTransactionLoadSuccess, SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadType,
-        StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,
-        TransactionCommitFailure, TransactionCommitSuccess,
+        CrcReadSuccess, DomainMetadataLoadSuccess, LastCheckpointReadCompleted,
+        LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricId,
+        ProtocolMetadataLoadSuccess, ProtocolMetadataSource, SetTransactionLoadSuccess,
+        SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadType, StorageCopyCompleted,
+        StorageListCompleted, StorageReadCompleted, TableType, TransactionCommitFailure,
+        TransactionCommitSuccess,
     };
     use rstest::rstest;
 
@@ -495,7 +496,7 @@ mod tests {
     ) {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::LastCheckpointReadCompleted(
-            delta_kernel::metrics::LastCheckpointReadCompleted {
+            LastCheckpointReadCompleted {
                 ctx: MetricContext {
                     operation_id: MetricId::new(),
                     correlation_id: None,

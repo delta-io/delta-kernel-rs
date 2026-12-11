@@ -3,12 +3,14 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::hash::Hash;
 use std::sync::Arc;
+use std::{fmt, iter, str};
 
+use bytes::Bytes;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use delta_kernel_derive::internal_api;
 use derive_more::From;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use strum::AsRefStr;
 
 use crate::error::add_scalar_path_context;
@@ -521,7 +523,7 @@ pub enum Scalar {
     /// Date stored as a signed 32bit int days since UNIX epoch 1970-01-01
     Date(i32),
     /// Binary data
-    #[from(Vec<u8>, &[u8], bytes::Bytes)]
+    #[from(Vec<u8>, &[u8], Bytes)]
     Binary(Vec<u8>),
     /// Decimal value with a given precision and scale.
     #[from]
@@ -677,7 +679,7 @@ impl Scalar {
 }
 
 impl Display for Scalar {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Integer(i) => write!(f, "{i}"),
             Self::Long(i) => write!(f, "{i}"),
@@ -909,7 +911,7 @@ impl_try_from_scalar!(
     (Boolean, bool),
     (String, String),
     (String, Arc<String>),
-    (Binary, bytes::Bytes),
+    (Binary, Bytes),
     (Decimal, DecimalData),
     (IntervalYearMonth, IntervalYearMonthData),
     (IntervalDayTime, IntervalDayTimeData),
@@ -1152,7 +1154,7 @@ impl PrimitiveType {
     /// The `f` function is used to convert the parsed value into a `Scalar`.
     /// The desired type that `FromStr::parse` should parse into is inferred from the parameter type
     /// of `f`.
-    fn parse_str_as_scalar<T: std::str::FromStr>(
+    fn parse_str_as_scalar<T: str::FromStr>(
         &self,
         raw: &str,
         f: impl FnOnce(T) -> Scalar,
@@ -1264,11 +1266,7 @@ fn parse_seconds(raw: &str) -> Option<(u64, u64)> {
                 return None;
             }
             // Fractional precision beyond microseconds is truncated.
-            let fraction: String = fraction
-                .chars()
-                .chain(std::iter::repeat('0'))
-                .take(6)
-                .collect();
+            let fraction: String = fraction.chars().chain(iter::repeat('0')).take(6).collect();
             Some((seconds.parse().ok()?, fraction.parse().ok()?))
         }
         None => Some((raw.parse().ok()?, 0)),
@@ -1411,20 +1409,20 @@ fn parse_day_time_micros(raw: &str) -> Option<i64> {
     )
 }
 
-fn serialize_struct_fields<S: serde::Serializer>(
+fn serialize_struct_fields<S: Serializer>(
     schema: &SchemaRef,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(schema.fields())
 }
 
-fn deserialize_struct_fields<'de, D: serde::Deserializer<'de>>(
+fn deserialize_struct_fields<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<SchemaRef, D::Error> {
     let fields = Vec::<StructField>::deserialize(deserializer)?;
     StructType::try_new(fields)
         .map(Arc::new)
-        .map_err(serde::de::Error::custom)
+        .map_err(de::Error::custom)
 }
 
 #[cfg(test)]
@@ -1436,6 +1434,7 @@ mod tests {
     use bytes::Bytes;
     use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData};
     use rstest::rstest;
+    use serde_json::{from_value, to_value};
 
     use super::*;
     use crate::Predicate as Pred;
@@ -2015,7 +2014,7 @@ mod tests {
     #[test]
     fn test_bytes_conversion() {
         // Test with non-empty bytes
-        let bytes = bytes::Bytes::from(vec![1, 2, 3, 4, 5]);
+        let bytes = Bytes::from(vec![1, 2, 3, 4, 5]);
         let scalar: Scalar = bytes.into();
 
         // Verify the scalar is of Binary type
@@ -2039,7 +2038,7 @@ mod tests {
         assert_eq!(from_slice, Scalar::Binary(vec![9, 8, 7]));
 
         // Test with empty bytes
-        let empty_bytes = bytes::Bytes::new();
+        let empty_bytes = Bytes::new();
         let empty_scalar: Scalar = empty_bytes.into();
 
         assert!(matches!(empty_scalar, Scalar::Binary(_)));
@@ -2217,10 +2216,9 @@ mod tests {
     ) {
         let payload = serde_json::json!({ "months": months, "ty": "interval year" });
         let err = if inside_scalar {
-            serde_json::from_value::<Scalar>(serde_json::json!({ "IntervalYearMonth": payload }))
-                .unwrap_err()
+            from_value::<Scalar>(serde_json::json!({ "IntervalYearMonth": payload })).unwrap_err()
         } else {
-            serde_json::from_value::<IntervalYearMonthData>(payload).unwrap_err()
+            from_value::<IntervalYearMonthData>(payload).unwrap_err()
         };
         assert!(err.to_string().contains("not divisible by 12"));
     }
@@ -2247,14 +2245,14 @@ mod tests {
         let payload = serde_json::json!({ "months": months, "ty": ty });
         if inside_scalar {
             let serialized = serde_json::json!({ "IntervalYearMonth": payload });
-            let scalar: Scalar = serde_json::from_value(serialized.clone()).unwrap();
+            let scalar: Scalar = from_value(serialized.clone()).unwrap();
             assert_eq!(scalar, Scalar::interval_year_month(months, ty).unwrap());
-            assert_eq!(serde_json::to_value(scalar).unwrap(), serialized);
+            assert_eq!(to_value(scalar).unwrap(), serialized);
         } else {
-            let data: IntervalYearMonthData = serde_json::from_value(payload.clone()).unwrap();
+            let data: IntervalYearMonthData = from_value(payload.clone()).unwrap();
             assert_eq!(data.months(), months);
             assert_eq!(data.ty(), &ty);
-            assert_eq!(serde_json::to_value(data).unwrap(), payload);
+            assert_eq!(to_value(data).unwrap(), payload);
         }
     }
 
@@ -2288,11 +2286,9 @@ mod tests {
         let payload = IntervalDayTimeData::try_new(micros, dtype);
         let scalar = Scalar::interval_day_time(micros, dtype);
         let serialized_data = serde_json::json!({ "micros": micros, "ty": dtype });
-        let deserialized_data =
-            serde_json::from_value::<IntervalDayTimeData>(serialized_data.clone());
-        let deserialized_scalar = serde_json::from_value::<Scalar>(
-            serde_json::json!({ "IntervalDayTime": serialized_data }),
-        );
+        let deserialized_data = from_value::<IntervalDayTimeData>(serialized_data.clone());
+        let deserialized_scalar =
+            from_value::<Scalar>(serde_json::json!({ "IntervalDayTime": serialized_data }));
         if micros % dtype.unit_micros() != 0 {
             assert!(matches!(
                 payload.unwrap_err(),
@@ -2365,14 +2361,14 @@ mod tests {
         let payload = serde_json::json!({ "micros": micros, "ty": ty });
         if inside_scalar {
             let serialized = serde_json::json!({ "IntervalDayTime": payload });
-            let scalar: Scalar = serde_json::from_value(serialized.clone()).unwrap();
+            let scalar: Scalar = from_value(serialized.clone()).unwrap();
             assert_eq!(scalar, Scalar::interval_day_time(micros, ty).unwrap());
-            assert_eq!(serde_json::to_value(scalar).unwrap(), serialized);
+            assert_eq!(to_value(scalar).unwrap(), serialized);
         } else {
-            let data: IntervalDayTimeData = serde_json::from_value(payload.clone()).unwrap();
+            let data: IntervalDayTimeData = from_value(payload.clone()).unwrap();
             assert_eq!(data.micros(), micros);
             assert_eq!(data.ty(), &ty);
-            assert_eq!(serde_json::to_value(data).unwrap(), payload);
+            assert_eq!(to_value(data).unwrap(), payload);
         }
     }
 
@@ -2810,12 +2806,9 @@ mod tests {
             "fields": data.fields().collect::<Vec<_>>(),
             "values": data.values(),
         });
-        let serialized = serde_json::to_value(&data).unwrap();
+        let serialized = to_value(&data).unwrap();
         assert_eq!(serialized, expected);
-        assert_eq!(
-            serde_json::from_value::<StructData>(serialized).unwrap(),
-            data
-        );
+        assert_eq!(from_value::<StructData>(serialized).unwrap(), data);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::{error, fs, io, path};
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array, StringArray};
 use delta_kernel::commit_range::CommitRange;
@@ -8,24 +9,27 @@ use delta_kernel::path::LogPathFileType;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{Engine, KernelError, Snapshot};
-use delta_kernel_default_engine::DefaultEngine;
+use delta_kernel::{Engine, Error, KernelError, Snapshot};
 use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use delta_kernel_unity_catalog::{
     UCCommitter, get_required_properties_for_disk, log_tail_from_commits,
     snapshot_builder_from_load_table,
 };
 use rstest::rstest;
+use tempfile::{TempDir, tempdir};
 use test_utils::{insert_data_with, read_scan};
+use tokio::runtime::Handle;
 use unity_catalog_delta_client_api::{
     Commit, InMemoryUpdateTableClient, TableData, TableIdentifier,
 };
+use url::Url;
 
 // ============================================================================
 // Test Setup
 // ============================================================================
 
-type TestError = Box<dyn std::error::Error + Send + Sync>;
+type TestError = Box<dyn error::Error + Send + Sync>;
 
 const TEST_CATALOG: &str = "test_catalog";
 const TEST_SCHEMA: &str = "test_schema";
@@ -36,16 +40,16 @@ struct TestSetup {
     update_table_client: Arc<InMemoryUpdateTableClient>,
     engine: DefaultEngine<TokioMultiThreadExecutor>,
     snapshot: Arc<Snapshot>,
-    table_uri: url::Url,
+    table_uri: Url,
     /// Tests must bind this field (not ignore with `..` or `_`) to prevent the temp directory
     /// from being dropped and cleaned up before the test completes.
-    _tmp_dir: tempfile::TempDir,
+    _tmp_dir: TempDir,
 }
 
 /// Copies test data to temp dir and loads snapshot at v2 with in-memory commits client.
 async fn setup() -> Result<TestSetup, TestError> {
     let src = PathBuf::from("./tests/data/catalog_managed_0/");
-    let tmp_dir = tempfile::tempdir()?;
+    let tmp_dir = tempdir()?;
     copy_dir_recursive(&src, tmp_dir.path())?;
 
     // v0 published, v1/v2 ratified but unpublished
@@ -74,13 +78,11 @@ async fn setup() -> Result<TestSetup, TestError> {
     );
 
     let store = Arc::new(LocalFileSystem::new());
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
-    let engine = delta_kernel_default_engine::DefaultEngineBuilder::new(store)
+    let executor = Arc::new(TokioMultiThreadExecutor::new(Handle::current()));
+    let engine = DefaultEngineBuilder::new(store)
         .with_task_executor(executor)
         .build();
-    let table_uri = url::Url::from_directory_path(tmp_dir.path()).map_err(|_| "invalid path")?;
+    let table_uri = Url::from_directory_path(tmp_dir.path()).map_err(|_| "invalid path")?;
 
     let resp = update_table_client.load_table_response(TABLE_ID, table_uri.as_str())?;
     let snapshot = snapshot_builder_from_load_table(&resp)?.build(&engine)?;
@@ -95,15 +97,15 @@ async fn setup() -> Result<TestSetup, TestError> {
 }
 
 /// Recursively copies a directory tree.
-fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
+fn copy_dir_recursive(src: &path::Path, dst: &path::Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
         let entry = entry?;
         let dst_path = dst.join(entry.file_name());
         if entry.path().is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
         } else {
-            std::fs::copy(entry.path(), &dst_path)?;
+            fs::copy(entry.path(), &dst_path)?;
         }
     }
     Ok(())
@@ -137,7 +139,7 @@ fn commit(
 fn build_snapshot(
     client: &Arc<InMemoryUpdateTableClient>,
     engine: &DefaultEngine<TokioMultiThreadExecutor>,
-    table_uri: &url::Url,
+    table_uri: &Url,
 ) -> Result<Arc<Snapshot>, TestError> {
     let resp = client.load_table_response(TABLE_ID, table_uri.as_str())?;
     Ok(snapshot_builder_from_load_table(&resp)?.build(engine)?)
@@ -221,7 +223,7 @@ async fn test_snapshot_from_catalog_response_with_published_commits(
         let staged_name = format!("{version:020}.{uuid}.json");
         let published_name = format!("{version:020}.json");
         if i <= last_published_idx {
-            std::fs::copy(
+            fs::copy(
                 log_dir.join("_staged_commits").join(&staged_name),
                 log_dir.join(&published_name),
             )?;
@@ -346,7 +348,7 @@ async fn test_catalog_response_rejects_duplicate_commit_versions(
         .unwrap_err();
     assert!(matches!(
         snapshot_error,
-        delta_kernel::Error::Kernel(KernelError::LogTailVersionsNotContiguous {
+        Error::Kernel(KernelError::LogTailVersionsNotContiguous {
             first_version: 1,
             second_version: 1,
         })
@@ -392,7 +394,7 @@ async fn test_insert_without_publish_hits_limit() -> Result<(), TestError> {
         .commit(&engine)
         .unwrap_err();
     assert!(
-        matches!(err, delta_kernel::Error::Kernel(delta_kernel::KernelError::Generic(msg)) if msg.contains("Max unpublished commits"))
+        matches!(err, Error::Kernel(KernelError::Generic(msg)) if msg.contains("Max unpublished commits"))
     );
     Ok(())
 }
@@ -441,7 +443,7 @@ async fn test_published_snapshot_reads_after_staged_files_are_deleted(
     let log_dir = tmp_dir.path().join("_delta_log");
     for file in &snapshot.log_segment().listed.ascending_commit_files {
         if file.file_type == LogPathFileType::StagedCommit && file.version <= published_through {
-            std::fs::copy(
+            fs::copy(
                 file.location.location.to_file_path().unwrap(),
                 log_dir.join(format!("{:020}.json", file.version)),
             )?;
@@ -469,11 +471,11 @@ async fn test_published_snapshot_reads_after_staged_files_are_deleted(
     // first to verify that publish() does not need to read the staged files.
     let staged_dir = log_dir.join("_staged_commits");
     if published_through == source.version() {
-        std::fs::remove_dir_all(&staged_dir)?;
+        fs::remove_dir_all(&staged_dir)?;
     }
     let published = source.publish(engine.as_ref(), &uc_committer(&update_table_client))?;
     if staged_dir.exists() {
-        std::fs::remove_dir_all(&staged_dir)?;
+        fs::remove_dir_all(&staged_dir)?;
     }
 
     // THEN: every retained commit reference carries its published file's storage metadata.
@@ -550,7 +552,7 @@ async fn test_published_snapshot_reads_timestamp_at_checkpoint_version() -> Resu
     );
 
     // WHEN: delete staged files and request a snapshot with published commit paths.
-    std::fs::remove_dir_all(tmp_dir.path().join("_delta_log/_staged_commits"))?;
+    fs::remove_dir_all(tmp_dir.path().join("_delta_log/_staged_commits"))?;
 
     let published = source.publish(&engine, &uc_committer(&update_table_client))?;
 
@@ -582,16 +584,13 @@ async fn test_publish_retries_after_partial_copy_failure() -> Result<(), TestErr
         .to_file_path()
         .unwrap();
     let saved_latest = tmp_dir.path().join("saved-latest.json");
-    std::fs::rename(&staged_latest, &saved_latest)?;
+    fs::rename(&staged_latest, &saved_latest)?;
 
     // WHEN: publishing copies commit 1 and then fails to read commit 2.
     let error = snapshot
         .publish(engine.as_ref(), &uc_committer(&update_table_client))
         .unwrap_err();
-    assert!(matches!(
-        error,
-        delta_kernel::Error::Kernel(KernelError::FileNotFound(_))
-    ));
+    assert!(matches!(error, Error::Kernel(KernelError::FileNotFound(_))));
 
     // THEN: commit 1's published file exists, but commit 2's does not.
     let log_dir = tmp_dir.path().join("_delta_log");
@@ -599,11 +598,11 @@ async fn test_publish_retries_after_partial_copy_failure() -> Result<(), TestErr
     assert!(!log_dir.join("00000000000000000002.json").exists());
 
     // WHEN: restore staged commit 2 and retry from the original snapshot.
-    std::fs::rename(saved_latest, staged_latest)?;
+    fs::rename(saved_latest, staged_latest)?;
     let published = snapshot.publish(engine.as_ref(), &uc_committer(&update_table_client))?;
 
     // THEN: accept commit 1's existing published file, publish commit 2, and read after cleanup.
-    std::fs::remove_dir_all(log_dir.join("_staged_commits"))?;
+    fs::remove_dir_all(log_dir.join("_staged_commits"))?;
     let scan = published.scan_builder().build()?;
     let rows: usize = read_scan(&scan, engine as Arc<dyn Engine>)?
         .iter()
@@ -627,22 +626,20 @@ async fn test_cannot_checkpoint_unpublished_snapshot() -> Result<(), TestError> 
     let err = snapshot.checkpoint(&engine, None).unwrap_err();
     assert!(matches!(
         err,
-        delta_kernel::Error::Kernel(delta_kernel::KernelError::UnpublishedVersion(1))
+        Error::Kernel(KernelError::UnpublishedVersion(1))
     ));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
-    let tmp = tempfile::tempdir()?;
-    let table_uri = url::Url::from_directory_path(tmp.path()).map_err(|_| "invalid path")?;
+    let tmp = tempdir()?;
+    let table_uri = Url::from_directory_path(tmp.path()).map_err(|_| "invalid path")?;
 
     let store = Arc::new(LocalFileSystem::new());
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let executor = Arc::new(TokioMultiThreadExecutor::new(Handle::current()));
     let engine = Arc::new(
-        delta_kernel_default_engine::DefaultEngineBuilder::new(store)
+        DefaultEngineBuilder::new(store)
             .with_task_executor(executor)
             .build(),
     );

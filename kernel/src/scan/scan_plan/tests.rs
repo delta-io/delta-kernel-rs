@@ -5,12 +5,13 @@ use ::test_utils::table_builder::{
     checkpoint_struct_stats, no_checkpoint_stats,
 };
 use rstest::rstest;
-use serde_json::Value;
+use serde_json::{Value, from_slice, from_str};
+use url::Url;
 
 use super::*;
 use crate::arrow::array::{Array, ArrayRef, BooleanArray, StringArray, StructArray};
 use crate::arrow::compute::filter_record_batch;
-use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
+use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use crate::arrow::json::WriterBuilder;
 use crate::arrow::json::writer::JsonArray;
 use crate::arrow::record_batch::RecordBatch;
@@ -36,7 +37,7 @@ use crate::unit_test_utils::adaptive_metadata_fixtures::{
 };
 use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
 use crate::{
-    Engine, Error, KernelResult, PredicateRef, Result, Snapshot, Version, arrow, unit_test_utils,
+    Engine, Error, KernelResult, PredicateRef, Result, Snapshot, Version, unit_test_utils,
 };
 
 // Normalizes metadata for comparison: the imperative path splits fields between the data batch
@@ -165,11 +166,11 @@ fn assert_metadata_eq(
             .build::<_, JsonArray>(Vec::new());
         writer.write_batches(&batches.iter().collect::<Vec<_>>())?;
         writer.finish()?;
-        let mut rows: Vec<Value> = serde_json::from_slice(&writer.into_inner())?;
+        let mut rows: Vec<Value> = from_slice(&writer.into_inner())?;
         // Map entry order is immaterial; retain nulls, values, and duplicate rows.
         for row in &mut rows {
             if let Some(stats) = row[STATS].as_str() {
-                row[STATS] = serde_json::from_str(stats)?;
+                row[STATS] = from_str(stats)?;
             }
             row.sort_all_objects();
         }
@@ -205,7 +206,7 @@ fn without_columns(batches: &[RecordBatch], excluded: &[&str]) -> KernelResult<V
 }
 
 fn leaf_paths(batches: &[RecordBatch]) -> Vec<String> {
-    fn append(field: &arrow::datatypes::Field, prefix: &str, paths: &mut Vec<String>) {
+    fn append(field: &Field, prefix: &str, paths: &mut Vec<String>) {
         let path = if prefix.is_empty() {
             field.name().to_string()
         } else {
@@ -624,7 +625,8 @@ fn declarative_metadata_has_exact_leaf_schema_across_output_options(
                 // JSON must retain columns omitted from the requested structured subset.
                 for stats in stats.iter().flatten() {
                     assert!(
-                        serde_json::from_str::<Value>(stats).map_err(KernelError::from)?["minValues"]["value"].is_string()
+                        from_str::<Value>(stats).map_err(KernelError::from)?["minValues"]["value"]
+                            .is_string()
                     );
                 }
             }
@@ -1337,14 +1339,14 @@ async fn scan_compaction_selection_uses_snapshot_table_feature(
         .unwrap_or("memory:///");
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
     if adaptive_metadata {
-        let root = url::Url::parse(table_root).unwrap();
+        let root = Url::parse(table_root).unwrap();
         create_adaptive_metadata_table(engine.as_ref(), &root, &[]);
         commit_files(engine.as_ref(), &root, &["a.parquet"], &[]);
         commit_files(engine.as_ref(), &root, &["b.parquet"], &[]);
     }
     // A corrupt compaction makes accidental reads observable in every execution path.
     let path = Path::from_url_path(
-        url::Url::parse(table_root)
+        Url::parse(table_root)
             .unwrap()
             .join("_delta_log/00000000000000000001.00000000000000000002.compacted.json")
             .unwrap()

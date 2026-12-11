@@ -3,6 +3,9 @@
 //! Empty compactions and checkpoints fall back to individual commits. Empty commits contribute no
 //! actions, and empty CRC files do not prevent snapshot loading.
 
+use std::error;
+
+use bytes::Bytes;
 use delta_kernel::Snapshot;
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::schema::{SchemaRef, schema_ref};
@@ -14,7 +17,7 @@ fn simple_schema() -> SchemaRef {
 }
 
 #[tokio::test]
-async fn snapshot_loads_with_zero_byte_compaction() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_loads_with_zero_byte_compaction() -> Result<(), Box<dyn error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2))
         .with_schema(simple_schema())
@@ -25,7 +28,7 @@ async fn snapshot_loads_with_zero_byte_compaction() -> Result<(), Box<dyn std::e
         .store()
         .put(
             &compacted_log_path_for_versions(0, 2, "json"),
-            bytes::Bytes::new().into(),
+            Bytes::new().into(),
         )
         .await?;
 
@@ -37,7 +40,7 @@ async fn snapshot_loads_with_zero_byte_compaction() -> Result<(), Box<dyn std::e
 }
 
 #[tokio::test]
-async fn snapshot_loads_with_zero_byte_commit() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_loads_with_zero_byte_commit() -> Result<(), Box<dyn error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_schema(simple_schema())
@@ -46,10 +49,7 @@ async fn snapshot_loads_with_zero_byte_commit() -> Result<(), Box<dyn std::error
 
     table
         .store()
-        .put(
-            &delta_path_for_version(1, "json"),
-            bytes::Bytes::new().into(),
-        )
+        .put(&delta_path_for_version(1, "json"), Bytes::new().into())
         .await?;
 
     let engine = table.engine();
@@ -60,7 +60,7 @@ async fn snapshot_loads_with_zero_byte_commit() -> Result<(), Box<dyn std::error
 }
 
 #[tokio::test]
-async fn snapshot_loads_with_zero_byte_checkpoint() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_loads_with_zero_byte_checkpoint() -> Result<(), Box<dyn error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2))
         .with_schema(simple_schema())
@@ -71,7 +71,7 @@ async fn snapshot_loads_with_zero_byte_checkpoint() -> Result<(), Box<dyn std::e
         .store()
         .put(
             &delta_path_for_version(2, "checkpoint.parquet"),
-            bytes::Bytes::new().into(),
+            Bytes::new().into(),
         )
         .await?;
 
@@ -83,7 +83,7 @@ async fn snapshot_loads_with_zero_byte_checkpoint() -> Result<(), Box<dyn std::e
 }
 
 #[tokio::test]
-async fn snapshot_loads_with_zero_byte_crc() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_loads_with_zero_byte_crc() -> Result<(), Box<dyn error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_schema(simple_schema())
@@ -92,10 +92,7 @@ async fn snapshot_loads_with_zero_byte_crc() -> Result<(), Box<dyn std::error::E
 
     table
         .store()
-        .put(
-            &delta_path_for_version(1, "crc"),
-            bytes::Bytes::new().into(),
-        )
+        .put(&delta_path_for_version(1, "crc"), Bytes::new().into())
         .await?;
 
     let engine = table.engine();

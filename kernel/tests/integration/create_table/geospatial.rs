@@ -14,6 +14,7 @@ use delta_kernel::table_features::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::{Result, try_parse_uri};
 use rstest::rstest;
 use test_utils::{assert_result_error_with_message, cm_properties, test_table_setup};
 
@@ -75,7 +76,7 @@ fn test_create_table_with_geo_column_auto_enables_geospatial(
     #[values(top_level_schema, nested_struct_schema, array_schema, map_value_schema)]
     make_schema: fn(DataType) -> SchemaRef,
     #[values("none", "name", "id")] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = make_schema(geo);
 
@@ -84,7 +85,7 @@ fn test_create_table_with_geo_column_auto_enables_geospatial(
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     assert_geospatial_protocol(&snapshot);
@@ -98,7 +99,7 @@ fn test_create_table_with_geo_column_auto_enables_geospatial(
 }
 
 #[test]
-fn test_create_table_with_geospatial_feature_signal_enables_feature() -> delta_kernel::Result<()> {
+fn test_create_table_with_geospatial_feature_signal_enables_feature() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "id": INTEGER };
 
@@ -107,14 +108,14 @@ fn test_create_table_with_geospatial_feature_signal_enables_feature() -> delta_k
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     assert_geospatial_protocol(&snapshot);
     Ok(())
 }
 
 #[test]
-fn test_create_table_without_geo_column_omits_geospatial_feature() -> delta_kernel::Result<()> {
+fn test_create_table_without_geo_column_omits_geospatial_feature() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "id": INTEGER };
 
@@ -122,7 +123,7 @@ fn test_create_table_without_geo_column_omits_geospatial_feature() -> delta_kern
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     assert!(
         !snapshot
@@ -135,7 +136,7 @@ fn test_create_table_without_geo_column_omits_geospatial_feature() -> delta_kern
 #[rstest]
 fn test_create_table_with_partition_geo_column_rejected(
     #[values(geometry(), geography())] geo: DataType,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let result = create_table(&table_path, top_level_schema(geo), "Test/1.0", true)
@@ -149,7 +150,7 @@ fn test_create_table_with_partition_geo_column_rejected(
 #[rstest]
 fn test_create_table_with_clustering_geo_column_rejected(
     #[values(geometry(), geography())] geo: DataType,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let result = create_table(&table_path, top_level_schema(geo), "Test/1.0", true)

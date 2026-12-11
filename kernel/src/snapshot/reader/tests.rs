@@ -1,5 +1,6 @@
 //! Reader lifetime, cache semantics, and observability through real synchronous engine reads.
 
+use std::collections;
 use std::sync::Arc;
 
 use rstest::rstest;
@@ -78,7 +79,7 @@ fn reader_scopes_are_independent_and_release_their_tokens() {
     assert!(ids.len() > 1);
     assert!(ids.iter().all(|id| id.as_bytes() != [0; 16]));
     assert_eq!(
-        ids.iter().collect::<std::collections::HashSet<_>>().len(),
+        ids.iter().collect::<collections::HashSet<_>>().len(),
         ids.len()
     );
 }

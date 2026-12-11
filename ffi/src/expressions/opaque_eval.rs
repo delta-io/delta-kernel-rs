@@ -15,6 +15,7 @@
 //! `evaluate_expression` on each to produce ArrayRefs, then combines them with op-specific logic.
 
 use std::ffi::c_void;
+use std::fmt;
 
 use crate::KernelStringSlice;
 use crate::engine_data::ArrowFFIData;
@@ -107,8 +108,8 @@ pub struct COpaqueEvalCallbacks {
     pub free_state: EngineFreeStateFn,
 }
 
-impl std::fmt::Debug for COpaqueEvalCallbacks {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for COpaqueEvalCallbacks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("COpaqueEvalCallbacks")
             .field("engine_state", &self.engine_state)
             .finish_non_exhaustive()

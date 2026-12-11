@@ -40,6 +40,7 @@
 //! 5) Return the resolved predicate: `Predicate::gt(Column("double_col"), Scalar::Double(3.14))`
 
 use std::borrow::Cow;
+use std::error;
 
 use bigdecimal::BigDecimal;
 // Imports use a naming convention to distinguish kernel types from sqlparser types:
@@ -97,7 +98,7 @@ fn preprocess_timestamp_ntz(input: &str) -> Cow<'_, str> {
 /// ])?;
 /// let pred = parse_predicate("id < 500 AND name = 'alice'", &schema).unwrap();
 /// ```
-pub fn parse_predicate(sql: &str, schema: &Schema) -> Result<KPred, Box<dyn std::error::Error>> {
+pub fn parse_predicate(sql: &str, schema: &Schema) -> Result<KPred, Box<dyn error::Error>> {
     let sql = preprocess_timestamp_ntz(sql);
     let dialect = GenericDialect {};
     let expr = Parser::new(&dialect)
@@ -209,7 +210,7 @@ fn check_expr(
     schema: &Schema,
     expected_ty: &DataType,
     expr: &PExpr,
-) -> Result<KExpr, Box<dyn std::error::Error>> {
+) -> Result<KExpr, Box<dyn error::Error>> {
     match expr {
         PExpr::Value(_) => check_literal(expected_ty, expr, false),
         PExpr::UnaryOp {
@@ -250,7 +251,7 @@ fn check_literal(
     expected_ty: &DataType,
     expr: &PExpr,
     is_negative: bool,
-) -> Result<KExpr, Box<dyn std::error::Error>> {
+) -> Result<KExpr, Box<dyn error::Error>> {
     let value = match expr {
         PExpr::Nested(inner) => return check_literal(expected_ty, inner, is_negative),
         PExpr::Value(value) => &value.value,
@@ -364,7 +365,7 @@ fn synthesize_binary_exprs(
     schema: &Schema,
     left: &PExpr,
     right: &PExpr,
-) -> Result<(KExpr, KExpr, DataType), Box<dyn std::error::Error>> {
+) -> Result<(KExpr, KExpr, DataType), Box<dyn error::Error>> {
     let l_syn = synthesize_expr(schema, left);
     let r_syn = synthesize_expr(schema, right);
 
@@ -390,7 +391,7 @@ fn synthesize_binary_exprs(
 }
 
 /// Converts a sqlparser AST expression into a kernel [`KPred`] with type checking.
-fn expr_to_predicate(schema: &Schema, expr: &PExpr) -> Result<KPred, Box<dyn std::error::Error>> {
+fn expr_to_predicate(schema: &Schema, expr: &PExpr) -> Result<KPred, Box<dyn error::Error>> {
     match expr {
         PExpr::BinaryOp { left, op, right } => binary_op_to_predicate(schema, left, op, right),
         PExpr::UnaryOp {
@@ -436,7 +437,7 @@ fn binary_op_to_predicate(
     left: &PExpr,
     op: &PBinOp,
     right: &PExpr,
-) -> Result<KPred, Box<dyn std::error::Error>> {
+) -> Result<KPred, Box<dyn error::Error>> {
     match op {
         PBinOp::Eq
         | PBinOp::NotEq
@@ -477,13 +478,13 @@ fn in_list_to_pred(
     expr: &PExpr,
     list: &[PExpr],
     negated: bool,
-) -> Result<KPred, Box<dyn std::error::Error>> {
+) -> Result<KPred, Box<dyn error::Error>> {
     let (col_expr, col_ty) = synthesize_expr(schema, expr)
         .ok_or_else(|| format!("IN requires a column, got: {expr}"))?;
 
     let scalars: Vec<Scalar> = list
         .iter()
-        .map(|e| -> Result<_, Box<dyn std::error::Error>> {
+        .map(|e| -> Result<_, Box<dyn error::Error>> {
             match check_expr(schema, &col_ty, e)? {
                 KExpr::Literal(s) => Ok(s),
                 _ => Err(format!("IN list elements must be literals, got: {e}").into()),
@@ -505,7 +506,7 @@ fn between_to_pred(
     negated: bool,
     low: &PExpr,
     high: &PExpr,
-) -> Result<KPred, Box<dyn std::error::Error>> {
+) -> Result<KPred, Box<dyn error::Error>> {
     let (expr_checked, low_checked, common_ty) = synthesize_binary_exprs(schema, expr, low)?;
     let high_checked = check_expr(schema, &common_ty, high)?;
 

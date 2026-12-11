@@ -1,11 +1,13 @@
 //! Utility functions used for tests in this crate.
 
 use std::os::raw::c_void;
-use std::ptr::NonNull;
+use std::ptr::{NonNull, null_mut};
 #[cfg(test)]
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use delta_kernel::metrics::{MetricsReporter, ReportGeneratorLayer};
+use delta_kernel::object_store::DynObjectStore;
 #[cfg(test)]
 use delta_kernel::{Engine, KernelResult, object_store::memory::InMemory};
 #[cfg(test)]
@@ -13,10 +15,10 @@ use delta_kernel_default_engine::DefaultEngineBuilder;
 #[cfg(test)]
 use test_utils::add_commit;
 use tracing::subscriber::DefaultGuard;
-use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{Layer as _, registry};
 
 use crate::error::allocation::{DeltaErrorInfo, KernelErrorInfo};
 use crate::error::{AllocateError, ErrorAllocators, ExternResult, FFIKernelError};
@@ -40,7 +42,7 @@ pub(crate) fn install_thread_local_metrics_reporter(
 ) -> DefaultGuard {
     // Match the FFI subscriber's per-layer filtering: switching to an unfiltered registry can
     // inherit its thread-local filter state and panic when the next span is created.
-    tracing_subscriber::registry()
+    registry()
         .with(ReportGeneratorLayer::new(reporter).with_filter(LevelFilter::TRACE))
         .set_default()
 }
@@ -55,7 +57,7 @@ pub(crate) struct EngineErrorWithMessage {
 }
 
 pub(crate) const TEST_ERROR_ALLOCATORS: ErrorAllocators = ErrorAllocators {
-    context: std::ptr::null_mut(),
+    context: null_mut(),
     allocate_kernel_error: allocate_kernel_err,
     allocate_delta_error: allocate_delta_err,
 };
@@ -194,7 +196,7 @@ pub(crate) unsafe fn build_update_table_txn(
 /// builds a fresh (empty) `InMemory` rather than the seeded one.
 #[cfg(test)]
 pub(crate) fn engine_handle_for_store(
-    store: Arc<delta_kernel::object_store::DynObjectStore>,
+    store: Arc<DynObjectStore>,
 ) -> handle::Handle<SharedExternEngine> {
     let engine = DefaultEngineBuilder::new(store).build();
     engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS)
@@ -278,8 +280,8 @@ fn expect_extern_result_error<T>(
 /// Assert that `timestamp` (milliseconds since the Unix epoch) was written within the last day.
 #[cfg(test)]
 pub(crate) fn assert_timestamp_is_recent(timestamp: i64) {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
     let one_day_ms = 24 * 60 * 60 * 1000;
@@ -293,15 +295,16 @@ pub(crate) fn assert_timestamp_is_recent(timestamp: i64) {
 mod tests {
     use std::panic;
 
+    use delta_kernel::KernelError;
+
     use super::*;
 
     #[test]
     fn test_ok_or_panic_with_error() {
         // Create a test error
         let message = "Test error message";
-        let error_ptr = unsafe {
-            TEST_ERROR_ALLOCATORS.allocate_kernel_error(delta_kernel::KernelError::generic(message))
-        };
+        let error_ptr =
+            unsafe { TEST_ERROR_ALLOCATORS.allocate_kernel_error(KernelError::generic(message)) };
         let result = ExternResult::<i32>::Err(error_ptr);
 
         // Test that ok_or_panic panics with the expected message

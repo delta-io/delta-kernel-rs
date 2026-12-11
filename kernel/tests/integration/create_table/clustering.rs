@@ -12,9 +12,9 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{KernelError, KernelResult};
+use delta_kernel::{KernelError, KernelResult, Result, try_parse_uri};
 use rstest::rstest;
-use serde_json::{Value, json};
+use serde_json::{Value, from_str, json, to_string};
 use test_utils::{
     assert_result_error_with_message, insert_data, read_actions_from_commit, read_scan,
     test_table_setup,
@@ -54,9 +54,7 @@ fn clustering_test_schema() -> KernelResult<Arc<StructType>> {
 #[case::nested_mismatched_casing(vec![vec!["ADDRESS", "CITY"]])]
 #[case::mixed(vec![vec!["id"], vec!["name"], vec!["address", "city"], vec!["address", "zip"], vec!["l1", "l2", "l3", "l4", "value"]])]
 #[tokio::test]
-async fn test_create_clustered_table(
-    #[case] col_paths: Vec<Vec<&str>>,
-) -> delta_kernel::Result<()> {
+async fn test_create_clustered_table(#[case] col_paths: Vec<Vec<&str>>) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = clustering_test_schema()?;
     let input_cols: Vec<ColumnName> = col_paths
@@ -85,7 +83,7 @@ async fn test_create_clustered_table(
 
     let _ = txn.commit(engine.as_ref())?;
 
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     let clustering_columns = snapshot
@@ -112,7 +110,7 @@ async fn test_clustering_metadata_extension_survives_create_and_append(
     #[values("none", "name", "id")] cm_mode: &str,
     #[values(false, true)] with_columns: bool,
     #[values(false, true)] with_initial_data: bool,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = get_simple_schema();
     let columns = if with_columns { vec!["id"] } else { vec![] };
@@ -122,15 +120,15 @@ async fn test_clustering_metadata_extension_survives_create_and_append(
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
 
     txn.transform_clustering_metadata(|configuration| {
-        let mut configuration: Value = serde_json::from_str(configuration)?;
+        let mut configuration: Value = from_str(configuration)?;
         configuration["connectorField"] = json!({"version": 1});
-        Ok(serde_json::to_string(&configuration)?)
+        Ok(to_string(&configuration)?)
     })?;
     txn.transform_clustering_metadata(|configuration| {
-        let mut configuration: Value = serde_json::from_str(configuration)?;
+        let mut configuration: Value = from_str(configuration)?;
         assert_eq!(configuration["connectorField"], json!({"version": 1}));
         configuration["otherConnectorField"] = json!(true);
-        Ok(serde_json::to_string(&configuration)?)
+        Ok(to_string(&configuration)?)
     })?;
 
     if with_initial_data {
@@ -149,8 +147,8 @@ async fn test_clustering_metadata_extension_survives_create_and_append(
     let domains = read_actions_from_commit(snapshot.table_root(), 0, "domainMetadata")?;
     assert_eq!(domains.len(), 1);
     assert_eq!(domains[0]["domain"], "delta.clustering");
-    let configuration: Value = serde_json::from_str(domains[0]["configuration"].as_str().unwrap())
-        .map_err(KernelError::from)?;
+    let configuration: Value =
+        from_str(domains[0]["configuration"].as_str().unwrap()).map_err(KernelError::from)?;
     assert_eq!(configuration["connectorField"], json!({"version": 1}));
     assert_eq!(configuration["otherConnectorField"], json!(true));
 
@@ -175,7 +173,7 @@ async fn test_clustering_metadata_extension_survives_create_and_append(
         .get_domain_metadata_internal("delta.clustering", engine.as_ref())?
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&persisted).map_err(KernelError::from)?,
+        from_str::<Value>(&persisted).map_err(KernelError::from)?,
         configuration
     );
     for feature in [TableFeature::ClusteredTable, TableFeature::DomainMetadata] {
@@ -215,7 +213,7 @@ fn test_clustering_metadata_transform_failure_preserves_configuration(
     #[case] columns: Vec<&str>,
     #[case] configuration: Option<&str>,
     #[case] expected_error: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let expected_configuration = json!({
         "clusteringColumns": columns.iter().map(|column| vec![column]).collect::<Vec<_>>()
@@ -236,14 +234,14 @@ fn test_clustering_metadata_transform_failure_preserves_configuration(
         .get_domain_metadata_internal("delta.clustering", engine.as_ref())?
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&configuration).map_err(KernelError::from)?,
+        from_str::<Value>(&configuration).map_err(KernelError::from)?,
         expected_configuration
     );
     Ok(())
 }
 
 #[test]
-fn test_clustering_metadata_transform_requires_staged_clustering() -> delta_kernel::Result<()> {
+fn test_clustering_metadata_transform_requires_staged_clustering() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let mut txn = create_table(&table_path, get_simple_schema(), "Test/1.0", true)
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
@@ -269,7 +267,7 @@ fn test_clustering_metadata_transform_requires_staged_clustering() -> delta_kern
 /// AND uses `DataLayout::Clustered`. Both would try to add DomainMetadata, but we should
 /// only have it once in the feature lists.
 #[tokio::test]
-async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_kernel::Result<()> {
+async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
@@ -282,7 +280,7 @@ async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_k
         .commit(engine.as_ref())?;
 
     // Read back using kernel APIs and verify no duplicate features
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let protocol = snapshot.table_configuration().protocol();
     let writer_features = protocol
@@ -310,7 +308,7 @@ async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_k
 }
 
 #[tokio::test]
-async fn test_clustering_stats_columns_within_limit() -> delta_kernel::Result<()> {
+async fn test_clustering_stats_columns_within_limit() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Build schema with 10 columns (cluster on column 5, within default 32 limit)
@@ -335,7 +333,7 @@ async fn test_clustering_stats_columns_within_limit() -> delta_kernel::Result<()
 }
 
 #[tokio::test]
-async fn test_clustering_stats_columns_beyond_limit() -> delta_kernel::Result<()> {
+async fn test_clustering_stats_columns_beyond_limit() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Build schema with 40 columns (cluster on column 35, beyond default 32 limit)

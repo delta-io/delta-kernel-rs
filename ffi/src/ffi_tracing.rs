@@ -23,10 +23,10 @@ use delta_kernel::metrics::{
 };
 use delta_kernel::{KernelError, KernelResult};
 use tracing::field::{Field as TracingField, Visit};
-use tracing::{Event as TracingEvent, Subscriber, error};
-use tracing_core::Dispatch;
+use tracing::{Event as TracingEvent, Level as TracingLevel, Subscriber, error};
+use tracing_core::{Dispatch, dispatcher};
 use tracing_subscriber::filter::LevelFilter;
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::{MakeWriter, layer as fmt_layer};
 use tracing_subscriber::layer::{Context, Identity, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{Layer, Registry, reload};
@@ -63,14 +63,14 @@ impl Level {
     }
 }
 
-impl From<&tracing::Level> for Level {
-    fn from(value: &tracing::Level) -> Self {
+impl From<&TracingLevel> for Level {
+    fn from(value: &TracingLevel) -> Self {
         match *value {
-            tracing::Level::TRACE => Level::TRACE,
-            tracing::Level::DEBUG => Level::DEBUG,
-            tracing::Level::INFO => Level::INFO,
-            tracing::Level::WARN => Level::WARN,
-            tracing::Level::ERROR => Level::ERROR,
+            TracingLevel::TRACE => Level::TRACE,
+            TracingLevel::DEBUG => Level::DEBUG,
+            TracingLevel::INFO => Level::INFO,
+            TracingLevel::WARN => Level::WARN,
+            TracingLevel::ERROR => Level::ERROR,
         }
     }
 }
@@ -272,8 +272,8 @@ pub unsafe extern "C" fn enable_formatted_log_line_tracing(
 
 // utility code below for setting up the tracing subscriber for events
 
-fn set_global_default(dispatch: tracing_core::Dispatch) -> KernelResult<()> {
-    tracing_core::dispatcher::set_global_default(dispatch).map_err(|_| {
+fn set_global_default(dispatch: Dispatch) -> KernelResult<()> {
+    dispatcher::set_global_default(dispatch).map_err(|_| {
         KernelError::generic(
             "Unable to set global default subscriber. Trying to set more than once?",
         )
@@ -489,7 +489,7 @@ fn build_log_line_layer(
     let writer = BufferedMessageWriter {
         current_buffer: buffer.clone(),
     };
-    let fmt_layer = tracing_subscriber::fmt::layer()
+    let fmt_layer = fmt_layer()
         .with_writer(writer)
         .with_ansi(ansi)
         .with_level(with_level)
@@ -747,11 +747,13 @@ pub unsafe extern "C" fn enable_frame_reporting(callback: FrameEventFn) -> bool 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::env;
     use std::process::Command;
 
+    use delta_kernel::metrics::{MetricId, emit_json_read_completed, emit_parquet_read_completed};
     use tracing::field::Empty;
     use tracing::{debug, info, trace};
-    use tracing_subscriber::fmt::time::FormatTime;
+    use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 
     use super::*;
     use crate::TryFromStringSlice;
@@ -856,7 +858,7 @@ mod tests {
 
         let mut w = W::default();
         let mut writer = tracing_subscriber::fmt::format::Writer::new(&mut w);
-        let now = tracing_subscriber::fmt::time::SystemTime;
+        let now = SystemTime;
         now.format_time(&mut writer).unwrap();
         let tstr = w.s;
         assert!(tstr.len() >= 19, "Unexpected time format: {tstr:?}");
@@ -969,7 +971,7 @@ mod tests {
             false,
             false,
         );
-        tracing_core::dispatcher::with_default(&dispatch, || {
+        dispatcher::with_default(&dispatch, || {
             let lines = ["Testing 1\n", "Another line\n"];
             let time_before = get_time_test_str();
             for line in lines {
@@ -996,7 +998,7 @@ mod tests {
     // The process-global subscriber may invoke callbacks from any test thread. Thread-local
     // storage keeps unrelated tracing events out of this test's expected events.
     thread_local! {
-        static EVENTS_OK: RefCell<Option<Vec<(String, tracing::Level)>>> =
+        static EVENTS_OK: RefCell<Option<Vec<(String, TracingLevel)>>> =
             const { RefCell::new(None) };
     }
 
@@ -1004,11 +1006,11 @@ mod tests {
         EVENTS_OK.with(|events| *events.borrow_mut() = Some(vec![]));
     }
 
-    fn with_events<T>(f: impl FnOnce(Option<&[(String, tracing::Level)]>) -> T) -> T {
+    fn with_events<T>(f: impl FnOnce(Option<&[(String, TracingLevel)]>) -> T) -> T {
         EVENTS_OK.with(|events| f(events.borrow().as_deref()))
     }
 
-    fn events_to_string(events: Vec<(String, tracing::Level)>) -> String {
+    fn events_to_string(events: Vec<(String, TracingLevel)>) -> String {
         events
             .iter()
             .map(|(s, lvl)| format!("{s}:{lvl}"))
@@ -1016,13 +1018,13 @@ mod tests {
             .join(", ")
     }
 
-    fn convert_level(level: Level) -> tracing::Level {
+    fn convert_level(level: Level) -> TracingLevel {
         match level {
-            Level::ERROR => tracing::Level::ERROR,
-            Level::WARN => tracing::Level::WARN,
-            Level::INFO => tracing::Level::INFO,
-            Level::DEBUG => tracing::Level::DEBUG,
-            Level::TRACE => tracing::Level::TRACE,
+            Level::ERROR => TracingLevel::ERROR,
+            Level::WARN => TracingLevel::WARN,
+            Level::INFO => TracingLevel::INFO,
+            Level::DEBUG => TracingLevel::DEBUG,
+            Level::TRACE => TracingLevel::TRACE,
         }
     }
 
@@ -1055,7 +1057,7 @@ mod tests {
         event_callback_with_filter(event, vec!["Testing 2", "Yet another line"])
     }
 
-    fn check_events(expected_level: tracing::Level, expected_messages: Vec<&str>) {
+    fn check_events(expected_level: TracingLevel, expected_messages: Vec<&str>) {
         with_events(|events| {
             let Some(events) = events else {
                 panic!("Events wasn't Some");
@@ -1080,13 +1082,13 @@ mod tests {
     fn trace_event_tracking() {
         setup_events();
         let dispatch = create_event_dispatch(event_callback_with_filter_1, Level::TRACE);
-        tracing_core::dispatcher::with_default(&dispatch, || {
+        dispatcher::with_default(&dispatch, || {
             let lines = ["Testing 1", "Another line"];
             for line in lines {
                 info!("{line}");
             }
         });
-        check_events(tracing::Level::INFO, vec!["Testing 1", "Another line"]);
+        check_events(TracingLevel::INFO, vec!["Testing 1", "Another line"]);
     }
 
     #[test]
@@ -1103,7 +1105,7 @@ mod tests {
             info!("{}", &line);
         }
 
-        check_events(tracing::Level::INFO, expected_lines);
+        check_events(TracingLevel::INFO, expected_lines);
         setup_events();
         with_events(|events| assert!(events.is_none_or(|events| events.is_empty())));
 
@@ -1118,20 +1120,20 @@ mod tests {
             // trace must not be visible in messages, because we changed level to debug
             trace!("{}", &line);
         }
-        check_events(tracing::Level::DEBUG, expected_lines);
+        check_events(TracingLevel::DEBUG, expected_lines);
     }
 
     #[test]
     fn level_from_impl() {
-        let trace: Level = (&tracing::Level::TRACE).into();
+        let trace: Level = (&TracingLevel::TRACE).into();
         assert_eq!(trace, Level::TRACE);
-        let debug: Level = (&tracing::Level::DEBUG).into();
+        let debug: Level = (&TracingLevel::DEBUG).into();
         assert_eq!(debug, Level::DEBUG);
-        let info: Level = (&tracing::Level::INFO).into();
+        let info: Level = (&TracingLevel::INFO).into();
         assert_eq!(info, Level::INFO);
-        let warn: Level = (&tracing::Level::WARN).into();
+        let warn: Level = (&TracingLevel::WARN).into();
         assert_eq!(warn, Level::WARN);
-        let error: Level = (&tracing::Level::ERROR).into();
+        let error: Level = (&TracingLevel::ERROR).into();
         assert_eq!(error, Level::ERROR);
     }
 
@@ -1164,17 +1166,9 @@ mod tests {
     fn metrics_reporting_delivers_structured_events() {
         METRIC_EVENTS.with(|events| *events.borrow_mut() = Some(vec![]));
         let dispatch = create_metrics_dispatch(capture_metric_event);
-        tracing_core::dispatcher::with_default(&dispatch, || {
-            delta_kernel::metrics::emit_json_read_completed(
-                delta_kernel::metrics::MetricId::new(),
-                3,
-                100,
-            );
-            delta_kernel::metrics::emit_parquet_read_completed(
-                delta_kernel::metrics::MetricId::new(),
-                2,
-                50,
-            );
+        dispatcher::with_default(&dispatch, || {
+            emit_json_read_completed(MetricId::new(), 3, 100);
+            emit_parquet_read_completed(MetricId::new(), 2, 50);
         });
         with_metric_events(|events| {
             assert_eq!(
@@ -1233,8 +1227,8 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot spawn subprocesses")]
     fn event_tracing_level_updates_keep_frames_enabled() {
         const CHILD: &str = "DELTA_KERNEL_LOG_LEVEL_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            let output = Command::new(std::env::current_exe().unwrap())
+        if env::var_os(CHILD).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "ffi_tracing::tests::event_tracing_level_updates_keep_frames_enabled",
@@ -1287,11 +1281,7 @@ mod tests {
             assert!(!frames[1].is_open);
             assert_eq!(frames[0].span_id, frames[1].span_id);
             METRIC_EVENTS.with(|events| *events.borrow_mut() = Some(vec![]));
-            delta_kernel::metrics::emit_json_read_completed(
-                delta_kernel::metrics::MetricId::new(),
-                3,
-                100,
-            );
+            emit_json_read_completed(MetricId::new(), 3, 100);
             with_metric_events(|events| assert_eq!(events.unwrap(), ["json:3:100"]));
         }
     }
@@ -1301,7 +1291,7 @@ mod tests {
         let events = capture_frame_events(|| {
             let dispatch = create_frame_dispatch(capture_frame_event);
 
-            tracing_core::dispatcher::with_default(&dispatch, || {
+            dispatcher::with_default(&dispatch, || {
                 let ignored = tracing::info_span!("ignored");
                 let _ignored_guard = ignored.enter();
 
@@ -1359,7 +1349,7 @@ mod tests {
             let layer = FrameReporterLayer::new(reporter).with_filter(filter_layer);
             let dispatch = Dispatch::new(Registry::default().with(layer));
 
-            tracing_core::dispatcher::with_default(&dispatch, || {
+            dispatcher::with_default(&dispatch, || {
                 emit_reloadable_frame_span();
                 assert_eq!(frame_event_count(), 0);
 

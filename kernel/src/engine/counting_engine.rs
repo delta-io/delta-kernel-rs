@@ -1,8 +1,8 @@
 //! Engine decorator that counts handler operations while delegating their work.
 
-use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::{fmt, thread};
 
 use bytes::Bytes;
 use url::Url;
@@ -155,7 +155,7 @@ impl CountingEngine {
 
 impl Drop for CountingEngine {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if thread::panicking() {
             // Skip the check to avoid aborting the process with a double fault
             return;
         }
@@ -313,6 +313,8 @@ impl<T: ?Sized + PlanExecutor> PlanExecutor for CountingHandler<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::{iter, panic};
+
     use super::*;
     #[cfg(feature = "declarative-plans")]
     use crate::engine::DelegatingEngine;
@@ -350,7 +352,7 @@ mod tests {
             .head(&missing);
 
         assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic::catch_unwind(panic::AssertUnwindSafe(|| {
                 let _ = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()))
                     .storage_handler()
                     .head(&missing);
@@ -361,9 +363,9 @@ mod tests {
 
     #[test]
     fn drop_check_for_json_read() {
-        let empty_schema = Arc::new(StructType::new_unchecked(std::iter::empty()));
+        let empty_schema = Arc::new(StructType::new_unchecked(iter::empty()));
         assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic::catch_unwind(panic::AssertUnwindSafe(|| {
                 let _ = CountingEngine::new_only_storage_io(Arc::new(SyncEngine::in_memory()))
                     .json_handler()
                     .read_json_files(&[], empty_schema.clone(), None);
@@ -372,7 +374,7 @@ mod tests {
         );
 
         // Double fault: if Drop asserted during unwind, the process would abort.
-        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let err = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
             let _ = engine
                 .json_handler()

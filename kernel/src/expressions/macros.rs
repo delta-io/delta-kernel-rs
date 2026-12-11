@@ -752,6 +752,8 @@ mod tests {
     }
 
     mod macro_hygiene {
+        use std::vec;
+
         use crate::expressions::{Expression as KernelExpression, expr as kernel_expr, lit};
         use crate::{expressions, schema};
 
@@ -777,10 +779,10 @@ mod tests {
                     [
                         lit(7_i64),
                         KernelExpression::struct_with_nullability_from(
-                            std::vec::Vec::<KernelExpression>::new(),
+                            vec::Vec::<KernelExpression>::new(),
                             lit(false),
                         ),
-                        KernelExpression::struct_from(std::vec::Vec::<KernelExpression>::new()),
+                        KernelExpression::struct_from(vec::Vec::<KernelExpression>::new()),
                     ],
                     lit(true),
                 ),

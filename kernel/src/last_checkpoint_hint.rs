@@ -4,8 +4,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use serde::{Deserialize, Serialize};
-use tracing::{debug, info, instrument, warn};
+use serde::{Deserialize, Serialize, Serializer, ser};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::to_vec;
+use serde_json::{Result as JsonResult, from_slice, from_str};
+use tracing::{Span, debug, info, instrument, warn};
 use url::Url;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -113,12 +118,12 @@ pub(crate) enum CheckpointType {
 // impl would emit the bogus string `"Unknown"`. Kernel never writes `Unknown` today, so this only
 // fires if a read-in hint is ever serialized back -- in which case failing closed is correct.
 impl Serialize for CheckpointType {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> KernelResult<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> KernelResult<S::Ok, S::Error> {
         match self {
             CheckpointType::AdaptiveMetadataTree => {
                 serializer.serialize_str("AdaptiveMetadataTree")
             }
-            CheckpointType::Unknown => Err(serde::ser::Error::custom(
+            CheckpointType::Unknown => Err(ser::Error::custom(
                 "refusing to serialize CheckpointType::Unknown, a read-only fallback sentinel",
             )),
         }
@@ -156,7 +161,7 @@ pub(crate) struct AmtCheckpoint {
     // (keeping `partition`/`content_stats` raw until the read path has the table schema) in a
     // follow-up PR.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) leaves: Option<Vec<serde_json::Value>>,
+    pub(crate) leaves: Option<Vec<Value>>,
 }
 
 /// The `v2Checkpoint` object embedded in a `_last_checkpoint` hint for a V2 checkpoint.
@@ -294,7 +299,7 @@ impl LastCheckpointHint {
         v2_checkpoint: Option<LastCheckpointV2>,
     ) -> KernelResult<Self> {
         let checkpoint_schema = checkpoint_schema
-            .map(|schema| serde_json::from_str::<schema::StructType>(&schema).map(Arc::new))
+            .map(|schema| from_str::<schema::StructType>(&schema).map(Arc::new))
             .transpose()?;
         Ok(Self {
             version,
@@ -389,8 +394,8 @@ impl LastCheckpointHint {
     /// Parses a hint from raw `_last_checkpoint` bytes, dropping oversized fields so the retained
     /// hint is always bounded. This is the only way to construct a hint from disk, so callers can
     /// never hold an untrimmed one.
-    fn from_bytes_with_oversized_fields_dropped(bytes: &[u8]) -> serde_json::Result<Self> {
-        let hint: Self = serde_json::from_slice(bytes)?;
+    fn from_bytes_with_oversized_fields_dropped(bytes: &[u8]) -> JsonResult<Self> {
+        let hint: Self = from_slice(bytes)?;
         Ok(hint.drop_oversized_fields())
     }
 
@@ -506,7 +511,7 @@ impl LastCheckpointHint {
     /// Convert the LastCheckpointHint to JSON bytes
     #[cfg(test)]
     pub(crate) fn to_json_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("Failed to convert LastCheckpointHint to JSON bytes")
+        to_vec(self).expect("Failed to convert LastCheckpointHint to JSON bytes")
     }
 }
 
@@ -569,17 +574,28 @@ impl LastCheckpointV2 {
 }
 
 fn record_read_outcome(outcome: LastCheckpointReadOutcome) {
-    tracing::Span::current().record("outcome", outcome.as_ref());
+    Span::current().record("outcome", outcome.as_ref());
 }
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use bytes::Bytes;
     use rstest::rstest;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use serde_json::Value;
+    use serde_json::from_slice;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use serde_json::from_value;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use serde_json::to_string;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use serde_json::to_value;
 
     use super::*;
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    use crate::arrow;
+    use crate::arrow::array::StringArray;
     use crate::engine::sync::SyncEngine;
     use crate::engine::{CancellableEngine, DelegatingEngine};
     use crate::metrics::MetricEvent;
@@ -694,7 +710,7 @@ mod tests {
                 "sidecarFiles": []
             }
         }"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
         let v2 = hint.v2_checkpoint.expect("v2Checkpoint present");
         assert_eq!(
             v2.path,
@@ -730,7 +746,7 @@ mod tests {
                 ]
             }
         }"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
         let v2 = hint.v2_checkpoint.expect("v2Checkpoint present");
 
         let sidecars = v2.sidecar_files.expect("sidecarFiles present");
@@ -751,7 +767,7 @@ mod tests {
     #[test]
     fn v2_checkpoint_absent_parses_to_none() {
         let json = br#"{"version": 5, "size": 10}"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
         assert!(hint.v2_checkpoint.is_none());
     }
 
@@ -761,11 +777,11 @@ mod tests {
     #[test]
     fn malformed_v2_checkpoint_fails_whole_hint_parse() {
         let missing_path = br#"{"version": 5, "size": 10, "v2Checkpoint": {"sizeInBytes": 1234}}"#;
-        assert!(serde_json::from_slice::<LastCheckpointHint>(missing_path).is_err());
+        assert!(from_slice::<LastCheckpointHint>(missing_path).is_err());
 
         let bad_type = br#"{"version": 5, "size": 10,
             "v2Checkpoint": {"path": "c.parquet", "sizeInBytes": "not-a-number"}}"#;
-        assert!(serde_json::from_slice::<LastCheckpointHint>(bad_type).is_err());
+        assert!(from_slice::<LastCheckpointHint>(bad_type).is_err());
     }
 
     /// The full JSON form of an AMT (`AdaptiveMetadataTree`) `_last_checkpoint` hint parses to its
@@ -795,7 +811,7 @@ mod tests {
                 ]
             }
         }"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
         assert_eq!(
             hint.checkpoint_type,
             Some(CheckpointType::AdaptiveMetadataTree)
@@ -838,7 +854,7 @@ mod tests {
     #[test]
     fn amt_checkpoint_absent_parses_to_none() {
         let json = br#"{"version": 5, "size": 10}"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
         assert!(hint.checkpoint_type.is_none());
         assert!(hint.amt_checkpoint.is_none());
     }
@@ -854,7 +870,7 @@ mod tests {
             size: 10,
             ..Default::default()
         };
-        let json = serde_json::to_value(&hint).unwrap();
+        let json = to_value(&hint).unwrap();
         let obj = json.as_object().expect("hint serializes to an object");
         assert!(
             !obj.contains_key("checkpointType"),
@@ -872,7 +888,7 @@ mod tests {
     #[test]
     fn unrecognized_checkpoint_type_parses_to_unknown() {
         let json = br#"{"version": 5, "size": 10, "checkpointType": "SomethingNewer"}"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
         assert_eq!(hint.checkpoint_type, Some(CheckpointType::Unknown));
     }
 
@@ -943,10 +959,10 @@ mod tests {
     #[test]
     fn checkpoint_type_unknown_is_not_serializable() {
         assert_eq!(
-            serde_json::to_string(&CheckpointType::AdaptiveMetadataTree).unwrap(),
+            to_string(&CheckpointType::AdaptiveMetadataTree).unwrap(),
             r#""AdaptiveMetadataTree""#
         );
-        assert!(serde_json::to_string(&CheckpointType::Unknown).is_err());
+        assert!(to_string(&CheckpointType::Unknown).is_err());
     }
 
     /// A malformed `amtCheckpoint` -- missing the required `manifestCommitVersion` -- fails the
@@ -957,7 +973,7 @@ mod tests {
     fn malformed_amt_checkpoint_fails_whole_hint_parse() {
         let json = br#"{"version": 5, "size": 10, "checkpointType": "AdaptiveMetadataTree",
             "amtCheckpoint": {}}"#;
-        assert!(serde_json::from_slice::<LastCheckpointHint>(json).is_err());
+        assert!(from_slice::<LastCheckpointHint>(json).is_err());
     }
 
     /// An AMT hint round-trips through serialization: the embedded `checkpoint` action re-emits its
@@ -983,8 +999,8 @@ mod tests {
                 "leaves": [{"contentType": 0, "location": "data/part-0.parquet", "recordCount": 3}]
             }
         }"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
-        let reparsed: LastCheckpointHint = serde_json::from_slice(&hint.to_json_bytes()).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
+        let reparsed: LastCheckpointHint = from_slice(&hint.to_json_bytes()).unwrap();
         assert_eq!(hint, reparsed);
     }
 
@@ -1013,7 +1029,7 @@ mod tests {
                 ]
             }
         }"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
         let checkpoint = hint
             .amt_checkpoint
             .as_ref()
@@ -1030,7 +1046,7 @@ mod tests {
         assert_eq!(checkpoint.txn_sidecars[0].path, "txn-v7.parquet");
         assert_eq!(checkpoint.txn_sidecars[0].size_in_bytes, 42);
         assert!(checkpoint.domain_metadata_sidecars.is_empty());
-        let reparsed: LastCheckpointHint = serde_json::from_slice(&hint.to_json_bytes()).unwrap();
+        let reparsed: LastCheckpointHint = from_slice(&hint.to_json_bytes()).unwrap();
         assert_eq!(hint, reparsed);
     }
 
@@ -1071,21 +1087,21 @@ mod tests {
         // Log path -> JSON array -> serde: folds back to the identical typed action.
         let engine = SyncEngine::new();
         let data = action.clone().into_engine_data(&engine)?;
-        let bytes = to_json_bytes(std::iter::once(Ok(
-            FilteredEngineData::with_all_rows_selected(data),
-        )))?;
-        let commit: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let bytes = to_json_bytes(iter::once(Ok(FilteredEngineData::with_all_rows_selected(
+            data,
+        ))))?;
+        let commit: Value = from_slice(&bytes).unwrap();
         let array = commit
             .get("checkpoint")
             .expect("checkpoint field present")
             .clone();
-        let from_log: CheckpointAction = serde_json::from_value(array).unwrap();
+        let from_log: CheckpointAction = from_value(array).unwrap();
         assert_eq!(from_log, action);
 
         // serde -> JSON array -> log path: reparses to the identical typed action.
-        let array = serde_json::to_value(&action).unwrap();
+        let array = to_value(&action).unwrap();
         let commit = serde_json::json!({ "checkpoint": array }).to_string();
-        let data = parse_json_batch(arrow::array::StringArray::from(vec![commit]));
+        let data = parse_json_batch(StringArray::from(vec![commit]));
         let parsed = CheckpointAction::try_new_from_data(data.as_ref())?
             .expect("checkpoint action should round-trip through serde");
         assert_eq!(parsed, action);
@@ -1106,12 +1122,12 @@ mod tests {
             "checkpointType": "AdaptiveMetadataTree",
             "amtCheckpoint": {"manifestCommitVersion": 6}
         }"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
         let amt = hint.amt_checkpoint.as_ref().expect("amtCheckpoint present");
         assert_eq!(amt.manifest_commit_version, 6);
         assert!(amt.checkpoint.is_none());
         assert!(amt.leaves.is_none());
-        let reparsed: LastCheckpointHint = serde_json::from_slice(&hint.to_json_bytes()).unwrap();
+        let reparsed: LastCheckpointHint = from_slice(&hint.to_json_bytes()).unwrap();
         assert_eq!(hint, reparsed);
     }
 
@@ -1132,11 +1148,11 @@ mod tests {
                 ]
             }
         }"#;
-        let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
+        let hint: LastCheckpointHint = from_slice(json).unwrap();
         let amt = hint.amt_checkpoint.as_ref().expect("amtCheckpoint present");
         assert!(amt.checkpoint.is_none());
         assert_eq!(amt.leaves.as_ref().expect("leaves present").len(), 2);
-        let reparsed: LastCheckpointHint = serde_json::from_slice(&hint.to_json_bytes()).unwrap();
+        let reparsed: LastCheckpointHint = from_slice(&hint.to_json_bytes()).unwrap();
         assert_eq!(hint, reparsed);
     }
 
@@ -1627,21 +1643,19 @@ mod tests {
                 panic!("read_files should not be called");
             };
             match behavior {
-                ReadBehavior::Data(data) => {
-                    Ok(Box::new(std::iter::once(Ok(Bytes::from_static(data)))))
-                }
+                ReadBehavior::Data(data) => Ok(Box::new(iter::once(Ok(Bytes::from_static(data))))),
                 ReadBehavior::TopLevelNotFound => Err(KernelError::file_not_found("hint")),
                 ReadBehavior::TopLevelError => Err(KernelError::generic("read failed")),
-                ReadBehavior::IteratorNotFound => Ok(Box::new(std::iter::once(Err(
+                ReadBehavior::IteratorNotFound => Ok(Box::new(iter::once(Err(
                     KernelError::file_not_found("hint"),
                 )))),
-                ReadBehavior::IteratorError => Ok(Box::new(std::iter::once(Err(
-                    KernelError::generic("read failed"),
-                )))),
-                ReadBehavior::EmptyIterator => Ok(Box::new(std::iter::empty())),
+                ReadBehavior::IteratorError => Ok(Box::new(iter::once(Err(KernelError::generic(
+                    "read failed",
+                ))))),
+                ReadBehavior::EmptyIterator => Ok(Box::new(iter::empty())),
             }
         }
-        fn put(&self, _path: &Url, _data: bytes::Bytes, _overwrite: bool) -> KernelResult<()> {
+        fn put(&self, _path: &Url, _data: Bytes, _overwrite: bool) -> KernelResult<()> {
             panic!("put should not be called");
         }
         fn copy_atomic(&self, _src: &Url, _dest: &Url) -> KernelResult<()> {

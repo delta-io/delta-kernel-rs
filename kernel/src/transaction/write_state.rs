@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, to_vec};
 use url::Url;
 
 use super::BoundWriteContext;
@@ -360,7 +361,7 @@ impl WriteState {
     ///
     /// Returns an error if any field cannot be serialized.
     pub fn encode(&self) -> KernelResult<Vec<u8>> {
-        Ok(serde_json::to_vec(&WriteStateWire {
+        Ok(to_vec(&WriteStateWire {
             version: WRITE_STATE_FORMAT_VERSION,
             write_state: self,
         })?)
@@ -374,7 +375,7 @@ impl WriteState {
     /// Returns an error if the bytes contain an unsupported format version or do not contain a
     /// valid serialized write state.
     pub fn decode(bytes: &[u8]) -> KernelResult<Arc<Self>> {
-        let wire: DecodedWriteStateWire = serde_json::from_slice(bytes)?;
+        let wire: DecodedWriteStateWire = from_slice(bytes)?;
         require!(
             wire.version == WRITE_STATE_FORMAT_VERSION,
             KernelError::generic(format!(
@@ -453,6 +454,7 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
+    use serde_json::{Value, from_slice, to_vec};
 
     use super::*;
     use crate::committer::FileSystemCommitter;
@@ -933,7 +935,7 @@ mod tests {
             2,     /* random_prefix_length */
             false, /* row_tracking_enabled */
         );
-        let encoded: serde_json::Value = serde_json::from_slice(&state.encode().unwrap()).unwrap();
+        let encoded: Value = from_slice(&state.encode().unwrap()).unwrap();
         assert_eq!(encoded["version"], 1);
         assert!(encoded.get("write_state").is_some());
     }
@@ -947,11 +949,10 @@ mod tests {
             2,     /* random_prefix_length */
             false, /* row_tracking_enabled */
         );
-        let mut encoded: serde_json::Value =
-            serde_json::from_slice(&state.encode().unwrap()).unwrap();
+        let mut encoded: Value = from_slice(&state.encode().unwrap()).unwrap();
         encoded["version"] = 2.into();
 
-        let error = WriteState::decode(&serde_json::to_vec(&encoded).unwrap()).unwrap_err();
+        let error = WriteState::decode(&to_vec(&encoded).unwrap()).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -968,11 +969,10 @@ mod tests {
             2,     /* random_prefix_length */
             false, /* row_tracking_enabled */
         );
-        let mut encoded: serde_json::Value =
-            serde_json::from_slice(&state.encode().unwrap()).unwrap();
+        let mut encoded: Value = from_slice(&state.encode().unwrap()).unwrap();
         encoded["write_state"]["unknown_field"] = true.into();
 
-        let error = WriteState::decode(&serde_json::to_vec(&encoded).unwrap()).unwrap_err();
+        let error = WriteState::decode(&to_vec(&encoded).unwrap()).unwrap_err();
         assert!(error.to_string().contains("unknown field `unknown_field`"));
     }
 }

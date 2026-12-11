@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use delta_kernel::KernelResult;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{StructType, schema_ref};
 use delta_kernel::snapshot::Snapshot;
@@ -16,6 +15,7 @@ use delta_kernel::table_features::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::{KernelResult, Result, try_parse_uri};
 use test_utils::{
     assert_result_error_with_message, cm_properties, multiple_variant_schema,
     nested_variant_schema, test_table_setup, top_level_variant_schema,
@@ -49,7 +49,7 @@ fn test_create_table_with_variant(
     )]
     schema: Arc<StructType>,
     #[values("none", "name", "id")] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
@@ -57,7 +57,7 @@ fn test_create_table_with_variant(
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     assert_variant_protocol(&snapshot);
@@ -91,7 +91,7 @@ fn test_create_table_with_variant(
 
 /// A schema without variant columns should not add the variantType feature.
 #[test]
-fn test_create_table_no_variant_no_feature() -> delta_kernel::Result<()> {
+fn test_create_table_no_variant_no_feature() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -103,7 +103,7 @@ fn test_create_table_no_variant_no_feature() -> delta_kernel::Result<()> {
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     let table_config = snapshot.table_configuration();

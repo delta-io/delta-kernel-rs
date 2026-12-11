@@ -1,10 +1,12 @@
 //! Adapter token propagation, delegation, and iterator ownership contracts.
 
+use std::iter;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use itertools::Itertools;
 use rstest::rstest;
+use tempfile::tempdir;
 use url::Url;
 
 use crate::actions::LOG_METADATA_SCHEMA;
@@ -109,13 +111,13 @@ fn start_read(
         ),
         (Read::Footer, ReadApi::Default) => {
             engine.parquet_handler().read_parquet_footer(&file)?;
-            Ok(Box::new(std::iter::once(Ok(()))))
+            Ok(Box::new(iter::once(Ok(()))))
         }
         (Read::Footer, ReadApi::WithCancellation) => {
             engine
                 .parquet_handler()
                 .read_parquet_footer_with_cancellation(&file, token)?;
-            Ok(Box::new(std::iter::once(Ok(()))))
+            Ok(Box::new(iter::once(Ok(()))))
         }
     }
 }
@@ -309,7 +311,7 @@ fn nested_reads_override_tokens_but_head_checks_each_wrapper_and_writes_stay_uns
         .unwrap()
         .unwrap();
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir().unwrap();
     let path = Url::from_file_path(temp.path().join("data")).unwrap();
     cancelled_engine
         .storage_handler()
@@ -418,15 +420,15 @@ fn parsing_and_writes_ignore_read_cancellation(#[values(false, true)] cancelled:
             )
             .unwrap()
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir().unwrap();
     let json_path = Url::from_file_path(temp.path().join("data.json")).unwrap();
     let json_size = engine
         .json_handler()
         .write_json_file(
             &json_path,
-            Box::new(std::iter::once(Ok(
-                FilteredEngineData::with_all_rows_selected(data()),
-            ))),
+            Box::new(iter::once(Ok(FilteredEngineData::with_all_rows_selected(
+                data(),
+            )))),
             false,
         )
         .unwrap();
@@ -445,7 +447,7 @@ fn parsing_and_writes_ignore_read_cancellation(#[values(false, true)] cancelled:
     let parquet_path = Url::from_file_path(temp.path().join("data.parquet")).unwrap();
     let parquet_size = engine
         .parquet_handler()
-        .write_parquet_file(parquet_path.clone(), Box::new(std::iter::once(Ok(data()))))
+        .write_parquet_file(parquet_path.clone(), Box::new(iter::once(Ok(data()))))
         .unwrap();
     let parquet_meta = original.storage_handler().head(&parquet_path).unwrap();
     assert_eq!(parquet_meta.size, parquet_size);

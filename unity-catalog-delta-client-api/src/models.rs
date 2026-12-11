@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::credentials::StorageCredential;
 use crate::error;
@@ -87,8 +89,8 @@ impl TableIdentifier {
     }
 }
 
-impl std::fmt::Display for TableIdentifier {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TableIdentifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.catalog, self.schema, self.table)
     }
 }
@@ -200,7 +202,7 @@ pub struct LoadTableResponse {
     /// Optional UniForm conversion metadata. Modeled as opaque JSON.
     // TODO: decode into a typed struct once a consumer needs UniForm metadata.
     #[serde(default)]
-    pub uniform: Option<serde_json::Value>,
+    pub uniform: Option<Value>,
     /// Highest version the catalog knows about, including data-only commits.
     /// Compare with `metadata.last_commit_version`, which only tracks
     /// metadata-changing commits.
@@ -225,7 +227,7 @@ pub struct TableMetadata {
     /// Last update time in epoch milliseconds.
     pub updated_time: i64,
     /// Schema as a Delta `StructType` JSON value.
-    pub columns: serde_json::Value,
+    pub columns: Value,
     /// Partition column names, in declaration order.
     #[serde(default)]
     pub partition_columns: Vec<String>,
@@ -304,7 +306,7 @@ pub struct CreateStagingTableResponse {
     pub required_protocol: Protocol,
     /// Suggested protocol the client should consider. Modeled as opaque JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggested_protocol: Option<serde_json::Value>,
+    pub suggested_protocol: Option<Value>,
     /// Required raw configuration entries. Null values mean "any valid value".
     pub required_properties: HashMap<String, Option<String>>,
     /// Suggested raw configuration entries.
@@ -327,7 +329,7 @@ pub struct CreateTableRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     /// Typed Delta schema: a `StructType` JSON value.
-    pub columns: serde_json::Value,
+    pub columns: Value,
     /// Partition column names, in declaration order.
     #[serde(default)]
     pub partition_columns: Vec<String>,
@@ -339,7 +341,7 @@ pub struct CreateTableRequest {
     pub properties: HashMap<String, String>,
     /// Per-domain metadata, keyed by domain name. Each value is opaque JSON.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub domain_metadata: HashMap<String, serde_json::Value>,
+    pub domain_metadata: HashMap<String, Value>,
     /// Timestamp of version 0 (the commit the client wrote before calling this
     /// endpoint), in epoch milliseconds.
     pub last_commit_timestamp_ms: i64,
@@ -410,6 +412,8 @@ pub struct FileSizeHistogram {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{from_str, to_value};
+
     use super::*;
 
     #[test]
@@ -439,7 +443,7 @@ mod tests {
             "commits": [],
             "latest-table-version": 7
         }"#;
-        let resp: LoadTableResponse = serde_json::from_str(body).unwrap();
+        let resp: LoadTableResponse = from_str(body).unwrap();
         assert_eq!(resp.metadata.table_type, "MANAGED");
         assert_eq!(resp.metadata.table_uuid, "abc");
         assert_eq!(resp.metadata.last_commit_timestamp_ms, Some(6));
@@ -454,7 +458,7 @@ mod tests {
 
     #[test]
     fn update_add_commit_wire_shape() {
-        let v = serde_json::to_value(DeltaTableUpdate::AddCommit {
+        let v = to_value(DeltaTableUpdate::AddCommit {
             commit: sample_commit(),
         })
         .unwrap();
@@ -464,7 +468,7 @@ mod tests {
 
     #[test]
     fn update_set_latest_backfilled_version_wire_shape() {
-        let v = serde_json::to_value(DeltaTableUpdate::SetLatestBackfilledVersion {
+        let v = to_value(DeltaTableUpdate::SetLatestBackfilledVersion {
             latest_published_version: 9,
         })
         .unwrap();
@@ -474,7 +478,7 @@ mod tests {
 
     #[test]
     fn requirement_assert_table_uuid_wire_shape() {
-        let v = serde_json::to_value(DeltaTableRequirement::AssertTableUuid {
+        let v = to_value(DeltaTableRequirement::AssertTableUuid {
             uuid: "abc".to_string(),
         })
         .unwrap();
@@ -484,7 +488,7 @@ mod tests {
 
     #[test]
     fn requirement_assert_etag_wire_shape() {
-        let v = serde_json::to_value(DeltaTableRequirement::AssertEtag {
+        let v = to_value(DeltaTableRequirement::AssertEtag {
             etag: "e1".to_string(),
         })
         .unwrap();
@@ -494,7 +498,7 @@ mod tests {
 
     #[test]
     fn commit_wire_shape() {
-        let v = serde_json::to_value(sample_commit()).unwrap();
+        let v = to_value(sample_commit()).unwrap();
         assert_eq!(v["version"], 7);
         assert_eq!(v["timestamp"], 1234);
         assert_eq!(v["file-name"], "00000000000000000007.uuid.json");
@@ -505,7 +509,7 @@ mod tests {
     #[test]
     fn update_table_request_serializes_only_body_fields() {
         let req = UpdateTableRequest::new(vec![], vec![]).unwrap();
-        let v = serde_json::to_value(&req).unwrap();
+        let v = to_value(&req).unwrap();
         let obj = v.as_object().unwrap();
         assert_eq!(
             obj.len(),
@@ -644,7 +648,7 @@ mod tests {
 
     #[test]
     fn catalog_config_decodes_kebab_protocol_version() {
-        let config: CatalogConfig = serde_json::from_str(
+        let config: CatalogConfig = from_str(
             r#"{"endpoints": ["POST /delta/v1/catalogs/{catalog}/schemas/{schema}/tables"], "protocol-version": "1.0"}"#,
         )
         .unwrap();
@@ -654,7 +658,7 @@ mod tests {
 
     #[test]
     fn create_staging_table_request_wire_shape() {
-        let v = serde_json::to_value(CreateStagingTableRequest {
+        let v = to_value(CreateStagingTableRequest {
             name: "t".to_string(),
         })
         .unwrap();
@@ -676,7 +680,7 @@ mod tests {
             "required-protocol": {"min-reader-version": 3, "min-writer-version": 7},
             "required-properties": {}
         }"#;
-        let resp: CreateStagingTableResponse = serde_json::from_str(body).unwrap();
+        let resp: CreateStagingTableResponse = from_str(body).unwrap();
         assert_eq!(resp.table_id, "abc");
         assert_eq!(resp.location, "s3://bucket/t");
         assert_eq!(resp.storage_credentials.len(), 1);
@@ -697,7 +701,7 @@ mod tests {
             "required-properties": {"delta.appendOnly": "true", "delta.columnMapping.mode": null},
             "suggested-properties": {"delta.checkpointInterval": null}
         }"#;
-        let resp: CreateStagingTableResponse = serde_json::from_str(body).unwrap();
+        let resp: CreateStagingTableResponse = from_str(body).unwrap();
         assert_eq!(
             resp.required_properties["delta.appendOnly"],
             Some("true".to_string())
@@ -726,7 +730,7 @@ mod tests {
             domain_metadata: HashMap::new(),
             last_commit_timestamp_ms: 42,
         };
-        let v = serde_json::to_value(&req).unwrap();
+        let v = to_value(&req).unwrap();
         // Field renames.
         assert_eq!(v["location"], "s3://bucket/t");
         assert_eq!(v["table-type"], "MANAGED");
@@ -762,7 +766,7 @@ mod tests {
             )]),
             last_commit_timestamp_ms: 42,
         };
-        let v = serde_json::to_value(&req).unwrap();
+        let v = to_value(&req).unwrap();
         assert_eq!(v["comment"], "hello");
         assert_eq!(v["partition-columns"], serde_json::json!(["p1", "p2"]));
         assert_eq!(
@@ -793,7 +797,7 @@ mod tests {
                 }),
             }),
         };
-        let v = serde_json::to_value(&req).unwrap();
+        let v = to_value(&req).unwrap();
         assert_eq!(v["table-id"], "abc");
         let cr = &v["report"]["commit-report"];
         assert_eq!(cr["num-files-added"], 3);
@@ -815,7 +819,7 @@ mod tests {
             table_id: "abc".to_string(),
             report: None,
         };
-        let v = serde_json::to_value(&req).unwrap();
+        let v = to_value(&req).unwrap();
         assert_eq!(v["table-id"], "abc");
         assert!(v.get("report").is_none());
     }

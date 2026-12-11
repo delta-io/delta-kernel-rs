@@ -12,6 +12,8 @@ use delta_kernel_benchmarks::runners::{
 use delta_kernel_benchmarks::utils::load_all_workloads;
 use delta_kernel_workloads::models::{ReadOperation, Spec};
 use test_utils::CountingReporter;
+use tokio::runtime::Runtime;
+use tracing_subscriber::registry as tracing_registry;
 use tracing_subscriber::util::SubscriberInitExt;
 
 // Checked-in registry mapping each benchmark to its harness configs. Lives under the crate root
@@ -37,11 +39,11 @@ fn workload_benchmarks(c: &mut Criterion) {
         .expect("bench-registry.json must match the loaded workload types");
 
     let reporter = Arc::new(CountingReporter::new());
-    tracing_subscriber::registry()
+    tracing_registry()
         .with_metrics_reporter_layer(reporter.clone())
         .try_init()
         .expect("Failed to install benchmark metrics subscriber");
-    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("Failed to create tokio runtime"));
+    let runtime = Arc::new(Runtime::new().expect("Failed to create tokio runtime"));
 
     for workload in &workloads {
         let case_name = &workload.case_name;

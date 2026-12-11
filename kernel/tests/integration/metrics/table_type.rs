@@ -9,7 +9,7 @@ use delta_kernel::arrow::array::Int32Array;
 use delta_kernel::committer::{Committer, FileSystemCommitter};
 use delta_kernel::metrics::{MetricEvent, TableType};
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{Engine, Snapshot};
+use delta_kernel::{Engine, Result, Snapshot, try_parse_uri};
 use rstest::rstest;
 use test_utils::{
     CapturingReporter, TestCatalogCommitter, add_commit, engine_store_setup, insert_data_with,
@@ -22,13 +22,11 @@ use super::simple_schema;
 #[case::path_based(false)]
 #[case::catalog_managed(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_metric_events_carry_table_type(
-    #[case] catalog_managed: bool,
-) -> delta_kernel::Result<()> {
+async fn test_metric_events_carry_table_type(#[case] catalog_managed: bool) -> Result<()> {
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
 
-    let build_snapshot = |max_catalog_version: u64| -> delta_kernel::Result<Arc<Snapshot>> {
+    let build_snapshot = |max_catalog_version: u64| -> Result<Arc<Snapshot>> {
         let builder = Snapshot::builder_for(table_url.clone());
         let builder = if catalog_managed {
             builder.with_max_catalog_version(max_catalog_version)
@@ -82,7 +80,7 @@ async fn test_metric_events_carry_table_type(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_snapshot_failure_events_carry_table_type(#[case] catalog_managed: bool) {
     let (_tmp, table_path, engine) = test_table_setup_mt().unwrap();
-    let table_url = delta_kernel::try_parse_uri(&table_path).unwrap();
+    let table_url = try_parse_uri(&table_path).unwrap();
 
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -144,9 +142,9 @@ async fn test_build_events_carry_requested_table_type_across_protocol_mismatch(
     #[case] request_catalog_version: bool,
     #[case] expected: TableType,
     #[values(false, true)] explicit_version: bool,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
 
     create_simple_table(engine.as_ref(), &table_path, create_catalog_managed)?;
 
@@ -193,7 +191,7 @@ pub(super) fn create_simple_table(
     engine: &dyn Engine,
     table_path: &str,
     catalog_managed: bool,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let builder = create_table(table_path, simple_schema(), "Test/1.0", true);
     let builder = if catalog_managed {
         builder.with_table_properties([

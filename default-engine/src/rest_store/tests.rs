@@ -1,23 +1,21 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{
     Error as ObjectStoreError, GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode,
     PutOptions, PutPayload, Result as ObjectStoreResult, UpdateVersion,
 };
-use futures::StreamExt as _;
+use futures::{StreamExt as _, stream};
 use reqwest::Client;
-use reqwest::header::HeaderMap;
-use wiremock::matchers::{header, method, path};
+use reqwest::header::{HeaderMap, HeaderValue};
+use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 
-fn token_producer(
-    calls: Arc<AtomicUsize>,
-    ttl: Option<std::time::Duration>,
-) -> RefreshingHeaderProvider {
+fn token_producer(calls: Arc<AtomicUsize>, ttl: Option<Duration>) -> RefreshingHeaderProvider {
     RefreshingHeaderProvider::new(move || {
         let n = calls.fetch_add(1, Ordering::SeqCst);
         let headers =
@@ -42,7 +40,7 @@ fn refreshing_header_provider_without_ttl_produces_each_call() {
 #[test]
 fn refreshing_header_provider_with_ttl_caches() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let provider = token_producer(calls.clone(), Some(std::time::Duration::from_secs(3600)));
+    let provider = token_producer(calls.clone(), Some(Duration::from_secs(3600)));
     let first = provider.headers().unwrap();
     let second = provider.headers().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -329,7 +327,7 @@ async fn list_paginates_across_pages() {
     // First page (no page_token) returns one file + a token; second page returns two.
     Mock::given(method("GET"))
         .and(path("/dirs/d"))
-        .and(wiremock::matchers::query_param_is_missing("page_token"))
+        .and(query_param_is_missing("page_token"))
         .respond_with(
             ResponseTemplate::new(200).set_body_string(
                 r#"{"contents":[{"path":"d/1","size":1}],"next_page_token":"p2"}"#,
@@ -339,7 +337,7 @@ async fn list_paginates_across_pages() {
         .await;
     Mock::given(method("GET"))
         .and(path("/dirs/d"))
-        .and(wiremock::matchers::query_param("page_token", "p2"))
+        .and(query_param("page_token", "p2"))
         .respond_with(
             ResponseTemplate::new(200).set_body_string(
                 r#"{"contents":[{"path":"d/2","size":2},{"path":"d/3","size":3}]}"#,
@@ -385,7 +383,7 @@ async fn list_not_found_mid_pagination_yields_error() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/dirs/d"))
-        .and(wiremock::matchers::query_param_is_missing("page_token"))
+        .and(query_param_is_missing("page_token"))
         .respond_with(
             ResponseTemplate::new(200).set_body_string(
                 r#"{"contents":[{"path":"d/1","size":1}],"next_page_token":"p2"}"#,
@@ -395,7 +393,7 @@ async fn list_not_found_mid_pagination_yields_error() {
         .await;
     Mock::given(method("GET"))
         .and(path("/dirs/d"))
-        .and(wiremock::matchers::query_param("page_token", "p2"))
+        .and(query_param("page_token", "p2"))
         .respond_with(ResponseTemplate::new(404))
         .mount(&server)
         .await;
@@ -512,8 +510,8 @@ async fn list_with_offset_sends_start_from_without_recursive() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/dirs/d"))
-        .and(wiremock::matchers::query_param("start_from", "2"))
-        .and(wiremock::matchers::query_param_is_missing("recursive"))
+        .and(query_param("start_from", "2"))
+        .and(query_param_is_missing("recursive"))
         .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"contents":[]}"#))
         .mount(&server)
         .await;
@@ -553,7 +551,7 @@ async fn list_out_of_order_across_pages_yields_error() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/dirs/d"))
-        .and(wiremock::matchers::query_param_is_missing("page_token"))
+        .and(query_param_is_missing("page_token"))
         .respond_with(
             ResponseTemplate::new(200).set_body_string(
                 r#"{"contents":[{"path":"d/3","size":3}],"next_page_token":"p2"}"#,
@@ -563,7 +561,7 @@ async fn list_out_of_order_across_pages_yields_error() {
         .await;
     Mock::given(method("GET"))
         .and(path("/dirs/d"))
-        .and(wiremock::matchers::query_param("page_token", "p2"))
+        .and(query_param("page_token", "p2"))
         .respond_with(
             ResponseTemplate::new(200).set_body_string(r#"{"contents":[{"path":"d/1","size":1}]}"#),
         )
@@ -604,10 +602,7 @@ async fn auth_headers_are_sent() {
         .mount(&server)
         .await;
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-test-auth",
-        reqwest::header::HeaderValue::from_static("secret"),
-    );
+    headers.insert("x-test-auth", HeaderValue::from_static("secret"));
     let store = store_for(&server, headers);
     let bytes = store
         .get(&Path::from("a.txt"))
@@ -1027,7 +1022,7 @@ async fn delete_stream_deletes_each_path() {
             .await;
     }
     let store = store_for(&server, HeaderMap::new());
-    let paths = futures::stream::iter([Ok(Path::from("a")), Ok(Path::from("b"))]).boxed();
+    let paths = stream::iter([Ok(Path::from("a")), Ok(Path::from("b"))]).boxed();
     let deleted: Vec<_> = store.delete_stream(paths).collect::<Vec<_>>().await;
     assert_eq!(deleted.len(), 2);
     assert!(deleted.iter().all(|r| r.is_ok()));

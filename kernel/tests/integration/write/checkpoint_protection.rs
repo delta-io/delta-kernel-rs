@@ -4,14 +4,14 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::transaction::UpdateTableOperation;
-use delta_kernel::{KernelResult, Snapshot};
+use delta_kernel::{KernelResult, Result, Snapshot};
 use test_utils::{create_table, test_read, test_table_setup_mt};
 use url::Url;
 
 use crate::common::write_utils::{get_simple_schema, simple_id_batch};
 
 #[tokio::test(flavor = "multi_thread")]
-async fn checkpoint_protection_allows_writes() -> delta_kernel::Result<()> {
+async fn checkpoint_protection_allows_writes() -> Result<()> {
     let schema = get_simple_schema();
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();

@@ -9,6 +9,8 @@
 //! - Operation ids are UUIDs in kernel (see [`MetricId`]). Here we report the raw 16 bytes of the
 //!   UUID.
 
+use std::time::Duration;
+
 mod declarative_checkpoint_write;
 pub use declarative_checkpoint_write::*;
 mod scan_plan;
@@ -894,7 +896,7 @@ pub enum MetricEvent {
     PublishCompleted(PublishCompleted),
 }
 
-fn duration_ns(duration: std::time::Duration) -> u64 {
+fn duration_ns(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
@@ -1274,6 +1276,7 @@ mod tests {
     use std::mem::discriminant;
     use std::time::Duration;
 
+    use delta_kernel::metrics::MetricId as KernelMetricId;
     use rstest::rstest;
 
     use super::*;
@@ -1909,7 +1912,7 @@ mod tests {
         let (mode, expected_mode) = modes;
         let (duration, expected_duration_ns) = durations;
         let event = kernel::MetricEvent::ChecksumWriteSuccess(kernel::ChecksumWriteSuccess {
-            ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
+            ctx: kernel::MetricContext::new(KernelMetricId::new()),
             outcome,
             resolution_mode: mode,
             duration,
@@ -1952,7 +1955,7 @@ mod tests {
         let (mode, expected_mode) = modes;
         let (duration, expected_duration_ns) = durations;
         let event = kernel::MetricEvent::ChecksumWriteFailure(kernel::ChecksumWriteFailure {
-            ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
+            ctx: kernel::MetricContext::new(KernelMetricId::new()),
             resolution_mode: mode,
             duration,
         });
@@ -2219,7 +2222,7 @@ mod tests {
         // from_cache and found are adjacent bools that are trivial to swap; assert distinct values.
         let event =
             kernel::MetricEvent::SetTransactionLoadSuccess(kernel::SetTransactionLoadSuccess {
-                ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
+                ctx: kernel::MetricContext::new(KernelMetricId::new()),
                 from_cache: true,
                 found: false,
                 duration: Duration::from_nanos(53),

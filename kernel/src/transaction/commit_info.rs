@@ -211,6 +211,8 @@ impl RowVisitor for CommitInfoTagsVisitor {
 mod tests {
     use std::sync::Arc;
 
+    use uuid::Uuid;
+
     use super::CommitInfoTagsVisitor;
     use crate::actions::CommitInfo;
     use crate::arrow::array::{
@@ -402,7 +404,7 @@ mod tests {
         assert!(!get_str(commit_info, "kernelVersion").is_empty());
         assert!(get_map(commit_info, "operationParameters").len() == 0);
         assert!(get_map(commit_info, "operationMetrics").is_empty());
-        assert!(uuid::Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
+        assert!(Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
         assert!(get_i64(commit_info, "timestamp") > 0);
         assert_eq!(get_i64(commit_info, "inCommitTimestamp"), 134_000_000);
         assert_eq!(get_str(commit_info, "engineInfo"), "test_engine/1.0");
@@ -499,7 +501,7 @@ mod tests {
         assert_eq!(metrics.len(), 1);
         assert_eq!(get_str(&metrics, "key"), "current_metric");
         assert_eq!(get_str(&metrics, "value"), "1");
-        assert!(uuid::Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
+        assert!(Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
         assert!(get_i64(commit_info, "timestamp") > 0);
         assert_eq!(get_i64(commit_info, "inCommitTimestamp"), 134_000_000);
         assert_eq!(get_str(commit_info, "engineInfo"), "test_engine/1.0");

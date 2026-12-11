@@ -1,3 +1,5 @@
+use std::{iter, slice, sync};
+
 use rstest::rstest;
 
 use super::*;
@@ -15,7 +17,7 @@ use crate::transaction::declarative::test_utils::{
 use crate::unit_test_utils::assert_result_error_with_message;
 
 // Control batch boundaries and late errors while exercising typed execution and validation.
-struct StreamPlanExecutor(std::sync::Mutex<Option<PlanResult>>);
+struct StreamPlanExecutor(sync::Mutex<Option<PlanResult>>);
 
 impl PlanExecutor for StreamPlanExecutor {
     fn execute_op(&self, _op: Operation) -> KernelResult<PlanResult> {
@@ -28,7 +30,7 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
     let mut adds = Vec::new();
     let mut removes = Vec::new();
     for action in actions {
-        let relation = make_ref(&executor, std::slice::from_ref(action))?;
+        let relation = make_ref(&executor, slice::from_ref(action))?;
         match action {
             StagedAction::Add { .. } => adds.push(relation),
             StagedAction::Remove { .. } => removes.push(relation),
@@ -537,14 +539,14 @@ fn summary_stream_cardinality_and_errors(
     let mut stream: Vec<KernelResult<Box<dyn EngineData>>> = batch_sizes
         .iter()
         .map(|size| {
-            let batch = concat_batches(&template.schema(), std::iter::repeat_n(&template, *size))?;
+            let batch = concat_batches(&template.schema(), iter::repeat_n(&template, *size))?;
             Ok(Box::new(ArrowEngineData::from(batch)) as Box<dyn EngineData>)
         })
         .collect();
     if late_error {
         stream.push(Err(KernelError::generic("late stream error")));
     }
-    let executor = StreamPlanExecutor(std::sync::Mutex::new(Some(PlanResult::Data(Box::new(
+    let executor = StreamPlanExecutor(sync::Mutex::new(Some(PlanResult::Data(Box::new(
         stream.into_iter(),
     )))));
     // WHEN: typed collection consumes the stream before domain checks inspect the summary.

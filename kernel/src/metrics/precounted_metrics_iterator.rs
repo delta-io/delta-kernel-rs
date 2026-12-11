@@ -73,8 +73,10 @@ impl<I> Drop for PrecountedMetricsIterator<I> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::thread;
 
     use rstest::rstest;
+    use tracing::dispatcher::{get_default, with_default};
 
     use super::*;
     use crate::metrics;
@@ -94,7 +96,7 @@ mod tests {
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let operation_id = MetricId::new();
         let mut iterator = PrecountedMetricsIterator::new(operation_id, 0..2, 2, 37, emit);
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let dispatch = get_default(Clone::clone);
         assert!(reporter.events().is_empty());
 
         // WHEN: the iterator is exhausted repeatedly or dropped after a partial read.
@@ -108,7 +110,7 @@ mod tests {
             drop(iterator);
         };
         if other_thread {
-            std::thread::spawn(move || tracing::dispatcher::with_default(&dispatch, finish))
+            thread::spawn(move || with_default(&dispatch, finish))
                 .join()
                 .unwrap();
         } else {

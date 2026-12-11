@@ -1,5 +1,7 @@
 //! Callback-scoped views of scan-plan metrics.
 
+use std::ptr::{from_ref, null};
+
 use delta_kernel::metrics as kernel;
 use delta_kernel::scan::StructStats;
 
@@ -153,9 +155,7 @@ pub(super) fn with_event<F: FnOnce(MetricEvent)>(event: &kernel::ScanPlanReport,
                 })
                 .into(),
             base_version: metadata.base_version.into(),
-            checkpoint: metrics
-                .as_ref()
-                .map_or(std::ptr::null(), std::ptr::from_ref),
+            checkpoint: metrics.as_ref().map_or(null(), from_ref),
             commit_start_version: metadata.commit_start_version.into(),
             commit_end_version: metadata.commit_end_version.into(),
             commit_total_size_bytes: metadata.commit_total_size_bytes,

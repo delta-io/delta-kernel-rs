@@ -1,10 +1,13 @@
 //! Integration tests for schema changes.
 
 use std::collections::{HashMap, HashSet};
+use std::error;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{Array, Int32Array, StringArray, new_null_array};
-use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
+use delta_kernel::arrow::datatypes::{
+    DataType as ArrowDataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
@@ -19,13 +22,13 @@ use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{Error, KernelError};
+use delta_kernel::{Error, KernelError, Result as DeltaResult};
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{json, to_string};
 use test_utils::{
     add_commit, assert_result_error_with_message, column_mapping_fixtures as fixtures,
     create_table as create_test_table, create_table_and_load_snapshot, engine_store_setup,
-    read_actions_from_commit, test_read, test_table_setup, test_table_setup_mt,
+    read_actions_from_commit, read_scan, test_read, test_table_setup, test_table_setup_mt,
     write_batch_to_table,
 };
 
@@ -44,7 +47,7 @@ fn committer() -> Box<FileSystemCommitter> {
 #[tokio::test]
 async fn schema_evolution_while_writing_round_trips_new_column(
     #[values("none", "name", "id")] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -134,7 +137,7 @@ async fn schema_evolution_while_writing_round_trips_new_column(
             assert_eq!(max_column_id(&snapshot), None);
         }
         let scan = snapshot.clone().scan_builder().build()?;
-        let batches = test_utils::read_scan(&scan, engine.clone())?;
+        let batches = read_scan(&scan, engine.clone())?;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
         let mut rows = HashMap::new();
         for batch in batches {
@@ -181,7 +184,7 @@ async fn schema_evolution_while_writing_round_trips_new_column(
 #[tokio::test]
 async fn alter_table_rejects_data_change_true_at_build(
     #[values("none", "name", "id")] cm_mode: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -215,7 +218,7 @@ async fn alter_table_rejects_data_change_true_at_build(
 #[tokio::test]
 async fn alter_table_commit_rejects_staged_files(
     #[values("none", "name", "id")] cm_mode: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let (temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -264,7 +267,7 @@ async fn alter_table_commit_rejects_staged_files(
 
     let error = transaction.commit(engine.as_ref()).unwrap_err();
     assert!(
-        matches!(&error, delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(message))
+        matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
         if message == "ALTER TABLE cannot include data-file actions")
     );
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -285,7 +288,7 @@ async fn alter_table_commit_rejects_staged_files(
 #[tokio::test]
 async fn schema_evolution_during_data_preserving_rewrite(
     #[values("none", "name", "id")] cm_mode: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -388,7 +391,7 @@ async fn add_column_validates_cdf_column_names(
     )]
     column_name: &str,
     #[values("none", "name", "id")] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let mut properties = vec![
         ("delta.feature.changeDataFeed", "supported"),
@@ -431,7 +434,7 @@ async fn add_column_validates_cdf_physical_column_names(
     #[case] cm_mode: &str,
     #[case] cdf_enabled: bool,
     #[case] expected_error: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let mut properties = vec![
         ("delta.feature.changeDataFeed", "supported"),
@@ -477,7 +480,7 @@ async fn add_column_validates_cdf_physical_column_names(
 }
 
 #[tokio::test]
-async fn alter_table_commit_info_includes_operation_maps() -> delta_kernel::Result<()> {
+async fn alter_table_commit_info_includes_operation_maps() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
@@ -514,7 +517,7 @@ async fn alter_table_commit_info_includes_operation_maps() -> delta_kernel::Resu
 async fn add_columns_lifecycle(
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
     #[values(1, 3)] num_columns: usize,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|m| vec![("delta.columnMapping.mode", m)])
@@ -598,10 +601,10 @@ async fn add_columns_lifecycle(
     }
 
     // Scan back -- old rows should have NULL for every new column.
-    let evolved_arrow_schema: delta_kernel::arrow::datatypes::SchemaRef =
+    let evolved_arrow_schema: ArrowSchemaRef =
         Arc::new(reloaded.schema().as_ref().try_into_arrow().unwrap());
     let scan = reloaded.scan_builder().build()?;
-    let batches = test_utils::read_scan(&scan, engine.clone())?;
+    let batches = read_scan(&scan, engine.clone())?;
     assert!(!batches.is_empty());
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 2);
@@ -628,7 +631,7 @@ async fn add_columns_lifecycle(
     let final_snap = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(final_snap.version(), alter_end_version + 1);
     let scan = final_snap.scan_builder().build()?;
-    let batches = test_utils::read_scan(&scan, engine.clone())?;
+    let batches = read_scan(&scan, engine.clone())?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 4);
     for name in &new_col_names {
@@ -712,7 +715,7 @@ async fn add_complex_type_column(
     #[case] field: StructField,
     #[case] expected_id_count: usize,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|m| vec![("delta.columnMapping.mode", m)])
@@ -777,7 +780,7 @@ async fn add_column_failures(
     #[case] properties: &[(&str, &str)],
     #[case] field: StructField,
     #[case] error_contains: &str,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), properties)?;
@@ -797,7 +800,7 @@ async fn add_column_failures(
 /// row with values in both new columns (v3) → reload. The reload must rebuild the snapshot
 /// from the checkpoint + alter commits + data commit and return the written values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
+async fn back_to_back_alters_with_checkpoint() -> DeltaResult<()> {
     // Checkpoint writing requires the multi-threaded engine (like `maintenance_ops.rs`).
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
 
@@ -831,7 +834,7 @@ async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
         .expect("post-commit snapshot at v2");
 
     // v3: write one row populating both new columns.
-    let evolved_arrow_schema: delta_kernel::arrow::datatypes::SchemaRef =
+    let evolved_arrow_schema: ArrowSchemaRef =
         Arc::new(v2_snap.schema().as_ref().try_into_arrow().unwrap());
     let batch = RecordBatch::try_new(
         evolved_arrow_schema,
@@ -839,7 +842,7 @@ async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
             Arc::new(Int32Array::from(vec![1])),
             Arc::new(StringArray::from(vec!["alice"])),
             Arc::new(StringArray::from(vec!["val_a"])),
-            Arc::new(delta_kernel::arrow::array::Int32Array::from(vec![100])),
+            Arc::new(Int32Array::from(vec![100])),
         ],
     )
     .unwrap();
@@ -860,7 +863,7 @@ async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
 
     // Scan the row back and verify values in both newly-added columns.
     let scan = reloaded.scan_builder().build()?;
-    let batches = test_utils::read_scan(&scan, engine.clone())?;
+    let batches = read_scan(&scan, engine.clone())?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 1);
     let a_col = batches[0]
@@ -889,7 +892,7 @@ async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
 #[tokio::test]
 async fn add_column_at_round_trip(
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "parent": {
@@ -940,7 +943,7 @@ async fn add_column_at_round_trip(
 #[tokio::test]
 async fn add_column_at_nested_struct_with_column_mapping(
     #[values("name", "id")] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = Arc::new(StructType::try_new(vec![
         StructField::nullable("id", DataType::INTEGER),
@@ -996,7 +999,7 @@ async fn add_column_at_nested_struct_with_column_mapping(
 #[tokio::test]
 async fn add_column_at_containers_round_trip(
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "items": [ nullable {
@@ -1063,7 +1066,7 @@ async fn add_column_at_containers_round_trip(
 }
 
 #[tokio::test]
-async fn add_column_at_struct_fields_named_like_container_segments() -> delta_kernel::Result<()> {
+async fn add_column_at_struct_fields_named_like_container_segments() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "address": {
@@ -1119,7 +1122,7 @@ async fn add_column_at_struct_fields_named_like_container_segments() -> delta_ke
 }
 
 #[tokio::test]
-async fn add_column_at_rejects_duplicate_field_in_same_builder() -> delta_kernel::Result<()> {
+async fn add_column_at_rejects_duplicate_field_in_same_builder() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "address": {
@@ -1145,7 +1148,7 @@ async fn add_column_at_rejects_duplicate_field_in_same_builder() -> delta_kernel
 }
 
 #[tokio::test]
-async fn add_column_at_rejects_non_struct_parent() -> delta_kernel::Result<()> {
+async fn add_column_at_rejects_non_struct_parent() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
@@ -1172,7 +1175,7 @@ async fn add_column_at_rejects_non_struct_parent() -> delta_kernel::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_create_then_add_column(
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|m| vec![("delta.columnMapping.mode", m)])
@@ -1203,7 +1206,7 @@ async fn empty_create_then_add_column(
             .collect::<Vec<_>>(),
         [("tableName", v0.table_root().as_str())]
     );
-    let source = std::error::Error::source(&scan_err)
+    let source = error::Error::source(&scan_err)
         .unwrap()
         .downcast_ref::<KernelError>()
         .unwrap();
@@ -1257,13 +1260,11 @@ async fn empty_create_then_add_column(
     .unwrap();
     let v2 = write_batch_to_table(&v1, engine.as_ref(), batch, HashMap::new())
         .await
-        .map_err(|e| {
-            delta_kernel::KernelError::generic(format!("write_batch_to_table failed: {e}"))
-        })?;
+        .map_err(|e| KernelError::generic(format!("write_batch_to_table failed: {e}")))?;
     assert_eq!(v2.version(), 2);
 
     let scan = v2.scan_builder().build()?;
-    let batches = test_utils::read_scan(&scan, engine.clone())?;
+    let batches = read_scan(&scan, engine.clone())?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(
         total_rows, 3,
@@ -1311,7 +1312,7 @@ async fn set_nullable_succeeds(
     #[case] schema: SchemaRef,
     #[case] column: ColumnName,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let properties: Vec<(&str, &str)> = cm_mode
         .map(|m| vec![("delta.columnMapping.mode", m)])
@@ -1356,7 +1357,7 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     #[case] layout: DataLayout,
     #[case] col_value: &str,
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     // Partition values live in the directory path; clustering values live in the row batch.
     let is_partitioned = matches!(layout, DataLayout::Partitioned { .. });
@@ -1382,14 +1383,12 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     let v0_arc = Arc::new(v0);
     let v1 = if is_partitioned {
         // Partition cols are excluded from the row batch and passed via partition_values.
-        let nonpartition_arrow_schema: delta_kernel::arrow::datatypes::SchemaRef =
-            Arc::new(delta_kernel::arrow::datatypes::Schema::new(vec![
-                delta_kernel::arrow::datatypes::Field::new(
-                    "id",
-                    delta_kernel::arrow::datatypes::DataType::Int32,
-                    true,
-                ),
-            ]));
+        let nonpartition_arrow_schema: ArrowSchemaRef =
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "id",
+                ArrowDataType::Int32,
+                true,
+            )]));
         let batch = RecordBatch::try_new(
             nonpartition_arrow_schema,
             vec![Arc::new(Int32Array::from(vec![1]))],
@@ -1400,8 +1399,7 @@ async fn set_nullable_on_layout_column_with_checkpoint(
         write_batch_to_table(&v0_arc, engine.as_ref(), batch, partition_values).await?
     } else {
         // Clustering cols are regular columns; partition_values is empty.
-        let arrow_schema: delta_kernel::arrow::datatypes::SchemaRef =
-            Arc::new(schema.as_ref().try_into_arrow().unwrap());
+        let arrow_schema: ArrowSchemaRef = Arc::new(schema.as_ref().try_into_arrow().unwrap());
         let batch = RecordBatch::try_new(
             arrow_schema,
             vec![
@@ -1434,7 +1432,7 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     assert!(reloaded.schema().field(col_name).unwrap().is_nullable());
 
     let scan = reloaded.scan_builder().build()?;
-    let batches = test_utils::read_scan(&scan, engine.clone())?;
+    let batches = read_scan(&scan, engine.clone())?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 1);
     let col = batches[0]
@@ -1448,7 +1446,7 @@ async fn set_nullable_on_layout_column_with_checkpoint(
 }
 
 #[tokio::test]
-async fn set_nullable_nonexistent_column_fails() -> delta_kernel::Result<()> {
+async fn set_nullable_nonexistent_column_fails() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
@@ -1476,7 +1474,7 @@ async fn set_nullable_nonexistent_column_fails() -> delta_kernel::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chain_add_column_and_set_nullable(
     #[values(None, Some("name"), Some("id"))] cm_mode: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let schema = schema_ref! {
         not_null "id": INTEGER,
@@ -1578,7 +1576,7 @@ async fn add_column_with_stray_cm_metadata_on_non_cm_table_is_stripped(
         ColumnMetadataKey::ParquetFieldNestedIds
     )]
     key: ColumnMetadataKey,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
@@ -1629,7 +1627,7 @@ async fn add_column_strip_is_none_mode_only(
     #[case] expected_mode: ColumnMappingMode,
     #[case] properties: &[(&str, &str)],
     #[case] annotation_kept: bool,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), properties)?;
@@ -1670,7 +1668,7 @@ async fn schema_changes_blocked_when_iceberg_compat_enabled(
         UpdateTableOperation::Custom("UNKNOWN".to_string())
     )]
     operation: UpdateTableOperation,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -1700,7 +1698,7 @@ async fn schema_changes_blocked_when_iceberg_compat_enabled(
 }
 
 #[tokio::test]
-async fn add_column_with_orphan_default_metadata_succeeds() -> delta_kernel::Result<()> {
+async fn add_column_with_orphan_default_metadata_succeeds() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
@@ -1743,7 +1741,7 @@ async fn add_column_with_orphan_default_metadata_succeeds() -> delta_kernel::Res
 #[tokio::test]
 async fn schema_changes_blocked_when_allow_column_defaults_enabled(
     #[case] operation: UpdateTableOperation,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (store, engine, table_url) = engine_store_setup("alter_column_defaults", None);
     let table_url = create_test_table(
         store,
@@ -1803,7 +1801,7 @@ fn physical_name_for_field(field: &StructField) -> &str {
 #[tokio::test]
 async fn add_column_preserves_complete_cm_metadata(
     #[values("name", "id")] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -1848,7 +1846,7 @@ async fn add_column_preserves_complete_cm_metadata(
 #[tokio::test]
 async fn add_column_with_only_physical_name_allocates_id(
     #[values("name", "id")] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -1886,7 +1884,7 @@ async fn add_column_with_only_physical_name_allocates_id(
 #[tokio::test]
 async fn add_column_with_only_id_fills_physical_name(
     #[values("name", "id")] cm_mode: &str,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -1927,7 +1925,7 @@ async fn add_column_with_only_id_fills_physical_name(
 /// verbatim and `maxColumnId` unchanged. Matches delta-spark; diverges from the Java Kernel
 /// proposal in https://github.com/delta-io/delta/pull/4520, which would reject this.
 #[tokio::test]
-async fn add_column_with_id_below_max_column_id_succeeds() -> delta_kernel::Result<()> {
+async fn add_column_with_id_below_max_column_id_succeeds() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Pre-populate the table with sparse ids (1, 100) using the create-table preserve path.
@@ -1973,7 +1971,7 @@ async fn add_column_with_id_below_max_column_id_succeeds() -> delta_kernel::Resu
 /// duplicate-id check happens when the alter builder constructs the new
 /// `TableConfiguration` via `make_physical`.
 #[tokio::test]
-async fn add_column_with_id_colliding_existing_field_is_rejected() -> delta_kernel::Result<()> {
+async fn add_column_with_id_colliding_existing_field_is_rejected() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -2024,7 +2022,7 @@ async fn add_column_with_id_colliding_existing_field_is_rejected() -> delta_kern
 async fn add_column_on_stale_table_leaves_schema_untouched(
     #[case] added_field: StructField,
     #[case] expected_added_cm_id: Option<i64>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (store, engine, table_url) = engine_store_setup("alter_stale_cm", None);
 
     // `value` carries a stale id; protocol omits columnMapping and no mode is set (resolves to
@@ -2034,9 +2032,7 @@ async fn add_column_on_stale_table_leaves_schema_untouched(
         (StructField::nullable("value", DataType::INTEGER)
             .add_metadata([("delta.columnMapping.id", MetadataValue::Number(2))])),
     };
-    let escaped =
-        serde_json::to_string(&serde_json::to_string(&stale_schema).map_err(KernelError::from)?)
-            .unwrap();
+    let escaped = to_string(&to_string(&stale_schema).map_err(KernelError::from)?).unwrap();
     // v0 written directly to bypass create_table validation (which strips stale annotations).
     let v0 = format!(
         r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}}
@@ -2071,7 +2067,7 @@ async fn add_column_on_stale_table_leaves_schema_untouched(
 }
 
 #[tokio::test]
-async fn alter_table_property_only_round_trips_user_and_config_props() -> delta_kernel::Result<()> {
+async fn alter_table_property_only_round_trips_user_and_config_props() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -2105,7 +2101,7 @@ async fn alter_table_property_only_round_trips_user_and_config_props() -> delta_
 }
 
 #[tokio::test]
-async fn alter_table_combines_add_column_and_property_add() -> delta_kernel::Result<()> {
+async fn alter_table_combines_add_column_and_property_add() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
@@ -2132,7 +2128,7 @@ async fn alter_table_combines_add_column_and_property_add() -> delta_kernel::Res
 }
 
 #[tokio::test]
-async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
+async fn write_with_property_add_emits_metadata() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
@@ -2171,7 +2167,7 @@ async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
 }
 
 #[tokio::test]
-async fn alter_table_rejects_feature_enabling_property() -> delta_kernel::Result<()> {
+async fn alter_table_rejects_feature_enabling_property() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
@@ -2186,7 +2182,7 @@ async fn alter_table_rejects_feature_enabling_property() -> delta_kernel::Result
 }
 
 #[tokio::test]
-async fn alter_table_property_removal_round_trips() -> delta_kernel::Result<()> {
+async fn alter_table_property_removal_round_trips() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -2221,7 +2217,7 @@ async fn alter_table_property_removal_round_trips() -> delta_kernel::Result<()> 
 }
 
 #[tokio::test]
-async fn alter_table_rejects_removing_delta_property() -> delta_kernel::Result<()> {
+async fn alter_table_rejects_removing_delta_property() -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;

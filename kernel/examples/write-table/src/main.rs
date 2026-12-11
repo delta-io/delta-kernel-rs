@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use chrono::{Duration, Utc};
 use clap::Parser;
 use common::{LocationArgs, ParseWithExamples};
 use delta_kernel::arrow::array::{
@@ -16,9 +17,13 @@ use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use delta_kernel::schema::{DataType, SchemaRef, StructField, StructType};
 use delta_kernel::transaction::create_table::create_table as create_delta_table;
 use delta_kernel::transaction::{CommitResult, RetryableTransaction, UpdateTableOperation};
-use delta_kernel::{DeltaErrorCondition, Engine, KernelError, KernelResult, Snapshot, SnapshotRef};
+use delta_kernel::{
+    DeltaErrorCondition, Engine, Error, KernelError, KernelResult, Result, Snapshot, SnapshotRef,
+    try_parse_uri,
+};
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use env_logger::init;
 use itertools::Itertools;
 use url::Url;
 
@@ -48,7 +53,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    env_logger::init();
+    init();
     match try_main().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -59,7 +64,7 @@ async fn main() -> ExitCode {
 }
 
 // TODO: Update the example once official write APIs are introduced (issue#1123)
-async fn try_main() -> delta_kernel::Result<()> {
+async fn try_main() -> Result<()> {
     let cli = Cli::parse_with_examples(env!("CARGO_PKG_NAME"), "Write", "write", "");
 
     // Check if path is a directory and if not, create it
@@ -72,7 +77,7 @@ async fn try_main() -> delta_kernel::Result<()> {
         })?;
     }
 
-    let url = delta_kernel::try_parse_uri(&cli.location_args.path)?;
+    let url = try_parse_uri(&cli.location_args.path)?;
     println!("Using Delta table at: {url}");
 
     // Get the engine for local filesystem
@@ -144,14 +149,14 @@ async fn create_or_get_base_snapshot(
     url: &Url,
     engine: &dyn Engine,
     schema_str: &str,
-) -> delta_kernel::Result<SnapshotRef> {
+) -> Result<SnapshotRef> {
     // Check if table already exists
     match Snapshot::builder_for(url.clone()).build(engine) {
         Ok(snapshot) => {
             println!("✓ Found existing table at version {}", snapshot.version());
             Ok(snapshot)
         }
-        Err(delta_kernel::Error::Delta(error))
+        Err(Error::Delta(error))
             if error.condition() == DeltaErrorCondition::DeltaPathDoesNotExist =>
         {
             // Create new table
@@ -199,11 +204,7 @@ fn parse_schema(schema_str: &str) -> KernelResult<SchemaRef> {
 }
 
 /// Create a new Delta table with the given schema using the official CreateTable API.
-async fn create_table(
-    table_url: &Url,
-    schema: &SchemaRef,
-    engine: &dyn Engine,
-) -> delta_kernel::Result<()> {
+async fn create_table(table_url: &Url, schema: &SchemaRef, engine: &dyn Engine) -> Result<()> {
     // Use the create_table API to create the table
     let table_path = table_url.as_str();
     let _result = create_delta_table(
@@ -247,9 +248,9 @@ fn create_sample_data(schema: &SchemaRef, num_rows: usize) -> KernelResult<Arrow
                 Arc::new(BooleanArray::from(data))
             }
             DataType::TIMESTAMP => {
-                let now = chrono::Utc::now();
+                let now = Utc::now();
                 let data: Vec<i64> = (0..num_rows)
-                    .map(|i| (now + chrono::Duration::seconds(i as i64)).timestamp_micros())
+                    .map(|i| (now + Duration::seconds(i as i64)).timestamp_micros())
                     .collect();
                 Arc::new(TimestampMicrosecondArray::from(data))
             }
@@ -273,7 +274,7 @@ fn create_sample_data(schema: &SchemaRef, num_rows: usize) -> KernelResult<Arrow
 async fn read_and_display_data(
     table_url: &Url,
     engine: DefaultEngine<TokioBackgroundExecutor>,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
     let scan = snapshot.scan_builder().build()?;
 

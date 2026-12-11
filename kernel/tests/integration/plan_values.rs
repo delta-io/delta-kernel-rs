@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::{Arc, LazyLock};
+use std::{iter, ops, sync};
 
+use bytes::Bytes;
 use delta_kernel::arrow::array::{
     Array, ArrayRef, Int32Array, ListArray, MapBuilder, MapFieldNames, RecordBatch, StringArray,
     StringBuilder, new_null_array,
@@ -43,7 +45,7 @@ mod variants;
 result_row! { struct TestRow { id: i32, label: Option<String> } }
 result_row! { #[derive(Default)] struct PrimitiveRow {
     boolean: Option<bool>, byte: Option<i8>, short: Option<i16>, long: Option<i64>,
-    float: Option<f32>, double: Option<f64>, binary: Option<bytes::Bytes>,
+    float: Option<f32>, double: Option<f64>, binary: Option<Bytes>,
 } }
 result_row! { struct Containers {
     tags: Option<Vec<String>>, attrs: Option<HashMap<String, String>>,
@@ -123,7 +125,7 @@ fn data(batches: Vec<KernelResult<RecordBatch>>) -> PlanResult {
 }
 
 struct ResultExecutor {
-    result: std::sync::Mutex<Option<PlanResult>>,
+    result: sync::Mutex<Option<PlanResult>>,
 }
 
 impl PlanExecutor for ResultExecutor {
@@ -139,12 +141,12 @@ fn execute_rows<T: TryFromStructRows>(batches: Vec<KernelResult<RecordBatch>>) -
 fn execute_result<T: TryFromStructRows>(result: PlanResult, schema: &SchemaRef) -> KernelResult<T> {
     let plan = PlanBuilder::values(schema.clone(), vec![])?.build()?;
     ResultExecutor {
-        result: std::sync::Mutex::new(Some(result)),
+        result: sync::Mutex::new(Some(result)),
     }
     .execute_plan_into(plan)
 }
 
-fn empty_batch<T: delta_kernel::schema::ToSchema>() -> KernelResult<RecordBatch> {
+fn empty_batch<T: ToSchema>() -> KernelResult<RecordBatch> {
     let schema = (&T::to_schema()).try_into_arrow()?;
     Ok(RecordBatch::new_empty(Arc::new(schema)))
 }
@@ -266,12 +268,12 @@ fn custom_decoder_errors_stop_collection(
     PrimitiveRow {
         boolean: Some(false), byte: Some(i8::MIN), short: Some(i16::MIN),
         long: Some(i64::MIN), float: Some(-1.25), double: Some(-1.25),
-        binary: Some(bytes::Bytes::from_static(b"\0\xff")),
+        binary: Some(Bytes::from_static(b"\0\xff")),
     },
     PrimitiveRow {
         boolean: Some(true), byte: Some(i8::MAX), short: Some(i16::MAX),
         long: Some(i64::MAX), float: Some(0.5), double: Some(0.5),
-        binary: Some(bytes::Bytes::new()),
+        binary: Some(Bytes::new()),
     },
     PrimitiveRow::default(),
 ])]
@@ -332,8 +334,8 @@ fn stream_errors_and_cardinality_stop_collection(
 }
 #[rstest]
 #[case::unit(|| PlanResult::Unit)]
-#[case::bytes(|| PlanResult::Bytes(Box::new(std::iter::empty())))]
-#[case::files(|| PlanResult::FileMeta(Box::new(std::iter::empty())))]
+#[case::bytes(|| PlanResult::Bytes(Box::new(iter::empty())))]
+#[case::files(|| PlanResult::FileMeta(Box::new(iter::empty())))]
 fn non_data_variants_are_rejected(#[case] result: fn() -> PlanResult) {
     let error = execute_result::<Vec<TestRow>>(result(), TestRow::schema_ref()).unwrap_err();
     assert!(matches!(
@@ -356,7 +358,7 @@ fn schema_mismatch_is_rejected_before_execution(#[case] actual: StructType) -> K
     let message = format!("Expected:\n{expected}\nActual:\n{actual}");
     let plan = PlanBuilder::values(actual, vec![])?.build()?;
     let error = ResultExecutor {
-        result: std::sync::Mutex::new(None),
+        result: sync::Mutex::new(None),
     }
     .execute_plan_into::<Vec<TestRow>>(plan)
     .unwrap_err();
@@ -475,7 +477,7 @@ fn hidden_strings(values: Vec<&str>, validity: Vec<bool>) -> KernelResult<ArrayR
 #[case::null_middle(2..5, Some(1))]
 #[case::null_last(4..6, Some(1))]
 fn string_lists_reject_null_elements_with_hidden_bytes(
-    #[case] offsets: std::ops::Range<usize>,
+    #[case] offsets: ops::Range<usize>,
     #[case] null_index: Option<usize>,
     #[values(false, true)] singleton: bool,
 ) -> KernelResult<()> {

@@ -1,6 +1,7 @@
 //! An implementation of parquet row group skipping using data skipping predicates over footer
 //! stats.
 use std::collections::{HashMap, HashSet};
+use std::str;
 use std::sync::Arc;
 
 use chrono::{DateTime, Days};
@@ -185,7 +186,7 @@ fn extract_min_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
     let value = match (data_type.as_primitive_opt()?, stats) {
         (PrimitiveType::String, _) => {
             let bytes = byte_array_bound(stats, StatBound::Min)?;
-            std::str::from_utf8(bytes).ok()?.into()
+            str::from_utf8(bytes).ok()?.into()
         }
         (PrimitiveType::Long, Statistics::Int64(s)) => s.min_opt()?.into(),
         (PrimitiveType::Long, Statistics::Int32(s)) => (*s.min_opt()? as i64).into(),
@@ -240,7 +241,7 @@ fn extract_max_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
     let value = match (data_type.as_primitive_opt()?, stats) {
         (PrimitiveType::String, _) => {
             let bytes = byte_array_bound(stats, StatBound::Max)?;
-            std::str::from_utf8(bytes).ok()?.into()
+            str::from_utf8(bytes).ok()?.into()
         }
         (PrimitiveType::Long, Statistics::Int64(s)) => s.max_opt()?.into(),
         (PrimitiveType::Long, Statistics::Int32(s)) => (*s.max_opt()? as i64).into(),

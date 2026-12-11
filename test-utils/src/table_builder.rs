@@ -50,13 +50,13 @@
 //! the type mismatch between `test_utils`'s kernel and `kernel/src/` unit tests.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::Arc;
+use std::{fmt, future, iter, result, thread};
 
 use delta_kernel::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
     Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
-    StructArray, TimestampMicrosecondArray,
+    StructArray, TimestampMicrosecondArray, make_array,
 };
 use delta_kernel::arrow::buffer::NullBuffer;
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema, TimeUnit};
@@ -76,12 +76,14 @@ use delta_kernel::snapshot::ChecksumWriteResult;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{Engine, KernelResult, Result, Snapshot};
+use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
+use delta_kernel::{Engine, KernelError, KernelResult, Result, Snapshot};
 use delta_kernel_default_engine::executor::TaskExecutor;
 use delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
 };
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use tokio::runtime;
 
 use crate::log_compaction::write_compaction_from_commits;
 use crate::resolve_table_path;
@@ -111,19 +113,19 @@ pub const DEFAULT_SWEEP_MID_VERSION: u64 = 5;
 /// A multi-threaded runtime is required so kernel operations that call
 /// `block_in_place` (e.g. `Snapshot::checkpoint`) do not deadlock, which is why
 /// the sync wrappers in this module all route through this helper.
-fn block_on_sync<F, Fut, T, E>(make_fut: F) -> std::result::Result<T, E>
+fn block_on_sync<F, Fut, T, E>(make_fut: F) -> result::Result<T, E>
 where
     F: FnOnce() -> Fut + Send,
-    Fut: std::future::Future<Output = std::result::Result<T, E>>,
-    E: From<delta_kernel::KernelError> + Send,
+    Fut: future::Future<Output = result::Result<T, E>>,
+    E: From<KernelError> + Send,
     T: Send,
 {
-    std::thread::scope(|s| {
+    thread::scope(|s| {
         s.spawn(|| {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
+            let runtime = runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
-                .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
+                .map_err(|e| KernelError::generic(e.to_string()))?;
             runtime.block_on(make_fut())
         })
         .join()
@@ -483,14 +485,8 @@ fn log_file_version(location: &Path) -> Option<u64> {
 }
 
 async fn read_hint_bytes(store: &Arc<DynObjectStore>, path: &Path) -> KernelResult<Vec<u8>> {
-    let result = store
-        .get(path)
-        .await
-        .map_err(delta_kernel::KernelError::from)?;
-    let bytes = result
-        .bytes()
-        .await
-        .map_err(delta_kernel::KernelError::from)?;
+    let result = store.get(path).await.map_err(KernelError::from)?;
+    let bytes = result.bytes().await.map_err(KernelError::from)?;
     Ok(bytes.to_vec())
 }
 
@@ -874,7 +870,7 @@ pub fn num_indexed_cols_all() -> TableConfig {
 
 /// `dataSkippingStatsColumns = []`: named-cols knob set, no columns listed.
 pub fn stats_columns_empty() -> TableConfig {
-    TableConfig::new().data_skipping_stats_columns(std::iter::empty::<&str>())
+    TableConfig::new().data_skipping_stats_columns(iter::empty::<&str>())
 }
 
 /// `dataSkippingStatsColumns` listing names that match at least one column in every
@@ -1320,9 +1316,7 @@ impl TestTableBuilder {
     async fn build_async(self) -> Result<TestTable> {
         let store: Arc<DynObjectStore> = Arc::new(InMemory::new());
         let table_root = "memory:///";
-        let executor = Arc::new(TokioMultiThreadExecutor::new(
-            tokio::runtime::Handle::current(),
-        ));
+        let executor = Arc::new(TokioMultiThreadExecutor::new(runtime::Handle::current()));
         let engine = Arc::new(
             DefaultEngineBuilder::new(store.clone())
                 .with_task_executor(executor)
@@ -1425,7 +1419,7 @@ impl TestTableBuilder {
             LastCheckpointHintState::Present => {}
             LastCheckpointHintState::Missing => match store.delete(&resolved_hint_path).await {
                 Ok(()) | Err(ObjectStoreError::NotFound { .. }) => {}
-                Err(e) => return Err(delta_kernel::KernelError::from(e).into()),
+                Err(e) => return Err(KernelError::from(e).into()),
             },
             LastCheckpointHintState::Stale => {
                 // Restore the hint bytes captured after the lowest checkpoint write.
@@ -1434,7 +1428,7 @@ impl TestTableBuilder {
                 store
                     .put(&resolved_hint_path, bytes.into())
                     .await
-                    .map_err(delta_kernel::KernelError::from)?;
+                    .map_err(KernelError::from)?;
             }
         }
 
@@ -1446,13 +1440,13 @@ impl TestTableBuilder {
             let listing = store
                 .list_with_delimiter(Some(&resolved_log_dir))
                 .await
-                .map_err(delta_kernel::KernelError::from)?;
+                .map_err(KernelError::from)?;
             for object in listing.objects {
                 if matches!(log_file_version(&object.location), Some(v) if v < n) {
                     store
                         .delete(&object.location)
                         .await
-                        .map_err(delta_kernel::KernelError::from)?;
+                        .map_err(KernelError::from)?;
                 }
             }
         }
@@ -1503,17 +1497,13 @@ async fn write_data_commit<E: TaskExecutor>(
     rows_per_file: usize,
     partition_columns: &[String],
     version: u64,
-) -> Result<delta_kernel::transaction::CommitResult> {
+) -> Result<CommitResult> {
     let logical_schema = snapshot.schema().clone();
     let arrow_schema: ArrowSchema = TryFromKernel::try_from_kernel(logical_schema.as_ref())
-        .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
+        .map_err(|e| KernelError::generic(e.to_string()))?;
 
     let mut txn = snapshot
-        .update_table(
-            delta_kernel::transaction::UpdateTableOperation::Write,
-            "test-utils",
-            true,
-        )
+        .update_table(UpdateTableOperation::Write, "test-utils", true)
         .build(engine, Box::new(FileSystemCommitter::new()))?;
     let write_state = txn.write_state()?;
 
@@ -1542,7 +1532,7 @@ async fn write_data_commit<E: TaskExecutor>(
         }
         let data_arrow_schema = ArrowSchema::new(data_fields);
         let batch = RecordBatch::try_new(Arc::new(data_arrow_schema), columns)
-            .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
+            .map_err(|e| KernelError::generic(e.to_string()))?;
 
         let write_context = if partition_columns.is_empty() {
             write_state.write_context_builder().build()?
@@ -1675,7 +1665,7 @@ fn with_sparse_nulls(array: ArrayRef, every_nth: usize) -> ArrayRef {
         .nulls(Some(null_buffer))
         .build()
         .expect("rebuilding array with null buffer");
-    delta_kernel::arrow::array::make_array(data)
+    make_array(data)
 }
 
 // ===========================================================================
@@ -1972,12 +1962,13 @@ mod tests {
     use delta_kernel::object_store::ObjectStore;
     use delta_kernel::object_store::path::Path;
     use rstest::rstest;
+    use serde_json::{Value, from_slice};
 
     use super::*;
     use crate::{read_metadata_configuration_from_store, read_scan};
 
     #[test]
-    fn test_basic_build() -> delta_kernel::Result<()> {
+    fn test_basic_build() -> Result<()> {
         let table = TestTableBuilder::new().build()?;
         let engine = table.engine();
         let snap = Snapshot::builder_for(table.table_root()).build(&engine)?;
@@ -2001,7 +1992,7 @@ mod tests {
     }
 
     #[test]
-    fn test_commits_only() -> delta_kernel::Result<()> {
+    fn test_commits_only() -> Result<()> {
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(2))
             .build()?;
@@ -2047,9 +2038,7 @@ mod tests {
     }
 
     #[rstest_reuse::apply(feature_sets)]
-    fn test_feature_sets_enable_table_features(
-        feature_set: FeatureSet,
-    ) -> delta_kernel::Result<()> {
+    fn test_feature_sets_enable_table_features(feature_set: FeatureSet) -> Result<()> {
         let expected_features = feature_set.expected_features();
         let table = TestTableBuilder::new().with_features(feature_set).build()?;
         let engine = table.engine();
@@ -2074,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn test_table_config_properties_applied() -> delta_kernel::Result<()> {
+    fn test_table_config_properties_applied() -> Result<()> {
         let table = TestTableBuilder::new()
             .with_table_config(
                 TableConfig::new()
@@ -2089,7 +2078,7 @@ mod tests {
     }
 
     #[test]
-    fn test_data_skipping_table_properties_in_metadata() -> delta_kernel::Result<()> {
+    fn test_data_skipping_table_properties_in_metadata() -> Result<()> {
         let table = TestTableBuilder::new()
             .with_table_config(
                 TableConfig::new()
@@ -2116,18 +2105,18 @@ mod tests {
     fn read_metadata_configuration(
         store: &Arc<DynObjectStore>,
         version: u64,
-    ) -> KernelResult<std::collections::HashMap<String, String>> {
+    ) -> KernelResult<HashMap<String, String>> {
         let store = store.clone();
         block_on_sync(move || async move {
             read_metadata_configuration_from_store(store.as_ref(), version)
                 .await
-                .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))
+                .map_err(|e| KernelError::generic(e.to_string()))
         })
     }
 
     /// Verifies every common table config builds successfully.
     #[rstest_reuse::apply(table_configs)]
-    fn test_all_table_configs_build(table_config: TableConfig) -> delta_kernel::Result<()> {
+    fn test_all_table_configs_build(table_config: TableConfig) -> Result<()> {
         TestTableBuilder::new()
             .with_table_config(table_config)
             .build()?;
@@ -2140,9 +2129,7 @@ mod tests {
     #[rstest::rstest]
     #[case::default_hint(None)]
     #[case::explicit_hint(Some(1))]
-    fn test_v2_sidecars_emit_sidecar_files(
-        #[case] hint: Option<usize>,
-    ) -> delta_kernel::Result<()> {
+    fn test_v2_sidecars_emit_sidecar_files(#[case] hint: Option<usize>) -> Result<()> {
         let log_state = LogState::with_latest_version(2)
             .with_checkpoint_at([1])
             .with_sidecars_if_enabled(hint);
@@ -2162,7 +2149,7 @@ mod tests {
     /// `with_sidecars_if_enabled` without the `v2Checkpoint` feature is a no-op:
     /// the table builds (no error) and no sidecar directory is produced.
     #[test]
-    fn test_v2_sidecars_silently_ignored_without_v2_feature() -> delta_kernel::Result<()> {
+    fn test_v2_sidecars_silently_ignored_without_v2_feature() -> Result<()> {
         let log_state = LogState::with_latest_version(2)
             .with_checkpoint_at([1])
             .with_sidecars_if_enabled(None);
@@ -2179,7 +2166,7 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpoint_and_commits() -> delta_kernel::Result<()> {
+    fn test_checkpoint_and_commits() -> Result<()> {
         let log_state = LogState::with_latest_version(4).with_checkpoint_at([2]);
         let table = TestTableBuilder::new()
             .with_log_state(log_state.clone())
@@ -2252,9 +2239,7 @@ mod tests {
             .with_crc_at([2])
             .with_cleanup_commits_before(2),
     )]
-    fn test_log_state_checkpoint_shapes_land_on_disk(
-        #[case] log_state: LogState,
-    ) -> delta_kernel::Result<()> {
+    fn test_log_state_checkpoint_shapes_land_on_disk(#[case] log_state: LogState) -> Result<()> {
         let expected_version = log_state.latest_version();
         let table = TestTableBuilder::new()
             .with_log_state(log_state.clone())
@@ -2286,7 +2271,7 @@ mod tests {
     /// forward, and pick up the actual latest checkpoint at the higher version --
     /// not the stale-hinted older one.
     #[test]
-    fn test_stale_hint_recovery_resolves_to_actual_latest_checkpoint() -> delta_kernel::Result<()> {
+    fn test_stale_hint_recovery_resolves_to_actual_latest_checkpoint() -> Result<()> {
         let log_state = LogState::with_latest_version(5)
             .with_checkpoint_at([2, 4])
             .with_last_checkpoint_hint(LastCheckpointHintState::Stale);
@@ -2301,13 +2286,13 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_with_column_mapping() -> delta_kernel::Result<()> {
+    fn test_scan_with_column_mapping() -> Result<()> {
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(1))
             .with_features(FeatureSet::new().column_mapping("name"))
             .with_data(1, 5)
             .build()?;
-        let engine: Arc<dyn delta_kernel::Engine> =
+        let engine: Arc<dyn Engine> =
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
@@ -2318,12 +2303,12 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_with_data() -> delta_kernel::Result<()> {
+    fn test_scan_with_data() -> Result<()> {
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(1))
             .with_data(2, 5)
             .build()?;
-        let engine: Arc<dyn delta_kernel::Engine> =
+        let engine: Arc<dyn Engine> =
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
@@ -2337,13 +2322,13 @@ mod tests {
     /// Uses `rows_per_file = NULL_RATE_EVERY_NTH * 3` so each file has exactly three null
     /// rows per column.
     #[test]
-    fn test_sparse_null_injection_in_generated_data() -> delta_kernel::Result<()> {
+    fn test_sparse_null_injection_in_generated_data() -> Result<()> {
         let rows_per_file = NULL_RATE_EVERY_NTH * 3;
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(1))
             .with_data(1, rows_per_file)
             .build()?;
-        let engine: Arc<dyn delta_kernel::Engine> =
+        let engine: Arc<dyn Engine> =
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
@@ -2373,9 +2358,7 @@ mod tests {
     #[rstest::rstest]
     #[case::partitioned(partitioned())]
     #[case::clustered(clustered())]
-    fn test_layout_column_null_injection(
-        #[case] config: DataLayoutConfig,
-    ) -> delta_kernel::Result<()> {
+    fn test_layout_column_null_injection(#[case] config: DataLayoutConfig) -> Result<()> {
         let rows_per_file = NULL_RATE_EVERY_NTH * 3;
         // Only partition columns are protected from nulling; clustering columns are not.
         let protected_columns = if config.is_partitioned() {
@@ -2388,7 +2371,7 @@ mod tests {
             .with_data_layout(config)
             .with_data(1, rows_per_file)
             .build()?;
-        let engine: Arc<dyn delta_kernel::Engine> =
+        let engine: Arc<dyn Engine> =
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
@@ -2422,7 +2405,7 @@ mod tests {
     fn test_data_layout_table(
         #[case] config: DataLayoutConfig,
         #[case] expected_schema: SchemaRef,
-    ) -> delta_kernel::Result<()> {
+    ) -> Result<()> {
         // 2 versions means v0 (create_table) + v1 (1 data commit with 10 rows)
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(1))
@@ -2433,7 +2416,7 @@ mod tests {
         assert_eq!(snap.version(), 1);
         assert_eq!(snap.schema(), expected_schema);
         let scan = snap.scan_builder().build()?;
-        let engine_arc: Arc<dyn delta_kernel::Engine> =
+        let engine_arc: Arc<dyn Engine> =
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let batches = read_scan(&scan, engine_arc)?;
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -2442,7 +2425,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clustered_table_multiple_versions() -> delta_kernel::Result<()> {
+    fn test_clustered_table_multiple_versions() -> Result<()> {
         // v0=create, v1-v3=data commits, 10 rows each
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(3))
@@ -2453,7 +2436,7 @@ mod tests {
         let snap = Snapshot::builder_for(table.table_root()).build(&engine)?;
         assert_eq!(snap.version(), 3);
         let scan = snap.scan_builder().build()?;
-        let engine_arc: Arc<dyn delta_kernel::Engine> =
+        let engine_arc: Arc<dyn Engine> =
             Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
         let batches = read_scan(&scan, engine_arc)?;
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -2462,7 +2445,7 @@ mod tests {
     }
 
     #[test]
-    fn test_with_clustering_columns_directly() -> delta_kernel::Result<()> {
+    fn test_with_clustering_columns_directly() -> Result<()> {
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(1))
             .with_schema(clustered_schema())
@@ -2476,7 +2459,7 @@ mod tests {
     }
 
     #[test]
-    fn test_nested_struct_schema_round_trip() -> delta_kernel::Result<()> {
+    fn test_nested_struct_schema_round_trip() -> Result<()> {
         let schema = schema_ref! {
             nullable "id": LONG,
             nullable "inner": {
@@ -2520,7 +2503,7 @@ mod tests {
     fn test_builder_writes_crc_with_correct_content(
         #[case] features: FeatureSet,
         #[case] expect_ict: bool,
-    ) -> delta_kernel::Result<()> {
+    ) -> Result<()> {
         let log_state = LogState::with_latest_version(2)
             .with_checkpoint_at([2])
             .with_crc_at([2]);
@@ -2561,7 +2544,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cleanup_commits_before_deletes_old_files_and_rebuilds() -> delta_kernel::Result<()> {
+    fn test_cleanup_commits_before_deletes_old_files_and_rebuilds() -> Result<()> {
         // Checkpoints at v=1 (below cutoff), v=3 (at cutoff), v=5 (above cutoff)
         // exercise both the deletion and preservation paths for checkpoint files.
         let log_state = LogState::with_latest_version(5)
@@ -2730,18 +2713,15 @@ mod tests {
     }
 
     /// Read and JSON-parse a file from `store`. Returns `Ok(None)` if absent.
-    async fn try_read_json(
-        store: &DynObjectStore,
-        path: &Path,
-    ) -> KernelResult<Option<serde_json::Value>> {
+    async fn try_read_json(store: &DynObjectStore, path: &Path) -> KernelResult<Option<Value>> {
         let bytes = match store.get(path).await {
-            Ok(r) => r.bytes().await.map_err(delta_kernel::KernelError::from)?,
+            Ok(r) => r.bytes().await.map_err(KernelError::from)?,
             Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
-            Err(e) => return Err(delta_kernel::KernelError::from(e)),
+            Err(e) => return Err(KernelError::from(e)),
         };
-        serde_json::from_slice(&bytes)
+        from_slice(&bytes)
             .map(Some)
-            .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))
+            .map_err(|e| KernelError::generic(e.to_string()))
     }
 
     /// Read and parse the `_last_checkpoint` hint, if present.
@@ -2751,9 +2731,9 @@ mod tests {
             let path = Path::from("_delta_log/_last_checkpoint");
             match try_read_json(&store, &path).await? {
                 Some(parsed) => {
-                    let version = parsed["version"].as_u64().ok_or_else(|| {
-                        delta_kernel::KernelError::generic("hint missing `version` field")
-                    })?;
+                    let version = parsed["version"]
+                        .as_u64()
+                        .ok_or_else(|| KernelError::generic("hint missing `version` field"))?;
                     Ok(Some(HintFile { version }))
                 }
                 None => Ok(None),
@@ -2762,13 +2742,13 @@ mod tests {
     }
 
     /// Read and parse a CRC file at `version`. Errors if the file is absent.
-    fn read_crc_json(store: &Arc<DynObjectStore>, version: u64) -> KernelResult<serde_json::Value> {
+    fn read_crc_json(store: &Arc<DynObjectStore>, version: u64) -> KernelResult<Value> {
         let store = store.clone();
         block_on_sync(move || async move {
             let path = Path::from(format!("_delta_log/{version:020}.crc"));
-            try_read_json(&store, &path).await?.ok_or_else(|| {
-                delta_kernel::KernelError::generic(format!("CRC at v={version} missing"))
-            })
+            try_read_json(&store, &path)
+                .await?
+                .ok_or_else(|| KernelError::generic(format!("CRC at v={version} missing")))
         })
     }
 
@@ -2787,7 +2767,7 @@ mod tests {
             let result = store
                 .list_with_delimiter(Some(&prefix))
                 .await
-                .map_err(delta_kernel::KernelError::from)?;
+                .map_err(KernelError::from)?;
             Ok(result
                 .objects
                 .into_iter()

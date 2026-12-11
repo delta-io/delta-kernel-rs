@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::error;
 use std::path::Path;
 use std::sync::Arc;
 
 use itertools::Itertools;
 use rstest::rstest;
 use test_utils::LoggingTest;
+use url::Url;
 
 use super::TableChangesScanMetadata;
 use crate::actions::{Add, Cdc, CommitInfo, Metadata, Protocol, Remove};
@@ -91,7 +93,7 @@ fn get_schema() -> SchemaRef {
     }
 }
 
-fn get_default_table_config(table_root: &url::Url) -> TableConfiguration {
+fn get_default_table_config(table_root: &Url) -> TableConfiguration {
     MockTableConfigurationBuilder::new()
         .with_schema(get_schema())
         .with_properties([(ENABLE_CHANGE_DATA_FEED, "true")])
@@ -121,7 +123,7 @@ fn execute_row_tracking(
     end_schema: SchemaRef,
 ) -> Result<Vec<TableChangesScanMetadata>> {
     let commits = get_segment(engine.as_ref(), mock_table.table_root(), 0, None)?.into_iter();
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = row_tracking_table_config(table_root_url, get_schema());
     table_changes_action_iter_with_mode(
         engine,
@@ -168,7 +170,7 @@ fn execute_table_changes(
         end_version,
     )?
     .into_iter();
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     table_changes_action_iter(engine, &table_config, commits, get_schema(), None)?.try_collect()
 }
@@ -209,7 +211,7 @@ fn get_segment(
     start_version: Version,
     end_version: impl Into<Option<Version>>,
 ) -> Result<Vec<ParsedLogPath>> {
-    let table_root = url::Url::from_directory_path(path).unwrap();
+    let table_root = Url::from_directory_path(path).unwrap();
     let log_root = table_root.join("_delta_log/").map_err(KernelError::from)?;
     let log_segment = LogSegment::for_table_changes(
         engine.storage_handler().as_ref(),
@@ -265,7 +267,7 @@ async fn metadata_protocol() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let scan_batches =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None).unwrap();
@@ -287,7 +289,7 @@ async fn cdf_not_enabled() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let res: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
@@ -325,7 +327,7 @@ async fn unsupported_reader_feature() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let res: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
@@ -402,7 +404,7 @@ async fn column_mapping_should_succeed() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let res: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, cm_schema, None)
@@ -480,7 +482,7 @@ async fn row_tracking_unavailable_midstream_fails(#[case] properties: &[(&str, &
             .collect::<Vec<_>>(),
         [("version", "1")]
     );
-    let context = std::error::Error::source(&error).unwrap();
+    let context = error::Error::source(&error).unwrap();
     assert_eq!(context.to_string(), "commit v=1");
     assert!(matches!(
         context.source().unwrap().downcast_ref::<KernelError>(),
@@ -671,7 +673,7 @@ async fn incompatible_schemas_fail() {
             .unwrap()
             .into_iter();
 
-        let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+        let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
         let table_config = get_default_table_config(&table_root_url);
         let expected_read_schema = cdf_schema.to_string();
         // WHEN: classic CDF replays that commit using the incompatible read schema.
@@ -705,7 +707,7 @@ async fn incompatible_schemas_fail() {
         assert_eq!(parameters[2].value(), expected_read_schema);
         assert_eq!(parameters[3].value(), "0");
         assert_eq!(parameters[4].value(), "0");
-        let context = std::error::Error::source(&error).unwrap();
+        let context = error::Error::source(&error).unwrap();
         assert_eq!(context.to_string(), "commit v=0");
         assert!(matches!(
             context.source().unwrap().downcast_ref::<KernelError>(),
@@ -810,7 +812,7 @@ async fn test_schema_evolution(
 
     let commits = get_segment(engine.as_ref(), mock_table.table_root(), 0, None)?.into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
 
     // Try to read CDF using the evolved schema - this currently fails
@@ -906,7 +908,7 @@ async fn add_remove() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let sv = table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
         .unwrap()
@@ -958,7 +960,7 @@ async fn filter_data_change() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let sv = table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
         .unwrap()
@@ -1006,7 +1008,7 @@ async fn cdc_selection() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let sv = table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
         .unwrap()
@@ -1062,7 +1064,7 @@ async fn dv() {
         },
     )])
     .into();
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let sv = table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
         .unwrap()
@@ -1132,7 +1134,7 @@ async fn data_skipping_filter() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let sv = table_changes_action_iter(engine, &table_config, commits, logical_schema, predicate)
         .unwrap()
@@ -1185,7 +1187,7 @@ async fn data_skipping_filter_prunes_partition_values_but_keeps_removes() {
         nullable "id": INTEGER,
         nullable "part": STRING,
     };
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = MockTableConfigurationBuilder::new()
         .with_schema(logical_schema.clone())
         .with_partition_columns(["part"])
@@ -1260,7 +1262,7 @@ async fn data_skipping_filter_prunes_stats_but_keeps_removes() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let sv = table_changes_action_iter(engine, &table_config, commits, logical_schema, predicate)
         .unwrap()
@@ -1298,7 +1300,7 @@ async fn failing_protocol() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let res: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
@@ -1330,7 +1332,7 @@ async fn file_meta_timestamp() {
 
     let commit = commits.next().unwrap();
     let file_meta_ts = commit.location.last_modified;
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let mut table_config = get_default_table_config(&table_root_url);
     let scanner = LogReplayScanner::try_new(
         engine.as_ref(),
@@ -1384,7 +1386,7 @@ async fn print_table_configuration() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
 
     let _scan_batches: Result<Vec<_>> =
@@ -1449,7 +1451,7 @@ async fn print_table_info_post_phase1() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
 
     let _scan_batches: Result<Vec<_>> =
@@ -1493,7 +1495,7 @@ async fn print_table_info_post_phase1_has_cdc() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
 
     let _scan_batches: Result<Vec<_>> =
@@ -1549,7 +1551,7 @@ async fn print_table_info_post_phase1_has_dv() {
         .unwrap()
         .into_iter();
 
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let _scan_batches: Result<Vec<_>> =
         table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
@@ -1619,7 +1621,7 @@ async fn test_timestamp_with_ict_enabled() {
         .into_iter();
 
     let commit = commits.next().unwrap();
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let mut table_config = get_default_table_config(&table_root_url);
     let scanner = LogReplayScanner::try_new(
         engine.as_ref(),
@@ -1671,7 +1673,7 @@ async fn test_timestamp_with_ict_disabled() {
         .into_iter();
 
     let commit = commits.next().unwrap();
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let mut table_config = get_default_table_config(&table_root_url);
     let scanner = LogReplayScanner::try_new(
         engine.as_ref(),
@@ -1730,7 +1732,7 @@ async fn test_timestamp_with_commit_info_not_first() {
         .into_iter();
 
     let commit = commits.next().unwrap();
-    let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
+    let table_root_url = Url::from_directory_path(mock_table.table_root()).unwrap();
     let mut table_config = get_default_table_config(&table_root_url);
     let result = LogReplayScanner::try_new(
         engine.as_ref(),

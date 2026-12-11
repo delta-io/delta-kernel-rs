@@ -1,5 +1,6 @@
 use rstest::rstest;
-use test_utils::assert_result_error_with_message;
+use serde_json::{Map, Value, to_string};
+use test_utils::{add_commit, assert_result_error_with_message};
 
 use super::*;
 use crate::arrow::array::RecordBatch;
@@ -117,7 +118,7 @@ fn remove_line(path: &str, data_change: bool) -> String {
 }
 
 fn commit_info_line(operation: &str, metrics: &[(&str, &str)]) -> String {
-    let metrics: serde_json::Map<_, _> = metrics
+    let metrics: Map<_, _> = metrics
         .iter()
         .map(|(name, value)| (name.to_string(), (*value).into()))
         .collect();
@@ -132,7 +133,7 @@ fn metadata_line(
     partition_columns: &[&str],
     configuration: &[(&str, &str)],
 ) -> String {
-    let configuration: serde_json::Map<_, _> = configuration
+    let configuration: Map<_, _> = configuration
         .iter()
         .map(|(name, value)| (name.to_string(), (*value).into()))
         .collect();
@@ -140,7 +141,7 @@ fn metadata_line(
         "metaData": {
             "id": "00000000-0000-0000-0000-000000000000",
             "format": {"provider": "parquet", "options": {}},
-            "schemaString": serde_json::to_string(schema).unwrap(),
+            "schemaString": to_string(schema).unwrap(),
             "partitionColumns": partition_columns,
             "configuration": configuration,
             "createdTime": 1000,
@@ -350,7 +351,7 @@ async fn metrics_recorded_as_numbers_or_booleans_are_reported_as_their_json_text
 
 #[tokio::test]
 async fn null_metric_is_omitted_and_empty_metrics_are_reported_as_empty() {
-    let commit_info = |metrics: serde_json::Value| {
+    let commit_info = |metrics: Value| {
         let commit_info = serde_json::json!({
             "commitInfo": {"timestamp": 0, "operation": "WRITE", "operationMetrics": metrics}
         });
@@ -522,7 +523,7 @@ async fn range_applies_to_the_state_of_its_table_at_the_version_before_it() {
     // THEN: the state is rejected
     let other_root = "memory:///other/";
     let other_store = Arc::new(InMemory::new());
-    test_utils::add_commit(other_root, other_store.as_ref(), 0, create.clone())
+    add_commit(other_root, other_store.as_ref(), 0, create.clone())
         .await
         .unwrap();
     let other_engine = SyncEngine::new_with_store(other_store);

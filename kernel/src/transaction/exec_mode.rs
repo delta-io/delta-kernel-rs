@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 #[cfg(doc)]
@@ -14,7 +15,7 @@ use crate::plans::RelationRef;
 ///
 /// This trait is sealed; only kernel-provided execution modes can implement it.
 #[allow(private_bounds)] // Staged-data inspection is an internal implementation detail.
-pub trait ExecutionMode: sealed::Sealed + StagedDataChanges + Default + std::fmt::Debug {}
+pub trait ExecutionMode: sealed::Sealed + StagedDataChanges + Default + fmt::Debug {}
 
 /// Surfaces methods for inspecting staged operations without inspecting the actual row contents.
 /// This allows validations (that are independent of the physical format of data) to share code.
@@ -102,8 +103,8 @@ impl StagedDataChanges for Declarative {
     }
 }
 
-impl std::fmt::Debug for Imperative {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Imperative {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Imperative")
             .field("add_batches", &self.add_files_metadata.len())
             .field("remove_batches", &self.remove_files_metadata.len())

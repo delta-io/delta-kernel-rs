@@ -1,5 +1,7 @@
 //! Integration tests for domain metadata set/remove flows.
 
+use std::error;
+
 use delta_kernel::Snapshot;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::object_store::ObjectStoreExt as _;
@@ -7,17 +9,18 @@ use delta_kernel::object_store::path::Path;
 use delta_kernel::transaction::UpdateTableOperation;
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::Deserializer;
+use serde_json::{Deserializer, Value};
 use test_utils::{
     assert_result_error_with_message, begin_transaction, begin_transaction_with, create_table,
     engine_store_setup, load_and_begin_transaction, load_and_begin_transaction_with,
 };
+use tracing_subscriber::fmt::try_init;
 
 use crate::common::write_utils::get_simple_int_schema;
 
 #[tokio::test]
-async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt::try_init();
+async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn error::Error>> {
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -65,7 +68,7 @@ async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn std::error::Erro
         .bytes()
         .await?;
 
-    let actions: Vec<serde_json::Value> = Deserializer::from_slice(&commit_data)
+    let actions: Vec<Value> = Deserializer::from_slice(&commit_data)
         .into_iter()
         .try_collect()?;
 
@@ -99,8 +102,8 @@ async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[tokio::test]
-async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt::try_init();
+async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn error::Error>> {
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -144,9 +147,9 @@ async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Err
 }
 
 #[tokio::test]
-async fn test_set_domain_metadata_unsupported_writer_feature()
--> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt::try_init();
+async fn test_set_domain_metadata_unsupported_writer_feature() -> Result<(), Box<dyn error::Error>>
+{
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -180,8 +183,8 @@ async fn test_set_domain_metadata_unsupported_writer_feature()
 
 #[tokio::test]
 async fn test_remove_domain_metadata_unsupported_writer_feature()
--> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt::try_init();
+-> Result<(), Box<dyn error::Error>> {
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -219,9 +222,8 @@ async fn test_remove_domain_metadata_unsupported_writer_feature()
 }
 
 #[tokio::test]
-async fn test_remove_domain_metadata_non_existent_domain() -> Result<(), Box<dyn std::error::Error>>
-{
-    let _ = tracing_subscriber::fmt::try_init();
+async fn test_remove_domain_metadata_non_existent_domain() -> Result<(), Box<dyn error::Error>> {
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -254,7 +256,7 @@ async fn test_remove_domain_metadata_non_existent_domain() -> Result<(), Box<dyn
         .await?
         .bytes()
         .await?;
-    let actions: Vec<serde_json::Value> = Deserializer::from_slice(&commit_data)
+    let actions: Vec<Value> = Deserializer::from_slice(&commit_data)
         .into_iter()
         .try_collect()?;
 
@@ -274,8 +276,8 @@ async fn test_remove_domain_metadata_non_existent_domain() -> Result<(), Box<dyn
 }
 
 #[tokio::test]
-async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt::try_init();
+async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn error::Error>> {
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -355,7 +357,7 @@ async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::
 async fn test_builder_domain_metadata_with_late_operation(
     #[values(false, true)] remove: bool,
     #[values("app.config", "app.other")] late_domain: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let (store, engine, table_location) =
         engine_store_setup("test_builder_domain_metadata_with_late_operation", None);
     let table_url = create_table(
@@ -430,8 +432,8 @@ async fn test_builder_domain_metadata_with_late_operation(
 }
 
 #[tokio::test]
-async fn test_domain_metadata_set_then_remove() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt::try_init();
+async fn test_domain_metadata_set_then_remove() -> Result<(), Box<dyn error::Error>> {
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -477,7 +479,7 @@ async fn test_domain_metadata_set_then_remove() -> Result<(), Box<dyn std::error
         .await?
         .bytes()
         .await?;
-    let actions: Vec<serde_json::Value> = Deserializer::from_slice(&commit_data)
+    let actions: Vec<Value> = Deserializer::from_slice(&commit_data)
         .into_iter()
         .try_collect()?;
 

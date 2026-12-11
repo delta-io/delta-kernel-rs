@@ -80,10 +80,12 @@ impl StorageHandler for PlanBasedStorageHandler {
 mod tests {
     // TODO(#2618): Refactor and share a test suite with sync engine tests.
 
+    use std::fs;
     use std::fs::File;
     use std::io::Write as _;
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use itertools::Itertools as _;
     use tempfile::tempdir;
     use url::Url;
@@ -149,7 +151,7 @@ mod tests {
         let storage = make_handler();
 
         storage
-            .put(&url, bytes::Bytes::from_static(b"hello"), false)
+            .put(&url, Bytes::from_static(b"hello"), false)
             .unwrap();
 
         let files = vec![(url.clone(), None)];
@@ -167,16 +169,16 @@ mod tests {
         let storage = make_handler();
 
         storage
-            .put(&url, bytes::Bytes::from_static(b"first"), false)
+            .put(&url, Bytes::from_static(b"first"), false)
             .unwrap();
         let err = storage
-            .put(&url, bytes::Bytes::from_static(b"second"), false)
+            .put(&url, Bytes::from_static(b"second"), false)
             .unwrap_err();
         assert!(matches!(err, KernelError::FileAlreadyExists(_)));
 
         // With `overwrite = true`, the second write succeeds.
         storage
-            .put(&url, bytes::Bytes::from_static(b"second"), true)
+            .put(&url, Bytes::from_static(b"second"), true)
             .unwrap();
     }
 
@@ -184,7 +186,7 @@ mod tests {
     fn test_head() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("file.json");
-        std::fs::write(&path, b"hello").unwrap();
+        fs::write(&path, b"hello").unwrap();
         let url = Url::from_file_path(&path).unwrap();
 
         let meta = make_handler().head(&url).unwrap();

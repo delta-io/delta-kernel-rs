@@ -862,6 +862,8 @@ fn visit_predicate_internal(predicate: &Predicate, visitor: &mut EngineExpressio
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, col, lit};
     use delta_kernel::schema::{
         DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType,
@@ -958,7 +960,7 @@ mod tests {
         parts_len: usize,
     ) {
         let builder = unsafe { &mut *(data as *mut TestExpressionBuilder) };
-        let parts = unsafe { std::slice::from_raw_parts(parts, parts_len) }
+        let parts = unsafe { slice::from_raw_parts(parts, parts_len) }
             .iter()
             .map(|part| unsafe { String::try_from_slice(part).unwrap() })
             .collect();

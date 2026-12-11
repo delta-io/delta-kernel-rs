@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::iter;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -543,7 +544,7 @@ fn evaluate_array_expression<'a>(
              LargeListArray would be required"
         ))
     })?;
-    let offsets = OffsetBuffer::<i32>::from_lengths(std::iter::repeat_n(n, num_rows));
+    let offsets = OffsetBuffer::<i32>::from_lengths(iter::repeat_n(n, num_rows));
     let field = Arc::new(ArrowField::new(
         LIST_ARRAY_ROOT,
         element_type,
@@ -595,7 +596,7 @@ fn evaluate_map_expression(
     if map.entries.is_empty() {
         return Scalar::Map(MapData::try_new(
             map_type.clone(),
-            std::iter::empty::<(Scalar, Scalar)>(),
+            iter::empty::<(Scalar, Scalar)>(),
         )?)
         .to_array(batch.num_rows());
     }
@@ -687,7 +688,7 @@ fn evaluate_case_when(
         // Literal-only IN predicates return one value for the whole batch. A singleton reaching
         // this point is TRUE, so broadcast it to all remaining rows.
         let selected = if condition.len() == 1 {
-            BooleanArray::from_iter(std::iter::repeat_n(Some(true), remaining_rows.len()))
+            BooleanArray::from_iter(iter::repeat_n(Some(true), remaining_rows.len()))
         } else {
             BooleanArray::from_iter(condition.iter().map(|value| Some(value == Some(true))))
         };
@@ -848,7 +849,7 @@ fn map_has_key(map: &ArrayRef, key: &ArrayRef) -> KernelResult<BooleanArray> {
     let first_entry = offsets[0] as usize;
     let entries_in_row = |row: usize| (offsets[row + 1] - offsets[row]) as usize;
     let row_of_each_entry: UInt32Array = (0..map.len())
-        .flat_map(|row| std::iter::repeat_n(row as u32, entries_in_row(row)))
+        .flat_map(|row| iter::repeat_n(row as u32, entries_in_row(row)))
         .collect();
     // View layouts share their bytes, so `take` repeats each key without copying it per entry.
     let entry_keys =
@@ -1587,6 +1588,7 @@ fn validate_array_type(array: ArrayRef, expected: Option<&DataType>) -> KernelRe
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::{fmt, slice};
 
     use rstest::rstest;
 
@@ -1610,11 +1612,11 @@ mod tests {
         Predicate as Pred, StructData, col, column_expr_ref, column_pred, expr, lit, null_lit,
     };
     use crate::mumbling::tests::encode_positions;
+    use crate::schema;
     use crate::schema::{
         ArrayType, DataType, MapType, SchemaRef, StructField, StructType, schema, schema_ref,
     };
     use crate::unit_test_utils::assert_result_error_with_message;
-    use crate::{arrow, schema};
 
     fn create_test_batch() -> RecordBatch {
         let schema = ArrowSchema::new(vec![
@@ -2139,7 +2141,7 @@ mod tests {
     #[test]
     fn test_coalesce_arrays_single_array() {
         let arr: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]));
-        let result = coalesce_arrays(std::slice::from_ref(&arr), None).unwrap();
+        let result = coalesce_arrays(slice::from_ref(&arr), None).unwrap();
 
         // Should return the same array
         assert_eq!(result.as_ref(), arr.as_ref());
@@ -3710,7 +3712,7 @@ mod tests {
         create_map_batch(keys, vec![0, 2, 2], None)
     }
 
-    fn assert_invalid_expression<T: std::fmt::Debug>(result: &KernelResult<T>) {
+    fn assert_invalid_expression<T: fmt::Debug>(result: &KernelResult<T>) {
         let is_invalid_expression =
             matches!(result, Err(KernelError::InvalidExpressionEvaluation(_)));
         assert!(is_invalid_expression, "{result:?}");
@@ -4450,7 +4452,7 @@ mod tests {
         let blobs = structs
             .column(1)
             .as_any()
-            .downcast_ref::<arrow::array::BinaryArray>()
+            .downcast_ref::<BinaryArray>()
             .unwrap();
         assert!(!blobs.is_null(0));
         assert_eq!(blobs.value(0), b"");
@@ -4458,7 +4460,7 @@ mod tests {
         let counts = structs
             .column(2)
             .as_any()
-            .downcast_ref::<arrow::array::Int32Array>()
+            .downcast_ref::<Int32Array>()
             .unwrap();
         assert!(counts.is_null(0));
     }

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::{error, fs, iter, path, result};
 
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::actions::{NUM_RECORDS, TIGHT_BOUNDS};
@@ -33,13 +34,14 @@ use delta_kernel::schema::{DataType, MapType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use delta_kernel::{
-    Engine, Expression as Expr, KernelError, KernelResult, Predicate as Pred, Snapshot,
+    Engine, Error, Expression as Expr, KernelError, KernelResult, Predicate as Pred,
+    Result as DeltaResult, Snapshot,
 };
 use itertools::Itertools;
 use rstest::rstest;
 use rstest_reuse::{apply, template};
-use serde_json::Deserializer;
-use tempfile::tempdir;
+use serde_json::{Deserializer, Value, from_str};
+use tempfile::{TempDir, tempdir};
 use test_utils::{
     AddActionRowTracking, assert_result_error_with_message, begin_transaction,
     begin_transaction_with, copy_directory, create_add_files_metadata, create_default_engine,
@@ -48,6 +50,7 @@ use test_utils::{
     load_and_begin_transaction_with, read_actions_from_commit, replace_array_row, replace_column,
     setup_test_table_p37, setup_test_tables, test_table_setup,
 };
+use tracing_subscriber::fmt::try_init;
 use url::Url;
 
 use crate::common::write_utils::{
@@ -95,7 +98,7 @@ async fn append_only_enforces_data_change_for_file_actions(
     #[case] data_change: bool,
     #[case] selection_vector: &[bool],
     #[case] expected_error: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let schema = schema_ref! { nullable "number": INTEGER };
@@ -148,7 +151,7 @@ async fn append_only_enforces_data_change_for_file_actions(
             };
             Ok(FilteredEngineData::try_new(data, selection_vector)?)
         })
-        .collect::<delta_kernel::Result<Vec<_>>>()?;
+        .collect::<DeltaResult<Vec<_>>>()?;
     let mut txn = begin_transaction_with(
         snapshot,
         engine.as_ref(),
@@ -232,14 +235,14 @@ async fn append_only_enforces_data_change_for_file_actions(
 fn selected_scan_file_batch(
     snapshot: Arc<Snapshot>,
     engine: &dyn Engine,
-) -> delta_kernel::Result<FilteredEngineData> {
+) -> DeltaResult<FilteredEngineData> {
     for scan_files in get_scan_files(snapshot, engine)? {
         let data = scan_files.apply_selection_vector()?;
         if !data.is_empty() {
             return Ok(FilteredEngineData::with_all_rows_selected(data));
         }
     }
-    Err(delta_kernel::Error::Kernel(KernelError::generic(
+    Err(Error::Kernel(KernelError::generic(
         "expected at least one scan file",
     )))
 }
@@ -390,7 +393,7 @@ fn selected_scan_file_batch(
 #[tokio::test]
 async fn commit_validates_file_action_uniqueness(
     #[case] case: FileActionUniquenessCase,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+) -> result::Result<(), Box<dyn error::Error>> {
     // === Initialize table with files ===
     let schema = schema_ref! { nullable "id": INTEGER };
     let (_store, engine, table_url, _) = create_dv_table_with_files(
@@ -478,7 +481,7 @@ async fn commit_validates_file_action_uniqueness(
         .collect();
     txn.update_deletion_vectors(
         descriptors,
-        std::iter::once(Ok(FilteredEngineData::try_new(
+        iter::once(Ok(FilteredEngineData::try_new(
             Box::new(ArrowEngineData::new(scan_file)),
             case.dv_updates.selection_vector.to_vec(),
         )?)),
@@ -555,7 +558,7 @@ const fn file_action(
 fn apply_path_dv(
     base_row: &RecordBatch,
     file_actions: &[FileActionInput],
-) -> std::result::Result<RecordBatch, ArrowError> {
+) -> result::Result<RecordBatch, ArrowError> {
     let batch = concat_batches(
         &base_row.schema(),
         &vec![base_row.clone(); file_actions.len()],
@@ -688,7 +691,7 @@ async fn commit_validates_staged_remove_fields(
     #[case] modification: StagedRemoveFileModification,
     #[case] selection_vector: &[bool],
     #[case] expected_error: Option<&str>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     // === Create table ===
     let schema = get_simple_int_schema();
     let (table_url, engine, _store, _table_name) =
@@ -777,7 +780,7 @@ async fn commit_validates_staged_remove_fields(
 }
 
 #[tokio::test]
-async fn test_remove_files_adds_expected_entries() -> delta_kernel::Result<()> {
+async fn test_remove_files_adds_expected_entries() -> DeltaResult<()> {
     // This test verifies that Remove actions generated from scan metadata contain all expected
     // fields from the Remove struct (defined in kernel/src/actions/mod.rs).
     //
@@ -787,7 +790,7 @@ async fn test_remove_files_adds_expected_entries() -> delta_kernel::Result<()> {
     // Not populated in the dataset are (covered by row_tracking tests):
     // baseRowId (optional i64)
     // defaultRowCommitVersion (optional i64)
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     let (_tmp_dir, tmp_table_path, engine, snapshot) = setup_table_with_dv_small()?;
 
@@ -812,10 +815,10 @@ async fn test_remove_files_adds_expected_entries() -> delta_kernel::Result<()> {
 
             // Read the commit log directly to verify remove actions
             let commit_path = tmp_table_path.join(format!("_delta_log/{commit_version:020}.json"));
-            let commit_content = std::fs::read_to_string(commit_path).map_err(KernelError::from)?;
+            let commit_content = fs::read_to_string(commit_path).map_err(KernelError::from)?;
 
             let parsed_commits: Vec<_> = Deserializer::from_str(&commit_content)
-                .into_iter::<serde_json::Value>()
+                .into_iter::<Value>()
                 .try_collect()
                 .map_err(KernelError::from)?;
 
@@ -885,8 +888,7 @@ async fn test_remove_files_adds_expected_entries() -> delta_kernel::Result<()> {
 
             // stats (optional)
             let stats = remove["stats"].as_str().expect("Missing stats");
-            let stats_json: serde_json::Value =
-                serde_json::from_str(stats).map_err(KernelError::from)?;
+            let stats_json: Value = from_str(stats).map_err(KernelError::from)?;
             assert_eq!(stats_json[NUM_RECORDS], 10);
 
             // tags (optional)
@@ -943,7 +945,7 @@ async fn test_remove_files_adds_expected_entries() -> delta_kernel::Result<()> {
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[tokio::test]
 async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_extended_metadata()
--> delta_kernel::Result<()> {
+-> DeltaResult<()> {
     // v1: create a `number: INTEGER` adaptiveMetadata table and append a data file.
     let (_tmp_dir, table_url, engine, snapshot) =
         create_number_table(vec!["adaptiveMetadata-preview"], vec![], "id", true).await?;
@@ -1004,7 +1006,7 @@ async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_e
 async fn test_remove_scanned_file_sets_extended_metadata(
     #[case] missing_fields: &[ExtendedMetadataField],
     #[case] expected_extended_file_metadata: bool,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let (_temp_dir, table_url, engine, snapshot) =
         create_number_table(vec![], vec![], "none", true).await?;
 
@@ -1061,7 +1063,7 @@ async fn test_remove_scanned_file_sets_extended_metadata(
 #[tokio::test]
 async fn test_update_deletion_vectors_adds_expected_entries(
     #[values(false, true)] data_change: bool,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     // This test verifies that deletion vector updates write proper Remove and Add actions
     // to the transaction log.
     //
@@ -1086,7 +1088,7 @@ async fn test_update_deletion_vectors_adds_expected_entries(
     // - All file metadata is preserved (size, stats, tags, partitionValues)
     // - dataChange comes from the transaction, not from the scanned add's stored value
     // - deletionTimestamp matches commit timestamp
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     let (_tmp_dir, tmp_table_path, engine, snapshot) = setup_table_with_dv_small()?;
 
@@ -1135,9 +1137,9 @@ async fn test_update_deletion_vectors_adds_expected_entries(
             // Read the original version 1 log to get original file metadata
             let original_log_path = tmp_table_path.join("_delta_log/00000000000000000001.json");
             let original_log_content =
-                std::fs::read_to_string(original_log_path).map_err(KernelError::from)?;
+                fs::read_to_string(original_log_path).map_err(KernelError::from)?;
             let original_commits: Vec<_> = Deserializer::from_str(&original_log_content)
-                .into_iter::<serde_json::Value>()
+                .into_iter::<Value>()
                 .try_collect()
                 .map_err(KernelError::from)?;
 
@@ -1167,10 +1169,10 @@ async fn test_update_deletion_vectors_adds_expected_entries(
 
             // Read the commit log directly
             let commit_path = tmp_table_path.join(format!("_delta_log/{commit_version:020}.json"));
-            let commit_content = std::fs::read_to_string(commit_path).map_err(KernelError::from)?;
+            let commit_content = fs::read_to_string(commit_path).map_err(KernelError::from)?;
 
             let parsed_commits: Vec<_> = Deserializer::from_str(&commit_content)
-                .into_iter::<serde_json::Value>()
+                .into_iter::<Value>()
                 .try_collect()
                 .map_err(KernelError::from)?;
 
@@ -1452,7 +1454,7 @@ async fn test_update_deletion_vectors_rejects_corrupted_scan_files(
     #[case] modification: ScanFileModification,
     #[case] expected_error: &str,
     #[values(0, 1, 2)] invalid_batch_index: usize,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     const BATCH_COUNT: usize = 3;
 
     let schema = schema_ref! {
@@ -1624,10 +1626,10 @@ fn string_map_array(values: &[(&str, Option<&str>)]) -> ArrayRef {
 #[tokio::test]
 async fn test_update_deletion_vectors_multiple_files(
     #[case] partition_values: &[(&str, Option<&str>)],
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     // This test verifies that update_deletion_vectors can update multiple files
     // in a single call, creating proper Remove and Add actions for each file.
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     let schema = schema_ref! {
         nullable "id": INTEGER,
@@ -1673,7 +1675,7 @@ async fn test_update_deletion_vectors_multiple_files(
                 .map_err(KernelError::from)?;
 
             let parsed_commits: Vec<_> = Deserializer::from_slice(&commit_content)
-                .into_iter::<serde_json::Value>()
+                .into_iter::<Value>()
                 .try_collect()
                 .map_err(KernelError::from)?;
 
@@ -1764,7 +1766,7 @@ async fn test_update_deletion_vectors_respects_selection_vector(
     #[case] selection_vector: &[bool],
     #[case] target_indexes: &[usize],
     #[case] expect_mismatch: bool,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "value": STRING,
@@ -1836,7 +1838,7 @@ async fn test_update_deletion_vectors_respects_selection_vector(
         selection_vector.to_vec(),
     )?;
 
-    let update_result = txn.update_deletion_vectors(dv_map, std::iter::once(Ok(scan_files)));
+    let update_result = txn.update_deletion_vectors(dv_map, iter::once(Ok(scan_files)));
     if expect_mismatch {
         assert_result_error_with_message(
             update_result,
@@ -1859,12 +1861,12 @@ async fn test_update_deletion_vectors_respects_selection_vector(
         .bytes()
         .await
         .map_err(KernelError::from)?;
-    let actions: Vec<serde_json::Value> = Deserializer::from_slice(&commit_content)
+    let actions: Vec<Value> = Deserializer::from_slice(&commit_content)
         .into_iter()
         .try_collect()
         .map_err(KernelError::from)?;
-    let adds: Vec<&serde_json::Value> = actions.iter().filter_map(|a| a.get("add")).collect();
-    let removes: Vec<&serde_json::Value> = actions.iter().filter_map(|a| a.get("remove")).collect();
+    let adds: Vec<&Value> = actions.iter().filter_map(|a| a.get("add")).collect();
+    let removes: Vec<&Value> = actions.iter().filter_map(|a| a.get("remove")).collect();
 
     let expected_count = if expect_mismatch {
         0
@@ -1896,7 +1898,7 @@ async fn test_update_deletion_vectors_respects_selection_vector(
         "removed paths must be exactly the targeted files"
     );
 
-    let dv_id = |action: &serde_json::Value| {
+    let dv_id = |action: &Value| {
         let dv = &action["deletionVector"];
         format!(
             "{}{}@{}",
@@ -1920,8 +1922,7 @@ async fn test_update_deletion_vectors_respects_selection_vector(
             add["deletionVector"].is_object(),
             "new add must carry a deletion vector"
         );
-        let stats: serde_json::Value =
-            serde_json::from_str(add["stats"].as_str().unwrap()).map_err(KernelError::from)?;
+        let stats: Value = from_str(add["stats"].as_str().unwrap()).map_err(KernelError::from)?;
         assert_eq!(
             stats[TIGHT_BOUNDS].as_bool(),
             Some(false),
@@ -1938,11 +1939,11 @@ async fn test_update_deletion_vectors_respects_selection_vector(
 }
 
 #[tokio::test]
-async fn test_remove_files_verify_files_excluded_from_scan() -> delta_kernel::Result<()> {
+async fn test_remove_files_verify_files_excluded_from_scan() -> DeltaResult<()> {
     // Adds and then removes files and then verifies they don't appear in the scan.
 
     // setup tracing
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     // create a simple table: one int column named 'number'
     let schema = get_simple_int_schema();
@@ -2066,12 +2067,12 @@ fn with_missing_extended_metadata_fields(
 }
 
 #[tokio::test]
-async fn test_remove_files_with_modified_selection_vector() -> delta_kernel::Result<()> {
+async fn test_remove_files_with_modified_selection_vector() -> DeltaResult<()> {
     // This test verifies that we can selectively remove files by:
     // 1. Calling remove_files multiple times with different subsets
     // 2. Modifying the selection vector to choose which files to remove
 
-    let _ = tracing_subscriber::fmt::try_init();
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -2232,8 +2233,8 @@ async fn test_remove_files_with_modified_selection_vector() -> delta_kernel::Res
 async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
     #[case] use_struct_stats_checkpoint: bool,
     #[case] use_predicate: bool,
-) -> delta_kernel::Result<()> {
-    let _ = tracing_subscriber::fmt::try_init();
+) -> DeltaResult<()> {
+    let _ = try_init();
 
     let schema = get_simple_int_schema();
 
@@ -2324,8 +2325,7 @@ async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
             let stats_str = remove["stats"]
                 .as_str()
                 .expect("stats field should be a non-null JSON string");
-            let stats: serde_json::Value =
-                serde_json::from_str(stats_str).map_err(KernelError::from)?;
+            let stats: Value = from_str(stats_str).map_err(KernelError::from)?;
             assert!(
                 stats[NUM_RECORDS].as_i64().unwrap_or(0) > 0,
                 "stats.numRecords should be populated, got: {stats}"
@@ -2379,8 +2379,8 @@ async fn test_remove_files_partitioned_with_parsed_columns(
     #[case] predicate: Option<Pred>,
     #[case] expected_partitions: &[&str],
     #[case] expect_stats: bool,
-) -> delta_kernel::Result<()> {
-    let _ = tracing_subscriber::fmt::try_init();
+) -> DeltaResult<()> {
+    let _ = try_init();
 
     let partition_col = "country";
     let table_schema = schema_ref! {
@@ -2414,7 +2414,7 @@ async fn test_remove_files_partitioned_with_parsed_columns(
             |builder| builder,
         )?;
         let write_state = txn.write_state()?;
-        let append_data = [[1, 2, 3], [10, 20, 30]].map(|data| -> delta_kernel::KernelResult<_> {
+        let append_data = [[1, 2, 3], [10, 20, 30]].map(|data| -> KernelResult<_> {
             let data = RecordBatch::try_new(
                 Arc::new(data_schema.as_ref().try_into_arrow()?),
                 vec![Arc::new(Int32Array::from(data.to_vec()))],
@@ -2489,8 +2489,7 @@ async fn test_remove_files_partitioned_with_parsed_columns(
                 let stats_str = remove["stats"]
                     .as_str()
                     .expect("stats field should be a non-null JSON string");
-                let stats: serde_json::Value =
-                    serde_json::from_str(stats_str).map_err(KernelError::from)?;
+                let stats: Value = from_str(stats_str).map_err(KernelError::from)?;
                 assert!(
                     stats[NUM_RECORDS].as_i64().unwrap_or(0) > 0,
                     "stats.numRecords should be populated, got: {stats}"
@@ -2529,25 +2528,18 @@ fn modify_staged_remove_file(
 }
 
 /// `(temp_dir, table_path, engine, snapshot)` returned by [`setup_table_with_dv_small`].
-type DvSmallTableSetup = (
-    tempfile::TempDir,
-    std::path::PathBuf,
-    Arc<dyn Engine>,
-    Arc<Snapshot>,
-);
+type DvSmallTableSetup = (TempDir, path::PathBuf, Arc<dyn Engine>, Arc<Snapshot>);
 
 /// Copies the `table-with-dv-small` fixture into a fresh tempdir, builds a default engine, and
 /// loads a snapshot at version 1.
 ///
 /// Returns `(temp_dir, table_path, engine, snapshot)`. Keep `temp_dir` alive for the test;
 /// `table_path` lets callers read commit JSON directly off disk.
-fn setup_table_with_dv_small() -> delta_kernel::Result<DvSmallTableSetup> {
-    let temp_dir = tempfile::tempdir().map_err(KernelError::from)?;
+fn setup_table_with_dv_small() -> DeltaResult<DvSmallTableSetup> {
+    let temp_dir = tempdir().map_err(KernelError::from)?;
     let table_path = temp_dir.path().join("table-with-dv-small");
-    let source_path = std::fs::canonicalize(std::path::PathBuf::from(
-        "./tests/data/table-with-dv-small/",
-    ))
-    .map_err(KernelError::from)?;
+    let source_path = fs::canonicalize(path::PathBuf::from("./tests/data/table-with-dv-small/"))
+        .map_err(KernelError::from)?;
     copy_directory(&source_path, &table_path)?;
 
     let table_url = Url::from_directory_path(&table_path).expect("table path must be a valid URL");
@@ -2564,7 +2556,7 @@ fn setup_table_with_dv_small() -> delta_kernel::Result<DvSmallTableSetup> {
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[tokio::test]
 async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+-> result::Result<(), Box<dyn error::Error>> {
     // v1: create an adaptiveMetadata table with one data file.
     let (_tmp_dir, table_url, engine, snapshot) =
         create_number_table(vec!["adaptiveMetadata-preview"], vec![], "id", true).await?;
@@ -2617,18 +2609,17 @@ async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types()
         .commit_version();
     let commit_path = table_url
         .join(&format!("_delta_log/{version:020}.json"))
-        .map_err(delta_kernel::KernelError::from)?
+        .map_err(KernelError::from)?
         .to_file_path()
         .expect("local table");
-    let commit = std::fs::read_to_string(&commit_path)?;
+    let commit = fs::read_to_string(&commit_path)?;
     let u_json = r#""storageType":"u","pathOrInlineDv":"ab^-aqEH.-t@S}K{vb[*k^""#;
     let r_json = r#""storageType":"r","pathOrInlineDv":"ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin""#;
     assert!(
         commit.contains(u_json),
         "unexpected remove encoding: {commit}"
     );
-    std::fs::write(&commit_path, commit.replace(u_json, r_json))
-        .map_err(delta_kernel::KernelError::from)?;
+    fs::write(&commit_path, commit.replace(u_json, r_json)).map_err(KernelError::from)?;
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let live_files: usize = get_scan_files(snapshot.clone(), engine.as_ref())?
@@ -2657,8 +2648,8 @@ async fn create_number_table(
     writer_features: Vec<&str>,
     column_mapping_mode: &str,
     use_37_protocol: bool,
-) -> delta_kernel::Result<(tempfile::TempDir, Url, Arc<dyn Engine>, Arc<Snapshot>)> {
-    let temp_dir = tempfile::tempdir().map_err(KernelError::from)?;
+) -> DeltaResult<(TempDir, Url, Arc<dyn Engine>, Arc<Snapshot>)> {
+    let temp_dir = tempdir().map_err(KernelError::from)?;
     let temp_dir_url =
         Url::from_directory_path(temp_dir.path()).expect("tempdir path must be a valid URL");
     let (store, engine, table_location) = engine_store_setup("number_table", Some(&temp_dir_url));
@@ -2754,7 +2745,7 @@ async fn commit_validates_remove_row_tracking_metadata(
     value: Option<i64>,
     field: &'static str,
     cm_mode: &str,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+) -> result::Result<(), Box<dyn error::Error>> {
     let RowTrackingMetadataCase {
         row_tracking_state,
         selection_vector,
@@ -2807,7 +2798,7 @@ async fn commit_validates_dv_row_tracking_metadata(
     value: Option<i64>,
     field: &'static str,
     cm_mode: &str,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+) -> result::Result<(), Box<dyn error::Error>> {
     let RowTrackingMetadataCase {
         row_tracking_state,
         selection_vector,
@@ -2840,7 +2831,7 @@ async fn commit_validates_dv_row_tracking_metadata(
     txn.ack_row_tracking_preservation();
     txn.update_deletion_vectors(
         sequential_dv_descriptors(&selected_paths),
-        std::iter::once(Ok(corrupted)),
+        iter::once(Ok(corrupted)),
     )?;
     let result = txn.commit(engine.as_ref());
 
@@ -2872,12 +2863,12 @@ enum RowTrackingState {
     Unsupported,
 }
 
-type RowTrackingTableSetup = (tempfile::TempDir, Arc<dyn Engine>, Arc<Snapshot>);
+type RowTrackingTableSetup = (TempDir, Arc<dyn Engine>, Arc<Snapshot>);
 
 fn create_row_tracking_table(
     row_tracking_state: RowTrackingState,
     cm_mode: &str,
-) -> std::result::Result<RowTrackingTableSetup, Box<dyn std::error::Error>> {
+) -> result::Result<RowTrackingTableSetup, Box<dyn error::Error>> {
     let (temp_dir, table_path, engine) = test_table_setup()?;
     let mut properties = vec![
         ("delta.enableDeletionVectors", "true"),
@@ -2930,7 +2921,7 @@ fn batch_with_invalid_row_tracking_meta(
     snapshot: Arc<Snapshot>,
     engine: &dyn Engine,
     modification: ScanFileModification,
-) -> delta_kernel::Result<(RecordBatch, RecordBatch)> {
+) -> DeltaResult<(RecordBatch, RecordBatch)> {
     let scan_file = selected_scan_file_batch(snapshot, engine)?;
     assert_eq!(scan_file.data().len(), 3);
     let original = into_record_batch(scan_file.apply_selection_vector()?);
@@ -2989,7 +2980,7 @@ fn assert_row_tracking_files(
     snapshot: Arc<Snapshot>,
     engine: &dyn Engine,
     expected: &HashMap<String, AddActionRowTracking>,
-) -> delta_kernel::Result<()> {
+) -> DeltaResult<()> {
     let mut actual = HashMap::new();
     for scan_files in get_scan_files(snapshot, engine)? {
         let batch = into_record_batch(scan_files.apply_selection_vector()?);

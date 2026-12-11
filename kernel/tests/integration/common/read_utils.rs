@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::sync::Arc;
+use std::{error, path, result};
 
 use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::compute::concat_batches;
@@ -31,7 +32,7 @@ pub fn read_row_tracking_scan(
     read_scan(&scan, engine)
 }
 
-pub fn read_parquet_file(path: &std::path::Path) -> RecordBatch {
+pub fn read_parquet_file(path: &path::Path) -> RecordBatch {
     let file = File::open(path).expect("failed to open parquet file");
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)
         .expect("failed to create parquet reader")
@@ -48,7 +49,7 @@ pub fn collect_scan_paths(
     scan: &Scan,
     engine: Arc<dyn Engine>,
     use_parallel: bool,
-) -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
+) -> result::Result<Vec<String>, Box<dyn error::Error>> {
     fn push_path(paths: &mut Vec<String>, scan_file: ScanFile) {
         paths.push(scan_file.path);
     }

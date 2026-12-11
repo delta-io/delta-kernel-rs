@@ -23,6 +23,7 @@ use delta_kernel::commit_range::{CommitRange, CommitSummary, SchemaChange, Table
 use delta_kernel::schema::DataType;
 use delta_kernel::{Engine, KernelError, KernelResult, Result};
 use delta_kernel_ffi_macros::handle_descriptor;
+use serde_json::to_string;
 
 use super::SharedCommitRange;
 use crate::delta_types::{FfiColumnName, FfiStringArray, FfiStringMap, FfiStringMapEntry};
@@ -346,7 +347,7 @@ struct SchemaChangeBacking<'a> {
 impl<'a> SchemaChangeBacking<'a> {
     fn try_new(source: &'a SchemaChange) -> KernelResult<Self> {
         let type_json = |data_type: &DataType| {
-            serde_json::to_string(data_type).map_err(|error| {
+            to_string(data_type).map_err(|error| {
                 KernelError::generic(format!("Cannot serialize a data type: {error}"))
             })
         };
@@ -408,6 +409,8 @@ impl<'a> SchemaChangeBacking<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
+
     use delta_kernel::Snapshot;
     use delta_kernel::commit_range::CommitOrdering;
     use delta_kernel::engine::sync::SyncEngine;
@@ -510,7 +513,7 @@ mod tests {
         Visits,
     ) {
         let mut visits = Visits::default();
-        let context = Some(std::ptr::NonNull::from(&mut visits).cast());
+        let context = Some(ptr::NonNull::from(&mut visits).cast());
         let result = unsafe {
             match state {
                 Some(state) => {

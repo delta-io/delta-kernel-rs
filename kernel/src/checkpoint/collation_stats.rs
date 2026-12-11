@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
-use serde_json::Value;
+use serde_json::{Value, from_str};
 
 use crate::action_reconciliation::log_replay::ActionReconciliationBatch;
 use crate::actions::{COLLATION_STATS, NUM_RECORDS, TIGHT_BOUNDS};
@@ -184,7 +184,7 @@ impl FilteredRowVisitor for CollationStatsVisitor {
                 break;
             };
             // Malformed optional JSON stats cannot supply collation identifiers.
-            let Ok(stats) = serde_json::from_str::<Value>(json) else {
+            let Ok(stats) = from_str::<Value>(json) else {
                 break;
             };
             if let Some(Value::Object(identifiers)) = stats.get(COLLATION_STATS) {
@@ -214,10 +214,11 @@ impl<'a> SchemaTransform<'a> for StringBoundsTransform {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::iter;
 
     use itertools::Itertools;
     use rstest::rstest;
-    use serde_json::json;
+    use serde_json::{Deserializer, from_str, json};
     use test_utils::add_commit;
     use url::Url;
 
@@ -329,9 +330,8 @@ mod tests {
             add_actions_count: 1,
             remove_actions_count: 0,
         };
-        let mut batches = std::iter::once(Ok(batch)).chain(std::iter::once_with(|| {
-            panic!("read past the first Add batch")
-        }));
+        let mut batches = iter::once(Ok(batch))
+            .chain(iter::once_with(|| panic!("read past the first Add batch")));
         let binary_stats = schema_ref! { nullable "numRecords": LONG };
         let (stats, buffered) =
             checkpoint_stats_schema(&snapshot, binary_stats.clone(), &mut batches)?;
@@ -382,8 +382,8 @@ mod tests {
             let add = &adds[path];
             assert_sampled_bounds(&add["stats_parsed"], &bounds);
             if write_json {
-                let json: Value = serde_json::from_str(add["stats"].as_str().unwrap())
-                    .map_err(KernelError::from)?;
+                let json: Value =
+                    from_str(add["stats"].as_str().unwrap()).map_err(KernelError::from)?;
                 assert_eq!(json[COLLATION_STATS], bounds);
             } else {
                 assert!(add.get("stats").is_none());
@@ -425,8 +425,8 @@ mod tests {
                     .map(|batch| Ok(batch.scan_files)),
             )?);
             for (path, bounds) in samples() {
-                let stats = serde_json::from_str(rows[path]["stats"].as_str().unwrap())
-                    .map_err(KernelError::from)?;
+                let stats =
+                    from_str(rows[path]["stats"].as_str().unwrap()).map_err(KernelError::from)?;
                 assert_sampled_bounds(&stats, &bounds);
             }
         }
@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let stats_json = rows[0]["stats"].as_str().unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
+            from_str::<Value>(stats_json).map_err(KernelError::from)?,
             expected
         );
         if has_json {
@@ -712,7 +712,7 @@ mod tests {
             assert_eq!(actual.len(), 1);
             let stats_json = actual[0]["add"]["stats"].as_str().unwrap();
             assert_eq!(
-                &serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
+                &from_str::<Value>(stats_json).map_err(KernelError::from)?,
                 if has_json { &expected } else { &source_stats }
             );
             if has_json {
@@ -862,7 +862,7 @@ mod tests {
         let data = parse_actions(engine, schema, actions)?;
         engine.parquet_handler().write_parquet_file(
             Url::parse("memory:///_delta_log/00000000000000000000.checkpoint.parquet")?,
-            Box::new(std::iter::once(Ok(data))),
+            Box::new(iter::once(Ok(data))),
         )?;
         Ok(())
     }
@@ -889,7 +889,7 @@ mod tests {
         batches: impl Iterator<Item = KernelResult<FilteredEngineData>> + Send,
     ) -> KernelResult<Vec<Value>> {
         let bytes = to_json_bytes(batches)?;
-        serde_json::Deserializer::from_slice(&bytes)
+        Deserializer::from_slice(&bytes)
             .into_iter::<Value>()
             .map(|row| row.map_err(Into::into))
             .collect()

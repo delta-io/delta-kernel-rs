@@ -88,6 +88,7 @@ fn action_struct<'a>(schema: &'a StructType, action: &str) -> KernelResult<&'a S
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::to_string;
 
     use super::*;
     use crate::actions::{ADD_NAME, ADD_SCHEMA, Add, LOG_ADD_SCHEMA, REMOVE_FIELD, REMOVE_NAME};
@@ -105,7 +106,7 @@ mod tests {
         let lines: StringArray = paths
             .iter()
             .map(|path| match path {
-                Some(path) => serde_json::to_string(&Action::Add(Add {
+                Some(path) => to_string(&Action::Add(Add {
                     path: path.to_string(),
                     size: 1,
                     modification_time: 1,

@@ -1,4 +1,6 @@
 use std::os::raw::c_void;
+#[cfg(feature = "udt-in-dev")]
+use std::ptr;
 
 use delta_kernel::schema::{ArrayType, DataType, MapType, PrimitiveType, StructType};
 
@@ -420,7 +422,7 @@ fn visit_schema_impl(schema: &StructType, visitor: &mut EngineSchemaVisitor) -> 
                     child_list_id,
                     FfiNullableStringMap {
                         ptr: if entries.is_empty() {
-                            std::ptr::null()
+                            ptr::null()
                         } else {
                             entries.as_ptr()
                         },
@@ -498,6 +500,8 @@ mod tests {
     use delta_kernel::schema::{
         EdgeInterpolationAlgorithm, GeographyType, GeometryType, StructField,
     };
+    #[cfg(feature = "udt-in-dev")]
+    use serde_json::from_value;
 
     use super::*;
     use crate::TryFromStringSlice;
@@ -810,7 +814,7 @@ mod tests {
     #[cfg(feature = "udt-in-dev")]
     #[test]
     fn visit_schema_preserves_udt_physical_type_and_annotation() {
-        let schema: StructType = serde_json::from_value(serde_json::json!({
+        let schema: StructType = from_value(serde_json::json!({
             "type": "struct", "fields": [{
                 "name": "id", "nullable": true, "metadata": {},
                 "type": {"type": "udt", "sqlType": "long", "class": "Id", "pyClass": null}

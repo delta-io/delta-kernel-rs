@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use serde_json::{Map, Value, from_str, to_string};
 
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
@@ -58,7 +59,7 @@ pub(crate) fn kernel_flat_parquet_id_to_arrow_metadata(
                 MetadataValue::String(s) => Ok((transformed_key, s.clone())),
                 _ => Ok((
                     transformed_key,
-                    serde_json::to_string(val).map_err(|e| ArrowError::JsonError(e.to_string()))?,
+                    to_string(val).map_err(|e| ArrowError::JsonError(e.to_string()))?,
                 )),
             }
         })
@@ -94,7 +95,7 @@ pub(crate) fn lookup_nested_field_id(
     let Some(value) = field.metadata().get(key) else {
         return Ok(None);
     };
-    let MetadataValue::Other(serde_json::Value::Object(obj)) = value else {
+    let MetadataValue::Other(Value::Object(obj)) = value else {
         return Err(ArrowError::SchemaError(format!(
             "'{key}' on field '{}' must be a JSON object",
             field.name()
@@ -474,7 +475,7 @@ impl TryFromArrow<&ArrowField> for StructField {
                     ));
                 }
                 if k == ColumnMetadataKey::Collations.as_ref() {
-                    let value = serde_json::from_str(v).map_err(|error| {
+                    let value = from_str(v).map_err(|error| {
                         ArrowError::SchemaError(format!(
                             "__COLLATIONS on field '{}' must be JSON: {error}",
                             arrow_field.name()
@@ -485,7 +486,7 @@ impl TryFromArrow<&ArrowField> for StructField {
                 Ok((k.as_str().into(), MetadataValue::from(v)))
             })
             .collect::<Result<_, _>>()?;
-        let mut nested_ids = serde_json::Map::new();
+        let mut nested_ids = Map::new();
         collect_nested_field_ids_from_arrow(
             arrow_field.data_type(),
             arrow_field.name(),
@@ -494,7 +495,7 @@ impl TryFromArrow<&ArrowField> for StructField {
         if !nested_ids.is_empty() {
             kernel_metadata.insert(
                 ColumnMetadataKey::ColumnMappingNestedIds.as_ref().into(),
-                MetadataValue::Other(serde_json::Value::Object(nested_ids)),
+                MetadataValue::Other(Value::Object(nested_ids)),
             );
         }
 
@@ -525,7 +526,7 @@ impl TryFromArrow<&ArrowField> for StructField {
 fn collect_nested_field_ids_from_arrow(
     arrow_type: &ArrowDataType,
     relative_path: &str,
-    out: &mut serde_json::Map<String, serde_json::Value>,
+    out: &mut Map<String, Value>,
 ) -> Result<(), ArrowError> {
     // `delta.columnMapping.nested.ids` only stores the nested field ids element/key/values
     // of list/map fields. So we only recurse into list/map here.
@@ -563,7 +564,7 @@ fn collect_nested_field_ids_from_arrow(
                     inner.name()
                 ))
             })?;
-            out.insert(path.clone(), serde_json::Value::from(id));
+            out.insert(path.clone(), Value::from(id));
         }
         collect_nested_field_ids_from_arrow(inner.data_type(), &path, out)?;
     }
@@ -678,8 +679,11 @@ impl TryFromArrow<&ArrowDataType> for DataType {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::iter;
 
     use rstest::rstest;
+    use serde_json::from_str;
+    use test_utils::nested_ids_json;
 
     use super::*;
     use crate::engine::arrow_conversion::ArrowField;
@@ -777,7 +781,7 @@ mod tests {
         }
         "#;
 
-        let field: schema::StructField = serde_json::from_str(json).unwrap();
+        let field: schema::StructField = from_str(json).unwrap();
         assert_eq!(field.data_type, DataType::Primitive(PrimitiveType::Void));
 
         let arrow_type = ArrowDataType::try_from_kernel(&field.data_type)?;
@@ -831,7 +835,7 @@ mod tests {
         }
         "#;
 
-        let field: schema::StructField = serde_json::from_str(json).unwrap();
+        let field: schema::StructField = from_str(json).unwrap();
         assert_eq!(field.data_type, DataType::Primitive(PrimitiveType::Void));
         assert!(!field.is_nullable());
 
@@ -928,14 +932,14 @@ mod tests {
 
     #[rstest]
     /// The nested ids JSON map is missing (i.e. `delta.columnMapping.nested.ids` is not present).
-    #[case::without_nested_id_metadata(array_in_map_kernel_schema(std::iter::empty::<(
+    #[case::without_nested_id_metadata(array_in_map_kernel_schema(iter::empty::<(
         String,
         MetadataValue,
     )>()), /* expected_field_ids */ &[])]
     /// Only some of the nested ids are present.
     #[case::only_partial_nested_ids_match(array_in_map_kernel_schema([(
         ColumnMetadataKey::ColumnMappingNestedIds.as_ref().to_string(),
-        MetadataValue::Other(test_utils::nested_ids_json(&[
+        MetadataValue::Other(nested_ids_json(&[
             ("array_in_map.key", 100),
             ("array_in_map.value.element", 102),
             ("array_in_map.notTheKey", 999),
@@ -1155,7 +1159,7 @@ mod tests {
     #[test]
     fn test_try_from_arrow_no_nested_ids_when_input_lacks_field_ids() {
         let kernel_schema_without_metadata =
-            array_in_map_kernel_schema(std::iter::empty::<(String, MetadataValue)>());
+            array_in_map_kernel_schema(iter::empty::<(String, MetadataValue)>());
         let arrow_schema_without_parquet_id: ArrowSchema =
             (&kernel_schema_without_metadata).try_into_arrow().unwrap();
 

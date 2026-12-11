@@ -1,6 +1,7 @@
 //! Shared configuration for create-table and update-table transaction builders.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use crate::actions::DomainMetadata;
@@ -23,8 +24,8 @@ pub(in crate::transaction) struct TransactionBuilderState {
     pub(in crate::transaction) skip_dedup_validation: bool,
 }
 
-impl std::fmt::Debug for TransactionBuilderState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for TransactionBuilderState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransactionBuilderState")
             .field("correlation_id", &self.correlation_id)
             .field("operation_parameters", &self.operation_parameters)

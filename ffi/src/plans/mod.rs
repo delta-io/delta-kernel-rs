@@ -113,7 +113,10 @@ pub unsafe extern "C" fn get_plan_based_engine(
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use bytes::Bytes;
+    use delta_kernel::KernelError;
     use delta_kernel::arrow::array::{Array, RecordBatch, StringArray};
     use delta_kernel::engine::arrow_data::ArrowEngineData;
     use delta_kernel::engine_data::FilteredEngineData;
@@ -222,9 +225,9 @@ mod tests {
             .json_handler()
             .write_json_file(
                 &location,
-                Box::new(std::iter::once(Ok(
-                    FilteredEngineData::with_all_rows_selected(data),
-                ))),
+                Box::new(iter::once(Ok(FilteredEngineData::with_all_rows_selected(
+                    data,
+                )))),
                 false,
             )
             .expect("plan-based engine retains its fallback json handler");
@@ -268,10 +271,10 @@ mod tests {
         let location = Url::parse("memory:///table/_delta_log/00000000000000000001.json").unwrap();
         let err = engine
             .json_handler()
-            .write_json_file(&location, Box::new(std::iter::empty()), false)
+            .write_json_file(&location, Box::new(iter::empty()), false)
             .expect_err("write_json_file has no plan-execution path and no fallback");
         assert!(
-            matches!(err, delta_kernel::KernelError::Unsupported(_)),
+            matches!(err, KernelError::Unsupported(_)),
             "expected an unsupported error, got: {err:?}",
         );
 

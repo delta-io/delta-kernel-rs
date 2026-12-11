@@ -1,3 +1,8 @@
+use std::{fs, future, iter};
+
+use serde_json::to_string;
+use test_utils::{ensure_metrics_compatible_global_subscriber, nested_ids_json};
+use tracing_subscriber::registry;
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod plans;
 pub(crate) mod recording_reads;
@@ -10,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use itertools::Itertools;
 use serde::Serialize;
-use tempfile::TempDir;
+use tempfile::{TempDir, tempdir};
 use test_utils::{
     AddFilePartitionKeyModify, copy_directory, delta_path_for_version, load_test_data,
     modify_add_file_partition_keys, replace_array_row, replace_column,
@@ -164,8 +169,8 @@ pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
 pub(crate) fn install_thread_local_metrics_reporter(
     reporter: Arc<dyn MetricsReporter>,
 ) -> DefaultGuard {
-    test_utils::ensure_metrics_compatible_global_subscriber();
-    tracing_subscriber::registry()
+    ensure_metrics_compatible_global_subscriber();
+    registry()
         .with_metrics_reporter_layer(reporter)
         .set_default()
 }
@@ -206,7 +211,7 @@ use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType, Pri
 pub(crate) fn serialize_actions(actions: impl IntoIterator<Item = Action>) -> String {
     actions
         .into_iter()
-        .map(|action| serde_json::to_string(&action).expect("serialize test log action"))
+        .map(|action| to_string(&action).expect("serialize test log action"))
         .join("\n")
 }
 
@@ -220,7 +225,7 @@ pub(crate) fn metadata_action(id: &str, schema: &StructType, created_time: i64) 
         None,
         "parquet".into(),
         HashMap::new(),
-        serde_json::to_string(schema).expect("serialize test metadata schema"),
+        to_string(schema).expect("serialize test metadata schema"),
         vec![],
         Some(created_time),
         HashMap::new(),
@@ -259,7 +264,7 @@ pub(crate) struct LocalMockTable {
 
 impl LocalMockTable {
     pub(crate) fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let store = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
         Self {
             commit_num: 0,
@@ -445,6 +450,8 @@ pub(crate) fn checkpoint_action_batch() -> Box<dyn EngineData> {
 pub(crate) mod adaptive_metadata_fixtures {
     use std::iter;
 
+    use serde_json::{Value, from_value, to_value};
+
     use super::*;
     use crate::actions::{
         CheckpointAction, ContentRoot, DomainMetadata, LOG_METADATA_SCHEMA, LOG_PROTOCOL_SCHEMA,
@@ -471,11 +478,11 @@ pub(crate) mod adaptive_metadata_fixtures {
         partition_columns: &[&str],
     ) -> (Protocol, Metadata) {
         let table_config = adaptive_metadata_table_configuration(schema, &[]);
-        let mut metadata = serde_json::to_value(table_config.metadata()).unwrap();
+        let mut metadata = to_value(table_config.metadata()).unwrap();
         metadata["partitionColumns"] = serde_json::json!(partition_columns);
         (
             table_config.protocol().clone(),
-            serde_json::from_value(metadata).unwrap(),
+            from_value(metadata).unwrap(),
         )
     }
 
@@ -499,7 +506,7 @@ pub(crate) mod adaptive_metadata_fixtures {
         let mut commit_info =
             serde_json::json!({ "timestamp": timestamp, "inCommitTimestamp": timestamp });
         if let Some(pointer) = pointer {
-            commit_info["lastManifestCommit"] = serde_json::to_value(pointer).unwrap();
+            commit_info["lastManifestCommit"] = to_value(pointer).unwrap();
         }
         serde_json::json!({ "commitInfo": commit_info }).to_string()
     }
@@ -665,10 +672,7 @@ pub(crate) mod adaptive_metadata_fixtures {
 
     /// A `commitInfo` action whose `lastManifestCommit` names `version` and
     /// `content_root_version`. The pointer is not validated, so tests can write inconsistent ones.
-    pub(crate) fn last_manifest_commit_info(
-        version: i64,
-        content_root_version: i64,
-    ) -> serde_json::Value {
+    pub(crate) fn last_manifest_commit_info(version: i64, content_root_version: i64) -> Value {
         let commit_info = CommitInfo {
             in_commit_timestamp: Some(1),
             data_change: Some(false),
@@ -1320,7 +1324,7 @@ pub(crate) fn array_in_map_kernel_schema(
 /// Build an [`array_in_map_kernel_schema`] with `parquet.field.id` on the top-level field
 /// and a nested-ids JSON map (key/value/element) under `nested_ids_meta_key`.
 pub(crate) fn array_in_map_with_field_ids(nested_ids_meta_key: &str) -> StructType {
-    let nested_ids = MetadataValue::Other(test_utils::nested_ids_json(&[
+    let nested_ids = MetadataValue::Other(nested_ids_json(&[
         ("array_in_map.key", 100),
         ("array_in_map.value", 101),
         ("array_in_map.value.element", 102),
@@ -1337,7 +1341,7 @@ pub(crate) fn array_in_map_with_field_ids(nested_ids_meta_key: &str) -> StructTy
 /// Build an empty Arrow `StructArray` matching [`array_in_map_kernel_schema`] with no field-id
 /// metadata.
 pub(crate) fn array_in_map_arrow_data_without_field_ids() -> StructArray {
-    let kernel_schema = array_in_map_kernel_schema(std::iter::empty::<(String, MetadataValue)>());
+    let kernel_schema = array_in_map_kernel_schema(iter::empty::<(String, MetadataValue)>());
     let arrow_schema: ArrowSchema = (&kernel_schema).try_into_arrow().unwrap();
     let batch = RecordBatch::new_empty(Arc::new(arrow_schema));
     StructArray::try_new(
@@ -1528,12 +1532,12 @@ fn complex_nested_outer_map_type(struct_value: StructType) -> KernelDataType {
 
 /// Build the kernel schema described by [`complex_nested_with_field_ids`].
 pub(crate) fn build_complex_nested_kernel_schema(nested_ids_meta_key: &str) -> StructType {
-    let top_nested_ids = test_utils::nested_ids_json(&[
+    let top_nested_ids = nested_ids_json(&[
         ("top.key", 100),
         ("top.key.element", 101),
         ("top.value", 102),
     ]);
-    let inner_nested_ids = test_utils::nested_ids_json(&[
+    let inner_nested_ids = nested_ids_json(&[
         ("inner.key", 200),
         ("inner.value", 201),
         ("inner.value.element", 202),
@@ -1838,7 +1842,7 @@ fn resolve_test_table_path(table_name: &str) -> KernelResult<(PathBuf, Option<Te
             let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/data")
                 .join(table_name);
-            let path = std::fs::canonicalize(path)
+            let path = fs::canonicalize(path)
                 .map_err(|e| KernelError::generic(format!("Failed to canonicalize path: {e}")))?;
             Ok((path, None))
         }
@@ -1848,7 +1852,7 @@ fn resolve_test_table_path(table_name: &str) -> KernelResult<(PathBuf, Option<Te
 /// Copies a test-table fixture into a writable temporary directory.
 pub(crate) fn copy_test_table(table_name: &str) -> KernelResult<(Url, TempDir)> {
     let (source, _source_tempdir) = resolve_test_table_path(table_name)?;
-    let tempdir = tempfile::tempdir()?;
+    let tempdir = tempdir()?;
     let table_path = tempdir.path().join(table_name);
     copy_directory(&source, &table_path)
         .map_err(|e| KernelError::generic(format!("Failed to copy test table: {e}")))?;
@@ -2002,6 +2006,6 @@ impl cancellation::CancellationToken for TestCancellationToken {
         self.0.load(Ordering::SeqCst)
     }
     fn cancelled_future(&self) -> cancellation::CancelledFuture<'_> {
-        Box::pin(std::future::ready(()))
+        Box::pin(future::ready(()))
     }
 }

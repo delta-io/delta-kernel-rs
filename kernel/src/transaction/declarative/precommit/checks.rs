@@ -1,3 +1,5 @@
+use std::iter;
+
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{CheckResults, StagedDataCheck, invalid_summary};
@@ -274,7 +276,7 @@ impl ClusteringStatsCheck {
         let stat = |category| {
             let path = stats_verifier::build_stat_path(column, category);
             Expression::column(ColumnName::new(
-                std::iter::once("add").chain(path.iter().map(String::as_str)),
+                iter::once("add").chain(path.iter().map(String::as_str)),
             ))
         };
         // A missing record count requires both bounds, just like unequal non-null counts.

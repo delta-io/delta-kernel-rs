@@ -1,6 +1,7 @@
 //! Integration tests exercising `delta_kernel::commit_range` via its public API.
 
 use std::error::Error;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use test_utils::create_default_engine;
 use url::Url;
 
 fn setup_test(rel_path: &str) -> KernelResult<(Url, Arc<dyn Engine>), Box<dyn Error>> {
-    let abs = std::fs::canonicalize(PathBuf::from(rel_path))?;
+    let abs = fs::canonicalize(PathBuf::from(rel_path))?;
     let url =
         Url::from_directory_path(&abs).map_err(|()| format!("could not build URL from {abs:?}"))?;
     let engine = create_default_engine(&url)?;

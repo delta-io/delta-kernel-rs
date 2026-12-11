@@ -1,14 +1,16 @@
 //! Build script for benchmark workloads
 
-use std::env;
-use std::fs::File;
+use std::error::Error;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 
 use flate2::read::GzDecoder;
+use fs::File;
 use sha2::{Digest, Sha256};
 use tar::Archive;
+use ureq::Error::StatusCode;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Proxy};
 
@@ -30,13 +32,13 @@ fn main() {
 
     println!("cargo::rerun-if-changed={}", done_marker.display());
 
-    if std::fs::read_to_string(&done_marker).is_ok_and(|checksum| checksum == WORKLOAD_CHECKSUM) {
+    if fs::read_to_string(&done_marker).is_ok_and(|checksum| checksum == WORKLOAD_CHECKSUM) {
         return;
     }
 
     let tarball_data = download_workloads();
     if output_dir.exists() {
-        std::fs::remove_dir_all(&output_dir).expect("Failed to remove stale benchmark workloads");
+        fs::remove_dir_all(&output_dir).expect("Failed to remove stale benchmark workloads");
     }
     extract_tarball(tarball_data, &output_dir);
     write_done_file(&done_marker);
@@ -74,7 +76,7 @@ fn download_tarball(url: &str, expected_checksum: &str) -> Vec<u8> {
                     "cargo::warning=download attempt {attempt}/{DOWNLOAD_ATTEMPTS} failed after {elapsed_ms} ms: {error}; retrying in {}s",
                     delay.as_secs()
                 );
-                std::thread::sleep(delay);
+                thread::sleep(delay);
                 delay *= 2;
                 attempt += 1;
             }
@@ -85,11 +87,11 @@ fn download_tarball(url: &str, expected_checksum: &str) -> Vec<u8> {
     }
 }
 
-fn download(agent: &Agent, url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn download(agent: &Agent, url: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let response = agent.get(url).call()?;
     // ureq only rejects 4xx/5xx; GitHub's 618 jwt:expired must also enter the download retry loop.
     if !response.status().is_success() {
-        return Err(ureq::Error::StatusCode(response.status().as_u16()).into());
+        return Err(StatusCode(response.status().as_u16()).into());
     }
     let mut data: Vec<u8> = Vec::new();
     response.into_body().as_reader().read_to_end(&mut data)?;
@@ -100,7 +102,7 @@ fn download(agent: &Agent, url: &str) -> Result<Vec<u8>, Box<dyn std::error::Err
 /// Fail unless the SHA-256 of `data` equals `expected` (lowercase hex). Called before any
 /// extraction, so a download whose digest doesn't match the pinned value is retried or fails the
 /// build instead of being unpacked to disk.
-fn verify_checksum(data: &[u8], expected: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn verify_checksum(data: &[u8], expected: &str) -> Result<(), Box<dyn Error>> {
     let actual: String = Sha256::digest(data)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -140,7 +142,7 @@ fn build_agent() -> Agent {
 fn extract_tarball(tarball_data: Vec<u8>, output_dir: &Path) {
     let decoder = GzDecoder::new(BufReader::new(&tarball_data[..]));
     let mut archive = Archive::new(decoder);
-    std::fs::create_dir_all(output_dir).expect("Failed to create output directory");
+    fs::create_dir_all(output_dir).expect("Failed to create output directory");
     archive
         .unpack(output_dir)
         .expect("Failed to unpack tarball");

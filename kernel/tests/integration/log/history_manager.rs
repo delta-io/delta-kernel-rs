@@ -8,12 +8,13 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::history_manager::{HistoryCommitType, get_earliest_commit, latest_version_as_of};
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{ObjectStore, ObjectStoreExt as _};
+use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{Snapshot, Version};
+use delta_kernel::{KernelError, Result, Snapshot, Version, try_parse_uri};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder, VersionTarget};
-use test_utils::{build_snapshot, test_table_setup};
+use test_utils::{begin_transaction_with, build_snapshot, test_table_setup};
 use url::Url;
 
 use crate::common::write_utils::get_simple_int_schema;
@@ -38,16 +39,16 @@ async fn test_get_earliest_commit(
     #[case] earliest_ratified_commit_version: Option<Version>,
     #[case] commit_type: HistoryCommitType,
     #[case] expected_version: Version,
-) -> delta_kernel::Result<()> {
+) -> Result<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(8).with_checkpoint_at([5]))
         .build()?;
     let store = table.store().clone();
     let engine = DefaultEngineBuilder::new(store.clone()).build();
     let log_root = Url::parse(table.table_root())
-        .map_err(delta_kernel::KernelError::from)?
+        .map_err(KernelError::from)?
         .join("_delta_log/")
-        .map_err(delta_kernel::KernelError::from)?;
+        .map_err(KernelError::from)?;
 
     if let Some(versions) = cleanup {
         remove_commits(store.as_ref(), versions).await;
@@ -69,7 +70,7 @@ async fn test_get_earliest_commit(
 /// (see `version_at_timestamp_max`). Resolution correctness across layouts is covered by the
 /// `history_manager` unit tests.
 #[test]
-fn test_at_timestamp_resolves_to_intermediate_version() -> delta_kernel::Result<()> {
+fn test_at_timestamp_resolves_to_intermediate_version() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // v0: CreateTable
@@ -81,10 +82,10 @@ fn test_at_timestamp_resolves_to_intermediate_version() -> delta_kernel::Result<
 
     // v1..=4: noop commits (each writes a metaData-free, add-free commit JSON).
     for _ in 1..=4 {
-        snap = test_utils::begin_transaction_with(
+        snap = begin_transaction_with(
             snap.clone(),
             engine.as_ref(),
-            delta_kernel::transaction::UpdateTableOperation::Write,
+            UpdateTableOperation::Write,
             "AtTimestampTest",
             true,
             |builder| builder,
@@ -94,7 +95,7 @@ fn test_at_timestamp_resolves_to_intermediate_version() -> delta_kernel::Result<
     }
 
     // Set each commit's mtime to a distinct, monotonic value (in ms).
-    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let table_url = try_parse_uri(&table_path)?;
     let log_dir = table_url.to_file_path().unwrap().join("_delta_log");
     for v in 0..=4u64 {
         let file_path = log_dir.join(format!("{v:020}.json"));
@@ -123,7 +124,7 @@ fn test_at_timestamp_resolves_to_intermediate_version() -> delta_kernel::Result<
 /// querying one millisecond earlier resolves to its predecessor. Deterministic without setting
 /// commit timestamps explicitly, since ICT values are derived from the table rather than hardcoded.
 #[test]
-fn test_at_timestamp_targets_specific_commit_via_ict() -> delta_kernel::Result<()> {
+fn test_at_timestamp_targets_specific_commit_via_ict() -> Result<()> {
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().ict())
         .with_log_state(LogState::with_latest_version(4))

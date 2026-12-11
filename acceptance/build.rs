@@ -1,13 +1,19 @@
 //! Build script for acceptance workload specs and table fixtures.
 
-use std::env;
+use std::error::Error;
 use std::io::{BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tar::Archive;
+use ureq::Error::StatusCode;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Proxy};
 
@@ -65,7 +71,7 @@ fn download_tarball(url: &str, expected_checksum: &str) -> Vec<u8> {
                     "cargo::warning=download attempt {attempt}/{DOWNLOAD_ATTEMPTS} failed after {elapsed_ms} ms: {error}; retrying in {}s",
                     delay.as_secs()
                 );
-                std::thread::sleep(delay);
+                thread::sleep(delay);
                 delay *= 2;
                 attempt += 1;
             }
@@ -76,11 +82,11 @@ fn download_tarball(url: &str, expected_checksum: &str) -> Vec<u8> {
     }
 }
 
-fn download(agent: &Agent, url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn download(agent: &Agent, url: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let response = agent.get(url).call()?;
     // ureq only rejects 4xx/5xx; GitHub's 618 jwt:expired must also enter the download retry loop.
     if !response.status().is_success() {
-        return Err(ureq::Error::StatusCode(response.status().as_u16()).into());
+        return Err(StatusCode(response.status().as_u16()).into());
     }
     let mut tarball_data: Vec<u8> = Vec::new();
     response
@@ -94,7 +100,7 @@ fn download(agent: &Agent, url: &str) -> Result<Vec<u8>, Box<dyn std::error::Err
 /// Fail unless the SHA-256 of `data` equals `expected` (lowercase hex). Called before any
 /// extraction, so a download whose digest doesn't match the pinned value is retried or fails the
 /// build instead of being unpacked to disk.
-fn verify_checksum(data: &[u8], expected: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn verify_checksum(data: &[u8], expected: &str) -> Result<(), Box<dyn Error>> {
     let actual: String = Sha256::digest(data)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -153,7 +159,7 @@ fn extract_acceptance_workloads() {
     println!("cargo::rerun-if-env-changed={ACCEPTANCE_WORKLOADS_ARCHIVE_ENV}");
     // Drop a stale override symlink (from a prior run) so we download into a real directory.
     if output_dir.is_symlink() {
-        std::fs::remove_file(&output_dir).expect("Failed to remove stale workloads symlink");
+        fs::remove_file(&output_dir).expect("Failed to remove stale workloads symlink");
     }
 
     let done_marker = output_dir.join(".done");
@@ -161,7 +167,7 @@ fn extract_acceptance_workloads() {
     // Tell Cargo to re-run if the done marker changes
     println!("cargo::rerun-if-changed={}", done_marker.display());
 
-    if std::fs::read_to_string(&done_marker).is_ok_and(|identity| identity == WORKLOAD_CHECKSUM) {
+    if fs::read_to_string(&done_marker).is_ok_and(|identity| identity == WORKLOAD_CHECKSUM) {
         return;
     }
 
@@ -171,7 +177,7 @@ fn extract_acceptance_workloads() {
     );
 
     let tarball_data = if let Ok(archive) = env::var(ACCEPTANCE_WORKLOADS_ARCHIVE_ENV) {
-        let data = std::fs::read(&archive)
+        let data = fs::read(&archive)
             .unwrap_or_else(|error| panic!("Failed to read workload archive {archive}: {error}"));
         verify_checksum(&data, WORKLOAD_CHECKSUM)
             .unwrap_or_else(|error| panic!("Workload archive {archive}: {error}"));
@@ -181,12 +187,11 @@ fn extract_acceptance_workloads() {
     };
 
     if output_dir.exists() {
-        std::fs::remove_dir_all(&output_dir).expect("Failed to remove stale acceptance workloads");
+        fs::remove_dir_all(&output_dir).expect("Failed to remove stale acceptance workloads");
     }
-    std::fs::create_dir_all(&output_dir).expect("Failed to create acceptance workloads directory");
+    fs::create_dir_all(&output_dir).expect("Failed to create acceptance workloads directory");
     extract_workloads(&tarball_data, &output_dir).expect("Failed to extract acceptance workloads");
-    std::fs::write(done_marker, WORKLOAD_CHECKSUM)
-        .expect("Failed to write acceptance workloads marker");
+    fs::write(done_marker, WORKLOAD_CHECKSUM).expect("Failed to write acceptance workloads marker");
 }
 
 fn extract_workloads(tarball_data: &[u8], output_dir: &Path) -> Result<(), String> {
@@ -223,7 +228,7 @@ fn extract_workloads(tarball_data: &[u8], output_dir: &Path) -> Result<(), Strin
 /// Point `workloads/` at a locally-generated corpus (`DELTA_ACCEPTANCE_WORKLOADS_PATH`) via a
 /// symlink, replacing any prior download.
 fn link_local_workloads(local: &str, output_dir: &Path) {
-    let local_path = std::fs::canonicalize(local).unwrap_or_else(|e| {
+    let local_path = fs::canonicalize(local).unwrap_or_else(|e| {
         panic!("DELTA_ACCEPTANCE_WORKLOADS_PATH '{local}' is not accessible: {e}")
     });
     assert!(
@@ -234,20 +239,20 @@ fn link_local_workloads(local: &str, output_dir: &Path) {
 
     // Replace whatever is at workloads/ (a prior download dir, or an old symlink).
     if output_dir.is_symlink() || output_dir.is_file() {
-        std::fs::remove_file(output_dir).expect("Failed to remove existing workloads path");
+        fs::remove_file(output_dir).expect("Failed to remove existing workloads path");
     } else if output_dir.is_dir() {
-        std::fs::remove_dir_all(output_dir).expect("Failed to remove existing workloads dir");
+        fs::remove_dir_all(output_dir).expect("Failed to remove existing workloads dir");
     }
 
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&local_path, output_dir).unwrap_or_else(|e| {
+    symlink(&local_path, output_dir).unwrap_or_else(|e| {
         panic!(
             "Failed to symlink workloads -> {}: {e}",
             local_path.display()
         )
     });
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&local_path, output_dir).unwrap_or_else(|e| {
+    symlink_dir(&local_path, output_dir).unwrap_or_else(|e| {
         panic!(
             "Failed to symlink workloads -> {}: {e}",
             local_path.display()

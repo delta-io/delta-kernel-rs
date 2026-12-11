@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use clap::Parser;
-use common::{LocationArgs, ParseWithExamples, ScanArgs};
+use common::{LocationArgs, ParseWithExamples, ScanArgs, get_engine, get_scan, truncate_batch};
 use delta_kernel::actions::deletion_vector::split_vector;
 use delta_kernel::arrow::compute::filter_record_batch;
 use delta_kernel::arrow::record_batch::RecordBatch;
@@ -12,7 +12,9 @@ use delta_kernel::arrow::util::pretty::print_batches;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
 use delta_kernel::scan::state::{DvInfo, ScanFile, transform_to_logical};
 use delta_kernel::schema::SchemaRef;
-use delta_kernel::{Engine, ExpressionRef, FileMeta, KernelError, Snapshot};
+use delta_kernel::{Engine, ExpressionRef, FileMeta, KernelError, Result, Snapshot, try_parse_uri};
+use env_logger::init;
+use spmc::{Receiver, Sender as ScanSender, channel};
 use url::Url;
 
 /// An example program that reads a table using multiple threads. This shows the use of the
@@ -38,7 +40,7 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    env_logger::init();
+    init();
     match try_main() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -58,7 +60,7 @@ struct FileToScan {
 }
 
 // This is the callback that will be called for each valid scan row
-fn send_scan_file(scan_tx: &mut spmc::Sender<FileToScan>, scan_file: ScanFile) {
+fn send_scan_file(scan_tx: &mut ScanSender<FileToScan>, scan_file: ScanFile) {
     let scan_file = FileToScan {
         path: scan_file.path.to_string(),
         size: scan_file.size,
@@ -74,14 +76,14 @@ struct ScanState {
     logical_schema: SchemaRef,
 }
 
-fn try_main() -> delta_kernel::Result<()> {
+fn try_main() -> Result<()> {
     let cli = Cli::parse_with_examples(env!("CARGO_PKG_NAME"), "Read", "read", "");
 
-    let url = delta_kernel::try_parse_uri(&cli.location_args.path)?;
+    let url = try_parse_uri(&cli.location_args.path)?;
     println!("Reading {url}");
-    let engine = common::get_engine(&url, &cli.location_args)?;
+    let engine = get_engine(&url, &cli.location_args)?;
     let snapshot = Snapshot::builder_for(url).build(&engine)?;
-    let Some(scan) = common::get_scan(snapshot, &cli.scan_args)? else {
+    let Some(scan) = get_scan(snapshot, &cli.scan_args)? else {
         return Ok(());
     };
 
@@ -104,7 +106,7 @@ fn try_main() -> delta_kernel::Result<()> {
     // processed RecordBatches to themain thread
     let (record_batch_tx, record_batch_rx) = mpsc::channel();
     // scan_file_[t/r]x are used to send each scan file from the iterator out to the waiting threads
-    let (mut scan_file_tx, scan_file_rx) = spmc::channel();
+    let (mut scan_file_tx, scan_file_rx) = channel();
 
     // fire up each thread. they will be automatically joined at the end due to the scope
     thread::scope(|s| {
@@ -142,7 +144,7 @@ fn try_main() -> delta_kernel::Result<()> {
                 if rows_so_far < limit {
                     if rows_so_far + batch_rows > limit {
                         // truncate this batch
-                        batch = common::truncate_batch(batch, limit - rows_so_far);
+                        batch = truncate_batch(batch, limit - rows_so_far);
                     }
                     batches.push(batch);
                 }
@@ -164,7 +166,7 @@ fn do_work(
     engine: &dyn Engine,
     scan_state: Arc<ScanState>,
     record_batch_tx: Sender<RecordBatch>,
-    scan_file_rx: spmc::Receiver<FileToScan>,
+    scan_file_rx: Receiver<FileToScan>,
 ) {
     // in a loop, try and get a ScanFile. Note that `recv` will return an `Err` when the other side
     // hangs up, which indicates there's no more data to process.

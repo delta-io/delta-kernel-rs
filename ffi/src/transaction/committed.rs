@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use delta_kernel::Result;
 use delta_kernel::transaction::CommitResult;
+use delta_kernel::{KernelError, Result};
 
 use super::ExclusiveCommittedTransaction;
 use crate::handle::Handle;
@@ -18,11 +18,11 @@ pub(super) fn commit_result_to_committed_handle<STATE>(
 ) -> Result<Handle<ExclusiveCommittedTransaction>> {
     match result? {
         CommitResult::Committed(committed) => Ok(Box::new(committed).into()),
-        CommitResult::Retryable(_) => Err(delta_kernel::KernelError::unsupported(
+        CommitResult::Retryable(_) => Err(KernelError::unsupported(
             "commit failed: retryable transaction not supported in FFI (yet)",
         )
         .into()),
-        CommitResult::Conflicted(conflicted) => Err(delta_kernel::KernelError::Generic(format!(
+        CommitResult::Conflicted(conflicted) => Err(KernelError::Generic(format!(
             "commit conflict at version {}",
             conflicted.conflict_version()
         ))

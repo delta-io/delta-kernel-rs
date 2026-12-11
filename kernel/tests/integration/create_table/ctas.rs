@@ -5,10 +5,12 @@
 //! different) features, write the scanned data, then verify the target.
 
 use std::collections::HashMap;
+use std::error;
 use std::sync::Arc;
 
 use delta_kernel::actions::MIN_VALUES;
 use delta_kernel::arrow::array::{Array, Int64Array, StringArray, StructArray};
+use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, column_name};
@@ -26,9 +28,10 @@ use delta_kernel::{Engine, FileMeta};
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use test_utils::{
-    assert_schema_has_field, nested_batches, nested_schema, read_add_infos, test_table_setup,
-    write_batch_to_table,
+    assert_schema_has_field, nested_batches, nested_schema, read_add_infos, read_scan,
+    test_table_setup, write_batch_to_table,
 };
+use tokio::runtime::Handle;
 use url::Url;
 
 const VERIFIED_PATHS: &[&[&str]] = &[&["row_number"], &["address", "street"]];
@@ -47,7 +50,7 @@ async fn verify_column_names_in_metadata(
     table_url: &Url,
     cm_mode: ColumnMappingMode,
     clustered: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     super::column_mapping::assert_column_mapping_config(snapshot, cm_mode);
     verify_column_names_in_stats(snapshot, engine, cm_mode)?;
     if clustered {
@@ -63,7 +66,7 @@ fn verify_column_names_in_stats(
     snapshot: &Snapshot,
     engine: &impl Engine,
     cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let schema = snapshot.schema();
     let add_actions = read_add_infos(snapshot, engine)?;
     let stats = add_actions
@@ -99,7 +102,7 @@ fn verify_column_names_in_clustering_metadata(
     snapshot: &Snapshot,
     engine: &impl Engine,
     cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let schema = snapshot.schema();
     let clustering_columns = snapshot
         .reader()
@@ -146,7 +149,7 @@ async fn verify_column_names_in_parquet_footer(
     store: &DynObjectStore,
     table_url: &Url,
     cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     let schema = snapshot.schema();
     let add_actions = read_add_infos(snapshot, engine)?;
     let first_add = add_actions
@@ -197,7 +200,7 @@ async fn run_ctas_test(
     src_clustered: bool,
     tgt_cm: ColumnMappingMode,
     tgt_clustered: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     // 1. Set up engine and source table with the requested features
     let schema = nested_schema()?;
 
@@ -206,9 +209,7 @@ async fn run_ctas_test(
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
-            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
-                tokio::runtime::Handle::current(),
-            )))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(Handle::current())))
             .build(),
     );
 
@@ -241,10 +242,9 @@ async fn run_ctas_test(
     // 3. Scan all data from the source table
     let src_snapshot_for_scan = Snapshot::builder_for(src_url.clone()).build(engine.as_ref())?;
     let src_scan = src_snapshot_for_scan.scan_builder().build()?;
-    let src_batches = test_utils::read_scan(&src_scan, engine.clone())?;
+    let src_batches = read_scan(&src_scan, engine.clone())?;
     let src_arrow_schema = src_batches[0].schema();
-    let source_data =
-        delta_kernel::arrow::compute::concat_batches(&src_arrow_schema, &src_batches)?;
+    let source_data = concat_batches(&src_arrow_schema, &src_batches)?;
     let source_row_count = source_data.num_rows();
     assert_eq!(source_row_count, 6, "Source should have 6 rows");
 
@@ -305,10 +305,9 @@ async fn run_ctas_test(
     //    address.street values all match the source
     let tgt_snapshot_for_scan = Snapshot::builder_for(tgt_url.clone()).build(engine.as_ref())?;
     let tgt_scan = tgt_snapshot_for_scan.scan_builder().build()?;
-    let tgt_batches = test_utils::read_scan(&tgt_scan, engine.clone())?;
+    let tgt_batches = read_scan(&tgt_scan, engine.clone())?;
     let tgt_arrow_schema = tgt_batches[0].schema();
-    let tgt_combined =
-        delta_kernel::arrow::compute::concat_batches(&tgt_arrow_schema, &tgt_batches)?;
+    let tgt_combined = concat_batches(&tgt_arrow_schema, &tgt_batches)?;
     assert_eq!(
         tgt_combined.num_rows(),
         source_row_count,
@@ -384,7 +383,7 @@ async fn test_ctas_column_mapping_combinations(
         ColumnMappingMode::Id
     )]
     tgt_cm: ColumnMappingMode,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     run_ctas_test(src_cm, false, tgt_cm, false).await
 }
 
@@ -409,7 +408,7 @@ async fn test_ctas_clustering_and_column_mapping_combinations(
     )]
     tgt_cm: ColumnMappingMode,
     #[values(false, true)] tgt_clustered: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn error::Error>> {
     if !src_clustered && !tgt_clustered {
         return Ok(());
     }

@@ -943,6 +943,7 @@ fn list_delta_log_for_earliest_commit(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
     use std::fs::{OpenOptions, remove_file};
     use std::ops::RangeInclusive;
     use std::sync::Arc;
@@ -1195,7 +1196,7 @@ mod tests {
         let log_dir = table.table_root().join("_delta_log");
         for version in 0..3 {
             let file_name = format!("{:020}.json", version);
-            std::fs::remove_file(log_dir.join(&file_name)).unwrap();
+            fs::remove_file(log_dir.join(&file_name)).unwrap();
         }
 
         // Build a new log segment that only sees v3+ (simulating post-cleanup state)
@@ -1899,7 +1900,7 @@ mod tests {
         let snapshot = Snapshot::builder_for(path).build(&engine).unwrap();
 
         let log_dir = table.table_root().join("_delta_log");
-        std::fs::write(
+        fs::write(
             log_dir.join(format!("{checkpoint_version:020}.checkpoint.parquet")),
             b"x",
         )
@@ -2489,10 +2490,10 @@ mod tests {
         // Write a staged commit at v1 with a fixed UUID. Staged commits should NOT influence
         // the earliest-published-commit result.
         let staged_dir = log_dir.join("_staged_commits");
-        std::fs::create_dir_all(&staged_dir).unwrap();
+        fs::create_dir_all(&staged_dir).unwrap();
         let staged_file =
             staged_dir.join("00000000000000000001.01234567-89ab-cdef-0123-456789abcdef.json");
-        std::fs::write(&staged_file, "{}").unwrap();
+        fs::write(&staged_file, "{}").unwrap();
 
         let res = get_earliest_published_commit_version(&engine, &log_root, None);
         assert_eq!(res.unwrap(), 0);

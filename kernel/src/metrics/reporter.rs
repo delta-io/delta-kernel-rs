@@ -1,13 +1,16 @@
 //! Metrics reporter trait and tracing-layer integration.
 
+use std::fmt::Debug;
+use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Level, Span, Subscriber, event, warn};
+use tracing::{Event, Level, Span, Subscriber, event, warn};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
+use tracing_subscriber::registry::{LookupSpan, SpanRef};
 
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
@@ -24,7 +27,7 @@ use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
 
 /// Receives [`MetricEvent`]s as they occur during Delta operations and forwards them to a
 /// monitoring system. Reporter implementations must be cheap to call on any thread.
-pub trait MetricsReporter: Send + Sync + std::fmt::Debug {
+pub trait MetricsReporter: Send + Sync + Debug {
     /// Report a metric event.
     fn report(&self, event: MetricEvent);
 }
@@ -93,17 +96,15 @@ impl ReportGeneratorLayer {
     /// Apply `record` to the visitor stashed on `span`, then drain its pending warnings. Warnings
     /// must be emitted *after* the `extensions_mut` lock is released; calling `warn!()` while
     /// holding it would re-enter the layer and deadlock.
-    fn drain_into_visitor<S>(
-        span: Option<tracing_subscriber::registry::SpanRef<'_, S>>,
-        record: impl FnOnce(&mut EventVisitor),
-    ) where
-        S: Subscriber + for<'l> tracing_subscriber::registry::LookupSpan<'l>,
+    fn drain_into_visitor<S>(span: Option<SpanRef<'_, S>>, record: impl FnOnce(&mut EventVisitor))
+    where
+        S: Subscriber + for<'l> LookupSpan<'l>,
     {
         let warnings = span.and_then(|span| {
             let mut extensions = span.extensions_mut();
             let visitor = extensions.get_mut::<EventVisitor>()?;
             record(visitor);
-            Some(std::mem::take(&mut visitor.pending_warnings))
+            Some(mem::take(&mut visitor.pending_warnings))
         });
         for w in warnings.unwrap_or_default() {
             warn!("{w}");
@@ -113,7 +114,7 @@ impl ReportGeneratorLayer {
 
 impl<S> Layer<S> for ReportGeneratorLayer
 where
-    S: Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
     // CONSTRUCTION-TIME CHANNEL. Each Type::from_attrs(attrs) extracts fields bound at span
     // creation.
@@ -188,7 +189,7 @@ where
 
     // RUNTIME CHANNEL. on_event carries log lines, not metric writes; its only metric effect is the
     // `#[instrument(err)]` failure signal, handled by FailureFlipVisitor.
-    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let Some(span) = ctx.event_span(event) else {
             return;
         };
@@ -309,7 +310,7 @@ impl Visit for EventVisitor {
         }
     }
 
-    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {
         // Kernel records every metric field as u64/bool/str (handled above). Anything arriving here
         // is a debug-formatted log field (or a numeric type tracing forwards to record_debug), not
         // a metric write.
@@ -329,7 +330,7 @@ struct FailureFlipVisitor<'a> {
 }
 
 impl Visit for FailureFlipVisitor<'_> {
-    fn record_debug(&mut self, field: &Field, _value: &dyn std::fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, _value: &dyn Debug) {
         // `#[instrument(err)]` emits a synthetic event with an `error` field (via Display, hence
         // record_debug) when the wrapped fn returns Err. That field name is a tracing convention,
         // not kernel's.
@@ -343,15 +344,16 @@ impl Visit for FailureFlipVisitor<'_> {
 mod tests {
     use std::io::Error;
     use std::sync::{Arc, Mutex};
+    use std::thread;
     use std::time::Duration;
 
-    use serde_json::json;
+    use serde_json::{from_value, json};
     use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
     use tracing::field::Empty;
     use tracing::span::{Attributes, Id, Record};
-    use tracing::subscriber::with_default;
-    use tracing::{Subscriber, info, info_span, instrument};
-    use tracing_subscriber::filter::{LevelFilter, filter_fn};
+    use tracing::subscriber::{Interest, with_default};
+    use tracing::{Dispatch, Event, Level, Metadata, Subscriber, info, info_span, instrument};
+    use tracing_subscriber::filter::{FilterId, LevelFilter, filter_fn};
     use tracing_subscriber::fmt::layer;
     use tracing_subscriber::layer::{Identity, SubscriberExt as _};
     use tracing_subscriber::registry::LookupSpan;
@@ -569,7 +571,7 @@ mod tests {
                                 .into(),
                                 size_in_bytes: 30,
                                 last_checkpoint: Box::new(
-                                    serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
+                                    from_value(json!({"version":0,"size":2})).unwrap(),
                                 ),
                             })
                         }),
@@ -698,7 +700,7 @@ mod tests {
             .with(reporting.with_filter(level))
             .with(Identity::new().with_filter(LevelFilter::INFO));
         assert!(
-            tracing::Dispatch::new(LookupOnlySubscriber(registry()))
+            Dispatch::new(LookupOnlySubscriber(registry()))
                 .downcast_ref::<Registry>()
                 .is_none()
         );
@@ -740,7 +742,7 @@ mod tests {
                     .into(),
                     size_in_bytes: 30,
                     last_checkpoint: Box::new(
-                        serde_json::from_value(json!({
+                        from_value(json!({
                             "version": 0, "size": 2,
                         }))
                         .unwrap(),
@@ -786,19 +788,16 @@ mod tests {
     struct LookupOnlySubscriber<S>(S);
 
     impl<S: Subscriber> Subscriber for LookupOnlySubscriber<S> {
-        fn on_register_dispatch(&self, dispatch: &tracing::Dispatch) {
+        fn on_register_dispatch(&self, dispatch: &Dispatch) {
             self.0.on_register_dispatch(dispatch);
         }
-        fn register_callsite(
-            &self,
-            metadata: &'static tracing::Metadata<'static>,
-        ) -> tracing::subscriber::Interest {
+        fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
             self.0.register_callsite(metadata)
         }
         fn max_level_hint(&self) -> Option<LevelFilter> {
             self.0.max_level_hint()
         }
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
             self.0.enabled(metadata)
         }
         fn new_span(&self, attrs: &Attributes<'_>) -> Id {
@@ -810,7 +809,7 @@ mod tests {
         fn record_follows_from(&self, span: &Id, follows: &Id) {
             self.0.record_follows_from(span, follows);
         }
-        fn event(&self, event: &tracing::Event<'_>) {
+        fn event(&self, event: &Event<'_>) {
             self.0.event(event);
         }
         fn enter(&self, span: &Id) {
@@ -832,7 +831,7 @@ mod tests {
         fn span_data(&'a self, id: &Id) -> Option<Self::Data> {
             self.0.span_data(id)
         }
-        fn register_filter(&mut self) -> tracing_subscriber::filter::FilterId {
+        fn register_filter(&mut self) -> FilterId {
             self.0.register_filter()
         }
     }
@@ -847,14 +846,7 @@ mod tests {
     fn handler_events_and_logging_preserve_context(
         #[case] emit: fn(MetricId, u64, u64),
         #[case] with_context: bool,
-        #[values(
-            tracing::Level::ERROR,
-            tracing::Level::WARN,
-            tracing::Level::INFO,
-            tracing::Level::DEBUG,
-            tracing::Level::TRACE
-        )]
-        level: tracing::Level,
+        #[values(Level::ERROR, Level::WARN, Level::INFO, Level::DEBUG, Level::TRACE)] level: Level,
     ) {
         // GIVEN: a handler emits a completion carrying the ID created when its call began.
         let reporter = Arc::new(CapturingReporter::default());
@@ -1290,7 +1282,7 @@ mod tests {
         err
     )]
     fn failing_build(delay: Duration) -> Result<(), Error> {
-        std::thread::sleep(delay);
+        thread::sleep(delay);
         Err(Error::other("boom"))
     }
 

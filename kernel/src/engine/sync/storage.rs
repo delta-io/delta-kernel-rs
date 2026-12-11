@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use derive_more::Constructor;
+use futures::executor::block_on;
 use futures::future::ready;
 use futures::{StreamExt as _, TryStreamExt as _};
 use url::Url;
@@ -65,7 +66,7 @@ impl StorageHandler for SyncStorageHandler {
                 size: meta.size,
             })
         });
-        let mut items: Vec<FileMeta> = futures::executor::block_on(
+        let mut items: Vec<FileMeta> = block_on(
             metas
                 .filter(move |item| ready(keep_listing(item, end)))
                 .try_collect(),
@@ -83,8 +84,8 @@ impl StorageHandler for SyncStorageHandler {
             .into_iter()
             .map(|(url, _range_opt)| {
                 let (s, _, path) = resolve_scope(store.as_ref(), &url)?;
-                let get_result = futures::executor::block_on(s.get(&path))?;
-                Ok(futures::executor::block_on(get_result.bytes())?)
+                let get_result = block_on(s.get(&path))?;
+                Ok(block_on(get_result.bytes())?)
             })
             .collect();
         Ok(Box::new(results.into_iter()))
@@ -100,7 +101,7 @@ impl StorageHandler for SyncStorageHandler {
 
     fn head(&self, url: &Url) -> KernelResult<FileMeta> {
         let (store, _, path) = resolve_scope(self.store.as_ref(), url)?;
-        let meta = futures::executor::block_on(store.head(&path))?;
+        let meta = block_on(store.head(&path))?;
         Ok(FileMeta {
             location: url.clone(),
             last_modified: meta.last_modified.timestamp_millis(),
@@ -110,7 +111,7 @@ impl StorageHandler for SyncStorageHandler {
 
     fn delete(&self, url: &Url) -> KernelResult<()> {
         let (store, _, path) = resolve_scope(self.store.as_ref(), url)?;
-        match futures::executor::block_on(store.delete(&path)) {
+        match block_on(store.delete(&path)) {
             Ok(()) => Ok(()),
             Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
@@ -123,12 +124,14 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::time::Duration;
+    use std::{error, fs, sync};
 
-    use bytes::{BufMut, BytesMut};
+    use bytes::{BufMut, Bytes, BytesMut};
     use itertools::Itertools;
+    use tempfile::tempdir;
     use url::Url;
 
-    use super::SyncStorageHandler;
+    use super::{SyncStorageHandler, block_on};
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::utils::current_time_duration;
@@ -140,9 +143,9 @@ mod tests {
     }
 
     #[test]
-    fn test_file_meta_is_correct() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_file_meta_is_correct() -> Result<(), Box<dyn error::Error>> {
         let storage = SyncStorageHandler::new(None);
-        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_dir = tempdir().unwrap();
 
         let begin_time = current_time_duration()?;
 
@@ -164,9 +167,9 @@ mod tests {
     }
 
     #[test]
-    fn test_list_from() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_list_from() -> Result<(), Box<dyn error::Error>> {
         let storage = SyncStorageHandler::new(None);
-        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_dir = tempdir().unwrap();
         let mut expected = vec![];
         for i in 0..3 {
             let path = tmp_dir.path().join(get_json_filename(i));
@@ -204,9 +207,9 @@ mod tests {
     }
 
     #[test]
-    fn test_read_files() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_read_files() -> Result<(), Box<dyn error::Error>> {
         let storage = SyncStorageHandler::new(None);
-        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_dir = tempdir().unwrap();
         let path = tmp_dir.path().join(get_json_filename(1));
         let mut f = File::create(path.clone())?;
         writeln!(f, "null")?;
@@ -230,18 +233,18 @@ mod tests {
     /// implementation that uses `read_dir` recursively.
     #[tokio::test]
     async fn list_from_store_is_recursive() {
-        let store = std::sync::Arc::new(InMemory::new());
+        let store = sync::Arc::new(InMemory::new());
         store
             .put(
                 &object_store::path::Path::from("a/file1.json"),
-                bytes::Bytes::from("x").into(),
+                Bytes::from("x").into(),
             )
             .await
             .unwrap();
         store
             .put(
                 &object_store::path::Path::from("a/sub/file2.json"),
-                bytes::Bytes::from("y").into(),
+                Bytes::from("y").into(),
             )
             .await
             .unwrap();
@@ -264,9 +267,9 @@ mod tests {
     #[test]
     fn head_local_returns_metadata() {
         let storage = SyncStorageHandler::new(None);
-        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_dir = tempdir().unwrap();
         let path = tmp_dir.path().join("file.json");
-        std::fs::write(&path, b"hello").unwrap();
+        fs::write(&path, b"hello").unwrap();
         let url = Url::from_file_path(&path).unwrap();
 
         let meta = storage.head(&url).unwrap();
@@ -277,7 +280,7 @@ mod tests {
     #[test]
     fn head_local_missing_file_errors() {
         let storage = SyncStorageHandler::new(None);
-        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_dir = tempdir().unwrap();
         let url = Url::from_file_path(tmp_dir.path().join("missing.json")).unwrap();
         assert!(matches!(
             storage.head(&url).unwrap_err(),
@@ -287,12 +290,9 @@ mod tests {
 
     #[tokio::test]
     async fn head_store_returns_metadata() {
-        let store = std::sync::Arc::new(InMemory::new());
+        let store = sync::Arc::new(InMemory::new());
         let path = object_store::path::Path::from("file.json");
-        store
-            .put(&path, bytes::Bytes::from("hello").into())
-            .await
-            .unwrap();
+        store.put(&path, Bytes::from("hello").into()).await.unwrap();
 
         let storage = SyncStorageHandler::new(Some(store));
         let url = Url::parse("memory:///file.json").unwrap();
@@ -303,45 +303,33 @@ mod tests {
 
     #[tokio::test]
     async fn put_store_creates_and_blocks_overwrite() {
-        let store = std::sync::Arc::new(InMemory::new());
+        let store = sync::Arc::new(InMemory::new());
         let storage = SyncStorageHandler::new(Some(store.clone()));
         let url = Url::parse("memory:///file.json").unwrap();
 
-        storage
-            .put(&url, bytes::Bytes::from("first"), false)
-            .unwrap();
+        storage.put(&url, Bytes::from("first"), false).unwrap();
         let path = object_store::path::Path::from("file.json");
-        let bytes = futures::executor::block_on(async {
-            store.get(&path).await.unwrap().bytes().await.unwrap()
-        });
+        let bytes = block_on(async { store.get(&path).await.unwrap().bytes().await.unwrap() });
         assert_eq!(bytes.as_ref(), b"first");
 
         // Without overwrite, a second put must fail with FileAlreadyExists.
-        let err = storage
-            .put(&url, bytes::Bytes::from("second"), false)
-            .unwrap_err();
+        let err = storage.put(&url, Bytes::from("second"), false).unwrap_err();
         assert!(matches!(err, KernelError::FileAlreadyExists(_)));
 
         // With overwrite, it should succeed.
-        storage
-            .put(&url, bytes::Bytes::from("third"), true)
-            .unwrap();
-        let bytes = futures::executor::block_on(async {
-            store.get(&path).await.unwrap().bytes().await.unwrap()
-        });
+        storage.put(&url, Bytes::from("third"), true).unwrap();
+        let bytes = block_on(async { store.get(&path).await.unwrap().bytes().await.unwrap() });
         assert_eq!(bytes.as_ref(), b"third");
     }
 
     // TODO(#2872): add a double-delete test to exercise idempotency on the in-memory store.
     #[tokio::test]
     async fn delete_store_removes_file() {
-        let store = std::sync::Arc::new(InMemory::new());
+        let store = sync::Arc::new(InMemory::new());
         let storage = SyncStorageHandler::new(Some(store));
         let url = Url::parse("memory:///file.json").unwrap();
 
-        storage
-            .put(&url, bytes::Bytes::from("hello"), false)
-            .unwrap();
+        storage.put(&url, Bytes::from("hello"), false).unwrap();
         storage.delete(&url).unwrap();
 
         assert!(matches!(
@@ -353,14 +341,14 @@ mod tests {
     #[test]
     fn deleting_missing_local_file_is_idempotent() {
         let storage = SyncStorageHandler::new(None);
-        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_dir = tempdir().unwrap();
         let url = Url::from_file_path(temp_dir.path().join("missing.json")).unwrap();
         storage.delete(&url).unwrap();
     }
 
     #[tokio::test]
     async fn delete_missing_is_ok() {
-        let store = std::sync::Arc::new(InMemory::new());
+        let store = sync::Arc::new(InMemory::new());
         let storage = SyncStorageHandler::new(Some(store));
         let url = Url::parse("memory:///missing.json").unwrap();
 
