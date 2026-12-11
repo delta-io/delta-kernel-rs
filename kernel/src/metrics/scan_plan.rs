@@ -310,7 +310,7 @@ impl ScanPlanReport {
 fn json_field<T: Serialize + ?Sized>(value: &T) -> Option<String> {
     serde_json::to_string(value)
         .map_err(|error| {
-            warn!(%error, "Failed to encode scan-plan metric field");
+            warn!(%error, "Failed to encode metric JSON field");
         })
         .ok()
 }
@@ -318,7 +318,7 @@ fn json_field<T: Serialize + ?Sized>(value: &T) -> Option<String> {
 // Only compound fields use JSON; this private tuple preserves the complete checkpoint information
 // without adding serialization to its public API or introducing another checkpoint summary type.
 #[cfg(any(feature = "declarative-plans", test))]
-fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
+pub(super) fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
     let sidecars: Vec<_> = info
         .sidecars
         .iter()
@@ -333,7 +333,7 @@ fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
     ))
 }
 
-fn checkpoint_info_from_json(value: &str) -> serde_json::Result<CheckpointInfo> {
+pub(super) fn checkpoint_info_from_json(value: &str) -> serde_json::Result<CheckpointInfo> {
     type Fields = (
         bool,
         SchemaRef,

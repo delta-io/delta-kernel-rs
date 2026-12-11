@@ -9,6 +9,8 @@
 //! - Operation ids are UUIDs in kernel (see [`MetricId`]). Here we report the raw 16 bytes of the
 //!   UUID.
 
+mod declarative_checkpoint_write;
+pub use declarative_checkpoint_write::*;
 mod scan_plan;
 use delta_kernel::metrics as kernel;
 pub use scan_plan::*;
@@ -800,6 +802,8 @@ pub enum MetricEvent {
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
     /// Scan-plan report with callback-scoped borrowed fields.
     ScanPlanGenerationCompleted(ScanPlanReport),
+    /// Terminal report with callback-scoped borrowed fields for every outcome.
+    DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -815,11 +819,13 @@ impl MetricEvent {
     /// Build an FFI event from a kernel event. Note that this event is only valid as long as the
     /// passed argument is still alive, since we might make `KernelStringSlices` out of some
     /// fields.
-    /// Scan-plan events need temporary backing storage and are handled by `with_ffi_event`.
+    /// Compound completion reports need temporary backing storage via `with_ffi_event`.
     pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Option<Self> {
         use kernel::MetricEvent as K;
         Some(match event {
-            K::ScanPlanGenerationCompleted(_) => return None,
+            K::ScanPlanGenerationCompleted(_) | K::DeclarativeCheckpointWriteCompleted(_) => {
+                return None;
+            }
             K::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
                 ctx,
                 table_type,
@@ -1137,12 +1143,20 @@ impl MetricEvent {
 
 /// Invoke `f` with the FFI [`MetricEvent`] built from `event`.
 ///
-/// If scan-plan checkpoint conversion fails, log a warning without invoking `f`.
+/// If a report's checkpoint conversion fails, log a warning without invoking `f`.
 pub(crate) fn with_ffi_event(event: &kernel::MetricEvent, f: impl FnOnce(MetricEvent)) {
-    if let kernel::MetricEvent::ScanPlanGenerationCompleted(report) = event {
-        scan_plan::with_event(report, f);
-    } else if let Some(event) = MetricEvent::from_kernel(event) {
-        f(event);
+    match event {
+        kernel::MetricEvent::ScanPlanGenerationCompleted(report) => {
+            scan_plan::with_event(report, f)
+        }
+        kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report) => {
+            declarative_checkpoint_write::with_event(report, f)
+        }
+        _ => {
+            if let Some(event) = MetricEvent::from_kernel(event) {
+                f(event);
+            }
+        }
     }
 }
 
