@@ -17,10 +17,14 @@ pub type LogCompactionVisitor = extern "C" fn(context: NullableCvoid, file: *con
 /// [`delta_kernel::Snapshot::compact_log`], which states the rules and errors for the version
 /// window. In FFI terms:
 ///
-/// - `start_version < end_version <= version(snapshot)`.
-/// - Commits in the window must be published. Call `snapshot_publish_with_committer` first for a
-///   catalog-managed table.
-/// - `snapshot` must be a latest snapshot: do not pin it with `snapshot_builder_with_version`.
+/// - `start_version < end_version <= version(snapshot)`, and `start_version` is after the
+///   snapshot's latest checkpoint, if it has one.
+/// - Commits in the window must be published. For a catalog-managed table, call
+///   `snapshot_publish_with_committer` first and pass the snapshot it returns, not the original
+///   handle.
+/// - `snapshot` must be built as latest: build it without `snapshot_builder_with_version`, or, for
+///   a catalog-managed table, pin it to the version passed to
+///   `snapshot_builder_with_max_catalog_version`.
 /// - `engine` must have a plan executor, so create it with `get_plan_based_engine`.
 ///
 /// The write fails with `FileAlreadyExists` if the destination file exists. A failure does not
