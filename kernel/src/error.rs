@@ -535,7 +535,9 @@ pub enum KernelError {
     #[error("Checksum write unsupported: {0}")]
     ChecksumWriteUnsupported(String),
 
-    /// Parsing error when attempting to deserialize an interval
+    /// Legacy interval parsing error retained for public API compatibility.
+    ///
+    /// Retention validation reports invalid values as table property errors.
     #[error(transparent)]
     ParseIntervalError(#[from] ParseIntervalError),
 

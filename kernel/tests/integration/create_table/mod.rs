@@ -32,8 +32,11 @@ use delta_kernel::transaction::create_table::{CreateTableTransaction, create_tab
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{KernelError, KernelResult};
 use rstest::rstest;
-use serde_json::Value;
-use test_utils::{assert_result_error_with_message, test_table_setup, test_table_setup_mt};
+use serde_json::{Value, json};
+use test_utils::{
+    add_commit, assert_result_error_with_message, create_table_and_load_snapshot,
+    engine_store_setup, test_table_setup, test_table_setup_mt,
+};
 
 /// Helper to create a simple two-column schema for tests.
 /// Shared with sub-modules.
@@ -926,6 +929,87 @@ fn test_compound_retention_round_trips_after_create_and_update() -> delta_kernel
     assert_eq!(
         properties.set_transaction_retention_duration,
         Some(Duration::new(60, 123_456_000))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_snapshot_reads_invalid_retention_properties() -> delta_kernel::Result<()> {
+    // GIVEN: a log written outside the Kernel builders, with two malformed retention values
+    let (store, engine, table_url) = engine_store_setup("invalid_retention", None);
+    let unparseable = "interval two days";
+    let protocol = json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}});
+    let metadata = json!({
+        "metaData": {
+            "id": "invalid-retention",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": serde_json::to_string(&simple_schema()?).map_err(KernelError::from)?,
+            "partitionColumns": [],
+            "configuration": {
+                "delta.deletedFileRetentionDuration": "interval 7 days foo",
+                "delta.setTransactionRetentionDuration": unparseable,
+            },
+        }
+    });
+    add_commit(
+        table_url.as_str(),
+        store.as_ref(),
+        0,
+        format!("{protocol}\n{metadata}"),
+    )
+    .await?;
+
+    // WHEN: Kernel loads the persisted configuration into a snapshot
+    let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
+    let properties = snapshot.table_properties();
+
+    // THEN: the legacy first pair supplies deleted-file retention, and the unparseable
+    // transaction retention stays unset with its raw value available in unknown_properties
+    assert_eq!(
+        properties.deleted_file_retention_duration,
+        Some(Duration::from_secs(7 * 86_400))
+    );
+    assert_eq!(properties.set_transaction_retention_duration, None);
+    assert_eq!(
+        properties
+            .unknown_properties
+            .get("delta.setTransactionRetentionDuration")
+            .map(String::as_str),
+        Some(unparseable)
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::trailing_garbage("interval 7 days foo")]
+#[case::combined_overflow("9223372036854775807 microseconds 1 day")]
+fn test_create_and_alter_reject_invalid_transaction_retention(
+    #[case] value: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: an invalid transaction retention value and a location for a new table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let key = "delta.setTransactionRetentionDuration";
+
+    // WHEN: CREATE tries to set the property
+    let create = create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([(key, value)])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+    // THEN: building the create transaction reports the invalid property
+    assert_result_error_with_message(create, &format!("Invalid value '{value}' for '{key}'"));
+
+    // WHEN: ALTER tries to set the property on a valid table
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema()?, engine.as_ref(), &[])?;
+    let alter = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added([(key, value)])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+    // THEN: building the alter transaction also reports the invalid property
+    assert_result_error_with_message(
+        alter,
+        &format!("Invalid value '{value}' for table property '{key}'"),
     );
     Ok(())
 }

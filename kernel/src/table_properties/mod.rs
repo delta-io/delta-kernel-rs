@@ -81,10 +81,12 @@ pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = "delta.fileType.writeLocation"
 /// 'Metadata' action of a table.
 ///
 /// Retention durations accept one or more number/unit pairs such as `interval 7 days 1 hour`.
-/// The optional `interval` prefix and the units are case-insensitive. Weeks, days, hours, minutes,
-/// seconds, milliseconds, microseconds, and nanoseconds have fixed lengths. Fractional seconds
-/// accept up to nine decimal places and truncate to microseconds. The total duration must be
-/// nonnegative, with any years or months summing to zero.
+/// The optional `interval` prefix is followed by a space. The prefix and units are
+/// case-insensitive. Weeks, days, hours, minutes, seconds, milliseconds, and microseconds have
+/// fixed lengths. Fractional seconds accept up to nine decimal places and truncate to microseconds.
+/// The total fixed duration must fit in `0..=i64::MAX` microseconds, with any years or months
+/// summing to zero. Kernel also accepts integer nanoseconds and wider durations in its legacy
+/// single-component syntax.
 /// When reading a stored value that fails to parse, Kernel uses the first pair if it matches the
 /// legacy single-component syntax. This preserves the effective retention of existing tables.
 ///
