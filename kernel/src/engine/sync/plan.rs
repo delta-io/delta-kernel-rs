@@ -38,13 +38,17 @@ use crate::engine::arrow_utils::{
 use crate::engine::data_file_writer_options;
 use crate::expressions::{ArrayData, ColumnName, PredicateRef, Scalar};
 use crate::object_store::DynObjectStore;
+use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
+use crate::parquet::basic::Compression;
+use crate::parquet::file::properties::{WriterProperties, WriterVersion};
 use crate::plans::ir::nodes::{
-    DynamicScan, FILE_META_SCHEMA, FileType, Operator, Project, RelationId, RelationRef, ScanFile,
-    ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    DynamicScan, FILE_META_SCHEMA, FileType, Operator, ParquetDataPageFormat, Project, RelationId,
+    RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{ArrayType, DataType, SchemaRef, StructType};
+use crate::table_properties::ParquetCompressionCodec;
 use crate::{
     EvaluationHandler as _, FileMeta, FilteredEngineData, KernelError, KernelResult,
     KernelResultIterator, StorageHandler as _,
@@ -300,7 +304,12 @@ impl SyncPlanExecutor {
         };
         let output_schema = Arc::new(write.output_schema.as_ref().try_into_arrow()?);
         let schema: Arc<ArrowSchema> = Arc::new(write.write_schema.as_ref().try_into_arrow()?);
-        let options = data_file_writer_options(&schema, &write.write_schema)?;
+        let options = Self::parquet_writer_options(
+            &write.write_schema,
+            &schema,
+            write.compression_codec,
+            write.data_page_format,
+        )?;
         // Input order is preserved even when `ordered` is false.
         let batches = input.into_iter().map(|batch| {
             validate_file_values_for_write(&batch, &write.write_schema)?;
@@ -315,6 +324,39 @@ impl SyncPlanExecutor {
             .cloned()
             .collect_vec();
         Ok(vec![RecordBatch::try_new(output_schema, columns)?])
+    }
+
+    /// Applies codec and data-page choices while preserving `FILE` annotations.
+    /// Unspecified options and compression levels use parquet-rs defaults.
+    fn parquet_writer_options(
+        write_schema: &StructType,
+        schema: &ArrowSchema,
+        compression_codec: Option<ParquetCompressionCodec>,
+        data_page_format: Option<ParquetDataPageFormat>,
+    ) -> KernelResult<ArrowWriterOptions> {
+        let options = data_file_writer_options(schema, write_schema)?;
+        if compression_codec.is_none() && data_page_format.is_none() {
+            return Ok(options);
+        }
+        let mut properties = WriterProperties::builder();
+        if let Some(codec) = compression_codec {
+            let compression = match codec {
+                ParquetCompressionCodec::Uncompressed => Compression::UNCOMPRESSED,
+                ParquetCompressionCodec::Snappy => Compression::SNAPPY,
+                ParquetCompressionCodec::Gzip => Compression::GZIP(Default::default()),
+                ParquetCompressionCodec::Lz4 => Compression::LZ4,
+                ParquetCompressionCodec::Lz4Raw => Compression::LZ4_RAW,
+                ParquetCompressionCodec::Zstd => Compression::ZSTD(Default::default()),
+            };
+            properties = properties.set_compression(compression);
+        }
+        if let Some(format) = data_page_format {
+            properties = properties.set_writer_version(match format {
+                ParquetDataPageFormat::DataPageV1 => WriterVersion::PARQUET_1_0,
+                ParquetDataPageFormat::DataPageV2 => WriterVersion::PARQUET_2_0,
+            });
+        }
+        Ok(options.with_properties(properties.build()))
     }
 
     fn write_file_result(
@@ -749,9 +791,13 @@ mod tests {
     };
     use crate::object_store::memory::InMemory;
     use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use crate::plans::ir::nodes::{Agg, StatsAgg};
+    use crate::parquet::basic::{Compression, LogicalType, PageType};
+    use crate::parquet::file::reader::FileReader;
+    use crate::parquet::file::serialized_reader::SerializedFileReader;
+    use crate::plans::ir::nodes::{Agg, ParquetDataPageFormat, StatsAgg};
     use crate::plans::{PlanBuilder, PlanExecutorExt};
     use crate::schema::{MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref};
+    use crate::table_properties::ParquetCompressionCodec;
     use crate::unit_test_utils::assert_result_error_with_message;
 
     fn write_plan(
@@ -1059,7 +1105,22 @@ mod tests {
         #[case] expected_write: &[&str],
         #[case] expected_stats: &[&str],
         #[values(false, true)] input_has_field_ids: bool,
+        #[values(
+            (None, Compression::UNCOMPRESSED),
+            (Some(ParquetCompressionCodec::Uncompressed), Compression::UNCOMPRESSED),
+            (Some(ParquetCompressionCodec::Snappy), Compression::SNAPPY),
+            (Some(ParquetCompressionCodec::Gzip), Compression::GZIP(Default::default())),
+            (Some(ParquetCompressionCodec::Lz4), Compression::LZ4),
+            (Some(ParquetCompressionCodec::Lz4Raw), Compression::LZ4_RAW),
+            (Some(ParquetCompressionCodec::Zstd), Compression::ZSTD(Default::default())),
+        )] codec: (Option<ParquetCompressionCodec>, Compression),
+        #[values(
+            (None, PageType::DATA_PAGE),
+            (Some(ParquetDataPageFormat::DataPageV1), PageType::DATA_PAGE),
+            (Some(ParquetDataPageFormat::DataPageV2), PageType::DATA_PAGE_V2),
+        )] page_format: (Option<ParquetDataPageFormat>, PageType),
     ) -> KernelResult<()> {
+        // GIVEN: populated nested inputs, physical field metadata and optional Parquet settings.
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
         let path = Url::parse("memory:///output.parquet")?;
         let stats_type = |with_ids: bool| schema! {
@@ -1094,14 +1155,20 @@ mod tests {
             r#"{"region":"FR"}"#,
         ]), input_schema.clone())?;
         let rows = PlanBuilder::relation_source(executor.create_ref("rows", input_schema, batch)?);
+        // WHEN: the single-file writer executes with the requested physical options.
+        let mut write = WriteParquet::new(write_schema, path.clone()).with_stats_agg(stats_agg);
+        if let Some(codec) = codec.0 { write = write.with_compression_codec(codec); }
+        if let Some(format) = page_format.0 { write = write.with_data_page_format(format); }
         let plan = PlanBuilder::write_parquet(
             [rows.clone(), rows],
-            WriteParquet::new(write_schema, path.clone()).with_stats_agg(stats_agg),
+            write,
         )?
         .build()?;
+        // THEN: output rows, statistics, schema and field IDs survive the codec/page selection.
         write_and_check_output(&executor, plan, expected_write, expected_stats)?;
-        let reader =
-            ParquetRecordBatchReaderBuilder::try_new(get_bytes(executor.storage.store(), &path)?)?;
+        let bytes = get_bytes(executor.storage.store(), &path)?;
+        assert_parquet_physical_options(bytes.clone(), codec.1, page_format.1)?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
         let fields = reader.parquet_schema().root_schema().get_fields();
         assert_eq!(fields.len(), schema_fields.len());
         assert_eq!(fields[0].get_basic_info().id(), 1);
@@ -1110,13 +1177,48 @@ mod tests {
             assert_eq!(stats.get_fields()[0].get_basic_info().id(), 2);
         }
         if let Some(items) = fields.get(2) {
+            assert_eq!(items.get_basic_info().logical_type_ref(), Some(&LogicalType::Map));
             let entries = items.get_fields()[0].get_fields();
             assert_eq!(entries[0].get_basic_info().id(), 4);
+            assert_eq!(
+                entries[0].get_basic_info().logical_type_ref(), Some(&LogicalType::String),
+            );
             assert_eq!(entries[1].get_basic_info().id(), 5);
+            assert_eq!(
+                entries[1].get_basic_info().logical_type_ref(), Some(&LogicalType::List),
+            );
             let element = &entries[1].get_fields()[0].get_fields()[0];
             assert_eq!(element.get_basic_info().id(), 6);
             assert_eq!(element.get_fields()[0].get_basic_info().id(), 7);
         }
+        if let Some(region) = fields.get(3) {
+            assert_eq!(region.get_basic_info().logical_type_ref(), Some(&LogicalType::String));
+        }
+        Ok(())
+    }
+
+    fn assert_parquet_physical_options(
+        bytes: Bytes,
+        compression: Compression,
+        page_type: PageType,
+    ) -> KernelResult<()> {
+        let reader = SerializedFileReader::new(bytes)?;
+        for index in 0..reader.num_row_groups() {
+            let group = reader.get_row_group(index)?;
+            for column in 0..group.num_columns() {
+                assert_eq!(group.metadata().column(column).compression(), compression);
+                let mut pages = group.get_column_page_reader(column)?;
+                let mut data_pages = 0;
+                while let Some(page) = pages.get_next_page()? {
+                    if page.page_type() != PageType::DICTIONARY_PAGE {
+                        assert_eq!(page.page_type(), page_type);
+                        data_pages += 1;
+                    }
+                }
+                assert!(data_pages > 0, "populated column must contain a data page");
+            }
+        }
+        assert!(reader.num_row_groups() > 0);
         Ok(())
     }
 
@@ -1206,7 +1308,12 @@ mod tests {
         #[case] problem: Option<&str>,
         #[case] expected_file: &[&str],
         #[values(false, true)] valid_prefix: bool,
+        #[values(
+            None, Some(ParquetDataPageFormat::DataPageV1), Some(ParquetDataPageFormat::DataPageV2),
+        )]
+        page_format: Option<ParquetDataPageFormat>,
     ) -> KernelResult<()> {
+        // GIVEN: FILE values and field IDs with default or explicit codec/page options.
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
         let path = Url::parse("memory:///output.parquet")?;
         let original = Bytes::from_static(b"original contents");
@@ -1226,13 +1333,17 @@ mod tests {
                     .map(PlanBuilder::relation_source)
             })
             .collect::<KernelResult<Vec<_>>>()?;
-        let write = PlanBuilder::write_parquet(
-            inputs,
-            WriteParquet::new(schema.clone(), path.clone()).with_overwrite(true),
-        )?
-        .project_file_meta()?
-        .build()?;
+        // WHEN: the writer validates and persists the FILE-annotated schema.
+        let mut config = WriteParquet::new(schema.clone(), path.clone()).with_overwrite(true);
+        if let Some(format) = page_format {
+            config = config.with_compression_codec(ParquetCompressionCodec::Snappy)
+                .with_data_page_format(format);
+        }
+        let write = PlanBuilder::write_parquet(inputs, config)?
+            .project_file_meta()?
+            .build()?;
         let result = executor.execute_plan_into::<FileMeta>(write);
+        // THEN: invalid values preserve the destination; valid values retain FILE and field IDs.
         let problem = if cfg!(feature = "arrow-60") {
             problem
         } else {
@@ -1248,10 +1359,15 @@ mod tests {
         #[cfg(feature = "arrow-60")]
         {
             let file = result?;
-            let reader = ParquetRecordBatchReaderBuilder::try_new(get_bytes(
-                executor.storage.store(),
-                &file.location,
-            )?)?;
+            let bytes = get_bytes(executor.storage.store(), &file.location)?;
+            assert_parquet_physical_options(
+                bytes.clone(),
+                if page_format.is_some() { Compression::SNAPPY } else { Compression::UNCOMPRESSED },
+                if page_format == Some(ParquetDataPageFormat::DataPageV2) {
+                    PageType::DATA_PAGE_V2
+                } else { PageType::DATA_PAGE },
+            )?;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
             let groups = file_groups(reader.parquet_schema().root_schema());
             assert_eq!(groups.len(), 1);
             assert_eq!(groups[0].path, "file");

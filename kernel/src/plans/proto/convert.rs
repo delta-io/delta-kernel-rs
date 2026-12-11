@@ -21,8 +21,8 @@ use crate::expressions::{
 };
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, InnerJoin, JoinKey, JoinKeyField, JoinKeyType,
-    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values,
-    WriteJson, WriteParquet,
+    Operator, ParquetDataPageFormat, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
+    ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -32,6 +32,7 @@ use crate::schema::{
 };
 #[cfg(feature = "geo-type-in-dev")]
 use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
+use crate::table_properties::ParquetCompressionCodec;
 use crate::{FileMeta, FileSlice, KernelError, KernelResult};
 
 // === Helpers ===
@@ -248,6 +249,12 @@ impl From<&WriteParquet> for proto_plan::WriteParquetNode {
             file_path: node.file_path.to_string(),
             overwrite: node.overwrite,
             ordered: node.ordered,
+            compression_codec: node
+                .compression_codec
+                .map(|codec| proto_plan::ParquetCompressionCodec::from(codec) as i32),
+            data_page_format: node
+                .data_page_format
+                .map(|format| proto_plan::ParquetDataPageFormat::from(format) as i32),
             write_schema: Some(node.write_schema.as_ref().into()),
             stats_agg: node
                 .stats_agg
@@ -257,6 +264,28 @@ impl From<&WriteParquet> for proto_plan::WriteParquetNode {
                     agg: Some((&stats.agg).into()),
                 })
                 .collect(),
+        }
+    }
+}
+
+impl From<ParquetCompressionCodec> for proto_plan::ParquetCompressionCodec {
+    fn from(codec: ParquetCompressionCodec) -> Self {
+        match codec {
+            ParquetCompressionCodec::Uncompressed => Self::Uncompressed,
+            ParquetCompressionCodec::Snappy => Self::Snappy,
+            ParquetCompressionCodec::Gzip => Self::Gzip,
+            ParquetCompressionCodec::Lz4 => Self::Lz4,
+            ParquetCompressionCodec::Lz4Raw => Self::Lz4Raw,
+            ParquetCompressionCodec::Zstd => Self::Zstd,
+        }
+    }
+}
+
+impl From<ParquetDataPageFormat> for proto_plan::ParquetDataPageFormat {
+    fn from(format: ParquetDataPageFormat) -> Self {
+        match format {
+            ParquetDataPageFormat::DataPageV1 => Self::DataPageV1,
+            ParquetDataPageFormat::DataPageV2 => Self::DataPageV2,
         }
     }
 }
@@ -1213,8 +1242,9 @@ mod tests {
     use crate::mumbling::tests::encode_positions;
     use crate::plans::ir::nodes::{
         Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin, JoinKey,
-        JoinKeyField, JoinKeyType, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
-        ScanParquet, SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
+        JoinKeyField, JoinKeyType, Operator, ParquetDataPageFormat, PrefixSum, Project,
+        RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll, Values,
+        WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1231,6 +1261,7 @@ mod tests {
     };
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
+    use crate::table_properties::ParquetCompressionCodec;
     use crate::{FileMeta, FileSlice, KernelResult};
 
     // === Test helpers ===
@@ -1608,15 +1639,32 @@ mod tests {
     }
 
     #[rstest]
-    #[case::json(FileType::Json, false)]
-    #[case::parquet(FileType::Parquet, false)]
-    #[case::parquet_stats(FileType::Parquet, true)]
+    #[case::json(FileType::Json, false, None, None)]
+    #[case::parquet(FileType::Parquet, false, None, None)]
+    #[case::parquet_stats(FileType::Parquet, true, None, None)]
+    #[case::uncompressed(
+        FileType::Parquet, false, Some((ParquetCompressionCodec::Uncompressed, 1)), None
+    )]
+    #[case::snappy_v1(
+        FileType::Parquet, true, Some((ParquetCompressionCodec::Snappy, 2)),
+        Some((ParquetDataPageFormat::DataPageV1, 1))
+    )]
+    #[case::gzip_v2(
+        FileType::Parquet, true, Some((ParquetCompressionCodec::Gzip, 3)),
+        Some((ParquetDataPageFormat::DataPageV2, 2))
+    )]
+    #[case::lz4(FileType::Parquet, false, Some((ParquetCompressionCodec::Lz4, 4)), None)]
+    #[case::lz4_raw(FileType::Parquet, false, Some((ParquetCompressionCodec::Lz4Raw, 5)), None)]
+    #[case::zstd(FileType::Parquet, false, Some((ParquetCompressionCodec::Zstd, 6)), None)]
     fn from_write(
         #[case] file_type: FileType,
         #[case] with_stats: bool,
+        #[case] codec: Option<(ParquetCompressionCodec, i32)>,
+        #[case] format: Option<(ParquetDataPageFormat, i32)>,
         #[values(false, true)] overwrite: bool,
         #[values(false, true)] ordered: bool,
     ) -> KernelResult<()> {
+        // GIVEN: a write with optional statistics and Parquet physical settings.
         let node = WriteJson {
             file_path: Url::parse("memory:///output%20file")?,
             overwrite,
@@ -1641,14 +1689,17 @@ mod tests {
                 };
                 let input =
                     PlanBuilder::scan_parquet([sample_file_meta()], &[], node.schema.clone())?;
-                let plan = PlanBuilder::write_parquet(
-                    [input],
-                    WriteParquet::new(node.schema.clone(), node.file_path.clone())
-                        .with_stats_agg(stats_agg)
-                        .with_overwrite(overwrite)
-                        .with_ordered(ordered),
-                )?
-                .build()?;
+                let mut write = WriteParquet::new(node.schema.clone(), node.file_path.clone())
+                    .with_stats_agg(stats_agg)
+                    .with_overwrite(overwrite)
+                    .with_ordered(ordered);
+                if let Some((codec, _)) = codec {
+                    write = write.with_compression_codec(codec);
+                }
+                if let Some((format, _)) = format {
+                    write = write.with_data_page_format(format);
+                }
+                let plan = PlanBuilder::write_parquet([input], write)?.build()?;
                 let Operator::WriteParquet(write) = &plan.nodes.last().unwrap().op else {
                     panic!("expected WriteParquet");
                 };
@@ -1659,7 +1710,21 @@ mod tests {
                 };
                 assert_eq!(write.output_schema.as_ref(), &expected);
                 assert_eq!(write.output_schema, plan.schema);
-                let proto = proto_plan::WriteParquetNode::from(write);
+                // WHEN: the public wire API serializes the plan and a consumer decodes it.
+                let Some(proto_op::operation::Op::QueryPlan(mut proto)) =
+                    decode(&Operation::QueryPlan(plan)).op
+                else {
+                    panic!("expected QueryPlan");
+                };
+                let Some(proto_plan::operator::Op::WriteParquet(proto)) =
+                    proto.nodes.pop().unwrap().op.unwrap().op
+                else {
+                    panic!("expected WriteParquet");
+                };
+
+                // THEN: physical settings retain presence alongside schemas, statistics and flags.
+                assert_eq!(proto.compression_codec, codec.map(|(_, value)| value));
+                assert_eq!(proto.data_page_format, format.map(|(_, value)| value));
                 assert_eq!(proto.output_schema, Some((&expected).into()));
                 let expected_stats = if with_stats {
                     vec![proto_plan::write_parquet_node::StatsAgg {
