@@ -423,6 +423,18 @@ pub enum ParquetCompressionCodec {
     Lz4Raw,
 }
 
+/// Format of Parquet data pages selected by `delta.parquet.format.version`.
+///
+/// Depending on the engine, selecting a format may also change the Parquet footer version and
+/// default encodings.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ParquetDataPageFormat {
+    /// DataPageV1 pages, compatible with Parquet format `1.0.0`.
+    DataPageV1,
+    /// DataPageV2 pages, compatible with Parquet format `2.MINOR.PATCH`.
+    DataPageV2,
+}
+
 /// One CHECK constraint: its name and the raw SQL stored under `delta.constraints.<name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckConstraint {

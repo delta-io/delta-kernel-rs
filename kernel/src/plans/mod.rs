@@ -165,6 +165,22 @@ pub trait PlanExecutor: AsAny {
         self.execute_op(Operation::QueryPlan(plan))
     }
 
+    /// Executes `plan` and retains its result for use as a
+    /// [`RelationSource`](ir::nodes::Operator::RelationSource) in another plan.
+    /// The executor may include `name` in the returned [`RelationId`] as a debugging aid.
+    ///
+    /// The connector manages the lifetimes of retained relations and decides when to drop them.
+    /// For example, refs passed to or created by a [`Declarative`](crate::transaction::Declarative)
+    /// transaction must stay valid for the duration of the transaction. The connector is
+    /// responsible for dropping the underlying data when the transaction is complete.
+    ///
+    /// The default implementation returns an unsupported-operation error.
+    fn execute_and_retain(&self, _name: &str, _plan: Plan) -> KernelResult<RelationRef> {
+        Err(KernelError::unsupported(
+            "This executor does not support retaining relations",
+        ))
+    }
+
     /// Reads a parquet file's footer (schema and, in future, row-group stats) via a
     /// [`IoOperation::ParquetFooter`] op.
     fn read_parquet_footer(&self, file: FileMeta) -> KernelResult<ParquetFooter> {
@@ -211,28 +227,6 @@ pub trait PlanExecutorExt: PlanExecutor {
 }
 
 impl<E: PlanExecutor + ?Sized> PlanExecutorExt for E {}
-
-/// A [`PlanExecutor`] that can retain relations within its own lifetime.
-///
-/// The connector creates and owns the scoped executor.
-///
-/// Implementations should release every relation retained through
-/// [`execute_and_retain`](Self::execute_and_retain) when this executor is dropped. A
-/// [`RelationRef`] may outlive the executor, but reading it after the executor is dropped must
-/// return an error. Reading a ref through a scoped executor other than the one that produced it
-/// is also an error.
-pub trait ScopedPlanExecutor: PlanExecutor {
-    /// Executes `plan` and retains its terminal relation in the engine, returning a handle that
-    /// can be used as a [`RelationSource`](ir::nodes::Operator::RelationSource) in another plan.
-    /// `name` is a debug-only identifier that an executor may embed in the resulting
-    /// [`RelationId`] to identify its source. The handle is valid until this scoped executor is
-    /// dropped.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the plan cannot be executed or its result cannot be retained.
-    fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef>;
-}
 
 /// The result of executing an [`Operation`].
 ///

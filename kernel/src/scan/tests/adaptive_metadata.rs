@@ -19,8 +19,8 @@ use crate::content_tree::test_utils::{
 use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
-use crate::expressions::{Expression, Predicate as Pred, Scalar, col, lit};
-use crate::scan::{Scan, ScanMetadata};
+use crate::expressions::{Expression, Predicate as Pred, Scalar, col, column_name, lit};
+use crate::scan::{Scan, ScanMetadata, StatsOptions};
 use crate::schema::{
     ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType, schema_ref,
 };
@@ -335,13 +335,23 @@ enum SchemaChange {
 }
 
 /// Tree files are pruned by their `content_stats`, which are matched to the table's columns by
-/// field ID, so a schema change after the checkpoint action still prunes them.
+/// field ID, so a schema change after the checkpoint action still prunes them. Content stats
+/// record no collation bounds, so requesting them changes nothing.
 #[rstest]
-#[case::checkpoint_schema(SchemaChange::Unchanged)]
-#[case::column_added_after_checkpoint(SchemaChange::AddColumn)]
-#[case::column_dropped_after_checkpoint(SchemaChange::DropColumn)]
-#[case::column_renamed_after_checkpoint(SchemaChange::RenameColumn)]
-fn data_skipping_prunes_tree_files_by_content_stats(#[case] schema_change: SchemaChange) {
+#[case::json_only(StatsOptions::json_only())]
+#[case::collation_stats_requested(
+    StatsOptions::json_only().with_collation_stats("test.ASCII_CI.1", [column_name!("name")])
+)]
+fn data_skipping_prunes_tree_files_by_content_stats(
+    #[case] stats_options: StatsOptions,
+    #[values(
+        SchemaChange::Unchanged,
+        SchemaChange::AddColumn,
+        SchemaChange::DropColumn,
+        SchemaChange::RenameColumn
+    )]
+    schema_change: SchemaChange,
+) {
     // GIVEN: a checkpoint whose root manifest records `content_stats` for `low.parquet` and
     // `high.parquet` under the checkpoint's schema.
     let (engine, _) = setup_adaptive_metadata_table();
@@ -401,6 +411,7 @@ fn data_skipping_prunes_tree_files_by_content_stats(#[case] schema_change: Schem
     let scan = snapshot_at(&engine, version)
         .scan_builder()
         .with_predicate(predicate)
+        .with_stats(stats_options)
         .build()
         .unwrap();
     let paths: Vec<_> = get_files_for_scan(scan, &engine)
