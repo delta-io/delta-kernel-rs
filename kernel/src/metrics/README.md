@@ -43,23 +43,27 @@ use span-close timing.
 
 ## Declarative checkpoint completion
 
-`DeclarativeCheckpointWriteReport` reports one `write_declarative_checkpoint` attempt through
-`DeclarativeCheckpointWriteSuccess` on success or `DeclarativeCheckpointWriteFailure` on error.
-The report outcome selects the event variant, which the error channel preserves. It distinguishes
-an existing checkpoint file from other failures by stage, retaining partial state without changing
-the returned error. An existing file reported during hint handling remains a hint error.
-The report groups measurements into `planning`, `write`, and `hint`. Planning copies selected
-input sizes and the commit range from `MetadataPlanningReport` and retains input-checkpoint lookup
-metrics in `planning.input_checkpoint`. Input sizes describe planned replay files, not measured
-reads, and exclude `_last_checkpoint` hint reads and writes. Numeric measurements default to zero,
-which may also be an observed value; use the report outcome and `hint.outcome` to interpret them.
-Commit versions and input-checkpoint discovery remain optional. Total elapsed time includes hint
-handling and stops before report encoding and callback delivery.
+`DeclarativeCheckpointWriteReport` reports every `write_declarative_checkpoint` attempt through
+`DeclarativeCheckpointWriteCompleted`. Its typed outcome distinguishes planning, execution,
+validation and existing-file failures from `CheckpointWritten { output, hint }`, which carries
+validated counts and bytes even when hint handling fails. Hint handling is `Written`,
+`SkippedNewer`, or `Failed`, each carrying its measurements. Early failures have neither validated
+output nor hint handling. An existing file reported during hint handling remains a hint failure.
+Original API errors are preserved.
 
-Write output counts and bytes are valid after successful validation, on success or hint failure,
-and survive newer-hint skips. `hint.serialized_size_bytes` means prepared JSON bytes, not bytes
-confirmed written; it is zero before serialization succeeds or when the hint is skipped. Imperative
-checkpoint events
+The report retains `planning` measurements and top-level `execution_duration_ns`, including failed
+execution or result decoding. Planning copies selected input sizes and the commit range from
+`MetadataPlanningReport` and retains input-checkpoint lookup metrics in
+`planning.input_checkpoint`. Input sizes describe planned replay files, not measured reads, and
+exclude `_last_checkpoint` hint reads and writes. Numeric measurements default to zero, which may
+also be an observed value. Commit versions and input-checkpoint discovery remain optional. Total
+elapsed time includes hint handling and stops before report encoding and callback delivery.
+
+Hint `serialized_size_bytes` means prepared JSON bytes, not confirmed bytes written; it is zero
+before serialization succeeds or when the hint is skipped. Flat span labels and C fields derive
+from the typed outcome. The private attribute decoder assembles the outcome after recording all
+fields; unknown or inconsistent labels warn and produce `ValidationError` without validated output.
+The completion emitter uses one span without a synthetic error event. Imperative checkpoint events
 retain their existing data-completion timing and iterator counters. Declarative execution does not
 expose those internal processing counters.
 

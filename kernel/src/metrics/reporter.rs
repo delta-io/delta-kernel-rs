@@ -17,7 +17,6 @@ use super::events::{
     storage_metric_from_attrs,
 };
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
-use crate::metrics::DeclarativeCheckpointWriteOutcome;
 
 // ====================================================================
 // MetricsReporter trait + LoggingMetricsReporter
@@ -124,15 +123,9 @@ where
         };
         let event = match metadata.name() {
             DeclarativeCheckpointWriteReport::SPAN_NAME => {
-                // A per-layer filter can retain this span while dropping its error event.
-                let report = DeclarativeCheckpointWriteReport::from_attrs(attrs);
-                Some(
-                    if report.outcome == DeclarativeCheckpointWriteOutcome::Success {
-                        MetricEvent::DeclarativeCheckpointWriteSuccess(report)
-                    } else {
-                        MetricEvent::DeclarativeCheckpointWriteFailure(report)
-                    },
-                )
+                Some(MetricEvent::DeclarativeCheckpointWriteCompleted(
+                    DeclarativeCheckpointWriteReport::from_attrs(attrs),
+                ))
             }
             ScanPlanReport::SPAN_NAME => Some(MetricEvent::ScanPlanGenerationCompleted(
                 ScanPlanReport::from_attrs(attrs),
@@ -465,58 +458,58 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::written(
-        DeclarativeCheckpointWriteOutcome::Success,
-        DeclarativeCheckpointHintWriteOutcome::Written,
-        SelectedCheckpointType::V1,
-        true,
-        true
-    )]
-    #[case::skipped(
-        DeclarativeCheckpointWriteOutcome::Success,
-        DeclarativeCheckpointHintWriteOutcome::SkippedNewer,
-        SelectedCheckpointType::V2,
-        true,
-        true
-    )]
-    #[case::executor(
-        DeclarativeCheckpointWriteOutcome::PlanningError,
-        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
-        SelectedCheckpointType::V2,
-        false,
-        false
-    )]
-    #[case::execution(
-        DeclarativeCheckpointWriteOutcome::ExecutionError,
-        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
-        SelectedCheckpointType::V1,
-        true,
-        false
-    )]
-    #[case::validation(
-        DeclarativeCheckpointWriteOutcome::ValidationError,
-        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
-        SelectedCheckpointType::V2,
-        true,
-        true
-    )]
-    #[case::hint(
-        DeclarativeCheckpointWriteOutcome::HintError,
-        DeclarativeCheckpointHintWriteOutcome::Error,
-        SelectedCheckpointType::V1,
-        true,
-        true
-    )]
-    #[case::file_already_exists(
-        DeclarativeCheckpointWriteOutcome::FileAlreadyExists,
-        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
-        SelectedCheckpointType::V1,
-        true,
-        false
-    )]
+    #[case("success", "error")]
+    #[case("hint_error", "written")]
+    #[case("unknown_outcome", "written")]
+    fn checkpoint_write_invalid_outcome_labels_discard_unvalidated_output(
+        #[case] outcome: &str,
+        #[case] hint_outcome: &str,
+    ) {
+        // GIVEN: wire fields that claim output with inconsistent or unknown terminal outcomes.
+        ensure_metrics_compatible_global_subscriber();
+        let reporter = Arc::new(CapturingReporter::default());
+        let subscriber = registry().with(ReportGeneratorLayer::new(reporter.clone()));
+        let operation_id = MetricId::new();
+
+        // WHEN: the reporting layer decodes the complete attempt.
+        with_default(subscriber, || {
+            let _span = info_span!(
+                DeclarativeCheckpointWriteReport::SPAN_NAME,
+                report = Empty,
+                operation_id = %operation_id,
+                outcome,
+                hint_outcome,
+                hint_duration_ns = 11_u64,
+                hint_serialized_size_bytes = 23_u64,
+                num_actions = 11_u64,
+                num_add_files = 7_u64,
+                size_in_bytes = 23_u64,
+            )
+            .entered();
+        });
+
+        // THEN: the invalid payload cannot become a completed checkpoint with validated output.
+        let events = reporter.events();
+        let [MetricEvent::DeclarativeCheckpointWriteCompleted(report)] = events.as_slice() else {
+            panic!("expected one checkpoint completion report: {events:?}");
+        };
+        assert_eq!(report.ctx.operation_id, operation_id);
+        assert_eq!(
+            report.outcome,
+            DeclarativeCheckpointWriteOutcome::ValidationError
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::written("written", SelectedCheckpointType::V1, true, true)]
+    #[case::skipped("skipped", SelectedCheckpointType::V2, true, true)]
+    #[case::executor("executor", SelectedCheckpointType::V2, false, false)]
+    #[case::execution("execution", SelectedCheckpointType::V1, true, false)]
+    #[case::validation("validation", SelectedCheckpointType::V2, true, true)]
+    #[case::hint("hint", SelectedCheckpointType::V1, true, true)]
+    #[case::file_already_exists("file_already_exists", SelectedCheckpointType::V1, true, false)]
     fn checkpoint_write_completion_preserves_partial_state_and_explicit_duration(
-        #[case] outcome: DeclarativeCheckpointWriteOutcome,
-        #[case] hint: DeclarativeCheckpointHintWriteOutcome,
+        #[case] scenario: &str,
         #[case] checkpoint_type: SelectedCheckpointType,
         #[case] populated: bool,
         #[case] resolved: bool,
@@ -578,23 +571,39 @@ mod tests {
                         }),
                     }),
                 },
-                write: CheckpointWriteMetrics {
-                    duration_ns: 5,
-                    num_actions: 2,
-                    num_add_files: 1,
-                    size_in_bytes: 17,
-                },
-                hint: CheckpointHintWriteMetrics {
-                    duration_ns: 11,
-                    serialized_size_bytes: 23,
-                    ..Default::default()
-                },
+                execution_duration_ns: 5,
                 ..report
             };
         }
-        report.outcome = outcome;
+        let output = CheckpointWriteMetrics {
+            num_actions: 2,
+            num_add_files: 1,
+            size_in_bytes: 17,
+        };
+        let hint = CheckpointHintWriteMetrics {
+            duration_ns: 11,
+            serialized_size_bytes: if scenario == "skipped" { 0 } else { 23 },
+        };
+        report.outcome = match scenario {
+            "written" => DeclarativeCheckpointWriteOutcome::CheckpointWritten {
+                output,
+                hint: DeclarativeCheckpointHintWriteOutcome::Written(hint),
+            },
+            "skipped" => DeclarativeCheckpointWriteOutcome::CheckpointWritten {
+                output,
+                hint: DeclarativeCheckpointHintWriteOutcome::SkippedNewer(hint),
+            },
+            "hint" => DeclarativeCheckpointWriteOutcome::CheckpointWritten {
+                output,
+                hint: DeclarativeCheckpointHintWriteOutcome::Failed(hint),
+            },
+            "executor" => DeclarativeCheckpointWriteOutcome::PlanningError,
+            "execution" => DeclarativeCheckpointWriteOutcome::ExecutionError,
+            "validation" => DeclarativeCheckpointWriteOutcome::ValidationError,
+            "file_already_exists" => DeclarativeCheckpointWriteOutcome::FileAlreadyExists,
+            _ => panic!("unexpected checkpoint metric scenario: {scenario}"),
+        };
         report.duration_ns = 79;
-        report.hint.outcome = hint;
         let display = report.to_string();
         assert!(display.starts_with(&format!(
             "DeclarativeCheckpointWriteReport(operation_id={}, table_id={:?}, table_path={:?}, \
@@ -621,7 +630,7 @@ mod tests {
         }
         assert!(display.ends_with(')'));
         assert!(display.contains("duration_ns=79"));
-        assert!(display.contains(&format!("outcome={outcome}")));
+        assert!(display.contains(&format!("outcome={}", report.outcome)));
         assert!(!display.contains("private_schema_field"));
         assert!(!display.contains("private-sidecar"));
         assert!(!display.contains("MetricContext"));
@@ -642,17 +651,10 @@ mod tests {
         let [event] = events.as_slice() else {
             panic!("expected one write report: {events:?}");
         };
-        let (actual, failed) = match event {
-            MetricEvent::DeclarativeCheckpointWriteSuccess(actual) => (actual, false),
-            MetricEvent::DeclarativeCheckpointWriteFailure(actual) => (actual, true),
-            _ => panic!("expected a checkpoint write report: {events:?}"),
+        let MetricEvent::DeclarativeCheckpointWriteCompleted(actual) = event else {
+            panic!("expected a checkpoint write report: {events:?}");
         };
         assert_eq!(format!("{actual:?}"), format!("{report:?}"));
-        assert_eq!(
-            failed,
-            outcome != DeclarativeCheckpointWriteOutcome::Success,
-            "wrong callback kind for {outcome}: {event:?}"
-        );
         let mut event = events[0].clone().into_failure();
         event.set_duration_if_applicable(Duration::from_secs(5));
         assert_eq!(format!("{event:?}"), format!("{:?}", events[0]));

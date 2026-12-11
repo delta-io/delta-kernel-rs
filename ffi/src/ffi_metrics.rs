@@ -802,10 +802,8 @@ pub enum MetricEvent {
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
     /// Scan-plan report with callback-scoped borrowed fields.
     ScanPlanGenerationCompleted(ScanPlanReport),
-    /// Successful report with callback-scoped borrowed fields.
-    DeclarativeCheckpointWriteSuccess(DeclarativeCheckpointWriteReport),
-    /// Failed report and partial state with callback-scoped borrowed fields.
-    DeclarativeCheckpointWriteFailure(DeclarativeCheckpointWriteReport),
+    /// Terminal report with callback-scoped borrowed fields for every outcome.
+    DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -825,9 +823,7 @@ impl MetricEvent {
     pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Option<Self> {
         use kernel::MetricEvent as K;
         Some(match event {
-            K::ScanPlanGenerationCompleted(_)
-            | K::DeclarativeCheckpointWriteSuccess(_)
-            | K::DeclarativeCheckpointWriteFailure(_) => {
+            K::ScanPlanGenerationCompleted(_) | K::DeclarativeCheckpointWriteCompleted(_) => {
                 return None;
             }
             K::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
@@ -1153,19 +1149,8 @@ pub(crate) fn with_ffi_event(event: &kernel::MetricEvent, f: impl FnOnce(MetricE
         kernel::MetricEvent::ScanPlanGenerationCompleted(report) => {
             scan_plan::with_event(report, f)
         }
-        kernel::MetricEvent::DeclarativeCheckpointWriteSuccess(report) => {
-            declarative_checkpoint_write::with_event(
-                report,
-                MetricEvent::DeclarativeCheckpointWriteSuccess,
-                f,
-            )
-        }
-        kernel::MetricEvent::DeclarativeCheckpointWriteFailure(report) => {
-            declarative_checkpoint_write::with_event(
-                report,
-                MetricEvent::DeclarativeCheckpointWriteFailure,
-                f,
-            )
+        kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report) => {
+            declarative_checkpoint_write::with_event(report, f)
         }
         _ => {
             if let Some(event) = MetricEvent::from_kernel(event) {

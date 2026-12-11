@@ -26,14 +26,18 @@ pub enum DeclarativeCheckpointWriteOutcome {
     FileAlreadyExists,
 }
 
-impl From<kernel::DeclarativeCheckpointWriteOutcome> for DeclarativeCheckpointWriteOutcome {
-    fn from(value: kernel::DeclarativeCheckpointWriteOutcome) -> Self {
+impl From<&kernel::DeclarativeCheckpointWriteOutcome> for DeclarativeCheckpointWriteOutcome {
+    fn from(value: &kernel::DeclarativeCheckpointWriteOutcome) -> Self {
         match value {
-            kernel::DeclarativeCheckpointWriteOutcome::Success => Self::Success,
+            kernel::DeclarativeCheckpointWriteOutcome::CheckpointWritten { hint, .. } => match hint
+            {
+                kernel::DeclarativeCheckpointHintWriteOutcome::Written(_)
+                | kernel::DeclarativeCheckpointHintWriteOutcome::SkippedNewer(_) => Self::Success,
+                kernel::DeclarativeCheckpointHintWriteOutcome::Failed(_) => Self::HintError,
+            },
             kernel::DeclarativeCheckpointWriteOutcome::PlanningError => Self::PlanningError,
             kernel::DeclarativeCheckpointWriteOutcome::ExecutionError => Self::ExecutionError,
             kernel::DeclarativeCheckpointWriteOutcome::ValidationError => Self::ValidationError,
-            kernel::DeclarativeCheckpointWriteOutcome::HintError => Self::HintError,
             kernel::DeclarativeCheckpointWriteOutcome::FileAlreadyExists => Self::FileAlreadyExists,
         }
     }
@@ -55,13 +59,14 @@ pub enum DeclarativeCheckpointHintWriteOutcome {
     Error,
 }
 
-impl From<kernel::DeclarativeCheckpointHintWriteOutcome> for DeclarativeCheckpointHintWriteOutcome {
-    fn from(value: kernel::DeclarativeCheckpointHintWriteOutcome) -> Self {
+impl From<&kernel::DeclarativeCheckpointHintWriteOutcome>
+    for DeclarativeCheckpointHintWriteOutcome
+{
+    fn from(value: &kernel::DeclarativeCheckpointHintWriteOutcome) -> Self {
         match value {
-            kernel::DeclarativeCheckpointHintWriteOutcome::NotAttempted => Self::NotAttempted,
-            kernel::DeclarativeCheckpointHintWriteOutcome::Written => Self::Written,
-            kernel::DeclarativeCheckpointHintWriteOutcome::SkippedNewer => Self::SkippedNewer,
-            kernel::DeclarativeCheckpointHintWriteOutcome::Error => Self::Error,
+            kernel::DeclarativeCheckpointHintWriteOutcome::Written(_) => Self::Written,
+            kernel::DeclarativeCheckpointHintWriteOutcome::SkippedNewer(_) => Self::SkippedNewer,
+            kernel::DeclarativeCheckpointHintWriteOutcome::Failed(_) => Self::Error,
         }
     }
 }
@@ -103,9 +108,19 @@ pub struct DeclarativeCheckpointWriteReport {
 
 pub(super) fn with_event(
     event: &kernel::DeclarativeCheckpointWriteReport,
-    event_kind: fn(DeclarativeCheckpointWriteReport) -> MetricEvent,
     f: impl FnOnce(MetricEvent),
 ) {
+    let (output, hint) = match &event.outcome {
+        kernel::DeclarativeCheckpointWriteOutcome::CheckpointWritten { output, hint } => {
+            (Some(output), Some(hint))
+        }
+        _ => (None, None),
+    };
+    let hint_metrics = hint.map(|hint| match hint {
+        kernel::DeclarativeCheckpointHintWriteOutcome::Written(metrics)
+        | kernel::DeclarativeCheckpointHintWriteOutcome::SkippedNewer(metrics)
+        | kernel::DeclarativeCheckpointHintWriteOutcome::Failed(metrics) => metrics,
+    });
     let info = event
         .planning
         .input_checkpoint
@@ -130,10 +145,10 @@ pub(super) fn with_event(
             ctx: (&event.ctx).into(),
             version: event.version,
             checkpoint_type: event.checkpoint_type.into(),
-            outcome: event.outcome.into(),
+            outcome: (&event.outcome).into(),
             duration_ns: event.duration_ns,
             planning_duration_ns: event.planning.duration_ns,
-            execution_duration_ns: event.write.duration_ns,
+            execution_duration_ns: event.execution_duration_ns,
             num_plan_nodes: event.planning.num_plan_nodes,
             total_json_bytes: event.planning.total_json_bytes,
             total_parquet_bytes: event.planning.total_parquet_bytes,
@@ -142,14 +157,18 @@ pub(super) fn with_event(
             checkpoint: checkpoint
                 .as_ref()
                 .map_or(std::ptr::null(), std::ptr::from_ref),
-            num_actions: event.write.num_actions,
-            num_add_files: event.write.num_add_files,
-            size_in_bytes: event.write.size_in_bytes,
-            hint_outcome: event.hint.outcome.into(),
-            hint_duration_ns: event.hint.duration_ns,
-            hint_serialized_size_bytes: event.hint.serialized_size_bytes,
+            num_actions: output.map_or(0, |output| output.num_actions),
+            num_add_files: output.map_or(0, |output| output.num_add_files),
+            size_in_bytes: output.map_or(0, |output| output.size_in_bytes),
+            hint_outcome: hint.map_or(
+                DeclarativeCheckpointHintWriteOutcome::NotAttempted,
+                Into::into,
+            ),
+            hint_duration_ns: hint_metrics.map_or(0, |metrics| metrics.duration_ns),
+            hint_serialized_size_bytes: hint_metrics
+                .map_or(0, |metrics| metrics.serialized_size_bytes),
         };
-        f(event_kind(record));
+        f(MetricEvent::DeclarativeCheckpointWriteCompleted(record));
     }) {
         tracing::warn!(%error, "Failed to convert checkpoint-write metric checkpoint information");
     }
@@ -173,7 +192,10 @@ mod tests {
     #[cfg(feature = "declarative-plans")]
     use crate::{free_engine, free_snapshot};
 
-    fn report(present: bool) -> kernel::DeclarativeCheckpointWriteReport {
+    fn report(
+        present: bool,
+        hint: fn(kernel::CheckpointHintWriteMetrics) -> KernelHint,
+    ) -> kernel::DeclarativeCheckpointWriteReport {
         kernel::DeclarativeCheckpointWriteReport {
             ctx: kernel::MetricContext {
                 table_id: Some("table-id".into()),
@@ -183,8 +205,19 @@ mod tests {
             },
             version: 0,
             checkpoint_type: SelectedCheckpointType::V2,
-            outcome: kernel::DeclarativeCheckpointWriteOutcome::Success,
+            outcome: KernelOutcome::CheckpointWritten {
+                output: kernel::CheckpointWriteMetrics {
+                    num_actions: if present { 2 } else { 0 },
+                    num_add_files: if present { 1 } else { 0 },
+                    size_in_bytes: if present { 17 } else { 0 },
+                },
+                hint: hint(kernel::CheckpointHintWriteMetrics {
+                    duration_ns: if present { 11 } else { 0 },
+                    serialized_size_bytes: if present { 23 } else { 0 },
+                }),
+            },
             duration_ns: 19,
+            execution_duration_ns: if present { 5 } else { 0 },
             planning: kernel::CheckpointPlanningMetrics {
                 duration_ns: if present { 3 } else { 0 },
                 num_plan_nodes: if present { 13 } else { 0 },
@@ -202,87 +235,64 @@ mod tests {
                 commit_start_version: present.then_some(0),
                 commit_end_version: present.then_some(2),
             },
-            write: kernel::CheckpointWriteMetrics {
-                duration_ns: if present { 5 } else { 0 },
-                num_actions: if present { 2 } else { 0 },
-                num_add_files: if present { 1 } else { 0 },
-                size_in_bytes: if present { 17 } else { 0 },
-            },
-            hint: kernel::CheckpointHintWriteMetrics {
-                outcome: kernel::DeclarativeCheckpointHintWriteOutcome::Written,
-                duration_ns: if present { 11 } else { 0 },
-                serialized_size_bytes: if present { 23 } else { 0 },
-            },
         }
     }
 
     #[rstest]
     #[case::written(
-        (KernelOutcome::Success, DeclarativeCheckpointWriteOutcome::Success),
-        (KernelHint::Written, DeclarativeCheckpointHintWriteOutcome::Written),
+        (report(true, KernelHint::Written).outcome, DeclarativeCheckpointWriteOutcome::Success),
+        DeclarativeCheckpointHintWriteOutcome::Written,
         (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
     )]
     #[case::skipped(
-        (KernelOutcome::Success, DeclarativeCheckpointWriteOutcome::Success),
-        (KernelHint::SkippedNewer, DeclarativeCheckpointHintWriteOutcome::SkippedNewer),
+        (report(true, KernelHint::SkippedNewer).outcome, DeclarativeCheckpointWriteOutcome::Success),
+        DeclarativeCheckpointHintWriteOutcome::SkippedNewer,
         (SelectedCheckpointType::V2, FfiSelectedCheckpointType::V2), true
     )]
     #[case::executor(
         (KernelOutcome::PlanningError, DeclarativeCheckpointWriteOutcome::PlanningError),
-        (KernelHint::NotAttempted, DeclarativeCheckpointHintWriteOutcome::NotAttempted),
+        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
         (SelectedCheckpointType::V2, FfiSelectedCheckpointType::V2), false
     )]
     #[case::execution(
         (KernelOutcome::ExecutionError, DeclarativeCheckpointWriteOutcome::ExecutionError),
-        (KernelHint::NotAttempted, DeclarativeCheckpointHintWriteOutcome::NotAttempted),
+        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
         (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
     )]
     #[case::validation(
         (KernelOutcome::ValidationError, DeclarativeCheckpointWriteOutcome::ValidationError),
-        (KernelHint::NotAttempted, DeclarativeCheckpointHintWriteOutcome::NotAttempted),
+        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
         (SelectedCheckpointType::V2, FfiSelectedCheckpointType::V2), true
     )]
     #[case::hint(
-        (KernelOutcome::HintError, DeclarativeCheckpointWriteOutcome::HintError),
-        (KernelHint::Error, DeclarativeCheckpointHintWriteOutcome::Error),
+        (report(true, KernelHint::Failed).outcome, DeclarativeCheckpointWriteOutcome::HintError),
+        DeclarativeCheckpointHintWriteOutcome::Error,
         (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
     )]
     #[case::file_already_exists(
         (KernelOutcome::FileAlreadyExists, DeclarativeCheckpointWriteOutcome::FileAlreadyExists),
-        (KernelHint::NotAttempted, DeclarativeCheckpointHintWriteOutcome::NotAttempted),
+        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
         (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
     )]
     fn callback_preserves_partial_groups_and_present_zeroes(
         #[case] outcome: (KernelOutcome, DeclarativeCheckpointWriteOutcome),
-        #[case] hint_outcome: (KernelHint, DeclarativeCheckpointHintWriteOutcome),
+        #[case] hint_outcome: DeclarativeCheckpointHintWriteOutcome,
         #[case] checkpoint_type: (SelectedCheckpointType, FfiSelectedCheckpointType),
         #[case] present: bool,
     ) {
         // GIVEN: representative transport values and explicit expected FFI enum mappings.
-        let mut report = report(present);
+        let mut report = report(present, KernelHint::Written);
         report.outcome = outcome.0;
-        report.hint.outcome = hint_outcome.0;
         report.checkpoint_type = checkpoint_type.0;
         let ctx = report.ctx.clone();
-        let failed = outcome.0 != KernelOutcome::Success;
-        let event = if failed {
-            kernel::MetricEvent::DeclarativeCheckpointWriteFailure(report.clone())
-        } else {
-            kernel::MetricEvent::DeclarativeCheckpointWriteSuccess(report.clone())
-        };
+        let written = matches!(&report.outcome, KernelOutcome::CheckpointWritten { .. });
+        let event = kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report.clone());
         let mut calls = 0;
         // WHEN: the FFI adapter brackets all borrowed storage in the existing metric callback.
         with_ffi_event(&event, |event| {
             calls += 1;
             let record = match event {
-                MetricEvent::DeclarativeCheckpointWriteSuccess(record) => {
-                    assert!(!failed, "failure reported as completed");
-                    record
-                }
-                MetricEvent::DeclarativeCheckpointWriteFailure(record) => {
-                    assert!(failed, "success reported as failed");
-                    record
-                }
+                MetricEvent::DeclarativeCheckpointWriteCompleted(record) => record,
                 _ => panic!("wrong event"),
             };
             assert_eq!(record.ctx.operation_id.bytes, ctx.operation_id.as_bytes());
@@ -297,9 +307,9 @@ mod tests {
             }
             assert_eq!(record.version, 0);
             assert_eq!(record.checkpoint_type, checkpoint_type.1);
-            assert_eq!(record.num_actions, report.write.num_actions);
-            assert_eq!(record.num_add_files, report.write.num_add_files);
-            assert_eq!(record.size_in_bytes, report.write.size_in_bytes);
+            assert_eq!(record.num_actions, if written { 2 } else { 0 });
+            assert_eq!(record.num_add_files, if written { 1 } else { 0 });
+            assert_eq!(record.size_in_bytes, if written { 17 } else { 0 });
             assert_eq!(record.total_json_bytes, report.planning.total_json_bytes);
             assert_eq!(
                 record.total_parquet_bytes,
@@ -316,13 +326,13 @@ mod tests {
             assert_eq!(record.duration_ns, 19);
             assert_eq!(record.num_plan_nodes, report.planning.num_plan_nodes);
             assert_eq!(record.outcome, outcome.1);
-            assert_eq!(record.hint_outcome, hint_outcome.1);
-            assert_eq!(record.execution_duration_ns, report.write.duration_ns);
+            assert_eq!(record.hint_outcome, hint_outcome);
+            assert_eq!(record.execution_duration_ns, report.execution_duration_ns);
             assert_eq!(record.planning_duration_ns, report.planning.duration_ns);
-            assert_eq!(record.hint_duration_ns, report.hint.duration_ns);
+            assert_eq!(record.hint_duration_ns, if written { 11 } else { 0 });
             assert_eq!(
                 record.hint_serialized_size_bytes,
-                report.hint.serialized_size_bytes
+                if written { 23 } else { 0 }
             );
             assert_eq!(record.checkpoint.is_null(), !present);
             if present {
@@ -364,21 +374,19 @@ mod tests {
             free_snapshot(snapshot);
             free_engine(engine);
         }
-        let mut report = report(true);
-        report.outcome = if failed {
-            kernel::DeclarativeCheckpointWriteOutcome::HintError
-        } else {
-            kernel::DeclarativeCheckpointWriteOutcome::Success
-        };
+        let mut report = report(
+            true,
+            if failed {
+                KernelHint::Failed
+            } else {
+                KernelHint::Written
+            },
+        );
         report.planning.input_checkpoint = Some(kernel::CheckpointMetrics {
             info: Some(info),
             ..Default::default()
         });
-        let event = if failed {
-            kernel::MetricEvent::DeclarativeCheckpointWriteFailure(report)
-        } else {
-            kernel::MetricEvent::DeclarativeCheckpointWriteSuccess(report)
-        };
+        let event = kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report);
         let mut copied = None;
         let mut calls = 0;
 
@@ -386,16 +394,17 @@ mod tests {
         with_ffi_event(&event, |event| {
             calls += 1;
             let record = match event {
-                MetricEvent::DeclarativeCheckpointWriteSuccess(record) => {
-                    assert!(!failed);
-                    record
-                }
-                MetricEvent::DeclarativeCheckpointWriteFailure(record) => {
-                    assert!(failed);
-                    record
-                }
+                MetricEvent::DeclarativeCheckpointWriteCompleted(record) => record,
                 _ => panic!("expected a checkpoint-write event"),
             };
+            assert_eq!(
+                record.outcome,
+                if failed {
+                    DeclarativeCheckpointWriteOutcome::HintError
+                } else {
+                    DeclarativeCheckpointWriteOutcome::Success
+                }
+            );
             let checkpoint = unsafe { record.checkpoint.as_ref() }.unwrap();
             let info = unsafe { checkpoint.info.as_ref() }.unwrap();
             assert_eq!(info.checkpoint_type, FfiSelectedCheckpointType::V2);

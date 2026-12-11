@@ -12,8 +12,8 @@ use crate::actions::{Metadata, Protocol};
 use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{
-    DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
-    DeclarativeCheckpointWriteReport, MetricContext, MetricId,
+    CheckpointHintWriteMetrics, CheckpointWriteMetrics, DeclarativeCheckpointHintWriteOutcome,
+    DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport, MetricContext, MetricId,
     emit_declarative_checkpoint_write_completed,
 };
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
@@ -41,9 +41,9 @@ impl CheckpointWriter {
     /// Fails if this version is checkpointed or the target file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     ///
-    /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteSuccess`] on
-    /// success or [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteFailure`] on error, with
-    /// stage timings, validated output and hint outcome, including partial state on errors.
+    /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteCompleted`] for
+    /// every outcome, with stage timings, validated output and hint outcome, including partial
+    /// state on errors.
     #[tracing::instrument(
         name = "checkpoint.write_declarative",
         skip_all,
@@ -109,9 +109,6 @@ impl CheckpointWriter {
             },
         );
         let result = write(&mut report);
-        if result.is_ok() {
-            report.outcome = DeclarativeCheckpointWriteOutcome::Success;
-        }
         report.duration_ns = elapsed_ns(start);
         emit_declarative_checkpoint_write_completed(&report);
         result
@@ -164,7 +161,7 @@ impl CheckpointWriter {
         report.outcome = DeclarativeCheckpointWriteOutcome::ExecutionError;
         let stage = Instant::now();
         let result = executor.execute_plan_into(plan);
-        report.write.duration_ns = elapsed_ns(stage);
+        report.execution_duration_ns = elapsed_ns(stage);
         if let Err(error) = &result
             && matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))
         {
@@ -179,11 +176,7 @@ impl CheckpointWriter {
         report: &mut DeclarativeCheckpointWriteReport,
     ) -> Result<CheckpointStatistics> {
         report.outcome = DeclarativeCheckpointWriteOutcome::ValidationError;
-        let statistics = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
-        report.write.num_actions = statistics.num_actions as u64;
-        report.write.num_add_files = statistics.num_of_add_files as u64;
-        report.write.size_in_bytes = statistics.size_in_bytes as u64;
-        Ok(statistics)
+        result.validate(self.snapshot.version(), &self.checkpoint_path()?)
     }
 
     /// Publishes the hint unless this snapshot records a newer checkpoint.
@@ -194,20 +187,23 @@ impl CheckpointWriter {
         checkpoint_schema: SchemaRef,
         report: &mut DeclarativeCheckpointWriteReport,
     ) -> Result<()> {
-        report.outcome = DeclarativeCheckpointWriteOutcome::HintError;
-        report.hint.outcome = DeclarativeCheckpointHintWriteOutcome::Error;
+        let output = CheckpointWriteMetrics {
+            num_actions: statistics.num_actions as u64,
+            num_add_files: statistics.num_of_add_files as u64,
+            size_in_bytes: statistics.size_in_bytes as u64,
+        };
+        let mut metrics = CheckpointHintWriteMetrics::default();
         let stage = Instant::now();
         let published = (|| {
             if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
                 && hint_version > self.snapshot.version()
             {
-                report.hint.outcome = DeclarativeCheckpointHintWriteOutcome::SkippedNewer;
-                return Ok(());
+                return Ok(true);
             }
             let hint =
                 statistics.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
             let bytes = serde_json::to_vec(&hint).map_err(KernelError::from)?;
-            report.hint.serialized_size_bytes = bytes.len() as u64;
+            metrics.serialized_size_bytes = bytes.len() as u64;
             executor
                 .execute_op(Operation::IoOperation(IoOperation::write_bytes(
                     LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?,
@@ -215,13 +211,18 @@ impl CheckpointWriter {
                     /* overwrite */ true,
                 )))
                 .and_then(|result| result.into_unit())?;
-            report.hint.outcome = DeclarativeCheckpointHintWriteOutcome::Written;
             // TODO(#4354): Update Snapshot's cached last-checkpoint hint after successful
             // publication.
-            Ok(())
+            Ok(false)
         })();
-        report.hint.duration_ns = elapsed_ns(stage);
-        published
+        metrics.duration_ns = elapsed_ns(stage);
+        let hint = match &published {
+            Ok(true) => DeclarativeCheckpointHintWriteOutcome::SkippedNewer(metrics),
+            Ok(false) => DeclarativeCheckpointHintWriteOutcome::Written(metrics),
+            Err(_) => DeclarativeCheckpointHintWriteOutcome::Failed(metrics),
+        };
+        report.outcome = DeclarativeCheckpointWriteOutcome::CheckpointWritten { output, hint };
+        published.map(|_| ())
     }
 
     fn checkpoint_actions(
