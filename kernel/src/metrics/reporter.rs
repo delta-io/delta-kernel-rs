@@ -9,7 +9,6 @@ use tracing::{Level, Span, Subscriber, event, warn};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
-use super::ScanPlanReport;
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
     JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
@@ -17,6 +16,7 @@ use super::events::{
     SetTransactionLoadSuccess, SnapshotBuildSuccess, TransactionCommitSuccess,
     storage_metric_from_attrs,
 };
+use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
 
 // ====================================================================
 // MetricsReporter trait + LoggingMetricsReporter
@@ -122,6 +122,11 @@ where
             return;
         };
         let event = match metadata.name() {
+            DeclarativeCheckpointWriteReport::SPAN_NAME => {
+                Some(MetricEvent::DeclarativeCheckpointWriteCompleted(
+                    DeclarativeCheckpointWriteReport::from_attrs(attrs),
+                ))
+            }
             ScanPlanReport::SPAN_NAME => Some(MetricEvent::ScanPlanGenerationCompleted(
                 ScanPlanReport::from_attrs(attrs),
             )),
@@ -337,29 +342,36 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use serde_json::json;
     use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
     use tracing::field::Empty;
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::with_default;
     use tracing::{Subscriber, info, info_span, instrument};
-    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::filter::{LevelFilter, filter_fn};
     use tracing_subscriber::fmt::layer;
     use tracing_subscriber::layer::{Identity, SubscriberExt as _};
     use tracing_subscriber::registry::LookupSpan;
     use tracing_subscriber::{Layer, Registry, registry, reload};
+    use url::Url;
     use uuid::Uuid;
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
     use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+    use crate::expressions::column_name;
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
         emit_protocol_metadata_load_failure,
     };
     use crate::metrics::{
-        CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode,
-        CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
-        LastCheckpointReadOutcome, MetricContext, MetricEvent, MetricId, ScanPlanOutcome,
-        ScanPlanReport, WithMetricsReporterLayer as _, emit_scan_plan_completed,
+        CheckpointHintWriteMetrics, CheckpointMetrics, CheckpointOutputStats,
+        CheckpointPlanningMetrics, CheckpointProcessingStats, CheckpointSource,
+        CheckpointWriteMetrics, CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats,
+        CrcReadFailureReason, DeclarativeCheckpointHintWriteOutcome,
+        DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport,
+        LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext, MetricEvent, MetricId,
+        ReplayBase, ScanPlanOutcome, ScanPlanReport, WithMetricsReporterLayer as _,
+        emit_declarative_checkpoint_write_completed, emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -446,6 +458,213 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case("success", "error")]
+    #[case("hint_error", "written")]
+    #[case("unknown_outcome", "written")]
+    fn checkpoint_write_invalid_outcome_labels_discard_unvalidated_output(
+        #[case] outcome: &str,
+        #[case] hint_outcome: &str,
+    ) {
+        // GIVEN: wire fields that claim output with inconsistent or unknown terminal outcomes.
+        ensure_metrics_compatible_global_subscriber();
+        let reporter = Arc::new(CapturingReporter::default());
+        let subscriber = registry().with(ReportGeneratorLayer::new(reporter.clone()));
+        let operation_id = MetricId::new();
+
+        // WHEN: the reporting layer decodes the complete attempt.
+        with_default(subscriber, || {
+            let _span = info_span!(
+                DeclarativeCheckpointWriteReport::SPAN_NAME,
+                report = Empty,
+                operation_id = %operation_id,
+                outcome,
+                hint_outcome,
+                hint_duration_ns = 11_u64,
+                hint_serialized_size_bytes = 23_u64,
+                num_actions = 11_u64,
+                num_add_files = 7_u64,
+                size_in_bytes = 23_u64,
+            )
+            .entered();
+        });
+
+        // THEN: the invalid payload cannot become a completed checkpoint with validated output.
+        let events = reporter.events();
+        let [MetricEvent::DeclarativeCheckpointWriteCompleted(report)] = events.as_slice() else {
+            panic!("expected one checkpoint completion report: {events:?}");
+        };
+        assert_eq!(report.ctx.operation_id, operation_id);
+        assert_eq!(
+            report.outcome,
+            DeclarativeCheckpointWriteOutcome::ValidationError
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::written("written", SelectedCheckpointType::V1, true, true)]
+    #[case::skipped("skipped", SelectedCheckpointType::V2, true, true)]
+    #[case::executor("executor", SelectedCheckpointType::V2, false, false)]
+    #[case::execution("execution", SelectedCheckpointType::V1, true, false)]
+    #[case::validation("validation", SelectedCheckpointType::V2, true, true)]
+    #[case::hint("hint", SelectedCheckpointType::V1, true, true)]
+    #[case::file_already_exists("file_already_exists", SelectedCheckpointType::V1, true, false)]
+    fn checkpoint_write_completion_preserves_partial_state_and_explicit_duration(
+        #[case] scenario: &str,
+        #[case] checkpoint_type: SelectedCheckpointType,
+        #[case] populated: bool,
+        #[case] resolved: bool,
+        #[values((false, false), (true, false), (true, true))] filter_mode: (bool, bool),
+        #[values(false, true)] reload_wrapped: bool,
+    ) {
+        // GIVEN: a completed attempt with recorded zeroes, nonzero measurements and partial state.
+        let (accepted, span_only) = filter_mode;
+        ensure_metrics_compatible_global_subscriber();
+        let reporter = Arc::new(CapturingReporter::default());
+        let reporting = ReportGeneratorLayer::new(reporter.clone());
+        let reporting: Box<dyn Layer<Registry> + Send + Sync> = if reload_wrapped {
+            Box::new(reload::Layer::new(reporting).0)
+        } else {
+            Box::new(reporting)
+        };
+        let filter = filter_fn(move |metadata| accepted && (!span_only || metadata.is_span()));
+        let subscriber = registry()
+            .with(reporting.with_filter(filter))
+            .with(Identity::new().with_filter(LevelFilter::INFO));
+        let ctx = MetricContext {
+            table_id: Some("table-id".into()),
+            table_path: Some("memory:///table/".into()),
+            correlation_id: Some("".into()),
+            ..MetricContext::new(MetricId::new())
+        };
+        let mut report = DeclarativeCheckpointWriteReport::new(ctx.clone(), 7, checkpoint_type);
+        if populated {
+            report = DeclarativeCheckpointWriteReport {
+                planning: CheckpointPlanningMetrics {
+                    duration_ns: 3,
+                    num_plan_nodes: 13,
+                    total_json_bytes: 19,
+                    total_parquet_bytes: 30,
+                    commit_start_version: Some(0),
+                    commit_end_version: Some(2),
+                    input_checkpoint: Some(CheckpointMetrics {
+                        version: 0,
+                        root_footer_calls: 1,
+                        sidecar_footer_calls: 2,
+                        metadata_query_calls: 3,
+                        duration_ns: 31,
+                        source: Some(CheckpointSource::Resolved),
+                        info: resolved.then(|| {
+                            Arc::new(CheckpointInfo {
+                                checkpoint_type: SelectedCheckpointType::V1,
+                                leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
+                                sidecars: vec![FileMeta {
+                                    location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
+                                    last_modified: 0,
+                                    size: 30,
+                                }]
+                                .into(),
+                                size_in_bytes: 30,
+                                last_checkpoint: Box::new(
+                                    serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
+                                ),
+                            })
+                        }),
+                    }),
+                },
+                execution_duration_ns: 5,
+                ..report
+            };
+        }
+        let output = CheckpointWriteMetrics {
+            num_actions: 2,
+            num_add_files: 1,
+            size_in_bytes: 17,
+        };
+        let hint = CheckpointHintWriteMetrics {
+            duration_ns: 11,
+            serialized_size_bytes: if scenario == "skipped" { 0 } else { 23 },
+        };
+        report.outcome = match scenario {
+            "written" => DeclarativeCheckpointWriteOutcome::CheckpointWritten {
+                output,
+                hint: DeclarativeCheckpointHintWriteOutcome::Written(hint),
+            },
+            "skipped" => DeclarativeCheckpointWriteOutcome::CheckpointWritten {
+                output,
+                hint: DeclarativeCheckpointHintWriteOutcome::SkippedNewer(hint),
+            },
+            "hint" => DeclarativeCheckpointWriteOutcome::CheckpointWritten {
+                output,
+                hint: DeclarativeCheckpointHintWriteOutcome::Failed(hint),
+            },
+            "executor" => DeclarativeCheckpointWriteOutcome::PlanningError,
+            "execution" => DeclarativeCheckpointWriteOutcome::ExecutionError,
+            "validation" => DeclarativeCheckpointWriteOutcome::ValidationError,
+            "file_already_exists" => DeclarativeCheckpointWriteOutcome::FileAlreadyExists,
+            _ => panic!("unexpected checkpoint metric scenario: {scenario}"),
+        };
+        report.duration_ns = 79;
+        let display = report.to_string();
+        assert!(display.starts_with(&format!(
+            "DeclarativeCheckpointWriteReport(operation_id={}, table_id={:?}, table_path={:?}, \
+             correlation_id={:?}, ",
+            ctx.operation_id, ctx.table_id, ctx.table_path, ctx.correlation_id
+        )));
+        assert!(display.contains(&format!(
+            "commit_start_version={:?}, commit_end_version={:?}",
+            report.planning.commit_start_version, report.planning.commit_end_version
+        )));
+        if let Some(checkpoint) = &report.planning.input_checkpoint {
+            assert!(display.contains(&format!(
+                "checkpoint_version={}, source={:?}, root_footer_calls={}, \
+                 sidecar_footer_calls={}, metadata_query_calls={}, checkpoint_duration_ns={}",
+                checkpoint.version,
+                checkpoint.source,
+                checkpoint.root_footer_calls,
+                checkpoint.sidecar_footer_calls,
+                checkpoint.metadata_query_calls,
+                checkpoint.duration_ns
+            )));
+        } else {
+            assert!(!display.contains("checkpoint_version="));
+        }
+        assert!(display.ends_with(')'));
+        assert!(display.contains("duration_ns=79"));
+        assert!(display.contains(&format!("outcome={}", report.outcome)));
+        assert!(!display.contains("private_schema_field"));
+        assert!(!display.contains("private-sidecar"));
+        assert!(!display.contains("MetricContext"));
+        // WHEN: this thread synchronously emits through the Registry and per-layer filter.
+        with_default(subscriber, || {
+            emit_declarative_checkpoint_write_completed(&report);
+        });
+        // THEN: one event for this attempt retains its outcome and duration, or is filtered out.
+        let events: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter(|event| event.context().operation_id == ctx.operation_id)
+            .collect();
+        if !accepted {
+            assert!(events.is_empty());
+            return;
+        }
+        let [event] = events.as_slice() else {
+            panic!("expected one write report: {events:?}");
+        };
+        let MetricEvent::DeclarativeCheckpointWriteCompleted(actual) = event else {
+            panic!("expected a checkpoint write report: {events:?}");
+        };
+        assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+        let mut event = events[0].clone().into_failure();
+        event.set_duration_if_applicable(Duration::from_secs(5));
+        assert_eq!(format!("{event:?}"), format!("{:?}", events[0]));
+        assert_eq!(
+            format!("{:?}", event.clone().into_failure()),
+            format!("{event:?}")
+        );
+    }
+
+    #[rstest::rstest]
     fn scan_plan_completion_respects_filter_and_reload(
         #[values(false, true)] accepted: bool,
         #[values(false, true)] reload_wrapped: bool,
@@ -453,8 +672,8 @@ mod tests {
         #[values(0, 64)] schema_depth: usize,
         #[values(
             StatsOptions::none(),
-            StatsOptions::all_struct_with_extra_indexed(vec![crate::expressions::column_name!("nested", "a.b")]),
-            StatsOptions::struct_columns(vec![crate::expressions::column_name!("nested", "a.b")]),
+            StatsOptions::all_struct_with_extra_indexed(vec![column_name!("nested", "a.b")]),
+            StatsOptions::struct_columns(vec![column_name!("nested", "a.b")]),
         )]
         stats: StatsOptions,
     ) {
@@ -479,7 +698,10 @@ mod tests {
                 .downcast_ref::<Registry>()
                 .is_none()
         );
-        let stats = stats.with_variant_min_max_stats(true);
+        let stats = stats.with_variant_min_max_stats(true).with_collation_stats(
+            "test.ASCII_CI.1",
+            [crate::expressions::column_name!("nested")],
+        );
         #[cfg(feature = "geo-type-in-dev")]
         let stats = stats.with_geometry_min_max_stats(true);
         let leaf_schema = (0..schema_depth).fold(schema_ref! {}, |schema, _| {
@@ -501,38 +723,38 @@ mod tests {
             outcome: ScanPlanOutcome::Plan,
             duration_ns: 17,
             num_plan_nodes: 3,
-            checkpoint: with_checkpoint.then(|| metrics::CheckpointMetrics {
+            checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
                     checkpoint_type: SelectedCheckpointType::V2,
                     leaf_checkpoint_schema: leaf_schema,
                     sidecars: vec![FileMeta {
-                        location: url::Url::parse("memory:///sidecar.parquet").unwrap(),
+                        location: Url::parse("memory:///sidecar.parquet").unwrap(),
                         last_modified: 23,
                         size: 13,
                     }]
                     .into(),
                     size_in_bytes: 30,
                     last_checkpoint: Box::new(
-                        serde_json::from_value(serde_json::json!({
+                        serde_json::from_value(json!({
                             "version": 0, "size": 2,
                         }))
                         .unwrap(),
                     ),
                 })),
-                source: Some(metrics::CheckpointSource::Resolved),
+                source: Some(CheckpointSource::Resolved),
                 root_footer_calls: 2,
                 sidecar_footer_calls: 3,
                 metadata_query_calls: 4,
                 duration_ns: 5,
             }),
-            metadata_planning: metrics::MetadataPlanningReport {
+            metadata_planning: MetadataPlanningReport {
                 stats,
                 partition_values: PartitionValuesOptions::with_struct()
                     .with_timestamp_timezone("UTC"),
                 read_collations: true,
                 has_filter: true,
-                replay_base: Some(metrics::ReplayBase::Checkpoint),
+                replay_base: Some(ReplayBase::Checkpoint),
                 base_version: Some(0),
                 commit_start_version: Some(1),
                 commit_end_version: Some(2),

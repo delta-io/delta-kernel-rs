@@ -9,14 +9,14 @@
 //!
 //! [`Schema`]: crate::schema::Schema
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use delta_kernel_derive::internal_api;
 use tracing::warn;
 use url::Url;
 
-use crate::actions::{Metadata, NULL_COUNT, Protocol};
+use crate::actions::{COLLATION_STATS, MAX_VALUES, MIN_VALUES, Metadata, NULL_COUNT, Protocol};
 use crate::expressions::ColumnName;
 use crate::scan::column_lookup_error;
 use crate::scan::data_skipping::stats_schema::{
@@ -131,6 +131,8 @@ pub(crate) struct StatsSchemaBuilder<'a> {
     /// Whether Geometry bounding-box statistics appear with the column's logical type.
     #[cfg(feature = "geo-type-in-dev")]
     geometry_min_max: bool,
+    /// Columns whose min/max bounds appear in `statsWithCollation`, by collation identifier.
+    collation_stats: Option<&'a BTreeMap<String, Vec<ColumnName>>>,
 }
 
 impl<'a> StatsSchemaBuilder<'a> {
@@ -169,6 +171,17 @@ impl<'a> StatsSchemaBuilder<'a> {
         self
     }
 
+    /// Sets the columns whose min/max bounds appear in `statsWithCollation`, by collation
+    /// identifier. Only non-partition STRING columns that record bounds appear, whatever the
+    /// table's stats-column properties select. `None`, the default, adds no bounds.
+    pub(crate) fn with_collation_stats(
+        mut self,
+        physical_columns: Option<&'a BTreeMap<String, Vec<ColumnName>>>,
+    ) -> Self {
+        self.collation_stats = physical_columns;
+        self
+    }
+
     /// Builds the stats schema, using physical column names.
     ///
     /// Engines can provide statistics for files written to the delta table, enabling data skipping
@@ -180,16 +193,19 @@ impl<'a> StatsSchemaBuilder<'a> {
     ///   minValues: { <columns with original types> },
     ///   maxValues: { <columns with original types> },
     ///   tightBounds: boolean,
+    ///   statsWithCollation: { <collation>: { minValues: { .. }, maxValues: { .. } } },
     /// }
     /// ```
+    ///
+    /// `statsWithCollation` appears only when [`Self::with_collation_stats`] adds bounds.
     ///
     /// The schema is affected by:
     /// - **Column mapping mode**: Field names are physical names from column mapping metadata.
     /// - **`delta.dataSkippingStatsColumns`**: If set, only specified columns are included.
     /// - **`delta.dataSkippingNumIndexedCols`**: Otherwise, includes the first N leaf columns
     ///   (default 32).
-    /// - **Builder options**: required and requested columns, and VARIANT/Geometry min/max
-    ///   statistics.
+    /// - **Builder options**: required and requested columns, VARIANT/Geometry min/max statistics,
+    ///   and collation bounds.
     ///
     /// See the Delta protocol for more details on per-file statistics:
     /// <https://github.com/delta-io/delta/blob/master/PROTOCOL.md#per-file-statistics>
@@ -208,13 +224,59 @@ impl<'a> StatsSchemaBuilder<'a> {
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max: self.geometry_min_max,
         };
-        let physical_stats_schema = Arc::new(expected_stats_schema(
+        let mut physical_stats_schema = expected_stats_schema(
             &physical_data_schema,
             &config,
             self.required_physical_columns,
             self.requested_physical_columns,
-        )?);
-        Ok(strip_metadata(physical_stats_schema))
+        )?;
+        if let Some(collation_stats) = self.collation_stats_field(&physical_data_schema, &config)? {
+            physical_stats_schema = physical_stats_schema.add([collation_stats])?;
+        }
+        Ok(strip_metadata(Arc::new(physical_stats_schema)))
+    }
+
+    /// Builds the `statsWithCollation` field, or `None` if no requested column records bounds.
+    fn collation_stats_field(
+        &self,
+        physical_data_schema: &StructType,
+        config: &StatsConfig<'_>,
+    ) -> KernelResult<Option<StructField>> {
+        let mut collations = Vec::new();
+        for (collation, columns) in self.collation_stats.into_iter().flatten() {
+            let columns: Vec<_> = columns
+                .iter()
+                .filter(|column| {
+                    physical_data_schema
+                        .field_at(column)
+                        .is_ok_and(|field| field.data_type() == &DataType::STRING)
+                })
+                .cloned()
+                .collect();
+            // Skip a collation with no STRING columns: `expected_stats_schema` treats an empty
+            // requested list as no filter, which would add the bounds of every column.
+            if columns.is_empty() {
+                continue;
+            }
+            let bounds = expected_stats_schema(
+                physical_data_schema,
+                config,
+                Some(&columns),
+                Some(&columns),
+            )?;
+            // Some STRING columns, such as a file checksum, record no bounds.
+            let (Some(min), Some(max)) = (bounds.field(MIN_VALUES), bounds.field(MAX_VALUES))
+            else {
+                continue;
+            };
+            let min_max = StructType::try_new([min.clone(), max.clone()])?;
+            collations.push(StructField::nullable(collation, min_max));
+        }
+        if collations.is_empty() {
+            return Ok(None);
+        }
+        let collations = StructType::try_new(collations)?;
+        Ok(Some(StructField::nullable(COLLATION_STATS, collations)))
     }
 }
 
@@ -687,6 +749,7 @@ impl TableConfiguration {
             variant_min_max: false,
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max: false,
+            collation_stats: None,
         }
     }
 
@@ -1446,13 +1509,13 @@ struct FilteredDataSchemas {
 #[cfg(test)]
 mod test {
 
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
 
     use rstest::rstest;
 
     use super::{InCommitTimestampEnablement, StatsOutputSchemas, TableConfiguration};
-    use crate::actions::{MIN_VALUES, Metadata, Protocol};
+    use crate::actions::{COLLATION_STATS, MAX_VALUES, MIN_VALUES, Metadata, Protocol};
     use crate::scan::state_info::StateInfo;
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::{
@@ -3533,6 +3596,47 @@ mod test {
             inner.field("phys_part_b").is_none(),
             "Partition column b should be excluded"
         );
+    }
+
+    #[test]
+    fn stats_schema_builder_adds_collation_bounds_for_requested_string_columns() {
+        // GIVEN: a column-mapped table with a LONG column and a STRING column.
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(schema_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
+            .build();
+
+        // WHEN: bounds are requested for both columns under one collation and for the LONG
+        // column alone under another.
+        let both = vec![column_name!("phys_col_a"), column_name!("phys_col_b")];
+        let requested = BTreeMap::from([
+            ("test.ASCII_CI.1".to_string(), both),
+            (
+                "test.ASCII_CI.2".to_string(),
+                vec![column_name!("phys_col_a")],
+            ),
+        ]);
+        let stats_schema = config
+            .stats_schema_builder()
+            .with_collation_stats(Some(&requested))
+            .build()
+            .unwrap();
+
+        // THEN: the schema gains only the bounds of the STRING column, under the first collation.
+        let collation_stats = schema! {
+            nullable "test.ASCII_CI.1": {
+                nullable MIN_VALUES: { nullable "phys_col_b": STRING },
+                nullable MAX_VALUES: { nullable "phys_col_b": STRING },
+            },
+        };
+        let expected = config
+            .stats_schema_builder()
+            .build()
+            .unwrap()
+            .add([StructField::nullable(COLLATION_STATS, collation_stats)])
+            .unwrap();
+        assert_eq!(stats_schema.as_ref(), &expected);
     }
 
     #[test]

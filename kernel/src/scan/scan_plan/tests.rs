@@ -1129,6 +1129,37 @@ fn declarative_metadata_data_skipping(
 }
 
 #[rstest]
+fn declarative_metadata_skips_the_same_files_with_collation_stats_requested(
+    #[values(
+        StatsOptions::none(),
+        StatsOptions::json_only(),
+        StatsOptions::all_struct(),
+        StatsOptions::all()
+    )]
+    stats: StatsOptions,
+) -> Result<()> {
+    // GIVEN: a declarative metadata scan with a predicate that skips files by ordinary stats.
+    let (engine, snapshot, _tempdir) = load_test_table("v1-multi-part-struct-stats-only")?;
+    let kept_files = |stats: StatsOptions| -> Result<usize> {
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_predicate(Arc::new(Pred::from_expr(expr!(col("id") == 2i64))))
+            .with_stats(stats)
+            .build()?;
+        let metadata = declarative_metadata(&scan, engine.as_ref())?;
+        Ok(metadata_row_count(&metadata))
+    };
+    // WHEN: the scan also requests collation bounds, which metadata plans do not use.
+    let requested = stats
+        .clone()
+        .with_collation_stats("test.ASCII_CI.1", [column_name!("value")]);
+    // THEN: the plan still executes and keeps the same files.
+    assert_eq!(kept_files(requested)?, kept_files(stats)?);
+    Ok(())
+}
+
+#[rstest]
 #[case::part_zero(Pred::from_expr(expr!(col("part") == 0i32)), 1)]
 #[case::part_one(Pred::from_expr(expr!(col("part") == 1i32)), 2)]
 #[case::missing_part(Pred::from_expr(expr!(col("part") == 4i32)), 0)]

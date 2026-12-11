@@ -4,7 +4,7 @@ use url::Url;
 
 use super::Timestamp;
 use super::search::Bound;
-use crate::{KernelError, Version};
+use crate::{Error, KernelError, Version};
 
 /// The nearest retained timestamp on the side of the search bound that an
 /// out-of-range search failed against. Engines surface this to users so the
@@ -98,7 +98,7 @@ pub enum LogHistoryError {
         context: &'static str,
         /// The underlying error, if any.
         #[source]
-        source: Option<Box<KernelError>>,
+        source: Option<Box<Error>>,
     },
 }
 
@@ -110,15 +110,15 @@ impl LogHistoryError {
             Self::Internal {
                 source: Some(source),
                 ..
-            } if matches!(source.as_ref(), KernelError::Cancelled)
+            } if matches!(source.as_ref(), Error::Kernel(KernelError::Cancelled))
         )
     }
 
     /// Creates an internal error with context and an underlying cause.
-    pub(crate) fn internal(context: &'static str, source: KernelError) -> Self {
+    pub(crate) fn internal(context: &'static str, source: impl Into<Error>) -> Self {
         Self::Internal {
             context,
-            source: Some(Box::new(source)),
+            source: Some(Box::new(source.into())),
         }
     }
 
@@ -169,7 +169,7 @@ mod tests {
     ) {
         let error = LogHistoryError::Internal {
             context: "reading a boundary timestamp",
-            source: source.map(Box::new),
+            source: source.map(|source| Box::new(source.into())),
         };
         assert_eq!(error.is_cancelled(), cancelled);
         let error = KernelError::from(error);

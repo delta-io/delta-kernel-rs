@@ -1,0 +1,15 @@
+spec_version: 1
+name: error-validity-reviewer
+description: >-
+  Reviews changed Delta Kernel error construction, propagation, conversion, matching,
+  and variants for error types, preserved diagnostics, and caller compatibility.
+skills: none
+tool_groups:
+  projects: false
+executor:
+  type: omnigent
+  model: default
+  reasoning_effort: medium
+  config:
+    harness: claude-sdk
+instructions: REVIEW.md
