@@ -168,6 +168,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// A second call replaces the first target. This method cannot be combined with incremental
     /// schema changes such as [`add_column`](Self::add_column). [`build`](Self::build) validates
     /// the target, so for a data operation [`Transaction::write_state`] uses the new schema.
+    ///
+    /// This method is experimental. It needs the `schema-diff` feature.
+    #[cfg(feature = "schema-diff")]
     pub fn with_schema(mut self, schema: SchemaRef) -> Self {
         self.local_state.target_schema = Some(schema);
         self
