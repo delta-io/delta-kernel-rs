@@ -476,7 +476,7 @@ type NestedFieldIds = serde_json::Map<String, serde_json::Value>;
 /// +1, `offset` = +2, `size` = +3, `content_type` = +4, `checksum` = +5, `inline` = +6). The
 /// offsets match the Iceberg `FILE` type. The sub-fields are implicit (they are not schema
 /// fields), so their ids are reserved rather than stored.
-const FILE_SUBFIELD_ID_COUNT: i64 = 6;
+pub(crate) const FILE_SUBFIELD_ID_COUNT: i64 = 6;
 
 /// If `data_type` is a `file`, advances `max_id` past the ids reserved for its sub-fields, given
 /// that the `file` itself has id `id`. A no-op for every other type.
@@ -762,6 +762,23 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<S
         })
         .collect::<KernelResult<Vec<_>>>()?;
     StructType::try_new(new_fields)
+}
+
+/// Returns `field` with `delta.columnMapping.nested.ids` set on each array or map field in its
+/// subtree. The new IDs start after `max_id`, and `max_id` advances to the last new ID. Each struct
+/// field in the subtree must have a physical name. Nested IDs that are already present are
+/// replaced, so use this function only on a field that does not have nested IDs yet.
+pub(crate) fn assign_nested_column_mapping_ids(
+    field: &StructField,
+    max_id: &mut i64,
+) -> KernelResult<StructField> {
+    let schema = assign_nested_cm_ids(&StructType::try_new([field.clone()])?, max_id)?;
+    schema.fields().next().cloned().ok_or_else(|| {
+        KernelError::internal_error(format!(
+            "Nested ID assignment removed field '{}'",
+            field.name()
+        ))
+    })
 }
 
 // Get the physical name for a field. Error if the field is missing the physical name annotation.
