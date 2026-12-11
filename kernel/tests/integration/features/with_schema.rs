@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::{Array, Int32Array, StringArray, StructArray, new_null_array};
+use delta_kernel::arrow::array::{
+    Array, Int32Array, Int64Array, StringArray, StructArray, new_null_array,
+};
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
@@ -247,6 +249,73 @@ async fn with_schema_adds_drops_and_renames_in_one_commit(
     }
     full_names.sort();
     assert_eq!(full_names, ["name-1", "name-2"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_widens_type_and_records_type_change() -> Result<()> {
+    // GIVEN: a table with type widening and an `int` column that has data
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(
+        &table_path,
+        engine.as_ref(),
+        "name",
+        &[("delta.enableTypeWidening", "true")],
+    )?;
+    let v1 = write_ids(&v0, &engine, vec![7]).await?;
+
+    // WHEN: the column becomes `long`
+    let target = map_field(&v1.schema(), "id", |field| {
+        with_data_type(field, DataType::LONG)
+    });
+    let v2 = alter_to(&v1, target, engine.as_ref())?;
+
+    // THEN: the column is `long` and has one `delta.typeChanges` entry
+    let id = v2.schema().field("id").cloned().expect("id");
+    assert_eq!(id.data_type(), &DataType::LONG);
+    let expected_history =
+        MetadataValue::Other(json!([{ "fromType": "integer", "toType": "long" }]));
+    assert_eq!(
+        id.get_config_value(&ColumnMetadataKey::TypeChanges),
+        Some(&expected_history)
+    );
+
+    // AND: the old `int` data reads as `long`
+    let batches = read_all(&v2, &engine)?;
+    let ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("long column")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, [7]);
+
+    // WHEN: a later target omits the Delta-managed history
+    // THEN: the table keeps it
+    let without_history = map_field(&v2.schema(), "id", |field| {
+        let mut field = field.clone();
+        field
+            .metadata
+            .remove(ColumnMetadataKey::TypeChanges.as_ref());
+        field.add_metadata([("comment", "widened")])
+    });
+    let v3 = alter_to(&v2, without_history, engine.as_ref())?;
+    let id = v3.schema().field("id").cloned().expect("id");
+    assert_eq!(
+        id.get_config_value(&ColumnMetadataKey::TypeChanges),
+        Some(&expected_history)
+    );
+    assert_eq!(
+        id.metadata().get("comment"),
+        Some(&MetadataValue::String("widened".into()))
+    );
     Ok(())
 }
 
@@ -610,6 +679,63 @@ async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation(
     Ok(())
 }
 
+#[tokio::test]
+async fn with_schema_rejects_widening_a_partition_column() -> Result<()> {
+    // GIVEN: a table with type widening that is partitioned by an `int` column
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    create_table(&table_path, base_schema(), "Test/1.0", true)
+        .with_data_layout(DataLayout::partitioned(["id"]))
+        .with_table_properties([
+            ("delta.columnMapping.mode", "name"),
+            ("delta.enableTypeWidening", "true"),
+        ])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+    let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    // WHEN: the target widens the partition column
+    let target = map_field(&v0.schema(), "id", |field| {
+        with_data_type(field, DataType::LONG)
+    });
+
+    // THEN: the build fails
+    assert_result_error_with_message(
+        build_alter(&v0, target, engine.as_ref()),
+        "partition column",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_widens_clustering_column() -> Result<()> {
+    // GIVEN: a table clustered by `id`, with type widening
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    create_table(&table_path, base_schema(), "Test/1.0", true)
+        .with_data_layout(DataLayout::clustered(["id"]))
+        .with_table_properties([
+            ("delta.columnMapping.mode", "name"),
+            ("delta.enableTypeWidening", "true"),
+        ])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+    let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    // WHEN: `id` is widened from int to long
+    let target = map_field(&v0.schema(), "id", |field| {
+        with_data_type(field, DataType::LONG)
+    });
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: the new snapshot has the wider type
+    assert_eq!(
+        v1.schema().field("id").map(StructField::data_type),
+        Some(&DataType::LONG)
+    );
+    Ok(())
+}
+
 // === Rejected targets ===
 
 fn add_metadata_column(schema: &StructType, _max_id: i64) -> StructType {
@@ -705,6 +831,10 @@ fn change_string_to_int(schema: &StructType, _max_id: i64) -> StructType {
     })
 }
 
+fn widen_without_feature(schema: &StructType, _max_id: i64) -> StructType {
+    map_field(schema, "id", |field| with_data_type(field, DataType::LONG))
+}
+
 fn move_nested_field_to_root(schema: &StructType, max_id: i64) -> StructType {
     let DataType::Struct(inner) = schema.field("s").unwrap().data_type() else {
         panic!("s is a struct")
@@ -773,7 +903,8 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::add_with_default(add_with_default, "CURRENT_DEFAULT")]
 #[case::add_with_exists_default(add_with_exists_default, "EXISTS_DEFAULT")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
-#[case::change_string_to_int(change_string_to_int, "type changes are not supported")]
+#[case::change_string_to_int(change_string_to_int, "does not allow this type change")]
+#[case::widen_without_feature(widen_without_feature, "typeWidening")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
 #[case::wrap_existing_column_in_new_struct(wrap_existing_column_in_new_struct, "different parent")]
 #[case::add_current_default(add_current_default, "does not support allowColumnDefaults")]

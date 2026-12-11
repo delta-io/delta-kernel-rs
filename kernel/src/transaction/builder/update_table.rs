@@ -170,6 +170,12 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Rename columns, except partition columns, columns in `delta.dataSkippingStatsColumns`, and
     ///   structs that contain them.
     /// - Make a field, an array element, or a map value nullable.
+    /// - Widen types, if the `typeWidening` feature is enabled: `byte` -> `short` -> `int` ->
+    ///   `long`, `float` -> `double`, `date` -> `timestamp_ntz` (the table must support
+    ///   `timestampNtz`), and decimal changes that do not decrease the scale or the integer digits.
+    ///   Not for partition columns or on tables with CHECK constraints. If the table supports
+    ///   `icebergCompatV1` or `icebergCompatV2`, Iceberg V2 must also allow the widening. Kernel
+    ///   records each widening in `delta.typeChanges`.
     /// - Remove `CURRENT_DEFAULT` values, change comments and other metadata that Delta does not
     ///   manage, and reorder fields. Kernel rejects new or changed default values, because tables
     ///   with `allowColumnDefaults` do not support schema changes yet.
@@ -177,8 +183,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Drops and renames fail on tables with CHECK constraints. Delta-managed metadata, such as
     /// `delta.typeChanges`, identity, `EXISTS_DEFAULT`, and `__CHAR_VARCHAR_TYPE_STRING`, can be
     /// omitted or repeated on a field that stays. Kernel keeps the current values, and a change
-    /// fails. On a renamed field, the `__COLLATIONS` paths use the new name, so omit them or give
-    /// them with the new name.
+    /// fails. On a widened field, Kernel adds the new entries to the end of `delta.typeChanges`,
+    /// so the target can omit the history, give the current history, or give the current history
+    /// with exactly the new entries. On a renamed field, the `__COLLATIONS` paths use the new
+    /// name, so omit them or give them with the new name.
     ///
     /// Tables that reject schema changes, such as tables with `icebergCompatV2`, enabled column
     /// defaults, or generated columns, also reject `with_schema`, even with the current schema.
