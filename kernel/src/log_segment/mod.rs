@@ -1103,11 +1103,10 @@ impl LogSegment {
     /// by the actions it carries, and the commits and checkpoint files at or below that version are
     /// not read.
     ///
-    /// `table_root` resolves the action's manifest locations. `options.stats_schema` is the
-    /// physical stats schema the caller replays with. `amt_stats_request` reads it from the
-    /// content tree's `content_stats` as `add.stats_parsed` (see
-    /// [`AmtStatsRequest::for_checkpoint`]); without it, the tree's adds carry no stats.
-    /// `options.meta_predicate` and `options.partition_schema` are not used.
+    /// `table_root` resolves the action's manifest locations. `amt_stats_request` carries the
+    /// physical stats schema the caller replays with, read from the content tree's
+    /// `content_stats` as `add.stats_parsed`, and the predicate to skip leaf manifests by (see
+    /// [`AmtStatsRequest::new`]); without it, the tree's adds carry no stats.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_actions_with_checkpoint_action(
@@ -1117,16 +1116,8 @@ impl LogSegment {
         table_root: &Url,
         commit_read_schema: SchemaRef,
         checkpoint_read_schema: SchemaRef,
-        options: CheckpointReadOptions<'_>,
         amt_stats_request: Option<AmtStatsRequest<'_>>,
     ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
-        // The content tree reader takes no skipping predicate and does not produce
-        // `partitionValues_parsed` (TODO(#3320)).
-        let CheckpointReadOptions {
-            meta_predicate: _,
-            stats_schema,
-            partition_schema: _,
-        } = options;
         let version = Version::try_from(checkpoint.version())
             .ok()
             .filter(|v| *v <= self.end_version)
@@ -1165,16 +1156,14 @@ impl LogSegment {
                 .collect::<Vec<_>>(),
             commit_read_schema,
         )?;
-        let has_stats_parsed = amt_stats_request.is_some();
+        let stats_schema = amt_stats_request.as_ref().map(AmtStatsRequest::schema);
+        let has_stats_parsed = stats_schema.is_some();
         let mut add_fields = Vec::new();
         if needs_json_stats_fallback(&checkpoint_read_schema, stats_schema, has_stats_parsed) {
             add_fields.push(StructField::nullable("stats", DataType::STRING));
         }
-        if let Some(amt_stats_request) = &amt_stats_request {
-            add_fields.push(StructField::nullable(
-                "stats_parsed",
-                amt_stats_request.schema().clone(),
-            ));
+        if let Some(stats_schema) = stats_schema {
+            add_fields.push(StructField::nullable("stats_parsed", stats_schema.clone()));
         }
         let checkpoint_read_schema =
             augment_checkpoint_read_schema(&checkpoint_read_schema, add_fields, false)?;

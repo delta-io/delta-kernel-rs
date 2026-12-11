@@ -1685,7 +1685,6 @@ impl Scan {
                     self.snapshot.table_root(),
                     COMMIT_READ_SCHEMA.clone(),
                     checkpoint_schema,
-                    checkpoint_options,
                     amt_stats_request,
                 );
         }
