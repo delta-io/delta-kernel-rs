@@ -73,10 +73,28 @@ pub(crate) fn list_delta_log_from_storage(
     start_version: Version,
     end_version: Version,
 ) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
+    list_delta_log_from_storage_with_cancellation(
+        storage,
+        log_root,
+        start_version,
+        end_version,
+        None,
+    )
+}
+
+/// Lists parsed log paths with cancellation owned by the storage handler.
+#[internal_api]
+pub(crate) fn list_delta_log_from_storage_with_cancellation(
+    storage: &dyn StorageHandler,
+    log_root: &Url,
+    start_version: Version,
+    end_version: Version,
+    cancellation_token: Option<crate::CancellationTokenRef>,
+) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
     let start_from = log_root.join(&format!("{start_version:020}"))?;
     let end_at = delta_log_listing_end(log_root, end_version)?;
     let files = storage
-        .list_from(&start_from, Some(&end_at))?
+        .list_from_with_cancellation(&start_from, Some(&end_at), cancellation_token)?
         .map_ok(ParsedLogPath::new)
         // NOTE: this filters out .crc files etc which start with "." - some engines
         // produce `.something.parquet.crc` corresponding to `something.parquet`. Kernel

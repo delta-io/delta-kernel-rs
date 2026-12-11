@@ -5,7 +5,7 @@ use std::sync::Arc;
 use delta_kernel::committer::write_commit_json_declarative;
 use delta_kernel::committer::{
     CommitMetadata, CommitResponse, CommitType, Committer, PublishMetadata, list_published_commits,
-    merge_published_and_ratified_commits,
+    list_published_commits_with_cancellation, merge_published_and_ratified_commits,
 };
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::plans::{PlanExecutor, RelationRef};
@@ -323,9 +323,10 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
     /// response must include a nonnegative `latest_table_version`, even when its commit list is
     /// empty. Call this method from within a multi-threaded Tokio runtime.
     ///
-    /// Starts LIST alongside the catalog read and waits for both, including on catalog errors.
-    /// LIST also runs when the catalog covers the requested range. If backfill leaves a gap,
-    /// performs one recovery LIST from the first missing version.
+    /// Starts LIST alongside the catalog read. Requests LIST cancellation when validated catalog
+    /// history covers the requested range or the catalog fails, and joins both operations before
+    /// returning. Storage handlers decide whether pending I/O can be interrupted. If backfill
+    /// leaves a gap, performs one recovery LIST from the first missing version.
     ///
     /// Discovery for a version 0 conflict is unsupported because it would load another table's
     /// history after a failed create.
@@ -348,15 +349,37 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
                 self.table.clone(),
             );
             let catalog_root = table_root.clone();
+            let cancellation = Arc::new(ListCancellation(tokio::sync::watch::channel(false).0));
+            let mut cancel_on_exit = CancelListOnDrop(Some(cancellation.clone()));
             // Start the UC fetch on a Tokio worker so it overlaps LIST 1 below.
             let catalog = handle.spawn(
-                async move { committer.get_commits(&catalog_root).await }
-                    .in_current_span()
-                    .with_current_subscriber(),
+                async move {
+                    let (tail, latest) = committer.get_commits(&catalog_root).await?;
+                    if let Err(error) = merge_published_and_ratified_commits(
+                        &catalog_root,
+                        conflict_version,
+                        &[],
+                        &tail,
+                        latest,
+                    ) {
+                        errors::first_missing_version(error, conflict_version)?;
+                        cancel_on_exit.0 = None;
+                    }
+                    drop(cancel_on_exit);
+                    Ok::<_, delta_kernel::Error>((tail, latest))
+                }
+                .in_current_span()
+                .with_current_subscriber(),
             );
             // LIST 1: observe published commits before the catalog bound is known.
             let published = catch_committer_panic("LIST panicked", || {
-                list_published_commits(storage.as_ref(), table_root, conflict_version, None)
+                list_published_commits_with_cancellation(
+                    storage.as_ref(),
+                    table_root,
+                    conflict_version,
+                    None,
+                    Some(cancellation),
+                )
             })
             .map_err(delta_kernel::Error::from)
             .and_then(|files| files);
@@ -411,6 +434,30 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
         }
 
         Ok(())
+    }
+}
+
+struct ListCancellation(tokio::sync::watch::Sender<bool>);
+
+impl delta_kernel::CancellationToken for ListCancellation {
+    fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    fn cancelled_future(&self) -> delta_kernel::CancelledFuture<'_> {
+        Box::pin(async move {
+            let _ = self.0.subscribe().wait_for(|cancelled| *cancelled).await;
+        })
+    }
+}
+
+struct CancelListOnDrop(Option<Arc<ListCancellation>>);
+
+impl Drop for CancelListOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancellation) = &self.0 {
+            cancellation.0.send_replace(true);
+        }
     }
 }
 
@@ -511,7 +558,7 @@ mod tests {
         error: Option<ClientError>,
         panics: bool,
         completion: Option<mpsc::Sender<()>>,
-        list_gate: Option<(Arc<tokio::sync::Notify>, mpsc::Sender<()>)>,
+        list_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         result_gate: Option<(mpsc::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     }
 
@@ -542,7 +589,7 @@ mod tests {
                     tokio::time::timeout(Duration::from_secs(5), started.notified())
                         .await
                         .unwrap();
-                    release.send(()).unwrap();
+                    release.notify_one();
                 }
                 if let Some((started, release)) = result_gate {
                     started.send(()).unwrap();
@@ -592,7 +639,8 @@ mod tests {
     struct DiscoveryStorage {
         listings: Mutex<std::vec::IntoIter<Vec<KernelResult<FileMeta>>>>,
         requests: Mutex<Vec<(Url, Option<Url>)>>,
-        gate: Mutex<Option<(Arc<tokio::sync::Notify>, std::sync::mpsc::Receiver<()>)>>,
+        gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        cooperative_cancellation: bool,
         panic_on_list: Option<usize>,
         completed: Arc<AtomicUsize>,
         iterator_completion: Mutex<Option<mpsc::Sender<()>>>,
@@ -604,6 +652,21 @@ mod tests {
             path: &Url,
             end: Option<&Url>,
         ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+            self.list_from_with_cancellation(path, end, None)
+        }
+
+        fn list_from_with_cancellation(
+            &self,
+            path: &Url,
+            end: Option<&Url>,
+            cancellation_token: Option<delta_kernel::CancellationTokenRef>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+            if cancellation_token
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return Err(DeltaError::Cancelled);
+            }
             let list_number = {
                 let mut requests = self.requests.lock().unwrap();
                 requests.push((path.clone(), end.cloned()));
@@ -620,13 +683,39 @@ mod tests {
             let panic_on_list = self.panic_on_list;
             let completed = self.completed.clone();
             let completion = self.iterator_completion.lock().unwrap().take();
+            let cooperative_cancellation = self.cooperative_cancellation;
             Ok(Box::new(std::iter::from_fn(move || {
                 let _completion = &completion;
+                if cancellation_token
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    return Some(Err(DeltaError::Cancelled));
+                }
                 if let Some((started, release)) = gate.take() {
                     started.notify_one();
-                    release
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .unwrap();
+                    tokio::runtime::Handle::current().block_on(async {
+                        let released =
+                            tokio::time::timeout(Duration::from_secs(5), release.notified());
+                        if let Some(token) = cancellation_token
+                            .as_ref()
+                            .filter(|_| cooperative_cancellation)
+                        {
+                            tokio::select! {
+                                result = released => result.unwrap(),
+                                _ = token.cancelled_future() => {},
+                            }
+                        } else {
+                            released.await.unwrap();
+                        }
+                    });
+                    if cooperative_cancellation
+                        && cancellation_token
+                            .as_ref()
+                            .is_some_and(|token| token.is_cancelled())
+                    {
+                        return Some(Err(DeltaError::Cancelled));
+                    }
                 }
                 assert_ne!(panic_on_list, Some(list_number), "LIST iterator panicked");
                 let file = files.next();
@@ -717,7 +806,7 @@ mod tests {
                 .map(|version| Ok(FileMeta::new(published_commit_url(&root, *version), 0, 1)))
                 .collect()
         };
-        let (release, wait) = std::sync::mpsc::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
         let started = Arc::new(tokio::sync::Notify::new());
         let storage = Arc::new(DiscoveryStorage {
             listings: Mutex::new(
@@ -731,7 +820,7 @@ mod tests {
                 ]
                 .into_iter(),
             ),
-            gate: Mutex::new(Some((started.clone(), wait))),
+            gate: Mutex::new(Some((started.clone(), release.clone()))),
             ..Default::default()
         });
         let engine = DelegatingEngine::new(Arc::new(SyncEngine::in_memory()))
@@ -868,56 +957,72 @@ mod tests {
     }
 
     #[rstest]
-    #[case::catalog_error(false)]
-    #[case::catalog_panic(true)]
+    #[case::catalog_error(false, false)]
+    #[case::catalog_panic(true, false)]
+    #[case::catalog_covers_range(false, true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn catalog_failure_waits_for_active_list_before_return(#[case] panics: bool) {
-        // GIVEN: a catalog future yields, then fails while LIST is blocked in next().
+    async fn catalog_completion_cancels_unneeded_list(
+        #[case] panics: bool,
+        #[case] covers_range: bool,
+        #[values(false, true)] cooperative_cancellation: bool,
+    ) {
+        // GIVEN: UC supplies all winning commits or fails while LIST is blocked in next().
         let root = Url::parse("memory:///table/").unwrap();
-        let (release, wait) = mpsc::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
         let started = Arc::new(tokio::sync::Notify::new());
         let storage = Arc::new(DiscoveryStorage {
             listings: Mutex::new(vec![vec![]].into_iter()),
-            gate: Mutex::new(Some((started.clone(), wait))),
+            gate: Mutex::new(Some((started.clone(), release.clone()))),
+            cooperative_cancellation,
             ..Default::default()
         });
         let engine = DelegatingEngine::new(Arc::new(SyncEngine::in_memory()))
             .with_storage_handler(storage.clone());
         let committer = test_committer();
-        let (catalog_ready, ready) = mpsc::channel();
         let (catalog_completion, completion) = mpsc::channel();
         *committer.table_client.history.lock().unwrap() = MockHistory {
-            list_gate: Some((started, catalog_ready)),
+            list_gate: Some((started, Arc::new(tokio::sync::Notify::new()))),
             completion: Some(catalog_completion),
-            error: Some(ClientError::Generic("Catalog history failed".into())),
+            response: covers_range
+                .then(|| catalog_table_response("test-table-id", Some(1), vec![staged_commit(1)])),
+            error: (!covers_range).then(|| ClientError::Generic("Catalog history failed".into())),
             panics,
             ..Default::default()
         };
+        let (finished, returned) = mpsc::channel();
         let controller = std::thread::spawn(move || {
-            let catalog_ready = ready.recv_timeout(Duration::from_secs(5));
             let catalog_finished = completion.recv_timeout(Duration::from_secs(5));
-            // Release on timeout too, so a failed assertion cannot strand the LIST caller.
-            let _ = release.send(());
-            (catalog_ready, catalog_finished)
+            if cooperative_cancellation {
+                let _ = returned.recv_timeout(Duration::from_secs(5));
+            }
+            release.notify_one();
+            catalog_finished
         });
 
-        // WHEN: the catalog fails and discovery returns, record completion before any cleanup.
+        // WHEN: discovery returns before a cooperative LIST is released by the controller.
         let result = committer.get_winning_commits(&engine, &root, 1);
         let completed_at_return = storage.completed.load(Ordering::SeqCst);
-        let (catalog_ready, catalog_finished) = controller.join().unwrap();
+        let _ = finished.send(());
+        let catalog_finished = controller.join().unwrap();
 
-        // THEN: the started LIST has completed before the catalog failure reaches the caller.
-        assert!(catalog_ready.is_ok());
+        // THEN: cooperative storage is cancelled; noncooperative storage must finish its pull.
         assert!(matches!(
             catalog_finished,
             Err(RecvTimeoutError::Disconnected)
         ));
-        assert_eq!(completed_at_return, 1);
+        assert_eq!(completed_at_return, usize::from(!cooperative_cancellation));
         assert_eq!(storage.requests.lock().unwrap().len(), 1);
         assert_eq!(
             committer.table_client.history_calls.load(Ordering::SeqCst),
             1
         );
+        if covers_range {
+            let winners = result.unwrap();
+            assert_eq!(winners.start_version(), 1);
+            assert_eq!(winners.end_version(), 1);
+            assert_eq!(winners.commits()[0].file_meta().last_modified, 42);
+            return;
+        }
         assert!(matches!(
             &result,
             Err(delta_kernel::Error::Kernel(error)) if matches!(

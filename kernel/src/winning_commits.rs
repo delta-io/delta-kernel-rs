@@ -7,7 +7,7 @@ use crate::log_segment::{
     validate_commit_files_contiguous, validate_commit_files_sorted,
     validate_start_version_available,
 };
-use crate::log_segment_files::LogSegmentFiles;
+use crate::log_segment_files::{LogSegmentFiles, list_delta_log_from_storage_with_cancellation};
 use crate::path::{LogPathFileType, LogRoot, ParsedLogPath};
 use crate::{FileMeta, KernelError, KernelResult, LogPath, Version};
 
@@ -175,10 +175,33 @@ pub fn list_published_commits(
     start_version: Version,
     end_version: Option<Version>,
 ) -> crate::Result<Vec<WinningCommit>> {
+    list_published_commits_with_cancellation(storage, table_root, start_version, end_version, None)
+}
+
+/// Lists published commits with cooperative cancellation through the storage handler.
+///
+/// Uses the same inclusive version bounds as [`list_published_commits`]. An interrupted listing
+/// returns [`KernelError::Cancelled`], never a truncated successful result. Whether pending I/O can
+/// be interrupted depends on the storage handler's [cancellation support].
+///
+/// [cancellation support]: crate::StorageHandler::list_from_with_cancellation
+pub fn list_published_commits_with_cancellation(
+    storage: &dyn crate::StorageHandler,
+    table_root: &Url,
+    start_version: Version,
+    end_version: Option<Version>,
+    cancellation_token: Option<crate::CancellationTokenRef>,
+) -> crate::Result<Vec<WinningCommit>> {
     let log_root = LogRoot::new(table_root.clone())?;
-    Ok(LogSegmentFiles::list_commits(
+    let listed_log_paths = list_delta_log_from_storage_with_cancellation(
         storage,
         log_root.log_root(),
+        start_version,
+        end_version.unwrap_or(Version::MAX),
+        cancellation_token,
+    )?;
+    Ok(LogSegmentFiles::merge_commit_paths_with_log_tail(
+        listed_log_paths,
         vec![],
         Some(start_version),
         end_version,
