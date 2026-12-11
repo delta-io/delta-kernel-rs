@@ -534,7 +534,10 @@ mod tests {
         } else {
             assert!(result.is_err());
         }
-        assert_eq!(committer.table_client.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            committer.update_table_client.requests.lock().unwrap().len(),
+            1
+        );
     }
 
     #[rstest]
