@@ -41,6 +41,7 @@ use url::Url;
 
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanExecutor, RelationRef};
+pub use crate::winning_commits::{list_published_commits, merge_published_and_ratified_commits};
 use crate::{
     Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
     WinningCommits,

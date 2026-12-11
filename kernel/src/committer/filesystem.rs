@@ -1,6 +1,7 @@
 //! File system committer for non-catalog-managed tables.
 
 use tracing::{info, instrument};
+use url::Url;
 
 use super::Committer;
 use super::commit_types::{CommitMetadata, CommitResponse};
@@ -10,7 +11,8 @@ use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanExecutor, RelationRef};
 use crate::{
-    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator,
+    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
+    WinningCommits,
 };
 
 /// The `FileSystemCommitter` is an internal implementation of the `Committer` trait which
@@ -99,6 +101,32 @@ impl Committer for FileSystemCommitter {
         Self::commit_response(result, version)
     }
 
+    /// Discovers published winning commits without reading their actions.
+    ///
+    /// Lists from `conflict_version` with no upper version bound. The returned range includes
+    /// `conflict_version` through the highest individual commit version observed by that listing;
+    /// it does not use a separately fetched latest-version bound.
+    fn get_winning_commits(
+        &self,
+        engine: &dyn Engine,
+        table_root: &Url,
+        conflict_version: Version,
+    ) -> crate::Result<WinningCommits> {
+        let commits = super::list_published_commits(
+            engine.storage_handler().as_ref(),
+            table_root,
+            conflict_version,
+            None, // end_version: unbounded.
+        )?;
+        let end_version = commits.last().ok_or(KernelError::EmptyLog)?.version();
+        Ok(WinningCommits::try_new(
+            table_root,
+            conflict_version,
+            end_version,
+            commits,
+        )?)
+    }
+
     fn is_catalog_committer(&self) -> bool {
         false
     }
@@ -121,6 +149,7 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
+    use test_utils::assert_result_error_with_message;
     use url::Url;
 
     use super::*;
@@ -144,6 +173,70 @@ mod tests {
         Imperative,
         #[cfg(feature = "declarative-plans")]
         Declarative,
+    }
+
+    #[rstest]
+    #[case::through_last_published(&[0, 1, 2], 1, None)]
+    #[case::version_zero(&[0], 0, None)]
+    #[case::gap(&[0, 2], 0, Some("Table version 1 is missing"))]
+    #[case::missing_start(&[0, 2], 1, Some("Start version 1 is not available"))]
+    #[case::checkpoint_only(&[], 0, Some("No table version found"))]
+    #[case::past_last_published(&[0], 1, Some("No table version found"))]
+    #[tokio::test]
+    async fn discovers_only_contiguous_published_winning_commits(
+        #[case] versions: &[Version],
+        #[case] start_version: Version,
+        #[case] expected_error: Option<&str>,
+    ) {
+        // GIVEN: individual commits mixed with files that cannot establish winning history.
+        let storage = Arc::new(InMemory::new());
+        for version in versions {
+            let path = Path::from(format!("_delta_log/{version:020}.json"));
+            storage.put(&path, "not JSON".into()).await.unwrap();
+        }
+        for filename in [
+            "00000000000000000002.checkpoint.parquet",
+            "00000000000000000002.crc",
+            "00000000000000000000.00000000000000000002.compacted.json",
+            "_staged_commits/00000000000000000003.00000000-0000-4000-8000-000000000003.json",
+        ] {
+            let path = Path::from(format!("_delta_log/{filename}"));
+            storage.put(&path, "not JSON".into()).await.unwrap();
+        }
+        let engine = SyncEngine::new_with_store(storage);
+        let table_root = Url::parse("memory:///").unwrap();
+        let committer: &dyn Committer = &FileSystemCommitter::new();
+
+        // WHEN: discovery starts at the rejected version without reading commit JSON.
+        let result = committer.get_winning_commits(&engine, &table_root, start_version);
+
+        // THEN: only a complete range of individual published files is returned.
+        if let Some(message) = expected_error {
+            assert_result_error_with_message(result, message);
+        } else {
+            let winners = result.unwrap();
+            assert_eq!(winners.start_version(), start_version);
+            assert_eq!(winners.end_version(), *versions.last().unwrap());
+            assert_eq!(winners.table_root(), &table_root);
+            assert_eq!(
+                winners
+                    .commits()
+                    .iter()
+                    .map(|commit| commit.version())
+                    .collect::<Vec<_>>(),
+                versions
+                    .iter()
+                    .copied()
+                    .filter(|version| *version >= start_version)
+                    .collect::<Vec<_>>()
+            );
+            for commit in winners.commits() {
+                let expected_path = table_root
+                    .join(&format!("_delta_log/{:020}.json", commit.version()))
+                    .unwrap();
+                assert_eq!(commit.file_meta().location, expected_path);
+            }
+        }
     }
 
     fn commit_with_style(

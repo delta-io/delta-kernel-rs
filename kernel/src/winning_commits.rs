@@ -3,9 +3,11 @@
 use url::Url;
 
 use crate::log_segment::{
-    validate_commit_file_types, validate_commit_files_contiguous, validate_commit_files_sorted,
+    validate_catalog_managed_log_tail, validate_catalog_version_bounds, validate_commit_file_types,
+    validate_commit_files_contiguous, validate_commit_files_sorted,
     validate_start_version_available,
 };
+use crate::log_segment_files::LogSegmentFiles;
 use crate::path::{LogPathFileType, LogRoot, ParsedLogPath};
 use crate::{FileMeta, KernelError, KernelResult, LogPath, Version};
 
@@ -159,6 +161,93 @@ impl<'a> IntoIterator for &'a WinningCommits {
     }
 }
 
+/// Lists published commits in ascending order without requiring complete version coverage.
+///
+/// `end_version` is inclusive; `None` lists without a known catalog bound. The result may be empty
+/// or have gaps. Non-commit files and staged proposals are excluded. Fully consumes the storage
+/// iterator before returning.
+///
+/// Use [`merge_published_and_ratified_commits`] to combine these observations with catalog
+/// history once the catalog's latest version is known.
+pub fn list_published_commits(
+    storage: &dyn crate::StorageHandler,
+    table_root: &Url,
+    start_version: Version,
+    end_version: Option<Version>,
+) -> crate::Result<Vec<WinningCommit>> {
+    let log_root = LogRoot::new(table_root.clone())?;
+    Ok(LogSegmentFiles::list_commits(
+        storage,
+        log_root.log_root(),
+        vec![],
+        Some(start_version),
+        end_version,
+    )?
+    .ascending_commit_files
+    .into_iter()
+    .map(|path| Ok(WinningCommit::new(LogPath::try_new(path.location)?)))
+    .collect::<KernelResult<_>>()?)
+}
+
+/// Merges ascending published observations with a ratified catalog tail without performing I/O.
+///
+/// The catalog tail must be contiguous and end at `max_catalog_version`, unless empty. Catalog
+/// paths take precedence from the tail's first version onward. Every supplied path must belong
+/// to this table; published observations must not contain staged proposals. The result covers
+/// `start_version..=max_catalog_version`, including when the catalog tail is empty.
+///
+/// Missing coverage is reported through the same errors as [`WinningCommits::try_new`]. After
+/// validating the catalog tail and paths, a missing published prefix may require another storage
+/// listing.
+/// Obtain published observations separately with [`list_published_commits`].
+pub fn merge_published_and_ratified_commits(
+    table_root: &Url,
+    start_version: Version,
+    published_commits: &[WinningCommit],
+    ratified_commit_tail: &[LogPath],
+    max_catalog_version: Version,
+) -> crate::Result<WinningCommits> {
+    let log_root = LogRoot::new(table_root.clone())?;
+    let ratified_commit_tail: Vec<ParsedLogPath> = ratified_commit_tail
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect();
+    validate_ratified_tail(
+        &log_root,
+        start_version,
+        &ratified_commit_tail,
+        max_catalog_version,
+    )?;
+    let published = published_commits.iter().map(|entry| {
+        let path: ParsedLogPath = LogPath::try_new(entry.file_meta().clone())?.into();
+        log_root.validate_commit_path(&path, entry.version())?;
+        if path.file_type != LogPathFileType::Commit {
+            return Err(KernelError::invalid_log_path(
+                "Published observations must contain only published commit files",
+            ));
+        }
+        Ok(path)
+    });
+    let commit_files = LogSegmentFiles::merge_commit_paths_with_log_tail(
+        published,
+        ratified_commit_tail,
+        Some(start_version),
+        Some(max_catalog_version),
+    )?
+    .ascending_commit_files;
+    let commits = commit_files
+        .into_iter()
+        .map(|commit_path| Ok(WinningCommit::new(LogPath::try_new(commit_path.location)?)))
+        .collect::<KernelResult<_>>()?;
+    Ok(WinningCommits::try_new(
+        table_root,
+        start_version,
+        max_catalog_version,
+        commits,
+    )?)
+}
+
 fn validate_commit_paths(
     log_root: &LogRoot,
     commits: &[WinningCommit],
@@ -173,15 +262,40 @@ fn validate_commit_paths(
         .collect()
 }
 
+fn validate_ratified_tail(
+    log_root: &LogRoot,
+    start_version: Version,
+    ratified_commit_tail: &[ParsedLogPath],
+    max_catalog_version: Version,
+) -> KernelResult<()> {
+    validate_catalog_version_bounds(
+        Some(start_version),
+        Some(max_catalog_version),
+        None, // latest_commit_version: validated against the catalog tail below.
+    )?;
+    validate_catalog_managed_log_tail(
+        None, // requested_version: discovery does not select a snapshot.
+        Some(max_catalog_version),
+        ratified_commit_tail,
+    )?;
+    for commit_path in ratified_commit_tail {
+        log_root.validate_commit_path(commit_path, commit_path.version)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem::discriminant;
+    use std::slice;
 
     use rstest::rstest;
     use test_utils::assert_result_error_with_message;
 
     use super::*;
-    use crate::FileMeta;
+    use crate::engine::sync::SyncEngine;
+    use crate::schema::schema_ref;
+    use crate::{Engine, FileMeta};
 
     #[rstest]
     #[case::valid(vec![11, 12], false, false, true)]
@@ -380,5 +494,225 @@ mod tests {
             versions
         );
         assert_eq!(Vec::from(winning_commits).len(), versions.len());
+    }
+
+    #[rstest]
+    #[case::staged("00000000-0000-4000-8000-000000000001.json")]
+    #[case::checkpoint("checkpoint.parquet")]
+    fn rejects_invalid_published_observations(#[case] suffix: &str) {
+        // GIVEN: an observation names a staged proposal or a checkpoint.
+        let root = Url::parse("memory:///table/").unwrap();
+        let directory = if suffix.starts_with("00000000-") {
+            "_staged_commits/"
+        } else {
+            ""
+        };
+        let path = root
+            .join(&format!(
+                "_delta_log/{directory}00000000000000000011.{suffix}"
+            ))
+            .unwrap();
+        let published = vec![WinningCommit::new(
+            LogPath::try_new(FileMeta::new(path, 0, 1)).unwrap(),
+        )];
+        // WHEN: the observation is supplied as published history.
+        let error =
+            merge_published_and_ratified_commits(&root, 11, &published, &[], 11).unwrap_err();
+        // THEN: path validation rejects it before reporting missing coverage.
+        assert!(matches!(
+            error,
+            crate::Error::Kernel(inner)
+                if matches!(inner.without_backtrace(), KernelError::InvalidLogPath(_))
+        ));
+    }
+
+    #[test]
+    fn catalog_winner_borrows_exact_staged_file_metadata_for_json_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("_delta_log");
+        let staged = log.join("_staged_commits");
+        std::fs::create_dir_all(&staged).unwrap();
+        let filename = "00000000000000000001.00000000-0000-4000-8000-000000000001.json";
+        let contents = "{\"x\":1}\n{\"x\":2}\n";
+        std::fs::write(staged.join(filename), contents).unwrap();
+        std::fs::write(log.join("00000000000000000001.json"), "{\"x\":0}\n").unwrap();
+        let root = Url::from_directory_path(directory.path()).unwrap();
+        let expected = FileMeta::new(
+            root.join(&format!("_delta_log/_staged_commits/{filename}"))
+                .unwrap(),
+            1234,
+            contents.len() as u64,
+        );
+        let engine = SyncEngine::new();
+        let winners = merge_published_and_ratified_commits(
+            &root,
+            1,
+            &[],
+            &[LogPath::try_new(expected.clone()).unwrap()],
+            1,
+        )
+        .unwrap();
+        let winner = &winners.commits()[0];
+        assert_eq!(winner.file_meta(), &expected);
+        let batches = engine
+            .json_handler()
+            .read_json_files(
+                slice::from_ref(winner.file_meta()),
+                schema_ref! { not_null "x": INTEGER },
+                None,
+            )
+            .unwrap();
+        let row_count = batches.map(|batch| batch.unwrap().len()).sum::<usize>();
+        assert_eq!(row_count, 2);
+    }
+
+    #[rstest]
+    #[case::published_prefix(&[0], &[1, 2], 0, true)]
+    #[case::tail_supersedes_published(&[0, 1, 2, 3], &[1, 2], 0, true)]
+    #[case::tail_below_start(&[0, 1, 2, 3], &[1, 2], 2, true)]
+    #[case::published_tail(&[0], &[1, 2], 0, false)]
+    #[case::empty_catalog_bound(&[0, 1, 2, 3], &[], 0, false)]
+    fn discovers_catalog_tail_with_actual_paths(
+        #[case] published_versions: &[Version],
+        #[case] catalog_versions: &[Version],
+        #[case] start_version: Version,
+        #[case] use_staged_paths: bool,
+    ) {
+        // GIVEN: published commits and a ratified tail with published or staged paths.
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("_delta_log");
+        std::fs::create_dir(&log).unwrap();
+        for version in published_versions {
+            std::fs::write(log.join(format!("{version:020}.json")), "not JSON").unwrap();
+        }
+        let root = Url::from_directory_path(directory.path()).unwrap();
+        let ratified_commit_tail: Vec<_> = catalog_versions
+            .iter()
+            .map(|version| {
+                let filename = if use_staged_paths {
+                    format!("{version:020}.00000000-0000-4000-8000-{version:012}.json")
+                } else {
+                    format!("{version:020}.json")
+                };
+                LogPath::from_commit_filename(root.clone(), *version, &filename, 42, 123).unwrap()
+            })
+            .collect();
+        let engine = SyncEngine::new();
+        // WHEN: the published observations are merged under the catalog's bound.
+        let published = list_published_commits(
+            engine.storage_handler().as_ref(),
+            &root,
+            start_version,
+            None,
+        )
+        .unwrap();
+        let winners = merge_published_and_ratified_commits(
+            &root,
+            start_version,
+            &published,
+            &ratified_commit_tail,
+            2,
+        )
+        .unwrap();
+        // THEN: catalog paths take precedence and later published versions are excluded.
+        assert_eq!(
+            winners
+                .commits()
+                .iter()
+                .map(|commit| commit.version())
+                .collect::<Vec<_>>(),
+            (start_version..=2).collect::<Vec<_>>()
+        );
+        for winner in winners {
+            if let Some(index) = catalog_versions
+                .iter()
+                .position(|version| *version == winner.version())
+            {
+                assert_eq!(winner.file_meta(), ratified_commit_tail[index].file_meta());
+                assert_eq!(winner.file_meta().last_modified, 42);
+                assert_eq!(winner.file_meta().size, 123);
+            } else {
+                assert_eq!(
+                    winner.file_meta().location,
+                    root.join(&format!("_delta_log/{:020}.json", winner.version()))
+                        .unwrap()
+                );
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::start_above_bound(&[], 0, "Requested version 1 exceeds")]
+    #[case::tail_below_bound(
+        &[concat!("_staged_commits/00000000000000000001.",
+            "00000000-0000-4000-8000-000000000001.json")],
+        2, "does not match max catalog version"
+    )]
+    #[case::tail_above_bound(
+        &["00000000000000000002.json"], 1, "does not match max catalog version"
+    )]
+    #[case::gap(
+        &["00000000000000000001.json", "00000000000000000003.json"], 3, "not contiguous"
+    )]
+    #[case::duplicate(
+        &["00000000000000000001.json", "00000000000000000001.json"], 1, "not contiguous"
+    )]
+    #[case::unsorted(
+        &["00000000000000000002.json", "00000000000000000001.json"], 1, "not contiguous"
+    )]
+    #[case::crc(&["00000000000000000001.crc"], 1, "only commits")]
+    #[case::checkpoint(&["00000000000000000001.checkpoint.parquet"], 1, "only commits")]
+    fn rejects_invalid_catalog_tail(
+        #[case] filenames: &[&str],
+        #[case] max_catalog_version: Version,
+        #[case] message: &str,
+    ) {
+        let root = Url::parse("memory:///table/").unwrap();
+        let tail: Vec<_> = filenames
+            .iter()
+            .map(|name| {
+                LogPath::try_new(FileMeta::new(
+                    root.join(&format!("_delta_log/{name}")).unwrap(),
+                    0,
+                    1,
+                ))
+                .unwrap()
+            })
+            .collect();
+        assert_result_error_with_message(
+            merge_published_and_ratified_commits(&root, 1, &[], &tail, max_catalog_version),
+            message,
+        );
+    }
+
+    #[rstest]
+    #[case::wrong_table("memory:///other/_delta_log/00000000000000000001.json")]
+    #[case::wrong_authority("memory://other/table/_delta_log/00000000000000000001.json")]
+    #[case::double_encoded_table("memory:///t%2561ble/_delta_log/00000000000000000001.json")]
+    #[case::wrong_staged_table(concat!(
+        "memory:///other/_delta_log/_staged_commits/00000000000000000001.",
+        "00000000-0000-4000-8000-000000000001.json"
+    ))]
+    #[case::query("memory:///table/_delta_log/00000000000000000001.json?other")]
+    #[case::fragment("memory:///table/_delta_log/00000000000000000001.json#other")]
+    #[case::encoded_separator(concat!(
+        "memory:///table/_delta_log/_staged_commits/00000000000000000001.",
+        "%2Fother%2F_delta_log%2Fzzzzzzzzzzzz.json"
+    ))]
+    fn rejects_catalog_paths_outside_expected_location(#[case] location: &str) {
+        let root = Url::parse("memory:///table/").unwrap();
+        let tail =
+            vec![LogPath::try_new(FileMeta::new(Url::parse(location).unwrap(), 0, 1)).unwrap()];
+        assert!(matches!(
+            merge_published_and_ratified_commits(&root, 1, &[], &tail, 1),
+            Err(crate::Error::Kernel(error))
+                if matches!(error.without_backtrace(), KernelError::InvalidLogPath(_)),
+        ));
+        let published = vec![WinningCommit::new(tail[0].clone())];
+        assert!(matches!(
+            merge_published_and_ratified_commits(&root, 1, &published, &[], 1),
+            Err(crate::Error::Kernel(error))
+                if matches!(error.without_backtrace(), KernelError::InvalidLogPath(_)),
+        ));
     }
 }
