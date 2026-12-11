@@ -216,7 +216,7 @@ async fn test_blind_append_to_column_defaults_table_is_supported() -> delta_kern
 
     let (store, engine, table_location) = engine_store_setup("test_table_col_defaults", None);
     // Use the JSON helper instead of the kernel `create_table` builder because the
-    // latter does not whitelist this feature in `ALLOWED_DELTA_FEATURES`.
+    // latter does not accept a feature signal for this feature.
     let table_url = create_table(
         store.clone(),
         table_location,

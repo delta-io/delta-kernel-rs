@@ -26,7 +26,9 @@ pub(crate) use iceberg_compat::{
 };
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use strum::{AsRefStr, Display as StrumDisplay, EnumCount, EnumIter, EnumString};
+use strum::{
+    AsRefStr, Display as StrumDisplay, EnumCount, EnumIter, EnumString, IntoEnumIterator as _,
+};
 pub(crate) use timestamp_ntz::{
     schema_contains_timestamp_ntz, validate_timestamp_ntz_feature_support,
 };
@@ -349,6 +351,25 @@ pub(crate) struct FeatureInfo {
     pub kernel_support: KernelSupport,
     /// How to check if this feature is enabled in a table
     pub enablement_check: EnablementCheck,
+    /// Whether a `delta.feature.<name>=supported` signal may add this feature to the protocol on
+    /// CREATE TABLE or UPDATE TABLE. On CREATE TABLE, the feature's enablement property may then
+    /// add it too.
+    pub accepts_feature_signal: bool,
+    /// How UPDATE TABLE can add this feature to an existing table's protocol.
+    pub existing_table_upgrade: ExistingTableUpgrade,
+}
+
+/// How UPDATE TABLE can add a feature to an existing table, which may already have data files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExistingTableUpgrade {
+    /// Setting the feature's enablement property adds the feature to the protocol.
+    Automatic,
+    /// Setting the enablement property does not add the feature. Adding it takes a
+    /// `delta.feature.<name>=supported` signal, which only features that accept signals allow.
+    Manual,
+    /// Kernel cannot add or remove support for this feature on an existing table, because existing
+    /// data files would need a rewrite or backfill. `name` is used in error messages.
+    Unsupported { name: &'static str },
 }
 
 // Static FeatureInfo instances for each table feature
@@ -358,6 +379,8 @@ static APPEND_ONLY_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| props.append_only == Some(true)),
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 // Although kernel marks invariants as "Supported", invariants must NOT actually be present in the
@@ -371,6 +394,10 @@ static INVARIANTS_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIfSchema(schema_has_invariants),
+    // Added automatically when the schema has non-null fields. The signal lets an all-nullable
+    // table take a later ADD COLUMN NOT NULL without a protocol upgrade.
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 // Enabled whenever the writer protocol supports it, even if the table declares no constraint.
@@ -383,6 +410,8 @@ static CHECK_CONSTRAINTS_INFO: FeatureInfo = FeatureInfo {
     #[cfg(not(feature = "check-constraints-in-dev"))]
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 // checkpointProtection uses delta.requireCheckpointProtectionBeforeVersion as a protection
@@ -410,6 +439,8 @@ static CHECKPOINT_PROTECTION_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static CHANGE_DATA_FEED_INFO: FeatureInfo = FeatureInfo {
@@ -420,6 +451,8 @@ static CHANGE_DATA_FEED_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_change_data_feed == Some(true)
     }),
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 // Enabled whenever the writer protocol supports it, even if no column declares a generation
@@ -430,6 +463,8 @@ static GENERATED_COLUMNS_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static IDENTITY_COLUMNS_INFO: FeatureInfo = FeatureInfo {
@@ -438,6 +473,8 @@ static IDENTITY_COLUMNS_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static IN_COMMIT_TIMESTAMP_INFO: FeatureInfo = FeatureInfo {
@@ -448,6 +485,8 @@ static IN_COMMIT_TIMESTAMP_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_in_commit_timestamps == Some(true)
     }),
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 // Row Tracking rewrites require connectors to preserve stable row metadata. Kernel records the
@@ -465,6 +504,10 @@ static ROW_TRACKING_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_row_tracking == Some(true) && props.row_tracking_suspended != Some(true)
     }),
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Unsupported {
+        name: "row tracking",
+    },
 };
 
 static DOMAIN_METADATA_INFO: FeatureInfo = FeatureInfo {
@@ -473,6 +516,8 @@ static DOMAIN_METADATA_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 // TODO(#1125): IcebergCompatV1 requires schema type validation to block Map, Array, and Void types.
@@ -495,6 +540,10 @@ static ICEBERG_COMPAT_V1_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_iceberg_compat_v1 == Some(true)
     }),
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Unsupported {
+        name: "IcebergCompatV1",
+    },
 };
 
 /// IcebergCompatV2 ensures that Delta tables can be converted to Iceberg format.
@@ -527,6 +576,11 @@ static ICEBERG_COMPAT_V2_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_iceberg_compat_v2 == Some(true)
     }),
+    // CREATE TABLE adds the required columnMapping feature.
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Unsupported {
+        name: "IcebergCompatV2",
+    },
 };
 
 /// IcebergCompatV3 ensures tables can be converted to Apache Iceberg V3.
@@ -566,6 +620,11 @@ static ICEBERG_COMPAT_V3_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_iceberg_compat_v3 == Some(true)
     }),
+    // CREATE TABLE adds the required columnMapping, rowTracking, and domainMetadata features.
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Unsupported {
+        name: "IcebergCompatV3",
+    },
 };
 
 /// Requirements of an Iceberg-native V4 feature whose table uses `adaptive_metadata`.
@@ -593,6 +652,8 @@ const fn iceberg_native_v4_requirements(
 const fn iceberg_native_v4_info(
     feature_requirements: &'static [FeatureRequirement],
     kernel_support: KernelSupport,
+    accepts_feature_signal: bool,
+    existing_table_upgrade: ExistingTableUpgrade,
 ) -> FeatureInfo {
     FeatureInfo {
         feature_type: FeatureType::WriterOnly,
@@ -602,6 +663,8 @@ const fn iceberg_native_v4_info(
         enablement_check: EnablementCheck::EnabledIf(|props| {
             props.enable_iceberg_native_v4 == Some(true)
         }),
+        accepts_feature_signal,
+        existing_table_upgrade,
     }
 }
 
@@ -625,6 +688,8 @@ const ADAPTIVE_METADATA_IN_DEV_SUPPORT: KernelSupport = KernelSupport::SnapshotL
 static ICEBERG_NATIVE_V4_PREVIEW_INFO: FeatureInfo = iceberg_native_v4_info(
     &ICEBERG_NATIVE_V4_PREVIEW_REQUIREMENTS,
     ADAPTIVE_METADATA_IN_DEV_SUPPORT,
+    cfg!(feature = "adaptive-metadata-in-dev"),
+    ExistingTableUpgrade::Automatic,
 );
 
 // The in-development read and write paths only handle the preview names, so the released and
@@ -633,10 +698,14 @@ static ICEBERG_NATIVE_V4_PREVIEW_INFO: FeatureInfo = iceberg_native_v4_info(
 static ICEBERG_NATIVE_V4_INFO: FeatureInfo = iceberg_native_v4_info(
     &ICEBERG_NATIVE_V4_REQUIREMENTS,
     KernelSupport::SnapshotLoadOnly,
+    false,
+    ExistingTableUpgrade::Manual,
 );
 static ICEBERG_NATIVE_V4_DEV_INFO: FeatureInfo = iceberg_native_v4_info(
     &ICEBERG_NATIVE_V4_DEV_REQUIREMENTS,
     KernelSupport::SnapshotLoadOnly,
+    false,
+    ExistingTableUpgrade::Manual,
 );
 
 /// Allows `SnapshotLoad` of a [`KernelSupport::SnapshotLoadOnly`] feature and rejects every other
@@ -708,6 +777,9 @@ static CLUSTERED_TABLE_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    // Clustering columns are set with `with_data_layout()`, not with a feature signal.
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static MATERIALIZE_PARTITION_COLUMNS_INFO: FeatureInfo = FeatureInfo {
@@ -716,6 +788,9 @@ static MATERIALIZE_PARTITION_COLUMNS_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    // Has no `delta.*` enablement property, so the signal is the only way to opt in.
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static ALLOW_COLUMN_DEFAULTS_INFO: FeatureInfo = FeatureInfo {
@@ -724,6 +799,8 @@ static ALLOW_COLUMN_DEFAULTS_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static COLLATIONS_INFO: FeatureInfo = FeatureInfo {
@@ -732,6 +809,18 @@ static COLLATIONS_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
+};
+
+static COLLATIONS_PREVIEW_INFO: FeatureInfo = FeatureInfo {
+    feature_type: FeatureType::WriterOnly,
+    min_legacy_version: None,
+    feature_requirements: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
+    kernel_support: KernelSupport::Supported,
+    enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static CATALOG_MANAGED_INFO: FeatureInfo = FeatureInfo {
@@ -745,6 +834,8 @@ static CATALOG_MANAGED_INFO: FeatureInfo = FeatureInfo {
         )),
     }),
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static CATALOG_OWNED_PREVIEW_INFO: FeatureInfo = FeatureInfo {
@@ -758,6 +849,8 @@ static CATALOG_OWNED_PREVIEW_INFO: FeatureInfo = FeatureInfo {
         )),
     }),
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static COLUMN_MAPPING_INFO: FeatureInfo = FeatureInfo {
@@ -769,6 +862,8 @@ static COLUMN_MAPPING_INFO: FeatureInfo = FeatureInfo {
         props.column_mapping_mode.is_some()
             && props.column_mapping_mode != Some(ColumnMappingMode::None)
     }),
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
@@ -782,6 +877,8 @@ static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_deletion_vectors == Some(true)
     }),
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 static TIMESTAMP_WITHOUT_TIMEZONE_INFO: FeatureInfo = FeatureInfo {
@@ -790,6 +887,9 @@ static TIMESTAMP_WITHOUT_TIMEZONE_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    // Also added whenever the final schema has timestamp-without-time-zone columns.
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static TYPE_WIDENING_INFO: FeatureInfo = FeatureInfo {
@@ -801,6 +901,8 @@ static TYPE_WIDENING_INFO: FeatureInfo = FeatureInfo {
     // Ref: <https://iceberg.apache.org/spec/#schema-evolution>
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| props.enable_type_widening == Some(true)),
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static TYPE_WIDENING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
@@ -812,6 +914,8 @@ static TYPE_WIDENING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     // Ref: <https://iceberg.apache.org/spec/#schema-evolution>
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| props.enable_type_widening == Some(true)),
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static V2_CHECKPOINT_INFO: FeatureInfo = FeatureInfo {
@@ -820,6 +924,8 @@ static V2_CHECKPOINT_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static VACUUM_PROTOCOL_CHECK_INFO: FeatureInfo = FeatureInfo {
@@ -828,6 +934,8 @@ static VACUUM_PROTOCOL_CHECK_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static VARIANT_TYPE_INFO: FeatureInfo = FeatureInfo {
@@ -836,6 +944,8 @@ static VARIANT_TYPE_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static VARIANT_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
@@ -844,6 +954,8 @@ static VARIANT_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
@@ -852,6 +964,8 @@ static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[FeatureRequirement::Supported(TableFeature::VariantType)],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: true,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 // Preview shredding carries no static variant-type requirement, mirroring delta-spark: a table may
@@ -863,6 +977,8 @@ static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static FILE_TYPE_INFO: FeatureInfo = FeatureInfo {
@@ -871,6 +987,8 @@ static FILE_TYPE_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static FILE_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
@@ -879,6 +997,8 @@ static FILE_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 /// Requirements of an adaptive metadata feature. `column_mapping_mode` rejects the column mapping
@@ -913,6 +1033,8 @@ const fn adaptive_metadata_info(
         feature_requirements,
         kernel_support,
         enablement_check: EnablementCheck::AlwaysIfSupported,
+        accepts_feature_signal: false,
+        existing_table_upgrade: ExistingTableUpgrade::Manual,
     }
 }
 
@@ -968,6 +1090,10 @@ static GEOSPATIAL_TYPE_INFO: FeatureInfo = FeatureInfo {
     #[cfg(not(feature = "geo-type-in-dev"))]
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    // Added automatically when the schema has geometry or geography columns. The signal lets a
+    // table take a later geospatial column without a protocol upgrade.
+    accepts_feature_signal: cfg!(feature = "geo-type-in-dev"),
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 /// By definition, kernel cannot know how to handle unknown features and must assume they're always
@@ -979,6 +1105,8 @@ static UNKNOWN_FEATURE_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    accepts_feature_signal: false,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 impl TableFeature {
@@ -1074,7 +1202,8 @@ impl TableFeature {
             TableFeature::ClusteredTable => &CLUSTERED_TABLE_INFO,
             TableFeature::MaterializePartitionColumns => &MATERIALIZE_PARTITION_COLUMNS_INFO,
             TableFeature::AllowColumnDefaults => &ALLOW_COLUMN_DEFAULTS_INFO,
-            TableFeature::Collations | TableFeature::CollationsPreview => &COLLATIONS_INFO,
+            TableFeature::Collations => &COLLATIONS_INFO,
+            TableFeature::CollationsPreview => &COLLATIONS_PREVIEW_INFO,
 
             // ReaderWriter features
             TableFeature::CatalogManaged => &CATALOG_MANAGED_INFO,
@@ -1191,6 +1320,12 @@ impl Protocol {
     }
 }
 
+/// Returns the features that a `delta.feature.<name>=supported` signal may add to the protocol
+/// (see [`FeatureInfo::accepts_feature_signal`]).
+pub(crate) fn signal_accepting_features() -> impl Iterator<Item = TableFeature> {
+    TableFeature::iter().filter(|feature| feature.info().accepts_feature_signal)
+}
+
 /// Add `feature` to the appropriate feature list(s) for its type, skipping duplicates.
 pub(crate) fn add_feature_to_lists(
     feature: TableFeature,
@@ -1219,7 +1354,7 @@ pub(crate) fn add_feature_to_lists(
 /// (deduplicated). Features with [`EnablementCheck::AlwaysIfSupported`] are skipped since they need
 /// no property-driven enablement. Dependency resolution is separate from feature selection.
 pub(crate) fn auto_enable_property_driven_features(
-    allowed_table_features: &[TableFeature],
+    allowed_table_features: impl IntoIterator<Item = TableFeature>,
     table_properties: &TableProperties,
     reader_features: &mut Vec<TableFeature>,
     writer_features: &mut Vec<TableFeature>,
@@ -1228,7 +1363,7 @@ pub(crate) fn auto_enable_property_driven_features(
         if let EnablementCheck::EnabledIf(check) = table_feature.info().enablement_check
             && check(table_properties)
         {
-            add_feature_to_lists(table_feature.clone(), reader_features, writer_features);
+            add_feature_to_lists(table_feature, reader_features, writer_features);
         }
     }
 }
@@ -1324,7 +1459,6 @@ fn check_iceberg_native_v4_allowed_writer_features(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use strum::IntoEnumIterator as _;
 
     use super::*;
 

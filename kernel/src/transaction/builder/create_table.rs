@@ -39,7 +39,7 @@ use crate::table_features::{
     add_feature_to_lists, assign_column_mapping_metadata, auto_enable_property_driven_features,
     ensure_domain_metadata_dependency, find_max_column_id_in_schema,
     get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
-    schema_contains_timestamp_ntz, strip_stray_column_mapping_metadata,
+    schema_contains_timestamp_ntz, signal_accepting_features, strip_stray_column_mapping_metadata,
     validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
@@ -54,7 +54,7 @@ use crate::table_properties::{
 use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::protocol_prep::{
-    ALLOWED_DELTA_FEATURES, resolve_feature_signal_batch, validate_feature_signal_values,
+    resolve_feature_signal_batch, validate_feature_signal_values,
 };
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
 use crate::utils::{current_time_ms, try_parse_uri};
@@ -418,7 +418,7 @@ fn maybe_enable_invariants(schema: &SchemaRef, validated: &mut ValidatedTablePro
 fn maybe_auto_enable_property_driven_features(validated: &mut ValidatedTableProperties) {
     let table_properties = TableProperties::from(validated.properties.iter());
     auto_enable_property_driven_features(
-        ALLOWED_DELTA_FEATURES,
+        signal_accepting_features(),
         &table_properties,
         &mut validated.reader_features,
         &mut validated.writer_features,
@@ -862,7 +862,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// Delta properties (`delta.*`) are validated during [`build()`] by the shared table-property
     /// registry: keys match case-insensitively and are stored in their canonical spelling, and
     /// values must be valid for the property. Feature flags (`delta.feature.*=supported`) are
-    /// supported for the subset of features listed in `ALLOWED_DELTA_FEATURES`.
+    /// supported for features whose `FeatureInfo::accepts_feature_signal` is set.
     ///
     /// This method can be called multiple times. If a property key already exists from a
     /// previous call, the new value will overwrite the old one. For `delta.*` keys this holds
@@ -1809,7 +1809,7 @@ mod tests {
             "Setting delta property 'delta.enableIcebergCompatV1' is not supported",
         );
 
-        // Feature signals for features not in ALLOWED_DELTA_FEATURES are rejected
+        // Feature signals for features that do not accept signals are rejected
         let properties = HashMap::from([(
             "delta.feature.identityColumns".to_string(),
             "supported".to_string(),

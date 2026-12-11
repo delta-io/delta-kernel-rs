@@ -4,7 +4,8 @@
 //! schema can require protocol support the table does not have yet. This module adds that support
 //! and checks the result before the transaction builds:
 //! - Both CREATE TABLE and UPDATE TABLE resolve feature signals with
-//!   [`resolve_feature_signal_batch`] against [`ALLOWED_DELTA_FEATURES`].
+//!   [`resolve_feature_signal_batch`]. Each feature's `FeatureInfo` says whether it accepts a
+//!   signal and how UPDATE TABLE treats it on an existing table.
 //! - [`prepare_protocol_for_update`] takes an existing table's configuration before and after the
 //!   requested changes and returns the configuration to commit. It adds features that the new
 //!   properties and signals require, applies the metadata changes those features need, and rejects
@@ -12,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use strum::IntoEnumIterator as _;
 use uuid::Uuid;
 
 use crate::actions::{Metadata, Protocol};
@@ -19,10 +21,11 @@ use crate::schema::Schema;
 use crate::schema::validation::validate_cdf_column_names;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, FeatureRequirement, FeatureType, SET_TABLE_FEATURE_SUPPORTED_VALUE,
-    TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
-    add_feature_to_lists, auto_enable_property_driven_features, ensure_domain_metadata_dependency,
-    schema_contains_timestamp_ntz,
+    ColumnMappingMode, ExistingTableUpgrade, FeatureRequirement, FeatureType,
+    SET_TABLE_FEATURE_SUPPORTED_VALUE, TABLE_FEATURES_MIN_READER_VERSION,
+    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, add_feature_to_lists,
+    auto_enable_property_driven_features, ensure_domain_metadata_dependency,
+    schema_contains_timestamp_ntz, signal_accepting_features,
 };
 use crate::table_properties::{
     COLUMN_MAPPING_MODE, CheckpointPolicy, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
@@ -34,70 +37,6 @@ use crate::table_properties::{
 };
 use crate::{KernelError, KernelResult, Result};
 
-/// Table features that a `delta.feature.<name>=supported` signal may add to the protocol on
-/// CREATE TABLE or UPDATE TABLE. Signals naming any other feature are rejected.
-///
-/// A signal only makes the protocol support the feature. Features whose behavior is gated by a
-/// property stay inactive until that property is set. CREATE TABLE also uses this list to decide
-/// which features its properties may turn on.
-pub(crate) const ALLOWED_DELTA_FEATURES: &[TableFeature] = &[
-    TableFeature::DomainMetadata,
-    TableFeature::ColumnMapping,
-    TableFeature::InCommitTimestamp,
-    TableFeature::VacuumProtocolCheck,
-    TableFeature::CatalogManaged,
-    // Clustering is deliberately absent: clustering columns are set with `with_data_layout()`.
-    TableFeature::DeletionVectors,
-    TableFeature::V2Checkpoint,
-    TableFeature::AppendOnly,
-    TableFeature::ChangeDataFeed,
-    TableFeature::TypeWidening,
-    TableFeature::RowTracking,
-    TableFeature::VariantType,
-    TableFeature::VariantShredding,
-    // Added automatically when the schema has geometry or geography columns. The signal lets a
-    // table take a later geospatial column without a protocol upgrade.
-    #[cfg(feature = "geo-type-in-dev")]
-    TableFeature::GeospatialType,
-    // Also added whenever the final schema has timestamp-without-time-zone columns.
-    TableFeature::TimestampWithoutTimezone,
-    // Added automatically when the schema has non-null fields. The signal lets an all-nullable
-    // table take a later ADD COLUMN NOT NULL without a protocol upgrade.
-    TableFeature::Invariants,
-    // Has no `delta.*` enablement property, so the signal is the only way to opt in.
-    TableFeature::MaterializePartitionColumns,
-    TableFeature::Collations,
-    // CREATE TABLE adds the required columnMapping feature.
-    TableFeature::IcebergCompatV2,
-    // CREATE TABLE adds the required columnMapping, rowTracking, and domainMetadata features.
-    TableFeature::IcebergCompatV3,
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    TableFeature::IcebergNativeV4Preview,
-];
-
-/// Features that an enablement property may add to an existing table's protocol on UPDATE TABLE.
-///
-/// This is narrower than the CREATE TABLE list ([`ALLOWED_DELTA_FEATURES`]) because a new table
-/// has no data files. Features that change how existing files are read or written would need a
-/// rewrite or backfill when added to an existing table, so UPDATE TABLE leaves them out.
-const UPDATE_PROPERTY_DRIVEN_FEATURES: &[TableFeature] = &[
-    TableFeature::AppendOnly,
-    TableFeature::ChangeDataFeed,
-    TableFeature::DeletionVectors,
-    TableFeature::InCommitTimestamp,
-    TableFeature::IcebergNativeV4Preview,
-    // ColumnMapping, RowTracking, and IcebergCompatV1/V2/V3 are deliberately absent. Their
-    // properties stay dormant on a table whose protocol lacks the feature.
-];
-
-/// Features whose support must not change on an existing table, with the name used in errors.
-const SUPPORT_FROZEN_FEATURES: &[(TableFeature, &str)] = &[
-    (TableFeature::RowTracking, "row tracking"),
-    (TableFeature::IcebergCompatV1, "IcebergCompatV1"),
-    (TableFeature::IcebergCompatV2, "IcebergCompatV2"),
-    (TableFeature::IcebergCompatV3, "IcebergCompatV3"),
-];
-
 /// Maps the `delta.feature.*` entries of one property batch (one `with_table_properties` or
 /// `with_table_properties_added` call) to the [`TableFeature`]s they name, keeping each entry's
 /// original key and value for error messages.
@@ -105,8 +44,8 @@ const SUPPORT_FROZEN_FEATURES: &[(TableFeature, &str)] = &[
 /// Prefix and feature name match case-insensitively, so `DELTA.FEATURE.DeletionVectors` and
 /// `delta.feature.deletionVectors` both map to [`TableFeature::DeletionVectors`]. Two entries that
 /// map to the same feature in one batch are rejected, as are features outside
-/// [`ALLOWED_DELTA_FEATURES`]. `operation` names the caller in rejection messages. Callers merge
-/// batches in call order so a later batch wins, then check the merged values with
+/// [`signal_accepting_features`]. `operation` names the caller in rejection messages. Callers
+/// merge batches in call order so a later batch wins, then check the merged values with
 /// [`validate_feature_signal_values`].
 pub(crate) fn resolve_feature_signal_batch(
     signals: impl IntoIterator<Item = (String, String)>,
@@ -119,10 +58,8 @@ pub(crate) fn resolve_feature_signal_batch(
                 "'{key}' is not a feature signal"
             )));
         };
-        let Some(feature) = ALLOWED_DELTA_FEATURES
-            .iter()
+        let Some(feature) = signal_accepting_features()
             .find(|feature| feature.as_ref().eq_ignore_ascii_case(feature_name))
-            .cloned()
         else {
             return Err(KernelError::generic(format!(
                 "Enabling feature '{feature_name}' via '{key}' is not supported during {operation}"
@@ -247,7 +184,12 @@ pub(crate) fn prepare_protocol_for_update(
     let after_table_properties = TableProperties::from(after_metadata.configuration().iter());
 
     auto_enable_property_driven_features(
-        UPDATE_PROPERTY_DRIVEN_FEATURES,
+        // Features that change how existing files are read or written are not added by their
+        // properties here: a property stored on a table whose protocol lacks such a feature stays
+        // dormant.
+        TableFeature::iter().filter(|feature| {
+            feature.info().existing_table_upgrade == ExistingTableUpgrade::Automatic
+        }),
         &after_table_properties,
         &mut after_reader_features,
         &mut after_writer_features,
@@ -637,7 +579,8 @@ fn reject_column_mapping_mode_change(
     ))
 }
 
-/// Rejects adding or removing support for a feature in [`SUPPORT_FROZEN_FEATURES`]. The property
+/// Rejects adding or removing support for a feature whose [`ExistingTableUpgrade`] is
+/// [`Unsupported`](ExistingTableUpgrade::Unsupported). The property
 /// and signal checks catch requested toggles; this also catches a protocol change that would
 /// activate a dormant property, for example `delta.enableRowTracking=true` stored on a table whose
 /// protocol lacks `rowTracking`, whose existing files have no row IDs.
@@ -645,8 +588,12 @@ fn reject_frozen_feature_support_change(
     before: &TableConfiguration,
     after: &TableConfiguration,
 ) -> KernelResult<()> {
-    for (feature, name) in SUPPORT_FROZEN_FEATURES {
-        if before.is_feature_supported(feature) != after.is_feature_supported(feature) {
+    for feature in TableFeature::iter() {
+        let ExistingTableUpgrade::Unsupported { name } = feature.info().existing_table_upgrade
+        else {
+            continue;
+        };
+        if before.is_feature_supported(&feature) != after.is_feature_supported(&feature) {
             return Err(KernelError::unsupported(format!(
                 "Enabling or disabling {name} on an existing table is not supported"
             )));
@@ -892,6 +839,63 @@ mod tests {
                     .build(),
             )
             .build()
+    }
+
+    #[test]
+    fn feature_signal_and_upgrade_rules_select_expected_features() {
+        let signal: HashSet<TableFeature> = signal_accepting_features().collect();
+        #[allow(unused_mut)]
+        let mut expected_signal = HashSet::from([
+            TableFeature::DomainMetadata,
+            TableFeature::ColumnMapping,
+            TableFeature::InCommitTimestamp,
+            TableFeature::VacuumProtocolCheck,
+            TableFeature::CatalogManaged,
+            TableFeature::DeletionVectors,
+            TableFeature::V2Checkpoint,
+            TableFeature::AppendOnly,
+            TableFeature::ChangeDataFeed,
+            TableFeature::TypeWidening,
+            TableFeature::RowTracking,
+            TableFeature::VariantType,
+            TableFeature::VariantShredding,
+            TableFeature::TimestampWithoutTimezone,
+            TableFeature::Invariants,
+            TableFeature::MaterializePartitionColumns,
+            TableFeature::Collations,
+            TableFeature::IcebergCompatV2,
+            TableFeature::IcebergCompatV3,
+        ]);
+        #[cfg(feature = "geo-type-in-dev")]
+        expected_signal.insert(TableFeature::GeospatialType);
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        expected_signal.insert(TableFeature::IcebergNativeV4Preview);
+        assert_eq!(signal, expected_signal);
+
+        let features_with = |upgrade: fn(&ExistingTableUpgrade) -> bool| -> HashSet<TableFeature> {
+            TableFeature::iter()
+                .filter(|feature| upgrade(&feature.info().existing_table_upgrade))
+                .collect()
+        };
+        assert_eq!(
+            features_with(|upgrade| *upgrade == ExistingTableUpgrade::Automatic),
+            HashSet::from([
+                TableFeature::AppendOnly,
+                TableFeature::ChangeDataFeed,
+                TableFeature::DeletionVectors,
+                TableFeature::InCommitTimestamp,
+                TableFeature::IcebergNativeV4Preview,
+            ])
+        );
+        assert_eq!(
+            features_with(|upgrade| matches!(upgrade, ExistingTableUpgrade::Unsupported { .. })),
+            HashSet::from([
+                TableFeature::RowTracking,
+                TableFeature::IcebergCompatV1,
+                TableFeature::IcebergCompatV2,
+                TableFeature::IcebergCompatV3,
+            ])
+        );
     }
 
     fn metadata_with(props: &[(&str, &str)]) -> Metadata {
