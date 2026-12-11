@@ -16,6 +16,7 @@ mod timestamp_ntz;
 mod variant;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
@@ -26,6 +27,7 @@ use delta_kernel::table_features::{
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
 };
 use delta_kernel::table_properties::{ParquetCompressionCodec, TableProperties};
+use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::{CreateTableTransaction, create_table};
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{KernelError, KernelResult};
@@ -867,6 +869,64 @@ fn test_create_table_checkpoint_policy_auto_enables_v2_checkpoint(
         expect_v2_checkpoint,
     );
 
+    Ok(())
+}
+
+#[test]
+fn test_compound_retention_round_trips_after_create_and_update() -> delta_kernel::Result<()> {
+    // GIVEN: a location for a new Delta table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+
+    // WHEN: CREATE commits compound values for the log and deleted-file retention properties
+    create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([
+            ("delta.logRetentionDuration", "interval 4 weeks 2 days"),
+            (
+                "delta.deletedFileRetentionDuration",
+                "interval 7 days 1 hour",
+            ),
+        ])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the snapshot reads the sum of all components for each property
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let properties = snapshot.table_properties();
+    assert_eq!(
+        properties.log_retention_duration,
+        Some(Duration::from_secs(30 * 86_400))
+    );
+    assert_eq!(
+        properties.deleted_file_retention_duration,
+        Some(Duration::from_secs(169 * 3_600))
+    );
+
+    // WHEN: ALTER TABLE commits a signed compound duration and a fractional duration
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added([
+            ("delta.deletedFileRetentionDuration", "8 DAYS -1 HOUR"),
+            (
+                "delta.setTransactionRetentionDuration",
+                "1 minute 0.123456789 seconds",
+            ),
+        ])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the snapshot reads the signed sum and the fractional seconds at microsecond precision
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let properties = snapshot.table_properties();
+    assert_eq!(
+        properties.deleted_file_retention_duration,
+        Some(Duration::from_secs(191 * 3_600))
+    );
+    assert_eq!(
+        properties.set_transaction_retention_duration,
+        Some(Duration::new(60, 123_456_000))
+    );
     Ok(())
 }
 

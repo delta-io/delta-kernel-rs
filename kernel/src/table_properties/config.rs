@@ -6,9 +6,7 @@
 
 use std::collections::HashMap;
 
-use super::deserialize::{
-    parse_bool, parse_column_names, parse_interval_strict, parse_positive_int,
-};
+use super::deserialize::{parse_bool, parse_column_names, parse_interval, parse_positive_int};
 use super::{
     APPEND_ONLY, AUTO_COMPACT, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY,
     CHECKPOINT_WRITE_STATS_AS_JSON, CHECKPOINT_WRITE_STATS_AS_STRUCT, COLUMN_MAPPING_MAX_COLUMN_ID,
@@ -454,12 +452,12 @@ fn retention_or_default(
     operation: PropertySetOperation,
 ) -> KernelResult<(String, std::time::Duration)> {
     let Some(raw) = table_properties.get(key) else {
-        let duration = parse_interval_strict(default).ok_or_else(|| {
+        let duration = parse_interval(default).ok_or_else(|| {
             KernelError::internal_error(format!("invalid built-in retention default '{default}'"))
         })?;
         return Ok((default.to_string(), duration));
     };
-    let duration = parse_interval_strict(raw).ok_or_else(|| {
+    let duration = parse_interval(raw).ok_or_else(|| {
         operation.error(format!("Invalid value '{raw}' for table property '{key}'"))
     })?;
     Ok((raw.clone(), duration))
@@ -474,7 +472,7 @@ fn validate_positive_int(value: &str) -> bool {
 }
 
 fn validate_interval(value: &str) -> bool {
-    parse_interval_strict(value).is_some()
+    parse_interval(value).is_some()
 }
 
 fn validate_column_names(value: &str) -> bool {
@@ -619,11 +617,6 @@ mod tests {
         "not-a-number",
         "Invalid value 'not-a-number' for table property"
     )]
-    #[case::compound_interval(
-        "delta.deletedFileRetentionDuration",
-        "interval 7 days 24 hours",
-        "Invalid value 'interval 7 days 24 hours' for table property"
-    )]
     #[case::trailing_interval_garbage(
         "delta.logRetentionDuration",
         "interval 7 days foo",
@@ -678,10 +671,10 @@ mod tests {
         "abc",
         "Invalid value 'abc' for 'delta.checkpointInterval'"
     )]
-    #[case::compound_interval(
+    #[case::invalid_retention(
         "delta.deletedFileRetentionDuration",
-        "interval 7 days 24 hours",
-        "Invalid value 'interval 7 days 24 hours' for 'delta.deletedFileRetentionDuration'"
+        "interval 7 days 1 month",
+        "Invalid value 'interval 7 days 1 month' for 'delta.deletedFileRetentionDuration'"
     )]
     #[case::constraint(
         "delta.constraints.positive_id",
@@ -827,10 +820,10 @@ mod tests {
     #[test]
     fn update_retention_check_skips_when_no_retention_key_is_set() {
         let existing = HashMap::from([
-            (LOG_RETENTION_DURATION.to_string(), "2 weeks".to_string()),
+            (LOG_RETENTION_DURATION.to_string(), "two weeks".to_string()),
             (
                 DELETED_FILE_RETENTION_DURATION.to_string(),
-                "INTERVAL 30 DAYS".to_string(),
+                "interval 1 month".to_string(),
             ),
         ]);
         let adds = HashMap::from([("app.owner".to_string(), "kernel".to_string())]);
@@ -838,13 +831,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::spark_weeks_log("2 weeks", DELETED_FILE_RETENTION_DURATION, "interval 20 days")]
-    #[case::spark_upper_interval_deleted(
-        "INTERVAL 60 DAYS",
-        LOG_RETENTION_DURATION,
-        "interval 30 days"
+    #[case::invalid_log("two weeks", DELETED_FILE_RETENTION_DURATION, "interval 20 days")]
+    #[case::invalid_deleted("interval 60 days 1 month", LOG_RETENTION_DURATION, "interval 30 days")]
+    #[case::trailing_garbage(
+        "interval 7 days foo",
+        DELETED_FILE_RETENTION_DURATION,
+        "interval 1 day"
     )]
-    #[case::bare_days_log("60 days", DELETED_FILE_RETENTION_DURATION, "interval 40 days")]
     fn update_retention_check_rejects_unparseable_existing_untouched_side(
         #[case] existing_value: &str,
         #[case] key_being_set: &str,
@@ -857,32 +850,6 @@ mod tests {
         };
         let existing = HashMap::from([(existing_key.to_string(), existing_value.to_string())]);
         let adds = HashMap::from([(key_being_set.to_string(), new_value.to_string())]);
-        let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
-        assert!(
-            matches!(
-                error.without_backtrace(),
-                KernelError::InvalidTransactionState(message)
-                if message.contains(&format!("Invalid value '{existing_value}' for table property '{existing_key}'"))
-            ),
-            "error={error}"
-        );
-    }
-
-    #[rstest]
-    #[case::compound_log(LOG_RETENTION_DURATION, "interval 7 days 24 hours")]
-    #[case::compound_deleted(DELETED_FILE_RETENTION_DURATION, "interval 7 days 24 hours")]
-    #[case::trailing_garbage(LOG_RETENTION_DURATION, "interval 7 days foo")]
-    fn update_retention_check_rejects_compound_existing_untouched_side(
-        #[case] existing_key: &str,
-        #[case] existing_value: &str,
-    ) {
-        let key_being_set = if existing_key == LOG_RETENTION_DURATION {
-            DELETED_FILE_RETENTION_DURATION
-        } else {
-            LOG_RETENTION_DURATION
-        };
-        let existing = HashMap::from([(existing_key.to_string(), existing_value.to_string())]);
-        let adds = HashMap::from([(key_being_set.to_string(), "interval 7 days".to_string())]);
         let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
         assert!(
             matches!(
@@ -943,8 +910,18 @@ mod tests {
     #[rstest]
     #[case::short_log_against_default_deleted(&[], "interval 3 days", false)]
     #[case::long_log_against_default_deleted(&[], "interval 10 days", true)]
+    #[case::short_log_against_stored_compound_deleted(
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 7 days 24 hours")],
+        "interval 7 days",
+        false
+    )]
+    #[case::equal_log_against_stored_compound_deleted(
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 7 days 24 hours")],
+        "interval 8 days",
+        true
+    )]
     #[case::replaces_unparseable_stored_log(
-        &[(LOG_RETENTION_DURATION, "2 weeks")],
+        &[(LOG_RETENTION_DURATION, "two weeks")],
         "interval 30 days",
         true
     )]
@@ -966,12 +943,16 @@ mod tests {
             result.unwrap();
         } else {
             let error = result.unwrap_err();
+            let expected_deleted = existing
+                .get(DELETED_FILE_RETENTION_DURATION)
+                .map(String::as_str)
+                .unwrap_or(DEFAULT_DELETED_FILE_RETENTION_DURATION);
             assert!(
                 matches!(
                     error.without_backtrace(),
                     KernelError::InvalidTransactionState(message)
                     if message.contains("needs to be greater than or equal to")
-                        && message.contains(DEFAULT_DELETED_FILE_RETENTION_DURATION)
+                        && message.contains(expected_deleted)
                 ),
                 "error={error}"
             );

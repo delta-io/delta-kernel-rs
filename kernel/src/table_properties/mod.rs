@@ -80,6 +80,14 @@ pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = "delta.fileType.writeLocation"
 /// Delta table properties. These are parsed from the 'configuration' map in the most recent
 /// 'Metadata' action of a table.
 ///
+/// Retention durations accept one or more number/unit pairs such as `interval 7 days 1 hour`.
+/// The optional `interval` prefix and the units are case-insensitive. Weeks, days, hours, minutes,
+/// seconds, milliseconds, microseconds, and nanoseconds have fixed lengths. Fractional seconds
+/// accept up to nine decimal places and truncate to microseconds. The total duration must be
+/// nonnegative, with any years or months summing to zero.
+/// When reading a stored value that fails to parse, Kernel uses the first pair if it matches the
+/// legacy single-component syntax. This preserves the effective retention of existing tables.
+///
 /// Reference: <https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala>
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub struct TableProperties {

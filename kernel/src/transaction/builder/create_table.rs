@@ -1833,25 +1833,14 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::compound_deleted(
-        DELETED_FILE_RETENTION_DURATION,
-        "interval 7 days 24 hours",
-        "Invalid value 'interval 7 days 24 hours' for 'delta.deletedFileRetentionDuration'"
-    )]
-    #[case::trailing_garbage(
-        LOG_RETENTION_DURATION,
-        "interval 30 days foo",
-        "Invalid value 'interval 30 days foo' for 'delta.logRetentionDuration'"
-    )]
-    fn test_create_rejects_non_single_component_intervals(
-        #[case] key: &str,
-        #[case] value: &str,
-        #[case] expected: &str,
-    ) {
+    #[test]
+    fn test_create_rejects_trailing_garbage_in_interval() {
         assert_result_error_with_message(
-            validate_properties(HashMap::from([(key.to_string(), value.to_string())])),
-            expected,
+            validate_properties(HashMap::from([(
+                LOG_RETENTION_DURATION.to_string(),
+                "interval 30 days foo".to_string(),
+            )])),
+            "Invalid value 'interval 30 days foo' for 'delta.logRetentionDuration'",
         );
     }
 
@@ -1866,16 +1855,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_create_rejects_incompatible_retention_durations() {
+    #[rstest]
+    #[case::single_component("interval 1 days", "interval 7 days")]
+    #[case::compound("interval 7 days", "interval 7 days 24 hours")]
+    fn test_create_rejects_incompatible_retention_durations(
+        #[case] log: &str,
+        #[case] deleted: &str,
+    ) {
         let result = validate_properties(HashMap::from([
-            (
-                LOG_RETENTION_DURATION.to_string(),
-                "interval 1 days".to_string(),
-            ),
+            (LOG_RETENTION_DURATION.to_string(), log.to_string()),
             (
                 DELETED_FILE_RETENTION_DURATION.to_string(),
-                "interval 7 days".to_string(),
+                deleted.to_string(),
             ),
         ]));
         let Err(error) = result else {
