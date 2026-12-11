@@ -218,7 +218,7 @@ impl UpdateTableClient for UCDeltaTableClient {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> unity_catalog_delta_client_api::Result<()> {
-        let submitted_version = request.sole_staged_commit()?.map(|commit| commit.version);
+        let submitted_version = request.try_staged_commit()?.map(|commit| commit.version);
         let result: crate::error::Result<()> = async {
             let path = format!(
                 "delta/v1/catalogs/{}/schemas/{}/tables/{}",
@@ -235,6 +235,7 @@ impl UpdateTableClient for UCDeltaTableClient {
         result.map_err(|error| match (&error, submitted_version) {
             // UC defines version conflicts in DeltaErrorType:
             // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
+            // Value enforces an object-shaped error; typed deserialization rejects duplicate keys.
             (Error::HttpStatusError { status, message }, Some(version))
                 if *status == StatusCode::CONFLICT.as_u16()
                     && serde_json::from_str::<serde_json::Value>(message).is_ok_and(|body| {
@@ -262,6 +263,8 @@ impl UpdateTableClient for UCDeltaTableClient {
     }
 }
 
+const COMMIT_VERSION_CONFLICT_EXCEPTION: &str = "CommitVersionConflictException";
+
 #[derive(Deserialize)]
 struct DeltaErrorResponse {
     error: DeltaError,
@@ -272,4 +275,3 @@ struct DeltaError {
     #[serde(rename = "type")]
     error_type: String,
 }
-

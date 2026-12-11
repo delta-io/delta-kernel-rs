@@ -39,7 +39,7 @@ impl TableData {
     fn update_table(&mut self, request: &UpdateTableRequest) -> Result<()> {
         let backfilled = request.latest_backfilled_version();
 
-        let commit = request.sole_staged_commit()?.ok_or_else(|| {
+        let commit = request.try_staged_commit()?.ok_or_else(|| {
             Error::UnsupportedOperation("exactly one add-commit update is required".to_string())
         })?;
 
@@ -212,12 +212,13 @@ mod tests {
         // GIVEN: version 1 is already accepted and retained by the catalog.
         let client = InMemoryUpdateTableClient::new();
         client.create_table(TABLE_ID).unwrap();
-        client.register_table_name(target(), TABLE_ID).unwrap();
         client
             .update_table(&target(), commit_request(1, None))
             .await
             .unwrap();
-        let before = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();
+        let before = client
+            .load_table_response(TABLE_ID, "memory:///tbl/")
+            .unwrap();
         let mut request = commit_request(1, latest_backfilled_version);
         if !replay {
             let DeltaTableUpdate::AddCommit { commit } = &mut request.updates[0] else {
@@ -239,7 +240,9 @@ mod tests {
                 Err(Error::CommitVersionAlreadyExists { version: 1 })
             ));
         }
-        let after = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();
+        let after = client
+            .load_table_response(TABLE_ID, "memory:///tbl/")
+            .unwrap();
         assert_eq!(after.latest_table_version, before.latest_table_version);
         if replay && latest_backfilled_version.is_some() {
             assert!(after.commits.is_empty());
@@ -254,12 +257,13 @@ mod tests {
         // backfill.
         let client = InMemoryUpdateTableClient::new();
         client.create_table(TABLE_ID).unwrap();
-        client.register_table_name(target(), TABLE_ID).unwrap();
         client
             .update_table(&target(), commit_request(1, None))
             .await
             .unwrap();
-        let before = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();
+        let before = client
+            .load_table_response(TABLE_ID, "memory:///tbl/")
+            .unwrap();
         let mut request = commit_request(1, Some(1));
         request.updates.push(DeltaTableUpdate::AddCommit {
             commit: make_commit(2),
@@ -274,7 +278,9 @@ mod tests {
             Err(Error::InvalidRequest(message))
                 if message == "update_table request must not contain more than one AddCommit update"
         ));
-        let after = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();
+        let after = client
+            .load_table_response(TABLE_ID, "memory:///tbl/")
+            .unwrap();
         assert_eq!(after.latest_table_version, before.latest_table_version);
         assert_eq!(after.commits, before.commits);
     }
