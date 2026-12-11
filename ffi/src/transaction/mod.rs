@@ -2076,6 +2076,95 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::ordinary(&[], false)]
+    #[case::collated(&["ICU.en_US.72"], false)]
+    #[case::invalid(&["invalid"], true)]
+    #[tokio::test]
+    async fn collation_statistics_schema_preserves_borrowed_inputs(
+        #[case] collations: &[&str],
+        #[case] invalid: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a live write transaction whose physical data schema contains a string.
+        let (store, _kernel_engine, table_url) =
+            test_utils::engine_store_setup("ffi_collation_statistics", None);
+        let (path, engine, builder) = create_table_txn_builder(
+            true,
+            &store,
+            &table_url,
+            vec![StructField::nullable("text", DataType::STRING)],
+        );
+        build_and_commit(builder, &engine);
+        let txn = unsafe {
+            build_update_transaction(
+                &path,
+                &engine,
+                true,
+                "test",
+                KernelUpdateTableOperation::Write,
+            )
+        };
+        let identifiers: Vec<_> = collations.iter().map(|value| ffi_str(value)).collect();
+
+        // WHEN: the schema accessor borrows the transaction on both success and failure.
+        let result = unsafe {
+            update_table_txn_stats_schema_with_collations(
+                &txn,
+                FfiStringArray::new_unsafe(&identifiers),
+                engine.shallow_copy(),
+            )
+        };
+        if invalid {
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::StatsValidationError,
+                "Invalid statistics collation",
+            );
+        } else {
+            let schema = ok_or_panic(result);
+            assert_eq!(
+                unsafe { schema.as_ref() }
+                    .field("statsWithCollation")
+                    .is_some(),
+                !collations.is_empty(),
+            );
+            unsafe { free_schema(schema) };
+        }
+        assert_extern_result_error_contains(
+            unsafe {
+                update_table_txn_stats_schema_with_collations(
+                    std::ptr::null(),
+                    FfiStringArray::empty(),
+                    engine.shallow_copy(),
+                )
+            },
+            FFIKernelError::GenericError,
+            "transaction must not be null",
+        );
+        let schema = ok_or_panic(unsafe {
+            update_table_txn_stats_schema_with_collations(
+                &txn,
+                FfiStringArray::empty(),
+                engine.shallow_copy(),
+            )
+        });
+
+        // THEN: the transaction remains usable, and the independent schema outlives it.
+        unsafe { free_update_table_txn(txn) };
+        assert_eq!(
+            unsafe { schema.as_ref() }
+                .field("numRecords")
+                .unwrap()
+                .data_type(),
+            &DataType::LONG,
+        );
+        unsafe {
+            free_schema(schema);
+            free_engine(engine);
+        }
+        Ok(())
+    }
+
     /// Create a [`CreateTableTransactionBuilder`] handle via the FFI, using the given schema
     /// fields. Returns `(table_path, engine_handle, builder_handle)`. The caller is responsible
     /// for freeing/consuming the engine and builder handles.

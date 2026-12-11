@@ -92,6 +92,7 @@ pub enum FFIKernelError {
     UnsupportedFileUriError = 57,
     UnsupportedReferencedFilePathError = 58,
     OriginalCommitsUnavailable = 59,
+    StatsValidationError = 60,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -181,6 +182,7 @@ impl From<&KernelError> for FFIKernelError {
             }
             KernelError::InvalidCheckpoint(_) => FFIKernelError::InvalidCheckpoint,
             KernelError::Schema(_) => FFIKernelError::SchemaError,
+            KernelError::StatsValidation(_) => FFIKernelError::StatsValidationError,
             KernelError::InvalidTransactionState(_) => FFIKernelError::InvalidTransactionStateError,
             KernelError::LogHistory(_) => FFIKernelError::LogHistoryError,
             KernelError::Cancelled => FFIKernelError::CancelledError,
@@ -375,6 +377,7 @@ impl From<EngineExecError> for KernelError {
             FFIKernelError::UnsupportedError => KernelError::Unsupported(message),
             FFIKernelError::InvalidCheckpoint => KernelError::InvalidCheckpoint(message),
             FFIKernelError::SchemaError => KernelError::Schema(message),
+            FFIKernelError::StatsValidationError => KernelError::StatsValidation(message),
             FFIKernelError::InvalidTransactionStateError => {
                 KernelError::InvalidTransactionState(message)
             }
@@ -436,6 +439,23 @@ mod error_code_tests {
     fn exec_error(etype: FFIKernelError, message: &str) -> EngineExecError {
         let message: Handle<ExclusiveRustString> = Box::new(message.to_string()).into();
         EngineExecError { etype, message }
+    }
+
+    #[test]
+    fn stats_validation_error_has_stable_ffi_mapping() {
+        let error = KernelError::stats_validation("invalid statistics");
+        assert_eq!(
+            FFIKernelError::from(&error),
+            FFIKernelError::StatsValidationError
+        );
+        assert_eq!(FFIKernelError::StatsValidationError as i32, 60);
+
+        let error: KernelError =
+            exec_error(FFIKernelError::StatsValidationError, "invalid statistics").into();
+        assert!(matches!(
+            error,
+            KernelError::StatsValidation(message) if message == "invalid statistics"
+        ));
     }
 
     #[test]
