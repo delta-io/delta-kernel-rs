@@ -455,6 +455,7 @@ impl<Mode> SnapshotBuilder<Mode> {
                         .map_err(KernelError::from)?,
                     log_tail,
                     effective_version,
+                    crate::log_segment_files::DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
                     metric_context.clone(),
                 )
                 .map_err(|error| {

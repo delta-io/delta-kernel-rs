@@ -4,14 +4,15 @@
 //! 2. `list`: Lists all commit and checkpoint files between the provided start and end versions.
 //! 3. `list_with_checkpoint_hint`: Lists all commit and checkpoint files after the provided
 //!    checkpoint hint.
-//! 4. `list_with_backward_checkpoint_scan`: Scans backward from an end version in 1000-version
-//!    windows until a complete checkpoint is found or the log is exhausted.
+//! 4. `list_with_backward_checkpoint_scan`: Scans backward from an end version in fixed-size
+//!    version windows until a complete checkpoint is found or the log is exhausted.
 //!
 //! After listing, one can leverage the [`LogSegmentFiles`] to construct a [`LogSegment`].
 //!
 //! [`LogSegment`]: crate::log_segment::LogSegment
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 use delta_kernel_derive::internal_api;
 use itertools::Itertools;
@@ -425,8 +426,8 @@ impl ListingAccumulator {
     }
 }
 
-/// Number of versions covered by each backward checkpoint search window.
-const BACKWARD_SCAN_WINDOW_SIZE: u64 = 1000;
+/// Default number of versions covered by each backward checkpoint search window.
+pub(crate) const DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE: NonZeroU64 = NonZeroU64::new(1000).unwrap();
 
 impl LogSegmentFiles {
     /// Latest version represented by an original commit or a complete checkpoint.
@@ -671,7 +672,8 @@ impl LogSegmentFiles {
     /// The hint determines where listing starts. If the selected checkpoint differs from the
     /// conventional hint, Kernel uses the selected checkpoint's fields. An AMT hint can supply
     /// a replay base through its manifest commit. If a conventional hint yields no complete
-    /// checkpoint, Kernel needs a target version before it can search older history.
+    /// checkpoint, Kernel needs a target version before it can search older history, which it
+    /// does in windows of `checkpoint_search_batch_size` versions.
     #[instrument(name = "log.list", skip_all, fields(enable_call_frame, start = ?Some(checkpoint_metadata.version), end = ?end_version), err)]
     pub(crate) fn list_with_checkpoint_hint(
         checkpoint_metadata: LastCheckpointHint,
@@ -679,6 +681,7 @@ impl LogSegmentFiles {
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Option<Version>,
+        checkpoint_search_batch_size: NonZeroU64,
         metric_context: &SnapshotLoadMetricContext,
     ) -> KernelResult<LastCheckpointHintListing> {
         let start = checkpoint_metadata.version;
@@ -713,6 +716,7 @@ impl LogSegmentFiles {
                     log_tail,
                     target_version,
                     Some(start),
+                    checkpoint_search_batch_size,
                 )
                 .map(|files| LastCheckpointHintListing {
                     files,
@@ -761,15 +765,18 @@ impl LogSegmentFiles {
     /// above a gap, which can contain a checkpoint action in a manifest commit.
     ///
     /// To find the checkpoint without a full forward listing from version 0, this scans backward
-    /// from `end_version` in windows of [`BACKWARD_SCAN_WINDOW_SIZE`] versions, stopping at the
-    /// first complete checkpoint. An empty window can be crossed only if the catalog supplies
-    /// every commit in it.
+    /// from `end_version` in windows of `batch_size` versions, stopping at the first complete
+    /// checkpoint. An empty window can be crossed only if the catalog supplies every commit in it.
+    /// Every file in each scanned window is listed, so a smaller window lists fewer files when
+    /// checkpoints are dense, at the cost of more listings when they are sparse. The selected
+    /// checkpoint does not depend on the window size.
     /// Then, all files from the windows that were scanned are combined with `log_tail` to produce a
     /// log segment rooted at the checkpoint version (or version 0 if no checkpoint) with all
     /// commits after the checkpoint version. A log_tail commit at exactly the checkpoint
     /// version may be included at this stage but will be filtered out by `LogSegment::try_new`.
     ///
-    /// For example, given the desired end_version = 12500 and a checkpoint at v8900:
+    /// For example, given the desired end_version = 12500, a `batch_size` of 1000 and a checkpoint
+    /// at v8900:
     /// - Window 1 [11501, 12501): no checkpoint -> continue
     /// - Window 2 [10501, 11501): no checkpoint -> continue
     /// - Window 3 [9501, 10501): no checkpoint -> continue
@@ -782,8 +789,9 @@ impl LogSegmentFiles {
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Version,
+        batch_size: NonZeroU64,
     ) -> KernelResult<Self> {
-        Self::list_checkpoint_windows(storage, log_root, log_tail, end_version, None)
+        Self::list_checkpoint_windows(storage, log_root, log_tail, end_version, None, batch_size)
     }
 
     /// Searches below a stale hint or through the target when there is no usable hint.
@@ -801,6 +809,7 @@ impl LogSegmentFiles {
         log_tail: Vec<ParsedLogPath>,
         end_version: Version,
         hint_version: Option<Version>,
+        batch_size: NonZeroU64,
     ) -> KernelResult<Self> {
         let mut upper = match hint_version {
             Some(hint) => hint.checked_sub(1),
@@ -816,7 +825,7 @@ impl LogSegmentFiles {
         // Keep the files from each window for replay. Stop at the first complete checkpoint,
         // version zero, or an empty window whose commits the catalog cannot supply in full.
         while let Some(end) = upper {
-            let lower = end.saturating_sub(BACKWARD_SCAN_WINDOW_SIZE - 1);
+            let lower = end.saturating_sub(batch_size.get() - 1);
             let files: Vec<_> =
                 list_delta_log_from_storage(storage, log_root, lower, end)?.try_collect()?;
             if files.is_empty() {
