@@ -517,8 +517,12 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// [`clusteringProvider`](CLUSTERING_PROVIDER_NAME) (`string`) columns, in that order.
     /// Each value is copied into the file's Add action. An absent column or null value leaves
     /// the field unset; batches may differ in which optional columns they include.
-    /// A non-null `clusteringProvider` requires the `clustering` writer feature and must name the
-    /// implementation that clustered the file.
+    ///
+    /// `clusteringProvider` names the clustering implementation that clustered the file. Only an
+    /// operation that clusters files, such as an OPTIMIZE that reclusters the table, should set
+    /// it. Regular writes such as appends and inserts should leave it unset. An unset value marks
+    /// the file as unclustered, so a later clustering run may pick it up. A non-null value
+    /// requires the `clustering` writer feature, and the commit fails without it.
     ///
     /// [`add_files`]: crate::transaction::Transaction::add_files
     /// [`ParquetHandler`]: crate::ParquetHandler
