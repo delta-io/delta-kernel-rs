@@ -29,8 +29,8 @@ use crate::schema::collation_utils::rewrite_collation_field_prefix;
 use crate::schema::diff::{FieldChangeKind, SchemaDiff, UnmatchedField, UpdatedField};
 use crate::schema::validation::validate_schema;
 use crate::schema::{
-    ColumnMetadataKey, DataType, EXISTS_DEFAULT, MetadataValue, PrimitiveType, SchemaRef,
-    StructField, StructType,
+    ColumnMetadataKey, DataType, DecimalType, EXISTS_DEFAULT, MetadataValue, PrimitiveType,
+    SchemaRef, StructField, StructType,
 };
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
@@ -417,6 +417,10 @@ fn validate_updated_field(
                      non-nullable"
                 )));
             }
+            // A map whose key and value both change has two `TypeChanged` entries. One check
+            // covers the whole field.
+            FieldChangeKind::TypeChanged
+                if type_changes.contains_key(&update.after.required_column_mapping_id()?) => {}
             FieldChangeKind::TypeChanged => {
                 let entries = validate_type_change(context, update)?;
                 if !entries.is_empty() {
@@ -594,8 +598,8 @@ fn is_legal_widening(from: &PrimitiveType, to: &PrimitiveType) -> bool {
         | (PrimitiveType::Date, PrimitiveType::TimestampNtz) => true,
         // The scale cannot decrease, and the number of integer digits cannot decrease.
         (PrimitiveType::Decimal(from), PrimitiveType::Decimal(to)) => {
-            to.scale() >= from.scale()
-                && to.precision() - to.scale() >= from.precision() - from.scale()
+            let integer_digits = |d: &DecimalType| i16::from(d.precision()) - i16::from(d.scale());
+            to.scale() >= from.scale() && integer_digits(to) >= integer_digits(from)
         }
         _ => false,
     }
@@ -877,6 +881,13 @@ mod tests {
         PrimitiveType::Decimal(DecimalType::try_new(precision, scale).unwrap())
     }
 
+    /// Makes a decimal type without the checks of `DecimalType::try_new`, as a deserialized
+    /// schema can have it.
+    fn unchecked_decimal(precision: u8, scale: u8) -> PrimitiveType {
+        let json = json!({ "precision": precision, "scale": scale });
+        PrimitiveType::Decimal(serde_json::from_value(json).unwrap())
+    }
+
     #[rstest]
     #[case::byte_to_long(PrimitiveType::Byte, PrimitiveType::Long, true)]
     #[case::short_to_int(PrimitiveType::Short, PrimitiveType::Integer, true)]
@@ -887,6 +898,7 @@ mod tests {
     #[case::decimal_precision_and_scale_up(decimal(10, 2), decimal(12, 4), true)]
     #[case::decimal_scale_up_loses_integer_digits(decimal(10, 2), decimal(10, 4), false)]
     #[case::decimal_scale_down(decimal(10, 4), decimal(12, 2), false)]
+    #[case::decimal_scale_above_precision(decimal(10, 2), unchecked_decimal(1, 3), false)]
     #[case::long_to_int(PrimitiveType::Long, PrimitiveType::Integer, false)]
     #[case::int_to_double(PrimitiveType::Integer, PrimitiveType::Double, false)]
     #[case::timestamp_to_timestamp_ntz(
@@ -1468,9 +1480,9 @@ mod tests {
     #[test]
     fn widening_is_rejected_on_tables_with_check_constraints() {
         // GIVEN: a table with type widening and CHECK constraints
-        let mut context = validation_context(&[], true);
+        let mut context = evolution_context(&[], true);
         context.type_widening_enabled = true;
-        let update = FieldUpdate {
+        let update = UpdatedField {
             before: StructField {
                 data_type: DataType::INTEGER,
                 ..field_with_id(1, &[])
@@ -1481,7 +1493,7 @@ mod tests {
             },
             before_path: column("c"),
             path: column("c"),
-            change_types: vec![FieldChangeType::TypeChanged],
+            changes: vec![FieldChangeKind::TypeChanged],
         };
 
         // WHEN: the column is widened
