@@ -478,7 +478,10 @@ mod tests {
                 .downcast_ref::<Registry>()
                 .is_none()
         );
-        let stats = stats.with_variant_min_max_stats(true);
+        let stats = stats.with_variant_min_max_stats(true).with_collation_stats(
+            "test.ASCII_CI.1",
+            [crate::expressions::column_name!("nested")],
+        );
         #[cfg(feature = "geo-type-in-dev")]
         let stats = stats.with_geometry_min_max_stats(true);
         let leaf_schema = (0..schema_depth).fold(schema_ref! {}, |schema, _| {

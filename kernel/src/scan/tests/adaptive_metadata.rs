@@ -19,8 +19,8 @@ use crate::content_tree::test_utils::{
 use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
-use crate::expressions::{Predicate as Pred, Scalar, col, lit};
-use crate::scan::{Scan, ScanMetadata};
+use crate::expressions::{Predicate as Pred, Scalar, col, column_name, lit};
+use crate::scan::{Scan, ScanMetadata, StatsOptions};
 use crate::schema::{SchemaRef, StructType, schema_ref};
 use crate::table_features::ColumnMappingMode;
 use crate::transaction::BASE_ADD_FILES_SCHEMA;
@@ -321,11 +321,19 @@ fn data_skipping_prunes_commit_files_but_keeps_tree_files_without_stats() {
 }
 
 /// Tree files are pruned by their `content_stats`, which are matched to the table's columns by
-/// field ID, so a schema change after the checkpoint action still prunes them.
+/// field ID, so a schema change after the checkpoint action still prunes them. Content stats
+/// record no collation bounds, so requesting them changes nothing.
 #[rstest]
-#[case::checkpoint_schema(false)]
-#[case::schema_changed_after_checkpoint(true)]
-fn data_skipping_prunes_tree_files_by_content_stats(#[case] change_schema: bool) {
+#[case::checkpoint_schema(false, StatsOptions::json_only())]
+#[case::schema_changed_after_checkpoint(true, StatsOptions::json_only())]
+#[case::collation_stats_requested(
+    false,
+    StatsOptions::json_only().with_collation_stats("test.ASCII_CI.1", [column_name!("name")])
+)]
+fn data_skipping_prunes_tree_files_by_content_stats(
+    #[case] change_schema: bool,
+    #[case] stats_options: StatsOptions,
+) {
     let (engine, _) = setup_adaptive_metadata_table();
     let entries = [
         added_data_entry("low.parquet", 1, 1, 0, 0),
@@ -356,6 +364,7 @@ fn data_skipping_prunes_tree_files_by_content_stats(#[case] change_schema: bool)
     let scan = snapshot_at(&engine, version)
         .scan_builder()
         .with_predicate(predicate)
+        .with_stats(stats_options)
         .build()
         .unwrap();
     let paths: Vec<_> = get_files_for_scan(scan, &engine)
