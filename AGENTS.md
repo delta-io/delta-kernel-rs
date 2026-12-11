@@ -206,12 +206,31 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
     binding/field, a `[DataType]`/`Vec<DataType>` element, or a `&DataType` argument),
     prefer `DataType::from(ArrayType::new(...))` over
     `DataType::Array(Box::new(ArrayType::new(...)))`.
-- Kernel APIs use `KernelResult<T, E = KernelError>`, which defaults to `KernelError` and permits
-  an explicit error type. `Result<T>` is reserved for the top-level `Error` envelope. Return it
-  from functions that can produce `Error::Delta` and from every function that propagates their
-  errors. `?` converts a `KernelError` into `Error::Kernel`; never convert an `Error` back into a
-  `KernelError`. `?` applies one conversion, so a function returning `Result` converts foreign
-  errors through `KernelError` first (`.map_err(KernelError::from)?`).
+- Prefer an applicable Delta catalog error when the affected path has sufficient context, even
+  if it is not yet exposed in Kernel. Select the condition in
+  `kernel/error_catalog/selected-conditions.json`, run `cargo xtask generate-delta-error-conditions`,
+  then add a corresponding constructor in `kernel/src/error/delta_error.rs` and use it on the
+  affected path. Follow the [catalog integration guide](kernel/error_catalog/README.md#adding-a-deltaerror)
+  for parameter mapping, source preservation, and tests. Missing Rust support alone is not a
+  reason to retain a specific `KernelError`. If adoption requires a disproportionate migration
+  of otherwise unaffected public signatures and callers to `Result<T>`, allow a specific
+  `KernelError` and treat Delta error adoption as a non-blocking follow-up.
+- New public fallible Kernel functions and methods should default to `Result<T>`. Concrete API
+  contract or caller requirements, or a disproportionate migration of otherwise unaffected
+  public APIs and callers, can justify retaining `KernelResult<T>`. Returning only
+  `KernelError`, or following existing signatures, is not sufficient reason to keep
+  `KernelResult<T>` by itself. See the return-type guidance in [`Result`](kernel/src/error.rs).
+- When modifying an existing public API returning `KernelResult<T>`, consider migrating it to
+  `Result<T>` as an optional improvement, not a required change. If the migration is
+  disproportionate, defer it to a follow-up. The aliases have different error types, so a
+  migration can break callers and needs the same compatibility review as any public signature
+  change.
+- `Result<T>` uses the top-level `Error` envelope. Functions that produce or propagate
+  `Error::Delta` must return it. Internal helpers that do neither may use
+  `KernelResult<T, E = KernelError>`, which defaults to `KernelError` and permits an explicit
+  error type. `?` converts a `KernelError` into `Error::Kernel`. Never convert an `Error` back
+  into a `KernelError`. `?` applies one conversion, so a function returning `Result` converts
+  foreign errors through `KernelError` first (`.map_err(KernelError::from)?`).
 - When matching a `KernelError` to classify a failure, match on `error.without_backtrace()` so
   `Backtraced` wrappers do not change the classification. This borrows the underlying error.
   Preserve the original `error`, including its backtrace wrappers, when propagating it or attaching
