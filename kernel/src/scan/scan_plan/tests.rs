@@ -6,6 +6,7 @@ use ::test_utils::table_builder::{
 };
 use rstest::rstest;
 use serde_json::{Value, from_slice, from_str};
+#[cfg(feature = "adaptive-metadata-in-dev")]
 use url::Url;
 
 use super::*;
