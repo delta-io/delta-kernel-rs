@@ -149,15 +149,23 @@ impl<'a> MetadataPlanner<'a> {
     /// Uses the caller's resolved schemas and options; sources supply `version`.
     /// Checkpoint file actions require a resolved shape. Winning domain deletions are retained.
     pub(crate) fn replay(&mut self) -> KernelResult<PlanBuilder> {
-        self.report.replay_base = Some(if self.segment.checkpoint_version.is_some() {
-            ReplayBase::Checkpoint
-        } else {
-            ReplayBase::Empty
-        });
-        self.report.base_version = self.segment.checkpoint_version;
-        let commits = self.commit_actions(self.segment.checkpoint_version)?;
-        let checkpoint = self.checkpoint_actions()?;
-        self.replay_actions(commits, checkpoint)
+        self.replay_with(Self::checkpoint_actions)
+    }
+
+    /// Replays actions using the caller's resolved checkpoint schema and physical reader.
+    pub(crate) fn replay_with_checkpoint(
+        &mut self,
+        leaf_schema: &StructType,
+        read_checkpoint: impl FnOnce(
+            SchemaRef,
+            &mut MetadataPlanningReport,
+        ) -> KernelResult<PlanBuilder>,
+    ) -> KernelResult<PlanBuilder> {
+        self.replay_with(|planner| {
+            planner.checkpoint_actions_with(Some(leaf_schema), |_, schema, report| {
+                read_checkpoint(schema, report)
+            })
+        })
     }
 
     /// Builds normalized live adds from a CRC with the supplied version and action key.
@@ -199,26 +207,11 @@ impl<'a> MetadataPlanner<'a> {
     /// JSON stats are retained or synthesized only when requested.
     /// Without tombstones, remove fields are omitted from the read, filter, and key.
     pub(crate) fn checkpoint_actions(&mut self) -> KernelResult<PlanBuilder> {
-        self.report.replay_base = Some(if self.segment.checkpoint_version.is_some() {
-            ReplayBase::Checkpoint
-        } else {
-            ReplayBase::Empty
-        });
-        self.report.base_version = self.segment.checkpoint_version;
-        let checkpoint_info = self.checkpoint_info.as_deref();
-        let mut report = std::mem::take(&mut self.report);
-        let result =
-            self.build_metadata_plan(ActionSource::Checkpoint, checkpoint_info, |schema| {
-                sources::checkpoint_actions(
-                    self.segment,
-                    checkpoint_info,
-                    self.actions,
-                    schema,
-                    &mut report,
-                )
-            });
-        self.report = report;
-        result
+        self.record_checkpoint_base();
+        let (segment, actions) = (self.segment, self.actions);
+        self.checkpoint_actions_with(None, |info, schema, report| {
+            sources::checkpoint_actions(segment, info, actions, schema, report)
+        })
     }
 
     /// Builds commit actions and identity keys needed to reconstruct the requested state.
@@ -260,16 +253,54 @@ impl<'a> MetadataPlanner<'a> {
         result
     }
 
+    fn replay_with(
+        &mut self,
+        checkpoint: impl FnOnce(&mut Self) -> KernelResult<PlanBuilder>,
+    ) -> KernelResult<PlanBuilder> {
+        self.record_checkpoint_base();
+        let commits = self.commit_actions(self.segment.checkpoint_version)?;
+        let checkpoint = checkpoint(self)?;
+        self.replay_actions(commits, checkpoint)
+    }
+
+    fn record_checkpoint_base(&mut self) {
+        self.report.replay_base = Some(if self.segment.checkpoint_version.is_some() {
+            ReplayBase::Checkpoint
+        } else {
+            ReplayBase::Empty
+        });
+        self.report.base_version = self.segment.checkpoint_version;
+    }
+
+    fn checkpoint_actions_with(
+        &mut self,
+        leaf_schema: Option<&StructType>,
+        read_checkpoint: impl FnOnce(
+            Option<&CheckpointInfo>,
+            SchemaRef,
+            &mut MetadataPlanningReport,
+        ) -> KernelResult<PlanBuilder>,
+    ) -> KernelResult<PlanBuilder> {
+        let info = self.checkpoint_info.as_deref();
+        let leaf_schema = leaf_schema.or_else(|| info.map(|info| info.leaf_schema().as_ref()));
+        let mut report = std::mem::take(&mut self.report);
+        let result = self.build_metadata_plan(ActionSource::Checkpoint, leaf_schema, |schema| {
+            read_checkpoint(info, schema, &mut report)
+        });
+        self.report = report;
+        result
+    }
+
     /// Reads and filters selected actions, attaches their identity key, then prepares metadata.
     /// Representation is determined from the source shape and the requested options.
     fn build_metadata_plan(
         &self,
         source: ActionSource,
-        checkpoint_info: Option<&CheckpointInfo>,
+        leaf_schema: Option<&StructType>,
         read_source: impl FnOnce(SchemaRef) -> KernelResult<PlanBuilder>,
     ) -> KernelResult<PlanBuilder> {
         let (read_schema, current_stats_kind, has_struct_partitions) =
-            self.read_schema(source, checkpoint_info)?;
+            self.read_schema(source, leaf_schema)?;
         let (key_field, key_expr) = self.actions.key(source)?;
         let plan = read_source(read_schema)?
             .filter(self.actions.predicate_from_source(source))?
@@ -302,7 +333,7 @@ impl<'a> MetadataPlanner<'a> {
     fn read_schema(
         &self,
         source: ActionSource,
-        checkpoint_info: Option<&CheckpointInfo>,
+        leaf_schema: Option<&StructType>,
     ) -> KernelResult<(SchemaRef, StatsKind, bool)> {
         let selected = self.actions.schema(source)?;
         let action_patch =
@@ -316,9 +347,7 @@ impl<'a> MetadataPlanner<'a> {
                 false,
             ));
         }
-        let file_schema = checkpoint_info
-            .map(|checkpoint_info| checkpoint_info.leaf_checkpoint_schema.as_ref())
-            .unwrap_or(get_all_actions_schema());
+        let file_schema = leaf_schema.unwrap_or(get_all_actions_schema());
         let add_field = file_schema.field(ADD_NAME).unwrap_or(&ADD_FIELD);
         let file_add_schema = match add_field.data_type() {
             DataType::Struct(add) => add,

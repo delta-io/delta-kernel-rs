@@ -4,10 +4,10 @@ use std::time::Instant;
 
 use url::Url;
 
-use super::{CheckpointWriter, SelectedCheckpointType};
+use super::{CheckpointInfo, CheckpointWriter, SelectedCheckpointType};
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
-use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
+use crate::action_reconciliation::plan::{MetadataPlanner, VERSION, sources};
 use crate::actions::{Metadata, Protocol};
 use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -235,17 +235,31 @@ impl CheckpointWriter {
                 "This plan requires a V1 checkpoint writer",
             ));
         }
-        let checkpoint_info =
+        self.reconstruction_actions(engine, report)
+    }
+
+    fn reconstruction_actions(
+        &self,
+        engine: &dyn Engine,
+        report: &mut DeclarativeCheckpointWriteReport,
+    ) -> KernelResult<PlanBuilder> {
+        let mut planner = self.metadata_planner(ActionSet::ALL)?;
+        let segment = self.snapshot.log_segment();
+        let result = if let Some(resolved) =
+            CheckpointInfo::resolve_for_reconstruction(engine, segment)
+        {
+            report.planning.input_checkpoint = Some(resolved.metrics);
+            let (leaf_schema, sidecars) = resolved.result?;
+            planner.replay_with_checkpoint(&leaf_schema, |schema, report| {
+                sources::reconstruction_actions(segment, ActionSet::ALL, schema, report, sidecars)
+            })
+        } else {
             if let Some(resolved) = self.snapshot.checkpoint_info_with_metrics(engine) {
                 report.planning.input_checkpoint = Some(resolved.metrics);
-                Some(resolved.result?)
-            } else {
-                None
-            };
-        let mut planner = self
-            .metadata_planner(ActionSet::ALL)?
-            .with_checkpoint_info(checkpoint_info);
-        let result = planner.replay();
+                planner = planner.with_checkpoint_info(resolved.result?);
+            }
+            planner.replay()
+        };
         let metrics = planner.report();
         report.planning.total_json_bytes = metrics.total_json_bytes;
         report.planning.total_parquet_bytes = metrics.total_parquet_bytes;

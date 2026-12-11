@@ -3,14 +3,14 @@
 use super::VERSION;
 use super::action_set::{ActionSet, ActionSource};
 use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
-use crate::actions::{ADD_NAME, Add, LOG_ADD_SCHEMA};
-use crate::checkpoint::{CheckpointInfo, CheckpointKind};
-use crate::expressions::{column_name, lit};
+use crate::actions::{ADD_NAME, Add, LOG_ADD_SCHEMA, SIDECAR_NAME};
+use crate::checkpoint::CheckpointInfo;
+use crate::expressions::{Expression, col, column_name, lit};
 use crate::log_segment::LogSegment;
 use crate::metrics::MetadataPlanningReport;
 use crate::path::{LogPathFileType, ParsedLogPath};
-use crate::plans::ir::nodes::{FileType, ScanFile};
-use crate::schema::{DataType, SchemaRef, StructField};
+use crate::plans::ir::nodes::{DynamicScan, FileType, ScanFile};
+use crate::schema::{DataType, SchemaRef, StructField, schema_ref};
 use crate::{KernelError, KernelResult, PlanBuilder, Version};
 
 /// Reads selected checkpoint actions. Non-content metadata reads use the root without sidecar
@@ -23,51 +23,120 @@ pub(crate) fn checkpoint_actions(
     schema: SchemaRef,
     report: &mut MetadataPlanningReport,
 ) -> KernelResult<PlanBuilder> {
+    checkpoint_actions_with(segment, actions, schema, report, |parts, schema, report| {
+        let info = checkpoint_info
+            .ok_or_else(|| KernelError::schema("File reads require checkpoint information"))?;
+        if info.sidecars.is_empty() {
+            return Ok(None);
+        }
+        let constants = parts
+            .first()
+            .map(|part| part.file_constants.clone())
+            .unwrap_or_default();
+        let sidecars = info.sidecars.iter().map(|file| ScanFile {
+            meta: file.clone(),
+            file_constants: constants.clone(),
+        });
+        scan_checkpoint_files(sidecars.collect(), FileType::Parquet, schema, report).map(Some)
+    })
+}
+
+/// Reads checkpoint actions with sidecar files selected by the descriptor relation.
+pub(crate) fn reconstruction_actions(
+    segment: &LogSegment,
+    actions: ActionSet,
+    schema: SchemaRef,
+    report: &mut MetadataPlanningReport,
+    sidecars: Option<(PlanBuilder, u64)>,
+) -> KernelResult<PlanBuilder> {
+    checkpoint_actions_with(segment, actions, schema, report, |_, schema, report| {
+        let Some((descriptors, bytes)) = sidecars else {
+            return Ok(None);
+        };
+        let version = segment
+            .checkpoint_version
+            .ok_or_else(|| KernelError::internal_error("Sidecars require a checkpoint version"))?;
+        let descriptors = descriptors.project(
+            Expression::struct_from([
+                col!(SIDECAR_NAME, "path"),
+                col!(SIDECAR_NAME, "sizeInBytes"),
+                col!(SIDECAR_NAME, "modificationTime"),
+                lit(crate::version_as_i64(version)?),
+            ]),
+            schema_ref! {
+                not_null "path": STRING,
+                not_null "size": LONG,
+                not_null "modification_time": LONG,
+                nullable VERSION: LONG,
+            },
+        )?;
+        let scan = descriptors.dynamic_scan(DynamicScan {
+            schema,
+            file_type: FileType::Parquet,
+            base_url: segment.log_root.join("_sidecars/")?,
+            file_constant_columns: vec![VERSION.into()],
+            path_column: column_name!("path"),
+            file_size_column: column_name!("size"),
+            last_modified_column: column_name!("modification_time"),
+            dv_column: None,
+        })?;
+        report.total_parquet_bytes = report.total_parquet_bytes.saturating_add(bytes);
+        Ok(Some(scan))
+    })
+}
+
+fn checkpoint_actions_with(
+    segment: &LogSegment,
+    actions: ActionSet,
+    schema: SchemaRef,
+    report: &mut MetadataPlanningReport,
+    sidecar_scan: impl FnOnce(
+        &[ScanFile],
+        SchemaRef,
+        &mut MetadataPlanningReport,
+    ) -> KernelResult<Option<PlanBuilder>>,
+) -> KernelResult<PlanBuilder> {
     let Some((file_type, parts)) = segment.checkpoint_version_tagged_scan_files()? else {
         // The plan builder eliminates this empty relation from replay unions.
         return PlanBuilder::values(schema, vec![]);
     };
-    let mut scan = |files: Vec<ScanFile>, file_type, schema| {
-        let total = match file_type {
-            FileType::Json => &mut report.total_json_bytes,
-            FileType::Parquet => &mut report.total_parquet_bytes,
-        };
-        for file in &files {
-            *total = total.saturating_add(file.meta.size);
-        }
-        match file_type {
-            FileType::Json => PlanBuilder::scan_json(files, &[VERSION], schema),
-            FileType::Parquet => PlanBuilder::scan_parquet(files, &[VERSION], schema),
-        }
-    };
     if !actions.contains_content_actions() {
         return if actions.contains_non_content_actions() {
-            scan(parts, file_type, schema)
+            scan_checkpoint_files(parts, file_type, schema, report)
         } else {
             PlanBuilder::values(schema, vec![])
         };
     }
-    let info = checkpoint_info
-        .ok_or_else(|| KernelError::schema("File reads require checkpoint information"))?;
-    if info.kind() == CheckpointKind::Inline {
-        return scan(parts, file_type, schema);
-    }
-    let constants = parts
-        .first()
-        .map(|part| part.file_constants.clone())
-        .unwrap_or_default();
-    let sidecars = info.sidecars.iter().map(|file| ScanFile {
-        meta: file.clone(),
-        file_constants: constants.clone(),
-    });
-    let sidecar_files = scan(sidecars.collect(), FileType::Parquet, schema.clone())?;
+    let Some(sidecar_files) = sidecar_scan(&parts, schema.clone(), report)? else {
+        return scan_checkpoint_files(parts, file_type, schema, report);
+    };
     if !actions.contains_non_content_actions() {
         return Ok(sidecar_files);
     }
     PlanBuilder::union_all([
         sidecar_files.filter(actions.content_predicate(ActionSource::Checkpoint))?,
-        scan(parts, file_type, schema)?.filter(actions.non_content_predicate())?,
+        scan_checkpoint_files(parts, file_type, schema, report)?
+            .filter(actions.non_content_predicate())?,
     ])
+}
+
+fn scan_checkpoint_files(
+    files: Vec<ScanFile>,
+    file_type: FileType,
+    schema: SchemaRef,
+    report: &mut MetadataPlanningReport,
+) -> KernelResult<PlanBuilder> {
+    let total = match file_type {
+        FileType::Json => &mut report.total_json_bytes,
+        FileType::Parquet => &mut report.total_parquet_bytes,
+    };
+    for file in &files {
+        *total = total.saturating_add(file.meta.size);
+    }
+    match file_type {
+        FileType::Json => PlanBuilder::scan_json(files, &[VERSION], schema),
+        FileType::Parquet => PlanBuilder::scan_parquet(files, &[VERSION], schema),
+    }
 }
 
 /// Builds live-add rows from CRC files with the supplied `version`.
