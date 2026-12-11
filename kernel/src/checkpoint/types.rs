@@ -4,11 +4,11 @@ use crate::actions::Protocol;
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::table_features::TableFeature;
 
-/// The specification followed by a snapshot's selected checkpoint.
+/// The V1/V2 specification of a selected checkpoint or requested checkpoint write.
 ///
-/// This describes the selected checkpoint, independently of the table's configured checkpoint
-/// policy. With `declarative-plans`, [`crate::snapshot::SnapshotReader`] resolves it through
-/// `get_checkpoint_type` or returns it as part of complete checkpoint information.
+/// This is independent of the table's configured checkpoint policy. With `declarative-plans`,
+/// [`crate::snapshot::SnapshotReader`] resolves the selected type through `get_checkpoint_type`
+/// or returns it as part of complete checkpoint information.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectedCheckpointType {
     /// The checkpoint follows the V1 specification.
