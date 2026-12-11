@@ -14,8 +14,8 @@ use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
 use crate::schema::compare::fields_equal_ignoring_metadata;
 use crate::schema::{
-    DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
-    schema_ref,
+    ArrayType, DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema,
+    lazy_schema_ref, schema_ref,
 };
 use crate::table_properties::ParquetCompressionCodec;
 pub use crate::table_properties::ParquetDataPageFormat;
@@ -1003,6 +1003,15 @@ pub enum Agg {
     MinNonNullBy(NonNullByOperands),
     /// Operands for [`Agg::max_non_null_by`].
     MaxNonNullBy(NonNullByOperands),
+    /// Operands for [`Agg::collect_list`].
+    CollectList(CollectListOperands),
+}
+
+/// Operands for [`Agg::collect_list`].
+#[derive(Debug, Clone)]
+pub struct CollectListOperands {
+    pub value: ColumnName,
+    pub limit: u32,
 }
 
 /// Operands for [`Agg::min_non_null_by`] and [`Agg::max_non_null_by`].
@@ -1080,6 +1089,41 @@ impl Agg {
     /// ```
     pub fn count_star() -> Self {
         Self::CountStar
+    }
+
+    /// Up to `limit` non-NULL values of `value` in each group, as an ARRAY in unspecified order.
+    ///
+    /// - NULL values are skipped. The output is a non-nullable ARRAY of `value`'s type with
+    ///   non-NULL elements, empty for a group without a non-NULL value (or for empty input).
+    /// - When a group has more than `limit` non-NULL values, which ones are kept is unspecified.
+    ///   Callers that must detect overflow collect one more value than they need: an array of
+    ///   `limit` elements may have dropped values.
+    /// - An executor may keep at most `limit` values per partial state, so memory per group is
+    ///   bounded.
+    ///
+    /// ```text
+    /// limit 2: [3, NULL, 5, 1] -> any two of 3, 5, 1, e.g. [5, 3]
+    /// limit 2: [NULL, NULL]    -> []
+    /// limit 2: []              -> []
+    /// ```
+    ///
+    /// Possible translations, all of which keep NULLs out of the result:
+    ///
+    /// ```sql
+    /// -- Spark 4.2+ (min_by with a count), Trino
+    /// coalesce(min_by(value, 0, limit) FILTER (WHERE value IS NOT NULL), array())
+    /// -- DuckDB: arg_min with a count
+    /// coalesce(arg_min(value, 0, limit) FILTER (WHERE value IS NOT NULL), [])
+    /// -- BigQuery
+    /// ARRAY_AGG(value IGNORE NULLS LIMIT limit)
+    /// -- Older Spark, which collects every value before slicing
+    /// slice(collect_list(value), 1, limit)
+    /// ```
+    pub fn collect_list(value: impl Into<ColumnName>, limit: u32) -> Self {
+        Self::CollectList(CollectListOperands {
+            value: value.into(),
+            limit,
+        })
     }
 
     /// Like [`max_non_null_by`](Self::max_non_null_by), but selects the `value` from the qualifying
@@ -1195,6 +1239,14 @@ impl Agg {
                 alias.unwrap_or_else(|| "count".to_string()),
                 DataType::LONG,
             )),
+            Agg::CollectList(operands) => {
+                let field = input_schema.field_at(&operands.value)?;
+                let array = ArrayType::new(field.data_type().clone(), false);
+                Ok(StructField::not_null(
+                    alias.unwrap_or_else(|| field.name.clone()),
+                    DataType::from(array),
+                ))
+            }
             Agg::MinNonNullBy(operands) | Agg::MaxNonNullBy(operands) => {
                 let _ = input_schema.field_at(&operands.key)?;
                 let _ = input_schema.field_at(&operands.null_sentinel)?;
