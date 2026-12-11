@@ -17,13 +17,8 @@ fn test_operation_display() {
     assert_eq!(Operation::ReadWrite.to_string(), "READ_WRITE");
 }
 
-#[rstest]
-#[case::matching_uuid("server-table-uuid")]
-#[case::mismatched_uuid("opened-table-uuid")]
 #[tokio::test]
-async fn load_table_trait_forwards_identifier_and_preserves_response(
-    #[case] expected_table_uuid: &str,
-) {
+async fn load_table_trait_forwards_table_names_and_preserves_response() {
     // GIVEN: a table name requiring path encoding and a complete server response.
     let server = MockServer::start().await;
     let target = TableIdentifier::new("catalog/name", "schema name", "table.name");
@@ -60,12 +55,13 @@ async fn load_table_trait_forwards_identifier_and_preserves_response(
         .unwrap();
     let client = UCDeltaTableClient::new(config).unwrap();
 
-    // WHEN: loading through the trait with the caller's opened table identity.
-    let response = load_table_with_send_future(&client, &target, expected_table_uuid)
-        .await
-        .unwrap();
+    // WHEN: loading through the trait with separate catalog, schema, and table names.
+    let response =
+        load_table_with_send_future(&client, &target.catalog, &target.schema, &target.table)
+            .await
+            .unwrap();
 
-    // THEN: the actual UUID and all server metadata survive, even when the UUIDs differ.
+    // THEN: the actual UUID and all server metadata survive.
     assert_eq!(response.metadata.table_uuid, actual_table_uuid);
     assert_eq!(serde_json::to_value(response).unwrap(), body);
 }
@@ -91,13 +87,9 @@ async fn load_table_trait_uses_configured_get_retries(#[values(0, 2)] max_retrie
     let client = UCDeltaTableClient::new(config).unwrap();
 
     // WHEN: the trait delegates a table load to the REST client.
-    let error = LoadTableClient::load_table(
-        &client,
-        &TableIdentifier::new("main", "default", "table"),
-        "opened-table-uuid",
-    )
-    .await
-    .unwrap_err();
+    let error = LoadTableClient::load_table(&client, "main", "default", "table")
+        .await
+        .unwrap_err();
 
     // THEN: the configured attempts are exhausted and the failure crosses the API boundary.
     assert!(matches!(
@@ -126,13 +118,9 @@ async fn load_table_trait_preserves_table_not_found_without_retrying() {
     let client = UCDeltaTableClient::new(config).unwrap();
 
     // WHEN: loading the missing table through the trait.
-    let error = LoadTableClient::load_table(
-        &client,
-        &TableIdentifier::new("main", "default", "table"),
-        "opened-table-uuid",
-    )
-    .await
-    .unwrap_err();
+    let error = LoadTableClient::load_table(&client, "main", "default", "table")
+        .await
+        .unwrap_err();
 
     // THEN: the table-not-found error retains the name and only one GET is attempted.
     assert!(matches!(
@@ -274,10 +262,11 @@ async fn table_loads_retry_but_ratification_requests_do_not(
 
 fn load_table_with_send_future(
     client: &impl LoadTableClient,
-    target: &TableIdentifier,
-    expected_table_uuid: &str,
+    catalog: &str,
+    schema: &str,
+    table: &str,
 ) -> impl Future<Output = unity_catalog_delta_client_api::Result<LoadTableResponse>> + Send {
-    client.load_table(target, expected_table_uuid)
+    client.load_table(catalog, schema, table)
 }
 
 async fn update_table_error(status: u16, body: &str) -> ApiError {

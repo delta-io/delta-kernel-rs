@@ -31,17 +31,17 @@ pub trait LoadTableClient: Send + Sync {
     ///
     /// The returned future is [`Send`] so it can be used in tasks that move between threads.
     ///
-    /// `target` selects the table by name. `expected_table_uuid` is the identity the caller
-    /// opened. Implementations must return the actual identity in the response metadata rather
-    /// than substitute the expected UUID. Callers must compare the UUIDs and reject a replaced
-    /// table before using its metadata or commits.
+    /// The response contains the table's actual UUID. Callers loading a previously opened table
+    /// must compare it with the opened UUID and reject a replacement before using its metadata or
+    /// commits.
     ///
     /// For example, a caller opens `catalog.schema.orders` with UUID A. If the table is dropped
     /// and recreated with UUID B, a load by name returns B. The caller must reject that response
     /// because it describes a different table.
     fn load_table(
         &self,
-        target: &TableIdentifier,
-        expected_table_uuid: &str,
+        catalog: &str,
+        schema: &str,
+        table: &str,
     ) -> impl Future<Output = Result<LoadTableResponse>> + Send;
 }
