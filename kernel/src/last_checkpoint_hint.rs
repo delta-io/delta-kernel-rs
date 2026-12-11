@@ -9,14 +9,18 @@ use tracing::{debug, info, instrument, warn};
 use url::Url;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::actions::CheckpointAction;
+use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{
     CheckpointMetadata, DomainMetadata, Metadata, Protocol, SetTransaction, Sidecar,
 };
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::as_version;
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
 use crate::path::{CheckpointInstance, ParsedLogPath};
 use crate::schema::SchemaRef;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_features::TableFeature;
 use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
 /// Name of the _last_checkpoint file that provides metadata about the last checkpoint
@@ -325,6 +329,46 @@ impl LastCheckpointHint {
             .map(|amt| amt.manifest_commit_version)
     }
 
+    /// The checkpoint action an AMT hint embeds, or `None` if it embeds none.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn amt_checkpoint_action(&self) -> Option<&CheckpointAction> {
+        self.amt_checkpoint.as_ref()?.checkpoint.as_ref()
+    }
+
+    /// Returns the embedded action if its protocol supports adaptiveMetadata and either there is no
+    /// pointer or its (content root, manifest commit) versions are at least the pointer's. Returns
+    /// `None` otherwise.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn preferred_amt_action(
+        &self,
+        pointer: Option<&LastManifestCommit>,
+    ) -> KernelResult<Option<&CheckpointAction>> {
+        let pointer_key = pointer
+            .map(|pointer| -> KernelResult<_> {
+                Ok((
+                    as_version(pointer.content_root_version)?,
+                    as_version(pointer.version)?,
+                ))
+            })
+            .transpose()?;
+        let Some(action) = self.amt_checkpoint_action() else {
+            return Ok(None);
+        };
+        if !action
+            .protocol()
+            .has_table_feature(&TableFeature::AdaptiveMetadataPreview)
+        {
+            return Ok(None);
+        }
+        let Some(manifest_version) = self.amt_manifest_commit_version() else {
+            return Ok(None);
+        };
+        Ok(
+            (pointer_key.is_none_or(|key| (self.version, manifest_version) >= key))
+                .then_some(action),
+        )
+    }
+
     /// Whether this hint describes the checkpoint a log segment selected, given that segment's
     /// `checkpoint_parts`. Multiple checkpoints can share a version, so a matching version alone is
     /// not enough: the hint's own identity must equal the selected checkpoint's.
@@ -360,30 +404,44 @@ impl LastCheckpointHint {
         })
     }
 
-    /// Describes why this hint's `checkpointType`, `amtCheckpoint`, and `v2Checkpoint` fields
-    /// cannot describe a single checkpoint, or `None` if they are consistent.
+    /// Returns why the hint is unsupported, or `None` when its checkpoint fields are consistent.
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn unsupported_format_reason(&self) -> Option<&'static str> {
+    fn unsupported_format_reason(&self) -> Option<String> {
         match (
             self.checkpoint_type,
             &self.amt_checkpoint,
             &self.v2_checkpoint,
         ) {
-            (Some(CheckpointType::Unknown), _, _) => Some("has an unrecognized checkpointType"),
-            (Some(CheckpointType::AdaptiveMetadataTree), None, _) => {
-                Some("AMT hint has no amtCheckpoint")
+            (Some(CheckpointType::Unknown), _, _) => {
+                Some("has an unrecognized checkpointType".into())
             }
-            (None, Some(_), _) => Some("has amtCheckpoint without an AdaptiveMetadataTree type"),
-            (_, Some(_), Some(_)) => Some("has both amtCheckpoint and v2Checkpoint"),
+            (Some(CheckpointType::AdaptiveMetadataTree), None, _) => {
+                Some("AMT hint has no amtCheckpoint".into())
+            }
+            (None, Some(_), _) => {
+                Some("has amtCheckpoint without an AdaptiveMetadataTree type".into())
+            }
+            (_, Some(_), Some(_)) => Some("has both amtCheckpoint and v2Checkpoint".into()),
+            (Some(CheckpointType::AdaptiveMetadataTree), Some(amt), None) => {
+                let action_version = amt.checkpoint.as_ref()?.version();
+                if Version::try_from(action_version) != Ok(self.version) {
+                    Some(format!(
+                        "AMT hint at version {} embeds a checkpoint action at version {action_version}",
+                        self.version
+                    ))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
 
     /// Without manifest support, a tagged hint cannot identify a conventional checkpoint.
     #[cfg(not(feature = "adaptive-metadata-in-dev"))]
-    fn unsupported_format_reason(&self) -> Option<&'static str> {
+    fn unsupported_format_reason(&self) -> Option<String> {
         self.checkpoint_type
-            .map(|_| "has an unsupported checkpointType")
+            .map(|_| "has an unsupported checkpointType".into())
     }
 
     /// Parses a hint from raw `_last_checkpoint` bytes, dropping oversized fields so the retained
@@ -583,6 +641,8 @@ mod tests {
     use crate::metrics::MetricEvent;
     use crate::schema::schema;
     use crate::table_features::TableFeature;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils::adaptive_metadata_fixtures::{minimal_checkpoint_action, pointer};
     use crate::unit_test_utils::{
         CapturingReporter, create_log_path, install_thread_local_metrics_reporter,
     };
@@ -902,6 +962,17 @@ mod tests {
         r#"{"version": 5, "size": 10, "checkpointType": "SomethingNewer"}"#,
         false
     )]
+    #[case::embedded_action_version_mismatch(
+        r#"{"version": 6, "size": -1, "checkpointType": "AdaptiveMetadataTree", "amtCheckpoint": {
+            "manifestCommitVersion": 7, "checkpoint": [
+                {"checkpointMetadata": {"version": 5}},
+                {"contentRoot": {"path": "metadata/root", "sizeInBytes": 1, "version": 5}},
+                {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+                {"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}},
+                    "schemaString": "{\"type\":\"struct\",\"fields\":[]}", "partitionColumns": [], "configuration": {}}}
+            ]}}"#,
+        false
+    )]
     fn try_read_drops_unrecognized_or_inconsistent_checkpoint_type(
         #[case] json: &str,
         #[case] retained: bool,
@@ -933,6 +1004,71 @@ mod tests {
                 LastCheckpointReadOutcome::Invalid
             },
         );
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn unsupported_amt_action_version_reports_both_versions() {
+        let action = minimal_checkpoint_action("root", 4).unwrap();
+        let hint = hint_with_action(5, 7, action);
+        assert_eq!(
+            hint.unsupported_format_reason().as_deref(),
+            Some("AMT hint at version 5 embeds a checkpoint action at version 4")
+        );
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest]
+    #[case::no_pointer(None, true)]
+    #[case::older_root(Some(pointer(9, 4)), true)]
+    #[case::newer_root(Some(pointer(6, 6)), false)]
+    #[case::same_root_older_manifest(Some(pointer(6, 5)), true)]
+    #[case::same_key(Some(pointer(7, 5)), true)]
+    #[case::same_root_newer_manifest(Some(pointer(8, 5)), false)]
+    fn preferred_amt_action_orders_content_root_then_manifest(
+        #[case] pointer: Option<LastManifestCommit>,
+        #[case] expected: bool,
+    ) {
+        let hint = hint_with_action(5, 7, minimal_checkpoint_action("root", 5).unwrap());
+        assert_eq!(
+            hint.preferred_amt_action(pointer.as_ref())
+                .unwrap()
+                .is_some(),
+            expected
+        );
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest]
+    #[case::no_pointer(None)]
+    #[case::older_pointer(Some(pointer(4, 4)))]
+    fn pre_enablement_action_does_not_win(#[case] pointer: Option<LastManifestCommit>) {
+        let mut action = minimal_checkpoint_action("root", 5).unwrap();
+        action.protocol = Protocol::new_unchecked(1, 2, None, None);
+        let hint = hint_with_action(5, 7, action);
+        assert!(
+            hint.preferred_amt_action(pointer.as_ref())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn hint_with_action(
+        version: Version,
+        manifest_commit_version: Version,
+        action: CheckpointAction,
+    ) -> LastCheckpointHint {
+        LastCheckpointHint {
+            version,
+            checkpoint_type: Some(CheckpointType::AdaptiveMetadataTree),
+            amt_checkpoint: Some(AmtCheckpoint {
+                manifest_commit_version,
+                checkpoint: Some(action),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
     }
 
     /// `AdaptiveMetadataTree` serializes to its wire string, but `Unknown` refuses to serialize --

@@ -1355,7 +1355,7 @@ mod tests {
 
         let log_root = url::Url::parse(root).unwrap().join("_delta_log/").unwrap();
         let segment = LogSegment::for_snapshot_impl(
-            engine.storage_handler().as_ref(),
+            engine.storage_handler(),
             log_root,
             vec![],
             None,
@@ -1434,7 +1434,7 @@ mod tests {
         .unwrap();
         let log_root = url::Url::parse(root).unwrap().join("_delta_log/").unwrap();
         let segment = LogSegment::for_snapshot_impl(
-            engine.storage_handler().as_ref(),
+            engine.storage_handler(),
             log_root,
             vec![],
             None,
@@ -1464,7 +1464,7 @@ mod tests {
         .unwrap();
         let log_root = url::Url::parse(root).unwrap().join("_delta_log/").unwrap();
         let segment = LogSegment::for_snapshot_impl(
-            engine.storage_handler().as_ref(),
+            engine.storage_handler(),
             log_root,
             vec![],
             None,

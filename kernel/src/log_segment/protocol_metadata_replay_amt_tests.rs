@@ -29,10 +29,11 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::Scalar;
-#[cfg(feature = "declarative-plans")]
+use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
+use crate::object_store::path::Path;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::nodes::Operator;
 #[cfg(feature = "declarative-plans")]
@@ -47,9 +48,13 @@ use crate::unit_test_utils::adaptive_metadata_fixtures::{
 #[cfg(feature = "declarative-plans")]
 use crate::unit_test_utils::plans::IOOnlyPlanExecutor;
 use crate::unit_test_utils::{
-    adaptive_metadata_table_configuration, parse_json_batch, test_schema_flat_with_column_mapping,
+    MockProtocolBuilder, adaptive_metadata_table_configuration, parse_json_batch,
+    test_schema_flat_with_column_mapping,
 };
-use crate::{Engine, Error, FileMeta, KernelError, KernelResult, Snapshot};
+use crate::{
+    Engine, Error, FileMeta, KernelError, KernelResult, Result as DeltaResult, Snapshot,
+    SnapshotRef,
+};
 
 fn one_column_schema() -> SchemaRef {
     test_schema_flat_with_column_mapping()
@@ -81,8 +86,24 @@ fn checkpoint_action_at_path(
     extra_features: &[TableFeature],
     schema: SchemaRef,
 ) -> String {
+    checkpoint_line(&new_checkpoint_action(
+        version,
+        path,
+        extra_features,
+        schema,
+    ))
+}
+
+// A `checkpoint` action carrying protocol and metadata at `version`, with its content root at
+// `path`.
+fn new_checkpoint_action(
+    version: i64,
+    path: &str,
+    extra_features: &[TableFeature],
+    schema: SchemaRef,
+) -> CheckpointAction {
     let config = adaptive_metadata_table_configuration(schema, extra_features);
-    let checkpoint = CheckpointAction {
+    CheckpointAction {
         version,
         content_root: ContentRoot::new(path.to_string(), 1, version),
         protocol: config.protocol().clone(),
@@ -91,8 +112,28 @@ fn checkpoint_action_at_path(
         domain_metadata: vec![],
         txn_sidecars: vec![],
         domain_metadata_sidecars: vec![],
-    };
-    checkpoint_line(&checkpoint)
+    }
+}
+
+fn protocol_before_amt(protocol: &Protocol) -> Protocol {
+    MockProtocolBuilder::new()
+        .with_features(
+            protocol
+                .writer_features()
+                .unwrap()
+                .iter()
+                .filter(|feature| **feature != TableFeature::AdaptiveMetadataPreview),
+        )
+        .build()
+}
+
+// Builds a manifest commit at `version` whose `checkpoint` action carries protocol and metadata at
+// `content_root_version`, with a `lastManifestCommit` naming both.
+fn manifest_commit(version: i64, content_root_version: i64, schema: SchemaRef) -> String {
+    carrying_pointer(
+        pointer(version, content_root_version),
+        checkpoint_action(content_root_version, &[], schema),
+    )
 }
 
 /// A manifest checkpoint must cover every version before the first remaining commit.
@@ -841,7 +882,7 @@ async fn plan_replay_bounded_by_crc_or_checkpoint_runs_one_plan(
     let later_commits = [carrier.clone(), carrier, newest];
     let (store, table_root) = manifest_commit_table(&later_commits).await;
     match bound {
-        ReplayBound::Crc => put_crc_with_pointer(&store, 1, pointer(0, 0)).await,
+        ReplayBound::Crc => put_crc_with_pointer(&store, 1, Some(pointer(0, 0))).await,
         ReplayBound::Checkpoint => put_pm_checkpoint(&store, 1).await,
     }
 
@@ -1290,7 +1331,7 @@ async fn latest_checkpoint_action_reads_commit_named_by_crc_pointer(
     ];
     let (store, table_root) = commit_table(&commits).await;
     let pointer = pointer(pointer_version, pointer_content_root_version);
-    put_crc_with_pointer(&store, 2, pointer).await;
+    put_crc_with_pointer(&store, 2, Some(pointer)).await;
 
     let engine = non_plan_engine(store);
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
@@ -1699,7 +1740,7 @@ async fn assert_snapshot_serves_last_manifest_commit<E: Engine>(
 #[tokio::test]
 async fn post_commit_snapshot_follows_transaction_last_manifest_commit() {
     let (store, table_root) = commit_table(&[checkpoint_commit(0, &[], one_column_schema())]).await;
-    put_crc_with_pointer(&store, 0, pointer(0, 0)).await;
+    put_crc_with_pointer(&store, 0, Some(pointer(0, 0))).await;
     let engine = non_plan_engine(store.clone());
     let snapshot = Snapshot::builder_for(table_root.clone())
         .build(&engine)
@@ -1806,7 +1847,7 @@ async fn put_pm_checkpoint(store: &Arc<InMemory>, version: u64) {
 }
 
 // Writes a CRC at `version` carrying `pointer` as its `lastManifestCommit`.
-async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: LastManifestCommit) {
+async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: Option<LastManifestCommit>) {
     let config = adaptive_metadata_table_configuration(one_column_schema(), &[]);
     let crc = Crc {
         version,
@@ -1815,7 +1856,7 @@ async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: LastManif
         file_stats_state: FileStatsState::Complete(FileStats::try_new(0, 0, None).unwrap()),
         // AMT config enables ICT, so the CRC must carry an inCommitTimestampOpt.
         in_commit_timestamp_opt: Some(1000),
-        last_manifest_commit_opt: Some(pointer),
+        last_manifest_commit_opt: pointer,
         ..Default::default()
     };
     store
@@ -1870,4 +1911,421 @@ fn classic_metadata_commit() -> String {
         "createdTime": 0,
     } })
     .to_string()
+}
+
+// A snapshot before the manifest commit uses the hint's action when it supports AMT, or scans
+// older history when the action predates AMT enablement.
+#[rstest]
+#[case::no_pm_in_range(commit_info(None), false, true, 1)]
+#[case::newer_metadata_in_range(
+    format!("{}\n{}", commit_info(None), metadata_commit(test_schema_flat_with_column_mapping())),
+    false,
+    true,
+    test_schema_flat_with_column_mapping().fields().count()
+)]
+#[case::crc_at_target(commit_info(None), true, true, 1)]
+#[case::pre_enablement_checkpoint(commit_info(None), false, false, 1)]
+#[tokio::test]
+async fn snapshot_before_manifest_commit_uses_hint_checkpoint_action(
+    #[case] commit_3: String,
+    #[case] crc_at_target: bool,
+    #[case] amt_enabled: bool,
+    #[case] expected_fields: usize,
+    #[values(true, false)] time_travel: bool,
+) {
+    check_hint_checkpoint_action(
+        &commit_3,
+        crc_at_target,
+        amt_enabled,
+        expected_fields,
+        time_travel,
+        non_plan_engine,
+    )
+    .await;
+    #[cfg(feature = "declarative-plans")]
+    check_hint_checkpoint_action(
+        &commit_3,
+        crc_at_target,
+        amt_enabled,
+        expected_fields,
+        time_travel,
+        |store| SyncEngine::new_with_store(store),
+    )
+    .await;
+}
+
+async fn check_hint_checkpoint_action<E: Engine>(
+    commit_3: &str,
+    crc_at_target: bool,
+    amt_enabled: bool,
+    expected_fields: usize,
+    time_travel: bool,
+    make_engine: impl FnOnce(Arc<InMemory>) -> E,
+) {
+    // GIVEN: a hint for a checkpoint before or after AMT enablement.
+    let classic = (!amt_enabled).then(|| {
+        let config = adaptive_metadata_table_configuration(one_column_schema(), &[]);
+        let protocol = protocol_before_amt(config.protocol());
+        let actions = format!(
+            "{}\n{}\n{}",
+            commit_info(None),
+            serde_json::json!({"protocol": protocol}),
+            serde_json::json!({"metaData": config.metadata()})
+        );
+        (0, actions)
+    });
+    let commits = classic
+        .into_iter()
+        .chain((!amt_enabled).then(|| (1, commit_info(None))))
+        .chain([(2, commit_info(None)), (3, commit_3.to_string())]);
+    let (store, table_root) =
+        table_before_manifest_commit(commits, time_travel, true, one_column_schema(), amt_enabled)
+            .await;
+    if crc_at_target {
+        put_crc_with_pointer(&store, 3, None).await;
+    }
+
+    // WHEN: loading a snapshot before the manifest commit.
+    let engine = make_engine(store);
+    let snapshot = build_before_manifest_commit(table_root, &engine, time_travel).unwrap();
+    // THEN: the snapshot uses the AMT action only when its protocol supports it.
+    assert_eq!(snapshot.version(), 3);
+    assert_eq!(snapshot.schema().fields().count(), expected_fields);
+    let action = snapshot.latest_checkpoint_action(&engine).unwrap();
+    let repeated = snapshot.latest_checkpoint_action(&engine).unwrap();
+    if let (Some(action), Some(repeated)) = (&action, &repeated) {
+        assert!(Arc::ptr_eq(action, repeated));
+    }
+    assert_eq!(
+        action.map(|action| action.version()),
+        amt_enabled.then_some(2)
+    );
+}
+
+// A snapshot at version 3 chooses between the hint's content root 2 and the newest commit's
+// pointer.
+#[rstest]
+#[case::last_manifest_commit_names_earlier_root(
+    false,
+    vec![(1, manifest_commit(1, 0, one_column_schema())), (2, commit_info(None))],
+    commit_info(Some(pointer(1, 0))),
+    Ok((vec![1, 2, 3], Some(0)))
+)]
+#[case::newer_hint_overrides_last_manifest_commit(
+    true,
+    vec![(1, manifest_commit(1, 0, one_column_schema())), (2, commit_info(None))],
+    commit_info(Some(pointer(1, 0))),
+    Ok((vec![3], Some(2)))
+)]
+#[case::newer_hint_overrides_manifest_commit_in_range(
+    true,
+    vec![(2, commit_info(None))],
+    manifest_commit(3, 1, one_column_schema()),
+    Ok((vec![3], Some(2)))
+)]
+#[case::hint_survives_cleanup_after_pointer_root(
+    true,
+    vec![],
+    commit_info(Some(pointer(1, 0))),
+    Ok((vec![3], Some(2)))
+)]
+#[case::newer_pointer_overrides_hint(
+    true,
+    vec![(2, commit_info(None))],
+    manifest_commit(3, 3, one_column_schema()),
+    Ok((vec![3], Some(3)))
+)]
+#[case::no_last_manifest_commit(
+    false,
+    vec![
+        (0, protocol_and_metadata_lines(one_column_schema(), &[])),
+        (1, commit_info(None)),
+        (2, commit_info(None)),
+    ],
+    commit_info(None),
+    Ok((vec![0, 1, 2, 3], None))
+)]
+#[case::history_after_root_missing(
+    false,
+    vec![(2, commit_info(None))],
+    commit_info(Some(pointer(1, 0))),
+    Err("AMT checkpoint at version 0 requires commits starting at or before version 1, but the first listed commit is Some(2)")
+)]
+#[case::pointer_after_newest_commit(
+    true,
+    vec![(2, commit_info(None))],
+    commit_info(Some(pointer(5, 2))),
+    Err("lastManifestCommit version 5 exceeds commit version 3")
+)]
+#[tokio::test]
+async fn snapshot_before_manifest_commit_lists_from_last_manifest_commit(
+    #[case] hint_embeds_action: bool,
+    #[case] commits: Vec<(u64, String)>,
+    #[case] commit_3: String,
+    #[case] expected: KernelResult<(Vec<u64>, Option<i64>), &str>,
+    #[values(true, false)] time_travel: bool,
+    #[values(true, false)] plan: bool,
+) {
+    // GIVEN: a hint and a newest commit with the case's pointer and history.
+    let commits = commits.into_iter().chain([(3, commit_3)]);
+    let (store, table_root) = table_before_manifest_commit(
+        commits,
+        time_travel,
+        hint_embeds_action,
+        test_schema_flat_with_column_mapping(),
+        true,
+    )
+    .await;
+    let engine: Arc<dyn Engine> = if plan {
+        Arc::new(SyncEngine::new_with_store(store))
+    } else {
+        Arc::new(non_plan_engine(store))
+    };
+    // WHEN: loading the snapshot chooses a base before the hint's manifest commit.
+    let snapshot = build_before_manifest_commit(table_root, engine.as_ref(), time_travel);
+    // THEN: the listing, schema, and checkpoint action agree with the chosen base.
+    let (expected_commits, expected_action) = match expected {
+        Ok(expected) => expected,
+        Err(message) => return assert_result_error_with_message(snapshot, message),
+    };
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.version(), 3);
+    let expected_fields = if expected_action == Some(2) {
+        test_schema_flat_with_column_mapping().fields().count()
+    } else {
+        1
+    };
+    assert_eq!(snapshot.schema().fields().count(), expected_fields);
+    assert_eq!(
+        snapshot.log_segment().last_checkpoint_metadata.is_some(),
+        expected_action == Some(2)
+    );
+    let commit_versions: Vec<_> = snapshot
+        .log_segment()
+        .listed
+        .ascending_commit_files
+        .iter()
+        .map(|commit| commit.version)
+        .collect();
+    assert_eq!(commit_versions, expected_commits);
+    let action = snapshot.latest_checkpoint_action(engine.as_ref()).unwrap();
+    let repeated = snapshot.latest_checkpoint_action(engine.as_ref()).unwrap();
+    if let (Some(action), Some(repeated)) = (&action, &repeated) {
+        assert!(Arc::ptr_eq(action, repeated));
+    }
+    assert_eq!(action.map(|action| action.version()), expected_action);
+}
+
+async fn table_before_manifest_commit(
+    commits: impl IntoIterator<Item = (u64, String)>,
+    time_travel: bool,
+    embeds_action: bool,
+    schema: SchemaRef,
+    amt_enabled: bool,
+) -> (Arc<InMemory>, Url) {
+    let store = Arc::new(InMemory::new());
+    let root = Url::parse("memory:///").unwrap();
+    let manifest = time_travel.then(|| (4, manifest_commit(4, 2, one_column_schema())));
+    for (version, commit) in commits.into_iter().chain(manifest) {
+        add_commit(root.as_str(), store.as_ref(), version, commit)
+            .await
+            .unwrap();
+    }
+    put_amt_last_checkpoint_hint(&store, 2, 4, embeds_action, schema, amt_enabled).await;
+    (store, root)
+}
+
+fn build_before_manifest_commit(
+    root: Url,
+    engine: &dyn Engine,
+    time_travel: bool,
+) -> DeltaResult<SnapshotRef> {
+    let builder = Snapshot::builder_for(root);
+    if time_travel {
+        builder.at_version(3)
+    } else {
+        builder
+    }
+    .build(engine)
+}
+
+#[tokio::test]
+async fn listed_manifest_commit_and_equal_hint_serve_the_same_action() {
+    // GIVEN: the hint and the listed manifest commit carry the same checkpoint action.
+    let store = Arc::new(InMemory::new());
+    let table_root = Url::parse("memory:///").unwrap();
+    for version in [2, 3] {
+        add_commit(
+            table_root.as_str(),
+            store.as_ref(),
+            version,
+            commit_info(None),
+        )
+        .await
+        .unwrap();
+    }
+    put_amt_last_checkpoint_hint(&store, 2, 4, true, one_column_schema(), true).await;
+    let engine = non_plan_engine(store.clone());
+    let hint = LastCheckpointHint::try_read(
+        engine.storage_handler().as_ref(),
+        &table_root.join("_delta_log/").unwrap(),
+        &SnapshotLoadMetricContext::for_test(),
+    )
+    .unwrap()
+    .unwrap();
+    let expected_action = hint.amt_checkpoint_action().unwrap();
+    let commit = carrying_pointer(pointer(4, 2), checkpoint_line(expected_action));
+    add_commit(table_root.as_str(), store.as_ref(), 4, commit)
+        .await
+        .unwrap();
+    // WHEN: the snapshot resolves the checkpoint from the hint and the pointer.
+    let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
+    let action = snapshot.latest_checkpoint_action(&engine).unwrap().unwrap();
+    let pointed_action = snapshot
+        .log_segment()
+        .read_last_checkpoint_action_from_pointer(&engine, &pointer(4, 2))
+        .unwrap();
+    // THEN: both sources produce the same action.
+    assert_eq!(action.as_ref(), expected_action);
+    assert_eq!(action.as_ref(), &pointed_action);
+}
+
+// An incremental update of a snapshot listed from an AMT `_last_checkpoint` hint at version 2
+// (manifest commit 3) lists only after the hint's version. Listing from version 0 would adopt a
+// classic checkpoint from before the table enabled AMT, which drops the hint and leaves a gap up to
+// the hint's commits.
+#[rstest]
+#[tokio::test]
+async fn incremental_update_lists_after_amt_hint_version(
+    #[values(true, false)] pre_amt_checkpoint: bool,
+) {
+    // GIVEN: an AMT hint with an embedded checkpoint action.
+    let store = Arc::new(InMemory::new());
+    let table_root = Url::parse("memory:///").unwrap();
+    for (version, commit) in [
+        (2, commit_info(None)),
+        (3, manifest_commit(3, 2, one_column_schema())),
+    ] {
+        add_commit(table_root.as_str(), store.as_ref(), version, commit)
+            .await
+            .unwrap();
+    }
+    if pre_amt_checkpoint {
+        store
+            .put(
+                &Path::from("_delta_log/00000000000000000001.checkpoint.parquet"),
+                "never read".into(),
+            )
+            .await
+            .unwrap();
+    }
+    put_amt_last_checkpoint_hint(&store, 2, 3, true, one_column_schema(), true).await;
+    let engine = non_plan_engine(store.clone());
+    let base = Snapshot::builder_for(table_root.clone())
+        .build(&engine)
+        .unwrap();
+
+    // WHEN: an incremental update includes commit 4.
+    add_commit(table_root.as_str(), store.as_ref(), 4, commit_info(None))
+        .await
+        .unwrap();
+    let updated = Snapshot::builder_from(base).build(&engine).unwrap();
+
+    // THEN: the update keeps the AMT base and lists commits after it.
+    let log_segment = updated.log_segment();
+    assert_eq!(updated.version(), 4);
+    assert_eq!(log_segment.checkpoint_version, None);
+    assert_eq!(log_segment.amt_base().map(|base| base.version), Some(2));
+    let commits: Vec<_> = log_segment
+        .listed
+        .ascending_commit_files
+        .iter()
+        .map(|commit| commit.version)
+        .collect();
+    assert_eq!(commits, vec![3, 4]);
+}
+
+// An incremental update between two snapshots before the manifest commit (hint at content root 2,
+// manifest commit 5, update 3 -> 4) keeps the hint's embedded action as the latest checkpoint
+// action and as the source of protocol and metadata.
+#[tokio::test]
+async fn incremental_update_before_manifest_commit_keeps_hint_checkpoint_action() {
+    // GIVEN: an AMT hint with an embedded checkpoint action.
+    let store = Arc::new(InMemory::new());
+    let table_root = Url::parse("memory:///").unwrap();
+    for (version, commit) in [
+        (2, commit_info(None)),
+        (3, commit_info(None)),
+        (4, commit_info(None)),
+        (5, manifest_commit(5, 2, one_column_schema())),
+    ] {
+        add_commit(table_root.as_str(), store.as_ref(), version, commit)
+            .await
+            .unwrap();
+    }
+    put_amt_last_checkpoint_hint(&store, 2, 5, true, one_column_schema(), true).await;
+    let engine = non_plan_engine(store);
+    let base = Snapshot::builder_for(table_root)
+        .at_version(3)
+        .build(&engine)
+        .unwrap();
+
+    // WHEN: an incremental update loads version 4 before the manifest commit.
+    let updated = Snapshot::builder_from(base)
+        .at_version(4)
+        .build(&engine)
+        .unwrap();
+
+    // THEN: the hint supplies the checkpoint action and schema.
+    assert_eq!(updated.version(), 4);
+    assert!(updated.schema().field("id").is_some());
+    let action = updated
+        .latest_checkpoint_action(&engine)
+        .unwrap()
+        .expect("checkpoint action present");
+    assert_eq!(action.version(), 2);
+}
+
+// Writes an AMT `_last_checkpoint` hint at `version` naming `manifest_commit_version` as the
+// manifest commit that added its checkpoint action, embedding that action if `embeds_action`.
+async fn put_amt_last_checkpoint_hint(
+    store: &InMemory,
+    version: i64,
+    manifest_commit_version: i64,
+    embeds_action: bool,
+    schema: SchemaRef,
+    amt_enabled: bool,
+) {
+    let mut amt_checkpoint =
+        serde_json::json!({ "manifestCommitVersion": manifest_commit_version });
+    if embeds_action {
+        let mut action = new_checkpoint_action(version, "metadata/root.parquet", &[], schema);
+        if !amt_enabled {
+            action.protocol = protocol_before_amt(action.protocol());
+            assert!(
+                action
+                    .protocol
+                    .has_table_feature(&TableFeature::InCommitTimestamp)
+            );
+            assert!(
+                !action
+                    .protocol
+                    .has_table_feature(&TableFeature::AdaptiveMetadataPreview)
+            );
+        }
+        amt_checkpoint["checkpoint"] = serde_json::to_value(action).unwrap();
+    }
+    let hint = serde_json::json!({
+        "version": version,
+        "size": -1,
+        "checkpointType": "AdaptiveMetadataTree",
+        "amtCheckpoint": amt_checkpoint,
+    });
+    store
+        .put(
+            &Path::from("_delta_log/_last_checkpoint"),
+            hint.to_string().into(),
+        )
+        .await
+        .unwrap();
 }
