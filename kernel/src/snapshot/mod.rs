@@ -394,12 +394,41 @@ impl Snapshot {
         self.log_segment.last_checkpoint_metadata.as_ref()
     }
 
-    /// Returns a snapshot retaining the published hint and the same replay files and caches.
+    /// Returns a snapshot selecting the written V1 checkpoint with its metadata cached.
     #[cfg(feature = "declarative-plans")]
-    pub(crate) fn with_checkpoint_hint(&self, hint: LastCheckpointHint) -> SnapshotRef {
+    pub(crate) fn with_v1_checkpoint(
+        self: &Arc<Self>,
+        root: FileMeta,
+        schema: SchemaRef,
+        hint: LastCheckpointHint,
+    ) -> Result<SnapshotRef> {
+        let size_in_bytes = root.size;
+        let checkpoint = ParsedLogPath::new(root)
+            .ok_or_else(|| KernelError::invalid_checkpoint("Invalid written checkpoint path"))?;
+        if self
+            .log_segment
+            .checkpoint_version
+            .is_some_and(|version| version >= checkpoint.version)
+        {
+            return Ok(self.clone());
+        }
         let mut snapshot = self.copy_state();
-        snapshot.log_segment.last_checkpoint_metadata = Some(hint);
-        Arc::new(snapshot)
+        snapshot.log_segment = self.log_segment.try_new_with_checkpoint(checkpoint)?;
+        snapshot.log_segment.last_checkpoint_metadata = Some(hint.clone());
+        snapshot.crc = SnapshotCrc::try_new(
+            self.crc_at_version().cloned(),
+            self.version(),
+            snapshot.log_segment.checkpoint_version,
+        )?;
+        snapshot.retained_checkpoint_type = Some(SelectedCheckpointType::V1);
+        snapshot.checkpoint_info = OnceLock::from(Some(Arc::new(CheckpointInfo {
+            checkpoint_type: SelectedCheckpointType::V1,
+            leaf_checkpoint_schema: schema,
+            sidecars: Arc::from([]),
+            size_in_bytes,
+            last_checkpoint: Box::new(hint),
+        })));
+        Ok(Arc::new(snapshot))
     }
 
     /// Returns only completed metadata, without waiting for or starting checkpoint discovery.

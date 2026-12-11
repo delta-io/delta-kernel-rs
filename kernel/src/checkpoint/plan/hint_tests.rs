@@ -101,7 +101,7 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
             message,
         );
     } else {
-        let stats = validation?;
+        let (stats, _) = validation?;
         assert_eq!(stats.num_actions, counts[0]);
         assert_eq!(stats.num_of_add_files, counts[1]);
         assert_eq!(stats.size_in_bytes, counts[2]);
@@ -210,6 +210,7 @@ fn checkpoint_schema_respects_length_limit(
     // WHEN: the result becomes a hint at this schema-size boundary.
     let hint = checkpoint_result(result_rows(&writer)?)?
         .validate(writer.snapshot.version(), &writer.checkpoint_path()?)?
+        .0
         .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));

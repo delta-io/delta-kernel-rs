@@ -41,9 +41,9 @@ impl CheckpointWriter {
     /// Uses the table's checkpoint statistics settings and partition schema.
     /// Fails if this version is checkpointed or the target file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
-    /// Successful publication returns a new snapshot retaining the hint and the original replay
-    /// files, configuration and initialized caches. The original snapshot is unchanged. Skipping
-    /// publication for a newer hint returns the original snapshot.
+    /// Successful publication returns a new snapshot using the written checkpoint and its cached
+    /// metadata. The original snapshot is unchanged. Skipping publication for a newer hint returns
+    /// the original snapshot.
     ///
     /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteCompleted`] for
     /// every outcome, with stage timings, validated output and hint outcome, including partial
@@ -70,8 +70,14 @@ impl CheckpointWriter {
             }
             let (plan, checkpoint_schema) = self.checkpoint_plan(engine, report)?;
             let result = Self::execute_checkpoint_plan(executor.as_ref(), plan, report)?;
-            let statistics = self.validate_checkpoint_result(result, report)?;
-            self.write_checkpoint_hint(executor.as_ref(), statistics, checkpoint_schema, report)
+            let (statistics, root) = self.validate_checkpoint_result(result, report)?;
+            self.write_checkpoint_hint(
+                executor.as_ref(),
+                statistics,
+                root,
+                checkpoint_schema,
+                report,
+            )
         })
     }
 
@@ -178,7 +184,7 @@ impl CheckpointWriter {
         &self,
         result: CheckpointResult,
         report: &mut DeclarativeCheckpointWriteReport,
-    ) -> Result<CheckpointStatistics> {
+    ) -> Result<(CheckpointStatistics, FileMeta)> {
         report.outcome = DeclarativeCheckpointWriteOutcome::ValidationError;
         result.validate(self.snapshot.version(), &self.checkpoint_path()?)
     }
@@ -188,6 +194,7 @@ impl CheckpointWriter {
         &self,
         executor: &dyn PlanExecutor,
         statistics: CheckpointStatistics,
+        root: FileMeta,
         checkpoint_schema: SchemaRef,
         report: &mut DeclarativeCheckpointWriteReport,
     ) -> Result<SnapshotRef> {
@@ -204,8 +211,11 @@ impl CheckpointWriter {
             {
                 return Ok(None);
             }
-            let hint =
-                statistics.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
+            let hint = statistics
+                .into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema.clone())?;
+            let snapshot =
+                self.snapshot
+                    .with_v1_checkpoint(root, checkpoint_schema, hint.clone())?;
             let bytes = serde_json::to_vec(&hint).map_err(KernelError::from)?;
             metrics.serialized_size_bytes = bytes.len() as u64;
             executor
@@ -215,7 +225,7 @@ impl CheckpointWriter {
                     /* overwrite */ true,
                 )))
                 .and_then(|result| result.into_unit())?;
-            Ok(Some(self.snapshot.with_checkpoint_hint(hint)))
+            Ok(Some(snapshot))
         })();
         metrics.duration_ns = elapsed_ns(stage);
         let hint = match &published {
@@ -325,7 +335,11 @@ struct CheckpointResult {
 }
 
 impl CheckpointResult {
-    fn validate(self, version: Version, expected_root: &Url) -> Result<CheckpointStatistics> {
+    fn validate(
+        self,
+        version: Version,
+        expected_root: &Url,
+    ) -> Result<(CheckpointStatistics, FileMeta)> {
         if self.num_protocols != 1
             || self.num_metadata != 1
             || self.protocol.is_none()
@@ -405,7 +419,7 @@ impl CheckpointResult {
             )
             .into());
         }
-        Ok(statistics)
+        Ok((statistics, root))
     }
 }
 
