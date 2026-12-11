@@ -456,6 +456,8 @@ pub(crate) mod adaptive_metadata_fixtures {
     use crate::transaction::UpdateTableOperation;
     use crate::{create_row, version_as_i64};
 
+    const DEFAULT_ICT: i64 = 1;
+
     /// The protocol and metadata of a minimal adaptiveMetadata table.
     pub(crate) fn adaptive_metadata_protocol_and_metadata() -> (Protocol, Metadata) {
         adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &[])
@@ -616,9 +618,23 @@ pub(crate) mod adaptive_metadata_fixtures {
         version: Version,
         checkpoint: CheckpointAction,
     ) -> KernelResult<()> {
-        // A `setup_table` table starts without adaptiveMetadata, and enabling it changes the
-        // protocol, which must be written as a top-level action.
-        let pm_actions = vec![
+        let actions = pm_rows(engine, &checkpoint)?;
+        write_manifest_commit_with(
+            engine,
+            table_root,
+            version,
+            actions,
+            checkpoint,
+            DEFAULT_ICT,
+        )
+    }
+
+    /// Creates top-level protocol and metadata rows from a checkpoint.
+    pub(crate) fn pm_rows(
+        engine: &SyncEngine,
+        checkpoint: &CheckpointAction,
+    ) -> KernelResult<Vec<Box<dyn EngineData>>> {
+        Ok(vec![
             create_row(
                 engine,
                 LOG_PROTOCOL_SCHEMA.clone(),
@@ -629,8 +645,7 @@ pub(crate) mod adaptive_metadata_fixtures {
                 LOG_METADATA_SCHEMA.clone(),
                 checkpoint.metadata().clone(),
             )?,
-        ];
-        write_manifest_commit_with(engine, table_root, version, pm_actions, checkpoint)
+        ])
     }
 
     /// [`write_manifest_commit`] without top-level protocol and metaData, as written by a commit
@@ -641,7 +656,7 @@ pub(crate) mod adaptive_metadata_fixtures {
         version: Version,
         checkpoint: CheckpointAction,
     ) -> KernelResult<()> {
-        write_manifest_commit_with(engine, table_root, version, vec![], checkpoint)
+        write_manifest_commit_with(engine, table_root, version, vec![], checkpoint, DEFAULT_ICT)
     }
 
     /// Writes a log commit at `version`: a `commitInfo` carrying forward the `lastManifestCommit`
@@ -654,8 +669,32 @@ pub(crate) mod adaptive_metadata_fixtures {
         manifest_version: Version,
         data: Box<dyn EngineData>,
     ) -> KernelResult<()> {
-        let manifest_version = version_as_i64(manifest_version)?;
-        let commit_info = last_manifest_commit_info(manifest_version, manifest_version);
+        write_commit_after_manifest_commit_with_timestamp(
+            engine,
+            table_root,
+            version,
+            manifest_version,
+            manifest_version,
+            data,
+            DEFAULT_ICT,
+        )
+    }
+
+    /// Writes a commit that carries forward a manifest pointer with the given timestamp.
+    pub(crate) fn write_commit_after_manifest_commit_with_timestamp(
+        engine: &SyncEngine,
+        table_root: &Url,
+        version: Version,
+        manifest_version: Version,
+        content_root_version: Version,
+        data: Box<dyn EngineData>,
+        timestamp: i64,
+    ) -> KernelResult<()> {
+        let commit_info = last_manifest_commit_info_with_timestamp(
+            version_as_i64(manifest_version)?,
+            version_as_i64(content_root_version)?,
+            timestamp,
+        );
         let commit_info = parse_json_batch(vec![commit_info.to_string()].into());
         write_commit_batches(engine, table_root, version, vec![commit_info, data])
     }
@@ -666,8 +705,16 @@ pub(crate) mod adaptive_metadata_fixtures {
         version: i64,
         content_root_version: i64,
     ) -> serde_json::Value {
+        last_manifest_commit_info_with_timestamp(version, content_root_version, DEFAULT_ICT)
+    }
+
+    fn last_manifest_commit_info_with_timestamp(
+        version: i64,
+        content_root_version: i64,
+        timestamp: i64,
+    ) -> serde_json::Value {
         let commit_info = CommitInfo {
-            in_commit_timestamp: Some(1),
+            in_commit_timestamp: Some(timestamp),
             data_change: Some(false),
             last_manifest_commit: Some(LastManifestCommit {
                 version,
@@ -678,15 +725,20 @@ pub(crate) mod adaptive_metadata_fixtures {
         serde_json::json!({ "commitInfo": commit_info })
     }
 
-    fn write_manifest_commit_with(
+    /// Writes a manifest commit with the given actions and timestamp.
+    pub(crate) fn write_manifest_commit_with(
         engine: &SyncEngine,
         table_root: &Url,
         version: Version,
         top_level_actions: Vec<Box<dyn EngineData>>,
         checkpoint: CheckpointAction,
+        timestamp: i64,
     ) -> KernelResult<()> {
-        let commit_info =
-            last_manifest_commit_info(version_as_i64(version)?, checkpoint.content_root_version());
+        let commit_info = last_manifest_commit_info_with_timestamp(
+            version_as_i64(version)?,
+            checkpoint.content_root_version(),
+            timestamp,
+        );
         let batches = iter::once(parse_json_batch(vec![commit_info.to_string()].into()))
             .chain(top_level_actions)
             .chain(iter::once(checkpoint.into_engine_data(engine)?))
