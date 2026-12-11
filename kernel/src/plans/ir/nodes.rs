@@ -12,8 +12,10 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
+use crate::schema::compare::fields_equal_ignoring_metadata;
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
+    schema_ref,
 };
 use crate::table_properties::ParquetCompressionCodec;
 pub use crate::table_properties::ParquetDataPageFormat;
@@ -29,7 +31,7 @@ use crate::{FileMeta, KernelError, KernelResult};
 ///
 /// An operator that reshapes its rows (a source, projection, aggregation, inner join, or file
 /// scan) carries a `schema` field holding its output schema. File writes emit
-/// [`FILE_META_SCHEMA`] followed by any configured statistics; see [`WriteParquet`].
+/// [`FILE_META_SCHEMA`] followed by any configured statistics; see [`StatsAgg`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -70,13 +72,16 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 
 /// Writes all rows from one or more input relations to a single newline-delimited JSON file at
 /// `file_path`.
-/// Outputs exactly one row matching [`FILE_META_SCHEMA`] after the write succeeds.
+/// Outputs exactly one row after the write succeeds: [`FILE_META_SCHEMA`] followed by the named
+/// `stats_agg` results in list order (see [`StatsAgg`]).
+/// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json) validates input schemas and resolves
+/// the write and output schemas.
 ///
 /// # Implementation Contract
 ///
-/// - The declared `schema` supplies the JSON field names and types. Every input batch must match
-///   it, including field order, nullability, and metadata. A schema mismatch is an error and must
-///   leave the destination untouched.
+/// - `write_schema` supplies the JSON field names and types. Every input batch must match it,
+///   including field order, nullability, and metadata. A schema mismatch is an error and must leave
+///   the destination untouched.
 /// - When `overwrite` is false, the destination must be created atomically without replacing an
 ///   existing or otherwise return a FileAlreadyExists error. When true, existing files may be
 ///   replaced.
@@ -88,6 +93,9 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///   checkpoints, should never be empty). It is recommended that implementors reject such inputs
 ///   with an error, however kernel does not rely on such behavior and will perform its own
 ///   pre-write validations to ensure this does not happen.
+/// - Statistics must be computed before the destination is created or replaced, so that a
+///   statistics error leaves the destination untouched. Otherwise a failed write could leave an
+///   atomically created file, such as a commit, in place.
 /// - Behavior can be undefined if a single plan contains multiple writes to the same destination,
 ///   because execution order is unspecified and executors may optimize away common table
 ///   expressions.
@@ -107,13 +115,19 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///
 /// # Errors
 ///
-/// - [`KernelError::Schema`] if the declared schema is unsupported or an input batch does not match
+/// - [`KernelError::Schema`] if the write schema is unsupported or an input batch does not match
 ///   it.
 /// - [`KernelError::FileAlreadyExists`] if the destination exists and `overwrite` is false.
 #[derive(Debug, Clone)]
 pub struct WriteJson {
-    /// Declared schema for the output rows.
-    pub schema: SchemaRef,
+    /// [`FILE_META_SCHEMA`] followed by the `stats_agg` output fields, resolved by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub output_schema: SchemaRef,
+    /// Named aggregate statistics over all input rows, in output-column order.
+    pub stats_agg: Vec<StatsAgg>,
+    /// Schema of the written rows: the common schema of the inputs, resolved by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub write_schema: SchemaRef,
     /// Fully qualified URL of the destination file.
     pub file_path: Url,
     /// Whether an existing destination may be replaced.
@@ -124,18 +138,58 @@ pub struct WriteJson {
     pub ordered: bool,
 }
 
+impl WriteJson {
+    /// Configures a single-file write with no statistics, overwrite, or input ordering. The write
+    /// and output schemas are resolved from the inputs by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub fn new(file_path: Url) -> Self {
+        Self {
+            output_schema: FILE_META_SCHEMA.clone(),
+            stats_agg: Vec::new(),
+            write_schema: schema_ref! {},
+            file_path,
+            overwrite: false,
+            ordered: false,
+        }
+    }
+
+    /// Sets the aggregate statistics returned after the file metadata.
+    pub fn with_stats_agg(mut self, stats_agg: impl CollectInto<Vec<StatsAgg>>) -> Self {
+        self.stats_agg = stats_agg.collect_into();
+        self
+    }
+
+    /// Sets whether an existing destination may be replaced.
+    pub fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.overwrite = overwrite;
+        self
+    }
+
+    /// Sets whether inputs must be written in their declared order.
+    pub fn with_ordered(mut self, ordered: bool) -> Self {
+        self.ordered = ordered;
+        self
+    }
+
+    /// Builds an ungrouped aggregate from the statistics and resolved output schema. Errors if the
+    /// output schema does not match the statistics, for example when `stats_agg` was set without
+    /// resolving the node through [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
+        stats_aggregate(&self.stats_agg, &self.write_schema, &self.output_schema)
+    }
+}
+
 /// Writes all input rows to one Parquet file and returns file metadata and aggregate statistics.
 ///
 /// `write_schema` covers every input column and supplies file metadata, including Parquet field
 /// IDs. Field order, names, types (including nested fields), and nullability must match. The
 /// engine must use explicit codec and data-page choices. It chooses unspecified options and
 /// row-group sizes.
-/// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order.
-/// Statistics cover all input rows using the usual [`Agg`] null semantics. Inputs must bind
-/// identical statistics schemas, including metadata.
+/// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order
+/// (see [`StatsAgg`]). Inputs must bind identical statistics schemas, including metadata.
 ///
-/// The atomic-create, overwrite, input ordering, nonempty input, and duplicate-destination
-/// contracts of [`WriteJson`] also apply.
+/// The atomic-create, overwrite, input ordering, nonempty input, statistics, and
+/// duplicate-destination contracts of [`WriteJson`] also apply.
 /// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet) validates input schemas and
 /// resolves the output schema. Executors must reject invalid `FILE` values before creating or
 /// replacing the destination.
@@ -211,22 +265,19 @@ impl WriteParquet {
         self
     }
 
-    /// Builds an ungrouped aggregate from the statistics and resolved output schema.
+    /// Builds an ungrouped aggregate from the statistics and resolved output schema. Errors if the
+    /// output schema does not match the statistics, for example when `stats_agg` was set without
+    /// resolving the node through
+    /// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet).
     pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        let (names, aggs): (Vec<_>, Vec<_>) = self
-            .stats_agg
-            .iter()
-            .map(|stats| (stats.name.as_str(), stats.agg.clone()))
-            .unzip();
-        Ok(Aggregate {
-            group_by: vec![],
-            aggs,
-            schema: self.output_schema.project(&names)?,
-        })
+        stats_aggregate(&self.stats_agg, &self.write_schema, &self.output_schema)
     }
 }
 
-/// A named aggregate statistic produced by [`WriteParquet`].
+/// A named aggregate statistic produced by [`WriteJson`] or [`WriteParquet`].
+///
+/// A write returns its statistics after the file metadata, one column per statistic in list order.
+/// Each statistic covers all rows of every write input, using the usual [`Agg`] null semantics.
 #[derive(Debug, Clone)]
 pub struct StatsAgg {
     /// Output column name.
@@ -1631,8 +1682,9 @@ impl InnerJoin {
 }
 
 /// The unordered bag union of one or more input relations. All rows of all inputs appear in the
-/// output, in arbitrary order. All input schemas must agree, and the output schema
-/// is the common schema of the inputs.
+/// output, in arbitrary order. All inputs have identical schemas, including field metadata and the
+/// order of fields at every nesting level, so executors may combine them by position. The output
+/// schema is the common schema of the inputs.
 ///
 /// # Example
 ///
@@ -1665,6 +1717,46 @@ impl InnerJoin {
 /// ```
 #[derive(Debug, Clone)]
 pub struct UnionAll;
+
+/// Builds the ungrouped aggregate computing a write's `stats_agg` from its resolved
+/// `output_schema`. Errors unless `output_schema` is [`FILE_META_SCHEMA`] followed by each
+/// statistic's output field over `write_schema`, in `stats_agg` order and ignoring field metadata,
+/// so executors can reject an inconsistent node before writing.
+fn stats_aggregate(
+    stats_agg: &[StatsAgg],
+    write_schema: &StructType,
+    output_schema: &SchemaRef,
+) -> KernelResult<Aggregate> {
+    let file_fields = FILE_META_SCHEMA.num_fields();
+    let resolves = |(field, stats): (&StructField, &StatsAgg)| {
+        stats
+            .agg
+            .output_field(write_schema, Some(stats.name.clone()))
+            .is_ok_and(|expected| fields_equal_ignoring_metadata(field, &expected))
+    };
+    let consistent = output_schema.num_fields() == file_fields + stats_agg.len()
+        && output_schema
+            .fields()
+            .take(file_fields)
+            .eq(FILE_META_SCHEMA.fields())
+        && output_schema
+            .fields()
+            .skip(file_fields)
+            .zip(stats_agg)
+            .all(resolves);
+    if !consistent {
+        return Err(KernelError::schema(
+            "Write output schema must be file metadata followed by its statistics",
+        ));
+    }
+    Ok(Aggregate {
+        group_by: vec![],
+        aggs: stats_agg.iter().map(|stats| stats.agg.clone()).collect(),
+        schema: Arc::new(StructType::try_new(
+            output_schema.fields().skip(file_fields).cloned(),
+        )?),
+    })
+}
 
 #[cfg(test)]
 mod tests {
