@@ -3285,7 +3285,7 @@ mod tests {
             leaf_entry("a.parquet", 1, 10, None, None, None),
         ];
         let dv = removed.then(|| MumblingBitmap::deserialize(mumbling_bitmap(&[0])).unwrap());
-        let mut ctx = LeafReadContext::new(&engine, &valid_parent(), dv, &read_ctx()).unwrap();
+        let mut ctx = leaf_read_context(&engine, &valid_parent(), dv).unwrap();
         let out = filtered_to_batch(
             ctx.convert_leaf_entries_to_add_actions(entry_batch(&engine, &entries).as_ref())
                 .unwrap(),
