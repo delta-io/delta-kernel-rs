@@ -22,7 +22,8 @@ use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::schema::{SchemaRef, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::{
-    DeltaError, Engine, FileMeta, FileMetaRaw, KernelError, KernelResult, Result, Version,
+    DeltaError, Engine, FileMeta, FileMetaRaw, KernelError, KernelResult, Result, SnapshotRef,
+    Version,
 };
 
 // Maximum allowed checkpoint schema size in UTF-16 code units.
@@ -40,7 +41,9 @@ impl CheckpointWriter {
     /// Uses the table's checkpoint statistics settings and partition schema.
     /// Fails if this version is checkpointed or the target file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
-    /// Successful publication updates the snapshot's cached hint without changing its replay files.
+    /// Successful publication returns a new snapshot retaining the hint and the original replay
+    /// files, configuration and initialized caches. The original snapshot is unchanged. Skipping
+    /// publication for a newer hint returns the original snapshot.
     ///
     /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteCompleted`] for
     /// every outcome, with stage timings, validated output and hint outcome, including partial
@@ -51,7 +54,7 @@ impl CheckpointWriter {
         fields(enable_call_frame, metric_context, version = self.snapshot.version()),
         err
     )]
-    pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
+    pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<SnapshotRef> {
         self.with_declarative_checkpoint_write_report(|report| {
             let executor = engine.require_plan_executor()?;
             if !self.schema_context.is_v2
@@ -91,8 +94,8 @@ impl CheckpointWriter {
 
     fn with_declarative_checkpoint_write_report(
         &self,
-        write: impl FnOnce(&mut DeclarativeCheckpointWriteReport) -> Result<()>,
-    ) -> Result<()> {
+        write: impl FnOnce(&mut DeclarativeCheckpointWriteReport) -> Result<SnapshotRef>,
+    ) -> Result<SnapshotRef> {
         let start = Instant::now();
         let metric_context = MetricContext {
             table_id: Some(self.snapshot.table_configuration().metadata().id().into()),
@@ -187,7 +190,7 @@ impl CheckpointWriter {
         statistics: CheckpointStatistics,
         checkpoint_schema: SchemaRef,
         report: &mut DeclarativeCheckpointWriteReport,
-    ) -> Result<()> {
+    ) -> Result<SnapshotRef> {
         let output = CheckpointWriteMetrics {
             num_actions: statistics.num_actions as u64,
             num_add_files: statistics.num_of_add_files as u64,
@@ -202,7 +205,7 @@ impl CheckpointWriter {
                 .map(|hint| hint.version)
                 && hint_version > self.snapshot.version()
             {
-                return Ok(true);
+                return Ok(None);
             }
             let hint =
                 statistics.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
@@ -215,17 +218,16 @@ impl CheckpointWriter {
                     /* overwrite */ true,
                 )))
                 .and_then(|result| result.into_unit())?;
-            self.snapshot.cache_published_checkpoint_hint(hint);
-            Ok(false)
+            Ok(Some(self.snapshot.with_checkpoint_hint(hint)))
         })();
         metrics.duration_ns = elapsed_ns(stage);
         let hint = match &published {
-            Ok(true) => DeclarativeCheckpointHintWriteOutcome::SkippedNewer(metrics),
-            Ok(false) => DeclarativeCheckpointHintWriteOutcome::Written(metrics),
+            Ok(None) => DeclarativeCheckpointHintWriteOutcome::SkippedNewer(metrics),
+            Ok(Some(_)) => DeclarativeCheckpointHintWriteOutcome::Written(metrics),
             Err(_) => DeclarativeCheckpointHintWriteOutcome::Failed(metrics),
         };
         report.outcome = DeclarativeCheckpointWriteOutcome::CheckpointWritten { output, hint };
-        published.map(|_| ())
+        published.map(|snapshot| snapshot.unwrap_or_else(|| self.snapshot.clone()))
     }
 
     fn checkpoint_actions(

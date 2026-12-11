@@ -104,6 +104,10 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .await?;
         snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
     }
+    if state == "mixed" {
+        snapshot = snapshot.write_checksum(&engine)?.1;
+        assert!(snapshot.crc_at_version().is_some());
+    }
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
     let log = snapshot.log_segment().log_root.clone();
     let hint_path = log.join("_last_checkpoint")?;
@@ -128,7 +132,49 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     let original_segment = snapshot.log_segment().clone();
     let original_hint = snapshot.to_snapshot_hint()?;
     // WHEN: the explicit plan API writes the checkpoint and its hint together.
-    writer.write_declarative_checkpoint(&engine)?;
+    let published = writer.write_declarative_checkpoint(&engine)?;
+    // THEN: the returned snapshot preserves state and caches while the original stays unchanged.
+    assert_eq!(
+        snapshot.last_checkpoint_hint(),
+        original_segment.last_checkpoint_metadata.as_ref()
+    );
+    assert!(!Arc::ptr_eq(&snapshot, &published));
+    assert_eq!(published.version(), snapshot.version());
+    assert_eq!(
+        published.table_configuration(),
+        snapshot.table_configuration()
+    );
+    assert_eq!(
+        published.is_built_as_latest(),
+        snapshot.is_built_as_latest()
+    );
+    assert_eq!(
+        published.skipped_new_checkpoints(),
+        snapshot.skipped_new_checkpoints()
+    );
+    assert_eq!(
+        published.known_checkpoint_type(),
+        snapshot.known_checkpoint_type()
+    );
+    if let Some(crc) = snapshot.base_crc() {
+        assert!(Arc::ptr_eq(crc, published.base_crc().unwrap()));
+    } else {
+        assert!(published.base_crc().is_none());
+    }
+    assert_eq!(
+        published.cached_checkpoint_info(),
+        snapshot.cached_checkpoint_info()
+    );
+    if state == "predecessor" {
+        let cached = snapshot.cached_checkpoint_info().unwrap().as_ref().unwrap();
+        let counted =
+            CountingEngine::new_no_io(Arc::new(SyncEngine::new_with_store(table.store().clone())));
+        assert!(Arc::ptr_eq(
+            cached,
+            &published.checkpoint_info(&counted)?.unwrap()
+        ));
+        counted.assert_no_io();
+    }
     let descriptor = storage.head(&writer.checkpoint_path()?)?;
     let stored = descriptor.clone();
 
@@ -193,15 +239,22 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         (!oversized_schema).then_some(disk_schema)
     );
     assert!(hint.applies_to(&[ParsedLogPath::new(stored.clone()).unwrap()]));
-    assert_eq!(snapshot.last_checkpoint_hint(), Some(&hint));
-    let copied = Snapshot::builder_from(snapshot.clone())
+    assert_eq!(published.last_checkpoint_hint(), Some(&hint));
+    let mut published_segment = original_segment.clone();
+    published_segment.last_checkpoint_metadata = Some(hint.clone());
+    assert_eq!(published.log_segment(), &published_segment);
+    let copied = Snapshot::builder_from(published.clone())
         .skip_new_checkpoints()
         .build(&engine)?;
-    assert!(!Arc::ptr_eq(&snapshot, &copied));
+    assert!(!Arc::ptr_eq(&published, &copied));
     assert_eq!(copied.last_checkpoint_hint(), Some(&hint));
     assert_eq!(snapshot.log_segment(), &original_segment);
     assert_eq!(
         snapshot.to_snapshot_hint()?.last_checkpoint_hint(),
+        original_hint.last_checkpoint_hint(),
+    );
+    assert_eq!(
+        published.to_snapshot_hint()?.last_checkpoint_hint(),
         original_hint.last_checkpoint_hint(),
     );
     let checkpoint_bytes = file_bytes(&engine, &stored.location)?;
@@ -341,10 +394,12 @@ async fn incremental_snapshot_reuses_published_hint_and_can_publish_its_own()
 -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a snapshot that has published its checkpoint after construction.
     let (table, snapshot, engine) = checkpoint_table("mixed", None)?;
-    snapshot
+    let original = snapshot.clone();
+    let snapshot = snapshot
         .clone()
         .create_checkpoint_writer(&engine)?
         .write_declarative_checkpoint(&engine)?;
+    assert!(original.last_checkpoint_hint().is_none());
     let published = snapshot.last_checkpoint_hint().unwrap().clone();
     ::test_utils::add_commit(
         table.table_root(),
@@ -368,16 +423,19 @@ async fn incremental_snapshot_reuses_published_hint_and_can_publish_its_own()
     // THEN: the incremental snapshot reuses the published hint.
     assert_eq!(updated.log_segment().checkpoint_hint(), Some(&published));
 
-    // WHEN: the incremental snapshot publishes its own checkpoint.
-    updated
+    // WHEN: the snapshot that skipped new checkpoints publishes its own checkpoint.
+    let next = ignored
         .clone()
         .create_checkpoint_writer(&engine)?
         .write_declarative_checkpoint(&engine)?;
-    // THEN: it retains its publication without replacing the original snapshot's cached hint.
+    // THEN: only the returned snapshot retains the new hint, with its build policy preserved.
     assert_eq!(
-        updated.last_checkpoint_hint().unwrap().version,
-        updated.version()
+        next.last_checkpoint_hint().unwrap().version,
+        ignored.version()
     );
+    assert!(next.skipped_new_checkpoints());
+    assert_eq!(next.is_built_as_latest(), ignored.is_built_as_latest());
+    assert_eq!(ignored.last_checkpoint_hint(), Some(&published));
     assert_eq!(snapshot.last_checkpoint_hint(), Some(&published));
     Ok(())
 }

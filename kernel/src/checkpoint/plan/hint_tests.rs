@@ -486,7 +486,10 @@ async fn checkpoint_reports_real_write_and_retry(
         let result = writer.write_declarative_checkpoint(&engine);
         // THEN: failures retain their original error, rather than an error inferred from metrics.
         match outcome {
-            "success" => result?,
+            "success" => {
+                let returned = result?;
+                assert_eq!(Arc::ptr_eq(&snapshot, &returned), scenario == "newer_hint");
+            }
             "file_already_exists" => {
                 assert!(matches!(result.unwrap_err(), Error::Kernel(error)
                     if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
