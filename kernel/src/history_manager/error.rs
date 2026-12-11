@@ -98,7 +98,7 @@ pub enum LogHistoryError {
         context: &'static str,
         /// The underlying error, if any.
         #[source]
-        source: Option<Box<crate::KernelError>>,
+        source: Option<Box<crate::Error>>,
     },
 }
 
@@ -110,15 +110,15 @@ impl LogHistoryError {
             Self::Internal {
                 source: Some(source),
                 ..
-            } if matches!(source.as_ref(), crate::KernelError::Cancelled)
+            } if matches!(source.as_ref(), crate::Error::Kernel(crate::KernelError::Cancelled))
         )
     }
 
     /// Creates an internal error with context and an underlying cause.
-    pub(crate) fn internal(context: &'static str, source: crate::KernelError) -> Self {
+    pub(crate) fn internal(context: &'static str, source: impl Into<crate::Error>) -> Self {
         Self::Internal {
             context,
-            source: Some(Box::new(source)),
+            source: Some(Box::new(source.into())),
         }
     }
 
@@ -169,7 +169,7 @@ mod tests {
     ) {
         let error = LogHistoryError::Internal {
             context: "reading a boundary timestamp",
-            source: source.map(Box::new),
+            source: source.map(|source| Box::new(source.into())),
         };
         assert_eq!(error.is_cancelled(), cancelled);
         let error = KernelError::from(error);
