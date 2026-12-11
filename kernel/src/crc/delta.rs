@@ -16,6 +16,8 @@ use crate::Version;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{DomainMetadata, Metadata, Protocol, SetTransaction};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_features::TableFeature;
 
 /// CRC-relevant changes aggregated over commits `(X, Y]`.
 #[derive(Debug, Clone, Default)]
@@ -42,7 +44,8 @@ pub(crate) struct CrcDelta {
     /// `false` when file-stat changes cannot be tracked safely or their policy excludes
     /// incremental construction. Replay rejects unknown operations only when their commit
     /// contains file actions; transactions exclude custom operations even without file
-    /// actions.
+    /// actions. A manifest commit after the base also makes file stats `Indeterminate`; that
+    /// depends on the base, so the consumers decide it (see `is_incremental_safe_over`).
     pub(crate) is_incremental_safe: bool,
     /// Unsupported operation, when known, if `is_incremental_safe` is false.
     pub(crate) unsupported_operation: Option<String>,
@@ -55,11 +58,12 @@ impl CrcDelta {
     ///
     /// Because the delta covers the whole table, the resulting domain-metadata and
     /// set-transaction states are [`Complete`](DomainMetadataState::Complete) (authoritative).
-    /// If the file-stats portion is not incremental-safe, file stats are
-    /// [`Indeterminate`](FileStatsState::Indeterminate).
+    /// If the file-stats portion is not incremental-safe, or the delta includes an adaptiveMetadata
+    /// manifest commit, file stats are [`Indeterminate`](FileStatsState::Indeterminate).
     ///
     /// Returns `None` if protocol or metadata are missing (both are required for a valid CRC).
     pub(crate) fn into_complete_crc(self, version: Version) -> Option<Crc> {
+        let is_incremental_safe = self.is_incremental_safe_over(None, self.protocol.as_ref()?);
         let protocol = self.protocol?;
         let metadata = self.metadata?;
         // Drop tombstones (a from-scratch state has no prior domains to remove).
@@ -70,7 +74,7 @@ impl CrcDelta {
                 .collect(),
         );
         let set_transaction_state = SetTransactionState::Complete(self.set_transactions);
-        let file_stats_state = if self.is_incremental_safe {
+        let file_stats_state = if is_incremental_safe {
             FileStatsState::Complete(FileStats {
                 num_files: self.file_stats.net_files(),
                 table_size_bytes: self.file_stats.net_bytes(),
@@ -104,6 +108,33 @@ impl CrcDelta {
             ..Default::default()
         })
     }
+
+    /// Whether this delta's file stats can be counted on top of a base at `base_version`, or on
+    /// their own when `base_version` is `None`. `end_protocol` is the table protocol at the end
+    /// of the delta.
+    ///
+    /// On an adaptiveMetadata table, a manifest commit after the base may keep its file changes
+    /// only in its manifest tree, so the delta's add and remove actions do not count them. This
+    /// holds also when the commit's content root is older than its own version. With no base,
+    /// any manifest commit counts. Without adaptiveMetadata, the pointer is ignored.
+    fn is_incremental_safe_over(
+        &self,
+        base_version: Option<Version>,
+        end_protocol: &Protocol,
+    ) -> bool {
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if end_protocol.has_table_feature(&TableFeature::AdaptiveMetadataPreview)
+            && self.last_manifest_commit.as_ref().is_some_and(|pointer| {
+                base_version
+                    .is_none_or(|version| pointer.may_have_tree_only_file_actions_after(version))
+            })
+        {
+            return false;
+        }
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        let _ = (base_version, end_protocol);
+        self.is_incremental_safe
+    }
 }
 
 /// Commit delta application for [`Crc`]. See the [module-level docs](self) for details.
@@ -116,7 +147,8 @@ impl Crc {
     /// - Domain metadata: tombstones (`is_removed()`) drop the key from the base map; all others
     ///   upsert by domain. Set transactions: upsert by app_id. The `Complete`/`Partial` variant is
     ///   preserved in both cases.
-    /// - File stats: governed by the [`FileStatsState`] state machine.
+    /// - File stats: governed by the [`FileStatsState`] state machine. On an adaptiveMetadata
+    ///   table, a manifest commit after `self.version` makes them `Indeterminate`.
     pub(crate) fn apply(mut self, delta: CrcDelta, new_version: Version) -> Self {
         debug_assert!(
             new_version > self.version,
@@ -124,6 +156,8 @@ impl Crc {
             self.version,
             new_version
         );
+        let end_protocol = delta.protocol.as_ref().unwrap_or(&self.protocol);
+        let is_incremental_safe = delta.is_incremental_safe_over(Some(self.version), end_protocol);
         // Protocol and metadata: replace if present.
         if let Some(p) = delta.protocol {
             self.protocol = p;
@@ -159,7 +193,7 @@ impl Crc {
         self.file_stats_state = transition_file_stats(
             &self.file_stats_state,
             &delta.file_stats,
-            delta.is_incremental_safe,
+            is_incremental_safe,
             delta.unsupported_operation,
         );
 
@@ -535,21 +569,78 @@ mod tests {
         #[values(None, Some((2, 1)))] base: Option<(i64, i64)>,
         #[values(None, Some((5, 5)))] delta: Option<(i64, i64)>,
     ) {
-        let to_lmc = |pair: Option<(i64, i64)>| {
-            pair.map(|(version, content_root)| {
-                LastManifestCommit::new(version, content_root).unwrap()
-            })
-        };
         let delta = CrcDelta {
-            last_manifest_commit: to_lmc(delta),
+            last_manifest_commit: manifest_pointer(delta),
             ..add_files_delta(0, 0)
         };
         let crc = Crc {
-            last_manifest_commit_opt: to_lmc(base),
+            last_manifest_commit_opt: manifest_pointer(base),
             ..base_crc()
         }
         .apply(delta.clone(), 1);
         assert_eq!(crc.last_manifest_commit_opt, delta.last_manifest_commit);
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn amt_protocol() -> Protocol {
+        Protocol::try_new_modern(
+            ["v2Checkpoint", "adaptiveMetadata-preview"],
+            ["v2Checkpoint", "adaptiveMetadata-preview"],
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn manifest_pointer(pointer: Option<(i64, i64)>) -> Option<LastManifestCommit> {
+        pointer
+            .map(|(version, content_root)| LastManifestCommit::new(version, content_root).unwrap())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn assert_num_files(crc: &Crc, expected_num_files: Option<i64>) {
+        match expected_num_files {
+            Some(num_files) => assert_eq!(crc.file_stats().map(|s| s.num_files()), Some(num_files)),
+            None => assert_eq!(
+                crc.file_stats_state,
+                FileStatsState::Indeterminate {
+                    unsupported_operation: None
+                }
+            ),
+        }
+    }
+
+    // The base CRC is at version 2 with 10 files and the delta adds 3. `None` expects
+    // Indeterminate file stats.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest]
+    #[case::manifest_commit_after_base(amt_protocol(), None, Some((3, 3)), None)]
+    #[case::lagging_content_root_after_base(amt_protocol(), None, Some((3, 1)), None)]
+    #[case::manifest_commit_at_base(amt_protocol(), None, Some((2, 2)), Some(13))]
+    #[case::no_manifest_commit(amt_protocol(), None, None, Some(13))]
+    #[case::without_adaptive_metadata(test_protocol(), None, Some((3, 3)), Some(13))]
+    #[case::adaptive_metadata_enabled_by_delta(
+        test_protocol(),
+        Some(amt_protocol()),
+        Some((3, 3)),
+        None
+    )]
+    fn test_apply_file_stats_after_manifest_commit(
+        #[case] base_protocol: Protocol,
+        #[case] delta_protocol: Option<Protocol>,
+        #[case] pointer: Option<(i64, i64)>,
+        #[case] expected_num_files: Option<i64>,
+    ) {
+        let base = Crc {
+            version: 2,
+            protocol: base_protocol,
+            ..base_crc()
+        };
+        let delta = CrcDelta {
+            protocol: delta_protocol,
+            last_manifest_commit: manifest_pointer(pointer),
+            ..add_files_delta(3, 300)
+        };
+        assert_num_files(&base.apply(delta, 4), expected_num_files);
     }
 
     // ===== CrcDelta::into_complete_crc tests =====
@@ -649,6 +740,26 @@ mod tests {
         };
         let crc = delta.into_complete_crc(0).unwrap();
         assert_eq!(crc.last_manifest_commit_opt, last_manifest_commit);
+    }
+
+    // With no base, any manifest commit counts. `None` expects Indeterminate file stats.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest]
+    #[case::manifest_commit(amt_protocol(), Some((0, 0)), None)]
+    #[case::no_manifest_commit(amt_protocol(), None, Some(5))]
+    #[case::without_adaptive_metadata(test_protocol(), Some((0, 0)), Some(5))]
+    fn test_into_complete_crc_file_stats_after_manifest_commit(
+        #[case] protocol: Protocol,
+        #[case] pointer: Option<(i64, i64)>,
+        #[case] expected_num_files: Option<i64>,
+    ) {
+        let delta = CrcDelta {
+            protocol: Some(protocol),
+            metadata: Some(Metadata::default()),
+            last_manifest_commit: manifest_pointer(pointer),
+            ..add_files_delta(5, 1000)
+        };
+        assert_num_files(&delta.into_complete_crc(1).unwrap(), expected_num_files);
     }
 
     #[test]

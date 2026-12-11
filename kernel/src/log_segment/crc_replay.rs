@@ -231,7 +231,7 @@ impl LogSegment {
         require!(first.version == 0, KernelError::MissingVersion(0));
         let delta = self.replay_commits_into_crc_delta(
             engine,
-            self.listed.ascending_commit_files.iter(),
+            &self.listed.ascending_commit_files,
             Some(FileSizeHistogram::create_default()),
         )?;
         Ok(delta.into_complete_crc(self.end_version))
@@ -260,29 +260,25 @@ impl LogSegment {
         );
 
         self.require_original_commits_after(base_version)?;
-        let deltas = self
-            .listed
-            .ascending_commit_files
-            .iter()
-            .filter(|c| c.version > base_version);
-        self.replay_commits_into_crc_delta(engine, deltas, seed_histogram)
+        let commits = &self.listed.ascending_commit_files;
+        let tail = &commits[commits.partition_point(|c| c.version <= base_version)..];
+        self.replay_commits_into_crc_delta(engine, tail, seed_histogram)
     }
 
     /// Replay the given commits into a [`CrcDelta`]. The shared core of
     /// [`Self::build_crc_delta_from_base`] and [`Self::build_crc_from_version_zero`].
     /// `ascending_commits` are taken oldest-first; `seed_histogram` is an empty histogram with the
     /// downstream base's bin boundaries, or `None` to skip histogram tracking.
-    fn replay_commits_into_crc_delta<'a>(
+    fn replay_commits_into_crc_delta(
         &self,
         engine: &dyn Engine,
-        mut ascending_commits: impl DoubleEndedIterator<Item = &'a ParsedLogPath>,
+        ascending_commits: &[ParsedLogPath],
         seed_histogram: Option<FileSizeHistogram>,
     ) -> KernelResult<CrcDelta> {
         // Replay newest-first: ICT capture reads from the newest commit only.
-        let newest = ascending_commits.next_back();
-        let locations: Vec<FileMeta> = newest
-            .into_iter()
-            .chain(ascending_commits.rev())
+        let locations: Vec<FileMeta> = ascending_commits
+            .iter()
+            .rev()
             .map(|c| c.location.clone())
             .collect();
         let mut acc = CrcReplayAccumulator::new(seed_histogram);
@@ -303,8 +299,12 @@ impl LogSegment {
         acc.process_commit_file_end();
 
         let delta = acc.into_crc_delta();
+        // Whether a manifest commit hides file changes depends on the base, so `Crc::apply` and
+        // `CrcDelta::into_complete_crc` decide it from `last_manifest_commit`.
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        if let (Some(newest), Some(last_manifest_commit)) = (newest, &delta.last_manifest_commit) {
+        if let (Some(newest), Some(last_manifest_commit)) =
+            (ascending_commits.last(), &delta.last_manifest_commit)
+        {
             last_manifest_commit.ensure_at_or_before(newest.version)?;
         }
         Ok(delta)
