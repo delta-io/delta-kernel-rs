@@ -1,6 +1,6 @@
 //! Error classification and diagnostics for UC operations.
 
-use delta_kernel::{Error, KernelError as DeltaError};
+use delta_kernel::{Error, KernelError as DeltaError, Result, Version};
 use unity_catalog_delta_client_api::Error as ClientError;
 
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +24,17 @@ impl From<CatalogReadError> for Error {
             }
             .into(),
         }
+    }
+}
+
+pub(crate) fn first_missing_version(error: Error, start_version: Version) -> Result<Version> {
+    match &error {
+        Error::Kernel(source) => match source.without_backtrace() {
+            DeltaError::MissingVersion(version) => Ok(*version),
+            DeltaError::EmptyLog | DeltaError::StartVersionNotFound { .. } => Ok(start_version),
+            _ => Err(error),
+        },
+        _ => Err(error),
     }
 }
 

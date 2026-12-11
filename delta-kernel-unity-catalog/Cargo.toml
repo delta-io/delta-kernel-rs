@@ -34,6 +34,7 @@ tracing = "0.1"
 url = "2"
 
 [dev-dependencies]
+bytes = "1"
 delta_kernel = { path = "../kernel", features = ["default-engine-base", "test-utils", "internal-api"] }
 delta_kernel_default_engine = { path = "../default-engine", features = ["rustls"] }
 unity-catalog-delta-rest-client = { path = "../unity-catalog-delta-rest-client", features = ["test-utils"] }
