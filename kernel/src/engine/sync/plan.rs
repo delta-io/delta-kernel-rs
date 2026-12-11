@@ -15,6 +15,7 @@ use bytes::Bytes;
 use itertools::Itertools;
 
 use super::aggs::eval_aggregate;
+use super::inner_join::eval_inner_join;
 use super::json::try_create_from_json;
 use super::parquet::{parquet_footer, try_create_from_parquet};
 use super::prefix_sum::eval_prefix_sum;
@@ -238,6 +239,9 @@ impl SyncPlanExecutor {
             }
             Operator::SemiJoin(join) => {
                 eval_semi_join(join, &results[inputs[0]], &results[inputs[1]])
+            }
+            Operator::InnerJoin(join) => {
+                eval_inner_join(&join, &results[inputs[0]], &results[inputs[1]])
             }
         }
     }
@@ -709,6 +713,11 @@ pub(super) fn encode_keys_as_rows(
         .iter()
         .map(|name| extract_column(batch, name))
         .try_collect()?;
+    encode_arrays_as_rows(&arrays)
+}
+
+/// Encodes the rows of non-empty, equal-length `arrays` as one [`OwnedRow`] key per row.
+pub(super) fn encode_arrays_as_rows(arrays: &[ArrayRef]) -> KernelResult<Vec<OwnedRow>> {
     // Constructing RowConverter requires a `SortField`. We initialize default, unsorted field for
     // each column.
     let sort_fields = arrays
@@ -716,7 +725,7 @@ pub(super) fn encode_keys_as_rows(
         .map(|array| SortField::new(array.data_type().clone()))
         .collect();
     let converter = RowConverter::new(sort_fields)?;
-    let rows = converter.convert_columns(&arrays)?;
+    let rows = converter.convert_columns(arrays)?;
     Ok(rows.iter().map(|row| row.owned()).collect())
 }
 
