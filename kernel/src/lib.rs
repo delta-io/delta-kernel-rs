@@ -171,6 +171,11 @@ pub mod path;
 pub(crate) mod path;
 
 #[cfg(feature = "internal-api")]
+pub mod commit_info_read;
+#[cfg(not(feature = "internal-api"))]
+pub(crate) mod commit_info_read;
+
+#[cfg(feature = "internal-api")]
 pub mod log_replay;
 #[cfg(not(feature = "internal-api"))]
 pub(crate) mod log_replay;
