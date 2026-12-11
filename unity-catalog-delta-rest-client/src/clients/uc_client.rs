@@ -218,6 +218,7 @@ impl UpdateTableClient for UCDeltaTableClient {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> unity_catalog_delta_client_api::Result<()> {
+        let submitted_version = request.try_staged_commit()?.map(|commit| commit.version);
         let result: crate::error::Result<()> = async {
             let path = format!(
                 "delta/v1/catalogs/{}/schemas/{}/tables/{}",
@@ -231,11 +232,25 @@ impl UpdateTableClient for UCDeltaTableClient {
             handle_empty_response(response).await
         }
         .await;
-        result.map_err(|error| match &error {
+        result.map_err(|error| match (&error, submitted_version) {
+            // UC defines version conflicts in DeltaErrorType:
+            // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
+            // Value enforces an object-shaped error; typed deserialization rejects duplicate keys.
+            (Error::HttpStatusError { status, message }, Some(version))
+                if *status == StatusCode::CONFLICT.as_u16()
+                    && serde_json::from_str::<serde_json::Value>(message).is_ok_and(|body| {
+                        body.get("error").is_some_and(serde_json::Value::is_object)
+                    })
+                    && serde_json::from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {
+                        body.error.error_type == COMMIT_VERSION_CONFLICT_EXCEPTION
+                    }) =>
+            {
+                unity_catalog_delta_client_api::Error::CommitVersionAlreadyExists { version }
+            }
             // The update-table API uses HTTP 429 ResourceExhaustedException for a full
             // unpublished-commit queue; ordinary throttling uses TooManyRequestsException.
             // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
-            Error::HttpStatusError { status, message }
+            (Error::HttpStatusError { status, message }, _)
                 if *status == StatusCode::TOO_MANY_REQUESTS.as_u16()
                     && serde_json::from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {
                         body.error.error_type == "ResourceExhaustedException"
@@ -247,6 +262,8 @@ impl UpdateTableClient for UCDeltaTableClient {
         })
     }
 }
+
+const COMMIT_VERSION_CONFLICT_EXCEPTION: &str = "CommitVersionConflictException";
 
 #[derive(Deserialize)]
 struct DeltaErrorResponse {
