@@ -365,8 +365,13 @@ async fn iceberg_compat_commit_validates_num_records(
             .commit_in(&txn_mode, engine.as_ref())
             .unwrap_err()
             .to_string();
+        let expected = if txn_mode.uses_relations() {
+            "missing required statistics 'numRecords'"
+        } else {
+            "'stats.numRecords' is required"
+        };
         assert!(
-            err.contains("'stats.numRecords' is required") && err.contains("part-fake.parquet"),
+            err.contains(expected) && err.contains("part-fake.parquet"),
             "expected missing numRecords error for part-fake.parquet, got: {err}",
         );
     }
