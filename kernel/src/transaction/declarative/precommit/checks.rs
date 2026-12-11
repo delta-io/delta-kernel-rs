@@ -351,7 +351,7 @@ impl StagedDataCheck for ClusteringStatsCheck {
     }
 }
 
-/// Rejects staged adds that set `clusteringProvider` on a table without the clustering table
+/// Rejects staged adds that set `clusteringProvider` on a table without the `clustering` writer
 /// feature. The materialized error contains the add `path`, which may be null.
 pub(in crate::transaction::declarative) struct ClusteringProviderCheck;
 
