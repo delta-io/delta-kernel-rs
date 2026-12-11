@@ -18,6 +18,44 @@ use serde::Deserialize;
 pub struct ReadConfig {
     pub name: String,
     pub parallel_scan: ParallelScan,
+    /// Metadata API and executor used by this configuration.
+    #[serde(default)]
+    pub metadata_execution: MetadataExecution,
+}
+
+/// Selects the metadata operation while retaining the DAT table, version, and predicate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MetadataExecution {
+    /// Uses the asynchronous default engine and the imperative scan API.
+    #[default]
+    Imperative,
+    /// Uses the imperative scan API with the local synchronous test engine.
+    ImperativeSync,
+    /// Builds and fully executes a plan with the eager synchronous test executor.
+    DeclarativeSync,
+    /// Builds and drops a plan without executing its query operators.
+    DeclarativePlan,
+}
+
+impl MetadataExecution {
+    pub(crate) fn is_enabled(self) -> bool {
+        !self.is_declarative() || cfg!(feature = "declarative")
+    }
+
+    pub(crate) fn uses_sync_engine(self) -> bool {
+        match self {
+            Self::Imperative => false,
+            Self::ImperativeSync | Self::DeclarativeSync | Self::DeclarativePlan => true,
+        }
+    }
+
+    pub(crate) fn is_declarative(self) -> bool {
+        match self {
+            Self::Imperative | Self::ImperativeSync => false,
+            Self::DeclarativeSync | Self::DeclarativePlan => true,
+        }
+    }
 }
 
 /// The built-in default read configs (a single serial config).
@@ -25,6 +63,7 @@ pub fn default_read_configs() -> Vec<ReadConfig> {
     vec![ReadConfig {
         name: "serial".into(),
         parallel_scan: ParallelScan::Disabled,
+        metadata_execution: MetadataExecution::Imperative,
     }]
 }
 
@@ -83,7 +122,9 @@ impl BenchRegistry {
     /// Returns the registry configs for a read workload, or the built-in serial config when the
     /// workload is not registered.
     ///
-    /// Returns an error when the workload's table directory has no valid registry key.
+    /// Declarative configurations are omitted when the `declarative` feature is disabled.
+    /// Returns an error when the workload's table directory has no valid registry key or none of
+    /// its configurations are enabled.
     pub fn read_configs(&self, workload: &Workload) -> RegistryResult<Vec<ReadConfig>> {
         let table = workload.table_info.registry_table_key().ok_or_else(|| {
             format!(
@@ -91,23 +132,46 @@ impl BenchRegistry {
                 workload.case_name
             )
         })?;
-        Ok(self
+        let configs: Vec<_> = self
             .lookup(table, &workload.case_name)
-            .map_or_else(default_read_configs, ToOwned::to_owned))
+            .map_or_else(default_read_configs, ToOwned::to_owned)
+            .into_iter()
+            .filter(|config| config.metadata_execution.is_enabled())
+            .collect();
+        if configs.is_empty() {
+            return Err(format!(
+                "no enabled benchmark configurations for '{table}/{}'; \
+                 enable the declarative feature",
+                workload.case_name
+            )
+            .into());
+        }
+        Ok(configs)
     }
 
     /// Validates the registry structure and its relationship to `workloads`.
     ///
     /// Only registry entries matching a workload in `workloads` receive workload-type validation,
     /// allowing callers to validate a tag-filtered workload set. Returns an error for empty config
-    /// lists, duplicate config names, invalid workload registry keys, or read configs targeting a
-    /// non-read workload.
+    /// lists, duplicate config names, invalid workload registry keys, read configs targeting a
+    /// non-read workload, or synchronous or planning metadata configs with `parallelScan` enabled.
     pub fn validate(&self, workloads: &[Workload]) -> RegistryResult<()> {
         for (table, cases) in &self.tables {
             for (case, configs) in cases {
                 let key = format!("{table}/{case}");
                 if configs.is_empty() {
                     return Err(format!("registry entry '{key}' has an empty config list").into());
+                }
+                for config in configs {
+                    if config.metadata_execution.uses_sync_engine()
+                        && config.parallel_scan != ParallelScan::Disabled
+                    {
+                        return Err(format!(
+                            "registry entry '{key}/{}' requires parallelScan disabled for {:?}",
+                            config.name, config.metadata_execution
+                        )
+                        .into());
+                    }
                 }
                 let names: HashSet<_> = configs.iter().map(|config| config.name.as_str()).collect();
                 if names.len() != configs.len() {
@@ -162,6 +226,7 @@ mod tests {
     use std::path::PathBuf;
 
     use delta_kernel_workloads::models::{Spec, TableInfo, Workload};
+    use rstest::rstest;
 
     use super::*;
 
@@ -200,6 +265,24 @@ mod tests {
         }
     }"#;
 
+    #[rstest]
+    #[case(MetadataExecution::Imperative, false, false)]
+    #[case(MetadataExecution::ImperativeSync, true, false)]
+    #[case(MetadataExecution::DeclarativeSync, true, true)]
+    #[case(MetadataExecution::DeclarativePlan, true, true)]
+    fn metadata_execution_classification(
+        #[case] execution: MetadataExecution,
+        #[case] uses_sync_engine: bool,
+        #[case] is_declarative: bool,
+    ) {
+        assert_eq!(execution.uses_sync_engine(), uses_sync_engine);
+        assert_eq!(execution.is_declarative(), is_declarative);
+        assert_eq!(
+            execution.is_enabled(),
+            !is_declarative || cfg!(feature = "declarative")
+        );
+    }
+
     #[test]
     fn parses_full_registry() {
         let registry = registry_from_str(FULL_REGISTRY);
@@ -216,10 +299,48 @@ mod tests {
         let names: Vec<_> = configs.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["serial", "parallel2"]);
         assert_eq!(configs[0].parallel_scan, ParallelScan::Disabled);
+        assert_eq!(configs[0].metadata_execution, MetadataExecution::Imperative);
         assert_eq!(
             configs[1].parallel_scan,
             ParallelScan::Enabled { num_threads: 2 }
         );
+    }
+
+    #[test]
+    fn synchronous_metadata_rejects_imperative_parallel_scan() {
+        let registry: BenchRegistry = serde_json::from_str(
+            r#"{"t":{"read":[{"name":"sync","parallelScan":{"enabled":{"numThreads":2}},
+                "metadataExecution":"declarativeSync"}]}}"#,
+        )
+        .unwrap();
+        assert!(
+            registry
+                .validate(&[])
+                .unwrap_err()
+                .to_string()
+                .contains("requires parallelScan disabled")
+        );
+    }
+
+    #[test]
+    fn exclusively_declarative_configuration_requires_feature() {
+        // GIVEN: a valid registry entry containing only a declarative configuration.
+        let registry = registry_from_str(
+            r#"{"t":{"read":[{"name":"plan","parallelScan":"disabled",
+                "metadataExecution":"declarativePlan"}]}}"#,
+        );
+        // WHEN: the workload's configurations are selected for the enabled features.
+        let configs = registry.read_configs(&read_workload("t", "read"));
+        // THEN: the entry is available or reports the specific missing-feature failure.
+        if cfg!(feature = "declarative") {
+            assert_eq!(configs.unwrap().len(), 1);
+        } else {
+            let error = configs.unwrap_err().to_string();
+            assert!(
+                error.contains("no enabled benchmark configurations"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -31,6 +31,12 @@ with open(os.environ["TOOL_CALLS"], "a") as calls:
     }) + "\\n")
 
 if tool == "cargo":
+    if arguments[0] == "metadata":
+        print(json.dumps({"packages": [{
+            "name": "delta_kernel_benchmarks",
+            "features": json.loads(Path("benchmark-features.json").read_text()),
+        }]}))
+        sys.exit(0)
     phase = arguments[arguments.index("--save-baseline") + 1]
     failed = os.environ.get("FAIL_PHASE") == phase
     if failed and os.environ.get("FAIL_BEFORE_OUTPUT") == "true":
@@ -98,6 +104,8 @@ class BenchmarkScriptTests(unittest.TestCase):
         formatter = self.repository / "benchmarks" / "ci" / "parse_critcmp.py"
         formatter.parent.mkdir(parents=True)
         formatter.write_text("raise RuntimeError('base formatter must not run')\n")
+        self.features_file = self.repository / "benchmark-features.json"
+        self.features_file.write_text("{}\n")
         self.git("init", "--quiet", "--initial-branch=main")
         self.git("config", "user.name", "Benchmark test")
         self.git("config", "user.email", "benchmark-test@example.invalid")
@@ -108,6 +116,7 @@ class BenchmarkScriptTests(unittest.TestCase):
         self.base_sha = self.git("rev-parse", "HEAD").strip()
         self.git("checkout", "--quiet", "-b", "changes")
         shutil.copyfile(source_directory / "parse_critcmp.py", formatter)
+        self.features_file.write_text('{"ci": [], "declarative": []}\n')
         self.git("add", ".")
         self.git("commit", "--quiet", "-m", "changes")
         self.changes_sha = self.git("rev-parse", "HEAD").strip()
@@ -213,13 +222,18 @@ class BenchmarkScriptTests(unittest.TestCase):
                         f"Benchmark phase: {phase}, commit: {measured_sha}", completed.stdout
                     )
                 calls = [json.loads(line) for line in self.calls_file.read_text().splitlines()]
-                benchmarks = [call for call in calls if call["tool"] == "cargo"]
+                benchmarks = [
+                    call for call in calls
+                    if call["tool"] == "cargo" and call["arguments"][0] == "bench"
+                ]
                 self.assertEqual(len(benchmarks), 2)
                 for phase, call in zip(("changes", "base"), benchmarks):
                     self.assertEqual(
                         call["arguments"],
                         [
-                            "bench", "--locked", "--bench", "workload_bench", "--",
+                            "bench", "--locked", "--features",
+                            "ci" if phase == "changes" else "delta_kernel/vendored-protoc",
+                            "--bench", "workload_bench", "--",
                             "--save-baseline", phase, "snapshotLatest|readMetadata",
                         ],
                     )
@@ -233,6 +247,39 @@ class BenchmarkScriptTests(unittest.TestCase):
                 self.assertIn("mock_workload", self.comment_file.read_text())
                 self.assertEqual(self.outputs()["archive_results"], "false")
                 previous_results = results
+
+    def test_benchmark_feature_selection_follows_each_revision(self):
+        feature_sets = (
+            ({}, "delta_kernel/vendored-protoc"),
+            ({"declarative": []}, "declarative,delta_kernel/vendored-protoc"),
+            ({"ci": [], "declarative": []}, "ci"),
+        )
+        for base_features, base_expected in feature_sets:
+            for changes_features, changes_expected in feature_sets:
+                with self.subTest(base=base_expected, changes=changes_expected):
+                    # GIVEN: each revision independently advertises its benchmark features.
+                    for branch, features in (
+                        ("main", base_features), ("changes", changes_features)
+                    ):
+                        self.git("checkout", "--quiet", branch)
+                        self.features_file.write_text(json.dumps(features))
+                        self.git("commit", "--quiet", "--allow-empty", "-am", "set features")
+                    self.changes_sha = self.git("rev-parse", "HEAD").strip()
+                    # WHEN: the comparison measures both revisions.
+                    completed = self.run_benchmarks()
+                    # THEN: each cargo invocation enables only features its revision supports.
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    calls = [json.loads(line) for line in self.calls_file.read_text().splitlines()]
+                    benchmarks = [
+                        call for call in calls
+                        if call["tool"] == "cargo" and call["arguments"][0] == "bench"
+                    ]
+                    self.assertEqual(len(benchmarks), 2)
+                    for call, expected in zip(
+                        benchmarks, (changes_expected, base_expected)
+                    ):
+                        features = call["arguments"][call["arguments"].index("--features") + 1]
+                        self.assertEqual(features, expected)
 
     def test_partial_output_survives_benchmark_failure(self):
         for phase in ("changes", "base"):
@@ -306,7 +353,10 @@ class BenchmarkScriptTests(unittest.TestCase):
                 self.assertEqual(self.regression_file.read_text(), "false")
                 self.assertEqual(self.outputs()["archive_results"], "true")
                 calls = [json.loads(line) for line in self.calls_file.read_text().splitlines()]
-                benchmarks = [call for call in calls if call["tool"] == "cargo"]
+                benchmarks = [
+                    call for call in calls
+                    if call["tool"] == "cargo" and call["arguments"][0] == "bench"
+                ]
                 self.assertEqual(len(benchmarks), 2)
                 for call in benchmarks:
                     self.assertEqual(call["tags"], tags)

@@ -451,10 +451,9 @@ jobs:
         run: cargo test --locked -p feature_tests --features default-engine-rustls
   # Runs the test suite under two feature configurations, one per matrix leg, so they build and
   # run in parallel: `all-features` is the full workspace suite; `no-declarative-plans` runs
-  # kernel + acceptance with every kernel feature except declarative-plans, to exercise the
-  # cfg(not(feature = "declarative-plans")) paths and the feature-off build. The job `name`
-  # keeps the all-features leg reporting as `test (<os>)` so it stays the same required status
-  # check, and the cache `key` keeps each configuration's target dir in its own cache entry.
+  # imperative paths with declarative plans disabled, including the feature-off benchmark build.
+  # The job `name` keeps the all-features leg reporting as `test (<os>)` to preserve the required
+  # status check, and the cache `key` keeps each configuration's target dir in its own cache entry.
   test:
     needs: ci-reuse
     if: ${{ !cancelled() }}
@@ -520,8 +519,6 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/cache-dat-workloads
         if: *run-fresh
-        with:
-          benchmarks: ${{ matrix.config == 'all-features' }}
       - name: Record test runner
         if: *run-fresh
         continue-on-error: true
@@ -540,14 +537,20 @@ jobs:
           if [ "$FFI_CHANGED" = "true" ]; then
             cargo test --locked --package delta_kernel_ffi --features internal-api -- invalid_handle_code
           fi
-          output=$(cargo run --profile test --example metrics-tester)
+          output=$(cargo run --locked -p delta_kernel --profile test --example metrics-tester)
           grep -q 'invalid_field' <<< "$output"
           grep -q 'Invalid uuid' <<< "$output"
       - name: no-declarative-plans tests
         if: ${{ steps.reused.outcome != 'success' && matrix.config == 'no-declarative-plans' }}
         shell: bash
         run: |
-          cargo nextest run --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base -E 'not test(read_table_version_hdfs) and not test(invalid_handle_code)'
+          cargo nextest run --locked \
+            -p delta_kernel -p acceptance -p delta_kernel_benchmarks \
+            --no-default-features \
+            --features internal-api,prettyprint,test-utils,integration-test \
+            --features arrow,arrow-conversion,arrow-expression,schema-diff \
+            --features check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base \
+            -E 'not test(read_table_version_hdfs) and not test(invalid_handle_code)'
           cargo test --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base --doc
       - name: Check test timing report
         if: *run-fresh
@@ -821,7 +824,12 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.1
       - name: Generate code coverage
-        run: cargo llvm-cov --locked --all-features --workspace --codecov --output-path codecov.json -- --skip read_table_version_hdfs --skip handle::tests::invalid_handle_code
+        run: |
+          cargo llvm-cov --locked --all-features --workspace --no-report -- \
+            --skip read_table_version_hdfs --skip handle::tests::invalid_handle_code
+          cargo llvm-cov --locked -p delta_kernel_benchmarks --no-default-features \
+            --features arrow --no-report
+          cargo llvm-cov report --codecov --output-path codecov.json
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
         with:
