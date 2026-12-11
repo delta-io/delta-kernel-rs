@@ -93,7 +93,7 @@ fn rejects_other_token_separators(
 ) {
     let (before, after) = tokens;
     let input = format!("{before}{separator}{after}");
-    assert!(parse_interval_duration(&input).is_err(), "{input:?}");
+    assert_eq!(parse_interval_duration(&input), None, "{input:?}");
 }
 
 #[rstest]
@@ -277,8 +277,13 @@ fn rejects_invalid_kernel_interval_forms(#[case] input: &str) {
 #[rstest]
 #[case::legacy_prefix("interval 40 days foo", Some(Duration::from_secs(40 * 86_400)))]
 #[case::legacy_wide_prefix("interval 9223372036854775807 seconds foo", Some(Duration::from_secs(i64::MAX as u64)))]
+#[case::legacy_prefix_with_month_tail("interval 7 days 1 month", Some(Duration::from_secs(7 * 86_400)))]
 #[case::complete_duration("interval 40 days 1 hour", Some(Duration::from_secs(40 * 86_400 + 3_600)))]
+#[case::signed_duration("interval 8 days -1 hour", Some(Duration::from_secs(8 * 86_400 - 3_600)))]
+#[case::prefixless_duration("2 weeks", Some(Duration::from_secs(14 * 86_400)))]
 #[case::invalid_prefix("interval two weeks", None)]
+#[case::uppercase_prefix_with_invalid_tail("INTERVAL 7 days foo", None)]
+#[case::negative_prefix_with_invalid_tail("interval -1 days foo", None)]
 #[case::no_legacy_prefix("40 days foo", None)]
 fn parses_stored_retention_properties(#[case] input: &str, #[case] expected: Option<Duration>) {
     let keys = [

@@ -11,7 +11,6 @@ use tracing::warn;
 use super::*;
 use crate::expressions::ColumnName;
 use crate::table_features::ColumnMappingMode;
-use crate::utils::require;
 
 const NANOS_PER_MICROSECOND: i128 = 1_000;
 const MICROS_PER_MILLISECOND: i64 = 1_000;
@@ -21,6 +20,25 @@ const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
 const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
 const MICROS_PER_WEEK: i64 = 7 * MICROS_PER_DAY;
 const NANOS_PER_SECOND: i128 = MICROS_PER_SECOND as i128 * NANOS_PER_MICROSECOND;
+
+#[derive(thiserror::Error, Debug)]
+pub enum ParseIntervalError {
+    /// The input string is not a valid interval
+    #[error("'{0}' is not an interval")]
+    NotAnInterval(String),
+    /// Couldn't parse the input string as an integer
+    #[error("Unable to parse '{0}' as an integer")]
+    ParseIntError(String),
+    /// Negative intervals aren't supported
+    #[error("Interval '{0}' cannot be negative")]
+    NegativeInterval(String),
+    /// Unsupported interval
+    #[error("Unsupported interval '{0}'")]
+    UnsupportedInterval(String),
+    /// Unknown unit
+    #[error("Unknown interval unit '{0}'")]
+    UnknownUnit(String),
+}
 
 impl<K, V, I> From<I> for TableProperties
 where
@@ -166,18 +184,17 @@ pub(crate) fn parse_column_names(s: &str) -> Option<Vec<ColumnName>> {
 
 /// Parses a complete retention duration for table property validation.
 pub(crate) fn parse_interval(value: &str) -> Option<Duration> {
-    parse_interval_duration(value).ok().or_else(|| {
-        // Preserve single-component values that predate Spark's field range checks.
+    parse_interval_duration(value).or_else(|| {
+        // Preserve complete intervals that match the legacy single-component syntax.
         let (duration, mut rest) = parse_legacy_interval(value)?;
         rest.next().is_none().then_some(duration)
     })
 }
 
 fn parse_stored_interval(value: &str) -> Option<Duration> {
-    // Older readers accepted the first pair of a malformed interval. Falling back to a
-    // default could shorten the retention period of a table with one of these values.
+    // Honor a legacy first component if full parsing fails so that the default retention
+    // cannot shorten the retention period of an existing table in this case.
     parse_interval_duration(value)
-        .ok()
         .or_else(|| parse_legacy_interval(value).map(|(duration, _rest)| duration))
 }
 
@@ -199,33 +216,12 @@ fn parse_legacy_interval(value: &str) -> Option<(Duration, SplitWhitespace<'_>)>
     Some((duration, tokens))
 }
 
-#[derive(thiserror::Error, Debug)]
-pub enum ParseIntervalError {
-    /// The input string is not a valid interval
-    #[error("'{0}' is not an interval")]
-    NotAnInterval(String),
-    /// Couldn't parse the input string as an integer
-    #[error("Unable to parse '{0}' as an integer")]
-    ParseIntError(String),
-    /// Negative intervals aren't supported
-    #[error("Interval '{0}' cannot be negative")]
-    NegativeInterval(String),
-    /// Unsupported interval
-    #[error("Unsupported interval '{0}'")]
-    UnsupportedInterval(String),
-    /// Unknown unit
-    #[error("Unknown interval unit '{0}'")]
-    UnknownUnit(String),
-}
-
 /// Parses case-insensitive number/unit pairs with an optional `interval` prefix. Accumulation
 /// follows the [Spark interval parser]. Retention requires zero net months and a nonnegative
 /// fixed duration. Explicit nanosecond units are also supported for compatibility.
 ///
 /// [Spark interval parser]: https://github.com/apache/spark/blob/5a57efdcee9e6569d8de4272bda258788cf349e3/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkIntervalUtils.scala#L134
-fn parse_interval_duration(value: &str) -> Result<Duration, ParseIntervalError> {
-    let invalid = || ParseIntervalError::NotAnInterval(value.to_string());
-    let unsupported = || ParseIntervalError::UnsupportedInterval(value.to_string());
+fn parse_interval_duration(value: &str) -> Option<Duration> {
     // Spark trims ASCII controls at the edges and uses Java's byte-wise whitespace rules
     // between tokens.
     let trimmed = value.trim_matches(|c: char| c == ' ' || c.is_ascii_control());
@@ -233,13 +229,10 @@ fn parse_interval_duration(value: &str) -> Result<Duration, ParseIntervalError> 
         .split(|c| matches!(c, ' ' | '\t'..='\r' | '\x1c'..='\x1f'))
         .filter(|token| !token.is_empty())
         .peekable();
-    if tokens
-        .peek()
-        .is_some_and(|token| token.eq_ignore_ascii_case("interval"))
-    {
+    if tokens.peek()?.eq_ignore_ascii_case("interval") {
         tokens.next();
+        tokens.peek()?;
     }
-    require!(tokens.peek().is_some(), invalid());
 
     // Keep Spark's separate accumulators and bounds until the full duration is known.
     let mut months = 0_i32;
@@ -253,64 +246,55 @@ fn parse_interval_duration(value: &str) -> Result<Duration, ParseIntervalError> 
             _ => (None, number),
         };
         let digits = if digits.is_empty() {
-            tokens.next().ok_or_else(invalid)?
+            tokens.next()?
         } else {
             digits
         };
-        let (whole, fraction) = parse_interval_number(digits, sign.is_some())
-            .ok_or_else(|| ParseIntervalError::ParseIntError(number.into()))?;
+        let (whole, fraction) = parse_interval_number(digits, sign.is_some())?;
         let sign = sign.unwrap_or(1);
         let whole = sign * whole;
-        let raw_unit = tokens.next().ok_or_else(invalid)?;
-        let unit = raw_unit.to_lowercase();
+        let unit = tokens.next()?.to_lowercase();
         let unit = unit.strip_suffix('s').unwrap_or(&unit);
-        require!(fraction.is_none() || unit == "second", unsupported());
+        if fraction.is_some() && unit != "second" {
+            return None;
+        }
 
         match unit {
             "month" => {
-                let component = i32::try_from(whole).map_err(|_| unsupported())?;
-                months = months.checked_add(component).ok_or_else(unsupported)?;
+                let component = i32::try_from(whole).ok()?;
+                months = months.checked_add(component)?;
             }
             "day" => {
-                let component = i32::try_from(whole).map_err(|_| unsupported())?;
-                days = days.checked_add(component).ok_or_else(unsupported)?;
+                let component = i32::try_from(whole).ok()?;
+                days = days.checked_add(component)?;
             }
             "year" => {
-                months = i32::try_from(i128::from(months) + i128::from(whole) * 12)
-                    .map_err(|_| unsupported())?;
+                // Spark narrows the running month total after adding the scaled year value.
+                months = i32::try_from(i128::from(months) + i128::from(whole) * 12).ok()?;
             }
             "week" => {
-                days = i32::try_from(i128::from(days) + i128::from(whole) * 7)
-                    .map_err(|_| unsupported())?;
+                days = i32::try_from(i128::from(days) + i128::from(whole) * 7).ok()?;
             }
             "nanosecond" => {
                 // Explicit nanoseconds are outside Spark's microsecond accumulator.
-                nanos = nanos
-                    .checked_add(i128::from(whole))
-                    .ok_or_else(unsupported)?;
+                nanos = nanos.checked_add(i128::from(whole))?;
             }
             _ => {
-                let scale = fixed_unit_micros(unit)
-                    .ok_or_else(|| ParseIntervalError::UnknownUnit(raw_unit.into()))?;
-                let component = whole.checked_mul(scale).ok_or_else(unsupported)?;
+                let scale = fixed_unit_micros(unit)?;
+                let component = whole.checked_mul(scale)?;
                 micros = micros
-                    .checked_add(component)
-                    .and_then(|sum| sum.checked_add(sign * fraction.unwrap_or(0)))
-                    .ok_or_else(unsupported)?;
+                    .checked_add(component)?
+                    .checked_add(sign * fraction.unwrap_or(0))?;
             }
         }
     }
 
-    require!(months == 0, unsupported());
     let fixed_micros = i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(micros);
-    let total_nanos = nanos
-        .checked_add(fixed_micros * NANOS_PER_MICROSECOND)
-        .ok_or_else(unsupported)?;
-    require!(
-        total_nanos >= 0,
-        ParseIntervalError::NegativeInterval(value.into())
-    );
-    duration_from_nanos(total_nanos).ok_or_else(unsupported)
+    let total_nanos = nanos.checked_add(fixed_micros * NANOS_PER_MICROSECOND)?;
+    if months != 0 || total_nanos < 0 {
+        return None;
+    }
+    duration_from_nanos(total_nanos)
 }
 
 fn fixed_unit_micros(unit: &str) -> Option<i64> {
