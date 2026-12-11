@@ -424,13 +424,13 @@ impl LogSegment {
         paths
     }
 
-    /// The newest commit after the checkpoint, if any.
+    /// The listed commit at the end version, if it is newer than the checkpoint.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     fn newest_commit_after_checkpoint(&self) -> Option<&ParsedLogPath> {
-        self.listed
-            .ascending_commit_files
-            .last()
-            .filter(|commit| commit.version == self.end_version)
+        self.listed.latest_commit_file.as_ref().filter(|commit| {
+            self.checkpoint_version
+                .is_none_or(|checkpoint| checkpoint < commit.version)
+        })
     }
 }
 
