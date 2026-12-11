@@ -165,7 +165,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// rejects only the names in the current schema. If a new field reuses the name of a dropped
     /// column, it can read that column's old data.
     /// A new field, and each field nested in it, cannot have defaults, generation expressions,
-    /// identity, invariants, nested IDs, or `delta.typeChanges`. Kernel raises
+    /// identity, invariants, or `delta.typeChanges`. Kernel raises
     /// `delta.columnMapping.maxColumnId` to cover the new IDs.
     ///
     /// On `icebergCompatV2`, `icebergCompatV3`, and `icebergNativeV4-preview` tables, a new array
@@ -210,9 +210,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// A second call replaces the first target. This method cannot be combined with incremental
     /// schema changes such as [`add_column`](Self::add_column). [`build`](Self::build) validates
     /// the target, so for a data operation [`Transaction::write_state`] uses the new schema.
-    ///
-    /// This method is experimental. It needs the `schema-diff` feature.
-    #[cfg(feature = "schema-diff")]
     pub fn with_schema(mut self, schema: SchemaRef) -> Self {
         self.local_state.target_schema = Some(schema);
         self
