@@ -8,10 +8,6 @@ may happen in parallel.
 
 Before reading this page, make sure you understand [Building a Scan](./building_a_scan.md).
 
-> [!NOTE]
-> `scan_metadata()` parallelizes data reads but not log replay. To parallelize log replay as
-> well, see [Distributed Log Replay](./parallel_scan_metadata.md).
-
 ## Example pattern
 
 The execution flow below illustrates how one might implement parallel data reads using
@@ -309,8 +305,8 @@ emitted fields.
 Kernel doesn't yet support timezone-aware row transforms for `TIMESTAMP` partitions.
 `PartitionValuesOptions::with_timestamp_timezone` omits per-file row transforms when the table has
 `TIMESTAMP` partitions. As a result, `Scan::execute` returns an error in this case.
-`Scan::parallel_scan_metadata` and `Scan::declarative_metadata_scan_plan` also return errors in this
-case. You can use `scan_metadata` and reconstruct logical rows in your connector.
+`Scan::declarative_metadata_scan_plan` also returns an error in this case. You can use
+`scan_metadata` and reconstruct logical rows in your connector.
 
 `TIMESTAMP_NTZ` remains timezone-independent. For daylight-saving transitions, ambiguous local times
 use the earlier instant, and nonexistent local times use the offset from before the transition.
@@ -359,11 +355,8 @@ results may still be returned. If cancellation stops replay before completion, i
 
 Without a scan token, Kernel leaves I/O cancellation to your engine's handlers, and it does
 not check cancellation while consuming cached metadata passed to `scan_metadata_from`.
-[`parallel_scan_metadata()`](./parallel_scan_metadata.md) rejects a scan token; it doesn't provide
-end-to-end cancellation across its distributed phases.
 
 ## What's next
 
 - [Column Selection](./column_selection.md): projecting specific columns
-- [Distributed Log Replay](./parallel_scan_metadata.md): distributing log replay for large tables
 - [Filter Pushdown and File Skipping](./filter_pushdown.md): predicate-based optimization

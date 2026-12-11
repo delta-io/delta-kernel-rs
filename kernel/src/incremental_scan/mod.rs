@@ -8,8 +8,7 @@ use url::Url;
 
 use crate::engine_data::{FilteredEngineData, GetData, RowVisitor};
 use crate::expressions::{ColumnName, column_name};
-use crate::log_replay::deduplicator::{Deduplicator, FileActionInfo};
-use crate::log_replay::{FileActionDeduplicator, FileActionKey};
+use crate::log_replay::{FileActionDeduplicator, FileActionInfo, FileActionKey};
 use crate::scan::data_skipping::DataSkippingFilter;
 use crate::scan::{
     COMMIT_READ_SCHEMA, PartitionValuesOptions, PhysicalPredicate, map_to_struct_options,

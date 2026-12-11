@@ -150,7 +150,7 @@ link to rustdoc for handler signatures and contracts.
 | `installation.md`, `feature_flags.md` | Reference | Look up dependencies, flags, and their effects |
 | `building_a_scan.md`, `column_selection.md`, `filter_pushdown.md` | How-to | "To read data, configure a scan like this" |
 | `append.md`, `create_table.md`, `idempotent_writes.md` | How-to | "To write data, follow these steps" |
-| `scan_metadata.md`, `parallel_scan_metadata.md` | How-to | "To distribute reads, use scan_metadata like this" |
+| `scan_metadata.md` | How-to | "To distribute reads, use scan_metadata like this" |
 | `architecture.md` | Explanation | Why Kernel is layered, how the pieces fit together |
 | `engine_trait.md` (concepts) | Explanation | Why the Engine trait exists, what role it plays |
 | `implementing_engine.md` | How-to | How to implement and assemble the handlers |

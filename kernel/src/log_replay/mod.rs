@@ -14,18 +14,15 @@
 //! deduplication with `FileActionDeduplicator` which tracks unique files across log batches
 //! to minimize memory usage for tables with extensive history.
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 use derive_more::Constructor;
 use tracing::{trace, warn};
 use url::Url;
 
-use crate::engine_data::GetData;
-use crate::log_replay::deduplicator::{Deduplicator, FileActionInfo};
-use crate::{EngineData, KernelResult, Result};
-
-pub(crate) mod deduplicator;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::engine_data::{GetData, TypedGetData};
+use crate::{EngineData, KernelResult};
 
 /// The subset of file action fields that uniquely identifies it in the log, used for deduplication
 /// of adds and removes during log replay.
@@ -56,6 +53,16 @@ impl FileActionKey {
     pub fn dv_unique_id(&self) -> Option<&str> {
         self.dv_unique_id.as_deref()
     }
+}
+
+/// Information we want to return to the add-dedup about file related actions
+pub(crate) struct FileActionInfo {
+    /// A key that uniquely identifies the file, includes the path and dv info
+    pub(crate) key: FileActionKey,
+    /// The size of the file. Might be 0 for removes
+    pub(crate) size: u64,
+    /// If this action was an add
+    pub(crate) is_add: bool,
 }
 
 /// Maintains state and provides functionality for deduplicating file actions during log replay.
@@ -117,14 +124,12 @@ impl<'seen> FileActionDeduplicator<'seen> {
             dv_normalization_root,
         }
     }
-}
 
-impl Deduplicator for FileActionDeduplicator<'_> {
     /// Checks if log replay already processed this logical file (in which case the current action
     /// should be ignored). If not already seen, register it so we can recognize future duplicates.
     /// Returns `true` if we have seen the file and should ignore it, `false` if we have not seen it
     /// and should process it.
-    fn check_and_record_seen(&mut self, key: FileActionKey) -> bool {
+    pub(crate) fn check_and_record_seen(&mut self, key: FileActionKey) -> bool {
         // Note: each (add.path + add.dv_unique_id()) pair has a
         // unique Add + Remove pair in the log. For example:
         // https://github.com/delta-io/delta/blob/master/spark/src/test/resources/delta/table-with-dv-large/_delta_log/00000000000000000001.json
@@ -164,7 +169,7 @@ impl Deduplicator for FileActionDeduplicator<'_> {
     ///   it's an add operation, and the size of the file
     /// - `Ok(None)`: When no file action is found
     /// - `Err(...)`: On any error during extraction
-    fn extract_file_action<'a>(
+    pub(crate) fn extract_file_action<'a>(
         &self,
         i: usize,
         getters: &[&'a dyn GetData<'a>],
@@ -214,12 +219,47 @@ impl Deduplicator for FileActionDeduplicator<'_> {
     ///
     /// `true` indicates we are processing a batch from a commit file.
     /// `false` indicates we are processing a batch from a checkpoint.
-    fn is_log_batch(&self) -> bool {
+    pub(crate) fn is_log_batch(&self) -> bool {
         self.is_log_batch
     }
 
-    fn dv_normalization_root(&self) -> Option<&Url> {
-        self.dv_normalization_root.as_ref()
+    /// Extracts the deletion vector unique ID if it exists.
+    ///
+    /// This function retrieves the necessary fields for constructing a deletion vector unique ID
+    /// by accessing `getters` at `dv_start_index` and the following two indices. Specifically:
+    /// - `dv_start_index` retrieves the storage type (`deletionVector.storageType`).
+    /// - `dv_start_index + 1` retrieves the path or inline deletion vector
+    ///   (`deletionVector.pathOrInlineDv`).
+    /// - `dv_start_index + 2` retrieves the optional offset (`deletionVector.offset`).
+    ///
+    /// When `dv_normalization_root` is `Some`, the id is the normalized object identity, so
+    /// an `add` and `remove` that encode the same DV file under different storage types match.
+    ///
+    /// # Errors
+    ///
+    /// Under normalization, returns [`crate::KernelError::DeletionVector`] for an unknown storage
+    /// type or a malformed DV path.
+    fn extract_dv_unique_id<'a>(
+        &self,
+        i: usize,
+        getters: &[&'a dyn GetData<'a>],
+        dv_start_index: usize,
+    ) -> KernelResult<Option<String>> {
+        let Some(storage_type) =
+            getters[dv_start_index].get_opt(i, "deletionVector.storageType")?
+        else {
+            return Ok(None);
+        };
+        let path_or_inline = getters[dv_start_index + 1].get(i, "deletionVector.pathOrInlineDv")?;
+        let offset = getters[dv_start_index + 2].get_opt(i, "deletionVector.offset")?;
+
+        DeletionVectorDescriptor::unique_id_with_root(
+            storage_type,
+            path_or_inline,
+            offset,
+            self.dv_normalization_root.as_ref(),
+        )
+        .map(Some)
     }
 }
 
@@ -242,23 +282,6 @@ impl ActionsBatch {
     }
 }
 
-#[internal_api]
-pub(crate) trait ParallelLogReplayProcessor {
-    type Output;
-    fn process_actions_batch_parallel(&self, actions_batch: ActionsBatch) -> Result<Self::Output>;
-}
-
-impl<T> ParallelLogReplayProcessor for Arc<T>
-where
-    T: ParallelLogReplayProcessor,
-{
-    type Output = T::Output;
-
-    fn process_actions_batch_parallel(&self, actions_batch: ActionsBatch) -> Result<Self::Output> {
-        T::process_actions_batch_parallel(self, actions_batch)
-    }
-}
-
 /// This trait is used to determine if a processor's output contains any selected rows.
 /// This is used to filter out batches with no selected rows from the log replay results.
 #[internal_api]
@@ -273,7 +296,6 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::deduplicator::CheckpointDeduplicator;
     use super::*;
     use crate::KernelResult;
     use crate::engine_data::GetData;
@@ -441,7 +463,7 @@ mod tests {
         );
         assert_eq!(add_key.dv_unique_id(), Some(expected_add_dv_id));
 
-        let commit_removes = HashSet::from([remove_key.clone()]);
+        let mut commit_removes = HashSet::from([remove_key.clone()]);
         assert!(!deduplicator.check_and_record_seen(remove_key));
         assert_eq!(
             deduplicator.check_and_record_seen(add_key),
@@ -449,7 +471,7 @@ mod tests {
         );
 
         // The same add read from a checkpoint is filtered against the removes seen in commits.
-        let mut checkpoint = CheckpointDeduplicator::try_new(&commit_removes, 0, 1, 2, root)?;
+        let mut checkpoint = create_deduplicator_with_root(&mut commit_removes, false, root);
         let checkpoint_add_key = checkpoint
             .extract_file_action(0, &create_getters_with_mocks(Some(&add), None), false)?
             .unwrap()
@@ -650,89 +672,5 @@ mod tests {
         // Test with is_log_batch = false
         let deduplicator_checkpoint = create_deduplicator(&mut seen, false);
         assert!(!deduplicator_checkpoint.is_log_batch());
-    }
-
-    // ==================== CheckpointDeduplicator Tests ====================
-
-    #[test]
-    fn test_checkpoint_extract_file_action_add() -> KernelResult<()> {
-        let seen = HashSet::new();
-        let deduplicator = CheckpointDeduplicator::try_new(&seen, 0, 2, 3, None)?;
-
-        let mut mock_add = MockGetData::new();
-        mock_add.add_string(0, "add.path", "checkpoint_file.parquet");
-        let getters = create_getters_with_mocks(Some(&mock_add), None);
-        let result = deduplicator.extract_file_action(0, &getters, false)?;
-
-        assert!(result.is_some());
-        let FileActionInfo { key, is_add, .. } = result.unwrap();
-        assert_eq!(key.path, "checkpoint_file.parquet");
-        assert!(key.dv_unique_id.is_none());
-        assert!(is_add);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_checkpoint_extract_file_action_with_deletion_vector() -> KernelResult<()> {
-        let seen = HashSet::new();
-        let deduplicator = CheckpointDeduplicator::try_new(&seen, 0, 1, 2, None)?;
-
-        let mut mock_dv = MockGetData::new();
-        mock_dv.add_string(0, "add.path", "file_with_dv.parquet");
-        mock_dv.add_string(0, "deletionVector.storageType", "s3");
-        mock_dv.add_string(0, "deletionVector.pathOrInlineDv", "path/to/dv");
-        mock_dv.add_int(0, "deletionVector.offset", 100);
-        let getters = create_getters_with_mocks(Some(&mock_dv), None);
-        let result = deduplicator.extract_file_action(0, &getters, false)?;
-
-        assert!(result.is_some());
-        let FileActionInfo { key, is_add, .. } = result.unwrap();
-        assert_eq!(key.path, "file_with_dv.parquet");
-        assert!(matches!(
-            key.dv_unique_id.as_deref(),
-            Some("s3path/to/dv@100")
-        ));
-        assert!(is_add);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_checkpoint_deduplicator_filters_commit_duplicates() -> KernelResult<()> {
-        let mut seen = HashSet::new();
-
-        // Files "seen" during commit processing
-        seen.insert(FileActionKey::new("modified_in_commit.parquet", None));
-        seen.insert(FileActionKey::new(
-            "modified_with_dv.parquet",
-            Some("dv123".to_string()),
-        ));
-
-        let mut deduplicator = CheckpointDeduplicator::try_new(&seen, 0, 2, 3, None)?;
-
-        // File modified in commit - should be filtered from checkpoint
-        let commit_modified = FileActionKey::new("modified_in_commit.parquet", None);
-        assert!(
-            deduplicator.check_and_record_seen(commit_modified),
-            "Files seen in commits should be filtered from checkpoint"
-        );
-
-        // File with DV modified in commit - should be filtered
-        let commit_modified_dv =
-            FileActionKey::new("modified_with_dv.parquet", Some("dv123".to_string()));
-        assert!(
-            deduplicator.check_and_record_seen(commit_modified_dv),
-            "Files with DVs seen in commits should be filtered from checkpoint"
-        );
-
-        // File only in checkpoint - should NOT be filtered
-        let checkpoint_only = FileActionKey::new("checkpoint_only.parquet", None);
-        assert!(
-            !deduplicator.check_and_record_seen(checkpoint_only),
-            "Files only in checkpoint should not be filtered"
-        );
-
-        Ok(())
     }
 }

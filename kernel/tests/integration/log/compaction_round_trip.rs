@@ -18,7 +18,6 @@ use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt};
 use delta_kernel::plans::ir::nodes::Operator;
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::plans::{Operation, Plan, PlanExecutor};
-use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata};
 use delta_kernel::schema::{DataType, MetadataColumnSpec, StructField, schema_ref};
 use delta_kernel::snapshot::IncrementalReplay;
 use delta_kernel::table_changes::TableChanges;
@@ -856,56 +855,6 @@ async fn compaction_preserves_protocol_upgrades(
         );
     }
     assert!(reads.successful_paths().contains(&path));
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn parallel_metadata_uses_compaction_for_non_amt_tables(
-    #[values(false, true)] checkpoint: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let table = TestTableBuilder::new()
-        .with_log_state(
-            LogState::with_latest_version(6)
-                .maybe_with_checkpoint_at(checkpoint.then_some(2))
-                .with_compaction_ranges([(3, 5)]),
-        )
-        .with_schema(schema_ref! { nullable "id": INTEGER })
-        .build()?;
-    let (engine, reads) = test_engine(table.store().clone(), 1);
-    let snapshot = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
-    let scan = snapshot.scan_builder().build()?;
-    let mut expected = vec![];
-    for batch in scan.scan_metadata(engine.as_ref())? {
-        expected =
-            batch?.visit_scan_files(expected, |files: &mut Vec<String>, f| files.push(f.path))?;
-    }
-    let mut actual = vec![];
-    reads.clear();
-    let mut sequential = scan.parallel_scan_metadata(engine.clone())?;
-    for batch in sequential.by_ref() {
-        actual =
-            batch?.visit_scan_files(actual, |files: &mut Vec<String>, f| files.push(f.path))?;
-    }
-    if let AfterSequentialScanMetadata::Parallel { state, files } = sequential.finish()? {
-        let state = Arc::new(*state);
-        for file in files {
-            for batch in ParallelScanMetadata::try_new(engine.clone(), state.clone(), vec![file])? {
-                actual = batch?
-                    .visit_scan_files(actual, |files: &mut Vec<String>, f| files.push(f.path))?;
-            }
-        }
-    }
-    expected.sort();
-    actual.sort();
-    assert_eq!(actual.len(), 6);
-    assert_eq!(actual, expected);
-    assert!(
-        reads
-            .successful_paths()
-            .iter()
-            .any(|p| p.path().ends_with(".compacted.json"))
-    );
     Ok(())
 }
 

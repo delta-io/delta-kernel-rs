@@ -31,24 +31,21 @@ filtered-out benchmarks are not profiled.
 
 #### By benchmark name
 
-Benchmark names use the human-readable table name and spec file name. Read benchmarks also
-include the harness config name:
+Benchmark names use the human-readable table name and spec file name. Read metadata benchmarks
+retain the `/serial` suffix for comparisons against previous runs:
 
 ```
 {table_name}/{spec_file_name}               # snapshot construction
-{table_name}/{spec_file_name}/{config_name} # read
+{table_name}/{spec_file_name}/serial      # read metadata
 ```
 
 - `{table_name}` — the human-readable `name` from the table's `tableInfo.json`
 - `{spec_file_name}` — the spec filename without its `.json` extension (the `case_name`)
-- `{config_name}` — the read harness config from
-  [`bench-registry.json`](#registry-bench-registryjson), such as `serial` or `parallel2`
 
 Examples:
 ```
 crcVeryStale/snapshotLatest
 v1Checkpoint/readMetadataLatest/serial
-v2Checkpoint/readMetadataLatest/parallel2
 ```
 
 The filter argument is a regular expression, so you can create patterns to target the benchmarks that you want:
@@ -179,43 +176,6 @@ Examples:
 See [By tag (`BENCH_TAGS`)](#by-tag-bench_tags) for how tags work and [By benchmark name](#by-benchmark-name) for regex pattern examples. Results are posted automatically as a PR comment, comparing the PR branch against the base branch.
 CI timings are noisy and tend to run higher than on dedicated hardware, but proportional differences between branches are a rough signal for performance changes.
 
-## Registry (`bench-registry.json`)
-
-[`bench-registry.json`](bench-registry.json) maps read benchmarks to the harness configs they run.
-Each registered read workload expands into one Criterion benchmark per config, and the config
-`name` becomes the trailing path segment of the benchmark name (see
-[By benchmark name](#by-benchmark-name)). Snapshot-construction workloads construct a new snapshot
-each iteration and are not configured through the registry.
-
-The registry is a checked-in file under the crate root, separate from the spec files: the
-workload archive (`benchmarks/workloads/`) is downloaded at build time and gitignored, so configs
-that belong with the source live here and reference benchmarks by name.
-
-```json
-{
-  "10kAdds0CommitsSinceChkpt1V2Chkpt": {
-    "readMetadataLatest": [
-      { "name": "serial",    "parallelScan": "disabled" },
-      { "name": "parallel2", "parallelScan": { "enabled": { "numThreads": 2 } } }
-    ]
-  }
-}
-```
-
-- The file nests read config lists by table directory name then case name
-  (`{ table: { case: [configs] } }`).
-- A read benchmark whose `(table, case)` key is absent from the registry falls back to the built-in
-  serial config. An explicit but empty config list is rejected at load rather than silently
-  dropping the benchmark.
-- Config `name`s within a list must be unique and non-empty (they form the benchmark name's last
-  segment).
-
-Config-field value forms:
-
-- `parallelScan` (read configs): `"disabled"` or `{ "enabled": { "numThreads": <n> } }` — serde
-  externally-tagged, so the fieldless variant is a bare string and the parameterized variant a
-  single-key object.
-
 ## Workload data layout
 
 Each table lives in its own subdirectory under `benchmarks/workloads/benchmarks/`:
@@ -235,7 +195,7 @@ benchmarks/workloads/
 
 Workloads are downloaded from the DAT GitHub release and extracted to `benchmarks/workloads/` automatically by `build.rs` when the crate is built. A `.done` marker file is written on success to skip re-downloading on subsequent builds. To force a fresh download, delete `benchmarks/workloads/.done`.
 
-Workloads are discovered automatically by path. `load_all_workloads()` scans every subdirectory of `benchmarks/workloads/benchmarks/`, loading `tableInfo.json` and every spec file under `specs/`. The subdirectory name becomes the registry table key, the human-readable `name` from `tableInfo.json` becomes the benchmark identifier's first segment, and the spec filename (without extension) becomes the `case_name`.
+Workloads are discovered automatically by path. `load_all_workloads()` scans every subdirectory of `benchmarks/workloads/benchmarks/`, loading `tableInfo.json` and every spec file under `specs/`. The human-readable `name` from `tableInfo.json` becomes the benchmark identifier's first segment, and the spec filename (without extension) becomes the `case_name`.
 
 ## Current benchmarking workloads
 
@@ -305,7 +265,7 @@ KERNEL_BENCH_WORKLOAD_DIR=/path/to/my/tables \
 
 ### `TableInfo`
 
-Deserialized from `tableInfo.json`. Captures a human label (`name`) and `description`, Delta schema and protocol, log statistics (`logInfo`), physical data layout, table properties, and benchmark tags. The `name` field becomes the benchmark identifier's table segment, while the registry table key comes from the table's directory name. See [`workloads/src/models.rs`](../workloads/src/models.rs) for field-level documentation.
+Deserialized from `tableInfo.json`. Captures a human label (`name`) and `description`, Delta schema and protocol, log statistics (`logInfo`), physical data layout, table properties, and benchmark tags. The `name` field becomes the benchmark identifier's table segment. See [`workloads/src/models.rs`](../workloads/src/models.rs) for field-level documentation.
 
 #### Example
 
@@ -334,7 +294,7 @@ Deserialized from `tableInfo.json`. Captures a human label (`name`) and `descrip
 
 Deserialized from a JSON file in a table's `specs/` directory. Describes a single operation to benchmark (what to do, e.g. read at version 3). Two variants are supported:
 
-- **`Read`** — scan a table at an optional version (defaults to latest). A single `Read` spec expands into one benchmark per `ReadOperation` × `ReadConfig` combination — every relevant operation and parallelism mode is benchmarked. Currently only `ReadMetadata` is implemented; `ReadData` is not yet supported.
+- **`Read`** — scan a table at an optional version (defaults to latest). Each spec runs a `ReadMetadata` benchmark; `ReadData` is not yet supported.
 - **`SnapshotConstruction`** — measure the cost of building a `Snapshot` from scratch at an optional version (defaults to latest)
 
 Read specs:
@@ -380,31 +340,24 @@ Or with a specific version:
 
 ### `Workload`
 
-The concrete unit of work that gets benchmarked. Assembled when loading workloads by pairing a `Spec` (the operation) with a `TableInfo` (the table, whose directory determines `TableInfo::registry_table_key()`) and a `case_name`. A `Spec` file on its own solely describes an operation without context of the table it is performed on; when combined with a table, it becomes a `Workload`. A single table therefore produces multiple workloads, one for each spec file in its `specs/` directory.
-
-### `ReadConfig`
-
-Specifies runtime parameters for `Read` workloads that are not part of the spec JSON — currently whether to scan serially or in parallel, and how many threads to use. Multiple configs can be applied to the same workload to compare modes. Which configs run for a given benchmark is determined by the [registry](#registry-bench-registryjson).
+The concrete unit of work that gets benchmarked. Assembled when loading workloads by pairing a `Spec` (the operation) with a `TableInfo` (the table) and a `case_name`. A `Spec` file on its own solely describes an operation without context of the table it is performed on; when combined with a table, it becomes a `Workload`. A single table therefore produces multiple workloads, one for each spec file in its `specs/` directory.
 
 ### `WorkloadRunner`
 
-Owns all pre-built state for a workload (e.g. a pre-constructed `Snapshot`) so that `execute()` measures only the target operation. Read runners also carry the `ReadConfig` selected by the registry. Snapshot-construction runners always construct a new snapshot each iteration.
+Owns all pre-built state for a workload (e.g. a pre-constructed `Snapshot`) so that `execute()` measures only the target operation. Snapshot-construction runners always construct a new snapshot each iteration.
 
 
 ## Source Layout
 
 The workload spec data types (`TableInfo`, `Spec`, `Workload`, …) live in the shared
 [`delta_kernel_workloads`](../workloads/) crate, since the spec types are also used by the
-`acceptance` crate. The read harness config types (`ReadConfig`, `ParallelScan`) and the registry
-that maps read benchmarks to them are benchmark-specific and live in this crate.
+`acceptance` crate.
 
 | File | Purpose |
 |------|---------|
 | `../workloads/src/models.rs` | Workload spec types: `TableInfo`, `Spec`, `Workload`, `ReadOperation` |
 | `../workloads/src/predicate_parser.rs` | SQL WHERE clause to kernel `Predicate` parser |
-| `src/registry.rs` | Read harness config types and registry loader: `ReadConfig`, `ParallelScan`, `BenchRegistry` |
-| `bench-registry.json` | Checked-in registry mapping read benchmarks to their harness configs |
 | `src/runners.rs` | `WorkloadRunner` trait and implementations: `ReadMetadataRunner`, `SnapshotConstructionRunner` |
 | `src/utils.rs` | Workload loading: deserializes workloads from the extracted data directory |
-| `benches/workload_bench.rs` | Criterion entry point — loads workloads + registry, builds runners, drives benchmarks |
+| `benches/workload_bench.rs` | Criterion entry point — loads workloads, builds runners, drives benchmarks |
 | `build.rs` | Downloads and extracts benchmark workloads from the DAT GitHub release at build time |

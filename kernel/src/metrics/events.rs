@@ -2271,16 +2271,17 @@ impl Visit for FileReadAttrs {
 // ScanMetadataCompleted
 // ====================================================================
 
-/// Identifies which scan execution path produced a scan metadata metrics event.
+/// Identifies the source of a scan metadata metrics event.
+/// Kernel emits only [`ScanType::Full`].
 ///
 /// Serializes to the explicit `serialize` name on each variant for the `scan_type` span field
 /// (e.g. `SequentialPhase` -> `"sequential"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr, IntoStaticStr)]
 pub enum ScanType {
-    /// Sequential phase of [`crate::scan::Scan::parallel_scan_metadata`].
+    /// Legacy sequential phase, retained for compatibility.
     #[strum(serialize = "sequential")]
     SequentialPhase,
-    /// Parallel phase of [`crate::scan::Scan::parallel_scan_metadata`].
+    /// Legacy parallel phase, retained for compatibility.
     #[strum(serialize = "parallel")]
     ParallelPhase,
     /// Scan metadata from [`crate::scan::Scan::scan_metadata`].
@@ -2446,12 +2447,6 @@ pub(crate) fn load_type_from_attrs(attrs: &Attributes<'_>) -> SnapshotLoadType {
 }
 
 /// A `scan_metadata` scan emits one event with [`ScanType::Full`] after iterator exhaustion.
-/// Calling [`SequentialScanMetadata::finish`](crate::scan::SequentialScanMetadata::finish) emits
-/// a [`ScanType::SequentialPhase`] event. If it returns parallel work, the caller emits a
-/// [`ScanType::ParallelPhase`] event by calling
-/// [`ParallelState::log_metrics`](crate::scan::ParallelState::log_metrics) after all workers
-/// complete. The two phase events share an `operation_id`. Action counts and timings are
-/// phase-local, while `peak_hash_set_size` is the whole-scan high-water mark.
 #[derive(Debug, Clone)]
 pub struct ScanMetadataCompleted {
     pub ctx: MetricContext,
@@ -2483,8 +2478,7 @@ pub struct ScanMetadataCompleted {
     /// Total time spent transforming log actions into scan rows, including retry attempts.
     ///
     /// This includes extracting Add fields, parsing JSON statistics into typed columns, and
-    /// converting partition-value strings to their schema types. Concurrent transforms contribute
-    /// separately, so their total can exceed the wall-clock `duration`.
+    /// converting partition-value strings to their schema types.
     pub action_transform_time: Duration,
     /// Time spent evaluating predicates.
     pub predicate_eval_time: Duration,

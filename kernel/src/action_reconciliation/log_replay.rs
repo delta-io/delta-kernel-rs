@@ -36,8 +36,9 @@ use std::sync::{Arc, LazyLock};
 use url::Url;
 
 use crate::engine_data::{FilteredEngineData, GetData, RowVisitor, TypedGetData as _};
-use crate::log_replay::deduplicator::{Deduplicator as _, FileActionInfo};
-use crate::log_replay::{ActionsBatch, FileActionDeduplicator, FileActionKey, HasSelectionVector};
+use crate::log_replay::{
+    ActionsBatch, FileActionDeduplicator, FileActionInfo, FileActionKey, HasSelectionVector,
+};
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, column_name};
 use crate::utils::require;
 use crate::{KernelError, KernelResult, KernelResultIterator};

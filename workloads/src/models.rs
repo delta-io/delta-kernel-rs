@@ -80,14 +80,6 @@ impl TableInfo {
         })
     }
 
-    /// Returns the basename of [`Self::table_info_dir`] used as the benchmark registry table key.
-    ///
-    /// Returns `None` when the table info has no directory context or the basename is not valid
-    /// UTF-8.
-    pub fn registry_table_key(&self) -> Option<&str> {
-        self.table_info_dir.file_name()?.to_str()
-    }
-
     pub fn from_json_path<P: AsRef<Path>>(path: P) -> Result<Self, serde_json::Error> {
         let content = std::fs::read_to_string(path.as_ref()).map_err(serde_json::Error::io)?;
         let mut table_info: TableInfo = serde_json::from_str(&content)?;
@@ -530,31 +522,5 @@ mod tests {
     fn test_deserialize_spec_errors(#[case] json: &str, #[case] expected_msg: &str) {
         let error = serde_json::from_str::<Spec>(json).unwrap_err();
         assert!(error.to_string().contains(expected_msg));
-    }
-
-    #[test]
-    fn registry_table_key_uses_directory_basename_not_name_field() {
-        // The registry key is the directory basename, not the JSON `name` field.
-        let dir = tempfile::tempdir().unwrap();
-        let table_dir = dir.path().join("dirBasename");
-        std::fs::create_dir(&table_dir).unwrap();
-        let json = r#"{
-            "name": "humanLabel", "description": "d", "tablePath": "s3://b/t",
-            "schema": {"type": "struct", "fields": []},
-            "protocol": {"minReaderVersion": 1, "minWriterVersion": 2},
-            "logInfo": {"numAddFiles": 0, "numRemoveFiles": 0, "sizeInBytes": 0, "numCommits": 1, "numActions": 1},
-            "properties": {}, "dataLayout": {}, "tags": []
-        }"#;
-        std::fs::write(table_dir.join("tableInfo.json"), json).unwrap();
-
-        let table_info = TableInfo::from_json_path(table_dir.join("tableInfo.json")).unwrap();
-        assert_eq!(table_info.registry_table_key(), Some("dirBasename"));
-        assert_eq!(table_info.name, "humanLabel");
-    }
-
-    #[test]
-    fn registry_table_key_is_none_without_directory_context() {
-        let info = make_table_info(&[]);
-        assert_eq!(info.registry_table_key(), None);
     }
 }

@@ -121,14 +121,6 @@ fn load_specs_from_table(
         }
     }
 
-    if table_info.registry_table_key().is_none() {
-        return Err(format!(
-            "could not derive table name from directory {}",
-            table_dir.display()
-        )
-        .into());
-    }
-
     let spec_files = find_spec_files(&specs_dir)?;
 
     let mut workloads = Vec::new();
@@ -209,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn load_specs_from_table_uses_directory_basename_not_table_info_name() {
+    fn load_specs_from_table_preserves_workload_names() {
         // A remote `tablePath` skips the local `delta/` requirement, so only `tableInfo.json` and
         // `specs/` are needed.
         let root = tempfile::tempdir().unwrap();
@@ -236,10 +228,6 @@ mod tests {
 
         let workloads = load_specs_from_table(&table_dir, None).unwrap();
         assert_eq!(workloads.len(), 1);
-        assert_eq!(
-            workloads[0].table_info.registry_table_key(),
-            Some("dirBasename")
-        );
         assert_eq!(workloads[0].table_info.name, "humanLabel");
         assert_eq!(workloads[0].case_name, "readMetadataLatest");
     }
