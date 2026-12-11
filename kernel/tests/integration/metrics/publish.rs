@@ -56,12 +56,12 @@ async fn publish_reports_success_and_repeated_call_no_op() -> delta_kernel::Resu
         .and_then(|root| root.join(staged.as_ref()))
         .map_err(KernelError::from)?;
     let staged = LogPath::try_new(engine.storage_handler().head(&staged_location)?)?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let snapshot = Snapshot::builder_for(&table_url)
         .with_log_tail(vec![staged])
         .with_max_catalog_version(1)
         .build(&engine)?;
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
     // WHEN: publish the staged commit, then publish the returned snapshot again.
     let published = snapshot.publish(&engine, &PublishingCommitter)?;

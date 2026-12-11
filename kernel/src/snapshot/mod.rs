@@ -2616,14 +2616,14 @@ mod tests {
     ) {
         // GIVEN: staged paths for commits 1 and 2, with publication recorded for neither,
         // one, or both commits.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(max_published_version, crc_version, observed_crc);
         let engine = engine_with_published_commits();
         let original_segment = source.log_segment().clone();
         let committer = RecordingPublishCommitter::default();
 
         // WHEN: publish the remaining commits and return a snapshot with published paths.
-        let reporter = Arc::new(CapturingReporter::default());
-        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let published = source.publish(&engine, &committer).unwrap();
 
         // THEN: request publication only for unpublished commits; keep version, metadata, and CRC.
@@ -2707,6 +2707,8 @@ mod tests {
         #[values(None, Some(0), Some(1), Some(2))] published_through: Option<Version>,
     ) {
         // GIVEN: checkpoint 2 and a staged latest_commit_file, with no at-version CRC.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(published_through, None, false);
         let engine = engine_with_published_commits();
         let segment = source
@@ -2729,8 +2731,6 @@ mod tests {
         let engine = CountingEngine::new(Arc::new(engine));
 
         // WHEN: publish with nothing left in ascending_commit_files to copy.
-        let reporter = Arc::new(CapturingReporter::default());
-        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let result = source
             .publish(&engine, &FileSystemCommitter::new())
             .unwrap();
@@ -2785,6 +2785,8 @@ mod tests {
     #[test]
     fn test_publish_retry_after_committer_failure() {
         // GIVEN: commit 1 is published, and the committer fails its first attempt to publish 2.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(Some(1), Some(0), true);
         let engine = CountingEngine::new(Arc::new(engine_with_published_commits()));
         let original_segment = source.log_segment().clone();
@@ -2794,8 +2796,6 @@ mod tests {
         };
 
         // WHEN: publication fails.
-        let reporter = Arc::new(CapturingReporter::default());
-        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let result = source.publish(&engine, &committer);
 
         // THEN: report the failure and leave the input snapshot unchanged.
@@ -2827,6 +2827,8 @@ mod tests {
     #[test]
     fn test_publish_committer_error_retains_full_batch_after_partial_publication() {
         // GIVEN: two unpublished commits and a committer that writes one destination then fails.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(None, None, false);
         let engine = SyncEngine::in_memory();
         let committer = RecordingPublishCommitter {
@@ -2834,8 +2836,6 @@ mod tests {
             publish_first_before_failure: true,
             ..Default::default()
         };
-        let reporter = Arc::new(CapturingReporter::default());
-        let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
         // WHEN: the committer returns an error after publishing only commit 1.
         let result = source.publish(&engine, &committer);
@@ -2865,6 +2865,8 @@ mod tests {
     #[test]
     fn test_publish_snapshot_construction_failure_retains_completed_lookups() {
         // GIVEN: an inconsistent retained CRC that fails returned-snapshot validation.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(None, None, false);
         Arc::get_mut(&mut source).unwrap().crc = SnapshotCrc::try_new(
             Some(Arc::new(Crc {
@@ -2876,8 +2878,6 @@ mod tests {
         )
         .unwrap();
         let engine = engine_with_published_commits();
-        let reporter = Arc::new(CapturingReporter::default());
-        let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
         // WHEN: the committer and both HEAD requests succeed, then snapshot construction fails.
         let result = source.publish(&engine, &RecordingPublishCommitter::default());
@@ -2899,6 +2899,8 @@ mod tests {
         #[case] calls_per_attempt: usize,
     ) {
         // GIVEN: commit 1 exists, but commit 2 is missing from storage.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(max_published_version, None, false);
         let engine = engine_with_published_commits();
         let original_segment = source.log_segment().clone();
@@ -2911,8 +2913,6 @@ mod tests {
         let committer = RecordingPublishCommitter::default();
 
         // WHEN: resolve the published references while commit 2 is missing.
-        let reporter = Arc::new(CapturingReporter::default());
-        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let result = source.publish(&engine, &committer);
 
         // THEN: report the missing file and leave the original segment unchanged.
@@ -2959,6 +2959,8 @@ mod tests {
         #[case] error: &str,
     ) {
         // GIVEN: commit 2 needs publishing, with a non-catalog table or FileSystemCommitter.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(Some(1), None, false);
         if !catalog_managed {
             Arc::get_mut(&mut source).unwrap().table_configuration =
@@ -2977,8 +2979,6 @@ mod tests {
         let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: attempt to publish the snapshot.
-        let reporter = Arc::new(CapturingReporter::default());
-        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let result = source.publish(&engine, committer);
 
         // THEN: reject the unsupported table or committer before copying any files.
@@ -3000,6 +3000,8 @@ mod tests {
     #[case::missing_snapshot_version(false, "must end with snapshot version")]
     fn test_publish_rejects_missing_commit_versions(#[case] gap: bool, #[case] error: &str) {
         // GIVEN: a version 2 snapshot whose unpublished commit versions are [0, 2] or [1].
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(None, None, false);
         let files = &mut Arc::get_mut(&mut source)
             .unwrap()
@@ -3018,8 +3020,6 @@ mod tests {
         let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: attempt to publish with a missing version or missing final commit.
-        let reporter = Arc::new(CapturingReporter::default());
-        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let result = source.publish(&engine, &committer);
 
         // THEN: reject the incomplete commit list before calling the committer.
@@ -3035,6 +3035,8 @@ mod tests {
     #[test]
     fn test_publish_returns_original_filesystem_snapshot() {
         // GIVEN: a filesystem-managed snapshot containing only published commit paths.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(Some(2), None, false);
         let engine = engine_with_published_commits();
         let snapshot = Arc::get_mut(&mut source).unwrap();
@@ -3050,8 +3052,6 @@ mod tests {
         let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: call publish without any catalog commits to copy.
-        let reporter = Arc::new(CapturingReporter::default());
-        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let result = source
             .publish(&engine, &FileSystemCommitter::new())
             .unwrap();

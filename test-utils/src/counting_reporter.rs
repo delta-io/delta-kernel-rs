@@ -20,6 +20,11 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 /// required to avoid tracing callsite-cache poisoning. Returns a guard that uninstalls the
 /// subscriber when dropped.
 ///
+/// Install the reporter before constructing a [`Snapshot`](delta_kernel::Snapshot) and keep the
+/// guard alive through the operations under test. The snapshot stores its tracing span at
+/// construction; a different registry cannot look up that span. To exclude setup events from
+/// assertions, filter by [`MetricEvent`] variant.
+///
 /// This is the recommended way to wire a [`MetricsReporter`] into a test. Use it instead
 /// of hand-rolling [`ensure_metrics_compatible_global_subscriber`] +
 /// [`tracing_subscriber::registry()`] + [`set_default`] -- forgetting the first call
