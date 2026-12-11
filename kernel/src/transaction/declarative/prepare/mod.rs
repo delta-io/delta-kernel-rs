@@ -84,6 +84,7 @@ impl<S> Transaction<S, Declarative> {
                 self.commit_timestamp,
                 self.data_change,
                 relation.schema().contains(STATS_PARSED_NAME),
+                self.effective_table_config.stats_json_op(),
                 false, // adaptive_metadata_enabled
             );
             let remove_plan = project_to_actions(
