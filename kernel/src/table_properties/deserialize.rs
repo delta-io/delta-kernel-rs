@@ -379,6 +379,89 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_interval() {
+        assert_eq!(
+            parse_interval("interval 123 nanosecond").unwrap(),
+            Duration::from_nanos(123)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 nanoseconds").unwrap(),
+            Duration::from_nanos(123)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 microsecond").unwrap(),
+            Duration::from_micros(123)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 microseconds").unwrap(),
+            Duration::from_micros(123)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 millisecond").unwrap(),
+            Duration::from_millis(123)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 milliseconds").unwrap(),
+            Duration::from_millis(123)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 second").unwrap(),
+            Duration::from_secs(123)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 seconds").unwrap(),
+            Duration::from_secs(123)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 minute").unwrap(),
+            Duration::from_secs(123 * 60)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 minutes").unwrap(),
+            Duration::from_secs(123 * 60)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 hour").unwrap(),
+            Duration::from_secs(123 * 3600)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 hours").unwrap(),
+            Duration::from_secs(123 * 3600)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 day").unwrap(),
+            Duration::from_secs(123 * 86400)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 days").unwrap(),
+            Duration::from_secs(123 * 86400)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 week").unwrap(),
+            Duration::from_secs(123 * 604800)
+        );
+
+        assert_eq!(
+            parse_interval("interval 123 week").unwrap(),
+            Duration::from_secs(123 * 604800)
+        );
+    }
+
+    #[test]
     fn test_parse_compression_codec_accepts_all_variants_case_insensitively() {
         for (input, expected) in [
             ("uncompressed", Uncompressed),

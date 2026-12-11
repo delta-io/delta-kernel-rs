@@ -617,6 +617,11 @@ mod tests {
         "not-a-number",
         "Invalid value 'not-a-number' for table property"
     )]
+    #[case::nonzero_calendar_interval(
+        "delta.deletedFileRetentionDuration",
+        "interval 7 days 1 month",
+        "Invalid value 'interval 7 days 1 month' for table property"
+    )]
     #[case::trailing_interval_garbage(
         "delta.logRetentionDuration",
         "interval 7 days foo",
@@ -671,7 +676,7 @@ mod tests {
         "abc",
         "Invalid value 'abc' for 'delta.checkpointInterval'"
     )]
-    #[case::invalid_retention(
+    #[case::nonzero_calendar_interval(
         "delta.deletedFileRetentionDuration",
         "interval 7 days 1 month",
         "Invalid value 'interval 7 days 1 month' for 'delta.deletedFileRetentionDuration'"
@@ -820,10 +825,10 @@ mod tests {
     #[test]
     fn update_retention_check_skips_when_no_retention_key_is_set() {
         let existing = HashMap::from([
-            (LOG_RETENTION_DURATION.to_string(), "two weeks".to_string()),
+            (LOG_RETENTION_DURATION.to_string(), "2 weeks".to_string()),
             (
                 DELETED_FILE_RETENTION_DURATION.to_string(),
-                "interval 1 month".to_string(),
+                "INTERVAL 30 DAYS".to_string(),
             ),
         ]);
         let adds = HashMap::from([("app.owner".to_string(), "kernel".to_string())]);

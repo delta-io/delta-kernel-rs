@@ -40,6 +40,7 @@ fn signed_fixed_units_cancel(#[case] unit: &str, #[values("", "\n")] after_sign:
 }
 
 #[rstest]
+#[case::single_component("interval 7 days", Duration::from_secs(7 * 86_400))]
 #[case::reproduces_seven_days_one_hour("interval 7 days 1 hour", Duration::from_secs(169 * 3_600))]
 #[case::week_and_days("4 weeks 2 days", Duration::from_secs(30 * 86_400))]
 #[case::all_fixed_units(
@@ -143,8 +144,9 @@ fn rejects_fractions_on_other_units(
 #[case::only_whitespace(" \r\n\t ")]
 #[case::prefix_only("interval")]
 #[case::invalid_prefix("interval1 day")]
+#[case::no_interval("whatever")]
 #[case::repeated_prefix("interval interval 1 day")]
-#[case::missing_number("interval two weeks")]
+#[case::missing_number("interval two years")]
 #[case::missing_unit("interval 2")]
 #[case::missing_fractional_unit("1.2")]
 #[case::missing_separator("1day")]
@@ -174,7 +176,8 @@ fn rejects_fractions_on_other_units(
 #[case::negative("interval -25 hours")]
 #[case::negative_total("1 day -25 hours")]
 #[case::one_microsecond_negative("1 day -86400.000001 seconds")]
-#[case::nonzero_months("1 day 2 months")]
+#[case::nonzero_months("interval 2 months")]
+#[case::nonzero_months_in_compound("1 day 2 months")]
 #[case::nonzero_years("interval 2 years")]
 #[case::negative_net_months("1 year -13 months 1 day")]
 #[case::overflow_number("9223372036854775808 seconds")]
@@ -251,8 +254,6 @@ fn rejects_out_of_range_field_totals(#[case] input: &str) {
 }
 
 #[rstest]
-#[case::singular_nanosecond("interval 123 nanosecond", Duration::from_nanos(123))]
-#[case::plural_nanoseconds("interval 123 nanoseconds", Duration::from_nanos(123))]
 #[case::compound_nanoseconds("1 microsecond 123 nanoseconds", Duration::from_nanos(1_123))]
 #[case::signed_nanoseconds("1 microsecond -999 nanoseconds", Duration::from_nanos(1))]
 #[case::legacy_wide_seconds("interval 9223372036854775807 seconds", Duration::from_secs(i64::MAX as u64))]
@@ -285,6 +286,7 @@ fn rejects_invalid_kernel_interval_forms(#[case] input: &str) {
 #[case::uppercase_prefix_with_invalid_tail("INTERVAL 7 days foo", None)]
 #[case::negative_prefix_with_invalid_tail("interval -1 days foo", None)]
 #[case::no_legacy_prefix("40 days foo", None)]
+#[case::legacy_overflow("interval 9223372036854775807 days", None)]
 fn parses_stored_retention_properties(#[case] input: &str, #[case] expected: Option<Duration>) {
     let keys = [
         DELETED_FILE_RETENTION_DURATION,

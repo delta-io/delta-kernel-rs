@@ -1833,14 +1833,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_create_rejects_trailing_garbage_in_interval() {
+    #[rstest]
+    #[case::nonzero_calendar_interval(
+        DELETED_FILE_RETENTION_DURATION,
+        "interval 7 days 1 month",
+        "Invalid value 'interval 7 days 1 month' for 'delta.deletedFileRetentionDuration'"
+    )]
+    #[case::trailing_garbage(
+        LOG_RETENTION_DURATION,
+        "interval 30 days foo",
+        "Invalid value 'interval 30 days foo' for 'delta.logRetentionDuration'"
+    )]
+    fn test_create_rejects_invalid_retention_intervals(
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] expected: &str,
+    ) {
         assert_result_error_with_message(
-            validate_properties(HashMap::from([(
-                LOG_RETENTION_DURATION.to_string(),
-                "interval 30 days foo".to_string(),
-            )])),
-            "Invalid value 'interval 30 days foo' for 'delta.logRetentionDuration'",
+            validate_properties(HashMap::from([(key.to_string(), value.to_string())])),
+            expected,
         );
     }
 
