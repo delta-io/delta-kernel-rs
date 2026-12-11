@@ -1141,15 +1141,16 @@ pub(crate) fn build_stats_output_schemas(
                 stats.geometry_min_max,
             )?,
     };
-    // A scan that also returns JSON stats returns the bounds only there.
-    if stats.synthesize_json {
-        return Ok(schemas);
+    let Some(mut schemas) = schemas else {
+        return Ok(None);
+    };
+    // Declarative metadata plans cannot return collation bounds in `StatsOptions::all()` mode, so
+    // that mode leaves them out of `stats_parsed`.
+    if !stats.synthesize_json {
+        schemas =
+            table_configuration.add_collation_stats_output(schemas, &stats.collation_stats)?;
     }
-    Ok(schemas
-        .map(|schemas| {
-            table_configuration.add_collation_stats_output(schemas, &stats.collation_stats)
-        })
-        .transpose()?)
+    Ok(Some(schemas))
 }
 
 impl std::fmt::Debug for Scan {
