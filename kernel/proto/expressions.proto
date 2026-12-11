@@ -182,6 +182,7 @@ message CaseWhenBranch {
 }
 
 // Ordered branches and a required ELSE. All results must have the same logical type.
+// See delta_kernel::expressions::CaseWhenExpression for branch and evaluation requirements.
 message CaseWhenExpression {
   repeated CaseWhenBranch branches = 1;
   Expression else_expr = 2;
