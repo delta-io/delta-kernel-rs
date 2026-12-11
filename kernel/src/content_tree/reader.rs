@@ -14,7 +14,7 @@
 //! [`ReadContext`].
 
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::{iter, slice};
 
@@ -767,14 +767,13 @@ fn tracking_start(getters: &[&dyn GetData<'_>]) -> usize {
         .saturating_sub(TRACKING_COLUMNS.as_ref().0.len())
 }
 
-/// Iterator of `Add`-action batches for all live leaf manifests, read in a single request. The
-/// engine is expected to return each leaf's batches together and in request order, each tagged
-/// with the leaf's requested location in `_file`.
+/// Iterator of `Add`-action batches for all live leaf manifests, read in a single request.
 struct LeafToAddActions {
-    /// Leaves whose reads are still in progress, in request order, each with its location and
-    /// context. The front is the leaf currently being read.
-    pending: VecDeque<(String, LeafReadContext)>,
-    /// Batches of all leaves; `None` when there are no leaves.
+    /// Per-leaf contexts retained until the stream ends or an error poisons the reader.
+    pending: HashMap<String, LeafReadContext>,
+    /// Batches of all leaves; `None` when there are no leaves or the stream has ended.
+    /// Batches may arrive in any leaf order or interleaved, but each batch must contain rows from
+    /// a single leaf tagged in `_file`, with each leaf's batches and rows in file order.
     batches: Option<FileDataReadResultIterator>,
 }
 
@@ -801,7 +800,7 @@ impl LeafToAddActions {
                 dup.file_meta.location
             )));
         }
-        let (pending, files): (VecDeque<_>, Vec<_>) = leaves
+        let (pending, files): (HashMap<_, _>, Vec<_>) = leaves
             .into_iter()
             .filter(|leaf| !leaf.skipped)
             .map(|leaf| {
@@ -835,25 +834,13 @@ impl LeafToAddActions {
         Ok(Self { pending, batches })
     }
 
-    /// Converts one leaf batch with the context of the leaf named by its `_file` value. Leaves
-    /// before that one produced no further batches, so they are finished and dropped.
+    /// Converts a batch using the context of the leaf named by its `_file` value.
     fn convert_to_add_actions(
         &mut self,
         batch: &dyn EngineData,
     ) -> KernelResult<FilteredEngineData> {
         let file = file_path_of(batch)?;
-        while self
-            .pending
-            .front()
-            .is_some_and(|(location, _)| *location != file)
-        {
-            // The engine returns each leaf's batches together and in request order, so a leaf
-            // ahead of this batch's file has no batches left.
-            if let Some((location, context)) = self.pending.pop_front() {
-                context.finish(&location)?;
-            }
-        }
-        let Some((_, context)) = self.pending.front_mut() else {
+        let Some(context) = self.pending.get_mut(&file) else {
             return Err(KernelError::internal_error(format!(
                 "AMT leaf manifest batch from '{file}' matches no remaining leaf manifest"
             )));
@@ -870,11 +857,13 @@ impl Iterator for LeafToAddActions {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let Some(next) = self.batches.as_mut()?.next() else {
-                // Every remaining leaf is finished. Dropping the batches fuses the iterator.
+                // Dropping the batches fuses the iterator, including after a finish error.
+                // Sort by location so the first error is deterministic when multiple leaves fail.
                 self.batches = None;
-                let result = self
-                    .pending
-                    .drain(..)
+                let mut pending: Vec<_> = self.pending.drain().collect();
+                pending.sort_by(|(a, _), (b, _)| a.cmp(b));
+                let result = pending
+                    .into_iter()
                     .try_for_each(|(location, context)| context.finish(&location));
                 return result.err().map(Err);
             };
@@ -1433,7 +1422,6 @@ impl RowVisitor for LeafEntryVisitor {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::slice;
 
     use rstest::rstest;
@@ -1800,8 +1788,12 @@ mod tests {
     enum ReadShape {
         /// Forward reads unchanged.
         AsIs,
-        /// Emit a zero-row batch, then one batch per row, for every inner batch.
+        /// Split each inner batch into one-row batches interspersed with zero-row batches.
         Split,
+        /// Read files in reverse request order, splitting each into row batches.
+        Reverse,
+        /// Interleave row batches from all files.
+        Interleave,
     }
 
     /// A test [`ParquetHandler`] that reshapes `inner`'s reads per [`ReadShape`].
@@ -1824,6 +1816,45 @@ mod tests {
                         .read_parquet_files(files, schema, predicate)?
                         .flat_map(split_batch),
                 )),
+                ReadShape::Reverse => {
+                    let reversed: Vec<_> = files.iter().rev().cloned().collect();
+                    Ok(Box::new(
+                        self.inner
+                            .read_parquet_files(&reversed, schema, predicate)?
+                            .flat_map(split_batch),
+                    ))
+                }
+                ReadShape::Interleave => {
+                    let mut streams = files
+                        .iter()
+                        .map(|file| {
+                            Ok(self
+                                .inner
+                                .read_parquet_files(
+                                    slice::from_ref(file),
+                                    schema.clone(),
+                                    predicate.clone(),
+                                )?
+                                .flat_map(split_batch))
+                        })
+                        .collect::<KernelResult<Vec<_>>>()?;
+                    // Round-robin across per-file streams so batches from different files
+                    // interleave while preserving intra-file row order.
+                    let mut batches = Vec::new();
+                    loop {
+                        let mut any = false;
+                        for stream in &mut streams {
+                            if let Some(batch) = stream.next() {
+                                batches.push(batch);
+                                any = true;
+                            }
+                        }
+                        if !any {
+                            break;
+                        }
+                    }
+                    Ok(Box::new(batches.into_iter()))
+                }
             }
         }
 
@@ -1840,7 +1871,7 @@ mod tests {
         }
     }
 
-    /// Splits one read batch into a zero-row batch followed by one batch per row.
+    /// Splits one read batch into one-row batches interspersed with zero-row batches.
     fn split_batch(
         batch: KernelResult<Box<dyn EngineData>>,
     ) -> Vec<KernelResult<Box<dyn EngineData>>> {
@@ -1849,7 +1880,7 @@ mod tests {
             Err(e) => return vec![Err(e)],
         };
         iter::once(batch.slice(0, 0))
-            .chain((0..batch.num_rows()).map(|row| batch.slice(row, 1)))
+            .chain((0..batch.num_rows()).flat_map(|row| [batch.slice(row, 1), batch.slice(row, 0)]))
             .map(|slice| Ok(Box::new(ArrowEngineData::new(slice)) as Box<dyn EngineData>))
             .collect()
     }
@@ -2366,6 +2397,77 @@ mod tests {
     }
 
     #[rstest]
+    #[case::reversed(
+        ReadShape::Reverse,
+        &["b1.parquet", "b2.parquet", "a0.parquet", "a2.parquet"]
+    )]
+    #[case::interleaved(
+        ReadShape::Interleave,
+        &["a0.parquet", "b1.parquet", "a2.parquet", "b2.parquet"]
+    )]
+    fn leaf_actions_handle_unordered_batches_with_manifest_dvs(
+        #[case] shape: ReadShape,
+        #[case] expected_order: &[&str],
+    ) {
+        // GIVEN: two seeded leaves (`a` with base row ID 1000 and DV removing index 1; `b` with
+        // base row ID 9000 and DV removing index 0) plus an empty leaf in between.
+        let engine = shaped_engine(shape);
+        let a = write_leaf(
+            &engine,
+            "metadata/a.parquet",
+            &[
+                leaf_entry("a0.parquet", 100, 10, None, None, None),
+                leaf_entry("a1.parquet", 200, 20, None, None, None),
+                leaf_entry("a2.parquet", 300, 30, None, None, None),
+            ],
+            5,
+            1000,
+        );
+        let empty = write_leaf(&engine, "metadata/empty.parquet", &[], 6, 5000);
+        let b = write_leaf(
+            &engine,
+            "metadata/b.parquet",
+            &[
+                leaf_entry("b0.parquet", 400, 4, None, None, None),
+                leaf_entry("b1.parquet", 500, 5, None, None, None),
+                leaf_entry("b2.parquet", 600, 6, None, None, None),
+            ],
+            7,
+            9000,
+        );
+        let checkpoint = write_root(
+            &engine,
+            &[with_manifest_dv(a, &[1]), empty, with_manifest_dv(b, &[0])],
+        );
+
+        // WHEN: the tree is read through a reversing or interleaving Parquet handler.
+        let actual = read_tree(&engine, &checkpoint).unwrap();
+
+        // THEN: actions arrive in the shaped order, and DV-removed entries (`a1`, `b0`) are
+        // dropped while still advancing `firstRowId` within their own leaf (`a2` at 1000+10+20,
+        // `b1` at 9000+4, `b2` at 9004+5).
+        let order: Vec<_> = actual
+            .iter()
+            .flat_map(|batch| action_paths(batch, ADD_NAME))
+            .collect();
+        assert_eq!(order, expected_order);
+
+        let mut rows: Vec<_> = actual
+            .iter()
+            .flat_map(|batch| (0..batch.num_rows()).map(|i| batch.slice(i, 1)))
+            .collect();
+        rows.sort_by_key(|row| action_paths(row, ADD_NAME)[0].clone());
+        let expected = [
+            ("a0.parquet", 100, 1000, 5),
+            ("a2.parquet", 300, 1030, 5),
+            ("b1.parquet", 500, 9004, 7),
+            ("b2.parquet", 600, 9009, 7),
+        ]
+        .map(|row| expected_adds(&engine, &[row]));
+        assert_eq!(rows, expected);
+    }
+
+    #[rstest]
     #[case::unexpected_file(
         Scalar::from("memory:///table/other.parquet"),
         "batch from 'memory:///table/other.parquet' matches no remaining leaf manifest"
@@ -2378,7 +2480,7 @@ mod tests {
         let engine = SyncEngine::new();
         let leaf = "memory:///table/leaf.parquet".to_string();
         let mut actions = LeafToAddActions {
-            pending: VecDeque::from([(
+            pending: HashMap::from([(
                 leaf,
                 LeafReadContext::new(&engine, &valid_parent(), None, &read_ctx()).unwrap(),
             )]),
@@ -2393,6 +2495,68 @@ mod tests {
             .create_many(schema, vec![vec![file]])
             .unwrap();
         assert_result_error_with_message(actions.convert_to_add_actions(batch.as_ref()), message);
+    }
+
+    #[rstest]
+    #[case::unknown_file(Some(Scalar::from("memory:///table/unknown.parquet")), false)]
+    #[case::null_file(Some(Scalar::Null(DataType::STRING)), false)]
+    #[case::read_error(None, false)]
+    #[case::cancelled(None, true)]
+    fn leaf_actions_poison_all_contexts_after_error(
+        #[case] bad_file: Option<Scalar>,
+        #[case] cancelled: bool,
+    ) {
+        // GIVEN: two active leaf contexts and a stream with one valid batch, one failing batch,
+        // and two follow-up batches for both leaves.
+        let engine = SyncEngine::new();
+        let a = "memory:///table/a.parquet";
+        let b = "memory:///table/b.parquet";
+        let batch = |file: Scalar| {
+            let entries = entry_batch(
+                &engine,
+                &[leaf_entry("data.parquet", 1, 10, None, None, None)],
+            );
+            let schema = schema_ref! { nullable LEAF_FILE_PATH_COLUMN: STRING };
+            append_helper_column(entries.as_ref(), &schema, DataType::STRING, vec![file]).unwrap()
+        };
+        let error = match bad_file {
+            Some(file) => Ok(batch(file)),
+            None if cancelled => Err(KernelError::Cancelled),
+            None => Err(KernelError::generic("read error")),
+        };
+        let contexts = [a, b].map(|file| {
+            (
+                file.to_string(),
+                LeafReadContext::new(&engine, &valid_parent(), None, &read_ctx()).unwrap(),
+            )
+        });
+        let mut actions = LeafToAddActions {
+            pending: HashMap::from(contexts),
+            batches: Some(Box::new(
+                vec![
+                    Ok(batch(a.into())),
+                    error,
+                    Ok(batch(b.into())),
+                    Ok(batch(a.into())),
+                ]
+                .into_iter(),
+            )),
+        };
+
+        // WHEN: the first valid batch succeeds and the next batch triggers the error.
+        assert!(actions.next().unwrap().is_ok());
+        let first_error = actions.next().unwrap().err().unwrap();
+
+        // THEN: the error poisons all contexts, later batches for both leaves fail, and the
+        // iterator fuses at EOF.
+        if cancelled {
+            assert!(matches!(first_error, KernelError::Cancelled));
+        }
+        assert!(actions.pending.is_empty());
+        assert!(actions.next().unwrap().is_err());
+        assert!(actions.next().unwrap().is_err());
+        assert!(actions.next().is_none());
+        assert!(actions.next().is_none());
     }
 
     #[rstest]
@@ -2633,6 +2797,88 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::empty_leaf(false, true, "metadata/empty.parquet' has 0 entries")]
+    #[case::populated_leaf(true, false, "metadata/a.parquet' has 2 entries")]
+    #[case::both_leaves_deterministic(true, true, "metadata/a.parquet' has 2 entries")]
+    fn leaf_actions_finish_all_unordered_leaves_at_eof(
+        #[values(ReadShape::Reverse, ReadShape::Interleave)] shape: ReadShape,
+        #[case] invalid_a: bool,
+        #[case] invalid_empty: bool,
+        #[case] message: &str,
+    ) {
+        // GIVEN: two populated leaves, one empty leaf, and one skipped missing leaf, with
+        // out-of-bounds manifest DVs attached according to the test case.
+        let engine = shaped_engine(shape);
+        let a = write_leaf(
+            &engine,
+            "metadata/a.parquet",
+            &[
+                leaf_entry("a0.parquet", 1, 1, None, None, None),
+                leaf_entry("a1.parquet", 1, 1, None, None, None),
+            ],
+            5,
+            100,
+        );
+        let empty = write_leaf(&engine, "metadata/empty.parquet", &[], 6, 200);
+        let b = write_leaf(
+            &engine,
+            "metadata/b.parquet",
+            &[
+                leaf_entry("b0.parquet", 1, 1, None, None, None),
+                leaf_entry("b1.parquet", 1, 1, None, None, None),
+            ],
+            7,
+            300,
+        );
+        let a = if invalid_a {
+            with_manifest_dv(a, &[2])
+        } else {
+            a
+        };
+        let empty = if invalid_empty {
+            with_manifest_dv(empty, &[0])
+        } else {
+            empty
+        };
+        let skipped = missing_leaf();
+        let mut leaves = collect_leaf_refs(&[&[a, skipped, empty, b]]).unwrap();
+        leaves[1].skipped = true;
+
+        // WHEN: all leaf batches are consumed in reversed or interleaved order until EOF.
+        let mut actions = LeafToAddActions::try_new(
+            &engine,
+            leaves,
+            ManifestReadSchema::new(None).leaf,
+            &read_ctx(),
+            None,
+        )
+        .unwrap();
+        let mut paths = Vec::new();
+        loop {
+            match actions.next().unwrap() {
+                Ok(batch) => {
+                    let batch = filtered_to_batch(batch).try_into_record_batch().unwrap();
+                    paths.extend(action_paths(&batch, ADD_NAME));
+                }
+                Err(e) => {
+                    assert!(e.to_string().contains(message), "{e}");
+                    break;
+                }
+            }
+        }
+
+        // THEN: all live entries were emitted before EOF, the deterministic finish error surfaced
+        // at EOF, pending contexts were drained, and the iterator fused.
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["a0.parquet", "a1.parquet", "b0.parquet", "b1.parquet"]
+        );
+        assert!(actions.pending.is_empty());
+        assert!(actions.next().is_none());
+    }
+
     #[test]
     fn read_add_actions_from_amt_errors_on_every_batch_after_first_leaf_error() {
         let engine = shaped_engine(ReadShape::Split);
@@ -2684,6 +2930,26 @@ mod tests {
             read_tree(&engine, &checkpoint),
             "references leaf manifest 'memory:///table/metadata/leaf.parquet' more than once",
         );
+    }
+
+    #[rstest]
+    fn leaf_actions_reject_duplicate_locations_including_skipped_leaves(
+        #[values(false, true)] first_skipped: bool,
+        #[values(false, true)] second_skipped: bool,
+    ) {
+        let engine = SyncEngine::in_memory();
+        let leaf = write_leaf(&engine, "metadata/leaf.parquet", &[], 5, 100);
+        let mut leaves = collect_leaf_refs(&[&[leaf.clone(), leaf]]).unwrap();
+        leaves[0].skipped = first_skipped;
+        leaves[1].skipped = second_skipped;
+        let result = LeafToAddActions::try_new(
+            &engine,
+            leaves,
+            ManifestReadSchema::new(None).leaf,
+            &read_ctx(),
+            None,
+        );
+        assert!(matches!(result, Err(KernelError::InvalidCheckpoint(_))));
     }
 
     /// Root and leaf entry locations are encoded into `add.path`; a deleted entry's location is
