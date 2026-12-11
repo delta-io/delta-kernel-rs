@@ -5,6 +5,8 @@ use delta_kernel_derive::internal_api;
 use super::{CreateTable, ExecutionMode, Transaction};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX};
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, parse_clustering_columns};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::content_tree::file_metadata::ADAPTIVE_METADATA_DOMAIN_NAME;
 use crate::error::KernelError;
 use crate::row_tracking::{
     ROW_TRACKING_DOMAIN_NAME, ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata,
@@ -110,7 +112,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 + self.user_domain_removals.len(),
         );
 
-        // Validate system-domain additions produced by create-table transforms.
+        // Validate system-generated domain additions.
         for dm in &self.system_domain_metadata_additions {
             let domain = dm.domain();
 
@@ -196,6 +198,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let required_feature = match domain {
             ROW_TRACKING_DOMAIN_NAME => Some(TableFeature::RowTracking),
             CLUSTERING_DOMAIN_NAME => Some(TableFeature::ClusteredTable),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            ADAPTIVE_METADATA_DOMAIN_NAME => Some(TableFeature::AdaptiveMetadataPreview),
             _ => {
                 return Err(KernelError::generic(format!(
                     "Unknown system domain '{domain}'. Only known system domains are allowed."

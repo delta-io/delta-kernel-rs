@@ -131,7 +131,7 @@ pub(crate) fn field_id_to_statistics_base(field_id: i32) -> Option<i32> {
 
 /// Whether `field_id` is a data field ID, one whose stats struct fits in the stats field ID range.
 /// Reserved metadata field IDs are not data field IDs, even though they have stats.
-fn is_data_field_id(field_id: i32) -> bool {
+pub(crate) fn is_data_field_id(field_id: i32) -> bool {
     (0..=MAX_DATA_FIELD_ID).contains(&field_id)
 }
 
