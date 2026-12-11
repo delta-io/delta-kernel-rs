@@ -146,13 +146,12 @@ events from the same snapshot load together.
 
 ### Scan metadata events
 
-`ScanMetadataCompleted` describes log replay work after a scan completes:
+`ScanMetadataCompleted` describes log replay work when the `scan_metadata` iterator is exhausted:
 
 | Field | Meaning |
 |-------|---------|
 | `ctx.operation_id` | Unique ID for this scan, useful for correlation. |
-| `scan_type` | Which scan path produced the event (see below). |
-| `duration` | Wall-clock time from scan start to iterator exhaustion. |
+| `duration` | Wall-clock time from scan start until the iterator is exhausted. |
 | `num_add_files_seen` | Add actions in replay input before predicate filtering and deduplication. Includes checkpoint and delta files. |
 | `num_add_files_seen_from_delta_files` | Add actions in delta-file replay input before predicate filtering and deduplication. |
 | `num_selected_add_files` | Add files that survived log replay. These are the files your connector reads. |
@@ -164,13 +163,6 @@ events from the same snapshot load together.
 | `dedup_visitor_time_ns` | Nanoseconds spent in the deduplication visitor. |
 | `action_transform_time_ns` | Total nanoseconds spent transforming log actions into scan rows, including parsing JSON statistics into typed columns and retry attempts. |
 | `predicate_eval_time_ns` | Nanoseconds spent evaluating predicates. |
-
-#### The ScanType enum
-
-The `scan_type` field tells you which scan execution path produced the event:
-
-`Scan::scan_metadata()` emits `ScanType::Full` after replay completes. The legacy
-`SequentialPhase` and `ParallelPhase` values remain for compatibility but are no longer emitted.
 
 ### Storage and file I/O events
 

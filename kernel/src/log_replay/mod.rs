@@ -26,7 +26,7 @@ use crate::{EngineData, KernelResult};
 
 /// The subset of file action fields that uniquely identifies it in the log, used for deduplication
 /// of adds and removes during log replay.
-#[derive(Debug, Hash, Eq, PartialEq, serde::Serialize, serde::Deserialize, Clone)]
+#[derive(Debug, Hash, Eq, PartialEq, Clone)]
 pub struct FileActionKey {
     path: String,
     dv_unique_id: Option<String>,

@@ -1,16 +1,20 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use delta_kernel::metrics::WithMetricsReporterLayer;
+use delta_kernel_benchmarks::registry::BenchRegistry;
 use delta_kernel_benchmarks::runners::{
-    SnapshotConstructionRunner, WorkloadRunner, benchmark_name, create_read_runner,
-    read_metadata_benchmark_name,
+    SnapshotConstructionRunner, WorkloadRunner, benchmark_name, configured_benchmark_name,
+    create_read_runner,
 };
 use delta_kernel_benchmarks::utils::load_all_workloads;
 use delta_kernel_workloads::models::{ReadOperation, Spec};
 use test_utils::CountingReporter;
 use tracing_subscriber::util::SubscriberInitExt;
+
+const REGISTRY_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench-registry.json");
 
 // Loads all workloads and sets up a shared runtime, then registers each as a top-level benchmark.
 // For each workload, builds a runner that encapsulates the state (table info, engine, etc.)
@@ -23,6 +27,12 @@ fn workload_benchmarks(c: &mut Criterion) {
         Err(e) => panic!("Failed to load workloads: {e}"),
     };
 
+    let registry = BenchRegistry::load_from_path(Path::new(REGISTRY_PATH))
+        .expect("Failed to load bench-registry.json");
+    registry
+        .validate(&workloads)
+        .expect("bench-registry.json must match the loaded workload types");
+
     let reporter = Arc::new(CountingReporter::new());
     tracing_subscriber::registry()
         .with_metrics_reporter_layer(reporter.clone())
@@ -34,16 +44,22 @@ fn workload_benchmarks(c: &mut Criterion) {
         let case_name = &workload.case_name;
         match &workload.spec {
             Spec::Read(read_spec) => {
-                let name = read_metadata_benchmark_name(&workload.table_info, case_name);
-                let runner = create_read_runner(
-                    name,
-                    read_spec,
-                    ReadOperation::ReadMetadata,
-                    &workload.table_info,
-                    runtime.clone(),
-                )
-                .expect("Failed to create read runner");
-                run_benchmark(c, runner.as_ref(), &reporter);
+                let configs = registry
+                    .read_configs(workload)
+                    .expect("loaded workload must have a registry table key");
+                for config in configs {
+                    let name =
+                        configured_benchmark_name(&workload.table_info, case_name, &config.name);
+                    let runner = create_read_runner(
+                        name,
+                        read_spec,
+                        ReadOperation::ReadMetadata,
+                        &workload.table_info,
+                        runtime.clone(),
+                    )
+                    .expect("Failed to create read runner");
+                    run_benchmark(c, runner.as_ref(), &reporter);
+                }
             }
             Spec::SnapshotConstruction(snapshot_construction_spec) => {
                 let name = benchmark_name(&workload.table_info, case_name);

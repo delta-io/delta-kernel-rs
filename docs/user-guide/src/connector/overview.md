@@ -160,8 +160,8 @@ Building a connector typically involves these steps:
      [Appending data](../writing/append.md)
 
 4. **Handle distribution** (if your engine is distributed):
-   - Serialize scan metadata and transaction state to ship to workers
-   - Collect results from workers and commit on the driver
+   - Send selected file metadata to workers for reads
+   - Send write state to workers and commit their results on the driver
    - See [Advanced reads with scan_metadata()](../reading/scan_metadata.md)
 
 ## What's next

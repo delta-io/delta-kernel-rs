@@ -61,26 +61,6 @@ impl From<&kernel::MetricContext> for MetricContext {
 // error.rs. Not all variants cause conflicts, but since they refer to common kernel concepts we
 // prefix all enums to avoid future issues.
 
-/// Which scan execution path produced a [`ScanMetadataCompleted`] event.
-///
-/// cbindgen:prefix-with-name=true
-#[repr(C)]
-pub enum ScanType {
-    SequentialPhase,
-    ParallelPhase,
-    Full,
-}
-
-impl From<kernel::ScanType> for ScanType {
-    fn from(t: kernel::ScanType) -> Self {
-        match t {
-            kernel::ScanType::SequentialPhase => Self::SequentialPhase,
-            kernel::ScanType::ParallelPhase => Self::ParallelPhase,
-            kernel::ScanType::Full => Self::Full,
-        }
-    }
-}
-
 /// Why a transaction commit did not succeed.
 ///
 /// cbindgen:prefix-with-name=true
@@ -816,7 +796,6 @@ pub struct ParquetReadCompleted {
 pub struct ScanMetadataCompleted {
     pub ctx: MetricContext,
     pub table_type: TableType,
-    pub scan_type: ScanType,
     pub duration_ns: u64,
     pub num_add_files_seen: u64,
     pub num_add_files_seen_from_delta_files: u64,
@@ -1158,7 +1137,6 @@ impl MetricEvent {
             K::ScanMetadataCompleted(kernel::ScanMetadataCompleted {
                 ctx,
                 table_type,
-                scan_type,
                 duration,
                 num_add_files_seen,
                 num_add_files_seen_from_delta_files,
@@ -1174,7 +1152,6 @@ impl MetricEvent {
             }) => Self::ScanMetadataCompleted(ScanMetadataCompleted {
                 ctx: ctx.into(),
                 table_type: (*table_type).into(),
-                scan_type: (*scan_type).into(),
                 duration_ns: duration_ns(*duration),
                 num_add_files_seen: *num_add_files_seen,
                 num_add_files_seen_from_delta_files: *num_add_files_seen_from_delta_files,
@@ -1974,7 +1951,6 @@ mod tests {
                 ..kernel::MetricContext::new(id)
             },
             table_type: kernel::TableType::CatalogManaged,
-            scan_type: kernel::ScanType::ParallelPhase,
             duration: Duration::from_nanos(13),
             num_add_files_seen: 17,
             num_add_files_seen_from_delta_files: 18,
@@ -1997,10 +1973,6 @@ mod tests {
             let cid = Option::from(&e.ctx.correlation_id)
                 .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
             assert_eq!(cid.as_deref(), Some("scan-req"));
-            assert_eq!(
-                discriminant(&e.scan_type),
-                discriminant(&ScanType::ParallelPhase)
-            );
             assert_eq!(e.duration_ns, 13);
             assert_eq!(e.num_add_files_seen, 17);
             assert_eq!(e.num_add_files_seen_from_delta_files, 18);

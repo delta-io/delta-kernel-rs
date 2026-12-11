@@ -1593,6 +1593,7 @@ dependencies = [
  "delta_kernel_workloads",
  "flate2",
  "object_store 0.12.5",
+ "serde",
  "serde_json",
  "sha2",
  "tar",

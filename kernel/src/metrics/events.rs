@@ -2268,37 +2268,6 @@ impl Visit for FileReadAttrs {
 }
 
 // ====================================================================
-// ScanMetadataCompleted
-// ====================================================================
-
-/// Identifies the source of a scan metadata metrics event.
-/// Kernel emits only [`ScanType::Full`].
-///
-/// Serializes to the explicit `serialize` name on each variant for the `scan_type` span field
-/// (e.g. `SequentialPhase` -> `"sequential"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr, IntoStaticStr)]
-pub enum ScanType {
-    /// Legacy sequential phase, retained for compatibility.
-    #[strum(serialize = "sequential")]
-    SequentialPhase,
-    /// Legacy parallel phase, retained for compatibility.
-    #[strum(serialize = "parallel")]
-    ParallelPhase,
-    /// Scan metadata from [`crate::scan::Scan::scan_metadata`].
-    #[strum(serialize = "full")]
-    Full,
-}
-
-impl ScanType {
-    fn parse_lenient(s: &str) -> Self {
-        Self::from_str(s).unwrap_or_else(|e| {
-            warn!("Invalid scan_type '{s}' on span: {e}. Using Full.");
-            Self::Full
-        })
-    }
-}
-
-// ====================================================================
 // SnapshotLoadMetricContext and shared span fields
 // ====================================================================
 
@@ -2446,15 +2415,13 @@ pub(crate) fn load_type_from_attrs(attrs: &Attributes<'_>) -> SnapshotLoadType {
     v.0
 }
 
-/// A `scan_metadata` scan emits one event with [`ScanType::Full`] after iterator exhaustion.
+/// Reports log replay work when the [`crate::scan::Scan::scan_metadata`] iterator is exhausted.
 #[derive(Debug, Clone)]
 pub struct ScanMetadataCompleted {
     pub ctx: MetricContext,
     /// Whether the scanned table is path-based or catalog-managed.
     pub table_type: TableType,
-    /// Which scan execution path produced this event.
-    pub scan_type: ScanType,
-    /// Wall-clock time from scan start to iterator exhaustion.
+    /// Wall-clock time from scan start until the iterator is exhausted.
     pub duration: Duration,
     /// Add actions in replay input before predicate filtering and deduplication. Includes
     /// checkpoint and delta files.
@@ -2496,7 +2463,6 @@ impl ScanMetadataCompleted {
                 ..MetricContext::new(MetricId(v.operation_id))
             },
             table_type: TableType::from_catalog_managed(v.is_catalog_managed),
-            scan_type: ScanType::parse_lenient(&v.scan_type),
             duration: Duration::from_nanos(v.duration_ns),
             num_add_files_seen: v.num_add_files_seen,
             num_add_files_seen_from_delta_files: v.num_add_files_seen_from_delta_files,
@@ -2523,7 +2489,6 @@ impl fmt::Display for ScanMetadataCompleted {
                     ..
                 },
             table_type,
-            scan_type,
             duration,
             num_add_files_seen,
             num_add_files_seen_from_delta_files,
@@ -2540,7 +2505,7 @@ impl fmt::Display for ScanMetadataCompleted {
         write!(
             f,
             "ScanMetadataCompleted(id={operation_id}, table_type={table_type}, \
-             correlation_id={correlation_id:?}, scan_type={scan_type}, duration={duration:?}, \
+             correlation_id={correlation_id:?}, duration={duration:?}, \
              add_files_seen={num_add_files_seen}, \
              add_files_seen_from_delta_files={num_add_files_seen_from_delta_files}, \
              selected_add_files={num_selected_add_files}, \
@@ -2560,7 +2525,6 @@ struct ScanMetadataCompletedAttrs {
     operation_id: Uuid,
     is_catalog_managed: bool,
     correlation_id: Option<Arc<str>>,
-    scan_type: String,
     duration_ns: u64,
     num_add_files_seen: u64,
     num_add_files_seen_from_delta_files: u64,
@@ -2613,8 +2577,6 @@ impl Visit for ScanMetadataCompletedAttrs {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if let Some(id) = record_operation_id(field, value, ScanMetadataCompleted::SPAN_NAME) {
             self.operation_id = id.0;
-        } else if field.name() == "scan_type" {
-            self.scan_type = format!("{value:?}");
         }
     }
 }
@@ -2837,7 +2799,6 @@ pub(crate) fn emit_scan_metadata_completed(e: &ScanMetadataCompleted) {
         operation_id = %e.ctx.operation_id,
         is_catalog_managed = e.table_type.is_catalog_managed(),
         correlation_id = e.ctx.correlation_id.as_deref().unwrap_or(""),
-        scan_type = %e.scan_type,
         duration_ns = e.duration.as_nanos() as u64,
         num_add_files_seen = e.num_add_files_seen,
         num_add_files_seen_from_delta_files = e.num_add_files_seen_from_delta_files,
@@ -3140,29 +3101,6 @@ mod tests {
         assert_eq!(mode.as_ref(), wire);
         assert_eq!(mode.to_string(), wire);
         assert_eq!(CheckpointWriteMode::from_str(wire).unwrap(), mode);
-    }
-
-    #[rstest]
-    #[case::sequential(ScanType::SequentialPhase, "sequential")]
-    #[case::parallel(ScanType::ParallelPhase, "parallel")]
-    #[case::full(ScanType::Full, "full")]
-    fn scan_type_serializes_to_wire_name_and_parses_back(
-        #[case] scan_type: ScanType,
-        #[case] wire: &str,
-    ) {
-        let serialized: &'static str = scan_type.into();
-        assert_eq!(serialized, wire);
-        assert_eq!(ScanType::from_str(wire).unwrap(), scan_type);
-    }
-
-    #[rstest]
-    #[case::known("parallel", ScanType::ParallelPhase)]
-    #[case::unknown_defaults_to_full("totally_unknown", ScanType::Full)]
-    fn scan_type_parse_lenient_maps_unknown_to_full(
-        #[case] value: &str,
-        #[case] expected: ScanType,
-    ) {
-        assert_eq!(ScanType::parse_lenient(value), expected);
     }
 
     #[rstest]

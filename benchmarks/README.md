@@ -21,8 +21,8 @@ samply record cargo bench -p delta_kernel_benchmarks --bench workload_bench "som
 
 ### I/O profiles
 
-Metrics collection is enabled during the timed iterations, including on worker threads, so the
-benchmarks measure metrics-enabled execution and can detect performance regressions in reporting.
+Metrics collection stays enabled during timed iterations so the benchmarks can detect regressions
+in reporting overhead.
 After each selected benchmark finishes timing, the harness resets the counters and runs one extra,
 untimed iteration to print its `[io]` summary. The summary excludes runner setup and timed iterations;
 filtered-out benchmarks are not profiled.
@@ -32,15 +32,16 @@ filtered-out benchmarks are not profiled.
 #### By benchmark name
 
 Benchmark names use the human-readable table name and spec file name. Read metadata benchmarks
-retain the `/serial` suffix for comparisons against previous runs:
+include a [registry config](#registry-bench-registryjson) suffix, `/serial` by default:
 
 ```
 {table_name}/{spec_file_name}               # snapshot construction
-{table_name}/{spec_file_name}/serial      # read metadata
+{table_name}/{spec_file_name}/{config_name} # read metadata
 ```
 
 - `{table_name}` — the human-readable `name` from the table's `tableInfo.json`
 - `{spec_file_name}` — the spec filename without its `.json` extension (the `case_name`)
+- `{config_name}` — the read harness config's `name`
 
 Examples:
 ```
@@ -176,6 +177,14 @@ Examples:
 See [By tag (`BENCH_TAGS`)](#by-tag-bench_tags) for how tags work and [By benchmark name](#by-benchmark-name) for regex pattern examples. Results are posted automatically as a PR comment, comparing the PR branch against the base branch.
 CI timings are noisy and tend to run higher than on dedicated hardware, but proportional differences between branches are a rough signal for performance changes.
 
+## Registry (`bench-registry.json`)
+
+[`bench-registry.json`](bench-registry.json) is checked in separately from the downloaded workload
+specs. It maps each read workload to a list of harness configs by table directory basename and
+spec filename without `.json`. Each config produces one Criterion benchmark. Missing entries use
+the built-in `serial` config, which runs `Scan::scan_metadata`. Config lists must be non-empty, with
+unique names. Snapshot-construction workloads do not use the registry.
+
 ## Workload data layout
 
 Each table lives in its own subdirectory under `benchmarks/workloads/benchmarks/`:
@@ -294,7 +303,7 @@ Deserialized from `tableInfo.json`. Captures a human label (`name`) and `descrip
 
 Deserialized from a JSON file in a table's `specs/` directory. Describes a single operation to benchmark (what to do, e.g. read at version 3). Two variants are supported:
 
-- **`Read`** — scan a table at an optional version (defaults to latest). Each spec runs a `ReadMetadata` benchmark; `ReadData` is not yet supported.
+- **`Read`** — scan a table at an optional version (defaults to latest). Each spec runs a `ReadMetadata` benchmark per [configured harness](#registry-bench-registryjson); `ReadData` is not yet supported.
 - **`SnapshotConstruction`** — measure the cost of building a `Snapshot` from scratch at an optional version (defaults to latest)
 
 Read specs:
@@ -357,7 +366,9 @@ The workload spec data types (`TableInfo`, `Spec`, `Workload`, …) live in the 
 |------|---------|
 | `../workloads/src/models.rs` | Workload spec types: `TableInfo`, `Spec`, `Workload`, `ReadOperation` |
 | `../workloads/src/predicate_parser.rs` | SQL WHERE clause to kernel `Predicate` parser |
+| `src/registry.rs` | Read harness configs and registry loader |
+| `bench-registry.json` | Checked-in registry of read harness configs |
 | `src/runners.rs` | `WorkloadRunner` trait and implementations: `ReadMetadataRunner`, `SnapshotConstructionRunner` |
 | `src/utils.rs` | Workload loading: deserializes workloads from the extracted data directory |
-| `benches/workload_bench.rs` | Criterion entry point — loads workloads, builds runners, drives benchmarks |
+| `benches/workload_bench.rs` | Criterion entry point — loads workloads and the registry, builds runners, drives benchmarks |
 | `build.rs` | Downloads and extracts benchmark workloads from the DAT GitHub release at build time |

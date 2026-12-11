@@ -15,6 +15,8 @@ use url::Url;
 use crate::EngineData;
 #[cfg(feature = "declarative-plans")]
 use crate::Scalar;
+#[cfg(test)]
+use crate::actions::LOG_ADD_SCHEMA;
 use crate::actions::visitors::SidecarVisitor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LOG_CHECKPOINT_SCHEMA, LastManifestCommit};
@@ -111,7 +113,7 @@ impl CheckpointReadInfo {
         Self {
             has_stats_parsed: false,
             has_partition_values_parsed: false,
-            checkpoint_read_schema: crate::actions::LOG_ADD_SCHEMA.clone(),
+            checkpoint_read_schema: LOG_ADD_SCHEMA.clone(),
         }
     }
 }

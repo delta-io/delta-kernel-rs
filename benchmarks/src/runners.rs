@@ -36,9 +36,13 @@ pub fn benchmark_name(table_info: &TableInfo, case_name: &str) -> String {
     format!("{}/{case_name}", table_info.name)
 }
 
-/// Builds the read metadata benchmark name, retaining `/serial` for baseline comparisons.
-pub fn read_metadata_benchmark_name(table_info: &TableInfo, case_name: &str) -> String {
-    format!("{}/serial", benchmark_name(table_info, case_name))
+/// Builds `{table}/{case}/{config}` from `table_info.name`, `case_name`, and `config_name`.
+pub fn configured_benchmark_name(
+    table_info: &TableInfo,
+    case_name: &str,
+    config_name: &str,
+) -> String {
+    format!("{}/{config_name}", benchmark_name(table_info, case_name))
 }
 
 fn build_engine(
@@ -260,7 +264,7 @@ impl WorkloadRunner for ReadMetadataRunner {
 }
 
 /// Factory function that creates the appropriate read runner for a given operation.
-/// `name` is the full benchmark identifier (`{table_name}/{case}/serial`).
+/// `name` is the full benchmark identifier (`{table_name}/{case}/{config_name}`).
 pub fn create_read_runner(
     name: String,
     read_spec: &ReadSpec,
@@ -377,12 +381,12 @@ mod tests {
     }
 
     #[test]
-    fn read_metadata_benchmark_name_uses_human_readable_table_name() {
+    fn configured_benchmark_name_uses_human_readable_table_name() {
         let mut table_info = test_table_info();
         table_info.name = "Human readable table".to_string();
 
         assert_eq!(
-            read_metadata_benchmark_name(&table_info, "testCase"),
+            configured_benchmark_name(&table_info, "testCase", "serial"),
             "Human readable table/testCase/serial"
         );
     }
@@ -390,7 +394,7 @@ mod tests {
     #[test]
     fn test_read_metadata_runner_serial() {
         let runner = ReadMetadataRunner::setup(
-            read_metadata_benchmark_name(&test_table_info(), "testCase"),
+            configured_benchmark_name(&test_table_info(), "testCase", "serial"),
             &test_read_spec(),
             &test_table_info(),
             test_runtime(),
@@ -445,7 +449,7 @@ mod tests {
     #[test]
     fn test_create_read_runner_read_metadata() {
         let runner = create_read_runner(
-            read_metadata_benchmark_name(&test_table_info(), "testCase"),
+            configured_benchmark_name(&test_table_info(), "testCase", "serial"),
             &test_read_spec(),
             ReadOperation::ReadMetadata,
             &test_table_info(),
@@ -460,7 +464,7 @@ mod tests {
         let mut spec = test_read_spec();
         spec.predicate = Some("letter = 'a'".to_string());
         let runner = ReadMetadataRunner::setup(
-            read_metadata_benchmark_name(&test_table_info(), "test_case"),
+            configured_benchmark_name(&test_table_info(), "test_case", "serial"),
             &spec,
             &test_table_info(),
             test_runtime(),
@@ -474,7 +478,7 @@ mod tests {
         let mut spec = test_read_spec();
         spec.predicate = Some("a LIKE '%foo'".to_string());
         let result = ReadMetadataRunner::setup(
-            read_metadata_benchmark_name(&test_table_info(), "test_case"),
+            configured_benchmark_name(&test_table_info(), "test_case", "serial"),
             &spec,
             &test_table_info(),
             test_runtime(),
@@ -485,7 +489,7 @@ mod tests {
     #[test]
     fn test_create_read_runner_read_data_unimplemented() {
         let result = create_read_runner(
-            read_metadata_benchmark_name(&test_table_info(), "testCase"),
+            configured_benchmark_name(&test_table_info(), "testCase", "serial"),
             &test_read_spec(),
             ReadOperation::ReadData,
             &test_table_info(),

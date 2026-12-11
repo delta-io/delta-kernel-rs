@@ -90,9 +90,10 @@ pub struct ScanFile {
 }
 ```
 
-In a distributed engine, for example, you could serialize the `ScanFile` data along with
-the scan's `physical_schema()` and `logical_schema()`, then ship them to workers. Or in
-a multi-threaded engine, you can send them through in-memory channels.
+You can pass scan metadata between threads through in-memory channels. To send it to a remote
+worker, define a wire format for the file metadata, the physical and logical schemas, and any
+predicate and transform your worker uses. Kernel expressions and predicates do not implement
+Serde.
 
 ## Reading and transforming data
 
@@ -214,9 +215,7 @@ let physical_schema = scan.physical_schema();
 ### Logical schema
 
 `Scan::logical_schema()` returns the output schema of the scan — the schema your engine
-sees after all transforms have been applied. Pass this to `transform_to_logical` and
-serialize it alongside `physical_schema` and each `ScanFile` when distributing work to
-remote workers.
+sees after all transforms have been applied. Pass this to `transform_to_logical`.
 
 ```rust,ignore
 let logical_schema = scan.logical_schema();
@@ -237,11 +236,6 @@ if let Some(predicate) = scan.physical_predicate() {
 ```
 
 If the scan has no predicate, this returns `None`.
-
-> [!TIP]
-> When distributing work to remote workers, serialize the physical schema, logical schema,
-> physical predicate, and the `ScanFile` data together. Workers need all four to read files
-> correctly.
 
 ## Typed partition values
 

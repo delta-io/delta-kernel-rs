@@ -44,12 +44,6 @@ public sealed interface MetricEvent {
         ERROR
     }
 
-    enum ScanType {
-        SEQUENTIAL,
-        PARALLEL,
-        FULL
-    }
-
     record LogSegmentLoadSuccess(
             TableType tableType,
             LogSegmentLoadType loadType,
@@ -345,9 +339,9 @@ public sealed interface MetricEvent {
         }
     }
 
+    /** Log replay counts and timings from an exhausted scan metadata iterator. */
     record ScanMetadataCompleted(
             TableType tableType,
-            ScanType scanType,
             long durationNs,
             long numAddFilesSeen,
             long numAddFilesSeenFromDeltaFiles,
@@ -363,9 +357,9 @@ public sealed interface MetricEvent {
             UUID operationId,
             Optional<String> correlationId)
             implements MetricEvent {
+        /** Validates that counts and durations are nonnegative and identifiers are non-null. */
         public ScanMetadataCompleted {
             tableType = Objects.requireNonNull(tableType, "tableType");
-            scanType = Objects.requireNonNull(scanType, "scanType");
             nonNegative(durationNs, "durationNs");
             nonNegative(numAddFilesSeen, "numAddFilesSeen");
             nonNegative(numAddFilesSeenFromDeltaFiles, "numAddFilesSeenFromDeltaFiles");

@@ -22,7 +22,7 @@ use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::expressions::{
     Expression as Expr, Predicate as Pred, PredicateRef, Scalar, col, column_name, expr, lit,
 };
-use delta_kernel::metrics::{MetricEvent, ScanType};
+use delta_kernel::metrics::MetricEvent;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::scan::{Scan, StatsOptions};
 use delta_kernel::schema::{
@@ -1012,7 +1012,7 @@ async fn scan_with_replace_table_schema_change(
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let paths = surviving_paths(&table_path, engine.clone(), predicate.clone())?;
 
-    // THEN: only matching replacement files survive and one full scan event counts the replay.
+    // THEN: only matching replacement files survive and one completion event counts the replay.
     assert_eq!(
         paths,
         expected_paths
@@ -1031,7 +1031,6 @@ async fn scan_with_replace_table_schema_change(
     let [event] = scan_events.as_slice() else {
         panic!("expected one scan metadata completion event");
     };
-    assert_eq!(event.scan_type, ScanType::Full);
     assert_eq!(event.num_add_files_seen, 6);
     assert_eq!(
         event.num_add_files_seen_from_delta_files,

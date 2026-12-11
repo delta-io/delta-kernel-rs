@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::metrics::{MetricContext, MetricId, ScanMetadataCompleted, ScanType, TableType};
+use crate::metrics::{MetricContext, MetricId, ScanMetadataCompleted, TableType};
 
 /// Metrics collected during scan log replay and read by the completion callback.
 pub(crate) struct ScanMetrics {
@@ -115,7 +115,6 @@ impl ScanMetrics {
                 ..MetricContext::new(operation_id)
             },
             table_type: TableType::from_catalog_managed(is_catalog_managed),
-            scan_type: ScanType::Full,
             duration,
             num_add_files_seen: self.num_add_files_seen.load(Ordering::Relaxed),
             num_add_files_seen_from_delta_files: self
