@@ -916,6 +916,10 @@ pub fn get_earliest_commit(
     }
 }
 
+/// Lists parsed Delta log entries for earliest-commit discovery.
+///
+/// An empty listing without a ratified commit returns `DELTA_PATH_DOES_NOT_EXIST`.
+/// Otherwise, returns the listing, including an empty one, for the caller to classify.
 fn list_delta_log_for_earliest_commit(
     engine: &dyn Engine,
     log_root: &Url,
