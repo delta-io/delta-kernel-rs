@@ -1655,8 +1655,11 @@ async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hi
     }
     let mut storage = CountingStorageHandler::new(first);
     storage.subsequent = Some(create_storage(second).await.0);
+    let storage = Arc::new(storage);
+    let engine =
+        DelegatingEngine::new(Arc::new(SyncEngine::new())).with_storage_handler(storage.clone());
     let result = LogSegment::for_snapshot(
-        &storage,
+        &engine,
         root,
         vec![],
         None,
@@ -1918,11 +1921,7 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
     )
     .await;
 
-    let LastCheckpointHintListing {
-        files: listed,
-        target_version,
-        retained_hint,
-    } = LogSegmentFiles::list_with_checkpoint_hint(
+    let listing = LogSegmentFiles::list_with_checkpoint_hint(
         hint,
         storage.as_ref(),
         &log_root,
@@ -1931,7 +1930,11 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
         &SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
-    let hint = retained_hint.expect("ordinary listing should retain its hint");
+    let target_version = listing.target_version;
+    let listed = listing.files;
+    let hint = listing
+        .retained_hint
+        .expect("ordinary listing should retain its hint");
 
     assert_eq!(target_version, end_version.unwrap_or(6));
     // The winner is the same no matter what the hint names.
@@ -2206,4 +2209,70 @@ fn listing_without_token_is_unchanged() {
         .map(KernelResult::unwrap)
         .collect();
     assert_eq!(listed.len(), 5);
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[rstest]
+#[case::negative_root(3, -1, "Delta log version -1 is negative")]
+#[case::negative_manifest(-1, 0, "Delta log version -1 is negative")]
+#[case::future_manifest(6, 2, "commit 5 has a lastManifestCommit that names later commit 6")]
+#[tokio::test]
+async fn invalid_pointer_fails_before_relisting(
+    #[case] version: i64,
+    #[case] content_root_version: i64,
+    #[case] message: &str,
+) {
+    let (storage, root) = create_storage(vec![]).await;
+    let counted = CountingStorageHandler::new(storage);
+    let pointer = LastManifestCommit {
+        version,
+        content_root_version,
+    };
+    let error =
+        LogSegmentFiles::list_from_last_manifest_commit(&counted, &root, vec![], &pointer, 5)
+            .unwrap_err();
+    assert!(matches!(
+        error.without_backtrace(),
+        KernelError::InvalidLogSegment(_)
+    ));
+    assert!(error.to_string().contains(message));
+    assert_eq!(counted.call_count(), 0);
+}
+
+// The commits and compactions an AMT checkpoint action at version 5 covers are dropped, keeping
+// the hinted commit only when it is the manifest commit or the newest listed commit.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[rstest]
+#[case::manifest_commit_after_checkpoint(6, 7, vec![6, 7], vec![6])]
+#[case::manifest_commit_at_checkpoint(5, 7, vec![5, 6, 7], vec![5, 6])]
+#[case::checkpoint_commit_is_newest(6, 5, vec![5], vec![])]
+fn drop_commits_covered_by_amt_checkpoint_keeps_required_files(
+    #[case] manifest_commit_version: Version,
+    #[case] newest_commit: Version,
+    #[case] expected_commits: Vec<Version>,
+    #[case] expected_compaction_starts: Vec<Version>,
+) {
+    let path = |version, file_type| {
+        make_parsed_log_path_with_source(version, file_type, CommitSource::Filesystem)
+    };
+    let mut files = LogSegmentFiles {
+        ascending_commit_files: (5..=newest_commit)
+            .map(|v| path(v, LogPathFileType::Commit))
+            .collect(),
+        ascending_compaction_files: [(5, 6), (6, 7)]
+            .into_iter()
+            .filter(|&(_, hi)| hi <= newest_commit)
+            .map(|(lo, hi)| path(lo, LogPathFileType::CompactedCommit { hi }))
+            .collect(),
+        ..Default::default()
+    };
+
+    files.drop_commits_covered_by_amt_checkpoint(5, manifest_commit_version);
+
+    let versions = |paths: &[ParsedLogPath]| paths.iter().map(|p| p.version).collect_vec();
+    assert_eq!(versions(&files.ascending_commit_files), expected_commits);
+    assert_eq!(
+        versions(&files.ascending_compaction_files),
+        expected_compaction_starts
+    );
 }
