@@ -1009,11 +1009,10 @@ pub unsafe extern "C" fn builder_with_multithreaded_executor(
 /// An opaque handle with shared (Arc-like) ownership of a multi-threaded task executor that several
 /// engines can run on.
 ///
-/// Builders and engines configured with [`builder_with_task_executor`] keep the executor alive, so
-/// the handle can be released with [`free_task_executor`] while those engines are still in use. The
-/// threads stop when the last reference is released, whether by [`free_task_executor`],
-/// [`free_engine_builder`] or [`free_engine`]. That last release must not happen on a thread the
-/// executor itself runs.
+/// The caller keeps the executor alive until nothing uses it: call [`free_task_executor`] only
+/// after every builder configured with [`builder_with_task_executor`] has been built or released
+/// with [`free_engine_builder`], and every engine built from those builders has been released with
+/// [`free_engine`]. [`free_task_executor`] must not be called on a thread the executor itself runs.
 #[cfg(feature = "default-engine-base")]
 #[handle_descriptor(target=TokioMultiThreadExecutor, mutable=false, sized=true)]
 pub struct SharedTaskExecutor;
@@ -1056,14 +1055,15 @@ pub unsafe extern "C" fn create_multithreaded_executor(
 
 /// Configure the builder to run the engine on a shared executor instead of creating its own.
 ///
-/// The builder takes its own reference to the executor; `executor` stays owned by the caller.
+/// The builder takes its own reference to the executor by incrementing its reference count, and
+/// the engine built from it keeps that reference. `executor` stays owned by the caller, who must
+/// call [`free_task_executor`] only after every builder and engine using it has been released; see
+/// [`SharedTaskExecutor`].
 ///
 /// # Safety
 ///
 /// Caller must pass a valid engine builder handle and a valid executor handle. The builder handle
-/// is consumed; the returned handle owns the builder with the executor applied. The builder and the
-/// engine built from it hold a reference to the executor, so freeing either may release its last
-/// reference; see [`SharedTaskExecutor`] for which threads may do that.
+/// is consumed; the returned handle owns the builder with the executor applied.
 #[cfg(feature = "default-engine-base")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn builder_with_task_executor(
@@ -1079,9 +1079,9 @@ pub unsafe extern "C" fn builder_with_task_executor(
 ///
 /// # Safety
 ///
-/// Caller must pass a valid executor handle and must not use it after this call. If this is the
-/// last reference, the call must not run on a thread the executor itself runs; see
-/// [`SharedTaskExecutor`].
+/// Caller must pass a valid executor handle and must not use it after this call. Call it only after
+/// every builder and engine using the executor has been released, and not on a thread the executor
+/// itself runs; see [`SharedTaskExecutor`].
 #[cfg(feature = "default-engine-base")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_task_executor(executor: Handle<SharedTaskExecutor>) {
@@ -3376,7 +3376,7 @@ mod tests {
     // free_task_executor (no other test calls them).
     #[cfg(feature = "default-engine-base")]
     #[test]
-    fn test_engines_on_shared_executor_outlive_its_handle() -> KernelResult<()> {
+    fn test_engines_share_one_task_executor() -> KernelResult<()> {
         let tmp_dir = tempfile::tempdir()?;
         let table_root = tmp_dir
             .path()
@@ -3409,16 +3409,20 @@ mod tests {
         assert_eq!(executor_refs(), 3);
         unsafe { free_engine_builder(replaced) };
 
-        // The engines keep the executor running after the caller releases its handle.
         let engines = builders.map(|b| unsafe { ok_or_panic(builder_build(b)) });
-        unsafe { free_task_executor(executor) };
-
         for engine in engines {
             let snapshot =
                 unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
             unsafe { free_snapshot(snapshot) };
             unsafe { free_engine(engine) };
         }
+        // The executor is released only after every engine using it.
+        unsafe { free_task_executor(executor) };
+
+        // Zero worker threads selects Tokio's default; a non-zero blocking limit is applied.
+        let defaults =
+            unsafe { ok_or_panic(create_multithreaded_executor(0, 4, &TEST_ERROR_ALLOCATORS)) };
+        unsafe { free_task_executor(defaults) };
         Ok(())
     }
 
