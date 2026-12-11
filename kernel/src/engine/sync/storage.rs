@@ -81,8 +81,11 @@ impl StorageHandler for SyncStorageHandler {
         let store = self.store.clone();
         let results: Vec<KernelResult<Bytes>> = files
             .into_iter()
-            .map(|(url, _range_opt)| {
+            .map(|(url, range)| {
                 let (s, _, path) = resolve_scope(store.as_ref(), &url)?;
+                if let Some(range) = range {
+                    return Ok(futures::executor::block_on(s.get_range(&path, range))?);
+                }
                 let get_result = futures::executor::block_on(s.get(&path))?;
                 Ok(futures::executor::block_on(get_result.bytes())?)
             })
