@@ -1,6 +1,10 @@
 //! FFI interface for the delta kernel
 //!
 //! Exposes that an engine needs to call from C/C++ to interface with kernel
+//!
+//! Fallible entry points report unwinding Rust panics as internal errors. A panic does not
+//! roll back mutations or I/O: discard any partially modified state and follow each handle's
+//! ownership contract when releasing it. Callbacks must not unwind across the C ABI.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // we re-allow panics in tests
@@ -500,7 +504,7 @@ pub unsafe extern "C" fn allocate_kernel_string(
     kernel_str: KernelStringSlice,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<ExclusiveRustString>> {
-    let result = allocate_kernel_string_impl(kernel_str);
+    let result = catch_panic(|| allocate_kernel_string_impl(kernel_str));
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -889,8 +893,10 @@ pub unsafe extern "C" fn get_engine_builder(
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
     let error_allocators = unsafe { *error_allocators };
-    let url = unsafe { unwrap_and_parse_path_as_url(path) };
-    let result = get_engine_builder_impl(url, error_allocators);
+    let result = catch_panic(|| {
+        let url = unsafe { unwrap_and_parse_path_as_url(path) };
+        get_engine_builder_impl(url, error_allocators)
+    });
     unsafe { result.into_extern_result(&error_allocators) }
 }
 
@@ -940,9 +946,11 @@ pub unsafe extern "C" fn builder_with_option(
     key: KernelStringSlice,
     value: KernelStringSlice,
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
-    let mut builder = unsafe { builder.into_inner() };
-    let error_allocators = builder.error_allocators;
-    let result = builder_with_option_impl(&mut builder, key, value).map(|_| builder.into());
+    let error_allocators = unsafe { builder.as_ref() }.error_allocators;
+    let result = catch_panic(|| {
+        let mut builder = unsafe { builder.into_inner() };
+        builder_with_option_impl(&mut builder, key, value).map(|_| builder.into())
+    });
     unsafe { result.into_extern_result(&error_allocators) }
 }
 #[cfg(feature = "default-engine-base")]
@@ -1042,11 +1050,12 @@ pub unsafe extern "C" fn builder_with_rest_object_store(
     callback: Option<rest_engine::CAuthHeaderCallback>,
     context: NullableCvoid,
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
-    let mut builder = unsafe { builder.into_inner() };
-    let error_allocators = builder.error_allocators;
-    let result =
+    let error_allocators = unsafe { builder.as_ref() }.error_allocators;
+    let result = catch_panic(|| {
+        let mut builder = unsafe { builder.into_inner() };
         builder_with_rest_object_store_impl(&mut builder, endpoint_config, callback, context)
-            .map(|_| builder.into());
+            .map(|_| builder.into())
+    });
     unsafe { result.into_extern_result(&error_allocators) }
 }
 
@@ -1083,16 +1092,19 @@ fn builder_with_rest_object_store_impl(
 pub unsafe extern "C" fn builder_build(
     builder: Handle<ExclusiveEngineBuilder>,
 ) -> ExternResult<Handle<SharedExternEngine>> {
-    let builder_box = unsafe { builder.into_inner() };
-    let result = get_default_engine_impl(
-        builder_box.url,
-        builder_box.options,
-        builder_box.object_store_backend,
-        builder_box.multithreaded_executor_config,
-        builder_box.io_config,
-        builder_box.error_allocators,
-    );
-    unsafe { result.into_extern_result(&builder_box.error_allocators) }
+    let error_allocators = unsafe { builder.as_ref() }.error_allocators;
+    let result = catch_panic(|| {
+        let builder_box = unsafe { builder.into_inner() };
+        get_default_engine_impl(
+            builder_box.url,
+            builder_box.options,
+            builder_box.object_store_backend,
+            builder_box.multithreaded_executor_config,
+            builder_box.io_config,
+            error_allocators,
+        )
+    });
+    unsafe { result.into_extern_result(&error_allocators) }
 }
 
 /// Creates a default engine for `path` and retains a copy of its error allocation callbacks.
@@ -1111,8 +1123,10 @@ pub unsafe extern "C" fn get_default_engine(
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<SharedExternEngine>> {
     let error_allocators = unsafe { *error_allocators };
-    let url = unsafe { unwrap_and_parse_path_as_url(path) };
-    let result = get_default_default_engine_impl(url, error_allocators);
+    let result = catch_panic(|| {
+        let url = unsafe { unwrap_and_parse_path_as_url(path) };
+        get_default_default_engine_impl(url, error_allocators)
+    });
     unsafe { result.into_extern_result(&error_allocators) }
 }
 
@@ -1600,13 +1614,15 @@ pub unsafe extern "C" fn get_earliest_commit(
     commit_type: FfiHistoryCommitType,
 ) -> ExternResult<Version> {
     let engine_ref = unsafe { engine.as_ref() };
-    let log_root = unsafe { unwrap_and_parse_path_as_url(log_root) };
-    let result = get_earliest_commit_impl(
-        engine_ref,
-        log_root,
-        earliest_ratified_commit_version,
-        commit_type,
-    );
+    let result = catch_panic(|| {
+        let log_root = unsafe { unwrap_and_parse_path_as_url(log_root) };
+        get_earliest_commit_impl(
+            engine_ref,
+            log_root,
+            earliest_ratified_commit_version,
+            commit_type,
+        )
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 
@@ -1615,7 +1631,7 @@ fn get_earliest_commit_impl(
     log_root: KernelResult<Url>,
     earliest_ratified_commit_version: OptionalValue<Version>,
     commit_type: FfiHistoryCommitType,
-) -> KernelResult<Version> {
+) -> delta_kernel::Result<Version> {
     kernel_get_earliest_commit(
         extern_engine.engine().as_ref(),
         &log_root?,
@@ -1664,14 +1680,16 @@ pub unsafe extern "C" fn latest_version_as_of(
     commit_type: FfiHistoryCommitType,
 ) -> ExternResult<FfiCommitAt> {
     let engine_ref = unsafe { engine.as_ref() };
-    let snapshot = unsafe { snapshot.as_ref() };
-    let result = kernel_latest_version_as_of(
-        snapshot,
-        engine_ref.engine().as_ref(),
-        timestamp,
-        commit_type.into(),
-    )
-    .map(FfiCommitAt::from);
+    let result = catch_panic(|| {
+        let snapshot = unsafe { snapshot.as_ref() };
+        kernel_latest_version_as_of(
+            snapshot,
+            engine_ref.engine().as_ref(),
+            timestamp,
+            commit_type.into(),
+        )
+        .map(FfiCommitAt::from)
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 
@@ -1694,14 +1712,16 @@ pub unsafe extern "C" fn first_version_after(
     commit_type: FfiHistoryCommitType,
 ) -> ExternResult<FfiCommitAt> {
     let engine_ref = unsafe { engine.as_ref() };
-    let snapshot = unsafe { snapshot.as_ref() };
-    let result = kernel_first_version_after(
-        snapshot,
-        engine_ref.engine().as_ref(),
-        timestamp,
-        commit_type.into(),
-    )
-    .map(FfiCommitAt::from);
+    let result = catch_panic(|| {
+        let snapshot = unsafe { snapshot.as_ref() };
+        kernel_first_version_after(
+            snapshot,
+            engine_ref.engine().as_ref(),
+            timestamp,
+            commit_type.into(),
+        )
+        .map(FfiCommitAt::from)
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 
@@ -2592,6 +2612,11 @@ mod tests {
         }
     }
 
+    enum EarliestCommitError {
+        Kernel(FFIKernelError),
+        PathDoesNotExist,
+    }
+
     #[rstest]
     #[case::fs_published(
         EarliestCommitTableSetupScenario::FilesystemV0Commit,
@@ -2615,13 +2640,19 @@ mod tests {
         EarliestCommitTableSetupScenario::NoCommits,
         OptionalValue::Some(0),
         FfiHistoryCommitType::Published,
-        Err(FFIKernelError::GenericError)
+        Err(EarliestCommitError::Kernel(FFIKernelError::GenericError))
     )]
     #[case::empty_log_errors(
         EarliestCommitTableSetupScenario::NoCommits,
         OptionalValue::None,
         FfiHistoryCommitType::Published,
-        Err(FFIKernelError::LogHistoryError)
+        Err(EarliestCommitError::PathDoesNotExist)
+    )]
+    #[case::empty_log_recreatable_errors(
+        EarliestCommitTableSetupScenario::NoCommits,
+        OptionalValue::None,
+        FfiHistoryCommitType::Recreatable,
+        Err(EarliestCommitError::PathDoesNotExist)
     )]
     #[case::checkpoint_published(
         EarliestCommitTableSetupScenario::FilesystemV4CheckpointWithEarliestCommitAtV2,
@@ -2640,7 +2671,7 @@ mod tests {
         #[case] setup: EarliestCommitTableSetupScenario,
         #[case] earliest_ratified: OptionalValue<Version>,
         #[case] commit_type: FfiHistoryCommitType,
-        #[case] expected: KernelResult<Version, FFIKernelError>,
+        #[case] expected: KernelResult<Version, EarliestCommitError>,
     ) -> KernelResult<()> {
         let table_root = "memory:///earliest_commit/";
         let log_root = "memory:///earliest_commit/_delta_log/";
@@ -2657,7 +2688,14 @@ mod tests {
 
         match expected {
             Ok(version) => assert_eq!(ok_or_panic(result), version),
-            Err(kind) => assert_extern_result_error_with_message(result, kind, None),
+            Err(EarliestCommitError::Kernel(kind)) => {
+                assert_extern_result_error_with_message(result, kind, None)
+            }
+            Err(EarliestCommitError::PathDoesNotExist) => assert_extern_result_delta_error(
+                result,
+                "DELTA_PATH_DOES_NOT_EXIST",
+                &format!("{log_root} doesn't exist, or is not a Delta table."),
+            ),
         }
 
         unsafe { free_engine(engine) }

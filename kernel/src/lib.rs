@@ -126,10 +126,12 @@ pub mod table_properties;
 pub mod transaction;
 pub mod transforms;
 pub(crate) mod uri_reference;
+mod winning_commits;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
+pub use winning_commits::{WinningCommit, WinningCommits};
 
 // Public under test-utils so integration tests can call get_high_water_mark via snapshot.
 #[cfg(feature = "test-utils")]
@@ -356,11 +358,12 @@ impl TryFrom<Scalar> for FileMeta {
     }
 }
 
+/// Raw file metadata decoded from declarative plan results.
 #[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
-struct FileMetaRaw {
-    location: String,
-    size: i64,
-    last_modified: i64,
+pub(crate) struct FileMetaRaw {
+    pub(crate) location: String,
+    pub(crate) size: i64,
+    pub(crate) last_modified: i64,
 }
 
 /// Extension trait that makes it easier to work with traits objects that implement [`Any`],

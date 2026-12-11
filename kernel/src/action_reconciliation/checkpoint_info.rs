@@ -85,9 +85,6 @@ impl CheckpointInfo {
                     _ => None,
                 })
             });
-        // TODO(#4048): `_last_checkpoint`'s schema can describe an earlier classic-named file that
-        // another writer replaced. Without a `sidecar` column it hides the new file's sidecars and
-        // makes it classify as V1.
         let mut root_schema = segment.checkpoint_hint_schema();
         let (sidecars, metadata) = match segment.checkpoint_hint_sidecars() {
             Some(sidecars) => (Cow::Borrowed(sidecars.as_slice()), hint_metadata),

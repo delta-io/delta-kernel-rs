@@ -37,6 +37,8 @@ use crate::checkpoint::{
     SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
+#[cfg(feature = "declarative-cdf-in-dev")]
+use crate::commit_range::TableState;
 use crate::committer::{Committer, PublishMetadata};
 use crate::crc::{
     Crc, CrcDelta, DomainMetadataState, FileSizeHistogram, FileStats, SetTransactionState,
@@ -48,7 +50,7 @@ use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::log_segment::LastManifestCommitResolution;
+use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
 use crate::log_segment::{
     DomainMetadataMap, LogSegment, PmResolution, scan_domain_metadata_actions,
 };
@@ -59,8 +61,8 @@ use crate::metrics::events::{
 use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::metrics::{
     CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
-    MetricId, SnapshotLoadMetricContext, emit_protocol_metadata_load,
-    emit_protocol_metadata_load_failure,
+    MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
+    emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
@@ -314,11 +316,21 @@ impl Snapshot {
                 || log_segment.has_complete_original_commits(),
             KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
         );
-        Ok(SnapshotCrc::try_new(
+        let validated = SnapshotCrc::try_new(
             crc,
             table_configuration.version(),
             log_segment.checkpoint_version,
-        )?)
+        )?;
+        // CRC replay cannot see file changes that a commit records only in the adaptive metadata
+        // tree, so a load-only table never keeps a CRC.
+        if table_configuration.ensure_no_load_only_features().is_err() {
+            return Ok(SnapshotCrc::try_new(
+                None,
+                table_configuration.version(),
+                log_segment.checkpoint_version,
+            )?);
+        }
+        Ok(validated)
     }
 
     /// `captured_checkpoint_action` is the latest checkpoint action when the build already has it
@@ -499,7 +511,7 @@ impl Snapshot {
                 self.table_root(),
                 schema.clone(),
                 schema,
-                None,
+                CheckpointReadOptions::default(),
                 None,
             )?;
             return Ok(result.actions);
@@ -519,6 +531,11 @@ impl Snapshot {
         incremental_replay: IncrementalReplay,
         built_as_latest: bool,
     ) -> Result<Self> {
+        let first_without_base = log_segment.first_commit_without_replay_base();
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        if first_without_base.is_some() {
+            return Err(KernelError::MissingVersion(0).into());
+        }
         let PreparedSnapshot {
             table_configuration,
             crc,
@@ -535,7 +552,7 @@ impl Snapshot {
             built_as_latest,
         )?;
 
-        Ok(Self::new_with_validated_crc(
+        let snapshot = Self::new_with_validated_crc(
             log_segment,
             table_configuration,
             crc,
@@ -545,7 +562,20 @@ impl Snapshot {
             captured_checkpoint_action,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit,
-        ))
+        );
+        // A manifest commit can contain the checkpoint even when there is no checkpoint file.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(first) = first_without_base
+            && !snapshot
+                .latest_checkpoint_action(engine)?
+                .is_some_and(|action| {
+                    Version::try_from(action.version())
+                        .is_ok_and(|v| (first - 1..=snapshot.version()).contains(&v))
+                })
+        {
+            return Err(KernelError::MissingVersion(0).into());
+        }
+        Ok(snapshot)
     }
 
     #[instrument(name = "try_new_from_log_segment", skip_all, fields(path = %location, enable_call_frame, version = log_segment.end_version, operation_id = %metric_context.operation_id, correlation_id = metric_context.correlation_id.as_deref().unwrap_or(""), incremental_replay = ?incremental_replay, built_as_latest = built_as_latest))]
@@ -639,6 +669,9 @@ impl Snapshot {
         };
         let (metadata, protocol) = match (metadata, protocol) {
             (Some(metadata), Some(protocol)) => (metadata, protocol),
+            _ if log_segment.first_commit_without_replay_base().is_some() => {
+                return fail(KernelError::MissingVersion(0));
+            }
             (None, Some(_)) => return fail(KernelError::MissingMetadata),
             (Some(_), None) => return fail(KernelError::MissingProtocol),
             (None, None) => return fail(KernelError::MissingMetadataAndProtocol),
@@ -973,6 +1006,14 @@ impl Snapshot {
     /// a string.
     pub fn generated_columns(&self) -> KernelResult<Vec<GeneratedColumn>> {
         self.table_configuration().generated_columns()
+    }
+
+    /// The state of this snapshot's table as of the snapshot's version, which
+    /// [`CommitRange::commit_summaries`](crate::commit_range::CommitRange::commit_summaries)
+    /// takes as the state before a range.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub fn table_state(&self) -> TableState {
+        TableState::new(self.version(), Arc::new(self.table_configuration().clone()))
     }
 
     /// Returns the protocol-derived table properties as a map of key-value pairs.
@@ -1401,7 +1442,8 @@ impl Snapshot {
 
     /// Returns file-level statistics, or `None` if this snapshot has no CRC at its version (none
     /// resolved, or the resolved CRC is stale), or its CRC does not have `Complete` file stats.
-    /// Performs no I/O.
+    /// Also returns `None` for adaptive metadata and Iceberg-native V4 tables, whose CRC can miss
+    /// file changes. Performs no I/O.
     pub fn get_file_stats_if_present(&self) -> Option<FileStats> {
         self.crc_at_version()
             .and_then(|crc| crc.file_stats().cloned())
@@ -1683,6 +1725,7 @@ impl Snapshot {
         start_version: Version,
         end_version: Version,
     ) -> KernelResult<LogCompactionWriter> {
+        self.table_configuration().ensure_no_load_only_features()?;
         LogCompactionWriter::try_new(self, start_version, end_version)
     }
 
@@ -2196,17 +2239,26 @@ impl Snapshot {
     /// # See Also
     ///
     /// - [`Committer::publish`]
-    #[instrument(parent = &self.span, name = "snap.publish", skip_all, err)]
+    #[instrument(parent = &self.span, name = "snap.publish", skip_all, err,
+        fields(report, operation_id = %MetricId::new(),
+            is_catalog_managed = self.table_configuration().is_catalog_managed(),
+            table_id = self.table_configuration().metadata().id(),
+            table_path = self.table_root().as_str(),
+            outcome, num_commits_submitted = 0u64, num_metadata_lookups = 0u64,
+            committer_duration_ns, committer_outcome,
+            snapshot_reference_update_duration_ns, snapshot_reference_update_outcome))]
     pub fn publish(
         self: &SnapshotRef,
         engine: &dyn Engine,
         committer: &dyn Committer,
     ) -> Result<SnapshotRef> {
-        // TODO(#3929): Emit metrics for commits submitted, metadata lookups, duration, and outcome.
+        self.table_configuration().ensure_no_load_only_features()?;
+        let span = tracing::Span::current();
         let unpublished_catalog_commits = self.log_segment().get_unpublished_catalog_commits()?;
 
         let max_published_version = if unpublished_catalog_commits.is_empty() {
             if !self.table_configuration().is_catalog_managed() {
+                span.record("outcome", PublishOutcome::NoOp.as_ref());
                 return Ok(Arc::clone(self));
             }
             self.log_segment().listed.max_published_version
@@ -2238,25 +2290,70 @@ impl Snapshot {
             let publish_metadata =
                 PublishMetadata::try_new(self.version(), unpublished_catalog_commits)?;
 
-            committer.publish(engine, publish_metadata)?;
+            span.record(
+                "num_commits_submitted",
+                publish_metadata.commits_to_publish().len() as u64,
+            );
+            record_publish_phase(&span, "committer_duration_ns", "committer_outcome", || {
+                committer.publish(engine, publish_metadata)
+            })?;
             Some(self.version())
         };
 
-        let Some(log_segment) = self
-            .log_segment()
-            .new_as_published(engine, max_published_version)?
-        else {
-            return Ok(Arc::clone(self));
-        };
-
-        Ok(Arc::new(Snapshot::new_with_crc(
-            log_segment,
-            self.table_configuration().clone(),
-            self.base_crc().cloned(),
-            self.built_as_latest,
-            self.skipped_new_checkpoints,
-        )?))
+        let mut num_metadata_lookups = 0;
+        let result: Result<_> = record_publish_phase(
+            &span,
+            "snapshot_reference_update_duration_ns",
+            "snapshot_reference_update_outcome",
+            || {
+                let Some(log_segment) = self.log_segment().new_as_published(
+                    engine,
+                    max_published_version,
+                    &mut num_metadata_lookups,
+                )?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(Arc::new(Snapshot::new_with_crc(
+                    log_segment,
+                    self.table_configuration().clone(),
+                    self.base_crc().cloned(),
+                    self.built_as_latest,
+                    self.skipped_new_checkpoints,
+                )?)))
+            },
+        );
+        span.record("num_metadata_lookups", num_metadata_lookups);
+        match result? {
+            Some(snapshot) => {
+                span.record("outcome", PublishOutcome::Success.as_ref());
+                Ok(snapshot)
+            }
+            None => {
+                span.record("outcome", PublishOutcome::NoOp.as_ref());
+                Ok(Arc::clone(self))
+            }
+        }
     }
+}
+
+fn record_publish_phase<T, E>(
+    span: &tracing::Span,
+    duration_field: &'static str,
+    outcome_field: &'static str,
+    run: impl FnOnce() -> KernelResult<T, E>,
+) -> KernelResult<T, E> {
+    let start = Instant::now();
+    let result = run();
+    let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let outcome = if result.is_ok() {
+        PublishPhaseOutcome::Success
+    } else {
+        PublishPhaseOutcome::Fail
+    };
+    span.record(duration_field, duration_ns);
+    span.record(outcome_field, outcome.as_ref());
+    result
 }
 
 // TODO: unify this and lots of stuff in LogSegment tests and test_utils.
@@ -2302,6 +2399,10 @@ mod tests {
     use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::log_segment::LogSegment;
     use crate::log_segment_files::LogSegmentFiles;
+    use crate::metrics::PublishPhaseOutcome::{Fail, Success};
+    use crate::metrics::{
+        MetricEvent, PublishCompleted, PublishOutcome, PublishPhaseOutcome, TableType,
+    };
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
@@ -2314,18 +2415,19 @@ mod tests {
     use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
     use crate::transaction::create_table::create_table;
     use crate::unit_test_utils::{
-        Action, MockProtocolBuilder, MockTableConfigurationBuilder,
-        assert_result_error_with_message, create_log_path, metadata_action, serialize_actions,
-        string_array_to_engine_data,
+        Action, CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
+        assert_result_error_with_message, create_log_path, install_thread_local_metrics_reporter,
+        metadata_action, serialize_actions, string_array_to_engine_data,
     };
     use crate::utils::FoldWithOption as _;
     use crate::{FilteredEngineData, KernelError, Result};
 
-    /// Records publication requests and optionally fails once. Tests supply destination files.
+    /// Records publication requests and can fail before or after writing the first destination.
     #[derive(Default)]
     struct RecordingPublishCommitter {
         calls: RefCell<Vec<Vec<Version>>>,
         fail_once: Cell<bool>,
+        publish_first_before_failure: bool,
     }
 
     impl Committer for RecordingPublishCommitter {
@@ -2342,7 +2444,7 @@ mod tests {
             true
         }
 
-        fn publish(&self, _: &dyn Engine, metadata: PublishMetadata) -> KernelResult<()> {
+        fn publish(&self, engine: &dyn Engine, metadata: PublishMetadata) -> KernelResult<()> {
             self.calls.borrow_mut().push(
                 metadata
                     .commits_to_publish()
@@ -2352,6 +2454,13 @@ mod tests {
             );
             assert_eq!(metadata.publish_version(), 2);
             if self.fail_once.replace(false) {
+                if self.publish_first_before_failure {
+                    engine.storage_handler().put(
+                        metadata.commits_to_publish()[0].published_location(),
+                        Bytes::from_static(b"partially published"),
+                        false,
+                    )?;
+                }
                 return Err(KernelError::generic("injected publication failure"));
             }
             Ok(())
@@ -2451,6 +2560,50 @@ mod tests {
         }
     }
 
+    fn latest_publish_report(
+        reporter: &CapturingReporter,
+        expected_count: usize,
+    ) -> PublishCompleted {
+        let reports: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                MetricEvent::PublishCompleted(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), expected_count);
+        let report = reports.last().unwrap().clone();
+        assert_ne!(report.ctx.operation_id, MetricId::nil());
+        for phase in [
+            report.committer_phase_metrics,
+            report.snapshot_reference_update_phase_metrics,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(phase.duration <= report.duration);
+        }
+        report
+    }
+
+    fn assert_phase_outcomes(
+        report: &PublishCompleted,
+        committer: Option<PublishPhaseOutcome>,
+        reference_update: Option<PublishPhaseOutcome>,
+    ) {
+        assert_eq!(
+            report.committer_phase_metrics.map(|phase| phase.outcome),
+            committer
+        );
+        assert_eq!(
+            report
+                .snapshot_reference_update_phase_metrics
+                .map(|phase| phase.outcome),
+            reference_update
+        );
+    }
+
     #[rstest]
     #[case::both_commits_need_publishing(None, vec![vec![1, 2]])]
     #[case::commit_2_needs_publishing(Some(1), vec![vec![2]])]
@@ -2463,6 +2616,8 @@ mod tests {
     ) {
         // GIVEN: staged paths for commits 1 and 2, with publication recorded for neither,
         // one, or both commits.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(max_published_version, crc_version, observed_crc);
         let engine = engine_with_published_commits();
         let original_segment = source.log_segment().clone();
@@ -2472,6 +2627,19 @@ mod tests {
         let published = source.publish(&engine, &committer).unwrap();
 
         // THEN: request publication only for unpublished commits; keep version, metadata, and CRC.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Success);
+        assert_eq!(report.table_type, TableType::CatalogManaged);
+        assert_eq!(
+            report.num_commits_submitted,
+            expected_calls.iter().map(Vec::len).sum::<usize>() as u64
+        );
+        assert_eq!(report.num_metadata_lookups, 2);
+        assert_phase_outcomes(
+            &report,
+            (!expected_calls.is_empty()).then_some(Success),
+            Some(Success),
+        );
         assert_eq!(*committer.calls.borrow(), expected_calls);
         assert_eq!(published.version(), source.version());
         assert_eq!(
@@ -2539,6 +2707,8 @@ mod tests {
         #[values(None, Some(0), Some(1), Some(2))] published_through: Option<Version>,
     ) {
         // GIVEN: checkpoint 2 and a staged latest_commit_file, with no at-version CRC.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(published_through, None, false);
         let engine = engine_with_published_commits();
         let segment = source
@@ -2569,6 +2739,21 @@ mod tests {
         }
 
         // THEN: replace latest_commit_file only if version 2 is known to be published.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(
+            report.outcome,
+            if published_through == Some(2) {
+                PublishOutcome::Success
+            } else {
+                PublishOutcome::NoOp
+            }
+        );
+        assert_eq!(report.num_commits_submitted, 0);
+        assert_eq!(
+            report.num_metadata_lookups,
+            u64::from(published_through == Some(2))
+        );
+        assert_phase_outcomes(&report, None, Some(Success));
         assert!(
             result
                 .log_segment()
@@ -2600,6 +2785,8 @@ mod tests {
     #[test]
     fn test_publish_retry_after_committer_failure() {
         // GIVEN: commit 1 is published, and the committer fails its first attempt to publish 2.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(Some(1), Some(0), true);
         let engine = CountingEngine::new(Arc::new(engine_with_published_commits()));
         let original_segment = source.log_segment().clone();
@@ -2612,6 +2799,11 @@ mod tests {
         let result = source.publish(&engine, &committer);
 
         // THEN: report the failure and leave the input snapshot unchanged.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 1);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, Some(Fail), None);
         assert_result_error_with_message(result, "injected publication failure");
         assert_eq!(source.log_segment(), &original_segment);
         engine.assert_no_io();
@@ -2620,10 +2812,83 @@ mod tests {
         let result = source.publish(&engine, &committer).unwrap();
 
         // THEN: retry commit 2 and return published paths for both commits.
+        let retry_report = latest_publish_report(&reporter, 2);
+        assert_eq!(retry_report.outcome, PublishOutcome::Success);
+        assert_eq!(retry_report.num_commits_submitted, 1);
+        assert_eq!(retry_report.num_metadata_lookups, 2);
+        assert_phase_outcomes(&retry_report, Some(Success), Some(Success));
+        assert_ne!(report.ctx.operation_id, retry_report.ctx.operation_id);
         assert_eq!(*committer.calls.borrow(), vec![vec![2], vec![2]]);
         assert_eq!(result.log_segment().listed.max_published_version, Some(2));
         assert_published_references_match_storage(&result, &engine);
         assert_eq!(source.log_segment(), &original_segment);
+    }
+
+    #[test]
+    fn test_publish_committer_error_retains_full_batch_after_partial_publication() {
+        // GIVEN: two unpublished commits and a committer that writes one destination then fails.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let source = snapshot_with_staged_commits(None, None, false);
+        let engine = SyncEngine::in_memory();
+        let committer = RecordingPublishCommitter {
+            fail_once: Cell::new(true),
+            publish_first_before_failure: true,
+            ..Default::default()
+        };
+
+        // WHEN: the committer returns an error after publishing only commit 1.
+        let result = source.publish(&engine, &committer);
+
+        // THEN: the report retains the full request and excludes the skipped reference update.
+        assert_result_error_with_message(result, "injected publication failure");
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 2);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, Some(Fail), None);
+        let storage = engine.storage_handler();
+        let log_root = &source.log_segment().log_root;
+        assert!(
+            storage
+                .head(&log_root.join("00000000000000000001.json").unwrap())
+                .is_ok()
+        );
+        assert!(
+            storage
+                .head(&log_root.join("00000000000000000002.json").unwrap())
+                .is_err()
+        );
+        assert_eq!(source.log_segment().listed.max_published_version, None);
+    }
+
+    #[test]
+    fn test_publish_snapshot_construction_failure_retains_completed_lookups() {
+        // GIVEN: an inconsistent retained CRC that fails returned-snapshot validation.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let mut source = snapshot_with_staged_commits(None, None, false);
+        Arc::get_mut(&mut source).unwrap().crc = SnapshotCrc::try_new(
+            Some(Arc::new(Crc {
+                version: 3,
+                ..Default::default()
+            })),
+            3,
+            Some(0),
+        )
+        .unwrap();
+        let engine = engine_with_published_commits();
+
+        // WHEN: the committer and both HEAD requests succeed, then snapshot construction fails.
+        let result = source.publish(&engine, &RecordingPublishCommitter::default());
+
+        // THEN: the reference-update phase includes snapshot construction and retains its work.
+        assert_result_error_with_message(result, "CRC version 3 is ahead of snapshot version 2");
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 2);
+        assert_eq!(report.num_metadata_lookups, 2);
+        assert_phase_outcomes(&report, Some(Success), Some(Fail));
     }
 
     #[rstest]
@@ -2634,6 +2899,8 @@ mod tests {
         #[case] calls_per_attempt: usize,
     ) {
         // GIVEN: commit 1 exists, but commit 2 is missing from storage.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(max_published_version, None, false);
         let engine = engine_with_published_commits();
         let original_segment = source.log_segment().clone();
@@ -2649,6 +2916,15 @@ mod tests {
         let result = source.publish(&engine, &committer);
 
         // THEN: report the missing file and leave the original segment unchanged.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, calls_per_attempt as u64);
+        assert_eq!(report.num_metadata_lookups, 2);
+        assert_phase_outcomes(
+            &report,
+            (calls_per_attempt > 0).then_some(Success),
+            Some(Fail),
+        );
         assert!(matches!(
             result,
             Err(Error::Kernel(KernelError::FileNotFound(_)))
@@ -2663,6 +2939,10 @@ mod tests {
         let published = source.publish(&engine, &committer).unwrap();
 
         // THEN: return destination metadata, repeating publication if it was needed.
+        let retry_report = latest_publish_report(&reporter, 2);
+        assert_eq!(retry_report.outcome, PublishOutcome::Success);
+        assert_eq!(retry_report.num_metadata_lookups, 2);
+        assert_ne!(report.ctx.operation_id, retry_report.ctx.operation_id);
         assert_published_references_match_storage(&published, &engine);
         assert_eq!(
             *committer.calls.borrow(),
@@ -2679,6 +2959,8 @@ mod tests {
         #[case] error: &str,
     ) {
         // GIVEN: commit 2 needs publishing, with a non-catalog table or FileSystemCommitter.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(Some(1), None, false);
         if !catalog_managed {
             Arc::get_mut(&mut source).unwrap().table_configuration =
@@ -2700,6 +2982,15 @@ mod tests {
         let result = source.publish(&engine, committer);
 
         // THEN: reject the unsupported table or committer before copying any files.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(
+            report.table_type,
+            TableType::from_catalog_managed(catalog_managed)
+        );
+        assert_eq!(report.num_commits_submitted, 0);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, None, None);
         assert_result_error_with_message(result, error);
         assert!(recording.calls.borrow().is_empty());
     }
@@ -2709,6 +3000,8 @@ mod tests {
     #[case::missing_snapshot_version(false, "must end with snapshot version")]
     fn test_publish_rejects_missing_commit_versions(#[case] gap: bool, #[case] error: &str) {
         // GIVEN: a version 2 snapshot whose unpublished commit versions are [0, 2] or [1].
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(None, None, false);
         let files = &mut Arc::get_mut(&mut source)
             .unwrap()
@@ -2730,6 +3023,11 @@ mod tests {
         let result = source.publish(&engine, &committer);
 
         // THEN: reject the incomplete commit list before calling the committer.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 0);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, None, None);
         assert_result_error_with_message(result, error);
         assert!(committer.calls.borrow().is_empty());
     }
@@ -2737,6 +3035,8 @@ mod tests {
     #[test]
     fn test_publish_returns_original_filesystem_snapshot() {
         // GIVEN: a filesystem-managed snapshot containing only published commit paths.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(Some(2), None, false);
         let engine = engine_with_published_commits();
         let snapshot = Arc::get_mut(&mut source).unwrap();
@@ -2746,7 +3046,7 @@ mod tests {
             .build();
         snapshot.log_segment = snapshot
             .log_segment
-            .new_as_published(&engine, Some(2))
+            .new_as_published(&engine, Some(2), &mut 0)
             .unwrap()
             .unwrap();
         let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
@@ -2757,6 +3057,12 @@ mod tests {
             .unwrap();
 
         // THEN: return the original snapshot.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::NoOp);
+        assert_eq!(report.table_type, TableType::PathBased);
+        assert_eq!(report.num_commits_submitted, 0);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, None, None);
         assert!(Arc::ptr_eq(&source, &result));
     }
 

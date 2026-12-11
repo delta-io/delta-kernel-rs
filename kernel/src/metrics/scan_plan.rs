@@ -174,6 +174,7 @@ pub(crate) fn emit_scan_plan_completed(report: &ScanPlanReport) {
         stats_json = metadata.stats.synthesize_json,
         stats_struct = stats_mode,
         stats_columns = json_field(columns).as_deref(),
+        collation_stats = json_field(&metadata.stats.collation_stats).as_deref(),
         variant_min_max = metadata.stats.variant_min_max,
         geometry_min_max = {
             #[cfg(feature = "geo-type-in-dev")]
@@ -288,6 +289,9 @@ impl ScanPlanReport {
                     _ => return Err(()),
                 }
             }
+            "collation_stats" => {
+                metadata.stats.collation_stats = serde_json::from_str(value).map_err(|_| ())?
+            }
             "checkpoint_source" => {
                 self.checkpoint.get_or_insert_default().source =
                     Some(value.parse().map_err(|_| ())?)
@@ -306,7 +310,7 @@ impl ScanPlanReport {
 fn json_field<T: Serialize + ?Sized>(value: &T) -> Option<String> {
     serde_json::to_string(value)
         .map_err(|error| {
-            warn!(%error, "Failed to encode scan-plan metric field");
+            warn!(%error, "Failed to encode metric JSON field");
         })
         .ok()
 }
@@ -314,7 +318,7 @@ fn json_field<T: Serialize + ?Sized>(value: &T) -> Option<String> {
 // Only compound fields use JSON; this private tuple preserves the complete checkpoint information
 // without adding serialization to its public API or introducing another checkpoint summary type.
 #[cfg(any(feature = "declarative-plans", test))]
-fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
+pub(super) fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
     let sidecars: Vec<_> = info
         .sidecars
         .iter()
@@ -329,7 +333,7 @@ fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
     ))
 }
 
-fn checkpoint_info_from_json(value: &str) -> serde_json::Result<CheckpointInfo> {
+pub(super) fn checkpoint_info_from_json(value: &str) -> serde_json::Result<CheckpointInfo> {
     type Fields = (
         bool,
         SchemaRef,

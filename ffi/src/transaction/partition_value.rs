@@ -16,6 +16,7 @@ use delta_kernel_ffi_macros::handle_descriptor;
 use crate::error::{ExternResult, IntoExternResult};
 use crate::expressions::kernel_visitor::NullTypeTag;
 use crate::handle::Handle;
+use crate::panic::catch_panic;
 use crate::{KernelStringSlice, SharedExternEngine, TryFromStringSlice};
 
 /// Owns a map from a partition column's logical name to its [`Scalar`] value. Engines build the
@@ -88,11 +89,13 @@ pub unsafe extern "C" fn partition_value_map_insert_string(
     value: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let value = unsafe { String::try_from_slice(&value) };
-    let result = partition_value_map_insert_impl(map, name, value.map(Scalar::from));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let value = unsafe { String::try_from_slice(&value) };
+        partition_value_map_insert_impl(map, name, value.map(Scalar::from))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -108,10 +111,12 @@ pub unsafe extern "C" fn partition_value_map_insert_int(
     value: i32,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -127,10 +132,12 @@ pub unsafe extern "C" fn partition_value_map_insert_long(
     value: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -146,10 +153,12 @@ pub unsafe extern "C" fn partition_value_map_insert_short(
     value: i16,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -165,10 +174,12 @@ pub unsafe extern "C" fn partition_value_map_insert_byte(
     value: i8,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -184,10 +195,12 @@ pub unsafe extern "C" fn partition_value_map_insert_float(
     value: f32,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -203,10 +216,12 @@ pub unsafe extern "C" fn partition_value_map_insert_double(
     value: f64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -222,10 +237,12 @@ pub unsafe extern "C" fn partition_value_map_insert_bool(
     value: bool,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -241,10 +258,12 @@ pub unsafe extern "C" fn partition_value_map_insert_date(
     value: i32,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::Date(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::Date(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -261,10 +280,12 @@ pub unsafe extern "C" fn partition_value_map_insert_timestamp(
     value: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::Timestamp(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::Timestamp(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -281,10 +302,12 @@ pub unsafe extern "C" fn partition_value_map_insert_timestamp_ntz(
     value: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::TimestampNtz(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::TimestampNtz(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -302,16 +325,19 @@ pub unsafe extern "C" fn partition_value_map_insert_binary(
     len: usize,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    // `from_raw_parts` requires a non-null pointer even when `len == 0`, so guard the empty case.
-    let bytes = if value.is_null() || len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(value, len) }
-    };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::Binary(bytes.to_vec())));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        // `from_raw_parts` requires a non-null pointer even when `len == 0`, so guard the empty
+        // case.
+        let bytes = if value.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(value, len) }
+        };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::Binary(bytes.to_vec())))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -332,12 +358,13 @@ pub unsafe extern "C" fn partition_value_map_insert_decimal(
     scale: u8,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let value = ((value_hi as i128) << 64) | (value_lo as i128);
-    let result =
-        partition_value_map_insert_impl(map, name, Scalar::decimal(value, precision, scale));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let value = ((value_hi as i128) << 64) | (value_lo as i128);
+        partition_value_map_insert_impl(map, name, Scalar::decimal(value, precision, scale))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -362,13 +389,15 @@ pub unsafe extern "C" fn partition_value_map_insert_null(
     scale: u8,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let scalar = NullTypeTag::try_from(type_tag)
-        .and_then(|tag| tag.to_data_type(precision, scale))
-        .map(Scalar::Null);
-    let result = partition_value_map_insert_impl(map, name, scalar);
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let scalar = NullTypeTag::try_from(type_tag)
+            .and_then(|tag| tag.to_data_type(precision, scale))
+            .map(Scalar::Null);
+        partition_value_map_insert_impl(map, name, scalar)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 

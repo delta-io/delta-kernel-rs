@@ -4,20 +4,24 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array};
+use delta_kernel::arrow::util::pretty::pretty_format_batches;
 use delta_kernel::committer::{Committer, FileSystemCommitter};
+use delta_kernel::object_store::ObjectStoreExt;
+use delta_kernel::object_store::path::Path;
 use delta_kernel::schema::{DataType, schema, schema_ref};
 use delta_kernel::snapshot::{
     CheckpointWriteResult, ChecksumWriteResult, IncrementalReplay, SnapshotBuilder,
 };
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{KernelError, KernelResult, Snapshot, Version};
+use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, Version};
 use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
+use test_utils::table_builder::{LogState, TestTableBuilder};
 use test_utils::{
     TestCatalogCommitter, add_commit, assert_result_error_with_message, engine_store_setup,
-    insert_data_with, test_table_setup_mt,
+    insert_data_with, read_scan, test_table_setup_mt,
 };
 
 /// The newest version of the table built by [`setup_multi_version_table`].
@@ -240,21 +244,31 @@ async fn snapshot_schema_without_field_metadata(
     writer_features: &["deletionVectors", "identityColumns"],
     expected_error: None,
 })]
+#[case::iceberg_native_v4_writer_only(SnapshotLoadProtocolCase {
+    min_reader_version: 3,
+    reader_features: &["deletionVectors"],
+    writer_features: &["deletionVectors", "icebergNativeV4"],
+    expected_error: None,
+})]
+#[case::iceberg_native_v4_dev_writer_only(SnapshotLoadProtocolCase {
+    min_reader_version: 3,
+    reader_features: &["deletionVectors"],
+    writer_features: &["deletionVectors", "icebergNativeV4-dev"],
+    expected_error: None,
+})]
 #[case::future_reader_version(SnapshotLoadProtocolCase {
     min_reader_version: 4,
     reader_features: &[],
     writer_features: &[],
     expected_error: Some("Unsupported minimum reader version 4"),
 })]
-#[cfg_attr(
-    not(feature = "adaptive-metadata-in-dev"),
-    case::adaptive_metadata(SnapshotLoadProtocolCase {
-        min_reader_version: 3,
-        reader_features: &["adaptiveMetadata-preview"],
-        writer_features: &["adaptiveMetadata-preview"],
-        expected_error: Some("Feature 'adaptiveMetadata-preview' is not supported"),
-    })
-)]
+// Adaptive metadata tables load, so a bare declaration fails the feature's requirements instead.
+#[case::adaptive_metadata(SnapshotLoadProtocolCase {
+    min_reader_version: 3,
+    reader_features: &["adaptiveMetadata"],
+    writer_features: &["adaptiveMetadata"],
+    expected_error: Some("Feature 'adaptiveMetadata' requires 'columnMapping' to be enabled"),
+})]
 #[tokio::test]
 async fn snapshot_load_validates_reader_protocol(
     #[case] case: SnapshotLoadProtocolCase,
@@ -305,6 +319,97 @@ async fn snapshot_load_validates_reader_protocol(
         .at_version(0)
         .build(&engine)?;
     assert_eq!(original.version(), 0);
+    Ok(())
+}
+
+/// Builds a snapshot at v1 that advanced the complete CRC written at v0 across a protocol-only
+/// commit listing `writer_features`. `create_table` cannot enable writer-only load-only
+/// features, so the raw v1 commit adds them.
+async fn snapshot_with_advanced_crc(
+    writer_features: &[&str],
+) -> delta_kernel::Result<(Arc<dyn Engine>, Arc<Snapshot>)> {
+    let (store, engine, table_url) = engine_store_setup("advanced_crc_snapshot", None);
+    let created = create_table(
+        table_url.as_str(),
+        schema_ref! { nullable "id": INTEGER },
+        "test_engine",
+        true,
+    )
+    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .commit(&engine)?
+    .unwrap_post_commit_snapshot();
+    created.write_checksum(&engine)?;
+    let commit = json!({
+        "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": ["deletionVectors"],
+            "writerFeatures": writer_features,
+        }
+    });
+    add_commit(table_url.as_str(), store.as_ref(), 1, commit.to_string()).await?;
+    let snapshot = Snapshot::builder_for(table_url.as_str())
+        .with_incremental_crc_replay(IncrementalReplay::Unlimited)
+        .build(&engine)?;
+    Ok((Arc::new(engine), snapshot))
+}
+
+#[tokio::test]
+async fn advanced_crc_without_load_only_feature_keeps_file_stats() -> delta_kernel::Result<()> {
+    let (_engine, snapshot) = snapshot_with_advanced_crc(&["deletionVectors"]).await?;
+
+    assert!(snapshot.get_file_stats_if_present().is_some());
+    assert!(snapshot.to_snapshot_hint()?.crc().is_some());
+    Ok(())
+}
+
+#[rstest]
+#[case::iceberg_native_v4("icebergNativeV4")]
+#[case::iceberg_native_v4_dev("icebergNativeV4-dev")]
+#[tokio::test]
+async fn load_only_snapshot_rejects_metadata_reads_and_log_maintenance(
+    #[case] feature: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a table whose v0 CRC advances across a v1 commit that adds the load-only feature.
+    // WHEN: the snapshot is built with incremental CRC replay.
+    let (engine, snapshot) = snapshot_with_advanced_crc(&["deletionVectors", feature]).await?;
+
+    // THEN: file stats and hints drop that CRC, and the getters and log maintenance reject the
+    // table. A writer-only load-only feature still allows scans. `checkpoint` and
+    // `write_checksum` go through the write checks, so they report "for writes".
+    assert!(snapshot.get_file_stats_if_present().is_none());
+    assert!(snapshot.to_snapshot_hint()?.crc().is_none());
+    let rows = snapshot
+        .clone()
+        .scan_builder()
+        .build()?
+        .execute(engine.clone())?
+        .count();
+    assert_eq!(rows, 0);
+    let unsupported = format!("Feature '{feature}' is not supported");
+    let reader = snapshot.reader();
+    assert_result_error_with_message(
+        reader.get_domain_metadata("app.domain", engine.as_ref()),
+        &unsupported,
+    );
+    assert_result_error_with_message(
+        reader.get_app_id_version("app", engine.as_ref()),
+        &unsupported,
+    );
+    assert_result_error_with_message(reader.get_timestamp(engine.as_ref()), &unsupported);
+    assert_result_error_with_message(
+        snapshot.publish(engine.as_ref(), &FileSystemCommitter::new()),
+        &unsupported,
+    );
+    assert_result_error_with_message(snapshot.clone().log_compaction_writer(0, 1), &unsupported);
+    assert_result_error_with_message(
+        snapshot.checkpoint(engine.as_ref(), None),
+        &format!("{unsupported} for writes"),
+    );
+    assert_result_error_with_message(
+        snapshot.write_checksum(engine.as_ref()),
+        &format!("{unsupported} for writes"),
+    );
     Ok(())
 }
 
@@ -470,4 +575,119 @@ struct SnapshotLoadProtocolCase {
     reader_features: &'static [&'static str],
     writer_features: &'static [&'static str],
     expected_error: Option<&'static str>,
+}
+
+/// Losing the hinted checkpoint preserves the pinned version and scan rows when replay is complete.
+#[rstest]
+#[case::older_checkpoint(Some(1))]
+#[case::all_commits(None)]
+#[tokio::test(flavor = "multi_thread")]
+async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
+    #[case] older_checkpoint: Option<Version>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table = TestTableBuilder::new()
+        .with_log_state(
+            LogState::with_latest_version(5)
+                .with_checkpoint_at([3])
+                .maybe_with_checkpoint_at(older_checkpoint),
+        )
+        .with_schema(schema_ref! { nullable "id": INTEGER })
+        .with_data(1, 2)
+        .build()?;
+    let engine = Arc::new(table.engine());
+    let pinned = || Snapshot::builder_for(table.table_root()).at_version(4);
+    let before = pinned().build(engine.as_ref())?;
+    let expected = pretty_format_batches(&read_scan(
+        &before.clone().scan_builder().build()?,
+        engine.clone(),
+    )?)?
+    .to_string();
+    let mut expected: Vec<_> = expected.lines().collect();
+    sort_lines!(expected);
+    table
+        .store()
+        .delete(&test_utils::delta_path_for_version(3, "checkpoint.parquet"))
+        .await?;
+    if older_checkpoint.is_some() {
+        // Recovery must use the surviving checkpoint when retention has removed commit zero.
+        table
+            .store()
+            .delete(&test_utils::delta_path_for_version(0, "json"))
+            .await?;
+    }
+    let recovered = pinned().build(engine.as_ref())?;
+    assert_eq!(recovered.version(), before.version());
+    assert_batches_sorted_eq!(
+        expected,
+        &read_scan(&recovered.scan_builder().build()?, engine)?
+    );
+    Ok(())
+}
+
+/// Without a checkpoint, a fresh build needs every commit and a refresh needs every new commit.
+#[rstest]
+#[case::missing_origin(0)]
+#[case::missing_within_cached_history(2)]
+#[case::missing_first_new_commit(5)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
+    #[case] missing: Version,
+    #[values(false, true)] pinned: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(6))
+        .build()?;
+    let engine = table.engine();
+    let base = Snapshot::builder_for(table.table_root())
+        .at_version(4)
+        .build(&engine)?;
+    table
+        .store()
+        .delete(&test_utils::delta_path_for_version(missing, "json"))
+        .await?;
+
+    let assert_missing = |error: delta_kernel::Error| {
+        let source = match &error {
+            delta_kernel::Error::Kernel(kernel) => Some(kernel),
+            delta_kernel::Error::Delta(delta) => std::error::Error::source(delta)
+                .and_then(|cause| cause.downcast_ref::<KernelError>()),
+            _ => None,
+        };
+        assert!(
+            matches!(source.map(KernelError::without_backtrace), Some(KernelError::MissingVersion(v)) if *v == missing),
+            "{error:?}"
+        );
+    };
+    let build_fresh = || {
+        let builder = Snapshot::builder_for(table.table_root());
+        if pinned {
+            builder.at_version(6)
+        } else {
+            builder
+        }
+        .build(&engine)
+    };
+    assert_missing(build_fresh().unwrap_err());
+    table
+        .store()
+        .put(
+            &Path::from("_delta_log/_last_checkpoint"),
+            json!({"version": 4, "size": 1}).to_string().into(),
+        )
+        .await?;
+    assert_missing(build_fresh().unwrap_err());
+
+    let refresh = Snapshot::builder_from(base);
+    let updated = if pinned {
+        refresh.at_version(6)
+    } else {
+        refresh
+    }
+    .build(&engine);
+    if missing <= 4 {
+        assert_eq!(updated?.version(), 6);
+    } else {
+        assert_missing(updated.unwrap_err());
+    }
+    Ok(())
 }
