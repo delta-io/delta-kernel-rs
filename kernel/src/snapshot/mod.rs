@@ -66,7 +66,7 @@ use crate::metrics::{
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{PlanBuilder, PlanExecutorExt};
+use crate::plans::{PlanBuilder, PlanExecutorCapabilities, PlanExecutorExt};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::ScanBuilder;
 #[cfg(feature = "declarative-plans")]
@@ -2016,16 +2016,18 @@ impl Snapshot {
     ///
     /// If a checkpoint already exists at this version, returns
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
+    /// Otherwise, writes a checkpoint and atomically publishes its `_last_checkpoint` hint and returns
     /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
     /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
     /// dropped from the returned snapshot.
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
-    /// - `spec`: Checkpoint format specification. `None` uses the default checkpoint settings
-    ///   (auto-detecting V1/V2 from table features). For V2 checkpoints, the default is to not
-    ///   write sidecar files.
+    /// - `spec`: Checkpoint format override. Without an override, an explicit `classic` policy
+    ///   selects V1; otherwise the table's `v2Checkpoint` feature selects V2. With a full plan
+    ///   executor, default V2 writes use a UUID JSON root and Parquet sidecars. Without one, default
+    ///   V2 writes are inline Parquet. Explicit V2 layouts use classic-named Parquet roots, and an
+    ///   explicit sidecar sizing hint uses the handler-based path.
     ///
     /// # Errors
     /// - If Kernel does not support reading or writing the table.
@@ -2035,16 +2037,13 @@ impl Snapshot {
     /// - If `CheckpointSpec::V1` is used but the table supports `v2Checkpoint` feature. Note: the
     ///   Delta protocol permits writing V1 checkpoints to such tables; this is a kernel limitation.
     /// - If `file_actions_per_sidecar_hint` is `Some(0)`.
-    /// - If the checkpoint write fails (e.g. I/O, parquet write). A `FileAlreadyExists` error is
-    ///   not propagated; it returns [`CheckpointWriteResult::AlreadyExists`] instead. Note: this
-    ///   also fires on the (unlikely) case of a sidecar UUID filename collision, where
-    ///   it should ideally surface as an error. Tracked in
-    ///   <https://github.com/delta-io/delta-kernel-rs/issues/2503>.
+    /// - If the checkpoint write fails (e.g. I/O, Parquet write). A `FileAlreadyExists` error from
+    ///   a handler-based write returns [`CheckpointWriteResult::AlreadyExists`] instead.
     ///
     /// Note:
     ///     - It is still possible that an existing checkpoint gets overwritten if that checkpoint
     ///       was written by a concurrent writer.
-    ///     - This function uses [`crate::ParquetHandler::write_parquet_file`] and
+    ///     - The handler-based path uses [`crate::ParquetHandler::write_parquet_file`] and
     ///       [`crate::StorageHandler::head`], which may not be implemented by all engines. If you
     ///       are using the default engine, make sure to build it with the multi-threaded executor
     ///       if you want to use this method.
@@ -2118,33 +2117,70 @@ impl Snapshot {
             _ => {}
         }
 
+        let is_v2 = match spec {
+            Some(CheckpointSpec::V2(_)) => true,
+            Some(CheckpointSpec::V1) => false,
+            None => {
+                v2_supported
+                    && self.table_properties().checkpoint_policy
+                        != Some(crate::table_properties::CheckpointPolicy::Classic)
+            }
+        };
+        #[cfg(feature = "declarative-plans")]
+        let declarative_v2 = is_v2
+            && !matches!(
+                spec,
+                Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                    file_actions_per_sidecar_hint: Some(_)
+                }))
+            )
+            && engine
+                .plan_executor()
+                .is_some_and(|executor| executor.capabilities() == PlanExecutorCapabilities::Full);
+        #[cfg(not(feature = "declarative-plans"))]
+        let declarative_v2 = false;
         let mode = match spec {
             Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar { .. })) => {
                 CheckpointWriteMode::V2WithSidecars
             }
-            _ if v2_supported => CheckpointWriteMode::V2WithoutSidecars,
+            None if declarative_v2 => CheckpointWriteMode::V2WithSidecars,
+            _ if is_v2 => CheckpointWriteMode::V2WithoutSidecars,
             _ => CheckpointWriteMode::V1,
         };
         span.record("mode", mode.as_ref());
 
-        let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
-        let _metrics_report = metrics.report_on_drop(span.clone());
-        let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
+        let writer =
+            CheckpointWriter::try_new_with_layout(Arc::clone(self), engine, is_v2, declarative_v2)?;
 
-        let write_result = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let hint =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
+        #[cfg(feature = "declarative-plans")]
+        let declarative_write = declarative_v2.then(|| {
+            writer.write_declarative_checkpoint_with_layout(
+                engine,
+                mode == CheckpointWriteMode::V2WithSidecars,
+                spec.is_none(),
+            )
+        });
+        #[cfg(not(feature = "declarative-plans"))]
+        let declarative_write: Option<Result<crate::checkpoint::WrittenCheckpointInfo>> = None;
+        let write_result = declarative_write.unwrap_or_else(|| {
+            let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
+            let _metrics_report = metrics.report_on_drop(span.clone());
+            match spec {
+                Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                    file_actions_per_sidecar_hint,
+                })) => {
+                    let hint = file_actions_per_sidecar_hint
+                        .unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
+                    writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
+                }
+                _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
             }
-            _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
-        };
+            .map_err(Error::from)
+        });
 
         let info = match write_result {
             Ok(info) => info,
-            Err(KernelError::FileAlreadyExists(_)) => {
+            Err(Error::Kernel(KernelError::FileAlreadyExists(_))) if !declarative_v2 => {
                 // NOTE: Per write_parquet_file's documentation, it should silently overwrite
                 // existing files, so we log a warning but still return the correct result.
                 warn!(
@@ -2155,18 +2191,26 @@ impl Snapshot {
                 span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
                 return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
             }
-            Err(e) => return Err(Error::Kernel(e)),
+            Err(e) => return Err(e),
         };
 
-        // Freeze duration before hint publication. ReportGeneratorLayer waits for the final API
-        // result, so hint and snapshot errors retain the checkpoint data duration.
+        // The declarative event separates write and hint timing. The handler path records its
+        // write duration here, before publishing the hint.
         span.record(
             "duration_ns",
             u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        writer.finalize(engine, &info.last_checkpoint_stats)?;
+        if !declarative_v2 {
+            writer.finalize(engine, &info.last_checkpoint_stats)?;
+        } else {
+            span.record(
+                "bytes_written",
+                info.last_checkpoint_stats.size_in_bytes as u64,
+            );
+            span.record("num_sidecars_written", info.num_sidecars);
+        }
 
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")

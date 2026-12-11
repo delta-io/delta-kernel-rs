@@ -24,7 +24,7 @@ fn result_rows() -> KernelResult<Vec<Value>> {
             "size": 17, "lastModified": 19,
         },
         "protocol": Protocol::try_new_modern(TableFeature::EMPTY_LIST, TableFeature::EMPTY_LIST)?,
-        "metaData": metadata["metaData"], "numProtocols": 1, "numMetadata": 1,
+        "metaData": metadata["metaData"], "numProtocols": 1, "numMetadata": 1, "numRemoves": 0,
     })])
 }
 

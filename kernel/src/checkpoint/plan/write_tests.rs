@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
-use ::test_utils::table_builder::{FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder};
+use ::test_utils::table_builder::{
+    FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder, clustered,
+};
 use bytes::Bytes;
 use rstest::rstest;
 use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
+use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
@@ -13,6 +16,7 @@ use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
+use crate::snapshot::CheckpointWriteResult;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
@@ -267,57 +271,121 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
 }
 
 #[rstest]
-#[case::without_checkpoint(false)]
-#[case::with_checkpoint(true)]
-fn checkpoint_rejects_v2_output_without_io(
-    #[case] checkpoint_exists: bool,
+#[case::empty(0, None, false)]
+#[case::with_sidecars(2, None, false)]
+#[case::clustered(2, None, true)]
+#[case::inline(2, Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)), false)]
+#[case::parquet_root(2, Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+    file_actions_per_sidecar_hint: None,
+})), false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_writes_v2_with_only_a_plan_executor(
+    #[case] version: u64,
+    #[case] spec: Option<CheckpointSpec>,
+    #[case] clustering: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: a V2 writer and the files stored before checkpointing.
-    let table = TestTableBuilder::new()
+    // GIVEN: a V2 snapshot and an engine that only allows declarative I/O.
+    let builder = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
-        .with_log_state(
-            LogState::with_latest_version(0)
-                .maybe_with_checkpoint_at(checkpoint_exists.then_some(0)),
-        )
-        .build()?;
+        .with_log_state(LogState::with_latest_version(version))
+        .with_data(1, 1);
+    let table = if clustering {
+        builder.with_data_layout(clustered())
+    } else {
+        builder
+    }
+    .build()?;
     let engine = SyncEngine::new_with_store(table.store().clone());
     let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
-    assert_eq!(
-        snapshot.log_segment().checkpoint_version,
-        checkpoint_exists.then_some(0)
-    );
-    let log = snapshot.log_segment().log_root.clone();
-    let before = engine
-        .storage_handler()
-        .list_from(&log, None)?
-        .collect::<KernelResult<Vec<_>>>()?;
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
     let no_io = Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::new())));
-    let no_executor = DelegatingEngine::new(no_io.clone()).without_plan_executor();
-    // WHEN: data planning rejects V2 without I/O.
-    ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_data_plan(&no_executor),
-        "This plan requires a V1 checkpoint writer",
-    );
-    // WHEN: execution needs an executor before format validation.
-    ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&no_executor),
-        "does not provide a PlanExecutor",
-    );
-    // WHEN: an executor permits format validation without other handlers.
     let plan_only =
-        DelegatingEngine::new(no_io).with_plan_executor(engine.require_plan_executor()?);
-    ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&plan_only),
-        "This plan requires a V1 checkpoint writer",
-    );
-    // THEN: none of these failures creates or changes files.
-    assert_eq!(
-        engine
-            .storage_handler()
-            .list_from(&log, None)?
-            .collect::<KernelResult<Vec<_>>>()?,
-        before
-    );
+        DelegatingEngine::new(no_io.clone()).with_plan_executor(engine.require_plan_executor()?);
+
+    // WHEN: checkpointing publishes the root, its sidecars (if requested), and the hint.
+    let json_root = spec.is_none();
+    let (result, updated) = snapshot.checkpoint(&plan_only, spec.as_ref())?;
+
+    // THEN: the hint counts every action and byte exactly once and matches the selected root.
+    no_io.assert_no_io();
+    assert!(matches!(result, CheckpointWriteResult::Written));
+    let segment = updated.log_segment();
+    assert_eq!(segment.checkpoint_version, Some(version));
+    let root = &segment.listed.checkpoint_parts[0];
+    let log = &segment.log_root;
+    let hint_path = log.join("_last_checkpoint")?;
+    let hint: LastCheckpointHint = serde_json::from_slice(&file_bytes(&engine, &hint_path)?)?;
+    assert!(hint.applies_to(std::slice::from_ref(root)));
+    let mut bytes = file_bytes(&engine, &root.location.location)?.len();
+    let mut actions = version as i64 + 3 + i64::from(clustering);
+    assert_eq!(hint.num_of_add_files, Some(version as i64));
+    assert_eq!(hint.v2_checkpoint().is_some(), json_root);
+    let storage = engine.storage_handler();
+    if let Some(v2) = hint.v2_checkpoint() {
+        assert_eq!(v2.size_in_bytes, Some(bytes as i64));
+        let root_bytes = file_bytes(&engine, &root.location.location)?;
+        let rows: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&root_bytes)
+            .into_iter()
+            .collect::<serde_json::Result<_>>()?;
+        let metadata: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.get("checkpointMetadata"))
+            .collect();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0]["version"].as_u64(), Some(version));
+        let tags = &metadata[0]["tags"];
+        assert_eq!(tags["sidecarNumActions"], version.to_string());
+        assert_eq!(tags["numOfAddFiles"], version.to_string());
+        assert!(rows.iter().all(|row| row.get("add").is_none()));
+        let sidecars: Vec<_> = rows.iter().filter_map(|row| row.get("sidecar")).collect();
+        assert!(!sidecars.is_empty());
+        assert_eq!(v2.sidecar_files.as_ref().unwrap().len(), sidecars.len());
+        assert_eq!(
+            v2.non_file_actions.as_ref().unwrap().len(),
+            rows.len() - sidecars.len()
+        );
+        actions += sidecars.len() as i64;
+        for sidecar in sidecars {
+            let path = log
+                .join("_sidecars/")?
+                .join(sidecar["path"].as_str().unwrap())?;
+            let sidecar_bytes = file_bytes(&engine, &path)?.len();
+            assert_eq!(sidecar["sizeInBytes"].as_u64(), Some(sidecar_bytes as u64));
+            bytes += sidecar_bytes;
+        }
+        assert_eq!(
+            tags["sidecarSizeInBytes"],
+            (bytes - root_bytes.len()).to_string()
+        );
+    } else if matches!(
+        spec,
+        Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar { .. }))
+    ) {
+        for file in storage.list_from(&log.join("_sidecars/")?, None)? {
+            let file = file?;
+            actions += 1;
+            bytes += file.size as usize;
+        }
+    }
+    assert_eq!(hint.size, actions);
+    assert_eq!(hint.size_in_bytes, Some(bytes as i64));
+
+    // THEN: the written checkpoint supplies live files after older commits and the hint are gone.
+    for file in storage.list_from(log, None)? {
+        let file = file?;
+        if ParsedLogPath::new(file.clone()).is_some_and(|path| path.version < version) {
+            storage.delete(&file.location)?;
+        }
+    }
+    storage.delete(&hint_path)?;
+    let reloaded = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    for snapshot in [updated, reloaded] {
+        assert_eq!(snapshot.log_segment().checkpoint_version, Some(version));
+        let scan = snapshot.scan_builder().build()?;
+        let mut count = 0;
+        for metadata in scan.scan_metadata(&engine)? {
+            count = metadata?.visit_scan_files(count, |count, _file| *count += 1)?;
+        }
+        assert_eq!(count, version);
+    }
     Ok(())
 }

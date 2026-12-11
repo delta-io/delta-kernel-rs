@@ -869,7 +869,8 @@ mod tests {
         snapshot: SnapshotRef,
         engine: &dyn Engine,
     ) -> KernelResult<CheckpointWriter> {
-        let schema_context = CheckpointWriter::checkpoint_schema_context(&snapshot, engine)?;
+        let schema_context =
+            CheckpointWriter::checkpoint_schema_context(&snapshot, engine, false, false)?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,

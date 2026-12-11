@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use super::ParquetDataPageFormat;
 use super::deserialize::{
     parse_bool, parse_column_names, parse_interval_strict, parse_positive_int,
 };
@@ -491,19 +492,7 @@ fn validate_compression_codec(value: &str) -> bool {
 
 /// Accepts protocol values `"1.0.0"` and `"2.MINOR.PATCH"` with numeric MINOR/PATCH.
 fn validate_parquet_format_version(value: &str) -> bool {
-    if value == "1.0.0" {
-        return true;
-    }
-    let mut parts = value.split('.');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("2"), Some(minor), Some(patch), None) => {
-            !minor.is_empty()
-                && !patch.is_empty()
-                && minor.chars().all(|c| c.is_ascii_digit())
-                && patch.chars().all(|c| c.is_ascii_digit())
-        }
-        _ => false,
-    }
+    ParquetDataPageFormat::from_version(value).is_some()
 }
 
 fn validate_column_mapping_mode(value: &str) -> bool {
