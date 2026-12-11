@@ -349,6 +349,17 @@ class InlineReviewTest(unittest.TestCase):
             with self.subTest(instruction=legacy_instruction):
                 self.assertNotIn(legacy_instruction, instructions)
 
+    def test_error_reviewer_centralizes_the_migration_caveat(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = _configured_prompt(
+            reviewer_dir / "agents/error-validity-reviewer/config.yaml"
+        )
+        rules, caveat = instructions.split("8. **Keep migrations proportional.**", 1)
+        self.assertNotIn("disproportionate", rules)
+        self.assertEqual(instructions.count("disproportionate"), 1)
+        self.assertIn("adopting a Delta error or `Result<T>`", caveat)
+        self.assertIn("otherwise unaffected public APIs and callers", caveat)
+
     def test_error_guidance_allows_disproportionate_migrations_without_proving_impossibility(
         self,
     ) -> None:

@@ -148,8 +148,7 @@ impl<T, I> ResultIterator<T> for I where I: Iterator<Item = Result<T>> + Send {}
 /// Internal helpers that do not produce or propagate [`DeltaError`] can use this type, including
 /// helpers whose callers add context to construct a Delta error. New public fallible APIs use
 /// [`Result`] by default. Contract or caller requirements, or a disproportionate migration, can
-/// justify retaining this type. See [`Result`] for return-type selection and compatibility
-/// considerations for existing APIs.
+/// justify retaining this type. See [`Result`] for return-type selection.
 pub type KernelResult<T, E = KernelError> = std::result::Result<T, E>;
 
 /// A `Send` iterator of [`KernelResult<T>`] items.

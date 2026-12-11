@@ -36,11 +36,8 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  yet exposed in Kernel, recommend selecting it for code generation, adding a corresponding
  `DeltaError` constructor, and using it on the affected path. Missing Rust support alone is not
  a reason to retain a specific `KernelError`. Follow `kernel/error_catalog/README.md` for the
- addition. If adoption would require a disproportionate migration of otherwise unaffected public
- signatures and callers to `Result<T>`, allow a specific `KernelError` and treat Delta error
- adoption as a non-blocking follow-up. Identify the affected signatures and callers rather than
- assuming that migration is broad.
-2. **Reuse a specific pre-existing error when no Delta error fits or adoption is disproportionate.**
+ addition.
+2. **Reuse a specific pre-existing error when no Delta error fits.**
  Prefer an existing error type defined by the affected module or a `KernelError` variant that
  describes the same failure. Avoid broadening an existing identifier to cover an unrelated
  failure.
@@ -57,17 +54,19 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  correctness, diagnostic-loss, or compatibility problem. Keep error-type preferences non-blocking.
 6. **Prefer `Result<T>` for new public fallible APIs.** New public Kernel functions and methods
  should default to Kernel's `Result<T>` alias rather than `KernelResult<T>`. Concrete API
- contract or caller requirements, or a disproportionate migration of otherwise unaffected
- public APIs and callers, can justify retaining `KernelResult<T>`. Explain the requirement or
- migration scope rather than requiring proof that `Result<T>` is impossible. Existing usage
+ contract or caller requirements can justify retaining `KernelResult<T>`. Explain the requirement
+ rather than requiring proof that `Result<T>` is impossible. Existing usage
  elsewhere or returning only `KernelError` is not enough by itself. Check imports and type
  aliases to verify the actual return type, required conversions, and affected callers.
 7. **Suggest `Result<T>` when modifying an existing public API.** If a modified public Kernel
  function or method already returns `KernelResult<T>`, consider switching it to `Result<T>` as
  a non-blocking **Should Fix** when the benefit and migration scope justify it. Check the
- required conversions and affected callers. If the migration is disproportionate, allow
- retaining `KernelResult<T>` and describe adoption as a follow-up rather than a required PR
- change.
+ required conversions and affected callers.
+8. **Keep migrations proportional.** When adopting a Delta error or `Result<T>` under the rules
+ above would require a disproportionate migration of otherwise unaffected public APIs and callers,
+ allow a specific `KernelError` and retain `KernelResult<T>`.
+ Treat adoption as a non-blocking follow-up rather than a required PR change.
+ Identify the affected signatures and callers rather than assuming that migration is broad.
 
 ## Output Format
 
