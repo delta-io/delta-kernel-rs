@@ -1149,37 +1149,45 @@ pub(crate) fn format_features(features: &[TableFeature]) -> String {
     format!("[{}]", feature_strings.join(", "))
 }
 
-/// Extract the reader features enabled for `protocol`. For `min_reader_version == 3` returns the
-/// explicit `reader_features` list; for `1..=2` returns the legacy-inferred features.
-pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableFeature> {
-    match protocol.min_reader_version() {
-        TABLE_FEATURES_MIN_READER_VERSION => protocol
-            .reader_features()
-            .map(|f| f.to_vec())
-            .unwrap_or_default(),
-        v if (1..=2).contains(&v) => LEGACY_READER_FEATURES
-            .iter()
-            .filter(|f| f.is_valid_for_legacy_reader(v))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
+impl Protocol {
+    /// Returns the reader features this protocol supports: the explicit `readerFeatures` list for
+    /// `minReaderVersion == 3`, or the features implied by a legacy `1..=2` version.
+    ///
+    /// Reports only what the protocol lists or implies. It does not add missing dependencies or
+    /// reconcile the reader list with the writer list.
+    pub(crate) fn supported_reader_features(&self) -> Vec<TableFeature> {
+        match self.min_reader_version() {
+            TABLE_FEATURES_MIN_READER_VERSION => self
+                .reader_features()
+                .map(|f| f.to_vec())
+                .unwrap_or_default(),
+            v if (1..=2).contains(&v) => LEGACY_READER_FEATURES
+                .iter()
+                .filter(|f| f.is_valid_for_legacy_reader(v))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        }
     }
-}
 
-/// Extract the writer features enabled for `protocol`. For `min_writer_version == 7` returns the
-/// explicit `writer_features` list; for `1..=6` returns the legacy-inferred features.
-pub(crate) fn extract_enabled_writer_features(protocol: &Protocol) -> Vec<TableFeature> {
-    match protocol.min_writer_version() {
-        TABLE_FEATURES_MIN_WRITER_VERSION => protocol
-            .writer_features()
-            .map(|f| f.to_vec())
-            .unwrap_or_default(),
-        v if (1..=6).contains(&v) => LEGACY_WRITER_FEATURES
-            .iter()
-            .filter(|f| f.is_valid_for_legacy_writer(v))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
+    /// Returns the writer features this protocol supports: the explicit `writerFeatures` list for
+    /// `minWriterVersion == 7`, or the features implied by a legacy `1..=6` version.
+    ///
+    /// Reports only what the protocol lists or implies. It does not add missing dependencies or
+    /// reconcile the writer list with the reader list.
+    pub(crate) fn supported_writer_features(&self) -> Vec<TableFeature> {
+        match self.min_writer_version() {
+            TABLE_FEATURES_MIN_WRITER_VERSION => self
+                .writer_features()
+                .map(|f| f.to_vec())
+                .unwrap_or_default(),
+            v if (1..=6).contains(&v) => LEGACY_WRITER_FEATURES
+                .iter()
+                .filter(|f| f.is_valid_for_legacy_writer(v))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -1281,7 +1289,7 @@ pub(crate) fn check_reader_version_range(protocol: &Protocol) -> KernelResult<()
 pub(crate) fn ensure_table_can_be_read(protocol: &Protocol) -> KernelResult<()> {
     check_reader_version_range(protocol)?;
 
-    for feature in extract_enabled_reader_features(protocol) {
+    for feature in protocol.supported_reader_features() {
         match feature.info().kernel_support {
             KernelSupport::Supported => {}
             KernelSupport::NotSupported => {

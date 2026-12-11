@@ -1,16 +1,20 @@
-//! Protocol preparation for existing-table metadata updates.
+//! Computes the protocol a CREATE TABLE or UPDATE TABLE transaction commits.
 //!
-//! When UPDATE TABLE sets feature-enablement properties (for example
-//! `delta.enableDeletionVectors=true`), Kernel upgrades the protocol to support the required
-//! features, matching Java Kernel's `autoUpgradeProtocolBasedOnMetadata` path for property-driven
-//! enablement. Explicit `delta.feature.<name>=supported` signals are resolved by
-//! [`resolve_feature_signal_batch`] and enabled through the same path.
+//! A transaction's requested properties, feature signals (`delta.feature.<name>=supported`), and
+//! schema can require protocol support the table does not have yet. This module adds that support
+//! and checks the result before the transaction builds:
+//! - Both CREATE TABLE and UPDATE TABLE resolve feature signals with
+//!   [`resolve_feature_signal_batch`] against [`ALLOWED_DELTA_FEATURES`].
+//! - [`prepare_protocol_for_update`] takes an existing table's configuration before and after the
+//!   requested changes and returns the configuration to commit. It adds features that the new
+//!   properties and signals require, applies the metadata changes those features need, and rejects
+//!   changes an existing table cannot take.
 
 use std::collections::HashMap;
 
 use uuid::Uuid;
 
-use crate::actions::Protocol;
+use crate::actions::{Metadata, Protocol};
 use crate::schema::Schema;
 use crate::schema::validation::validate_cdf_column_names;
 use crate::table_configuration::TableConfiguration;
@@ -18,7 +22,6 @@ use crate::table_features::{
     ColumnMappingMode, FeatureRequirement, FeatureType, SET_TABLE_FEATURE_SUPPORTED_VALUE,
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
     add_feature_to_lists, auto_enable_property_driven_features, ensure_domain_metadata_dependency,
-    extract_enabled_reader_features, extract_enabled_writer_features,
     schema_contains_timestamp_ntz,
 };
 use crate::table_properties::{
@@ -31,74 +34,60 @@ use crate::table_properties::{
 };
 use crate::{KernelError, KernelResult, Result};
 
-/// Table features that `delta.feature.<name>=supported` may enable, on CREATE/UPDATE TABLE
+/// Table features that a `delta.feature.<name>=supported` signal may add to the protocol on
+/// CREATE TABLE or UPDATE TABLE. Signals naming any other feature are rejected.
 ///
-/// Feature signals (`delta.feature.X=supported`) are validated against this list.
-/// Only features in this list can be enabled via feature signals.
+/// A signal only makes the protocol support the feature. Features whose behavior is gated by a
+/// property stay inactive until that property is set. CREATE TABLE also uses this list to decide
+/// which features its properties may turn on.
 pub(crate) const ALLOWED_DELTA_FEATURES: &[TableFeature] = &[
-    // DomainMetadata is required for clustering and other system domain operations
     TableFeature::DomainMetadata,
-    // ColumnMapping enables column mapping (name/id mode)
     TableFeature::ColumnMapping,
-    // InCommitTimestamp enables in-commit timestamps (writer-only)
     TableFeature::InCommitTimestamp,
-    // VacuumProtocolCheck ensures consistent protocol checks during VACUUM
     TableFeature::VacuumProtocolCheck,
-    // CatalogManaged enables catalog-managed table support
     TableFeature::CatalogManaged,
-    // Note: Clustering is NOT included here. Users should not enable clustering via
-    // `delta.feature.clustering = supported`. Instead, clustering is enabled by
-    // specifying clustering columns via `with_data_layout()`.
+    // Clustering is deliberately absent: clustering columns are set with `with_data_layout()`.
     TableFeature::DeletionVectors,
     TableFeature::V2Checkpoint,
-    // Simple protocol-only features: enabling these only updates the protocol action.
-    // They can also be auto-enabled via their enablement properties (e.g. delta.appendOnly=true)
-    // through `maybe_auto_enable_property_driven_features`.
     TableFeature::AppendOnly,
     TableFeature::ChangeDataFeed,
     TableFeature::TypeWidening,
     TableFeature::RowTracking,
     TableFeature::VariantType,
     TableFeature::VariantShredding,
-    // Geospatial is auto-enabled by `maybe_enable_geospatial` when the schema has geometry or
-    // geography columns. Allowing explicit `delta.feature.geospatial=supported` lets users
-    // pre-enable the feature so a later geospatial column does not need a protocol upgrade.
+    // Added automatically when the schema has geometry or geography columns. The signal lets a
+    // table take a later geospatial column without a protocol upgrade.
     #[cfg(feature = "geo-type-in-dev")]
     TableFeature::GeospatialType,
-    // Also derived from any final schema containing timestamp-without-time-zone columns.
+    // Also added whenever the final schema has timestamp-without-time-zone columns.
     TableFeature::TimestampWithoutTimezone,
-    // Invariants is auto-enabled by `maybe_enable_invariants` when the schema has non-null
-    // fields. Allowing explicit `delta.feature.invariants=supported` lets users pre-enable
-    // the feature on an all-nullable table so a later ALTER TABLE ADD COLUMN NOT NULL does
-    // not need a protocol upgrade.
+    // Added automatically when the schema has non-null fields. The signal lets an all-nullable
+    // table take a later ADD COLUMN NOT NULL without a protocol upgrade.
     TableFeature::Invariants,
-    // MaterializePartitionColumns keeps partition columns in the data files instead of
-    // dropping them on write. There is no `delta.*` enablement property; the only opt-in at
-    // create time is the explicit feature signal
-    // `delta.feature.materializePartitionColumns=supported`.
+    // Has no `delta.*` enablement property, so the signal is the only way to opt in.
     TableFeature::MaterializePartitionColumns,
     TableFeature::Collations,
-    // IcebergCompatV2 is a writer-only feature that gates Iceberg V2 conversion compatibility.
-    // Dependent features (ColumnMapping) are auto-added during create table.
+    // CREATE TABLE adds the required columnMapping feature.
     TableFeature::IcebergCompatV2,
-    // IcebergCompatV3 is a writer-only feature that gates Iceberg V3 conversion compatibility.
-    // Dependent features (ColumnMapping, RowTracking, DomainMetadata) are auto-added during
-    // create table.
+    // CREATE TABLE adds the required columnMapping, rowTracking, and domainMetadata features.
     TableFeature::IcebergCompatV3,
     #[cfg(feature = "adaptive-metadata-in-dev")]
     TableFeature::IcebergNativeV4Preview,
 ];
 
-/// Features that UPDATE TABLE may auto-add to the protocol from enablement properties.
+/// Features that an enablement property may add to an existing table's protocol on UPDATE TABLE.
+///
+/// This is narrower than the CREATE TABLE list ([`ALLOWED_DELTA_FEATURES`]) because a new table
+/// has no data files. Features that change how existing files are read or written would need a
+/// rewrite or backfill when added to an existing table, so UPDATE TABLE leaves them out.
 const UPDATE_PROPERTY_DRIVEN_FEATURES: &[TableFeature] = &[
     TableFeature::AppendOnly,
     TableFeature::ChangeDataFeed,
     TableFeature::DeletionVectors,
     TableFeature::InCommitTimestamp,
     TableFeature::IcebergNativeV4Preview,
-    // ColumnMapping, RowTracking, and IcebergCompatV1/V2/V3 are deliberately absent. They cannot
-    // be turned on for an existing table, and a property stored on a table whose protocol lacks
-    // the feature is dormant: adding the feature would activate it without a rewrite or backfill.
+    // ColumnMapping, RowTracking, and IcebergCompatV1/V2/V3 are deliberately absent. Their
+    // properties stay dormant on a table whose protocol lacks the feature.
 ];
 
 /// Features whose support must not change on an existing table, with the name used in errors.
@@ -209,27 +198,37 @@ pub(crate) fn prepare_protocol_for_update(
 ) -> Result<ProtocolPrepResult> {
     reject_existing_table_toggles(before, &after, feature_signals)?;
 
-    let mut metadata = after.metadata().clone();
+    let mut after_metadata = after.metadata().clone();
     let mut metadata_side_effects = false;
 
-    metadata_side_effects |= apply_iceberg_compat_property_dependencies(&mut metadata)?;
-    metadata_side_effects |= apply_ict_disablement_cleanup(before, &mut metadata)?;
-    metadata_side_effects |= apply_row_tracking_materialized_names(before, &mut metadata)?;
+    metadata_side_effects |=
+        apply_iceberg_compat_property_dependencies(&after, &mut after_metadata)?;
+    metadata_side_effects |= apply_ict_disablement_cleanup(before, &mut after_metadata)?;
+    metadata_side_effects |= apply_row_tracking_materialized_names(before, &mut after_metadata)?;
 
     // `after` may already carry protocol changes from schema evolution (timestampNtz), so the
     // change check compares against `before`. Features are only ever added below.
-    let (mut reader_features, mut writer_features) = supported_feature_lists(after.protocol());
-    let (original_reader, original_writer) = supported_feature_lists(before.protocol());
-    let (original_reader_len, original_writer_len) = (original_reader.len(), original_writer.len());
+    let (mut after_reader_features, mut after_writer_features) =
+        supported_feature_lists(after.protocol());
+    let (before_reader_features, before_writer_features) =
+        supported_feature_lists(before.protocol());
+    let (before_reader_len, before_writer_len) =
+        (before_reader_features.len(), before_writer_features.len());
     for feature in feature_signals {
-        add_feature_to_lists(feature.clone(), &mut reader_features, &mut writer_features);
+        add_feature_to_lists(
+            feature.clone(),
+            &mut after_reader_features,
+            &mut after_writer_features,
+        );
     }
-    if reader_features.contains(&TableFeature::CatalogManaged)
-        || writer_features.contains(&TableFeature::CatalogManaged)
+    if after_reader_features.contains(&TableFeature::CatalogManaged)
+        || after_writer_features.contains(&TableFeature::CatalogManaged)
     {
         // ICT itself is added by the CatalogManaged feature requirement during dependency
         // expansion; its enablement is property-driven, so the property must be set here.
-        match TableProperties::from(metadata.configuration().iter()).enable_in_commit_timestamps {
+        match TableProperties::from(after_metadata.configuration().iter())
+            .enable_in_commit_timestamps
+        {
             Some(true) => {}
             Some(false) => {
                 return Err(KernelError::generic(format!(
@@ -239,18 +238,19 @@ pub(crate) fn prepare_protocol_for_update(
                 .into());
             }
             None => {
-                metadata = metadata.with_configuration_entry(ENABLE_IN_COMMIT_TIMESTAMPS, "true");
+                after_metadata =
+                    after_metadata.with_configuration_entry(ENABLE_IN_COMMIT_TIMESTAMPS, "true");
                 metadata_side_effects = true;
             }
         }
     }
-    let table_properties = TableProperties::from(metadata.configuration().iter());
+    let after_table_properties = TableProperties::from(after_metadata.configuration().iter());
 
     auto_enable_property_driven_features(
         UPDATE_PROPERTY_DRIVEN_FEATURES,
-        &table_properties,
-        &mut reader_features,
-        &mut writer_features,
+        &after_table_properties,
+        &mut after_reader_features,
+        &mut after_writer_features,
     );
     // Enabling shredding opts in to GA variantShredding, which PROTOCOL.md requires in both
     // feature lists. A table already on GA or the preview keeps its protocol unchanged, so clients
@@ -260,45 +260,50 @@ pub(crate) fn prepare_protocol_for_update(
         TableFeature::VariantShreddingPreview,
     ]
     .iter()
-    .any(|f| reader_features.contains(f) || writer_features.contains(f));
-    if table_properties.enable_variant_shredding == Some(true) && !variant_shredding_satisfied {
+    .any(|f| after_reader_features.contains(f) || after_writer_features.contains(f));
+    if after_table_properties.enable_variant_shredding == Some(true) && !variant_shredding_satisfied
+    {
         add_feature_to_lists(
             TableFeature::VariantShredding,
-            &mut reader_features,
-            &mut writer_features,
+            &mut after_reader_features,
+            &mut after_writer_features,
         );
     }
     // Clients that only know typeWidening-preview cannot read GA typeWidening, so a table already
     // on the preview keeps its protocol.
-    let type_widening_preview_enabled = reader_features
+    let type_widening_preview_enabled = after_reader_features
         .contains(&TableFeature::TypeWideningPreview)
-        || writer_features.contains(&TableFeature::TypeWideningPreview);
-    if table_properties.enable_type_widening == Some(true) && !type_widening_preview_enabled {
+        || after_writer_features.contains(&TableFeature::TypeWideningPreview);
+    if after_table_properties.enable_type_widening == Some(true) && !type_widening_preview_enabled {
         add_feature_to_lists(
             TableFeature::TypeWidening,
-            &mut reader_features,
-            &mut writer_features,
+            &mut after_reader_features,
+            &mut after_writer_features,
         );
     }
     maybe_enable_v2_checkpoint_for_policy(
-        &table_properties,
-        &mut reader_features,
-        &mut writer_features,
+        &after_table_properties,
+        &mut after_reader_features,
+        &mut after_writer_features,
     );
-    expand_feature_dependencies(&mut reader_features, &mut writer_features);
-    ensure_domain_metadata_dependency(&mut reader_features, &mut writer_features);
+    expand_feature_dependencies(&mut after_reader_features, &mut after_writer_features);
+    ensure_domain_metadata_dependency(&mut after_reader_features, &mut after_writer_features);
 
-    let should_emit_protocol = reader_features.len() != original_reader_len
-        || writer_features.len() != original_writer_len;
+    let should_emit_protocol = after_reader_features.len() != before_reader_len
+        || after_writer_features.len() != before_writer_len;
     let new_protocol = if should_emit_protocol {
-        protocol_with_features(after.protocol(), reader_features, writer_features)?
+        protocol_with_features(
+            after.protocol(),
+            after_reader_features,
+            after_writer_features,
+        )?
     } else {
         after.protocol().clone()
     };
 
     let table_config = if should_emit_protocol || metadata_side_effects {
         TableConfiguration::try_new(
-            metadata,
+            after_metadata,
             new_protocol,
             after.table_root().clone(),
             after.version(),
@@ -332,10 +337,10 @@ pub(crate) fn transaction_enables_ict(
 
 /// Stamps ICT enablement version/timestamp into metadata for a commit that newly enables ICT.
 pub(crate) fn with_ict_enablement_info(
-    metadata: crate::actions::Metadata,
+    metadata: Metadata,
     commit_version: crate::Version,
     in_commit_timestamp: i64,
-) -> crate::actions::Metadata {
+) -> Metadata {
     metadata
         .with_configuration_entry(
             IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
@@ -495,7 +500,7 @@ fn validate_universal_format(table_config: &TableConfiguration) -> KernelResult<
 
 fn apply_ict_disablement_cleanup(
     before: &TableConfiguration,
-    metadata: &mut crate::actions::Metadata,
+    metadata: &mut Metadata,
 ) -> KernelResult<bool> {
     let was_enabled = before.is_feature_enabled(&TableFeature::InCommitTimestamp);
     let now_enabled = metadata
@@ -521,7 +526,7 @@ fn apply_ict_disablement_cleanup(
 
 fn apply_row_tracking_materialized_names(
     before: &TableConfiguration,
-    metadata: &mut crate::actions::Metadata,
+    metadata: &mut Metadata,
 ) -> KernelResult<bool> {
     // Row-tracking toggle is rejected above; only fill missing names when already enabled.
     if !before.is_feature_enabled(&TableFeature::RowTracking) {
@@ -550,11 +555,19 @@ fn apply_row_tracking_materialized_names(
     Ok(true)
 }
 
+/// Checks the property dependencies of the IcebergCompat and IcebergNativeV4 features and fills in
+/// the properties IcebergNativeV4 requires. Returns true when `metadata` changed.
+///
+/// IcebergCompatV2/V3 are checked only when `table_config` enables them. Their support cannot
+/// change on an existing table, so a property stored on a table whose protocol lacks the feature is
+/// dormant and carries no writer requirements. IcebergNativeV4 is checked whenever its property is
+/// set, because the property adds the feature to the protocol.
 fn apply_iceberg_compat_property_dependencies(
-    metadata: &mut crate::actions::Metadata,
+    table_config: &TableConfiguration,
+    metadata: &mut Metadata,
 ) -> KernelResult<bool> {
     let mut changed = false;
-    if is_true(metadata, ENABLE_ICEBERG_COMPAT_V2) {
+    if table_config.is_feature_enabled(&TableFeature::IcebergCompatV2) {
         require_column_mapping_mode_name_or_id(metadata, "IcebergCompatV2")?;
         reject_true_properties(
             metadata,
@@ -566,7 +579,7 @@ fn apply_iceberg_compat_property_dependencies(
             ],
         )?;
     }
-    if is_true(metadata, ENABLE_ICEBERG_COMPAT_V3) {
+    if table_config.is_feature_enabled(&TableFeature::IcebergCompatV3) {
         require_column_mapping_mode_name_or_id(metadata, "IcebergCompatV3")?;
         require_true_property(metadata, ENABLE_ROW_TRACKING, "IcebergCompatV3")?;
         if is_true(metadata, ROW_TRACKING_SUSPENDED) {
@@ -689,8 +702,8 @@ fn expand_feature_dependencies(
 /// Delta Spark's `implicitlySupportedFeatures`: `(1,5)` does not support `columnMapping`, and on
 /// `(2,7)` the explicit `writerFeatures` decide. Explicit table-features lists are kept as written.
 fn supported_feature_lists(protocol: &Protocol) -> (Vec<TableFeature>, Vec<TableFeature>) {
-    let mut reader = extract_enabled_reader_features(protocol);
-    let mut writer = extract_enabled_writer_features(protocol);
+    let mut reader = protocol.supported_reader_features();
+    let mut writer = protocol.supported_writer_features();
     if protocol.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION {
         reader.retain(|feature| writer.contains(feature));
     }
@@ -749,7 +762,7 @@ fn protocol_with_features(
     Protocol::try_new_modern(reader, writer)
 }
 
-fn is_true(metadata: &crate::actions::Metadata, key: &str) -> bool {
+fn is_true(metadata: &Metadata, key: &str) -> bool {
     metadata
         .configuration()
         .get(key)
@@ -757,7 +770,7 @@ fn is_true(metadata: &crate::actions::Metadata, key: &str) -> bool {
 }
 
 fn require_column_mapping_mode_name_or_id(
-    metadata: &crate::actions::Metadata,
+    metadata: &Metadata,
     feature_name: &str,
 ) -> KernelResult<()> {
     match metadata
@@ -780,7 +793,7 @@ fn require_column_mapping_mode_name_or_id(
 /// Column-mapping mode is excluded: existing tables cannot change mode, so callers must use
 /// [`require_column_mapping_mode`] / [`require_column_mapping_mode_name_or_id`] instead.
 fn require_property_value(
-    metadata: &mut crate::actions::Metadata,
+    metadata: &mut Metadata,
     key: &str,
     required: &str,
     feature_name: &str,
@@ -798,7 +811,7 @@ fn require_property_value(
 }
 
 fn require_column_mapping_mode(
-    metadata: &crate::actions::Metadata,
+    metadata: &Metadata,
     required: &str,
     feature_name: &str,
 ) -> KernelResult<()> {
@@ -818,11 +831,7 @@ fn require_column_mapping_mode(
 }
 
 /// Row tracking cannot be enabled on an existing table, so dependents require it to already be on.
-fn require_true_property(
-    metadata: &crate::actions::Metadata,
-    key: &str,
-    feature_name: &str,
-) -> KernelResult<()> {
+fn require_true_property(metadata: &Metadata, key: &str, feature_name: &str) -> KernelResult<()> {
     if is_true(metadata, key) {
         return Ok(());
     }
@@ -832,7 +841,7 @@ fn require_true_property(
 }
 
 fn reject_true_properties(
-    metadata: &crate::actions::Metadata,
+    metadata: &Metadata,
     feature_name: &str,
     keys: &[&str],
 ) -> KernelResult<()> {
@@ -853,7 +862,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::actions::Metadata;
     use crate::schema::schema_ref;
     use crate::table_features::{SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature};
     use crate::table_properties::{
@@ -863,6 +871,28 @@ mod tests {
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
         test_schema_flat_with_column_mapping,
     };
+
+    /// A table configuration whose protocol supports IcebergCompatV2/V3 and that sets only the
+    /// IcebergCompat flags among `props`, so a requested flag is active rather than dormant. The
+    /// remaining properties go in the metadata under test, which may hold combinations
+    /// `TableConfiguration` itself rejects.
+    fn iceberg_compat_config_with(props: &[(&str, &str)]) -> TableConfiguration {
+        MockTableConfigurationBuilder::new()
+            .with_properties(
+                props
+                    .iter()
+                    .filter(|(key, _)| {
+                        [ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3].contains(key)
+                    })
+                    .copied(),
+            )
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features(&[TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3])
+                    .build(),
+            )
+            .build()
+    }
 
     fn metadata_with(props: &[(&str, &str)]) -> Metadata {
         Metadata::try_new(
@@ -1157,28 +1187,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prepare_protocol_for_update_keeps_dormant_row_tracking_dormant() -> Result<()> {
-        // A stored `delta.enableRowTracking=true` is ignored while the protocol lacks
-        // `rowTracking`; an unrelated update must not add the feature, because existing files
-        // have no row IDs.
+    #[rstest]
+    #[case::row_tracking(ENABLE_ROW_TRACKING, TableFeature::RowTracking)]
+    #[case::iceberg_compat_v2(ENABLE_ICEBERG_COMPAT_V2, TableFeature::IcebergCompatV2)]
+    #[case::iceberg_compat_v3(ENABLE_ICEBERG_COMPAT_V3, TableFeature::IcebergCompatV3)]
+    fn prepare_protocol_for_update_keeps_dormant_property_dormant_on_unrelated_update(
+        #[case] property: &str,
+        #[case] feature: TableFeature,
+    ) -> Result<()> {
+        // GIVEN: the property is stored on a table whose protocol lacks the feature, so it is
+        // dormant and carries no writer requirements (here: no column mapping, no row tracking).
         let protocol = MockProtocolBuilder::new().with_versions(1, 2).build();
         let before = MockTableConfigurationBuilder::new()
-            .with_properties([(ENABLE_ROW_TRACKING, "true")])
+            .with_properties([(property, "true")])
             .with_protocol(protocol.clone())
             .build();
-        assert!(!before.is_feature_enabled(&TableFeature::RowTracking));
+        assert!(!before.is_feature_enabled(&feature));
         let after = MockTableConfigurationBuilder::new()
-            .with_properties([(ENABLE_ROW_TRACKING, "true"), ("user.key", "value")])
+            .with_properties([(property, "true"), ("user.key", "value")])
             .with_protocol(protocol)
             .build();
 
+        // WHEN: an unrelated property is updated
         let result = prepare_protocol_for_update(&before, after, &[])?;
+
+        // THEN: the update succeeds, keeps the property, and leaves the protocol unchanged
         assert!(!result.should_emit_protocol);
-        assert!(
-            !result
-                .table_config
-                .is_feature_supported(&TableFeature::RowTracking)
+        assert!(!result.metadata_side_effects);
+        assert!(!result.table_config.is_feature_supported(&feature));
+        assert_eq!(
+            result.table_config.metadata().configuration().get(property),
+            Some(&"true".to_string())
         );
         Ok(())
     }
@@ -1293,21 +1332,24 @@ mod tests {
         #[case] props: &[(&str, &str)],
         #[case] expected: &str,
     ) {
+        let table_config = iceberg_compat_config_with(props);
         let mut metadata = metadata_with(props);
         assert_result_error_with_message(
-            apply_iceberg_compat_property_dependencies(&mut metadata),
+            apply_iceberg_compat_property_dependencies(&table_config, &mut metadata),
             expected,
         );
     }
 
     #[test]
     fn apply_iceberg_compat_property_dependencies_fills_native_v4_defaults() {
-        let mut metadata = metadata_with(&[
+        let props = [
             (ENABLE_ICEBERG_NATIVE_V4, "true"),
             (COLUMN_MAPPING_MODE, "id"),
             (ENABLE_ROW_TRACKING, "true"),
-        ]);
-        assert!(apply_iceberg_compat_property_dependencies(&mut metadata).unwrap());
+        ];
+        let table_config = iceberg_compat_config_with(&props);
+        let mut metadata = metadata_with(&props);
+        assert!(apply_iceberg_compat_property_dependencies(&table_config, &mut metadata).unwrap());
         assert_eq!(
             metadata
                 .configuration()
@@ -1549,11 +1591,11 @@ mod tests {
     }
 
     #[test]
-    fn extract_enabled_writer_features_returns_empty_for_unknown_writer_version() {
+    fn supported_writer_features_returns_empty_for_unknown_writer_version() {
         // Writer version 8 is valid to construct but outside legacy (1..=6) and table-features (7).
         let protocol =
             Protocol::try_new(1, 8, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap();
-        assert!(extract_enabled_writer_features(&protocol).is_empty());
+        assert!(protocol.supported_writer_features().is_empty());
     }
 
     #[test]

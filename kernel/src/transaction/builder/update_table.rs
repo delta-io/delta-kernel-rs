@@ -164,20 +164,22 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// the update if the resulting log retention is shorter than deleted-file retention (absent
     /// keys use the protocol defaults) or if a stored retention value cannot be parsed.
     ///
-    /// Feature-enablement `delta.*` properties (for example `delta.enableDeletionVectors`) are
-    /// accepted and upgrade the protocol during [`build`](Self::build).
-    /// `delta.feature.<name>=supported` signals enable the named feature on the protocol; the same
-    /// features CREATE TABLE accepts are allowed, except `catalogManaged`. Signal prefixes and
-    /// feature names match case-insensitively, and the same feature signaled twice in one call is
-    /// rejected. CHECK constraints and unknown `delta.*` keys are rejected.
+    /// When a property change needs protocol support the table lacks, [`build`](Self::build) adds
+    /// that support to the transaction. For example, `delta.enableDeletionVectors=true` adds the
+    /// `deletionVectors` feature, and deletion vectors are enabled once the transaction commits.
     ///
-    /// Changes an existing table cannot support are rejected during [`build`](Self::build), whether
-    /// requested through a property or a feature signal:
-    /// - enabling or disabling row tracking
-    /// - changing the column mapping mode
-    /// - enabling or disabling IcebergCompat or Iceberg writer compatibility
-    /// - any `delta.feature.catalogManaged` signal, even on tables that already support it
-    /// - newly adding `hudi` to `delta.universalFormat.enabledFormats`
+    /// To add protocol support without setting a property, pass `delta.feature.<name>=supported`
+    /// for any feature that CREATE TABLE also accepts as a signal. For example,
+    /// `delta.feature.appendOnly=supported` makes the protocol support `appendOnly` but leaves
+    /// the table writable until `delta.appendOnly=true` is set. The signal prefix and
+    /// feature name match case-insensitively, the same feature signaled twice in one call is
+    /// rejected, and the signal key is not stored in table metadata.
+    ///
+    /// [`build`](Self::build) rejects unknown `delta.*` keys and CHECK constraints. It also rejects
+    /// changes that existing data files cannot follow without a rewrite or backfill, whether
+    /// requested through a property or a feature signal: for example toggling row tracking or
+    /// IcebergCompat, or changing the column mapping mode. Kernel does not convert an existing
+    /// table to catalog-managed, so a `delta.feature.catalogManaged` signal is always rejected.
     ///
     /// Property changes are applied during [`build`](Self::build). For `ALTER TABLE`, requested
     /// adds always emit Metadata, including when every value already matches the current
