@@ -213,6 +213,7 @@ pub trait KernelPredicateEvaluator {
             | Expr::StructPatch(_)
             | Expr::Unary(_)
             | Expr::Binary(_)
+            | Expr::Map(_)
             | Expr::Variadic(_)
             | Expr::ParseJson(_)
             | Expr::MapToStruct(_)
@@ -246,6 +247,7 @@ pub trait KernelPredicateEvaluator {
                 | Expr::StructPatch(_)
                 | Expr::Unary(_)
                 | Expr::Binary(_)
+                | Expr::Map(_)
                 | Expr::Variadic(_)
                 | Expr::Opaque(_)
                 | Expr::ParseJson { .. }
@@ -392,6 +394,8 @@ pub trait KernelPredicateEvaluator {
             Junction(JunctionPredicate { op, preds }) => {
                 self.eval_pred_junction(*op, preds, inverted)
             }
+            // Bitmap lookups never drive data skipping.
+            MumblingBitmapContains(_) => None,
             Opaque(OpaquePredicate { op, exprs }) => self.eval_pred_opaque(op, exprs, inverted),
             Unknown(_) => None, // not supported by definition
         }
@@ -712,6 +716,8 @@ impl<R: ResolveColumnAsScalar> DefaultKernelPredicateEvaluator<R> {
             }
             Expr::CaseWhen(case_when) => self.eval_expr(self.select_case_when_branch(case_when)?),
             Expr::Variadic(_) => None, // TODO
+            // Scalar MAP evaluation is unsupported.
+            Expr::Map(_) => None,
             Expr::Opaque(OpaqueExpression { op, exprs }) => op
                 .eval_expr_scalar(&|expr| self.eval_expr(expr), exprs)
                 .inspect_err(|err| {
@@ -897,6 +903,29 @@ pub trait DataSkippingPredicateEvaluator {
 
     /// Retrieves the maximum value of a column, if it exists and has the requested type.
     fn get_max_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Self::ColumnStat>;
+
+    /// Retrieves the minimum value of a STRING column under `collation`, the versioned
+    /// `provider.name.version` identifier that writers record the bound under, if it exists.
+    ///
+    /// On `None`, a collation-aware rewrite must abstain rather than fall back to
+    /// [`Self::get_min_stat`], whose bounds follow UTF-8 byte order.
+    fn get_min_stat_with_collation(
+        &self,
+        _col: &ColumnName,
+        _collation: &str,
+    ) -> Option<Self::ColumnStat> {
+        None
+    }
+
+    /// Retrieves the maximum value of a STRING column under `collation`, if it exists. See
+    /// [`Self::get_min_stat_with_collation`].
+    fn get_max_stat_with_collation(
+        &self,
+        _col: &ColumnName,
+        _collation: &str,
+    ) -> Option<Self::ColumnStat> {
+        None
+    }
 
     /// Retrieves the null count of a column, if it exists.
     fn get_nullcount_stat(&self, col: &ColumnName) -> Option<Self::ColumnStat>;

@@ -22,7 +22,12 @@ use crate::{KernelError, Version};
 
 mod config;
 mod deserialize;
-pub(crate) use config::{is_delta_property_key, validate_and_normalize_property_for_update};
+pub(crate) use config::{
+    canonicalize_property_batch_for_create, canonicalize_property_batch_for_update,
+    is_delta_property_key, is_table_feature_signal_key, strip_table_feature_signal_prefix,
+    validate_log_and_deleted_file_retention, validate_property_values_for_create,
+    validate_property_values_for_update, validate_retention_for_property_adds,
+};
 pub use deserialize::ParseIntervalError;
 
 /// Prefix for delta table properties (e.g., `delta.enableChangeDataFeed`, `delta.appendOnly`).
@@ -272,7 +277,8 @@ pub struct TableProperties {
     /// [CHECK constraints]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#check-constraints
     pub check_constraints: Vec<CheckConstraint>,
 
-    /// any unrecognized properties are passed through and ignored by the parser
+    /// Properties with unrecognized keys, or recognized keys whose values fail to parse, are
+    /// passed through unparsed.
     pub unknown_properties: HashMap<String, String>,
 }
 
@@ -415,6 +421,18 @@ pub enum ParquetCompressionCodec {
     Lz4,
     /// `lz4_raw`. LZ4 block format.
     Lz4Raw,
+}
+
+/// Format of Parquet data pages selected by `delta.parquet.format.version`.
+///
+/// Depending on the engine, selecting a format may also change the Parquet footer version and
+/// default encodings.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ParquetDataPageFormat {
+    /// DataPageV1 pages, compatible with Parquet format `1.0.0`.
+    DataPageV1,
+    /// DataPageV2 pages, compatible with Parquet format `2.MINOR.PATCH`.
+    DataPageV2,
 }
 
 /// One CHECK constraint: its name and the raw SQL stored under `delta.constraints.<name>`.
@@ -616,6 +634,30 @@ mod tests {
                     .contains_key(COLUMN_MAPPING_MAX_COLUMN_ID)
             );
         }
+    }
+
+    #[rstest]
+    #[case::name_lower("name", ColumnMappingMode::Name)]
+    #[case::name_capitalized("Name", ColumnMappingMode::Name)]
+    #[case::name_upper("NAME", ColumnMappingMode::Name)]
+    #[case::id_capitalized("Id", ColumnMappingMode::Id)]
+    #[case::none_upper("NONE", ColumnMappingMode::None)]
+    fn column_mapping_mode_parses_case_insensitively(
+        #[case] value: &str,
+        #[case] expected: ColumnMappingMode,
+    ) {
+        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), value.to_string())]);
+        let parsed = TableProperties::from(properties.iter());
+        assert_eq!(parsed.column_mapping_mode, Some(expected));
+        assert!(parsed.unknown_properties.is_empty());
+    }
+
+    #[test]
+    fn column_mapping_mode_invalid_falls_through_to_unknown() {
+        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), "custom".to_string())]);
+        let parsed = TableProperties::from(properties.iter());
+        assert_eq!(parsed.column_mapping_mode, None);
+        assert_eq!(parsed.unknown_properties, properties);
     }
 
     #[test]

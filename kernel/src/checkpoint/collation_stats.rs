@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 use serde_json::Value;
 
 use crate::action_reconciliation::log_replay::ActionReconciliationBatch;
-use crate::actions::{NUM_RECORDS, TIGHT_BOUNDS};
+use crate::actions::{COLLATION_STATS, NUM_RECORDS, TIGHT_BOUNDS};
 use crate::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData};
 use crate::expressions::{
     ColumnName, Expression, ExpressionRef, UnaryExpressionOp, col, column_name,
@@ -21,8 +21,6 @@ use crate::schema::{
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult, Snapshot};
-
-const COLLATION_STATS: &str = "statsWithCollation";
 
 /// Returns the source collation stats field, if present in parsed checkpoint stats.
 pub(crate) fn source_collation_stats(schema: &StructType) -> Option<&StructField> {
@@ -55,15 +53,19 @@ pub(crate) fn build_collation_stats_read_transform(
         return Ok(None);
     };
     let parsed_path = column_name!("add.stats_parsed");
-    let target = requested.field_at(&parsed_path).ok();
-    let stats = match target.map(StructField::data_type) {
-        Some(DataType::Struct(stats)) => stats.as_ref().clone(),
-        Some(_) => return Err(KernelError::schema("stats_parsed must be a struct")),
-        None => schema! { nullable NUM_RECORDS: LONG, nullable TIGHT_BOUNDS: BOOLEAN },
+    let target = match requested.field_at(&parsed_path).ok() {
+        Some(field) => match field.data_type() {
+            DataType::Struct(stats) => Some((field, stats.as_ref())),
+            _ => return Err(KernelError::schema("stats_parsed must be a struct")),
+        },
+        None => None,
     };
+    let file_level = schema! { nullable NUM_RECORDS: LONG, nullable TIGHT_BOUNDS: BOOLEAN };
+    // The requested stats can already hold collation bounds, which the full source replaces.
     let stats = SchemaStructPatchBuilder::new()
+        .drop_if_exists(COLLATION_STATS)
         .append(source.clone())
-        .build(&stats)?;
+        .build(target.map_or(&file_level, |(_, stats)| stats))?;
     let raw_field = StructField::nullable("stats_parsed", stats);
     let read_schema = Arc::new(
         if target.is_some() {
@@ -83,17 +85,12 @@ pub(crate) fn build_collation_stats_read_transform(
         json.clone(),
     );
     patch = match target {
-        Some(field) => {
-            let DataType::Struct(stats) = field.data_type() else {
-                return Err(KernelError::schema("stats_parsed must be a struct"));
-            };
-            patch.replace_at(
-                ["add"],
-                "stats_parsed",
-                field.clone(),
-                Expression::parse_json(json, Arc::new(stats.as_ref().clone())),
-            )
-        }
+        Some((field, stats)) => patch.replace_at(
+            ["add"],
+            "stats_parsed",
+            field.clone(),
+            Expression::parse_json(json, Arc::new(stats.clone())),
+        ),
         None => patch.drop_at(["add"], "stats_parsed"),
     };
     let (output_schema, expression) = patch.build()?;
@@ -573,9 +570,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn read_transform_reads_every_source_collation_and_outputs_the_requested_bounds() {
+        // GIVEN: a checkpoint with bounds under two collations, and requested stats that already
+        // hold the bounds of one of them.
+        let source = StructField::nullable(
+            COLLATION_STATS,
+            schema! {
+                nullable "ICU.en_US.72": { nullable "minValues": { nullable "other": STRING } },
+                nullable "ICU.en_US.73": { nullable "maxValues": { nullable "other": STRING } },
+            },
+        );
+        let requested = schema! {
+            nullable "add": {
+                nullable "stats": STRING,
+                nullable "stats_parsed": {
+                    nullable "numRecords": LONG,
+                    nullable COLLATION_STATS: {
+                        nullable "ICU.en_US.72": {
+                            nullable "minValues": { nullable "other": STRING },
+                            nullable "maxValues": { nullable "other": STRING },
+                        },
+                    },
+                },
+            },
+        };
+        // WHEN: the read transform is built.
+        let transform = build_collation_stats_read_transform(&requested, Some(&source))
+            .unwrap()
+            .unwrap();
+        // THEN: it reads the checkpoint's full collation stats and outputs the requested ones.
+        assert_eq!(
+            source_collation_stats(&transform.read_schema),
+            Some(&source)
+        );
+        let parsed = column_name!("add.stats_parsed");
+        assert_eq!(
+            transform.output_schema.field_at(&parsed).unwrap(),
+            requested.field_at(&parsed).unwrap()
+        );
+    }
+
     #[rstest]
     #[case::struct_only_source(false)]
-    #[case::existing_json_wins(true)]
+    #[case::both_representations(true)]
     #[tokio::test]
     async fn read_adds_only_collations_to_the_ordinary_stats_projection(
         #[case] has_json: bool,
@@ -672,18 +710,24 @@ mod tests {
             assert_eq!(actual.len(), 1);
             let stats_json = actual[0]["add"]["stats"].as_str().unwrap();
             assert_eq!(
-                serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
-                if has_json {
-                    expected.clone()
-                } else {
-                    source_stats
-                }
+                &serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
+                if has_json { &expected } else { &source_stats }
             );
             if has_json {
                 assert_eq!(stats_json, expected.to_string());
             }
             if parsed {
-                assert_eq!(actual[0]["add"]["stats_parsed"], rows[0]["stats_parsed"]);
+                assert_eq!(
+                    actual[0]["add"]["stats_parsed"],
+                    json!({
+                        "numRecords":2, "minValues":{"indexed":3}, "tightBounds":false,
+                    })
+                );
+                assert!(
+                    actual[0]["add"]["stats_parsed"]
+                        .get(COLLATION_STATS)
+                        .is_none()
+                );
             }
         }
         Ok(())

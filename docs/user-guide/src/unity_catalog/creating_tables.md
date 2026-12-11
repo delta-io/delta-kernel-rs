@@ -17,6 +17,18 @@ Before reading this page, make sure you understand
 - A three-part table name, Delta schema, and target storage location.
 - A `UCDeltaTableClient` (from `unity-catalog-delta-rest-client`).
 
+Create one client to use throughout the table-creation workflow:
+
+```rust,ignore
+use std::sync::Arc;
+use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
+
+let config = ClientConfig::build(&endpoint, &token)
+    .with_additional_user_agent([("MyConnector", "1.0")])
+    .build()?;
+let uc_client = Arc::new(UCDeltaTableClient::new(config)?);
+```
+
 ## Step 1: Reserve the table in Unity Catalog
 
 Call `UCDeltaTableClient::create_staging_table`. UC allocates a table ID and storage location and
@@ -65,15 +77,10 @@ table ID.
 ## Step 3: Build and commit the version 0 transaction
 
 ```rust,ignore
-use std::sync::Arc;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::CommitResult;
 use delta_kernel_unity_catalog::UCCommitter;
 use unity_catalog_delta_client_api::{Operation, TableIdentifier};
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCUpdateTableRestClient};
-
-let config = ClientConfig::build(&endpoint, &token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
-let update_client = Arc::new(UCUpdateTableRestClient::new(config)?);
 
 // Build the engine over the staging storage location using the staging credentials
 // (`staging_info.storage_credentials`). `build_engine_with_credentials` is a connector-owned
@@ -83,7 +90,7 @@ let engine = build_engine_with_credentials(&table_uri, &staging_info.storage_cre
 // Build the create-table transaction with the disk-bound properties. `UCCommitter::new` takes the
 // commit client plus the table's UC-assigned id and its three-part name.
 let committer = Box::new(UCCommitter::new(
-    update_client.clone(),
+    uc_client.clone(),
     table_id.clone(),
     TableIdentifier::new("main", "default", "my_table"),
 ));

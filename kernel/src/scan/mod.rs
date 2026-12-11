@@ -35,7 +35,7 @@
 //! connector workflow with projection, predicates, and execution examples.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -62,7 +62,9 @@ use crate::kernel_predicates::{
     DefaultKernelPredicateEvaluator, EmptyColumnResolver, KernelPredicateEvaluator as _,
 };
 use crate::log_replay::{ActionsBatch, HasSelectionVector};
-use crate::log_segment::{ActionsWithCheckpointInfo, CheckpointReadInfo, LogSegment};
+use crate::log_segment::{
+    ActionsWithCheckpointInfo, CheckpointReadInfo, CheckpointReadOptions, LogSegment,
+};
 use crate::log_segment_files::LogSegmentFiles;
 use crate::metrics::events::emit_scan_metadata_completed;
 #[cfg(feature = "declarative-plans")]
@@ -167,9 +169,11 @@ pub use crate::parallel::parallel_scan_metadata::{
 ///   constructors, this is the only one that stops kernel from reading stats from parquet at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatsOptions {
-    /// Whether to emit JSON stats in declarative metadata plans, synthesizing them from compatible
-    /// structured stats when the source has no JSON. When false, declarative plans omit JSON stats
-    /// from every source.
+    /// Whether to emit JSON stats in declarative metadata plans. Source JSON is retained when its
+    /// field exists; otherwise compatible native stats containing `numRecords` are serialized.
+    /// Structured output independently prefers compatible native stats. Selection uses source
+    /// schemas; NULL rows do not fall back to another representation. When false, declarative
+    /// plans omit JSON stats from every source.
     ///
     /// Imperative scans use this flag only for synthesis from structured checkpoint stats;
     /// existing JSON from commits and checkpoints without compatible structured stats passes
@@ -187,6 +191,10 @@ pub struct StatsOptions {
     /// [`Self::with_geometry_min_max_stats`].
     #[cfg(feature = "geo-type-in-dev")]
     pub(crate) geometry_min_max: bool,
+
+    /// Columns whose collation bounds are read, by collation identifier. See
+    /// [`Self::with_collation_stats`].
+    pub(crate) collation_stats: BTreeMap<String, Vec<ColumnName>>,
 }
 
 /// Controls which struct stats columns appear in `stats_parsed`.
@@ -228,6 +236,7 @@ impl Default for StatsOptions {
             variant_min_max: false,
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max: false,
+            collation_stats: BTreeMap::new(),
         }
     }
 }
@@ -369,6 +378,34 @@ impl StatsOptions {
     #[internal_api]
     pub(crate) fn with_geometry_min_max_stats(mut self, include: bool) -> Self {
         self.geometry_min_max = include;
+        self
+    }
+
+    /// Requests the min/max bounds that writers recorded for `columns` under `collation`, so that
+    /// an opaque predicate can skip files with them. `collation` is the exact
+    /// `provider.name.version` identifier of the bounds, such as `icu.UNICODE_CI.75.1`. Repeated
+    /// calls for one collation add to its columns.
+    ///
+    /// Kernel compares strings by their UTF-8 bytes and never skips files with these bounds
+    /// itself. An [`OpaquePredicateOp`] reaches them in its `as_data_skipping_predicate`, through
+    /// `get_min_stat_with_collation` and `get_max_stat_with_collation` of the
+    /// [`DataSkippingPredicateEvaluator`]. A scan reads them only when it has a predicate and
+    /// reads other statistics too. It never adds them to `stats_parsed`, and declarative metadata
+    /// plans do not use them.
+    ///
+    /// Only non-partition STRING columns have such bounds; any other column is ignored. Bounds
+    /// that a file, or the struct statistics of a checkpoint, do not record under `collation`
+    /// read as NULL.
+    ///
+    /// [`OpaquePredicateOp`]: crate::expressions::OpaquePredicateOp
+    /// [`DataSkippingPredicateEvaluator`]: crate::kernel_predicates::DataSkippingPredicateEvaluator
+    pub fn with_collation_stats(
+        mut self,
+        collation: impl Into<String>,
+        columns: impl IntoIterator<Item = ColumnName>,
+    ) -> Self {
+        let requested = self.collation_stats.entry(collation.into()).or_default();
+        requested.extend(columns);
         self
     }
 
@@ -601,10 +638,12 @@ impl ScanBuilder {
     /// also wants stats in the scan metadata output.
     ///
     /// String comparisons use UTF-8 binary semantics, including on columns with `__COLLATIONS`.
-    /// Kernel's pruning ignores `statsWithCollation`. For collation-aware queries, the connector
-    /// must derive a conservative predicate whose TRUE rows include every match of the original
-    /// filter, and apply the original filter after reading. Unsupported comparisons must not
-    /// discard rows through Kernel or underlying-reader pushdown.
+    /// Kernel's own pruning ignores `statsWithCollation`. For a collation-aware comparison, the
+    /// connector must either pass an opaque predicate, which can skip files using the bounds
+    /// requested with [`StatsOptions::with_collation_stats`], or derive a conservative predicate
+    /// whose TRUE rows include every match of the original filter. It must apply the original
+    /// filter after reading. Unsupported comparisons must not discard rows through Kernel or
+    /// underlying-reader pushdown.
     ///
     /// [`StructType::add_metadata_column`]: crate::schema::StructType::add_metadata_column
     pub fn with_predicate(mut self, predicate: impl Into<Option<PredicateRef>>) -> Self {
@@ -956,6 +995,7 @@ static RESTORED_ADD_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         not_null "partitionValues": { STRING => nullable STRING },
         not_null "size": LONG,
         nullable "modificationTime": LONG,
+        nullable "dataChange": BOOLEAN,
         nullable "stats": STRING,
         nullable "tags": { STRING => nullable STRING },
         nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
@@ -1113,7 +1153,7 @@ impl Scan {
         !self.stats.synthesize_json && matches!(self.stats.struct_stats, StructStats::None)
     }
 
-    fn checkpoint_read_options(&self) -> (SchemaRef, Option<PredicateRef>, Option<&StructType>) {
+    fn checkpoint_read_options(&self) -> (SchemaRef, CheckpointReadOptions<'_>) {
         let skip_stats = self.skip_stats();
         // The read schema is the typed shape this scan can consume, not evidence that the
         // checkpoint contains `stats_parsed`. Checkpoint discovery validates availability and
@@ -1140,11 +1180,12 @@ impl Scan {
                 .physical_stats_read_schema()
                 .map(AsRef::as_ref)
         };
-        (
-            checkpoint_schema,
+        let options = CheckpointReadOptions {
             meta_predicate,
-            physical_stats_read_schema,
-        )
+            stats_schema: physical_stats_read_schema,
+            partition_schema: self.state_info.physical_partition_schema.as_deref(),
+        };
+        (checkpoint_schema, options)
     }
 
     /// Build the read-options bundle passed to [`ScanLogReplayProcessor`].
@@ -1424,15 +1465,12 @@ impl Scan {
 
         // For incremental reads, new_log_segment has no checkpoint but we use the
         // checkpoint schema returned by the function for consistency.
-        let (checkpoint_schema, meta_predicate, physical_stats_read_schema) =
-            self.checkpoint_read_options();
+        let (checkpoint_schema, checkpoint_options) = self.checkpoint_read_options();
         let result = new_log_segment.read_actions_with_projected_checkpoint_actions(
             engine,
             COMMIT_READ_SCHEMA.clone(),
             checkpoint_schema,
-            meta_predicate,
-            physical_stats_read_schema,
-            None,
+            checkpoint_options,
             !self.snapshot.has_adaptive_metadata(),
         )?;
         // Only the cached suffix needs a kernel-side check. The engine owns cancellation for the
@@ -1548,9 +1586,6 @@ impl Scan {
         let start = Instant::now();
         let metadata = self.snapshot.table_configuration().metadata();
         let mut report = ScanPlanReport {
-            table_id: metadata.id().to_owned(),
-            table_path: self.snapshot.table_root().as_str().to_owned(),
-            correlation_id: self.correlation_id.clone(),
             metadata_planning: MetadataPlanningReport {
                 stats: self.stats.clone(),
                 partition_values: self.partition_values_options.clone(),
@@ -1559,6 +1594,9 @@ impl Scan {
             },
             ..ScanPlanReport::new()
         };
+        report.ctx.table_id = Some(metadata.id().into());
+        report.ctx.table_path = Some(self.snapshot.table_root().as_str().into());
+        report.ctx.correlation_id = self.correlation_id.clone();
         let result = self.declarative_metadata_scan_plan_inner(engine, &mut report);
         report.outcome = match &result {
             Ok(Some(plan)) => {
@@ -1622,8 +1660,7 @@ impl Scan {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
-        let (checkpoint_schema, meta_predicate, physical_stats_read_schema) =
-            self.checkpoint_read_options();
+        let (checkpoint_schema, checkpoint_options) = self.checkpoint_read_options();
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if let Some(checkpoint) = self.snapshot.latest_checkpoint_action(engine)? {
             // Leaf manifests are skipped with the same predicate and stats columns that data
@@ -1632,7 +1669,7 @@ impl Scan {
                 PhysicalPredicate::Some(predicate, _) => Some(predicate.clone()),
                 PhysicalPredicate::StaticSkipAll | PhysicalPredicate::None => None,
             };
-            let amt_stats_request = physical_stats_read_schema.map(|schema| {
+            let amt_stats_request = checkpoint_options.stats_schema.map(|schema| {
                 AmtStatsRequest::new(
                     schema,
                     predicate,
@@ -1648,7 +1685,7 @@ impl Scan {
                     self.snapshot.table_root(),
                     COMMIT_READ_SCHEMA.clone(),
                     checkpoint_schema,
-                    physical_stats_read_schema,
+                    checkpoint_options,
                     amt_stats_request,
                 );
         }
@@ -1660,12 +1697,7 @@ impl Scan {
                 engine,
                 COMMIT_READ_SCHEMA.clone(),
                 checkpoint_schema,
-                meta_predicate,
-                physical_stats_read_schema,
-                self.state_info
-                    .physical_partition_schema
-                    .as_ref()
-                    .map(|s| s.as_ref()),
+                checkpoint_options,
                 !self.snapshot.has_adaptive_metadata(),
             )
     }
@@ -2016,9 +2048,15 @@ impl Scan {
 ///      baseRowId: long,
 ///      defaultRowCommitVersion: long,
 ///      clusteringProvider: string,
+///      dataChange: boolean,
 ///    }
 /// }
 /// ```
+///
+/// `fileConstantValues.dataChange` is the `dataChange` stored on the add action that the row was
+/// replayed from. Checkpoint writers may rewrite that value, so it is not a stable per-file
+/// property. Kernel write paths that consume scan rows, such as `remove_files` and
+/// deletion-vector updates, ignore it and use the transaction's `data_change` instead.
 pub fn scan_row_schema() -> SchemaRef {
     log_replay::SCAN_ROW_SCHEMA.clone()
 }

@@ -9,14 +9,14 @@ use tracing::{Level, Span, Subscriber, event, warn};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
-use super::ScanPlanReport;
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
     JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
-    ParquetReadCompleted, ProtocolMetadataLoadSuccess, STORAGE_SPAN, ScanMetadataCompleted,
-    SetTransactionLoadSuccess, SnapshotBuildSuccess, TransactionCommitSuccess,
-    storage_metric_from_attrs,
+    ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, STORAGE_SPAN,
+    ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
+    TransactionCommitSuccess, storage_metric_from_attrs,
 };
+use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
 
 // ====================================================================
 // MetricsReporter trait + LoggingMetricsReporter
@@ -43,15 +43,29 @@ impl LoggingMetricsReporter {
 }
 
 impl MetricsReporter for LoggingMetricsReporter {
-    fn report(&self, event: MetricEvent) {
+    fn report(&self, metric: MetricEvent) {
+        let ctx = metric.context();
         // event! needs a constant level. Detach from the parent span so the log line carries the
         // event payload alone, not the span context that produced it.
+        macro_rules! log_metric {
+            ($level:expr) => {
+                event!(
+                    parent: Span::none(),
+                    $level,
+                    operation_id = %ctx.operation_id,
+                    correlation_id = ctx.correlation_id.as_deref(),
+                    table_id = ctx.table_id.as_deref(),
+                    table_path = ctx.table_path.as_deref(),
+                    "{metric}"
+                )
+            };
+        }
         match self.level {
-            Level::ERROR => event!(parent: Span::none(), Level::ERROR, "{}", event),
-            Level::WARN => event!(parent: Span::none(), Level::WARN, "{}", event),
-            Level::INFO => event!(parent: Span::none(), Level::INFO, "{}", event),
-            Level::DEBUG => event!(parent: Span::none(), Level::DEBUG, "{}", event),
-            Level::TRACE => event!(parent: Span::none(), Level::TRACE, "{}", event),
+            Level::ERROR => log_metric!(Level::ERROR),
+            Level::WARN => log_metric!(Level::WARN),
+            Level::INFO => log_metric!(Level::INFO),
+            Level::DEBUG => log_metric!(Level::DEBUG),
+            Level::TRACE => log_metric!(Level::TRACE),
         }
     }
 }
@@ -108,6 +122,11 @@ where
             return;
         };
         let event = match metadata.name() {
+            DeclarativeCheckpointWriteReport::SPAN_NAME => {
+                Some(MetricEvent::DeclarativeCheckpointWriteCompleted(
+                    DeclarativeCheckpointWriteReport::from_attrs(attrs),
+                ))
+            }
             ScanPlanReport::SPAN_NAME => Some(MetricEvent::ScanPlanGenerationCompleted(
                 ScanPlanReport::from_attrs(attrs),
             )),
@@ -142,6 +161,9 @@ where
                     LastCheckpointReadCompleted::from_attrs(attrs),
                 ))
             }
+            PublishCompleted::SPAN_NAME => Some(MetricEvent::PublishCompleted(
+                PublishCompleted::from_attrs(attrs),
+            )),
             ChecksumWriteSuccess::SPAN_NAME => Some(MetricEvent::ChecksumWriteSuccess(
                 ChecksumWriteSuccess::from_attrs(attrs),
             )),
@@ -323,29 +345,38 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use serde_json::json;
     use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
     use tracing::field::Empty;
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::with_default;
     use tracing::{Subscriber, info, info_span, instrument};
-    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::filter::{LevelFilter, filter_fn};
     use tracing_subscriber::fmt::layer;
     use tracing_subscriber::layer::{Identity, SubscriberExt as _};
     use tracing_subscriber::registry::LookupSpan;
     use tracing_subscriber::{Layer, Registry, registry, reload};
+    use url::Url;
     use uuid::Uuid;
 
-    use super::ReportGeneratorLayer;
+    use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
+    use crate::FileMeta;
     use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+    use crate::expressions::column_name;
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
         emit_protocol_metadata_load_failure,
     };
     use crate::metrics::{
-        CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode,
-        CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
-        LastCheckpointReadOutcome, MetricEvent, MetricId, ScanPlanOutcome, ScanPlanReport,
-        WithMetricsReporterLayer as _, emit_scan_plan_completed,
+        CheckpointHintWriteMetrics, CheckpointMetrics, CheckpointOutputStats,
+        CheckpointPlanningMetrics, CheckpointProcessingStats, CheckpointSource,
+        CheckpointWriteMetrics, CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats,
+        CrcReadFailureReason, DeclarativeCheckpointHintWriteOutcome,
+        DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport,
+        LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext, MetricEvent, MetricId,
+        PublishOutcome, PublishPhaseOutcome, ReplayBase, ScanPlanOutcome, ScanPlanReport,
+        WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
+        emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -431,6 +462,213 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case("success", "error")]
+    #[case("hint_error", "written")]
+    #[case("unknown_outcome", "written")]
+    fn checkpoint_write_invalid_outcome_labels_discard_unvalidated_output(
+        #[case] outcome: &str,
+        #[case] hint_outcome: &str,
+    ) {
+        // GIVEN: wire fields that claim output with inconsistent or unknown terminal outcomes.
+        ensure_metrics_compatible_global_subscriber();
+        let reporter = Arc::new(CapturingReporter::default());
+        let subscriber = registry().with(ReportGeneratorLayer::new(reporter.clone()));
+        let operation_id = MetricId::new();
+
+        // WHEN: the reporting layer decodes the complete attempt.
+        with_default(subscriber, || {
+            let _span = info_span!(
+                DeclarativeCheckpointWriteReport::SPAN_NAME,
+                report = Empty,
+                operation_id = %operation_id,
+                outcome,
+                hint_outcome,
+                hint_duration_ns = 11_u64,
+                hint_serialized_size_bytes = 23_u64,
+                num_actions = 11_u64,
+                num_add_files = 7_u64,
+                size_in_bytes = 23_u64,
+            )
+            .entered();
+        });
+
+        // THEN: the invalid payload cannot become a completed checkpoint with validated output.
+        let events = reporter.events();
+        let [MetricEvent::DeclarativeCheckpointWriteCompleted(report)] = events.as_slice() else {
+            panic!("expected one checkpoint completion report: {events:?}");
+        };
+        assert_eq!(report.ctx.operation_id, operation_id);
+        assert_eq!(
+            report.outcome,
+            DeclarativeCheckpointWriteOutcome::ValidationError
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::written("written", SelectedCheckpointType::V1, true, true)]
+    #[case::skipped("skipped", SelectedCheckpointType::V2, true, true)]
+    #[case::executor("executor", SelectedCheckpointType::V2, false, false)]
+    #[case::execution("execution", SelectedCheckpointType::V1, true, false)]
+    #[case::validation("validation", SelectedCheckpointType::V2, true, true)]
+    #[case::hint("hint", SelectedCheckpointType::V1, true, true)]
+    #[case::file_already_exists("file_already_exists", SelectedCheckpointType::V1, true, false)]
+    fn checkpoint_write_completion_preserves_partial_state_and_explicit_duration(
+        #[case] scenario: &str,
+        #[case] checkpoint_type: SelectedCheckpointType,
+        #[case] populated: bool,
+        #[case] resolved: bool,
+        #[values((false, false), (true, false), (true, true))] filter_mode: (bool, bool),
+        #[values(false, true)] reload_wrapped: bool,
+    ) {
+        // GIVEN: a completed attempt with recorded zeroes, nonzero measurements and partial state.
+        let (accepted, span_only) = filter_mode;
+        ensure_metrics_compatible_global_subscriber();
+        let reporter = Arc::new(CapturingReporter::default());
+        let reporting = ReportGeneratorLayer::new(reporter.clone());
+        let reporting: Box<dyn Layer<Registry> + Send + Sync> = if reload_wrapped {
+            Box::new(reload::Layer::new(reporting).0)
+        } else {
+            Box::new(reporting)
+        };
+        let filter = filter_fn(move |metadata| accepted && (!span_only || metadata.is_span()));
+        let subscriber = registry()
+            .with(reporting.with_filter(filter))
+            .with(Identity::new().with_filter(LevelFilter::INFO));
+        let ctx = MetricContext {
+            table_id: Some("table-id".into()),
+            table_path: Some("memory:///table/".into()),
+            correlation_id: Some("".into()),
+            ..MetricContext::new(MetricId::new())
+        };
+        let mut report = DeclarativeCheckpointWriteReport::new(ctx.clone(), 7, checkpoint_type);
+        if populated {
+            report = DeclarativeCheckpointWriteReport {
+                planning: CheckpointPlanningMetrics {
+                    duration_ns: 3,
+                    num_plan_nodes: 13,
+                    total_json_bytes: 19,
+                    total_parquet_bytes: 30,
+                    commit_start_version: Some(0),
+                    commit_end_version: Some(2),
+                    input_checkpoint: Some(CheckpointMetrics {
+                        version: 0,
+                        root_footer_calls: 1,
+                        sidecar_footer_calls: 2,
+                        metadata_query_calls: 3,
+                        duration_ns: 31,
+                        source: Some(CheckpointSource::Resolved),
+                        info: resolved.then(|| {
+                            Arc::new(CheckpointInfo {
+                                checkpoint_type: SelectedCheckpointType::V1,
+                                leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
+                                sidecars: vec![FileMeta {
+                                    location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
+                                    last_modified: 0,
+                                    size: 30,
+                                }]
+                                .into(),
+                                size_in_bytes: 30,
+                                last_checkpoint: Box::new(
+                                    serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
+                                ),
+                            })
+                        }),
+                    }),
+                },
+                execution_duration_ns: 5,
+                ..report
+            };
+        }
+        let output = CheckpointWriteMetrics {
+            num_actions: 2,
+            num_add_files: 1,
+            size_in_bytes: 17,
+        };
+        let hint = CheckpointHintWriteMetrics {
+            duration_ns: 11,
+            serialized_size_bytes: if scenario == "skipped" { 0 } else { 23 },
+        };
+        report.outcome = match scenario {
+            "written" => DeclarativeCheckpointWriteOutcome::CheckpointWritten {
+                output,
+                hint: DeclarativeCheckpointHintWriteOutcome::Written(hint),
+            },
+            "skipped" => DeclarativeCheckpointWriteOutcome::CheckpointWritten {
+                output,
+                hint: DeclarativeCheckpointHintWriteOutcome::SkippedNewer(hint),
+            },
+            "hint" => DeclarativeCheckpointWriteOutcome::CheckpointWritten {
+                output,
+                hint: DeclarativeCheckpointHintWriteOutcome::Failed(hint),
+            },
+            "executor" => DeclarativeCheckpointWriteOutcome::PlanningError,
+            "execution" => DeclarativeCheckpointWriteOutcome::ExecutionError,
+            "validation" => DeclarativeCheckpointWriteOutcome::ValidationError,
+            "file_already_exists" => DeclarativeCheckpointWriteOutcome::FileAlreadyExists,
+            _ => panic!("unexpected checkpoint metric scenario: {scenario}"),
+        };
+        report.duration_ns = 79;
+        let display = report.to_string();
+        assert!(display.starts_with(&format!(
+            "DeclarativeCheckpointWriteReport(operation_id={}, table_id={:?}, table_path={:?}, \
+             correlation_id={:?}, ",
+            ctx.operation_id, ctx.table_id, ctx.table_path, ctx.correlation_id
+        )));
+        assert!(display.contains(&format!(
+            "commit_start_version={:?}, commit_end_version={:?}",
+            report.planning.commit_start_version, report.planning.commit_end_version
+        )));
+        if let Some(checkpoint) = &report.planning.input_checkpoint {
+            assert!(display.contains(&format!(
+                "checkpoint_version={}, source={:?}, root_footer_calls={}, \
+                 sidecar_footer_calls={}, metadata_query_calls={}, checkpoint_duration_ns={}",
+                checkpoint.version,
+                checkpoint.source,
+                checkpoint.root_footer_calls,
+                checkpoint.sidecar_footer_calls,
+                checkpoint.metadata_query_calls,
+                checkpoint.duration_ns
+            )));
+        } else {
+            assert!(!display.contains("checkpoint_version="));
+        }
+        assert!(display.ends_with(')'));
+        assert!(display.contains("duration_ns=79"));
+        assert!(display.contains(&format!("outcome={}", report.outcome)));
+        assert!(!display.contains("private_schema_field"));
+        assert!(!display.contains("private-sidecar"));
+        assert!(!display.contains("MetricContext"));
+        // WHEN: this thread synchronously emits through the Registry and per-layer filter.
+        with_default(subscriber, || {
+            emit_declarative_checkpoint_write_completed(&report);
+        });
+        // THEN: one event for this attempt retains its outcome and duration, or is filtered out.
+        let events: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter(|event| event.context().operation_id == ctx.operation_id)
+            .collect();
+        if !accepted {
+            assert!(events.is_empty());
+            return;
+        }
+        let [event] = events.as_slice() else {
+            panic!("expected one write report: {events:?}");
+        };
+        let MetricEvent::DeclarativeCheckpointWriteCompleted(actual) = event else {
+            panic!("expected a checkpoint write report: {events:?}");
+        };
+        assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+        let mut event = events[0].clone().into_failure();
+        event.set_duration_if_applicable(Duration::from_secs(5));
+        assert_eq!(format!("{event:?}"), format!("{:?}", events[0]));
+        assert_eq!(
+            format!("{:?}", event.clone().into_failure()),
+            format!("{event:?}")
+        );
+    }
+
+    #[rstest::rstest]
     fn scan_plan_completion_respects_filter_and_reload(
         #[values(false, true)] accepted: bool,
         #[values(false, true)] reload_wrapped: bool,
@@ -438,8 +676,8 @@ mod tests {
         #[values(0, 64)] schema_depth: usize,
         #[values(
             StatsOptions::none(),
-            StatsOptions::all_struct_with_extra_indexed(vec![crate::expressions::column_name!("nested", "a.b")]),
-            StatsOptions::struct_columns(vec![crate::expressions::column_name!("nested", "a.b")]),
+            StatsOptions::all_struct_with_extra_indexed(vec![column_name!("nested", "a.b")]),
+            StatsOptions::struct_columns(vec![column_name!("nested", "a.b")]),
         )]
         stats: StatsOptions,
     ) {
@@ -464,7 +702,10 @@ mod tests {
                 .downcast_ref::<Registry>()
                 .is_none()
         );
-        let stats = stats.with_variant_min_max_stats(true);
+        let stats = stats.with_variant_min_max_stats(true).with_collation_stats(
+            "test.ASCII_CI.1",
+            [crate::expressions::column_name!("nested")],
+        );
         #[cfg(feature = "geo-type-in-dev")]
         let stats = stats.with_geometry_min_max_stats(true);
         let leaf_schema = (0..schema_depth).fold(schema_ref! {}, |schema, _| {
@@ -477,45 +718,47 @@ mod tests {
             )
         });
         let report = ScanPlanReport {
-            operation_id: MetricId::new(),
-            table_id: "table-test".into(),
-            table_path: "s3://bucket/table%20path/".into(),
-            correlation_id: with_checkpoint.then(|| Arc::from("")),
+            ctx: MetricContext {
+                table_id: Some("table-test".into()),
+                table_path: Some("s3://bucket/table%20path/".into()),
+                correlation_id: with_checkpoint.then(|| Arc::from("")),
+                ..MetricContext::new(MetricId::new())
+            },
             outcome: ScanPlanOutcome::Plan,
             duration_ns: 17,
             num_plan_nodes: 3,
-            checkpoint: with_checkpoint.then(|| crate::metrics::CheckpointMetrics {
+            checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
                     checkpoint_type: SelectedCheckpointType::V2,
                     leaf_checkpoint_schema: leaf_schema,
-                    sidecars: vec![crate::FileMeta {
-                        location: url::Url::parse("memory:///sidecar.parquet").unwrap(),
+                    sidecars: vec![FileMeta {
+                        location: Url::parse("memory:///sidecar.parquet").unwrap(),
                         last_modified: 23,
                         size: 13,
                     }]
                     .into(),
                     size_in_bytes: 30,
                     last_checkpoint: Box::new(
-                        serde_json::from_value(serde_json::json!({
+                        serde_json::from_value(json!({
                             "version": 0, "size": 2,
                         }))
                         .unwrap(),
                     ),
                 })),
-                source: Some(crate::metrics::CheckpointSource::Resolved),
+                source: Some(CheckpointSource::Resolved),
                 root_footer_calls: 2,
                 sidecar_footer_calls: 3,
                 metadata_query_calls: 4,
                 duration_ns: 5,
             }),
-            metadata_planning: crate::metrics::MetadataPlanningReport {
+            metadata_planning: MetadataPlanningReport {
                 stats,
                 partition_values: PartitionValuesOptions::with_struct()
                     .with_timestamp_timezone("UTC"),
                 read_collations: true,
                 has_filter: true,
-                replay_base: Some(crate::metrics::ReplayBase::Checkpoint),
+                replay_base: Some(ReplayBase::Checkpoint),
                 base_version: Some(0),
                 commit_start_version: Some(1),
                 commit_end_version: Some(2),
@@ -532,6 +775,7 @@ mod tests {
         match (accepted, events.as_slice()) {
             (false, []) => {}
             (true, [MetricEvent::ScanPlanGenerationCompleted(actual)]) => {
+                assert_eq!(events[0].context(), &report.ctx);
                 assert_eq!(format!("{actual:?}"), format!("{report:?}"));
             }
             _ => panic!("unexpected scan-plan completions: {events:?}"),
@@ -594,6 +838,64 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::json(crate::metrics::emit_json_read_completed, false)]
+    #[case::parquet(crate::metrics::emit_parquet_read_completed, false)]
+    #[case::list(|id, n, b| crate::metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b), false)]
+    #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
+    #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
+    #[case::copy_with_context(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
+    fn handler_events_and_logging_preserve_context(
+        #[case] emit: fn(MetricId, u64, u64),
+        #[case] with_context: bool,
+        #[values(
+            tracing::Level::ERROR,
+            tracing::Level::WARN,
+            tracing::Level::INFO,
+            tracing::Level::DEBUG,
+            tracing::Level::TRACE
+        )]
+        level: tracing::Level,
+    ) {
+        // GIVEN: a handler emits a completion carrying the ID created when its call began.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let operation_id = MetricId::new();
+        emit(operation_id, 2, 37);
+        let mut events = reporter.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].context().operation_id, operation_id);
+        if with_context {
+            // Copy events omit context from Display, so only structured fields can expose it.
+            let MetricEvent::StorageCopyCompleted(event) = &mut events[0] else {
+                panic!("expected StorageCopyCompleted");
+            };
+            event.ctx.correlation_id = Some("copy-request".into());
+            event.ctx.table_id = Some("copy-table-id".into());
+            event.ctx.table_path = Some("memory:///copy-table/".into());
+        }
+
+        // WHEN: the reporter writes the metric at the configured level.
+        let logs = capture_logs(|| LoggingMetricsReporter::new(level).report(events[0].clone()));
+
+        // THEN: structured fields retain the operation ID and each optional context value.
+        assert!(
+            logs.contains(&format!("operation_id={operation_id}")),
+            "{logs}"
+        );
+        for (field, expected) in [
+            ("correlation_id", "copy-request"),
+            ("table_id", "copy-table-id"),
+            ("table_path", "memory:///copy-table/"),
+        ] {
+            if with_context {
+                assert!(logs.contains(&format!("{field}=\"{expected}\"")), "{logs}");
+            } else {
+                assert!(!logs.contains(&format!("{field}=")), "{logs}");
+            }
+        }
+    }
+
+    #[rstest::rstest]
     #[case::missing(None, LastCheckpointReadOutcome::Unknown)]
     #[case::empty(Some(""), LastCheckpointReadOutcome::Unknown)]
     #[case::invalid(Some("not_an_outcome"), LastCheckpointReadOutcome::Unknown)]
@@ -644,6 +946,132 @@ mod tests {
             span.record("outcome", "not_an_outcome");
         });
         assert!(logs.contains("Invalid field 'outcome' recorded on last_checkpoint.read span"));
+    }
+
+    #[rstest::rstest]
+    fn publish_records_phase_results_and_context(
+        #[values(false, true)] failed: bool,
+        #[values(0, 17, u64::MAX)] nanoseconds: u64,
+    ) {
+        // GIVEN: a publish span with completed committer work and no reference update.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let operation_id = Uuid::new_v4();
+        {
+            let span = info_span!("snap.publish", report = Empty,
+                operation_id = %operation_id, correlation_id = "request",
+                is_catalog_managed = true, table_id = "table", table_path = "memory:///table/",
+                num_commits_submitted = 2u64, num_metadata_lookups = 0u64,
+                committer_duration_ns = nanoseconds, committer_outcome = "success", outcome = Empty);
+            let _entered = span.enter();
+
+            // WHEN: record the final result, then close the span.
+            span.record("outcome", "success");
+            if failed {
+                info!(error = %"injected error");
+            }
+        }
+
+        // THEN: failure conversion preserves precise phase timings, counts, and context.
+        let events = reporter.events();
+        let [MetricEvent::PublishCompleted(report)] = events.as_slice() else {
+            panic!("expected one publish event: {events:?}");
+        };
+        assert_eq!(report.ctx.operation_id.as_bytes(), *operation_id.as_bytes());
+        assert_eq!(report.ctx.correlation_id.as_deref(), Some("request"));
+        assert_eq!(report.ctx.table_id.as_deref(), Some("table"));
+        assert_eq!(report.ctx.table_path.as_deref(), Some("memory:///table/"));
+        assert_eq!(report.table_type, crate::metrics::TableType::CatalogManaged);
+        assert_eq!(
+            report.outcome,
+            if failed {
+                PublishOutcome::Fail
+            } else {
+                PublishOutcome::Success
+            }
+        );
+        assert_eq!(report.num_commits_submitted, 2);
+        assert_eq!(report.num_metadata_lookups, 0);
+        let committer = report.committer_phase_metrics.unwrap();
+        assert_eq!(committer.duration, Duration::from_nanos(nanoseconds));
+        assert_eq!(committer.outcome, PublishPhaseOutcome::Success);
+        assert_eq!(report.snapshot_reference_update_phase_metrics, None);
+    }
+
+    #[test]
+    fn publish_runtime_fields_retain_completed_work_on_failure() {
+        // GIVEN: a publish span whose work is recorded as each phase completes.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        {
+            let span = info_span!(
+                "snap.publish",
+                report = Empty,
+                outcome = Empty,
+                num_commits_submitted = Empty,
+                num_metadata_lookups = Empty,
+                committer_duration_ns = Empty,
+                committer_outcome = Empty,
+                snapshot_reference_update_duration_ns = Empty,
+                snapshot_reference_update_outcome = Empty
+            );
+            let _entered = span.enter();
+
+            // WHEN: publication succeeds and the second metadata lookup fails.
+            span.record("num_commits_submitted", 2u64);
+            span.record("committer_outcome", "success");
+            span.record("committer_duration_ns", 17u64);
+            span.record("num_metadata_lookups", 2u64);
+            span.record("snapshot_reference_update_duration_ns", 23u64);
+            span.record("snapshot_reference_update_outcome", "fail");
+            info!(error = %"missing file");
+        }
+
+        // THEN: both phases retain independent results and exact nanoseconds.
+        let events = reporter.events();
+        let [MetricEvent::PublishCompleted(report)] = events.as_slice() else {
+            panic!("expected one publish event: {events:?}");
+        };
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 2);
+        assert_eq!(report.num_metadata_lookups, 2);
+        assert_eq!(
+            report.committer_phase_metrics.unwrap().duration,
+            Duration::from_nanos(17)
+        );
+        assert_eq!(
+            report.committer_phase_metrics.unwrap().outcome,
+            PublishPhaseOutcome::Success
+        );
+        let update = report.snapshot_reference_update_phase_metrics.unwrap();
+        assert_eq!(update.duration, Duration::from_nanos(23));
+        assert_eq!(update.outcome, PublishPhaseOutcome::Fail);
+    }
+
+    #[test]
+    fn publish_invalid_outcomes_warn_after_releasing_extension_lock() {
+        let logs = capture_logs(|| {
+            let span = info_span!(
+                "snap.publish",
+                report = Empty,
+                outcome = Empty,
+                committer_outcome = Empty,
+                snapshot_reference_update_outcome = Empty
+            );
+            let _entered = span.enter();
+            span.record("outcome", "invalid");
+            span.record("committer_outcome", "invalid");
+            span.record("snapshot_reference_update_outcome", "invalid");
+        });
+        for field in [
+            "outcome",
+            "committer_outcome",
+            "snapshot_reference_update_outcome",
+        ] {
+            assert!(logs.contains(&format!(
+                "Invalid field '{field}' recorded on snap.publish span"
+            )));
+        }
     }
 
     #[test]
@@ -750,7 +1178,7 @@ mod tests {
             (MetricEvent::CheckpointWriteFailure(event), true) => (
                 event.mode,
                 event.duration,
-                event.operation_id,
+                event.ctx.operation_id,
                 event.version,
                 event.processing_stats,
                 event.output_stats,
@@ -771,7 +1199,7 @@ mod tests {
                 (
                     event.mode,
                     event.duration,
-                    event.operation_id,
+                    event.ctx.operation_id,
                     event.version,
                     event.processing_stats,
                     event.output_stats,

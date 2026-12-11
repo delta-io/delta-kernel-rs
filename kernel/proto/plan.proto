@@ -94,6 +94,28 @@ message WriteParquetNode {
   // Output schema of the relation containing file descriptors (location, size, last_modified)
   // and configured aggregate statistics; resolved by PlanBuilder::write_parquet.
   delta.kernel.schema.StructType output_schema = 6;
+  // Absent options let the engine choose. UNCOMPRESSED explicitly disables compression.
+  // Consumers MUST reject present *_UNSPECIFIED and unrecognized values.
+  optional ParquetCompressionCodec compression_codec = 7;
+  optional ParquetDataPageFormat data_page_format = 8;
+}
+
+enum ParquetCompressionCodec {
+  PARQUET_COMPRESSION_CODEC_UNSPECIFIED = 0;
+  PARQUET_COMPRESSION_CODEC_UNCOMPRESSED = 1;
+  PARQUET_COMPRESSION_CODEC_SNAPPY = 2;
+  PARQUET_COMPRESSION_CODEC_GZIP = 3;
+  PARQUET_COMPRESSION_CODEC_LZ4 = 4;
+  PARQUET_COMPRESSION_CODEC_LZ4_RAW = 5;
+  PARQUET_COMPRESSION_CODEC_ZSTD = 6;
+}
+
+// Selects DataPageV1 or DataPageV2 pages. Depending on the engine, this may also change
+// the Parquet footer version and default encodings.
+enum ParquetDataPageFormat {
+  PARQUET_DATA_PAGE_FORMAT_UNSPECIFIED = 0;
+  PARQUET_DATA_PAGE_FORMAT_DATA_PAGE_V1 = 1;
+  PARQUET_DATA_PAGE_FORMAT_DATA_PAGE_V2 = 2;
 }
 
 enum FileType {
@@ -162,16 +184,57 @@ message AggregateNode {
   delta.kernel.schema.StructType schema = 3;
 }
 
+enum JoinKeyPrimitiveType {
+  JOIN_KEY_PRIMITIVE_TYPE_UNSPECIFIED = 0;
+  JOIN_KEY_PRIMITIVE_TYPE_BOOLEAN = 1;
+  JOIN_KEY_PRIMITIVE_TYPE_BYTE = 2;
+  JOIN_KEY_PRIMITIVE_TYPE_SHORT = 3;
+  JOIN_KEY_PRIMITIVE_TYPE_INTEGER = 4;
+  JOIN_KEY_PRIMITIVE_TYPE_LONG = 5;
+  JOIN_KEY_PRIMITIVE_TYPE_STRING = 6;
+}
+
+message JoinKeyField {
+  string name = 1;
+  JoinKeyType key_type = 2;
+}
+
+// Fields are compared in order; nullability is not part of a join key type.
+message JoinKeyStructType {
+  repeated JoinKeyField fields = 1;
+}
+
+message JoinKeyType {
+  oneof kind {
+    JoinKeyPrimitiveType primitive = 1;
+    JoinKeyStructType struct = 2;
+  }
+}
+
+// A probe column and a build column compared for equality. Both have type `key_type`.
+message JoinKey {
+  delta.kernel.expressions.ColumnName probe = 1;
+  delta.kernel.expressions.ColumnName build = 2;
+  JoinKeyType key_type = 3;
+}
+
 message SemiJoinNode {
   bool inverted = 1;
-  repeated delta.kernel.expressions.ColumnName probe_keys = 2;
-  repeated delta.kernel.expressions.ColumnName build_keys = 3;
+  reserved 2, 3;
+  reserved "probe_keys", "build_keys";
+  repeated JoinKey keys = 4;
+}
+
+message InnerJoinNode {
+  repeated JoinKey keys = 1;
+  delta.kernel.schema.StructType schema = 2;
 }
 
 message PrefixSumNode {
   delta.kernel.expressions.ColumnName input = 1;
   string output = 2;
   delta.kernel.schema.StructType schema = 3;
+  int64 start = 4;
 }
 
 // ============================================================================
@@ -192,6 +255,7 @@ message Operator {
     DynamicScanNode dynamic_scan = 7;
     AggregateNode aggregate = 8;
     SemiJoinNode semi_join = 9;
+    InnerJoinNode inner_join = 14;
     PrefixSumNode prefix_sum = 12;
     // Sinks (write nodes)
     WriteJsonNode write_json = 11;

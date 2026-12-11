@@ -35,7 +35,10 @@ use crate::arrow::error::ArrowError;
 use crate::arrow::json::StructMode;
 use crate::arrow::json::writer::{EncoderOptions, make_encoder};
 use crate::delta_kernel_derive::internal_api;
-use crate::engine::arrow_conversion::{LIST_ARRAY_ROOT, TryFromKernel, TryIntoArrow};
+use crate::engine::arrow_conversion::{
+    LIST_ARRAY_ROOT, MAP_KEY_DEFAULT, MAP_ROOT_DEFAULT, MAP_VALUE_DEFAULT, TryFromKernel,
+    TryIntoArrow,
+};
 use crate::engine::arrow_expression::opaque::{
     ArrowOpaqueExpressionOpAdaptor, ArrowOpaquePredicateOpAdaptor,
 };
@@ -45,11 +48,13 @@ use crate::error::{KernelError, KernelResult};
 use crate::expressions::{
     BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CaseWhenExpression,
     CastExpression, CastMode, Expression, ExpressionRef, ExpressionStructPatch, JunctionPredicate,
-    JunctionPredicateOp, OpaqueExpression, OpaquePredicate, Predicate, Scalar, UnaryExpression,
-    UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
+    JunctionPredicateOp, MapData, MapExpression, MumblingBitmapContainsPredicate, OpaqueExpression,
+    OpaquePredicate, Predicate, Scalar, UnaryExpression, UnaryExpressionOp, UnaryPredicate,
+    UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
-use crate::schema::{DataType, PrimitiveType, StructField, StructType};
+use crate::schema::{ArrayType, DataType, PrimitiveType, StructField, StructType};
 use crate::uri_reference::{scheme_len, uri_encode_location};
+use crate::utils::require;
 
 #[internal_api]
 pub(crate) trait ProvidesColumnByName {
@@ -271,7 +276,7 @@ fn evaluate_struct_patch_expression(
             ArrowField::new(
                 output_field.name(),
                 output_col.data_type().clone(),
-                output_col.is_nullable(),
+                output_field.nullable,
             )
         })
         .collect();
@@ -390,8 +395,9 @@ pub fn evaluate_expression(
             Ok(coalesce_arrays(&arrays, result_type)?)
         }
         (Variadic(VariadicExpression { op: Array, exprs }), result_type) => {
-            evaluate_array_expression(exprs, batch, result_type)
+            evaluate_array_expression(exprs, batch, result_type, Ok)
         }
+        (Map(map), result_type) => evaluate_map_expression(map, batch, result_type),
         (Opaque(OpaqueExpression { op, exprs }), _) => {
             match op
                 .any_ref()
@@ -456,11 +462,13 @@ pub fn evaluate_expression(
 /// to the children as a schema hint (struct/nested-array elements need their schema to
 /// evaluate, the same way a bare struct expression does), and when it declares the element
 /// field non-nullable, no input may contain nulls. See [`VariadicExpressionOp::Array`] for
-/// the expression contract.
-fn evaluate_array_expression(
-    exprs: &[Expression],
+/// the expression contract. `transform` is applied to each evaluated input before checking
+/// element types and nullability.
+fn evaluate_array_expression<'a>(
+    exprs: impl IntoIterator<Item = &'a Expression>,
     batch: &RecordBatch,
     result_type: Option<&DataType>,
+    transform: impl Fn(ArrayRef) -> KernelResult<ArrayRef>,
 ) -> KernelResult<ArrayRef> {
     let num_rows = batch.num_rows();
 
@@ -477,8 +485,10 @@ fn evaluate_array_expression(
     let contains_null = array_type.is_none_or(|a| a.contains_null());
 
     let element_arrays: Vec<ArrayRef> = exprs
-        .iter()
-        .map(|expr| evaluate_expression(expr, batch, element_kernel_type))
+        .into_iter()
+        .map(|expr| -> KernelResult<ArrayRef> {
+            transform(evaluate_expression(expr, batch, element_kernel_type)?)
+        })
         .try_collect()?;
 
     let element_type = element_arrays
@@ -544,6 +554,94 @@ fn evaluate_array_expression(
     // consistent with the other expression arms. (Element nullability is enforced above, since
     // `validate_array_type` runs in TypesAndNames mode where nullability checks are a no-op.)
     validate_array_type(Arc::new(list), result_type)
+}
+
+fn normalize_map_strings(array: ArrayRef) -> KernelResult<ArrayRef> {
+    if !matches!(
+        array.data_type(),
+        ArrowDataType::Utf8View | ArrowDataType::LargeUtf8
+    ) {
+        return Ok(array);
+    }
+    // Arrow checks LargeUtf8 offset overflow, but its Utf8View builder can panic.
+    if let Some(views) = array.as_string_view_opt() {
+        let bytes = views.iter().flatten().try_fold(0usize, |size, value| {
+            size.checked_add(value.len())
+                .filter(|size| *size <= i32::MAX as usize)
+        });
+        require!(
+            bytes.is_some(),
+            KernelError::generic("Map strings exceed Utf8 offset capacity")
+        );
+    }
+    Ok(cast(&array, &ArrowDataType::Utf8)?)
+}
+
+fn evaluate_map_expression(
+    map: &MapExpression,
+    batch: &RecordBatch,
+    result_type: Option<&DataType>,
+) -> KernelResult<ArrayRef> {
+    let map_type = &map.map_type;
+    require!(
+        map_type.key_type() == &DataType::STRING && map_type.value_type() == &DataType::STRING,
+        KernelError::unsupported("Map expressions currently require string keys and values")
+    );
+    let declared_type = DataType::from(map_type.clone());
+    require!(
+        result_type.is_none_or(|ty| ty == &declared_type),
+        KernelError::generic("Map result type does not match its declared map type")
+    );
+    if map.entries.is_empty() {
+        return Scalar::Map(MapData::try_new(
+            map_type.clone(),
+            std::iter::empty::<(Scalar, Scalar)>(),
+        )?)
+        .to_array(batch.num_rows());
+    }
+    let key_type = DataType::from(ArrayType::new(map_type.key_type().clone(), false));
+    let value_type = DataType::from(ArrayType::new(
+        map_type.value_type().clone(),
+        map_type.value_contains_null(),
+    ));
+    let (keys, values): (Vec<_>, Vec<_>) =
+        map.entries.iter().map(|(key, value)| (key, value)).unzip();
+    let keys = evaluate_array_expression(keys, batch, Some(&key_type), normalize_map_strings)?;
+    let values =
+        evaluate_array_expression(values, batch, Some(&value_type), normalize_map_strings)?;
+    let keys = keys
+        .as_list_opt::<i32>()
+        .ok_or_else(|| KernelError::internal_error("Map key operands must assemble to a List"))?;
+    let values = values
+        .as_list_opt::<i32>()
+        .ok_or_else(|| KernelError::internal_error("Map value operands must assemble to a List"))?;
+    let key_rows = map_string_rows(keys.values(), "MAP", |key| key)?;
+    require!(
+        key_rows
+            .chunks(map.entries.len())
+            .all(|row| row.iter().all_unique()),
+        KernelError::generic("Map expression contains duplicate keys")
+    );
+    let entries = StructArray::try_new(
+        vec![
+            ArrowField::new(MAP_KEY_DEFAULT, keys.values().data_type().clone(), false),
+            ArrowField::new(
+                MAP_VALUE_DEFAULT,
+                values.values().data_type().clone(),
+                map_type.value_contains_null(),
+            ),
+        ]
+        .into(),
+        vec![keys.values().clone(), values.values().clone()],
+        None,
+    )?;
+    let field = Arc::new(ArrowField::new(
+        MAP_ROOT_DEFAULT,
+        entries.data_type().clone(),
+        false,
+    ));
+    let map = MapArray::try_new(field, keys.offsets().clone(), entries, None, false)?;
+    validate_array_type(Arc::new(map), Some(&declared_type))
 }
 
 fn evaluate_case_when(
@@ -1004,6 +1102,10 @@ pub fn evaluate_predicate(
                 .reduce(|l, r| Ok(reducer(&l?, &r?)?))
                 .unwrap_or_else(|| Ok(BooleanArray::from(vec![default; batch.num_rows()])))
         }
+        MumblingBitmapContains(pred) => {
+            let contains = evaluate_mumbling_bitmap_contains(pred, batch)?;
+            Ok(if inverted { not(&contains)? } else { contains })
+        }
         Opaque(OpaquePredicate { op, exprs }) => {
             match op.any_ref().downcast_ref::<ArrowOpaquePredicateOpAdaptor>() {
                 Some(op) => op.eval_pred(exprs, batch, inverted),
@@ -1107,6 +1209,23 @@ fn map_string_rows<'a, T>(
     }
 }
 
+/// Evaluates [`MumblingBitmapContainsPredicate`] for each row of `batch`.
+fn evaluate_mumbling_bitmap_contains(
+    pred: &MumblingBitmapContainsPredicate,
+    batch: &RecordBatch,
+) -> KernelResult<BooleanArray> {
+    let value_array = evaluate_expression(pred.value(), batch, Some(&DataType::LONG))?;
+    let values = value_array.as_primitive_opt::<Int64Type>().ok_or_else(|| {
+        KernelError::invalid_expression(format!(
+            "MUMBLING_BITMAP_CONTAINS value must be LONG, got {}",
+            value_array.data_type()
+        ))
+    })?;
+    let bitmap = pred.bitmap();
+    let contains = |value: i64| u32::try_from(value).is_ok_and(|pos| bitmap.contains(pos));
+    Ok(values.iter().map(|value| value.map(contains)).collect())
+}
+
 /// `chrono` formats for `TIMESTAMP_NTZ` and `TIMESTAMP` values in JSON stats.
 struct TimestampFormats {
     ntz: &'static str,
@@ -1118,11 +1237,13 @@ struct TimestampFormats {
 /// `%.3f` truncates rather than rounds, and floors below the epoch. Reader subtracts .000999
 /// from the query value before comparing it to the max stat so it doesn't skip the wrong files.
 ///
-/// The `Z` is literal rather than `%:z`, which spells a zero offset `+00:00`. Both are valid ISO
-/// 8601, but every Delta writer emits `Z` (including this crate's own partition-value
-/// serialization), so matching it keeps stats parseable by readers that accept only that form.
-/// Hardcoding it is safe because a Delta `TIMESTAMP` stat is always UTC: `arrow_conversion` accepts
-/// a timezone-annotated array only when the annotation is UTC.
+/// The Delta protocol does not specify how a timestamp stat is rendered, only that it is truncated
+/// to milliseconds. Writers may print an offset, a `Z` suffix or no timezone at all. Not printing a
+/// timezone is highly discouraged, as parsing may depend on the session local timezone.
+///
+/// We emit a literal `Z` rather than `%:z`, which would spell `+00:00`. Hardcoding it is correct
+/// because the values are formatted in UTC: `arrow_conversion` accepts a timezone-annotated array
+/// only when the annotation is UTC.
 const STATS_TIMESTAMP_MILLIS_FORMATS: TimestampFormats = TimestampFormats {
     ntz: "%Y-%m-%dT%H:%M:%S%.3f",
     tz: "%Y-%m-%dT%H:%M:%S%.3fZ",
@@ -1488,6 +1609,7 @@ mod tests {
         ExpressionStructPatchBuilder, JunctionPredicateOp, MapData, MapToStructOptions,
         Predicate as Pred, StructData, col, column_expr_ref, column_pred, expr, lit, null_lit,
     };
+    use crate::mumbling::tests::encode_positions;
     use crate::schema::{
         ArrayType, DataType, MapType, SchemaRef, StructField, StructType, schema, schema_ref,
     };
@@ -2533,6 +2655,62 @@ mod tests {
         );
     }
 
+    fn bitmap_values_batch() -> RecordBatch {
+        let positions = Int64Array::from(vec![
+            Some(0),
+            Some(1),
+            Some(2),
+            None,
+            Some(-1),
+            Some(1 << 33),
+        ]);
+        RecordBatch::try_from_iter([("pos", Arc::new(positions) as ArrayRef)]).unwrap()
+    }
+
+    fn bitmap_lookup(positions: &[u32], value: Expr) -> Pred {
+        Pred::try_mumbling_bitmap_contains(encode_positions(positions), value).unwrap()
+    }
+
+    /// NULL values stay NULL; values no bitmap can hold are never contained.
+    #[rstest]
+    #[case::contains_one(
+        false,
+        &[Some(false), Some(true), Some(false), None, Some(false), Some(false)]
+    )]
+    #[case::inverted(true, &[Some(true), Some(false), Some(true), None, Some(true), Some(true)])]
+    fn test_mumbling_bitmap_contains(#[case] inverted: bool, #[case] expected: &[Option<bool>]) {
+        let pred = bitmap_lookup(&[1], col!("pos"));
+        let result = evaluate_predicate(&pred, &bitmap_values_batch(), inverted).unwrap();
+        assert_eq!(result, BooleanArray::from(expected.to_vec()));
+    }
+
+    /// The largest position a bitmap can hold is found; positions beyond it are never contained.
+    #[rstest]
+    #[case::max_position_set(&[2_097_151], &[Some(true), Some(false), Some(false)])]
+    #[case::empty_bitmap(&[], &[Some(false); 3])]
+    fn test_mumbling_bitmap_contains_range_edges(
+        #[case] positions: &[u32],
+        #[case] expected: &[Option<bool>],
+    ) {
+        let values = Int64Array::from(vec![2_097_151, 2_097_152, i64::from(u32::MAX)]);
+        let batch = RecordBatch::try_from_iter([("pos", Arc::new(values) as ArrayRef)]).unwrap();
+        let pred = bitmap_lookup(positions, col!("pos"));
+        let result = evaluate_predicate(&pred, &batch, false).unwrap();
+        assert_eq!(result, BooleanArray::from(expected.to_vec()));
+    }
+
+    #[test]
+    fn test_mumbling_bitmap_contains_rejects_non_long_value() {
+        assert_result_error_with_message(
+            evaluate_predicate(
+                &bitmap_lookup(&[1], lit(1i32)),
+                &bitmap_values_batch(),
+                false,
+            ),
+            "value must be LONG",
+        );
+    }
+
     #[rstest]
     #[case::is_null(false, &[false, true])]
     #[case::is_not_null(true, &[true, false])]
@@ -2901,9 +3079,8 @@ mod tests {
         );
     }
 
-    /// A Delta `TIMESTAMP` stat is always UTC, so every spelling of the UTC annotation must render
-    /// the same literal `Z` form rather than a numeric offset a strict reader would reject. Nested
-    /// too, since arrow applies the format per array at any depth.
+    /// Every spelling of the UTC annotation must render the same literal `Z` form rather than a
+    /// numeric offset. Nested too, since arrow applies the format per array at any depth.
     #[rstest]
     fn test_to_json_renders_utc_timestamps_with_a_z_suffix(
         #[values("UTC", "Etc/UTC", "+00:00")] timezone: &str,
@@ -4685,6 +4862,115 @@ mod tests {
 
         let result = evaluate_expression(&expr, &batch, Some(&output_type));
         assert_result_error_with_message(result, "Missing Struct fields");
+    }
+
+    #[rstest]
+    fn typed_map_without_result_hint_preserves_empty_maps_and_input_rows(
+        #[values(false, true)] empty: bool,
+        #[values(false, true)] nullable: bool,
+        #[values(0, 2)] num_rows: usize,
+        #[values(ArrowDataType::Utf8, ArrowDataType::Utf8View, ArrowDataType::LargeUtf8)]
+        key_arrow_type: ArrowDataType,
+        #[values(ArrowDataType::Utf8, ArrowDataType::Utf8View, ArrowDataType::LargeUtf8)]
+        value_arrow_type: ArrowDataType,
+    ) {
+        // GIVEN: STRING columns can have different Arrow layouts from literal map entries.
+        let batch = RecordBatch::try_from_iter([
+            (
+                "key",
+                cast(
+                    &StringArray::from(vec!["first_key", "second_key"]),
+                    &key_arrow_type,
+                )
+                .unwrap(),
+            ),
+            (
+                "value",
+                cast(
+                    &StringArray::from(vec![Some("first"), (!nullable).then_some("second")]),
+                    &value_arrow_type,
+                )
+                .unwrap(),
+            ),
+        ])
+        .unwrap()
+        .slice(0, num_rows);
+        let entries = if empty {
+            vec![]
+        } else {
+            vec![
+                (lit("literal_key"), lit("literal_value")),
+                (col!("key"), col!("value")),
+            ]
+        };
+        let expr = Expr::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, nullable),
+            entries,
+        );
+        // WHEN: the evaluator receives no projection schema, including for zero input rows.
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+        // THEN: each row has the expected keys and values with the declared nullability.
+        let map = result.as_map();
+        assert_eq!(map.len(), num_rows);
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.entries().fields()[1].is_nullable(), nullable);
+        assert_eq!(map.entries().len(), if empty { 0 } else { num_rows * 2 });
+        if !empty {
+            let expected_keys = [
+                Some("literal_key"),
+                Some("first_key"),
+                Some("literal_key"),
+                Some("second_key"),
+            ];
+            let expected_values = [
+                Some("literal_value"),
+                Some("first"),
+                Some("literal_value"),
+                (!nullable).then_some("second"),
+            ];
+            let keys = cast(map.keys().as_ref(), &ArrowDataType::Utf8).unwrap();
+            let values = cast(map.values().as_ref(), &ArrowDataType::Utf8).unwrap();
+            assert_eq!(
+                keys.as_string::<i32>().iter().collect::<Vec<_>>(),
+                expected_keys[..num_rows * 2]
+            );
+            assert_eq!(
+                values.as_string::<i32>().iter().collect::<Vec<_>>(),
+                expected_values[..num_rows * 2]
+            );
+        }
+    }
+
+    #[test]
+    fn typed_map_rejects_string_views_exceeding_utf8_offset_capacity() {
+        // GIVEN: shared string views exceed the materialized Utf8 capacity without a large buffer.
+        let value = "x".repeat(64 * 1024);
+        let source = StringViewArray::from(vec![value.as_str()]);
+        let num_rows = i32::MAX as usize / value.len() + 1;
+        let indices = UInt32Array::from(vec![0; num_rows]);
+        let values = take(&source, &indices, None).unwrap();
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let expr = Expr::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, false),
+            [(lit("key"), col!("value"))],
+        );
+
+        // WHEN: MAP normalizes the view values to Utf8.
+        let result = evaluate_expression(&expr, &batch, None);
+
+        // THEN: the conversion returns an error before materializing the oversized strings.
+        assert_result_error_with_message(result, "Map strings exceed Utf8 offset capacity");
+    }
+
+    #[rstest]
+    #[case::key(MapType::new(DataType::LONG, DataType::STRING, true))]
+    #[case::value(MapType::new(DataType::STRING, DataType::LONG, true))]
+    fn typed_map_rejects_types_outside_initial_string_support(#[case] map_type: MapType) {
+        let expr = Expr::map_from_entries(map_type, []);
+        assert_result_error_with_message(
+            evaluate_expression(&expr, &create_test_batch(), None),
+            "Map expressions currently require string keys and values",
+        );
     }
 
     fn int_array_ty(contains_null: bool) -> DataType {

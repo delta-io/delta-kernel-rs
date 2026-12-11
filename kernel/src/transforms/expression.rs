@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use crate::expressions::{
     BinaryExpression, BinaryPredicate, CaseWhenExpression, CastExpression, ColumnName, Expression,
-    ExpressionRef, ExpressionStructPatch, JunctionPredicate, MapToStructExpression,
-    OpaqueExpression, OpaquePredicate, ParseJsonExpression, Predicate, Scalar, UnaryExpression,
-    UnaryPredicate, VariadicExpression,
+    ExpressionRef, ExpressionStructPatch, JunctionPredicate, MapExpression, MapToStructExpression,
+    MumblingBitmapContainsPredicate, OpaqueExpression, OpaquePredicate, ParseJsonExpression,
+    Predicate, Scalar, UnaryExpression, UnaryPredicate, VariadicExpression,
 };
 use crate::transforms::{
     Carrier, carrier_into_inner_opt, carrier_try_none, map_owned_children_or_else,
@@ -142,6 +142,11 @@ pub trait ExpressionTransform<'a> {
         self.recurse_into_expr_map_to_struct(expr)
     }
 
+    /// Called for each typed map expression; defaults to [`Self::recurse_into_expr_map`].
+    fn transform_expr_map(&mut self, expr: &'a MapExpression) -> Self::Output<MapExpression> {
+        self.recurse_into_expr_map(expr)
+    }
+
     /// Called for each cast expression encountered during the traversal. The provided
     /// implementation just forwards to [`Self::recurse_into_expr_cast`].
     fn transform_expr_cast(&mut self, expr: &'a CastExpression) -> Self::Output<CastExpression> {
@@ -217,6 +222,16 @@ pub trait ExpressionTransform<'a> {
         self.recurse_into_pred_junction(pred)
     }
 
+    /// Called for each Mumbling bitmap lookup encountered during the traversal. The
+    /// provided implementation just forwards to
+    /// [`Self::recurse_into_pred_mumbling_bitmap_contains`].
+    fn transform_pred_mumbling_bitmap_contains(
+        &mut self,
+        pred: &'a MumblingBitmapContainsPredicate,
+    ) -> Self::Output<MumblingBitmapContainsPredicate> {
+        self.recurse_into_pred_mumbling_bitmap_contains(pred)
+    }
+
     /// Called for each opaque predicate encountered during the traversal. The provided
     /// implementation just forwards to [`Self::recurse_into_pred_opaque`].
     fn transform_pred_opaque(
@@ -284,6 +299,10 @@ pub trait ExpressionTransform<'a> {
                 let child = self.transform_expr_map_to_struct(m);
                 map_owned_or_else(expr, child, Expression::MapToStruct)
             }
+            Expression::Map(m) => {
+                let child = self.transform_expr_map(m);
+                map_owned_or_else(expr, child, Expression::Map)
+            }
             Expression::Cast(c) => {
                 let child = self.transform_expr_cast(c);
                 map_owned_or_else(expr, child, Expression::Cast)
@@ -322,6 +341,10 @@ pub trait ExpressionTransform<'a> {
             Predicate::Junction(j) => {
                 let child = self.transform_pred_junction(j);
                 map_owned_or_else(pred, child, |j| Predicate::junction(j.op, j.preds))
+            }
+            Predicate::MumblingBitmapContains(m) => {
+                let child = self.transform_pred_mumbling_bitmap_contains(m);
+                map_owned_or_else(pred, child, Predicate::MumblingBitmapContains)
             }
             Predicate::Opaque(o) => {
                 let child = self.transform_pred_opaque(o);
@@ -362,6 +385,37 @@ pub trait ExpressionTransform<'a> {
         let nested = self.transform_expr(&expr.map_expr);
         let rebuild = |map_expr| MapToStructExpression::new(map_expr, expr.options.clone());
         map_owned_or_else(expr, nested, rebuild)
+    }
+
+    /// Recursively transforms both sides of every map entry. Filtering any operand filters the
+    /// entire map; an empty map is retained.
+    fn recurse_into_expr_map(&mut self, m: &'a MapExpression) -> Self::Output<MapExpression> {
+        let mut changed = false;
+        let mut entries = Vec::new();
+        for (key, value) in &m.entries {
+            let key = carrier_into_inner_opt!(self.transform_expr(key));
+            let value = carrier_into_inner_opt!(self.transform_expr(value));
+            if let (Some(key), Some(value)) = (key, value) {
+                changed |= matches!(key, Cow::Owned(_)) || matches!(value, Cow::Owned(_));
+                entries.push((key, value));
+            }
+        }
+        // Visitor carriers also return None: visit all operands before propagating filtering.
+        if entries.len() != m.entries.len() {
+            carrier_try_none!();
+        }
+        let result = if changed {
+            Cow::Owned(MapExpression {
+                map_type: m.map_type.clone(),
+                entries: entries
+                    .into_iter()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect(),
+            })
+        } else {
+            Cow::Borrowed(m)
+        };
+        Carrier::from_inner(result)
     }
 
     /// Recursively transforms the child expression of a cast expression (unary).
@@ -409,6 +463,15 @@ pub trait ExpressionTransform<'a> {
         let right = self.transform_expr(&b.right);
         let f = |(left, right)| BinaryPredicate::new(b.op, left, right);
         map_owned_pair_or_else(b, left, right, f)
+    }
+
+    /// Recursively transforms the looked-up value of a Mumbling bitmap lookup (unary).
+    fn recurse_into_pred_mumbling_bitmap_contains(
+        &mut self,
+        m: &'a MumblingBitmapContainsPredicate,
+    ) -> Self::Output<MumblingBitmapContainsPredicate> {
+        let value = self.transform_expr(m.value());
+        map_owned_or_else(m, value, |value| m.with_value(value))
     }
 
     /// Recursively transforms a unary expression's child (unary).
@@ -565,6 +628,10 @@ impl ExpressionDepthChecker {
 impl<'a> ExpressionTransform<'a> for ExpressionDepthChecker {
     transform_output_type!(|'a, T| KernelResult<()>);
 
+    fn transform_expr_map(&mut self, expr: &'a MapExpression) -> KernelResult<()> {
+        self.depth_limited(Self::recurse_into_expr_map, expr)
+    }
+
     fn transform_expr_cast(&mut self, expr: &'a CastExpression) -> KernelResult<()> {
         self.depth_limited(Self::recurse_into_expr_cast, expr)
     }
@@ -595,6 +662,13 @@ impl<'a> ExpressionTransform<'a> for ExpressionDepthChecker {
 
     fn transform_pred_binary(&mut self, pred: &'a BinaryPredicate) -> KernelResult<()> {
         self.depth_limited(Self::recurse_into_pred_binary, pred)
+    }
+
+    fn transform_pred_mumbling_bitmap_contains(
+        &mut self,
+        pred: &'a MumblingBitmapContainsPredicate,
+    ) -> KernelResult<()> {
+        self.depth_limited(Self::recurse_into_pred_mumbling_bitmap_contains, pred)
     }
 
     fn transform_pred_junction(&mut self, pred: &'a JunctionPredicate) -> KernelResult<()> {
@@ -633,7 +707,8 @@ mod tests {
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
         IndirectDataSkippingPredicateEvaluator,
     };
-    use crate::schema::{DataType, StructType, schema_ref};
+    use crate::mumbling::tests::encode_positions;
+    use crate::schema::{DataType, MapType, StructType, schema_ref};
 
     #[derive(Debug, PartialEq)]
     struct OpaqueTestOp(String);
@@ -784,6 +859,18 @@ mod tests {
     #[case::case_when_empty_no_match(|_| Some(Expr::CaseWhen(
         CaseWhenExpression::new([], col!("x")),
     )))]
+    #[case::map_key(|name: Option<&str>| name.map(|n| Expr::map_from_entries(
+        MapType::new(DataType::STRING, DataType::STRING, false), [(Expr::column([n]), lit("value"))],
+    ))) ]
+    #[case::map_value(|name: Option<&str>| name.map(|n| Expr::map_from_entries(
+        MapType::new(DataType::STRING, DataType::STRING, true), [(lit("key"), Expr::column([n]))],
+    ))) ]
+    #[case::map_empty(|_| Some(Expr::map_from_entries(
+        MapType::new(DataType::STRING, DataType::STRING, false), []
+    )))]
+    #[case::map_no_match(|_| Some(Expr::map_from_entries(
+        MapType::new(DataType::STRING, DataType::STRING, true), [(lit("key"), lit("value"))]
+    )))]
     #[case::parse_json(|name: Option<&str>| name.map(|n| {
         Expr::ParseJson(ParseJsonExpression::new(Expr::column([n]), test_output_schema()))
     }))]
@@ -811,6 +898,19 @@ mod tests {
             matches!(result, Some(Cow::Borrowed(_))),
             expected.as_ref() == Some(&input)
         );
+    }
+
+    #[rstest::rstest]
+    fn test_transform_pred_mumbling_bitmap_contains_keeps_bitmap(
+        #[values(Some("new_col"), None)] replacement: Option<&'static str>,
+    ) {
+        let lookup = |name: &str| {
+            Pred::try_mumbling_bitmap_contains(encode_positions(&[1]), Expr::column([name]))
+                .unwrap()
+        };
+        let input = lookup("old_col");
+        let result = ColumnReplacer(replacement).transform_pred(&input);
+        assert_eq!(result.as_deref(), replacement.map(lookup).as_ref());
     }
 
     #[test]
@@ -1184,6 +1284,17 @@ mod tests {
             ExpressionDepthChecker::check_expr_with_call_count(&expr, 0),
             (1, 2)
         );
+    }
+
+    #[test]
+    fn typed_map_depth_checker_counts_map_and_cast_children() {
+        let expr = Expr::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, true),
+            [(lit("key"), Expr::cast(col!("count"), DataType::STRING))],
+        );
+        // THEN: limit 0 stops at CAST; limit 10 reports the same depth after full traversal.
+        assert_eq!(ExpressionDepthChecker::check_expr(&expr, 0), 1);
+        assert_eq!(ExpressionDepthChecker::check_expr(&expr, 10), 1);
     }
 
     #[test]

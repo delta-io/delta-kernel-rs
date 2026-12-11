@@ -2042,3 +2042,55 @@ fn checkpoint_pushdown_non_stat_arm_folds_to_null_literal() {
          Column(stats_parsed.maxValues.stat) > 100), null)"
     );
 }
+
+#[test]
+fn collation_bounds_resolve_only_to_string_bounds_that_the_stats_schema_holds() {
+    const COLLATION: &str = "test.ASCII_CI.1";
+    // GIVEN: a stats schema with the bounds of `name` and `nested.name` under one collation.
+    let stats = schema_ref! {
+        nullable COLLATION_STATS: {
+            nullable COLLATION: {
+                nullable MIN_VALUES: {
+                    nullable "name": STRING,
+                    nullable "nested": { nullable "name": STRING },
+                },
+                nullable MAX_VALUES: {
+                    nullable "name": STRING,
+                    nullable "nested": { nullable "name": STRING },
+                },
+            },
+        },
+    };
+    let (partition_columns, stats_columns) = (HashSet::new(), HashSet::new());
+    let creator = DataSkippingPredicateCreator::new(&partition_columns, &stats_columns)
+        .with_collation_bounds(Some(stats.as_ref()));
+    let bounds = |column: &ColumnName, collation: &str| {
+        (
+            creator.get_min_stat_with_collation(column, collation),
+            creator.get_max_stat_with_collation(column, collation),
+        )
+    };
+    let bound = |stat: &str, column: &ColumnName| {
+        let path = ColumnName::new(["stats_parsed", COLLATION_STATS, COLLATION, stat]);
+        Some(Expr::from(path.join(column)))
+    };
+
+    // WHEN/THEN: those bounds resolve to their path in the parsed stats.
+    for column in [column_name!("name"), column_name!("nested.name")] {
+        let expected = (bound(MIN_VALUES, &column), bound(MAX_VALUES, &column));
+        assert_eq!(bounds(&column, COLLATION), expected);
+    }
+    // THEN: another version, an unknown column, and a struct of bounds resolve to nothing.
+    for (column, collation) in [
+        (column_name!("name"), "test.ASCII_CI.2"),
+        (column_name!("other"), COLLATION),
+        (column_name!("nested"), COLLATION),
+    ] {
+        assert_eq!(bounds(&column, collation), (None, None), "{column}");
+    }
+    // THEN: without a stats schema, no bound resolves.
+    let without_stats_schema =
+        DataSkippingPredicateCreator::new(&partition_columns, &stats_columns);
+    let min = without_stats_schema.get_min_stat_with_collation(&column_name!("name"), COLLATION);
+    assert_eq!(min, None);
+}

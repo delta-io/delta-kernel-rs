@@ -165,7 +165,12 @@ fn assert_metadata_eq(
         writer.finish()?;
         let mut rows: Vec<Value> = serde_json::from_slice(&writer.into_inner())?;
         // Map entry order is immaterial; retain nulls, values, and duplicate rows.
-        rows.iter_mut().for_each(Value::sort_all_objects);
+        for row in &mut rows {
+            if let Some(stats) = row[STATS].as_str() {
+                row[STATS] = serde_json::from_str(stats)?;
+            }
+            row.sort_all_objects();
+        }
         rows.sort_by_cached_key(Value::to_string);
         Ok(rows)
     }
@@ -975,15 +980,11 @@ fn assert_metadata_output_options(
         || declarative_metadata(&scan, &engine),
         |event| {
             assert_eq!(event.outcome, ScanPlanOutcome::Plan);
-            assert_eq!(
-                event.table_id,
-                scan.snapshot.table_configuration().metadata().id()
-            );
-            assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+            event.ctx.assert_table_identity(&scan.snapshot);
             let report = &event.metadata_planning;
             assert_eq!(report.stats, scan.stats);
             assert_eq!(report.partition_values, scan.partition_values_options);
-            assert_eq!(event.correlation_id.as_deref(), Some("scan-plan-test"));
+            assert_eq!(event.ctx.correlation_id.as_deref(), Some("scan-plan-test"));
             let replay_base =
                 checkpoint_version.map_or(ReplayBase::Empty, |_| ReplayBase::Checkpoint);
             assert_eq!(report.replay_base, Some(replay_base));
@@ -1115,6 +1116,37 @@ fn declarative_metadata_data_skipping(
         &without_columns(&expected, &[STATS])?,
         &format!("table {table}"),
     )?;
+    Ok(())
+}
+
+#[rstest]
+fn declarative_metadata_skips_the_same_files_with_collation_stats_requested(
+    #[values(
+        StatsOptions::none(),
+        StatsOptions::json_only(),
+        StatsOptions::all_struct(),
+        StatsOptions::all()
+    )]
+    stats: StatsOptions,
+) -> Result<()> {
+    // GIVEN: a declarative metadata scan with a predicate that skips files by ordinary stats.
+    let (engine, snapshot, _tempdir) = load_test_table("v1-multi-part-struct-stats-only")?;
+    let kept_files = |stats: StatsOptions| -> Result<usize> {
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_predicate(Arc::new(Pred::from_expr(expr!(col("id") == 2i64))))
+            .with_stats(stats)
+            .build()?;
+        let metadata = declarative_metadata(&scan, engine.as_ref())?;
+        Ok(metadata_row_count(&metadata))
+    };
+    // WHEN: the scan also requests collation bounds, which metadata plans do not use.
+    let requested = stats
+        .clone()
+        .with_collation_stats("test.ASCII_CI.1", [column_name!("value")]);
+    // THEN: the plan still executes and keeps the same files.
+    assert_eq!(kept_files(requested)?, kept_files(stats)?);
     Ok(())
 }
 
@@ -1541,11 +1573,7 @@ fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Resu
         || scan.declarative_metadata_scan_plan(&no_plan_engine),
         |event| {
             assert_eq!(event.outcome, ScanPlanOutcome::Error);
-            assert_eq!(
-                event.table_id,
-                scan.snapshot.table_configuration().metadata().id()
-            );
-            assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+            event.ctx.assert_table_identity(&scan.snapshot);
             let report = &event.metadata_planning;
             assert_eq!(report.stats, scan.stats);
             assert_eq!(report.partition_values, scan.partition_values_options);
@@ -1571,11 +1599,7 @@ fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Resu
             || scan.declarative_metadata_scan_plan(&no_plan_engine),
             |event| {
                 assert_eq!(event.outcome, ScanPlanOutcome::Empty);
-                assert_eq!(
-                    event.table_id,
-                    scan.snapshot.table_configuration().metadata().id()
-                );
-                assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+                event.ctx.assert_table_identity(&scan.snapshot);
                 assert!(event.metadata_planning.replay_base.is_none());
                 assert!(event.checkpoint.is_none());
             },

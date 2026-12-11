@@ -24,7 +24,7 @@ options fail the run.
 | GitHub Actions workflow | Shell commands fetch PR inputs and call GitHub; Python builds task messages, validates model output and prepares requests/reports. |
 | Omnigent | Start model sessions, supply tools and carry assignments/results between sessions. |
 | Orchestrator | Select Reviewer subagents, assign their work, request checking and write the orchestrator report. |
-| Reviewer subagent | A separate model session reviewing architecture, protocol, maintainer concerns, tests or docs. |
+| Reviewer subagent | A separate model session reviewing architecture, protocol, errors, maintainer concerns, tests or docs. |
 | Checker subagent | The separate `disprove-reviewer` model session that challenges supplied candidate findings. |
 
 ## Message glossary
@@ -97,19 +97,13 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              | Protocol instructions include its assigned rules.                 |
              +-------------------------------------------------------------------+
                                                | task message for each selected role
-        (4) AVAILABLE REVIEWER SUBAGENTS: DOCS + OTHER SELECTED RELEVANT ROLES
                                                |
-       +---------------+---------------+-------+-------+---------------+---------------+
-       |               |               |               |               |               |
-       v               v               v               v               v               v
-+-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
-| ARCHITECTURE| | DELTA       | | CLAUDE      | | CODEX       | | TEST        | | DOCS        |
-|             | | PROTOCOL    | | MAINTAINER  | | MAINTAINER  | | COVERAGE    | | (required)  |
-| Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    |
-| subagent    | | subagent    | | subagent    | | subagent    | | subagent    | | subagent    |
-+-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
-       |               |               |               |               |               |
-       +---------------+---------------+-------+-------+---------------+---------------+
+             +-------------------------------------------------------------------+
+             | (4) REVIEWER SUBAGENTS                                            |
+             | Architecture | Delta protocol | Error validity                    |
+             | Claude maintainer | Codex maintainer | Test coverage              |
+             | Docs (required)                                                   |
+             +-------------------------------------------------------------------+
                                                | candidate findings (optional Rule: rule_NN) or none
                                                v
 +-----------------------------------------------------+     +---------------------------------+
@@ -154,7 +148,13 @@ checker task before publishing any Blocker or Should Fix, and prohibit separate 
 reviewer or per finding. The checker runs in its own model session, separately from the Reviewer
 subagents. Separate sessions can use the same underlying model.
 
-The orchestrator must select Docs and the other relevant reviewers.
+The orchestrator must select Docs and the other relevant reviewers. Changes affecting error paths
+or public fallible APIs also select
+[`error-validity-reviewer`](../../../.agents/skills/delta-kernel-review/references/error-validity-reviewer.md).
+It traces errors through constructors, conversions, and affected callers, checks Kernel's checked-in
+Delta error catalog at the reviewed commit, and returns candidate findings and coverage gaps
+as text. Its findings go through the shared disprove gate.
+It uses the configured default Claude model, like the other specialist reviewers.
 Before returning an orchestrator report for publication, it must receive completed
 results from at least one maintainer and one other Reviewer subagent.
 A failed reviewer gets one retry after the other in-flight reviewers finish.
@@ -190,6 +190,7 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 | --- | --- | --- |
 | Architecture | `architecture-reviewer` | APIs, abstractions and module boundaries. |
 | Delta protocol | `delta-protocol-reviewer` | Changed behavior against the Delta specification. |
+| Error validity | `error-validity-reviewer` | Error types, conversions, diagnostics and caller compatibility. |
 | Claude maintainer | `maintainer-claude-reviewer` | Rust/Delta behavior and project conventions. |
 | Codex maintainer | `maintainer-codex-reviewer` | The maintainer checklist using the configured Codex model. |
 | Test coverage | `test-coverage-reviewer` | Missing cases and meaningful assertions. |
@@ -346,7 +347,7 @@ preserved. Review-range selection uses the complete original description before 
 A **Blocker** is a supported correctness, protocol or safety defect, a materially inaccurate PR
 explanation, or an undisclosed breaking change that needs correction before approval. **Should
 Fix** is a concrete advisory improvement. A **Nit** is a smaller useful correction. The selection
-rules, including limits on convention findings, are in [`REVIEW.md`](REVIEW.md#consolidation).
+rules, including limits on convention findings, are in [the orchestrator prompt](../../../.agents/skills/delta-kernel-review/references/orchestrator.md#consolidation).
 
 Automatic reviews, `/review` comments and workflow dispatch all use inline publication.
 [`finding_publication.py`](../finding_publication.py) creates a main AI review comment, posts or
@@ -472,8 +473,18 @@ defect; independent findings can cite the same rule.
 
 ## Shared instruction blocks
 
+Role prompts and shared blocks are maintained in
+[`.agents/skills/delta-kernel-review/references/`](../../../.agents/skills/delta-kernel-review/references/),
+with review rules in [`.agents/rules/`](../../../.agents/rules/). The CI `REVIEW.md`,
+`agents/<role>/REVIEW.md` and `shared/` paths are relative symlinks to those sources;
+editing through either path changes the same instructions used by the skill.
+`prepare_reviewer.py` dereferences the links when copying the bundle, then expands only the copy.
+The workflow excludes `.agents/skills/delta-kernel-review`, `.agents/rules` and
+`.github/omnigent` from its project-guidance snapshot so review policy is not injected again
+as repository guidance.
+
 Each `REVIEW.md` contains that role's instructions in reading order, including placeholders for
-shared instruction blocks. Text that several roles share is stored once under [`shared/`](shared),
+shared instruction blocks. Text that several roles share is reached through [`shared/`](shared),
 and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` stands for
 `shared/review_rules.md`.
 
@@ -518,14 +529,16 @@ in place of the checked-out directory. To inspect a role's expanded instructions
 
 ### Numbered rules
 
-Files named `shared/rule_NN.md` contain focused review criteria with applicability, an evidence
-standard, legitimate cases, paired incorrect/correct examples, and links to public authority.
+Files named [`.agents/rules/rule_NN.md`](../../../.agents/rules/) contain focused review criteria
+with applicability, an evidence standard, legitimate cases, paired incorrect/correct examples,
+and links to public authority.
+The `shared/rule_NN.md` paths link to these files.
 Each rule uses the same `rule_` ID with at least two digits in its filename, heading, include,
 and any finding citation. IDs stay stable when a rule's title or owner changes.
 
 The owning role's `REVIEW.md` includes `${applying_rules}` before its numbered rules, then each rule
 once with a whole-line placeholder such as `${rule_01}`. The
-[Protocol reviewer](agents/delta-protocol-reviewer/REVIEW.md#rules) shows its
+[Protocol reviewer](../../../.agents/skills/delta-kernel-review/references/delta-protocol-reviewer.md#rules) shows its
 assigned rules in reading order. Rules use the existing shared-block expansion and remain
 alongside general expert review and reporting policy. Omnigent receives the expanded Markdown as
 role instructions; it does not parse the rule sections into executable checks.
