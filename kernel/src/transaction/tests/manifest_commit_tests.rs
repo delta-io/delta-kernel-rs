@@ -200,10 +200,12 @@ fn new_leaf_node_writer_uses_effective_config_schema_not_snapshot() -> Result<()
 }
 
 #[rstest::rstest]
-#[case(UpdateTableOperation::Write)]
-#[case(UpdateTableOperation::AlterTable)]
+#[case(UpdateTableOperation::Write, false)]
+#[case(UpdateTableOperation::AlterTable, true)]
+#[case(UpdateTableOperation::AddColumns, true)]
 fn manifest_commit_after_schema_change_uses_evolved_schema(
     #[case] operation: UpdateTableOperation,
+    #[case] expect_manifest_rejection: bool,
 ) -> Result<()> {
     let (engine, table_root) = setup_table()?;
     let mut checkpoint = minimal_checkpoint_action("metadata/root-v1.parquet", 1)?;
@@ -215,9 +217,8 @@ fn manifest_commit_after_schema_change_uses_evolved_schema(
     write_manifest_commit(&engine, &table_root, 1, checkpoint)?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let initial_schema = snapshot.table_configuration().physical_schema();
-    let is_alter = operation == UpdateTableOperation::AlterTable;
     let mut txn = snapshot
-        .update_table(operation, "test-engine", !is_alter)
+        .update_table(operation.clone(), "test-engine", !expect_manifest_rejection)
         .add_column(StructField::nullable("fresh_column", DataType::INTEGER))
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
     let expected = txn.effective_table_config.physical_schema();
@@ -226,11 +227,11 @@ fn manifest_commit_after_schema_change_uses_evolved_schema(
         .with_manifest_commit(&engine)?
         .new_leaf_node_writer(&engine);
     assert_eq!(writer.physical_schema(), &expected);
-    if is_alter {
+    if expect_manifest_rejection {
         let error = txn.commit(&engine).unwrap_err();
         assert!(
             matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
-            if message == "ALTER TABLE cannot include manifest writes")
+            if message == &format!("{operation} cannot include manifest writes"))
         );
     }
     Ok(())

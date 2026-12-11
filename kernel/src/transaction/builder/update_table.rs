@@ -38,9 +38,9 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 ///
 /// # Schema changes
 ///
-/// Use **ALTER TABLE** for a standalone metadata change without changing table data, such as
-/// adding a nullable column or setting table properties without writing data files. Select
-/// [`UpdateTableOperation::AlterTable`].
+/// Choose [`UpdateTableOperation::AddColumns`] to add one or more nullable columns and record
+/// `ADD COLUMNS` in history. Choose [`UpdateTableOperation::AlterTable`] for a general metadata
+/// change, such as setting a table property. Both require `data_change = false`.
 ///
 /// Use **schema evolution during a write** to change the schema while writing or rewriting data
 /// files in the same transaction. Select the data operation, such as
@@ -56,7 +56,7 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// least one schema or property change, while blind append requires `true`.
 /// [`build`](UpdateTableTransactionBuilder::build) rejects incompatible intent; commit validates
 /// the staged file actions and rejects any staged data-file batches or manifest writes for
-/// `ALTER TABLE`.
+/// either standalone operation.
 ///
 /// cbindgen:ignore
 pub type UpdateTableTransactionBuilder<MODE = Imperative> = TransactionBuilder<UpdateTable, MODE>;
@@ -287,9 +287,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Validates the accumulated intent and builds a transaction.
     ///
     /// The caller-supplied `data_change` is preserved, including when no files are staged.
-    /// `ALTER TABLE` requires `false` and rejects staged data-file batches or manifest writes at
-    /// commit; blind append requires `true`. Commit validates file actions staged after building
-    /// without inferring or overriding the configured value.
+    /// `ALTER TABLE` and `ADD COLUMNS` require `false` and reject staged data-file batches and
+    /// manifest writes at commit. Blind append requires `true`. Commit validates file actions
+    /// staged after building without inferring or overriding the configured value.
     ///
     /// # Parameters
     ///
@@ -328,21 +328,45 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
         operation
             .validate()
             .map_err(KernelError::invalid_transaction_state)?;
-        if operation == &UpdateTableOperation::AlterTable {
+        if operation == &UpdateTableOperation::AddColumns {
+            let edits = self
+                .local_state
+                .schema_changes
+                .as_deref()
+                .unwrap_or_default();
+            require!(
+                !edits.is_empty()
+                    && edits
+                        .iter()
+                        .all(|edit| matches!(edit, SchemaOperation::AddColumn { .. })),
+                KernelError::invalid_transaction_state(
+                    "ADD COLUMNS requires one or more column additions and no other schema edits"
+                )
+            );
+            require!(
+                !self.local_state.has_property_changes()
+                    && self.common_state.domain_metadata_additions.is_empty()
+                    && self.local_state.domain_metadata_removals.is_empty(),
+                KernelError::invalid_transaction_state(
+                    "ADD COLUMNS cannot change table properties or domain metadata"
+                )
+            );
+        }
+        if operation.is_schema_only() {
             if !self.local_state.has_metadata_changes() {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires at least one table change",
                 ));
             }
             if self.local_state.is_blind_append {
-                return Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE cannot be marked as a blind append",
-                ));
+                return Err(KernelError::invalid_transaction_state(format!(
+                    "{operation} cannot be marked as a blind append"
+                )));
             }
             if self.common_state.data_change {
-                return Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE requires data_change to be false",
-                ));
+                return Err(KernelError::invalid_transaction_state(format!(
+                    "{operation} requires data_change to be false"
+                )));
             }
         }
         if self.local_state.is_blind_append && !self.common_state.data_change {
@@ -673,9 +697,11 @@ mod tests {
     };
     use crate::transaction::create_table::create_table;
     use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
-    use crate::transaction::{SchemaOperation, UpdateTableOperation};
+    use crate::transaction::{
+        SchemaOperation, Transaction, UpdateTableOperation, UpdateTableTransactionBuilder,
+    };
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
-    use crate::{Engine, Error, KernelError, Result, SnapshotRef};
+    use crate::{Engine, Error, KernelError, KernelResult, Result, SnapshotRef};
 
     #[rstest]
     #[case::write(UpdateTableOperation::Write)]
@@ -868,6 +894,57 @@ mod tests {
                 .effective_table_config
                 .logical_schema()
                 .contains("new_column")
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty(false, |b| b)]
+    #[case::only_set_nullable(false, |b: UpdateTableTransactionBuilder| b.set_nullable(column_name!("id")))]
+    #[case::only_properties(false, |b: UpdateTableTransactionBuilder| b.with_table_properties_added([("owner", "test")]))]
+    #[case::mixed_edits(true, |b: UpdateTableTransactionBuilder| b.set_nullable(column_name!("id")))]
+    #[case::adds_property(true, |b: UpdateTableTransactionBuilder| b.with_table_properties_added([("owner", "test")]))]
+    #[case::removes_property(true, |b: UpdateTableTransactionBuilder| b.with_table_properties_removed(["owner"]))]
+    #[case::adds_domain(true, |b: UpdateTableTransactionBuilder| b.with_domain_metadata("app", "{}"))]
+    #[case::removes_domain(true, |b: UpdateTableTransactionBuilder| b.with_domain_metadata_removed("app"))]
+    #[case::blind_append(true, |b: UpdateTableTransactionBuilder| b.with_blind_append())]
+    fn add_columns_rejects_incompatible_intent(
+        #[case] include_add: bool,
+        #[case] configure: fn(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuilder,
+    ) -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let builder = snapshot.update_table(UpdateTableOperation::AddColumns, "test-engine", false);
+        let builder = if include_add {
+            builder.add_column(StructField::nullable("note", DataType::STRING))
+        } else {
+            builder
+        };
+        let error = configure(builder)
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Kernel(KernelError::InvalidTransactionState(ref message)) if message.contains("ADD COLUMNS")),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::add_domain(|txn: Transaction| Ok(txn.with_domain_metadata("app".into(), "{}".into())))]
+    #[case::remove_domain(|txn: Transaction| Ok(txn.with_domain_metadata_removed("app".into())))]
+    #[case::row_ids(|txn: Transaction| txn.with_row_tracking_high_water_mark(10))]
+    fn add_columns_rejects_domain_changes_staged_after_build(
+        #[case] stage: fn(Transaction) -> KernelResult<Transaction>,
+    ) -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let txn = snapshot
+            .update_table(UpdateTableOperation::AddColumns, "test-engine", false)
+            .add_column(StructField::nullable("note", DataType::STRING))
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let error = stage(txn)?.commit(engine.as_ref()).unwrap_err();
+        assert!(
+            matches!(error, Error::Kernel(KernelError::InvalidTransactionState(ref message)) if message == "ADD COLUMNS cannot change domain metadata"),
+            "{error}"
         );
         Ok(())
     }
@@ -1684,10 +1761,12 @@ mod tests {
     fn alter_table_commit_rejects_staged_file_batches(
         #[case] action: StagedFileAction,
         #[case] selection_vector: &[bool],
+        #[values(UpdateTableOperation::AlterTable, UpdateTableOperation::AddColumns)]
+        operation: UpdateTableOperation,
     ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let mut transaction = snapshot
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .update_table(operation.clone(), "test-engine", false)
             .add_column(StructField::nullable("new_column", DataType::STRING))
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
 
@@ -1721,7 +1800,7 @@ mod tests {
         let error = transaction.commit(engine.as_ref()).unwrap_err();
         assert!(
             matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
-            if message == "ALTER TABLE cannot include data-file actions")
+            if message == &format!("{operation} cannot include data-file actions"))
         );
         Ok(())
     }
@@ -1730,6 +1809,8 @@ mod tests {
     fn alter_table_build_requires_data_change_false(
         helper: impl TransactionTestHelper,
         #[values(false, true)] data_change: bool,
+        #[values(UpdateTableOperation::AlterTable, UpdateTableOperation::AddColumns)]
+        operation: UpdateTableOperation,
     ) -> Result<()> {
         // GIVEN: A schema-changing ALTER TABLE transaction.
         let state = helper.new_state(None);
@@ -1738,7 +1819,7 @@ mod tests {
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
         let version = snapshot.version();
         let builder = snapshot
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", data_change)
+            .update_table(operation.clone(), "test-engine", data_change)
             .add_column(StructField::nullable("new_column", DataType::STRING));
         // WHEN: Build validates whether the ALTER changes table data.
         let result = helper.build_txn(builder, &engine, Box::new(FileSystemCommitter::new()));
@@ -1747,7 +1828,7 @@ mod tests {
             let error = result.unwrap_err();
             assert!(
                 matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
-                if message == "ALTER TABLE requires data_change to be false")
+                if message == &format!("{operation} requires data_change to be false"))
             );
         } else {
             let transaction = result?;

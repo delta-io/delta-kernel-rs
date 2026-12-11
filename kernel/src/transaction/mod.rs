@@ -35,7 +35,8 @@ use crate::utils::{PhantomType, require};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::version_as_i64;
 use crate::{
-    DataType, Engine, EngineData, FileMeta, KernelResult, KernelResultIterator, Result, Version,
+    DataType, Engine, EngineData, Error, FileMeta, KernelResult, KernelResultIterator, Result,
+    Version,
 };
 
 #[cfg(feature = "internal-api")]
@@ -235,7 +236,7 @@ pub struct CreateTable;
 /// Both states support file additions. Schema-changing transactions use [`UpdateTable`] rather
 /// than a separate schema-only state, allowing schema and file changes in the same transaction.
 /// The builder validates schema intent, and commit validates the staged actions. `ALTER TABLE`
-/// commits reject staged data-file batches and manifest writes.
+/// and `ADD COLUMNS` reject staged data-file batches and manifest writes.
 ///
 /// Configure schema and data-change intent on the builder. Built transactions do not expose
 /// setters for either, including when the `internal-api` feature is enabled.
@@ -699,6 +700,7 @@ struct NonfileCommitActions {
 
 /// Commit state used to compute success metrics and build the post-commit CRC and snapshot.
 struct PostCommitInputs {
+    commit_version: Version,
     commit_info: CommitInfo,
     dm_changes: Vec<DomainMetadata>,
     num_dv_updates: u64,
@@ -1095,34 +1097,43 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             .map_err(KernelError::invalid_transaction_state)?;
         match (self.is_create_table(), &self.operation) {
             (true, CommitOperation::CreateTable) => Ok(()),
-            (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if !self.should_emit_metadata =>
-            {
-                Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE requires at least one table change",
-                ))
-            }
-            (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if self.data_change =>
-            {
-                Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE requires data_change to be false",
-                ))
-            }
-            (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if self.has_data_file_actions() =>
-            {
-                Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE cannot include data-file actions",
-                ))
-            }
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if self.manifest_write.is_some() =>
-            {
-                Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE cannot include manifest writes",
-                ))
+            (false, CommitOperation::UpdateTable(operation)) if operation.is_schema_only() => {
+                if operation == &UpdateTableOperation::AddColumns {
+                    require!(
+                        self.user_domain_metadata_additions.is_empty()
+                            && self.user_domain_removals.is_empty()
+                            && self.provided_row_tracking_high_water_mark.is_none(),
+                        KernelError::invalid_transaction_state(
+                            "ADD COLUMNS cannot change domain metadata"
+                        )
+                    );
+                }
+                require!(
+                    self.should_emit_metadata,
+                    KernelError::invalid_transaction_state(format!(
+                        "{operation} requires at least one table change"
+                    ))
+                );
+                require!(
+                    !self.data_change,
+                    KernelError::invalid_transaction_state(format!(
+                        "{operation} requires data_change to be false"
+                    ))
+                );
+                require!(
+                    !self.has_data_file_actions(),
+                    KernelError::invalid_transaction_state(format!(
+                        "{operation} cannot include data-file actions"
+                    ))
+                );
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                require!(
+                    self.manifest_write.is_none(),
+                    KernelError::invalid_transaction_state(format!(
+                        "{operation} cannot include manifest writes"
+                    ))
+                );
+                Ok(())
             }
             (false, CommitOperation::UpdateTable(_)) => Ok(()),
             (true, _) => Err(KernelError::invalid_transaction_state(
@@ -1321,30 +1332,49 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         match commit_response {
             Ok(CommitResponse::Committed { file_meta }) => {
                 let PostCommitInputs {
+                    commit_version,
                     commit_info,
                     dm_changes,
                     num_dv_updates,
                     #[cfg(feature = "adaptive-metadata-in-dev")]
                     checkpoint_action,
                 } = post_commit_inputs;
-                // TODO(#2717): the commit already succeeded atomically; the post-commit `?`
-                //              below must not fail the txn (and must not mislabel the metric).
-                let file_stats = compute_file_stats(&self)?;
-                self.record_commit_success_metrics(
-                    file_stats.as_ref(),
-                    num_dv_updates,
-                    prepare_duration,
-                    committer_duration,
-                );
-                let crc_delta = file_stats
-                    .map(|file_stats| self.build_crc_delta(file_stats, commit_info, dm_changes))
-                    .transpose()?;
-                Ok(CommitResult::Committed(self.into_committed(
-                    file_meta,
-                    crc_delta,
-                    #[cfg(feature = "adaptive-metadata-in-dev")]
-                    checkpoint_action,
-                )?))
+                let added_columns = self.operation == UpdateTableOperation::AddColumns.into();
+                let post_commit_stats = self.compute_post_commit_stats();
+                let file_stats = compute_file_stats(&self);
+                if file_stats.is_ok() || added_columns {
+                    self.record_commit_success_metrics(
+                        file_stats.as_ref().ok().and_then(Option::as_ref),
+                        num_dv_updates,
+                        prepare_duration,
+                        committer_duration,
+                    );
+                }
+                let post_commit = file_stats.map_err(Error::from).and_then(|stats| {
+                    let crc_delta = stats
+                        .map(|stats| self.build_crc_delta(stats, commit_info, dm_changes))
+                        .transpose()?;
+                    self.into_post_commit_snapshot(
+                        file_meta,
+                        crc_delta,
+                        #[cfg(feature = "adaptive-metadata-in-dev")]
+                        checkpoint_action,
+                    )
+                });
+                let (version, post_commit_snapshot) = match post_commit {
+                    Ok((_, snapshot)) if added_columns => (commit_version, snapshot),
+                    Ok(receipt) => receipt,
+                    Err(error) if added_columns => {
+                        tracing::warn!(%error, commit_version, "ADD COLUMNS committed without a post-commit snapshot");
+                        (commit_version, None)
+                    }
+                    Err(error) => return Err(error),
+                };
+                Ok(CommitResult::Committed(CommittedTransaction {
+                    commit_version: version,
+                    post_commit_stats,
+                    post_commit_snapshot,
+                }))
             }
             Ok(CommitResponse::Conflict { version }) => {
                 tracing::Span::current()
@@ -1387,15 +1417,14 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         );
     }
 
-    fn into_committed(
+    fn into_post_commit_snapshot(
         self,
         file_meta: FileMeta,
         crc_delta: Option<CrcDelta>,
         #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
-    ) -> Result<CommittedTransaction> {
+    ) -> Result<(Version, Option<SnapshotRef>)> {
         let parsed_commit = ParsedLogPath::parse_commit(file_meta)?;
         let commit_version = parsed_commit.version;
-        let post_commit_stats = self.compute_post_commit_stats();
         let post_commit_snapshot = match crc_delta {
             Some(crc_delta) => {
                 let snapshot = match &self.read_snapshot_opt {
@@ -1432,11 +1461,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             None => None,
         };
 
-        Ok(CommittedTransaction {
-            commit_version,
-            post_commit_stats,
-            post_commit_snapshot,
-        })
+        Ok((commit_version, post_commit_snapshot))
     }
 
     fn compute_post_commit_stats(&self) -> PostCommitStats {
@@ -1620,6 +1645,8 @@ impl CommittedTransaction {
     }
 
     /// The [`SnapshotRef`] of the table after this transaction was committed.
+    /// For a confirmed [`UpdateTableOperation::AddColumns`], a failure to build this snapshot
+    /// leaves it absent. [`Self::commit_version`] still identifies the accepted version.
     pub fn post_commit_snapshot(&self) -> Option<&SnapshotRef> {
         self.post_commit_snapshot.as_ref()
     }
@@ -3756,6 +3783,7 @@ mod tests {
             create_existing_table_txn_in_mode(&helper, true, |builder| builder)?;
         let nonfile = txn.prepare_nonfile_actions(engine.as_ref())?;
         let post_commit_inputs = PostCommitInputs {
+            commit_version: nonfile.commit_version,
             commit_info: nonfile.kernel_commit_info,
             dm_changes: vec![],
             num_dv_updates: 0,
@@ -3786,12 +3814,13 @@ mod tests {
     #[case::commit("00000000000000000042.json", Some(42))]
     #[case::invalid_path("invalid.json", None)]
     #[case::checkpoint("00000000000000000042.checkpoint.parquet", None)]
-    fn commits_without_file_stats_use_committer_metadata(
+    fn writes_without_file_stats_use_committer_metadata(
         #[case] filename: &str,
         #[case] expected_version: Option<Version>,
     ) -> Result<()> {
         // GIVEN: A committer returns metadata without file statistics for a post-commit snapshot.
-        let (_engine, txn, _tempdir) = create_existing_table_txn()?;
+        let (engine, txn, _tempdir) = create_existing_table_txn()?;
+        let actions = txn.prepare_nonfile_actions(engine.as_ref())?;
         let file_meta = FileMeta {
             location: txn
                 .effective_table_config
@@ -3803,21 +3832,94 @@ mod tests {
         };
 
         // WHEN: Commit metadata is translated without constructing a snapshot.
-        let result = txn.into_committed(
-            file_meta,
-            None,
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            None,
+        let result = txn.translate_commit_result(
+            Ok(CommitResponse::Committed { file_meta }),
+            PostCommitInputs {
+                commit_version: actions.commit_version,
+                commit_info: actions.kernel_commit_info,
+                dm_changes: Vec::new(),
+                num_dv_updates: 0,
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                checkpoint_action: None,
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+            |_| Ok(None),
         );
 
         // THEN: Valid commit paths determine the version; invalid or non-commit paths fail.
         if let Some(expected_version) = expected_version {
-            let committed = result?;
-            assert_eq!(committed.commit_version(), expected_version);
-            assert!(committed.post_commit_snapshot().is_none());
+            let receipt = result?.unwrap_committed();
+            assert_eq!(receipt.commit_version(), expected_version);
+            assert!(receipt.post_commit_snapshot().is_none());
         } else {
-            assert!(result.is_err());
+            assert_result_error_with_message(result, filename);
         }
+        Ok(())
+    }
+
+    #[apply(test_all_txn_modes)]
+    #[case::statistics_failure(true, false)]
+    #[case::snapshot_failure(false, true)]
+    fn confirmed_add_columns_keeps_version_when_post_commit_fails(
+        helper: impl TransactionTestHelper,
+        #[case] fail_stats: bool,
+        #[case] wrong_file_version: bool,
+    ) -> Result<()> {
+        // GIVEN: The committer has accepted the next version for a column addition.
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let version = snapshot.version() + 1;
+        let txn = helper.build_txn(
+            snapshot
+                .clone()
+                .update_table(UpdateTableOperation::AddColumns, "engine", false)
+                .add_column(StructField::nullable("note", DataType::STRING)),
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
+        let nonfile = txn.prepare_nonfile_actions(engine.as_ref())?;
+        let inputs = PostCommitInputs {
+            commit_version: nonfile.commit_version,
+            commit_info: nonfile.kernel_commit_info,
+            dm_changes: Vec::new(),
+            num_dv_updates: 0,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action: None,
+        };
+        let file_version = if wrong_file_version {
+            version + 1
+        } else {
+            version
+        };
+        let file_meta = FileMeta {
+            location: snapshot
+                .table_root()
+                .join(&format!("_delta_log/{file_version:020}.json"))
+                .map_err(KernelError::from)?,
+            last_modified: 0,
+            size: 0,
+        };
+
+        // WHEN: Statistics fail, or the returned path cannot extend the original snapshot.
+        let receipt = txn
+            .translate_commit_result(
+                Ok(CommitResponse::Committed { file_meta }),
+                inputs,
+                Duration::ZERO,
+                Duration::ZERO,
+                |_| {
+                    if fail_stats {
+                        Err(KernelError::generic("injected statistics failure"))
+                    } else {
+                        Ok(Some(FileStatsDelta::default()))
+                    }
+                },
+            )?
+            .unwrap_committed();
+
+        // THEN: The caller can reopen the accepted version without resubmitting the edit.
+        assert_eq!(receipt.commit_version(), version);
+        assert!(receipt.post_commit_snapshot().is_none());
         Ok(())
     }
 

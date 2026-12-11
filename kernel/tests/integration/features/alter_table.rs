@@ -10,6 +10,7 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, Scalar, column_name};
+use delta_kernel::scan::Scan;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
     StructType, schema, schema_ref, try_schema,
@@ -476,31 +477,45 @@ async fn add_column_validates_cdf_physical_column_names(
     Ok(())
 }
 
+#[rstest]
+#[case(UpdateTableOperation::AlterTable, "ALTER TABLE")]
+#[case(UpdateTableOperation::AddColumns, "ADD COLUMNS")]
 #[tokio::test]
-async fn alter_table_commit_info_includes_operation_maps() -> delta_kernel::Result<()> {
+async fn alter_table_commit_info_includes_operation_maps(
+    #[case] operation: UpdateTableOperation,
+    #[case] history_name: &str,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
-    let table_url = snapshot.table_root().clone();
-
-    snapshot
-        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-        .add_column(StructField::nullable("added", DataType::STRING))
-        .with_operation_parameters([("columns", Some(r#"["added"]"#))])
-        .with_operation_metrics([("numAddedColumns", Some("1"))])
+    let expected_version = snapshot.version() + 1;
+    let columns = r#"["note","source"]"#;
+    let post = snapshot
+        .update_table(operation, "test-engine", false)
+        .add_column(StructField::nullable("note", DataType::STRING))
+        .add_column(StructField::nullable("source", DataType::STRING))
+        .with_operation_parameters([("columns", Some(columns))])
+        .with_operation_metrics([("numAddedColumns", Some("2"))])
         .build(engine.as_ref(), committer())?
         .commit(engine.as_ref())?
-        .unwrap_committed();
+        .unwrap_post_commit_snapshot();
 
-    let commit_infos = read_actions_from_commit(&table_url, 1, "commitInfo")?;
+    assert_eq!(post.version(), expected_version);
+    assert!(
+        post.schema()
+            .field_names()
+            .eq(["id", "name", "note", "source"])
+    );
+    let commit_infos = read_actions_from_commit(post.table_root(), post.version(), "commitInfo")?;
     assert_eq!(commit_infos.len(), 1);
+    assert_eq!(commit_infos[0]["operation"], history_name);
     assert_eq!(
         commit_infos[0]["operationParameters"],
-        json!({"columns": "[\"added\"]"})
+        json!({"columns": columns})
     );
     assert_eq!(
         commit_infos[0]["operationMetrics"],
-        json!({"numAddedColumns": "1"})
+        json!({"numAddedColumns": "2"})
     );
     Ok(())
 }
@@ -535,13 +550,24 @@ async fn add_columns_lifecycle(
     .unwrap();
     let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
 
+    let active_paths = |scan: &Scan| -> delta_kernel::Result<HashSet<String>> {
+        let mut paths = HashSet::new();
+        for metadata in scan.scan_metadata(engine.as_ref())? {
+            paths = metadata?.visit_scan_files(paths, |paths, file| {
+                paths.insert(file.path);
+            })?;
+        }
+        Ok(paths)
+    };
+    let old_paths = active_paths(&snapshot.clone().scan_builder().build()?)?;
+    assert!(!old_paths.is_empty());
     let new_col_names: Vec<String> = (0..num_columns).map(|i| format!("col_{i}")).collect();
 
     // One alter+checkpoint cycle per column.
     let mut current = snapshot;
     for name in &new_col_names {
         let committed = current
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .update_table(UpdateTableOperation::AddColumns, "test-engine", false)
             .add_column(StructField::nullable(name, DataType::STRING))
             .build(engine.as_ref(), committer())?
             .commit(engine.as_ref())?
@@ -601,14 +627,17 @@ async fn add_columns_lifecycle(
     let evolved_arrow_schema: delta_kernel::arrow::datatypes::SchemaRef =
         Arc::new(reloaded.schema().as_ref().try_into_arrow().unwrap());
     let scan = reloaded.scan_builder().build()?;
+    assert_eq!(active_paths(&scan)?, old_paths);
     let batches = test_utils::read_scan(&scan, engine.clone())?;
     assert!(!batches.is_empty());
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 2);
-    assert_eq!(batches[0].num_columns(), 2 + num_columns);
-    for name in &new_col_names {
-        let col = batches[0].column_by_name(name).expect("new column");
-        assert_eq!(col.null_count(), col.len());
+    for batch in &batches {
+        assert_eq!(batch.num_columns(), 2 + num_columns);
+        for name in &new_col_names {
+            let col = batch.column_by_name(name).expect("new column");
+            assert_eq!(col.null_count(), col.len());
+        }
     }
 
     // Write two more rows with all columns populated.
@@ -903,7 +932,7 @@ async fn add_column_at_round_trip(
         create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &properties)?;
 
     snapshot
-        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .update_table(UpdateTableOperation::AddColumns, "test-engine", false)
         .add_column_at(
             column_name!("parent"),
             StructField::nullable("added", DataType::STRING),
