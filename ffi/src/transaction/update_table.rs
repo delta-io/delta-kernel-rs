@@ -746,6 +746,44 @@ pub unsafe extern "C" fn update_table_txn_stats_schema_with_collations(
     unsafe { result.into_extern_result(&engine) }
 }
 
+/// Returns the typed file-statistics schema with collation and expression statistics.
+///
+/// `expression_result_types` declares registered result types keyed by registration ID. See
+/// [`Transaction::stats_schema_with_extensions`] for validation and serialization semantics.
+/// All inputs remain owned by the caller on success and error. Release the independently owned
+/// returned schema with [`crate::free_schema`].
+///
+/// # Safety
+///
+/// `engine` must be a valid borrowed handle. Non-null `txn` and `expression_result_types` must
+/// point to initialized values, borrowed for this call; null returns an error.
+/// `expression_result_types.visitor` must be a valid, non-null function pointer. The visitor must
+/// not retain its Kernel-owned state or unwind across the C ABI. `collations` and its string
+/// payloads must follow the [`crate::FfiSlice`] contract and remain valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn update_table_txn_stats_schema_with_extensions(
+    txn: *const Handle<ExclusiveUpdateTableTransaction>,
+    collations: FfiStringArray,
+    expression_result_types: *const EngineSchema,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<Handle<crate::SharedSchema>> {
+    let engine = unsafe { engine.as_ref() };
+    let result = crate::panic::catch_panic(|| -> KernelResult<_> {
+        let txn = unsafe { txn.as_ref() }
+            .ok_or_else(|| delta_kernel::KernelError::generic("transaction must not be null"))?;
+        let expression_result_types =
+            unsafe { expression_result_types.as_ref() }.ok_or_else(|| {
+                delta_kernel::KernelError::generic("expression result types must not be null")
+            })?;
+        let collations = unsafe { collations.try_to_strings() }?;
+        let expression_result_types = decode_engine_schema(expression_result_types)?;
+        let schema = unsafe { txn.as_ref() }
+            .stats_schema_with_extensions(&collations, &expression_result_types)?;
+        Ok(schema.into())
+    });
+    unsafe { result.into_extern_result(&engine) }
+}
+
 /// Add file metadata to the transaction for files that have been written. The metadata contains
 /// information about files written during the transaction that will be added to the Delta log
 /// during commit.

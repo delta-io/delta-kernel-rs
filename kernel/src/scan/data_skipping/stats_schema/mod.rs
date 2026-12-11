@@ -7,13 +7,17 @@ use std::borrow::Cow;
 use column_filter::StatsColumnFilter;
 pub(crate) use column_filter::StatsConfig;
 
-use crate::KernelResult;
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS, TIGHT_BOUNDS};
 use crate::schema::{
     ArrayType, ColumnName, DataType, MapType, PrimitiveType, Schema, StructField, StructType,
     file_sub_field_has_min_max,
 };
+use crate::table_properties::DataSkippingNumIndexedCols;
 use crate::transforms::{SchemaTransform, transform_output_type};
+use crate::utils::require;
+use crate::{KernelError, KernelResult};
+
+pub(crate) const EXPRESSION_STATS: &str = "expressionStats";
 
 /// Generates the expected schema for file statistics.
 ///
@@ -193,6 +197,55 @@ pub(crate) fn expected_stats_schema(
     fields.push(StructField::nullable(TIGHT_BOUNDS, DataType::BOOLEAN));
 
     StructType::try_new(fields)
+}
+
+/// Builds the expression-statistics subtree from registered IDs and result types.
+/// Table column selection does not limit expression registrations.
+pub(crate) fn expression_stats_schema(
+    expression_result_types: &StructType,
+) -> KernelResult<Option<StructType>> {
+    for field in expression_result_types.fields() {
+        require!(
+            field.name().len() == 16
+                && field
+                    .name()
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            KernelError::stats_validation(format!(
+                "Invalid expression statistics registration ID '{}'",
+                field.name()
+            ))
+        );
+        require!(
+            matches!(
+                field.data_type(),
+                DataType::Primitive(_) | DataType::Variant(_)
+            ) && field.data_type() != &DataType::VOID,
+            KernelError::stats_validation(format!(
+                "Expression statistics result '{}' must have a primitive or variant type",
+                field.name()
+            ))
+        );
+    }
+    if expression_result_types.num_fields() == 0 {
+        return Ok(None);
+    }
+    let config = StatsConfig {
+        data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::AllColumns),
+        ..Default::default()
+    };
+    let expression_stats = expected_stats_schema(expression_result_types, &config, None, None)?;
+    let expression_stats = StructType::try_new(
+        expression_stats
+            .fields()
+            .filter(|field| matches!(field.name().as_str(), MIN_VALUES | MAX_VALUES | NULL_COUNT))
+            .cloned(),
+    )?;
+    Ok(Some(
+        StripFieldMetadataTransform
+            .transform_struct(&expression_stats)
+            .into_owned(),
+    ))
 }
 
 /// Returns the column names that should have statistics collected.
