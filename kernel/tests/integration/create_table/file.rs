@@ -167,7 +167,12 @@ fn test_create_table_file_partitioning_rejected() -> KernelResult<()> {
         .with_data_layout(DataLayout::partitioned(["col"]))
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
 
-    assert_result_error_with_message(result, "must have primitive types");
+    let delta_kernel::Error::Delta(error) = result.unwrap_err() else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(error.name(), "DELTA_INVALID_PARTITION_COLUMN_TYPE");
+    assert_eq!(error.parameters()[0].value(), "col");
+    assert_eq!(error.parameters()[1].value(), "file");
 
     Ok(())
 }

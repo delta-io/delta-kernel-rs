@@ -70,9 +70,9 @@ pub struct SealedExecutionMode;
 ///
 /// ```no_run
 /// use delta_kernel::transaction::{UpdateTable, Transaction, ExecutionMode};
-/// use delta_kernel::KernelResult;
+/// use delta_kernel::Result;
 ///
-/// fn configure<MODE: ExecutionMode>(txn: Transaction<UpdateTable, MODE>) -> KernelResult<()> {
+/// fn configure<MODE: ExecutionMode>(txn: Transaction<UpdateTable, MODE>) -> Result<()> {
 ///     let txn = txn.with_operation_metrics([("numFiles", Some("1"))]);
 ///     let _state = txn.write_state()?;
 ///     Ok(())

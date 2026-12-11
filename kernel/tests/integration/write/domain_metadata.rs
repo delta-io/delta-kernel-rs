@@ -143,11 +143,14 @@ async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+#[rstest]
 #[tokio::test]
-async fn test_set_domain_metadata_unsupported_writer_feature()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_set_domain_metadata_unsupported_writer_feature(
+    #[values(false, true)] mixed_intent: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
+    // GIVEN: a table without domainMetadata support.
     let schema = get_simple_int_schema();
 
     let table_name = "test_domain_metadata_unsupported";
@@ -165,24 +168,56 @@ async fn test_set_domain_metadata_unsupported_writer_feature()
     )
     .await?;
 
+    // WHEN: additions, optionally mixed with removal intent, are committed.
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
-    let res = begin_transaction(snapshot, &engine)?
-        .with_domain_metadata("app.config".to_string(), "test_config".to_string())
-        .commit(&engine);
+    let mut transaction = begin_transaction(snapshot, &engine)?
+        .with_domain_metadata("app.config".to_string(), "test_config".to_string());
+    if mixed_intent {
+        transaction = transaction
+            .with_domain_metadata("app.other".to_string(), "other_config".to_string())
+            .with_domain_metadata_removed("app.removed".to_string());
+    }
+    let res = transaction.commit(&engine);
 
-    assert_result_error_with_message(
-        res,
-        "Domain metadata operations require writer version 7 and the 'domainMetadata' writer feature",
+    // THEN: the Delta error names additions and removals and preserves the Unsupported cause.
+    let error = res.unwrap_err();
+    let delta_kernel::Error::Delta(error) = error else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+    assert_eq!(error.sql_state(), Some("0A000"));
+    assert_eq!(error.parameters()[0].name(), "domainNames");
+    assert_eq!(
+        error.parameters()[0].value(),
+        if mixed_intent {
+            "app.config, app.other, app.removed"
+        } else {
+            "app.config"
+        }
     );
+    assert!(matches!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<delta_kernel::KernelError>()
+            .unwrap()
+            .without_backtrace(),
+        delta_kernel::KernelError::Unsupported(_)
+    ));
 
     Ok(())
 }
 
+#[rstest]
+#[case::single(&["app.config"], "app.config")]
+#[case::multiple(&["app.config", "app.other"], "app.config, app.other")]
 #[tokio::test]
-async fn test_remove_domain_metadata_unsupported_writer_feature()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_remove_domain_metadata_unsupported_writer_feature(
+    #[case] domains: &[&str],
+    #[case] expected_domains: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
+    // GIVEN: a table without domainMetadata support or existing domains.
     let schema = get_simple_int_schema();
 
     let table_name = "test_remove_domain_metadata_unsupported";
@@ -200,6 +235,7 @@ async fn test_remove_domain_metadata_unsupported_writer_feature()
     )
     .await?;
 
+    // WHEN: the transaction builder receives removal-only intent for absent domains.
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
     let res = begin_transaction_with(
         snapshot,
@@ -207,13 +243,42 @@ async fn test_remove_domain_metadata_unsupported_writer_feature()
         UpdateTableOperation::Write,
         "test-engine",
         true,
-        |builder| builder.with_domain_metadata_removed("app.config"),
+        |mut builder| {
+            for domain in domains {
+                builder = builder.with_domain_metadata_removed(*domain);
+            }
+            builder
+        },
     );
 
-    assert_result_error_with_message(
-        res,
-        "Domain metadata operations require writer version 7 and the 'domainMetadata' writer feature",
+    // THEN: removal-only intent returns the Delta condition with all requested domains.
+    let error = res.unwrap_err();
+    let delta_kernel::Error::Delta(error) = error else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+    assert_eq!(error.sql_state(), Some("0A000"));
+    assert_eq!(error.parameters().len(), 1);
+    assert_eq!(error.parameters()[0].name(), "domainNames");
+    assert_eq!(error.parameters()[0].value(), expected_domains);
+    assert_eq!(
+        error.message(),
+        format!(
+            "Detected DomainMetadata action(s) for domains {expected_domains}, but \
+             DomainMetadataTableFeature is not enabled."
+        )
     );
+    let source = std::error::Error::source(&error)
+        .unwrap()
+        .downcast_ref::<delta_kernel::KernelError>()
+        .unwrap();
+    assert!(matches!(
+        source.without_backtrace(),
+        delta_kernel::KernelError::Unsupported(_)
+    ));
+    assert!(source.to_string().contains(
+        "Domain metadata operations require writer version 7 and the 'domainMetadata' writer feature",
+    ));
 
     Ok(())
 }

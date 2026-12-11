@@ -1,16 +1,17 @@
 use std::collections::HashSet;
 
 use delta_kernel_derive::internal_api;
+use itertools::Itertools;
 
 use super::{CreateTable, ExecutionMode, Transaction};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX};
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, parse_clustering_columns};
-use crate::error::KernelError;
+use crate::error::{DeltaError, KernelError};
 use crate::row_tracking::{
     ROW_TRACKING_DOMAIN_NAME, ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata,
 };
 use crate::table_features::TableFeature;
-use crate::{Engine, KernelResult};
+use crate::{Engine, KernelResult, Result};
 
 impl<MODE: ExecutionMode> Transaction<CreateTable, MODE> {
     /// Transforms the clustering configuration staged for table creation to add or update
@@ -81,7 +82,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// - User domains cannot use the delta.* prefix (system-reserved)
     /// - Domain removals are not allowed in create-table transactions
     /// - No duplicate domains within a single transaction (across user and system operations)
-    pub(super) fn validate_domain_metadata_operations(&self) -> KernelResult<()> {
+    pub(super) fn validate_domain_metadata_operations(&self) -> Result<()> {
         // Feature validation (applies to all transactions with domain operations)
         let has_domain_ops = !self.system_domain_metadata_additions.is_empty()
             || self.provided_row_tracking_high_water_mark.is_some()
@@ -97,9 +98,23 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             .effective_table_config
             .is_feature_supported(&TableFeature::DomainMetadata)
         {
-            return Err(KernelError::unsupported(
+            let source = KernelError::unsupported(
                 "Domain metadata operations require writer version 7 and the 'domainMetadata' writer feature",
-            ));
+            );
+            let domains = self
+                .system_domain_metadata_additions
+                .iter()
+                .chain(self.user_domain_metadata_additions.iter())
+                .map(|metadata| metadata.domain())
+                .chain(self.user_domain_removals.iter().map(String::as_str))
+                .chain(
+                    self.provided_row_tracking_high_water_mark
+                        .map(|_| ROW_TRACKING_DOMAIN_NAME),
+                )
+                .unique();
+            return Err(
+                DeltaError::domain_metadata_not_supported(domains, Some(Box::new(source))).into(),
+            );
         }
 
         let is_create = self.is_create_table();
@@ -121,7 +136,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             if !seen_domains.insert(domain) {
                 return Err(KernelError::generic(format!(
                     "Metadata for domain {domain} already specified in this transaction"
-                )));
+                ))
+                .into());
             }
         }
 
@@ -131,7 +147,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             if !seen_domains.insert(ROW_TRACKING_DOMAIN_NAME) {
                 return Err(KernelError::generic(format!(
                     "Metadata for domain {ROW_TRACKING_DOMAIN_NAME} already specified in this transaction"
-                )));
+                )).into());
             }
         }
 
@@ -143,14 +159,16 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             if domain.starts_with(INTERNAL_DOMAIN_PREFIX) {
                 return Err(KernelError::generic(
                     "Cannot modify domains that start with 'delta.' as those are system controlled",
-                ));
+                )
+                .into());
             }
 
             // Check for duplicates (spans both system and user domains)
             if !seen_domains.insert(domain) {
                 return Err(KernelError::generic(format!(
                     "Metadata for domain {domain} already specified in this transaction"
-                )));
+                ))
+                .into());
             }
         }
 
@@ -160,7 +178,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         if is_create && !self.user_domain_removals.is_empty() {
             return Err(KernelError::unsupported(
                 "Domain metadata removals are not supported in create-table transactions",
-            ));
+            )
+            .into());
         }
 
         // Validate domain removals (for non-create-table)
@@ -169,14 +188,16 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             if domain.starts_with(INTERNAL_DOMAIN_PREFIX) {
                 return Err(KernelError::generic(
                     "Cannot modify domains that start with 'delta.' as those are system controlled",
-                ));
+                )
+                .into());
             }
 
             // Check for duplicates
             if !seen_domains.insert(domain.as_str()) {
                 return Err(KernelError::generic(format!(
                     "Metadata for domain {domain} already specified in this transaction"
-                )));
+                ))
+                .into());
             }
         }
 

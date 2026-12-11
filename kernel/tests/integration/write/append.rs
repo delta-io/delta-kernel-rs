@@ -553,7 +553,7 @@ async fn commit_rejects_add_with_invalid_partition_keys(
     let data_schema = schema! { nullable "d": INTEGER };
     let data_schema: Arc<ArrowSchema> =
         Arc::new((&data_schema).try_into_arrow().map_err(KernelError::from)?);
-    let make_add = |write_state: &Arc<WriteState>, p1: &str, p2: i32| {
+    let make_add = |write_state: &Arc<WriteState>, p1: &str, p2: i32| -> delta_kernel::Result<_> {
         let wc = write_state
             .write_context_builder()
             .with_partition_values(HashMap::from([
@@ -564,8 +564,11 @@ async fn commit_rejects_add_with_invalid_partition_keys(
         let data = RecordBatch::try_new(
             data_schema.clone(),
             vec![Arc::new(Int32Array::from(vec![1]))],
-        )?;
-        futures::executor::block_on(engine.write_parquet(&ArrowEngineData::new(data), &wc))
+        )
+        .map_err(KernelError::from)?;
+        Ok(futures::executor::block_on(
+            engine.write_parquet(&ArrowEngineData::new(data), &wc),
+        )?)
     };
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;

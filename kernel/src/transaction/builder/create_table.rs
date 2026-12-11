@@ -56,7 +56,9 @@ use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
 use crate::utils::{current_time_ms, try_parse_uri};
-use crate::{Engine, KernelError, KernelResult, Result, StorageHandler};
+use crate::{DeltaError, Engine, KernelError, KernelResult, Result, StorageHandler};
+
+const PARTITIONED_BY_OPERATION: &str = "PARTITIONED BY";
 
 /// Table features allowed to be enabled via `delta.feature.*=supported` during CREATE TABLE.
 ///
@@ -131,7 +133,7 @@ fn ensure_table_does_not_exist(
     storage: &dyn StorageHandler,
     delta_log_url: &Url,
     table_path: &str,
-) -> KernelResult<()> {
+) -> Result<()> {
     match storage.list_from(delta_log_url, None) {
         Ok(mut files) => {
             // files.next() returns Option<KernelResult<FileMeta>>
@@ -140,16 +142,20 @@ fn ensure_table_does_not_exist(
             // - Some(Err(other)) means real error -> propagate
             // - None means empty iterator -> OK for new table
             match files.next() {
-                Some(Ok(_)) => Err(KernelError::TableAlreadyExistsAtPath(
-                    table_path.to_string(),
-                )),
+                Some(Ok(_)) => Err(DeltaError::table_already_exists(
+                    table_path,
+                    Some(Box::new(KernelError::TableAlreadyExistsAtPath(
+                        table_path.to_string(),
+                    ))),
+                )
+                .into()),
                 Some(Err(KernelError::FileNotFound(_))) | None => {
                     // Path doesn't exist or empty - OK for new table
                     Ok(())
                 }
                 Some(Err(e)) => {
                     // Real error (permissions, network, etc.) - propagate
-                    Err(e)
+                    Err(e.into())
                 }
             }
         }
@@ -161,7 +167,7 @@ fn ensure_table_does_not_exist(
         }
         Err(e) => {
             // Real error - propagate
-            Err(e)
+            Err(e.into())
         }
     }
 }
@@ -260,41 +266,48 @@ struct DataLayoutResult {
 /// 4. Of a supported primitive type (Struct, Array, Map, Geometry, and Geography are rejected
 ///    because the Delta protocol does not define their partition-value serialization)
 /// 5. A strict subset of the schema columns (at least one non-partition column required)
-fn validate_partition_columns(
-    schema: &StructType,
-    partition_columns: &[ColumnName],
-) -> KernelResult<()> {
+fn validate_partition_columns(schema: &StructType, partition_columns: &[ColumnName]) -> Result<()> {
     if partition_columns.is_empty() {
-        return Err(KernelError::generic(
-            "Partitioning requires at least one column",
-        ));
+        return Err(KernelError::generic("Partitioning requires at least one column").into());
     }
     if partition_columns.len() >= schema.fields().len() {
-        return Err(KernelError::generic(
-            "Table must have at least one non-partition column",
-        ));
+        return Err(
+            KernelError::generic("Table must have at least one non-partition column").into(),
+        );
     }
 
     let mut seen = HashSet::new();
     for col in partition_columns {
         let path = col.path();
         if path.len() != 1 {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Partition column '{}' must be a top-level column (nested paths are not supported)",
                 col
-            )));
-        }
-
-        if !seen.insert(col) {
-            return Err(KernelError::generic(format!(
-                "Duplicate partition column: '{col}'"
-            )));
+            ));
+            return Err(DeltaError::unsupported_nested_field_in_operation(
+                PARTITIONED_BY_OPERATION,
+                &col.to_string(),
+                Some(Box::new(source)),
+            )
+            .into());
         }
 
         // Safety: path.len() == 1 is enforced by the top-level check above
         let col_name = &path[0];
+        if !seen.insert(col) {
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!("Duplicate partition column: '{col}'"));
+            return Err(
+                DeltaError::duplicate_partition_column(col_name, Some(Box::new(source))).into(),
+            );
+        }
+
         let field = schema.field(col_name).ok_or_else(|| {
-            KernelError::generic(format!("Partition column '{col}' not found in schema"))
+            // TODO(#3421): Remove the generic error following the migration.
+            let source =
+                KernelError::generic(format!("Partition column '{col}' not found in schema"));
+            DeltaError::partition_column_not_found(col_name, schema, Some(Box::new(source)))
         })?;
 
         #[cfg(feature = "geo-type-in-dev")]
@@ -305,15 +318,23 @@ fn validate_partition_columns(
                 "Partition column '{col}' has geospatial type '{}'. \
                  Geospatial columns cannot be partition columns.",
                 field.data_type()
-            )));
+            ))
+            .into());
         }
 
         let DataType::Primitive(_) = field.data_type() else {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Partition column '{col}' has non-primitive type '{}'. \
                  Partition columns must have primitive types.",
                 field.data_type()
-            )));
+            ));
+            return Err(DeltaError::invalid_partition_column_type(
+                col_name,
+                field.data_type(),
+                Some(Box::new(source)),
+            )
+            .into());
         };
     }
     Ok(())
@@ -333,7 +354,7 @@ fn apply_data_layout(
     effective_schema: &SchemaRef,
     column_mapping_mode: ColumnMappingMode,
     validated: &mut ValidatedTableProperties,
-) -> KernelResult<DataLayoutResult> {
+) -> Result<DataLayoutResult> {
     match data_layout {
         DataLayout::None => Ok(DataLayoutResult::default()),
 
@@ -819,7 +840,7 @@ fn maybe_apply_column_mapping_for_table_create(
 /// called after validation.
 fn validate_extract_table_features_and_properties(
     property_batches: Vec<Vec<(String, String)>>,
-) -> KernelResult<ValidatedTableProperties> {
+) -> Result<ValidatedTableProperties> {
     let mut reader_features = Vec::new();
     let mut writer_features = Vec::new();
 
@@ -838,9 +859,16 @@ fn validate_extract_table_features_and_properties(
 
     for (feature, (key, value)) in feature_signals {
         if value != SET_TABLE_FEATURE_SUPPORTED_VALUE {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Invalid value '{value}' for '{key}'. Only '{SET_TABLE_FEATURE_SUPPORTED_VALUE}' is allowed."
-            )));
+            ));
+            return Err(DeltaError::unsupported_feature_status(
+                feature.as_ref(),
+                &value,
+                Some(Box::new(source)),
+            )
+            .into());
         }
 
         // VariantShredding requires VariantType as a dependency
@@ -1304,7 +1332,7 @@ mod tests {
     /// Validates `properties` as a single `with_table_properties` call.
     fn validate_properties(
         properties: HashMap<String, String>,
-    ) -> KernelResult<ValidatedTableProperties> {
+    ) -> Result<ValidatedTableProperties> {
         validate_extract_table_features_and_properties(vec![properties.into_iter().collect()])
     }
 
@@ -1443,7 +1471,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing_feature("app.config", None, "domainMetadata")]
+    #[case::missing_feature("app.config", None, "DomainMetadataTableFeature")]
     #[case::reserved_domain(
         "delta.custom",
         Some(("delta.feature.domainMetadata", "supported")),
@@ -1454,6 +1482,7 @@ mod tests {
         #[case] property: Option<(&str, &str)>,
         #[case] expected: &str,
     ) -> KernelResult<()> {
+        // GIVEN: domain metadata with either missing feature support or a reserved domain name.
         let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
         std::fs::create_dir(&table_path)?;
@@ -1468,10 +1497,32 @@ mod tests {
             builder = builder.with_table_properties([property]);
         }
 
-        assert_result_error_with_message(
-            builder.build(&SyncEngine::new(), Box::new(FileSystemCommitter::new())),
-            expected,
-        );
+        // WHEN: the create-table transaction is built.
+        let error = builder
+            .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+        // THEN: missing support preserves the Kernel cause, while reserved names stay Kernel
+        // errors.
+        assert!(error.to_string().contains(expected), "{error}");
+        if property.is_none() {
+            let crate::Error::Delta(error) = error else {
+                panic!("expected Delta error")
+            };
+            assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+            assert_eq!(error.parameters()[0].value(), domain);
+            assert!(matches!(
+                std::error::Error::source(&error)
+                    .unwrap()
+                    .downcast_ref::<KernelError>()
+                    .unwrap()
+                    .without_backtrace(),
+                KernelError::Unsupported(_)
+            ));
+        } else {
+            assert!(
+                matches!(error, crate::Error::Kernel(source) if matches!(source.without_backtrace(), KernelError::Generic(_)))
+            );
+        }
         Ok(())
     }
 
@@ -1812,7 +1863,8 @@ mod tests {
                     "unsupported".to_string(),
                 )],
             ]),
-            "Only 'supported' is allowed",
+            "Expecting the status for table feature deletionVectors to be \"supported\", \
+             but got \"unsupported\".",
         );
     }
 
@@ -1878,7 +1930,7 @@ mod tests {
                 "interval 7 days".to_string(),
             ),
         ]));
-        let Err(error) = result else {
+        let Err(Error::Kernel(error)) = result else {
             panic!("expected retention compatibility error");
         };
         assert!(
@@ -2392,8 +2444,11 @@ mod tests {
 
     #[rstest::rstest]
     #[case::clustered_invalid_col(DataLayout::clustered(["nonexistent"]), "not found in schema")]
-    #[case::partitioned_invalid_col(DataLayout::partitioned(["nonexistent"]), "not found in schema")]
-    #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "Duplicate partition column")]
+    #[case::partitioned_invalid_col(
+        DataLayout::partitioned(["nonexistent"]),
+        "Partition column nonexistent not found in schema",
+    )]
+    #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "The duplicate was found in the partition columns.")]
     #[case::partitioned_empty(DataLayout::Partitioned { columns: vec![] }, "at least one column")]
     #[case::partitioned_all_columns(DataLayout::partitioned(["id", "name", "date"]), "at least one non-partition column")]
     fn test_apply_data_layout_validation_errors(
@@ -2425,12 +2480,31 @@ mod tests {
         let columns = vec![column_name!("address.city")];
         let result = validate_partition_columns(&schema, &columns);
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("must be a top-level column")
+        assert!(matches!(result.unwrap_err(), crate::Error::Delta(error)
+            if error.name() == "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION"));
+    }
+
+    #[rstest]
+    #[case::simple("id")]
+    #[case::space("my col")]
+    #[case::leading_digit("1col")]
+    fn duplicate_partition_columns_report_raw_names(#[case] col_name: &str) {
+        let schema = schema! {
+            not_null col_name: INTEGER,
+            nullable "value": STRING,
+            nullable "other": STRING,
+        };
+        let column = ColumnName::new([col_name]);
+        let error = validate_partition_columns(&schema, &[column.clone(), column]).unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS"
         );
+        assert_eq!(error.parameters()[0].name(), "duplicateCols");
+        assert_eq!(error.parameters()[0].value(), col_name);
     }
 
     #[rstest::rstest]
@@ -2457,12 +2531,8 @@ mod tests {
         let columns = vec![ColumnName::new([col_name])];
         let result = validate_partition_columns(&schema, &columns);
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("non-primitive type")
-        );
+        assert!(matches!(result.unwrap_err(), crate::Error::Delta(error)
+            if error.name() == "DELTA_INVALID_PARTITION_COLUMN_TYPE"));
     }
 
     #[cfg(feature = "geo-type-in-dev")]
@@ -2494,9 +2564,9 @@ mod tests {
         };
 
         let error = validate_partition_columns(&schema, &[column_name!("nested.col")])
-            .expect_err("nested partition columns must be rejected")
-            .to_string();
-        assert!(error.contains("must be a top-level column"));
+            .expect_err("nested partition columns must be rejected");
+        assert!(matches!(error, crate::Error::Delta(error)
+            if error.name() == "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION"));
     }
 
     #[rstest::rstest]
