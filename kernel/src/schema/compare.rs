@@ -25,6 +25,19 @@ use std::collections::{HashMap, HashSet};
 use super::{DataType, StructField, StructType};
 use crate::utils::require;
 
+/// Whether two schemas are equal including field metadata, with fields in the same order at every
+/// nesting level. [`StructType`] equality compares fields by name, so it ignores their order.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn schemas_identical(left: &StructType, right: &StructType) -> bool {
+    std::ptr::eq(left, right)
+        || (left == right
+            && left.num_fields() == right.num_fields()
+            && left
+                .fields()
+                .zip(right.fields())
+                .all(|(left, right)| fields_equal_ignoring_metadata(left, right)))
+}
+
 /// Compares field names, nullability, and ordered types, ignoring field metadata recursively.
 #[cfg(feature = "declarative-plans")]
 pub(crate) fn fields_equal_ignoring_metadata(left: &StructField, right: &StructField) -> bool {

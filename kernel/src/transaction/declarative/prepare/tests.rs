@@ -13,7 +13,7 @@ use crate::expressions::Predicate;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
-use crate::schema::{ColumnName, StructType};
+use crate::schema::{ColumnName, SchemaStructPatchBuilder, StructField, StructType};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::transaction::declarative::test_utils::{
@@ -238,10 +238,97 @@ fn rejects_add_relations_with_different_optional_columns(
         &[add_with_stats("b", Stats::with_num_records(2)).with_tags(json!({"key": "value"}))],
     )?)?;
 
-    // WHEN/THEN: The raw union rejects incompatible input schemas during action preparation.
+    // WHEN/THEN: Action preparation rejects add relations whose schemas differ.
     assert_result_error_with_message(
         txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?),
         "schema differing from input 0",
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::without_row_tracking(false, &[
+    r#"+------+---------------------------------------------------------------+-----------+"#,
+    r#"| path | stats                                                         | baseRowId |"#,
+    r#"+------+---------------------------------------------------------------+-----------+"#,
+    r#"| a    | {"numRecords":3,"nullCount":{},"minValues":{},"maxValues":{}} |           |"#,
+    r#"| b    | {"nullCount":{},"minValues":{},"maxValues":{},"numRecords":2} |           |"#,
+    r#"+------+---------------------------------------------------------------+-----------+"#,
+])]
+#[case::with_row_tracking(true, &[
+    r#"+------+---------------------------------------------------------------+-----------+"#,
+    r#"| path | stats                                                         | baseRowId |"#,
+    r#"+------+---------------------------------------------------------------+-----------+"#,
+    r#"| a    | {"numRecords":3,"nullCount":{},"minValues":{},"maxValues":{}} | 0         |"#,
+    r#"| b    | {"nullCount":{},"minValues":{},"maxValues":{},"numRecords":2} | 3         |"#,
+    r#"+------+---------------------------------------------------------------+-----------+"#,
+])]
+fn assembles_adds_staged_with_reordered_fields(
+    #[case] row_tracking: bool,
+    #[case] expected_adds: &[&str],
+) -> Result<()> {
+    // GIVEN: Two staged add relations with the same columns, where the second moves `path` to the
+    // end and `numRecords` to the end of `stats`. Staging ignores field order.
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = create_table(
+        tempdir.path().to_string_lossy(),
+        schema_ref! { not_null "physical.id": LONG },
+        "test-engine",
+        true,
+    )
+    .with_table_properties([("delta.enableRowTracking", row_tracking.to_string())])
+    .with_execution_mode::<Declarative>()
+    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let first = make_ref(
+        &executor,
+        &[add_with_stats("a", Stats::with_num_records(3))],
+    )?;
+    let second = make_ref(
+        &executor,
+        &[add_with_stats("b", Stats::with_num_records(2))],
+    )?;
+    let reordered = Arc::new(
+        SchemaStructPatchBuilder::new()
+            .drop("path")
+            .append(StructField::not_null("path", DataType::STRING))
+            .drop_at(["stats"], NUM_RECORDS)
+            .append_at(
+                ["stats"],
+                StructField::nullable(NUM_RECORDS, DataType::LONG),
+            )
+            .build(second.schema())?,
+    );
+    let columns = reordered.fields().map(|field| match field.data_type() {
+        DataType::Struct(stats) => Expression::struct_from(
+            stats
+                .fields()
+                .map(|child| Expression::column([field.name(), child.name()])),
+        ),
+        _ => Expression::column([field.name()]),
+    });
+    let second = PlanBuilder::relation_source(second)
+        .project(Expression::struct_from(columns), reordered.clone())?
+        .build()?;
+    let second = executor.execute_and_retain("reordered_adds", second)?;
+    assert_eq!(second.schema(), &reordered);
+    txn.add_files_ref(first)?;
+    txn.add_files_ref(second)?;
+
+    // WHEN: Commit actions are assembled from the staged relations.
+    let batches =
+        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
+
+    // THEN: Both adds keep their own paths and statistics, and row IDs follow staging order.
+    assert_batches_sorted_eq!(
+        expected_adds,
+        &action_batches(
+            &executor,
+            &batches.actions,
+            ADD_NAME,
+            &["path", "stats", "baseRowId"]
+        )?
     );
     Ok(())
 }

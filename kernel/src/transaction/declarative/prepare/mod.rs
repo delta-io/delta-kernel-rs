@@ -15,8 +15,8 @@ use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
-use crate::scan::log_replay::STATS_PARSED_NAME;
-use crate::schema::{DataType, schema_ref};
+use crate::scan::log_replay::{STATS_NAME, STATS_PARSED_NAME};
+use crate::schema::{DataType, StructField, StructType, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
@@ -205,15 +205,11 @@ fn prepare_add_files(
     // Assumes all staged actions have already been validated by pre-commit checks (e.g.
     // non-negative num_records, partition values, clusteringProvider, etc.).
     // TODO: Add additional pre-commit checks to cover all of the above.
-    let inputs = staged_adds
-        .iter()
-        .cloned()
-        .map(PlanBuilder::relation_source);
-    let mut adds = PlanBuilder::union_all(inputs)?;
+    let mut adds = PlanBuilder::union_all(normalize_staged_adds(staged_adds)?)?;
     let (base_row_id, commit_version) = match row_tracking_info {
         Some(info) => {
             // TODO(#4390): Preserve row-tracking metadata when recommitting an active file.
-            adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET, None)?;
+            adds = adds.prefix_sum(column_name!(NUM_RECORDS), ROW_OFFSET, None)?;
             (
                 lit(info.first_row_id) + col!(ROW_OFFSET),
                 lit(info.commit_version),
@@ -224,7 +220,6 @@ fn prepare_add_files(
     let add = Expression::struct_from(ADD_SCHEMA.fields().map(
         |field| match field.name().as_str() {
             "dataChange" => lit(data_change),
-            "stats" => Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
             "deletionVector" => null_lit(field.data_type().clone()),
             "baseRowId" => base_row_id.clone(),
             "defaultRowCommitVersion" => commit_version.clone(),
@@ -233,6 +228,46 @@ fn prepare_add_files(
         },
     ));
     project_to_actions(adds, ADD_NAME, add)
+}
+
+/// Projects every staged add onto one schema so that their union matches by position. Staging
+/// accepts relations whose fields, including those within `stats`, are in different orders.
+/// The projection serializes `stats` to JSON and keeps its record count for row ID assignment.
+fn normalize_staged_adds(staged_adds: &[RelationRef]) -> KernelResult<Vec<PlanBuilder>> {
+    let Some(first) = staged_adds.first() else {
+        return Ok(vec![]);
+    };
+    // Projecting by the first relation's field names would silently drop extra columns.
+    if let Some(i) = staged_adds
+        .iter()
+        .position(|relation| relation.schema() != first.schema())
+    {
+        return Err(KernelError::schema(format!(
+            "Staged add relation {i} has a schema differing from input 0"
+        )));
+    }
+    let fields = first.schema().fields().map(|field| {
+        if field.name() == STATS_NAME {
+            StructField::nullable(STATS_NAME, DataType::STRING)
+        } else {
+            field.clone()
+        }
+    });
+    let schema = Arc::new(StructType::try_new(
+        fields.chain([StructField::nullable(NUM_RECORDS, DataType::LONG)]),
+    )?);
+    let columns = schema.fields().map(|field| match field.name().as_str() {
+        name if name == STATS_NAME => Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
+        NUM_RECORDS => col!("stats", NUM_RECORDS),
+        name => Expression::column([name]),
+    });
+    let expr = Arc::new(Expression::struct_from(columns));
+    staged_adds
+        .iter()
+        .map(|relation| {
+            PlanBuilder::relation_source(relation.clone()).project(expr.clone(), schema.clone())
+        })
+        .collect()
 }
 
 /// Returns the total physical rows across all staged adds, or None when there are no adds.

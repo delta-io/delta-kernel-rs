@@ -1553,8 +1553,9 @@ impl JoinKeyType {
 }
 
 /// The unordered bag union of one or more input relations. All rows of all inputs appear in the
-/// output, in arbitrary order. All input schemas must agree, and the output schema
-/// is the common schema of the inputs.
+/// output, in arbitrary order. All inputs have identical schemas, including field metadata and the
+/// order of fields at every nesting level, so executors may combine them by position. The output
+/// schema is the common schema of the inputs.
 ///
 /// # Example
 ///
