@@ -1,5 +1,3 @@
-use std::iter;
-
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{CheckResults, StagedDataCheck, invalid_summary};
@@ -16,11 +14,11 @@ use crate::{KernelError, KernelResult};
 /// Requires every staged add to have a nonempty path, a non-negative size, and a modification time.
 /// The materialized error contains `path`, `size`, and `modification_time` from a failing row,
 /// including nulls for missing fields.
-pub(in crate::transaction::declarative) struct AddFileFieldsCheck;
+pub(in super::super) struct AddFileFieldsCheck;
 
 /// The file fields retained when an add fails validation.
 #[derive(ToSchema, TryFromStructData)]
-pub(in crate::transaction::declarative) struct AddFileFieldsError {
+pub(in super::super) struct AddFileFieldsError {
     path: Option<String>,
     size: Option<i64>,
     modification_time: Option<i64>,
@@ -90,11 +88,11 @@ impl StagedDataCheck for AddFileFieldsCheck {
 /// Requires every staged remove to have a nonempty path and a non-negative size.
 /// The materialized error contains `path` and `size` from a failing row, including nulls for
 /// missing fields.
-pub(in crate::transaction::declarative) struct RemoveFileFieldsCheck;
+pub(in super::super) struct RemoveFileFieldsCheck;
 
 /// The file fields retained when a remove fails validation.
 #[derive(ToSchema, TryFromStructData)]
-pub(in crate::transaction::declarative) struct RemoveFileFieldsError {
+pub(in super::super) struct RemoveFileFieldsError {
     path: Option<String>,
     size: Option<i64>,
 }
@@ -152,11 +150,11 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
 
 /// Rejects every staged remove when selected for an append-only, data-changing transaction.
 /// The materialized error contains the remove `path`, which may be null.
-pub(in crate::transaction::declarative) struct AppendOnlyCheck;
+pub(in super::super) struct AppendOnlyCheck;
 
 /// The removed file rejected by an append-only check.
 #[derive(ToSchema, TryFromStructData)]
-pub(in crate::transaction::declarative) struct AppendOnlyError {
+pub(in super::super) struct AppendOnlyError {
     path: Option<String>,
 }
 
@@ -186,11 +184,11 @@ impl StagedDataCheck for AppendOnlyCheck {
 
 /// Requires every staged add to have a non-null, non-negative `stats.numRecords` value.
 /// The materialized error contains the add `path` and the invalid `num_records` value.
-pub(in crate::transaction::declarative) struct NumRecordsCheck;
+pub(in super::super) struct NumRecordsCheck;
 
 /// The file and record count retained when record-count validation fails.
 #[derive(ToSchema, TryFromStructData)]
-pub(in crate::transaction::declarative) struct NumRecordsError {
+pub(in super::super) struct NumRecordsError {
     path: Option<String>,
     num_records: Option<i64>,
 }
@@ -237,13 +235,13 @@ impl StagedDataCheck for NumRecordsCheck {
 /// is missing or differs from `nullCount`, it also requires both `minValues` and `maxValues`.
 /// The error retains one failing file/column pair: `path`, `num_records`, the physical `column`
 /// name, `null_count`, and `has_min` and `has_max` Booleans. It does not retain the bound values.
-pub(in crate::transaction::declarative) struct ClusteringStatsCheck {
+pub(in super::super) struct ClusteringStatsCheck {
     columns: Vec<ColumnName>,
 }
 
 /// The failing file and physical column, with counts and bound-presence flags.
 #[derive(ToSchema, TryFromStructData)]
-pub(in crate::transaction::declarative) struct ClusteringStatsError {
+pub(in super::super) struct ClusteringStatsError {
     path: Option<String>,
     num_records: Option<i64>,
     column: String,
@@ -254,7 +252,7 @@ pub(in crate::transaction::declarative) struct ClusteringStatsError {
 
 impl ClusteringStatsCheck {
     /// Creates a check for physical columns and their types, rejecting unsupported stats types.
-    pub(in crate::transaction::declarative) fn new(
+    pub(in super::super) fn new(
         columns: impl IntoIterator<Item = (ColumnName, DataType)>,
     ) -> KernelResult<Self> {
         let columns = columns
@@ -276,7 +274,7 @@ impl ClusteringStatsCheck {
         let stat = |category| {
             let path = stats_verifier::build_stat_path(column, category);
             Expression::column(ColumnName::new(
-                iter::once("add").chain(path.iter().map(String::as_str)),
+                std::iter::once("add").chain(path.iter().map(String::as_str)),
             ))
         };
         // A missing record count requires both bounds, just like unequal non-null counts.
@@ -356,22 +354,20 @@ impl StagedDataCheck for ClusteringStatsCheck {
 /// Requires every staged add to have a non-null `partitionValues` map with the table's physical
 /// partition columns as keys. A key with a NULL value still counts as present. The materialized
 /// error contains the add `path` and the expected partition column names.
-pub(in crate::transaction::declarative) struct PartitionValuesCheck {
+pub(in super::super) struct PartitionValuesCheck {
     columns: Vec<String>,
 }
 
 /// The rejected add's path and the expected physical partition column names.
 #[derive(ToSchema, TryFromStructData)]
-pub(in crate::transaction::declarative) struct PartitionValuesError {
+pub(in super::super) struct PartitionValuesError {
     path: Option<String>,
     expected_columns: Option<String>,
 }
 
 impl PartitionValuesCheck {
     /// Creates a check for the table's physical partition column names, which may be empty.
-    pub(in crate::transaction::declarative) fn new(
-        columns: impl IntoIterator<Item = String>,
-    ) -> KernelResult<Self> {
+    pub(in super::super) fn new(columns: impl IntoIterator<Item = String>) -> KernelResult<Self> {
         let columns: Vec<String> = columns.into_iter().collect();
         require!(
             i32::try_from(columns.len()).is_ok(),

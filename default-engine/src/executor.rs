@@ -52,14 +52,11 @@ pub trait TaskExecutor: Send + Sync + 'static {
 pub mod tokio {
     use std::mem::ManuallyDrop;
     use std::sync::mpsc::channel;
-    use std::thread;
 
     use delta_kernel::{KernelError, KernelResult};
     use futures::future::BoxFuture;
     use futures::{Future, TryFutureExt};
     use tokio::runtime::{EnterGuard, Handle, RuntimeFlavor};
-    use tokio::sync::mpsc;
-    use tokio::{runtime, task};
 
     use crate::TaskExecutor;
 
@@ -70,11 +67,11 @@ pub mod tokio {
     /// shut down before the executor is destroyed.
     #[derive(Debug)]
     pub struct TokioBackgroundExecutor {
-        sender: ManuallyDrop<mpsc::Sender<BoxFuture<'static, ()>>>,
+        sender: ManuallyDrop<tokio::sync::mpsc::Sender<BoxFuture<'static, ()>>>,
         handle: Handle,
         /// `Option` because `join` takes ownership; we `take` it in `Drop` to move the
         /// handle out. Never `None` outside of `Drop`.
-        thread: Option<thread::JoinHandle<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Drop for TokioBackgroundExecutor {
@@ -99,10 +96,10 @@ pub mod tokio {
 
     impl TokioBackgroundExecutor {
         pub fn new() -> Self {
-            let (handle_sender, handle_receiver) = channel::<Handle>();
-            let (sender, mut receiver) = mpsc::channel::<BoxFuture<'_, ()>>(50);
-            let thread = thread::spawn(move || {
-                let rt = runtime::Builder::new_current_thread()
+            let (handle_sender, handle_receiver) = std::sync::mpsc::channel::<Handle>();
+            let (sender, mut receiver) = tokio::sync::mpsc::channel::<BoxFuture<'_, ()>>(50);
+            let thread = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
@@ -110,7 +107,7 @@ pub mod tokio {
                 handle_sender.send(handle).unwrap();
                 rt.block_on(async move {
                     while let Some(task) = receiver.recv().await {
-                        task::spawn(task);
+                        tokio::task::spawn(task);
                     }
                 });
             });
@@ -131,11 +128,11 @@ pub mod tokio {
             loop {
                 match self.sender.try_send(fut.take().unwrap()) {
                     Ok(()) => break,
-                    Err(mpsc::error::TrySendError::Full(original)) => {
-                        thread::yield_now();
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(original)) => {
+                        std::thread::yield_now();
                         fut.replace(original);
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                         panic!("TokioBackgroundExecutor channel closed")
                     }
                 };
@@ -182,7 +179,7 @@ pub mod tokio {
             T: FnOnce() -> R + Send + 'static,
             R: Send + 'static,
         {
-            Box::pin(task::spawn_blocking(task).map_err(KernelError::join_failure))
+            Box::pin(tokio::task::spawn_blocking(task).map_err(KernelError::join_failure))
         }
 
         fn enter(&self) -> EnterGuard<'_> {
@@ -197,15 +194,15 @@ pub mod tokio {
     /// owns its own runtime.
     #[derive(Debug)]
     pub struct TokioMultiThreadExecutor {
-        handle: runtime::Handle,
+        handle: tokio::runtime::Handle,
         /// If Some, this executor owns the runtime and will keep it alive.
         /// If None, the executor borrows an external runtime via `handle`.
-        _runtime: Option<runtime::Runtime>,
+        _runtime: Option<tokio::runtime::Runtime>,
     }
 
     impl TokioMultiThreadExecutor {
         /// Create a new executor that uses an existing runtime's handle.
-        pub fn new(handle: runtime::Handle) -> Self {
+        pub fn new(handle: tokio::runtime::Handle) -> Self {
             assert_eq!(
                 handle.runtime_flavor(),
                 RuntimeFlavor::MultiThread,
@@ -231,7 +228,7 @@ pub mod tokio {
             worker_threads: Option<usize>,
             max_blocking_threads: Option<usize>,
         ) -> KernelResult<Self> {
-            let mut builder = runtime::Builder::new_multi_thread();
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
             builder.enable_all();
 
             if let Some(threads) = worker_threads {
@@ -282,12 +279,12 @@ pub mod tokio {
                     .expect("TokioMultiThreadExecutor has crashed")
             };
 
-            if runtime::Handle::try_current().is_ok() {
+            if tokio::runtime::Handle::try_current().is_ok() {
                 // Use block_in_place to tell Tokio we're about to block - this allows
                 // the runtime to move tasks off this worker's local queue so they can
                 // be stolen by other workers. Only use block_in_place if we're inside
                 // a Tokio runtime.
-                task::block_in_place(recv)
+                tokio::task::block_in_place(recv)
             } else {
                 // If we're not inside a Tokio runtime, we can't use block_in_place,
                 // so we just block on the receiver.
@@ -307,7 +304,7 @@ pub mod tokio {
             T: FnOnce() -> R + Send + 'static,
             R: Send + 'static,
         {
-            Box::pin(task::spawn_blocking(task).map_err(KernelError::join_failure))
+            Box::pin(tokio::task::spawn_blocking(task).map_err(KernelError::join_failure))
         }
 
         fn enter(&self) -> EnterGuard<'_> {
@@ -318,10 +315,6 @@ pub mod tokio {
     #[cfg(test)]
     mod test {
         use std::sync::mpsc::channel;
-        use std::thread;
-        use std::time::Duration;
-
-        use tokio::{runtime, task, time};
 
         use super::{TokioBackgroundExecutor, TokioMultiThreadExecutor};
         use crate::*;
@@ -329,7 +322,7 @@ pub mod tokio {
         async fn test_executor(executor: impl TaskExecutor) {
             // Can run a task
             let task = async {
-                time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 2 + 2
             };
             let result = executor.block_on(task);
@@ -338,7 +331,7 @@ pub mod tokio {
             // Can spawn a task
             let (sender, receiver) = channel::<i32>();
             executor.spawn(async move {
-                time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 sender.send(2 + 2).unwrap();
             });
             let result = receiver.recv().unwrap();
@@ -353,7 +346,7 @@ pub mod tokio {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
         async fn test_tokio_multi_thread_executor() {
-            let executor = TokioMultiThreadExecutor::new(runtime::Handle::current());
+            let executor = TokioMultiThreadExecutor::new(tokio::runtime::Handle::current());
             test_executor(executor).await;
         }
 
@@ -362,17 +355,19 @@ pub mod tokio {
             use std::sync::Arc;
             use std::time::Duration;
 
-            let executor = Arc::new(TokioMultiThreadExecutor::new(runtime::Handle::current()));
+            let executor = Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            ));
             let executor_clone = executor.clone();
 
             let (tx, rx) = channel::<i32>();
 
-            let handle = thread::spawn(move || {
+            let handle = std::thread::spawn(move || {
                 // Outer block_on
                 let result = executor.block_on(async move {
                     // Inner block_on
                     let inner_result = executor_clone.block_on(async {
-                        time::sleep(Duration::from_millis(1)).await;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
                         42
                     });
                     inner_result + 1
@@ -396,7 +391,7 @@ pub mod tokio {
 
             // Test block_on works
             let result = executor.block_on(async {
-                time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 2 + 2
             });
             assert_eq!(result, 4, "block_on should return the correct result");
@@ -404,7 +399,7 @@ pub mod tokio {
             // Test spawn works
             let (sender, receiver) = channel::<i32>();
             executor.spawn(async move {
-                time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 sender.send(2 + 2).unwrap();
             });
             let result = receiver.recv().expect("spawn task should send result");
@@ -430,9 +425,9 @@ pub mod tokio {
                     for value in 0..8 {
                         let executor = executor.clone();
                         let tx = tx.clone();
-                        handles.push(task::spawn_blocking(move || {
+                        handles.push(tokio::task::spawn_blocking(move || {
                             let result = executor.block_on(async move {
-                                time::sleep(Duration::from_millis(1)).await;
+                                tokio::time::sleep(Duration::from_millis(1)).await;
                                 value
                             });
                             tx.send(result).ok();
@@ -466,13 +461,13 @@ pub mod tokio {
 
             // Verify we're not inside a Tokio runtime
             assert!(
-                runtime::Handle::try_current().is_err(),
+                tokio::runtime::Handle::try_current().is_err(),
                 "Test must run outside of a Tokio runtime"
             );
 
             // block_on should work even though we're not inside a Tokio runtime
             let result = executor.block_on(async {
-                time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 42
             });
             assert_eq!(result, 42);
@@ -486,21 +481,21 @@ pub mod tokio {
         fn can_enter_a_runtime<T: TaskExecutor>(#[case] executor: T) {
             // Verify we're not inside a Tokio runtime
             assert!(
-                runtime::Handle::try_current().is_err(),
+                tokio::runtime::Handle::try_current().is_err(),
                 "Test must run outside of a Tokio runtime"
             );
 
             let guard = executor.enter();
 
             assert!(
-                runtime::Handle::try_current().is_ok(),
+                tokio::runtime::Handle::try_current().is_ok(),
                 "Should have entered runtime"
             );
 
             drop(guard);
 
             assert!(
-                runtime::Handle::try_current().is_err(),
+                tokio::runtime::Handle::try_current().is_err(),
                 "Should have exited runtime"
             );
         }

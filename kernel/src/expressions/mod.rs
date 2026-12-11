@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::fmt::{Debug, Display, Formatter};
 use std::sync::Arc;
-use std::{fmt, ops, sync};
 
 use bytes::Bytes;
 use delta_kernel_derive::internal_api;
@@ -44,8 +43,8 @@ pub use struct_rows::TryFromStructRows;
 mod sql;
 pub(crate) use self::sql::parse_sql;
 
-pub type ExpressionRef = sync::Arc<Expression>;
-pub type PredicateRef = sync::Arc<Predicate>;
+pub type ExpressionRef = std::sync::Arc<Expression>;
+pub type PredicateRef = std::sync::Arc<Predicate>;
 
 /// Build an [`Expression::Literal`] from anything that converts into a [`Scalar`].
 ///
@@ -301,7 +300,7 @@ pub enum JunctionPredicateOp {
 pub type ScalarExpressionEvaluator<'a> = dyn Fn(&Expression) -> Option<Scalar> + 'a;
 
 /// An opaque expression operation (ie defined and implemented by the engine).
-pub trait OpaqueExpressionOp: DynPartialEq + fmt::Debug {
+pub trait OpaqueExpressionOp: DynPartialEq + std::fmt::Debug {
     /// Succinctly identifies this op
     fn name(&self) -> &str;
 
@@ -323,7 +322,7 @@ pub trait OpaqueExpressionOp: DynPartialEq + fmt::Debug {
 }
 
 /// An opaque predicate operation (ie defined and implemented by the engine).
-pub trait OpaquePredicateOp: DynPartialEq + fmt::Debug {
+pub trait OpaquePredicateOp: DynPartialEq + std::fmt::Debug {
     /// Succinctly identifies this op
     fn name(&self) -> &str;
 
@@ -1106,7 +1105,7 @@ impl PartialEq for ParsedMumblingBitmap {
 }
 
 impl Debug for ParsedMumblingBitmap {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "MumblingBitmap({} bytes)", self.bytes.len())
     }
 }
@@ -1544,7 +1543,7 @@ impl PartialEq for OpaqueExpression {
 }
 
 impl Display for UnaryExpressionOp {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use UnaryExpressionOp::*;
         match self {
             ToJson { .. } => write!(f, "TO_JSON"),
@@ -1555,7 +1554,7 @@ impl Display for UnaryExpressionOp {
 }
 
 impl Display for BinaryExpressionOp {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use BinaryExpressionOp::*;
         match self {
             Plus => write!(f, "+"),
@@ -1567,7 +1566,7 @@ impl Display for BinaryExpressionOp {
 }
 
 impl Display for VariadicExpressionOp {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use VariadicExpressionOp::*;
         match self {
             Coalesce => write!(f, "COALESCE"),
@@ -1577,7 +1576,7 @@ impl Display for VariadicExpressionOp {
 }
 
 impl Display for BinaryPredicateOp {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use BinaryPredicateOp::*;
         match self {
             LessThan => write!(f, "<"),
@@ -1599,7 +1598,7 @@ fn format_child_list<T: Display>(children: &[T]) -> String {
 }
 
 impl Display for Expression {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use Expression::*;
         match self {
             Literal(l) => write!(f, "{l}"),
@@ -1704,7 +1703,7 @@ impl Display for Expression {
 }
 
 impl Display for Predicate {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use Predicate::*;
         match self {
             BooleanExpression(expr) => write!(f, "{expr}"),
@@ -1750,7 +1749,7 @@ impl From<ColumnName> for Predicate {
     }
 }
 
-impl<R: Into<Expression>> ops::Add<R> for Expression {
+impl<R: Into<Expression>> std::ops::Add<R> for Expression {
     type Output = Self;
 
     fn add(self, rhs: R) -> Self::Output {
@@ -1758,7 +1757,7 @@ impl<R: Into<Expression>> ops::Add<R> for Expression {
     }
 }
 
-impl<R: Into<Expression>> ops::Sub<R> for Expression {
+impl<R: Into<Expression>> std::ops::Sub<R> for Expression {
     type Output = Self;
 
     fn sub(self, rhs: R) -> Self {
@@ -1766,7 +1765,7 @@ impl<R: Into<Expression>> ops::Sub<R> for Expression {
     }
 }
 
-impl<R: Into<Expression>> ops::Mul<R> for Expression {
+impl<R: Into<Expression>> std::ops::Mul<R> for Expression {
     type Output = Self;
 
     fn mul(self, rhs: R) -> Self {
@@ -1774,7 +1773,7 @@ impl<R: Into<Expression>> ops::Mul<R> for Expression {
     }
 }
 
-impl<R: Into<Expression>> ops::Div<R> for Expression {
+impl<R: Into<Expression>> std::ops::Div<R> for Expression {
     type Output = Self;
 
     fn div(self, rhs: R) -> Self {
@@ -1797,11 +1796,9 @@ impl<'a> ExpressionTransform<'a> for GetColumnReferences<'a> {
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;
-    use std::iter;
 
     use serde::Serialize;
     use serde::de::DeserializeOwned;
-    use serde_json::{from_str, to_string};
 
     use super::{
         DataType, Expression as Expr, MapToStructOptions, Predicate as Pred, UnaryExpressionOp,
@@ -1811,8 +1808,8 @@ mod tests {
 
     /// Helper function to verify roundtrip serialization/deserialization
     fn assert_roundtrip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
-        let json = to_string(value).expect("serialization should succeed");
-        let deserialized: T = from_str(&json).expect("deserialization should succeed");
+        let json = serde_json::to_string(value).expect("serialization should succeed");
+        let deserialized: T = serde_json::from_str(&json).expect("deserialization should succeed");
         assert_eq!(value, &deserialized, "roundtrip should preserve value");
     }
 
@@ -1991,14 +1988,18 @@ mod tests {
     mod serde_tests {
         use std::sync::Arc;
 
-        use serde_json::{from_value, to_string, to_value};
-
         use super::assert_roundtrip;
+        use crate::KernelResult;
         use crate::expressions::scalars::{ArrayData, DecimalData, MapData, StructData};
         use crate::expressions::{
             BinaryExpressionOp, BinaryPredicateOp, ColumnName, Expression,
-            ExpressionStructPatchBuilder, MapToStructOptions, Predicate, Scalar, UnaryExpressionOp,
+            ExpressionStructPatchBuilder, MapToStructOptions, OpaqueExpressionOp,
+            OpaquePredicateOp, Predicate, Scalar, ScalarExpressionEvaluator, UnaryExpressionOp,
             col, column_name, expr, lit, null_lit,
+        };
+        use crate::kernel_predicates::{
+            DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
+            IndirectDataSkippingPredicateEvaluator,
         };
         use crate::mumbling::tests::encode_positions;
         use crate::schema::{ArrayType, DataType, DecimalType, MapType, schema_ref};
@@ -2156,9 +2157,9 @@ mod tests {
                 "Invalid expression evaluation: MUMBLING_BITMAP_CONTAINS bitmap does not parse",
             );
             let pred = Predicate::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("v"));
-            let mut json = to_value(pred.unwrap()).unwrap();
+            let mut json = serde_json::to_value(pred.unwrap()).unwrap();
             json["MumblingBitmapContains"]["bitmap"] = serde_json::json!([1, 2, 3]);
-            let err = from_value::<Predicate>(json).unwrap_err();
+            let err = serde_json::from_value::<Predicate>(json).unwrap_err();
             assert!(err.to_string().contains("bitmap does not parse"), "{err}");
         }
 
@@ -2186,7 +2187,8 @@ mod tests {
 
         #[test]
         fn test_safe_cast_serializes_without_options() {
-            let json = to_value(Expression::cast(col!("n"), DataType::INTEGER)).unwrap();
+            let json =
+                serde_json::to_value(Expression::cast(col!("n"), DataType::INTEGER)).unwrap();
             assert_eq!(json["Cast"].get("options"), None);
         }
 
@@ -2310,16 +2312,19 @@ mod tests {
         fn test_map_to_struct_options_wire_defaults() {
             // Default options stay absent from the serialized shape.
             let default = Expression::map_to_struct(col!("pv"), MapToStructOptions::default());
-            let default_json = to_value(&default).unwrap();
+            let default_json = serde_json::to_value(&default).unwrap();
             assert!(default_json.pointer("/MapToStruct/options").is_none());
-            assert_eq!(from_value::<Expression>(default_json).unwrap(), default);
+            assert_eq!(
+                serde_json::from_value::<Expression>(default_json).unwrap(),
+                default
+            );
 
             // Explicit UTC is configured input and remains on the wire.
             let explicit_utc = Expression::map_to_struct(
                 col!("pv"),
                 MapToStructOptions::default().with_timestamp_timezone("UTC"),
             );
-            let explicit_utc_json = to_value(&explicit_utc).unwrap();
+            let explicit_utc_json = serde_json::to_value(&explicit_utc).unwrap();
             assert_eq!(
                 explicit_utc_json.pointer("/MapToStruct/options/timestamp_timezone"),
                 Some(&serde_json::json!("UTC"))
@@ -2451,9 +2456,6 @@ mod tests {
 
         #[test]
         fn test_opaque_expression_serialize_fails() {
-            use crate::KernelResult;
-            use crate::expressions::{OpaqueExpressionOp, ScalarExpressionEvaluator};
-
             #[derive(Debug, PartialEq)]
             struct TestOpaqueExprOp;
 
@@ -2471,19 +2473,12 @@ mod tests {
             }
 
             let expr = Expression::opaque(TestOpaqueExprOp, [lit(1)]);
-            let result = to_string(&expr);
+            let result = serde_json::to_string(&expr);
             assert_result_error_with_message(result, "Cannot serialize an Opaque Expression");
         }
 
         #[test]
         fn test_opaque_predicate_serialize_fails() {
-            use crate::KernelResult;
-            use crate::expressions::{OpaquePredicateOp, ScalarExpressionEvaluator};
-            use crate::kernel_predicates::{
-                DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
-                IndirectDataSkippingPredicateEvaluator,
-            };
-
             #[derive(Debug, PartialEq)]
             struct TestOpaquePredOp;
 
@@ -2519,7 +2514,7 @@ mod tests {
             }
 
             let pred = Predicate::opaque(TestOpaquePredOp, [lit(1)]);
-            let result = to_string(&pred);
+            let result = serde_json::to_string(&pred);
             assert_result_error_with_message(result, "Cannot serialize an Opaque Predicate");
         }
     }
@@ -2549,13 +2544,13 @@ mod tests {
 
     #[test]
     fn empty_and_from_returns_identity_literal() {
-        let result = Pred::and_from(iter::empty());
+        let result = Pred::and_from(std::iter::empty());
         assert_eq!(result, Pred::TRUE);
     }
 
     #[test]
     fn empty_or_from_returns_identity_literal() {
-        let result = Pred::or_from(iter::empty());
+        let result = Pred::or_from(std::iter::empty());
         assert_eq!(result, Pred::FALSE);
     }
 }

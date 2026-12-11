@@ -1,25 +1,22 @@
-use std::error;
 use std::sync::Arc;
 
-use ::test_utils::assert_result_error_with_message;
 use rstest::rstest;
-use serde_json::{Value, json, to_value};
+use serde_json::{Value, json};
 use url::Url;
 
 use super::CheckpointResult;
 use crate::actions::Protocol;
 use crate::arrow::array::{AsArray as _, StringArray, StructArray};
-use crate::arrow::buffer::NullBuffer;
 use crate::arrow::record_batch::RecordBatch;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::expressions::TryFromStructRows;
 use crate::schema::{DataType, StructField, StructType, ToSchema};
 use crate::table_features::TableFeature;
-use crate::{EngineData, KernelError, KernelResult, KernelResultIterator, checkpoint};
+use crate::{EngineData, KernelError, KernelResult, KernelResultIterator, arrow, checkpoint};
 
 fn result_rows() -> KernelResult<Vec<Value>> {
-    let metadata = to_value(checkpoint::tests::create_metadata_action())?;
+    let metadata = serde_json::to_value(checkpoint::tests::create_metadata_action())?;
     Ok(vec![json!({
         "statistics": {"numActions": 2, "numOfAddFiles": 0, "sizeInBytes": 17},
         "root": {
@@ -86,7 +83,7 @@ fn checkpoint_result_rejects_invalid_payloads(
     let mut rows = result_rows()?;
     edit(&mut rows);
     let result = CheckpointResult::collect_batches(result_batches(result_batch(&rows)?, 1));
-    assert_result_error_with_message(result, expected_error);
+    ::test_utils::assert_result_error_with_message(result, expected_error);
     Ok(())
 }
 
@@ -110,7 +107,7 @@ fn checkpoint_result_requires_one_complete_row(
     let result = CheckpointResult::collect_batches(batches);
     // THEN: exactly one complete descriptor is required and its payload values are retained.
     if let Some(message) = expected_error {
-        assert_result_error_with_message(result, message);
+        ::test_utils::assert_result_error_with_message(result, message);
     } else {
         let result = result?;
         assert_eq!(result.statistics.num_actions, 2);
@@ -122,8 +119,8 @@ fn checkpoint_result_requires_one_complete_row(
         );
         assert_eq!(result.root.size, 17);
         assert_eq!(result.root.last_modified, 19);
-        assert_eq!(to_value(result.protocol)?, rows[0]["protocol"]);
-        assert_eq!(to_value(result.meta_data)?, rows[0]["metaData"]);
+        assert_eq!(serde_json::to_value(result.protocol)?, rows[0]["protocol"]);
+        assert_eq!(serde_json::to_value(result.meta_data)?, rows[0]["metaData"]);
     }
     Ok(())
 }
@@ -135,7 +132,7 @@ fn checkpoint_result_requires_one_complete_row(
 #[case("metaData")]
 fn checkpoint_result_rejects_hidden_children_of_null_payload(
     #[case] field: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a NULL required payload whose children still contain values.
     let batch = result_batch(&result_rows()?)?;
     let index = batch.schema().index_of(field)?;
@@ -144,7 +141,7 @@ fn checkpoint_result_rejects_hidden_children_of_null_payload(
     columns[index] = Arc::new(StructArray::new(
         payload.fields().clone(),
         payload.columns().to_vec(),
-        Some(NullBuffer::new_null(1)),
+        Some(arrow::buffer::NullBuffer::new_null(1)),
     ));
     let batch = RecordBatch::try_new(batch.schema(), columns)?;
     // WHEN: the descriptor is decoded and its payloads are validated.
@@ -159,7 +156,7 @@ fn checkpoint_result_rejects_hidden_children_of_null_payload(
             "payload present=false",
         );
     } else {
-        assert_result_error_with_message(result, "cannot be null");
+        ::test_utils::assert_result_error_with_message(result, "cannot be null");
     }
     Ok(())
 }

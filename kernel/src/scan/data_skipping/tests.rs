@@ -1,8 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
 
 use rstest::rstest;
-use url::Url;
 
 use super::*;
 use crate::expressions::{col, column_expr_ref, column_name, expr, lit, null_lit};
@@ -1704,8 +1702,8 @@ use crate::engine::sync::SyncEngine;
 
 /// Counts files selected after data skipping for the given predicate and table.
 fn count_selected(table_dir: &str, pred: PredicateRef) -> usize {
-    let path = fs::canonicalize(PathBuf::from(table_dir)).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from(table_dir)).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
     let scan = Snapshot::builder_for(url)
         .build(engine.as_ref())

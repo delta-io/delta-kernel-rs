@@ -372,9 +372,7 @@ fn read_scan_file(
 mod tests {
     use std::sync::Arc;
 
-    use delta_kernel::try_parse_uri;
     use rstest::rstest;
-    use url::Url;
 
     use crate::Predicate;
     use crate::committer::FileSystemCommitter;
@@ -392,7 +390,7 @@ mod tests {
     fn simple_table_changes_scan_builder() {
         let path = "./tests/data/table-with-cdf";
         let engine = Box::new(SyncEngine::new());
-        let url = try_parse_uri(path).unwrap();
+        let url = delta_kernel::try_parse_uri(path).unwrap();
 
         // A field in the schema goes from being nullable to non-nullable
         let table_changes = TableChanges::try_new(url, engine.as_ref(), 0, Some(1)).unwrap();
@@ -450,7 +448,7 @@ mod tests {
     fn projected_and_filtered_table_changes_scan_builder() {
         let path = "./tests/data/table-with-cdf";
         let engine = Box::new(SyncEngine::new());
-        let url = try_parse_uri(path).unwrap();
+        let url = delta_kernel::try_parse_uri(path).unwrap();
 
         // A field in the schema goes from being nullable to non-nullable
         let table_changes = TableChanges::try_new(url, engine.as_ref(), 0, Some(1)).unwrap();
@@ -513,7 +511,7 @@ mod tests {
     fn cdf_scan_rejects_row_tracking_metadata(#[case] metadata_spec: MetadataColumnSpec) {
         let path = "./tests/data/table-with-cdf";
         let engine = SyncEngine::new();
-        let url = try_parse_uri(path).unwrap();
+        let url = delta_kernel::try_parse_uri(path).unwrap();
         let table_changes = TableChanges::try_new(url, &engine, 0, Some(1)).unwrap();
         let schema = Arc::new(
             table_changes
@@ -552,7 +550,7 @@ mod tests {
             .unwrap()
             .unwrap_committed();
 
-        let url = Url::parse(url_str).unwrap();
+        let url = url::Url::parse(url_str).unwrap();
         // This regression validates predicate resolution at build time, which is independent
         // of the CDF version span. A wider range would require a second commit with real
         // change data (see LocalMockTable).
@@ -578,7 +576,7 @@ mod tests {
     fn cdf_predicate_on_unprojected_cdf_metadata_column_builds_but_is_no_op() {
         let path = "./tests/data/table-with-cdf";
         let engine = Box::new(SyncEngine::new());
-        let url = try_parse_uri(path).unwrap();
+        let url = delta_kernel::try_parse_uri(path).unwrap();
         let table_changes = TableChanges::try_new(url, engine.as_ref(), 0, Some(1)).unwrap();
 
         // Project only "id"; predicate references unprojected `_commit_version`.

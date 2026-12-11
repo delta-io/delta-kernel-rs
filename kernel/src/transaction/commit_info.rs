@@ -211,10 +211,10 @@ impl RowVisitor for CommitInfoTagsVisitor {
 mod tests {
     use std::sync::Arc;
 
-    use uuid::Uuid;
-
     use super::CommitInfoTagsVisitor;
     use crate::actions::CommitInfo;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::actions::LastManifestCommit;
     use crate::arrow::array::{
         Array, ArrayRef, AsArray, BooleanArray, Int64Array, MapArray, MapBuilder,
         RecordBatchOptions, StringArray, StringBuilder, StructArray,
@@ -404,7 +404,7 @@ mod tests {
         assert!(!get_str(commit_info, "kernelVersion").is_empty());
         assert!(get_map(commit_info, "operationParameters").len() == 0);
         assert!(get_map(commit_info, "operationMetrics").is_empty());
-        assert!(Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
+        assert!(uuid::Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
         assert!(get_i64(commit_info, "timestamp") > 0);
         assert_eq!(get_i64(commit_info, "inCommitTimestamp"), 134_000_000);
         assert_eq!(get_str(commit_info, "engineInfo"), "test_engine/1.0");
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(metrics.len(), 1);
         assert_eq!(get_str(&metrics, "key"), "current_metric");
         assert_eq!(get_str(&metrics, "value"), "1");
-        assert!(Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
+        assert!(uuid::Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
         assert!(get_i64(commit_info, "timestamp") > 0);
         assert_eq!(get_i64(commit_info, "inCommitTimestamp"), 134_000_000);
         assert_eq!(get_str(commit_info, "engineInfo"), "test_engine/1.0");
@@ -691,8 +691,6 @@ mod tests {
     fn test_build_commit_info_last_manifest_commit(
         #[case] last_manifest_commit: Option<(i64, i64)>,
     ) {
-        use crate::actions::LastManifestCommit;
-
         let (engine, txn) = make_txn(None).unwrap();
         let mut commit_info = make_kernel_commit_info();
         commit_info.set_last_manifest_commit(last_manifest_commit.map(

@@ -1,9 +1,8 @@
 use std::collections::HashMap;
-use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Value, from_slice, json, to_string};
+use serde_json::{Value, from_slice, json};
 use tempfile::tempdir;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use test_utils::assert_result_error_with_message;
@@ -288,7 +287,7 @@ pub(super) async fn write_commit_to_store(
 ) -> KernelResult<()> {
     let json_lines: Vec<String> = actions
         .into_iter()
-        .map(|action| to_string(&action).expect("action to string"))
+        .map(|action| serde_json::to_string(&action).expect("action to string"))
         .collect();
     let content = json_lines.join("\n");
     let commit_path = delta_path_for_version(version, "json");
@@ -722,7 +721,10 @@ async fn test_no_checkpoint_on_unpublished_snapshot() -> Result<()> {
     );
     let add_action = Action::Add(Add::default());
     store
-        .put(&staged_commit_path, to_string(&add_action).unwrap().into())
+        .put(
+            &staged_commit_path,
+            serde_json::to_string(&add_action).unwrap().into(),
+        )
         .await
         .unwrap();
 
@@ -905,7 +907,7 @@ async fn test_checkpoint_preserves_domain_metadata() -> Result<()> {
     let tmp_dir = tempdir().unwrap();
     let table_path = tmp_dir.path();
     let table_url = Url::from_directory_path(table_path).unwrap();
-    fs::create_dir_all(table_path.join("_delta_log")).unwrap();
+    std::fs::create_dir_all(table_path.join("_delta_log")).unwrap();
 
     // ===== Create Table =====
     let commit0 = [
@@ -930,7 +932,7 @@ async fn test_checkpoint_preserves_domain_metadata() -> Result<()> {
     ]
     .map(|j| j.to_string())
     .join("\n");
-    fs::write(
+    std::fs::write(
         table_path.join("_delta_log/00000000000000000000.json"),
         commit0,
     )
@@ -979,7 +981,7 @@ async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> Result<()> {
     let tmp_dir = tempdir().unwrap();
     let table_path = tmp_dir.path();
     let table_url = Url::from_directory_path(table_path).unwrap();
-    fs::create_dir_all(table_path.join("_delta_log")).unwrap();
+    std::fs::create_dir_all(table_path.join("_delta_log")).unwrap();
 
     // ===== Create Table with domainMetadata feature =====
     let commit0 = [
@@ -1004,7 +1006,7 @@ async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> Result<()> {
     ]
     .map(|j| j.to_string())
     .join("\n");
-    fs::write(
+    std::fs::write(
         table_path.join("_delta_log/00000000000000000000.json"),
         commit0,
     )

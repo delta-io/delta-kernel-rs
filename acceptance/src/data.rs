@@ -1,4 +1,3 @@
-use std::slice;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::RecordBatch;
@@ -57,10 +56,10 @@ pub fn assert_data_matches(
     assert_schema_fields_match(all_data.schema().as_ref(), expected.schema().as_ref())?;
 
     // Format both batches as strings for order-independent comparison
-    let actual_str = pretty_format_batches(slice::from_ref(&all_data))
+    let actual_str = pretty_format_batches(std::slice::from_ref(&all_data))
         .map_err(|e| KernelError::generic(format!("Failed to format actual: {}", e)))?
         .to_string();
-    let expected_str = pretty_format_batches(slice::from_ref(&expected))
+    let expected_str = pretty_format_batches(std::slice::from_ref(&expected))
         .map_err(|e| KernelError::generic(format!("Failed to format expected: {}", e)))?
         .to_string();
 

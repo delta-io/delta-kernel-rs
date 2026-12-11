@@ -1,6 +1,5 @@
 //! Integration tests for parsed-stats output.
 
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::Snapshot;
@@ -19,7 +18,7 @@ use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::table_features::ColumnMappingMode;
 use rstest::rstest;
-use serde_json::{Map, Value, from_str, json, to_string};
+use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::table_builder::{FeatureSet, LogState, TableConfig, unpartitioned, version_latest};
 use test_utils::{
@@ -36,7 +35,7 @@ use crate::common::write_utils::{load_existing_single_file_checkpoint_path, set_
 // TODO: cover interval columns once the default engine supports writing/stats for them.
 fn assert_stats_struct_matches_json(
     struct_array: &StructArray,
-    json_object: &Map<String, Value>,
+    json_object: &serde_json::Map<String, serde_json::Value>,
     row_idx: usize,
     field_path: &str,
 ) {
@@ -53,7 +52,7 @@ fn assert_stats_struct_matches_json(
             continue;
         }
         match json_val {
-            Value::Number(n) => {
+            serde_json::Value::Number(n) => {
                 if let Some(arr) = col.as_any().downcast_ref::<Int8Array>() {
                     assert_eq!(
                         n.as_i64().unwrap(),
@@ -103,7 +102,7 @@ fn assert_stats_struct_matches_json(
                     panic!("{path}: expected numeric array, got {:?}", col.data_type());
                 }
             }
-            Value::String(s) => {
+            serde_json::Value::String(s) => {
                 let format_options = FormatOptions::default()
                     .with_display_error(true)
                     .with_timestamp_format(Some("%Y-%m-%dT%H:%M:%S%.3f"))
@@ -113,7 +112,7 @@ fn assert_stats_struct_matches_json(
                 let actual = formatter.value(row_idx).to_string();
                 assert_eq!(&actual, s, "{path} mismatch at row {row_idx}");
             }
-            Value::Object(sub_obj) => {
+            serde_json::Value::Object(sub_obj) => {
                 let sub_struct = col
                     .as_any()
                     .downcast_ref::<StructArray>()
@@ -122,7 +121,7 @@ fn assert_stats_struct_matches_json(
                     });
                 assert_stats_struct_matches_json(sub_struct, sub_obj, row_idx, &path);
             }
-            Value::Null => {
+            serde_json::Value::Null => {
                 assert!(
                     col.is_null(row_idx),
                     "{path}: JSON is null but parsed is non-null at row {row_idx}"
@@ -197,8 +196,8 @@ fn scan_metadata_with_stats_columns_kernel_written(
                 continue;
             }
 
-            let json_stats: Value =
-                from_str(stats_json.value(i)).expect("stats JSON should be valid");
+            let json_stats: serde_json::Value =
+                serde_json::from_str(stats_json.value(i)).expect("stats JSON should be valid");
 
             let json_num = json_stats
                 .get(NUM_RECORDS)
@@ -241,7 +240,7 @@ fn scan_metadata_with_stats_columns_kernel_written(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_preserves_missing_empty_and_populated_stats_shapes()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table path should be a valid directory URL")?;
@@ -291,7 +290,7 @@ async fn checkpoint_preserves_missing_empty_and_populated_stats_shapes()
         }),
     ]
     .into_iter()
-    .map(|action| to_string(&action))
+    .map(|action| serde_json::to_string(&action))
     .collect::<Result<Vec<_>, _>>()?
     .join("\n");
     let store = LocalFileSystem::new();
@@ -368,7 +367,7 @@ fn json_stats_truncate_timestamps_to_milliseconds() {
         let stats_json = get_column!(filtered_batch, "stats", StringArray);
 
         for i in 0..filtered_batch.num_rows() {
-            let json: Value = from_str(stats_json.value(i)).unwrap();
+            let json: serde_json::Value = serde_json::from_str(stats_json.value(i)).unwrap();
             for bound in [MIN_VALUES, MAX_VALUES] {
                 for (col, rendered) in json[bound].as_object().unwrap() {
                     let Some(ts) = rendered.as_str().filter(|s| s.contains('T')) else {

@@ -34,7 +34,3 @@ repository = "https://github.com/delta-io/delta-kernel-rs"
 readme = "README.md"
 rust-version = "1.95"
 version = "0.31.0"
-
-[workspace.lints.clippy]
-# Keep this policy in sync with the local tables in kernel/Cargo.toml and ffi/Cargo.toml.
-absolute_paths = "warn"

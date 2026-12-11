@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
-use serde_json::{from_slice, to_vec};
 use tracing::{Span, info_span};
 
 use crate::log_replay::{ActionsBatch, ParallelLogReplayProcessor};
@@ -223,7 +222,7 @@ impl ParallelState {
     #[allow(unused)]
     pub fn into_bytes(self) -> KernelResult<Vec<u8>> {
         let state = self.into_serializable_state()?;
-        to_vec(&state).map_err(|e| {
+        serde_json::to_vec(&state).map_err(|e| {
             KernelError::generic(format!("Failed to serialize ParallelState to bytes: {e}"))
         })
     }
@@ -238,7 +237,8 @@ impl ParallelState {
     /// - `bytes`: The serialized bytes from a previous `into_bytes()` call
     #[allow(unused)]
     pub fn from_bytes(engine: &dyn Engine, bytes: &[u8]) -> KernelResult<Self> {
-        let state: SerializableScanState = from_slice(bytes).map_err(KernelError::MalformedJson)?;
+        let state: SerializableScanState =
+            serde_json::from_slice(bytes).map_err(KernelError::MalformedJson)?;
         Self::from_serializable_state(engine, state)
     }
 }

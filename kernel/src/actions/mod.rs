@@ -3,22 +3,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use std::iter;
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData, internal_api};
 use derive_more::Constructor;
-#[cfg(any(test, feature = "adaptive-metadata-in-dev"))]
-use serde::de;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use serde::{Serializer, ser};
-use serde_json::{Error as JsonError, to_string};
 use tracing::warn;
 use url::Url;
-use uuid::Uuid;
 use visitors::{MetadataVisitor, ProtocolVisitor};
 
 use self::deletion_vector::DeletionVectorDescriptor;
@@ -442,7 +434,7 @@ impl Metadata {
         }
 
         Ok(Self {
-            id: Uuid::new_v4().to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
             name,
             description,
             // As of Delta Lake 0.3.0, user-facing APIs only allow the creation of tables where
@@ -450,7 +442,7 @@ impl Metadata {
             // both for legacy reasons and to enable possible support for other formats in the
             // future (See delta-io/delta#87).
             format: Format::default(),
-            schema_string: Arc::new(to_string(&schema)?),
+            schema_string: Arc::new(serde_json::to_string(&schema)?),
             partition_columns,
             created_time: Some(created_time),
             configuration,
@@ -550,7 +542,7 @@ impl Metadata {
     #[internal_api]
     pub(crate) fn with_schema(self, schema: SchemaRef) -> KernelResult<Self> {
         Ok(Self {
-            schema_string: Arc::new(to_string(&schema)?),
+            schema_string: Arc::new(serde_json::to_string(&schema)?),
             ..self
         })
     }
@@ -992,7 +984,7 @@ impl CommitInfo {
             kernel_version: Some(format!("v{KERNEL_VERSION}")),
             is_blind_append: is_blind_append.then_some(true),
             engine_info,
-            txn_id: Some(Uuid::new_v4().to_string()),
+            txn_id: Some(uuid::Uuid::new_v4().to_string()),
             tags: None,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             data_change: None,
@@ -1667,8 +1659,8 @@ impl Serialize for CheckpointAction {
     /// `try_into_scalar` (`checkpointMetadata`, `contentRoot`, `protocol`, `metaData`,
     /// then `txn`, `domainMetadata`, and the `txn`/`domainMetadata` sidecars). Validates first,
     /// so an invalid action can never be written through serde either.
-    fn serialize<S: Serializer>(&self, serializer: S) -> KernelResult<S::Ok, S::Error> {
-        self.validate().map_err(ser::Error::custom)?;
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> KernelResult<S::Ok, S::Error> {
+        self.validate().map_err(serde::ser::Error::custom)?;
         let checkpoint_metadata = CheckpointMetadata {
             version: self.version,
             tags: None,
@@ -1721,7 +1713,7 @@ impl<'de> Deserialize<'de> for CheckpointAction {
     /// whereas the visitor skips it for forward compatibility.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> KernelResult<Self, D::Error> {
         let elements = Vec::<CheckpointActionElement>::deserialize(deserializer)?;
-        Self::from_elements(elements).map_err(de::Error::custom)
+        Self::from_elements(elements).map_err(serde::de::Error::custom)
     }
 }
 
@@ -1732,9 +1724,9 @@ impl<'de> Deserialize<'de> for CheckpointAction {
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn content_sidecar_element(type_str: &str, sidecar: Sidecar) -> KernelResult<Scalar> {
     let sidecar: StructData = sidecar.into();
-    let fields = iter::once(StructField::not_null("type", DataType::STRING))
+    let fields = std::iter::once(StructField::not_null("type", DataType::STRING))
         .chain(sidecar.fields().cloned());
-    let values = iter::once(Scalar::from(type_str))
+    let values = std::iter::once(Scalar::from(type_str))
         .chain(sidecar.values().iter().cloned())
         .collect();
     let schema = Arc::new(StructType::try_new(fields)?);
@@ -2166,7 +2158,7 @@ impl DomainMetadata {
 }
 
 /// Classifies persisted schema failures while retaining the original Kernel cause.
-fn schema_decode_error(error: JsonError) -> Error {
+fn schema_decode_error(error: serde_json::Error) -> Error {
     // TODO(3421): Replace error-message parsing with structured schema decoder diagnostics.
     let message = error.to_string();
     let diagnostic = if error.line() == 0 {
@@ -2220,17 +2212,10 @@ fn schema_decode_error(error: JsonError) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::error;
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use std::iter;
     use std::sync::Arc;
 
     use rstest::rstest;
-    #[cfg(any(feature = "adaptive-metadata-in-dev", feature = "udt-in-dev"))]
-    use serde_json::Value;
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use serde_json::from_slice;
-    use serde_json::{from_str, from_value, json, to_string, to_value};
+    use serde_json::json;
 
     use super::*;
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -2410,14 +2395,14 @@ mod tests {
         assert_eq!(error.sql_state(), Some("42711"));
         assert_eq!(error.parameters()[0].name(), "duplicateCols");
         assert_eq!(error.parameters()[0].value(), name);
-        let source = error::Error::source(&error)
+        let source = std::error::Error::source(&error)
             .unwrap()
             .downcast_ref::<KernelError>()
             .unwrap();
         let KernelError::MalformedJson(source) = source.without_backtrace() else {
             panic!("expected original JSON error")
         };
-        let original = from_str::<StructType>(&metadata.schema_string).unwrap_err();
+        let original = serde_json::from_str::<StructType>(&metadata.schema_string).unwrap_err();
         assert_eq!(source.to_string(), original.to_string());
         assert_eq!(source.classify(), original.classify());
         assert_eq!(
@@ -2440,7 +2425,7 @@ mod tests {
             matches!(metadata.parse_schema().unwrap_err(), Error::Kernel(error)
             if matches!(error.without_backtrace(), KernelError::MalformedJson(_)))
         );
-        let ordinary = from_str::<StructType>(schema_string).unwrap_err();
+        let ordinary = serde_json::from_str::<StructType>(schema_string).unwrap_err();
         assert!(ordinary.to_string().contains("expected a boolean"));
     }
 
@@ -2460,7 +2445,7 @@ mod tests {
         "ID"
     )]
     fn persisted_udt_preserves_physical_schema_failure_before_invalid_annotation(
-        #[case] physical_type: Value,
+        #[case] physical_type: serde_json::Value,
         #[case] condition: DeltaErrorCondition,
         #[case] parameter: &str,
     ) {
@@ -2494,7 +2479,7 @@ mod tests {
         r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":"Unsupported Delta table type: 'time(6)'","metadata":{}}]}"#
     )]
     fn unrelated_schema_errors_retain_original_json_failure(#[case] schema_string: &str) {
-        let original = from_str::<StructType>(schema_string).unwrap_err();
+        let original = serde_json::from_str::<StructType>(schema_string).unwrap_err();
         let metadata = Metadata {
             schema_string: schema_string.to_owned().into(),
             ..Default::default()
@@ -2525,7 +2510,7 @@ mod tests {
     #[case::unsupported_wrong_format("Unsupported Delta table type: time(6)")]
     #[case::embedded_message("invalid value: Unsupported Delta table type: 'time(6)'")]
     fn schema_error_matching_rejects_other_message_formats(#[case] message: &str) {
-        let original: JsonError = de::Error::custom(message);
+        let original: serde_json::Error = serde::de::Error::custom(message);
         let Error::Kernel(error) = schema_decode_error(original) else {
             panic!("expected Kernel error for {message}")
         };
@@ -2569,7 +2554,7 @@ mod tests {
             schema_string: schema.to_string().into(),
             ..Default::default()
         };
-        let original = from_str::<StructType>(&metadata.schema_string).unwrap_err();
+        let original = serde_json::from_str::<StructType>(&metadata.schema_string).unwrap_err();
         let Error::Delta(error) = metadata.parse_schema().unwrap_err() else {
             panic!("expected Delta error")
         };
@@ -2580,7 +2565,7 @@ mod tests {
         assert_eq!(error.sql_state(), Some("KD009"));
         assert_eq!(error.parameters()[0].name(), "dataType");
         assert_eq!(error.parameters()[0].value(), name);
-        let source = error::Error::source(&error)
+        let source = std::error::Error::source(&error)
             .unwrap()
             .downcast_ref::<KernelError>()
             .unwrap();
@@ -2607,7 +2592,7 @@ mod tests {
         #[case] schema_string: &str,
         #[case] unsupported_first: bool,
     ) {
-        let original = from_str::<StructType>(schema_string).unwrap_err();
+        let original = serde_json::from_str::<StructType>(schema_string).unwrap_err();
         let metadata = Metadata {
             schema_string: schema_string.to_owned().into(),
             ..Default::default()
@@ -2619,7 +2604,7 @@ mod tests {
                     DeltaErrorCondition::DeltaParsingUnsupportedDataType
                 );
                 assert_eq!(error.parameters()[0].value(), "time(6)");
-                let source = error::Error::source(&error)
+                let source = std::error::Error::source(&error)
                     .unwrap()
                     .downcast_ref::<KernelError>()
                     .unwrap();
@@ -2644,7 +2629,7 @@ mod tests {
     #[case::exceeded(332, true)]
     fn parse_schema_nesting_boundary(#[case] depth: usize, #[case] exceeds_limit: bool) {
         let metadata = Metadata {
-            schema_string: Arc::new(to_string(&nested_schema(depth)).unwrap()),
+            schema_string: Arc::new(serde_json::to_string(&nested_schema(depth)).unwrap()),
             ..Default::default()
         };
 
@@ -2727,7 +2712,7 @@ mod tests {
             );
             assert_eq!(error.sql_state(), Some("KD009"));
             assert_eq!(error.parameters()[0].value(), expected_type.unwrap());
-            let source = error::Error::source(&error)
+            let source = std::error::Error::source(&error)
                 .unwrap()
                 .downcast_ref::<KernelError>()
                 .unwrap();
@@ -3268,7 +3253,7 @@ mod tests {
             HashMap::new(),
         )
         .unwrap();
-        let saved_json = to_value(&metadata).unwrap();
+        let saved_json = serde_json::to_value(&metadata).unwrap();
         let copy = metadata.clone();
         assert!(Arc::ptr_eq(&metadata.schema_string, &copy.schema_string));
         let changed = metadata
@@ -3276,8 +3261,8 @@ mod tests {
             .unwrap();
         assert_eq!(copy.parse_schema().unwrap(), *original_schema);
         assert_ne!(changed.schema_string(), copy.schema_string());
-        assert_eq!(to_value(&copy).unwrap(), saved_json);
-        let decoded: Metadata = from_value(saved_json).unwrap();
+        assert_eq!(serde_json::to_value(&copy).unwrap(), saved_json);
+        let decoded: Metadata = serde_json::from_value(saved_json).unwrap();
         assert_eq!(decoded, copy);
     }
 
@@ -3298,7 +3283,10 @@ mod tests {
 
         assert!(!metadata.id.is_empty());
         assert_eq!(metadata.name, Some("test_table".to_string()));
-        assert_eq!(metadata.schema_string.as_str(), to_string(&schema).unwrap());
+        assert_eq!(
+            metadata.schema_string.as_str(),
+            serde_json::to_string(&schema).unwrap()
+        );
         assert_eq!(metadata.created_time, Some(1234567890));
         assert_eq!(metadata.configuration, config);
     }
@@ -3543,14 +3531,14 @@ mod tests {
     #[test]
     fn test_add_tags_deserialization_null_case() {
         let json1 = r#"{"path":"file1.parquet","partitionValues":{},"size":100,"modificationTime":1234567890,"dataChange":true,"tags":null}"#;
-        let add1: Add = from_str(json1).unwrap();
+        let add1: Add = serde_json::from_str(json1).unwrap();
         assert_eq!(add1.tags, None);
     }
 
     #[test]
     fn test_add_tags_deserialization_nullable_values_case() {
         let json2 = r#"{"path":"file2.parquet","partitionValues":{},"size":200,"modificationTime":1234567890,"dataChange":true,"tags":{"INSERTION_TIME":"1677811178336000","NULLABLE_TAG":null}}"#;
-        let add2: Add = from_str(json2).unwrap();
+        let add2: Add = serde_json::from_str(json2).unwrap();
         assert!(add2.tags.is_some());
         let tags = add2.tags.unwrap();
         assert_eq!(tags.len(), 2);
@@ -3564,7 +3552,7 @@ mod tests {
     #[test]
     fn test_add_tags_deserialization_non_null_values_case() {
         let json3 = r#"{"path":"file3.parquet","partitionValues":{},"size":300,"modificationTime":1234567890,"dataChange":true,"tags":{"INSERTION_TIME":"1677811178336000","MIN_INSERTION_TIME":"1677811178336000"}}"#;
-        let add3: Add = from_str(json3).unwrap();
+        let add3: Add = serde_json::from_str(json3).unwrap();
         assert!(add3.tags.is_some());
         let tags = add3.tags.unwrap();
         assert_eq!(tags.len(), 2);
@@ -3600,7 +3588,7 @@ mod tests {
             "backReference":{"manifest":"manifest.parquet","pos":3}
         }"#;
 
-        let add: Add = from_str(json).unwrap();
+        let add: Add = serde_json::from_str(json).unwrap();
         let data: StructData = add.clone().into();
         StructData::try_new(data.schema().clone(), data.values().to_vec())
             .expect("complete add must match its derived schema");
@@ -3643,7 +3631,7 @@ mod tests {
             "dataChange":false
         }"#;
 
-        let add: Add = from_str(json).unwrap();
+        let add: Add = serde_json::from_str(json).unwrap();
         assert!(add.partition_values.is_empty());
         #[cfg(feature = "adaptive-metadata-in-dev")]
         assert!(add.back_reference().is_none());
@@ -3702,7 +3690,7 @@ mod tests {
             panic!("content sidecar should be a struct");
         };
         let expected: Vec<StructField> =
-            iter::once(StructField::not_null("type", DataType::STRING))
+            std::iter::once(StructField::not_null("type", DataType::STRING))
                 .chain(Sidecar::to_schema().into_fields())
                 .collect();
         let actual: Vec<StructField> = content_sidecar.fields().cloned().collect();
@@ -3834,8 +3822,8 @@ mod tests {
         let scalar = sample_checkpoint_action().try_into_scalar()?;
         let data = create_row(&engine, LOG_CHECKPOINT_SCHEMA.clone(), scalar)?;
         let filtered = FilteredEngineData::with_all_rows_selected(data);
-        let bytes = to_json_bytes(iter::once(Ok(filtered)))?;
-        let json: Value = from_slice(&bytes).unwrap();
+        let bytes = to_json_bytes(std::iter::once(Ok(filtered)))?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
         assert_eq!(
             json,
@@ -3954,9 +3942,9 @@ mod tests {
     #[test]
     fn test_checkpoint_action_serde_round_trip() {
         let action = sample_checkpoint_action();
-        let json = to_value(&action).unwrap();
+        let json = serde_json::to_value(&action).unwrap();
         assert!(json.is_array(), "checkpoint action serializes to an array");
-        let back: CheckpointAction = from_value(json).unwrap();
+        let back: CheckpointAction = serde_json::from_value(json).unwrap();
         assert_eq!(back, action);
     }
 
@@ -3974,7 +3962,7 @@ mod tests {
             },
             ..sample_checkpoint_action()
         };
-        let err = to_value(&action).expect_err("invalid action must not serialize");
+        let err = serde_json::to_value(&action).expect_err("invalid action must not serialize");
         assert!(
             err.to_string()
                 .contains("exceeds checkpointMetadata.version"),
@@ -3989,7 +3977,7 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn test_checkpoint_action_serde_omits_checkpoint_metadata_tags() {
-        let json = to_value(sample_checkpoint_action()).unwrap();
+        let json = serde_json::to_value(sample_checkpoint_action()).unwrap();
         let checkpoint_metadata = json
             .as_array()
             .and_then(|elements| elements.first())
@@ -4061,7 +4049,7 @@ mod tests {
         #[case] expected_msg: &str,
     ) {
         let array = format!("[{}]", elements.join(","));
-        let err = from_str::<CheckpointAction>(&array)
+        let err = serde_json::from_str::<CheckpointAction>(&array)
             .expect_err("checkpoint action should fail to fold");
         assert!(
             err.to_string().contains(expected_msg),
@@ -4084,8 +4072,8 @@ mod tests {
             checkpoint_serde_elements::METADATA,
             r#"{"someNewAction":{"foo":1}}"#,
         );
-        let err =
-            from_str::<CheckpointAction>(&array).expect_err("unknown element must fail the parse");
+        let err = serde_json::from_str::<CheckpointAction>(&array)
+            .expect_err("unknown element must fail the parse");
         assert!(
             err.to_string().contains("unknown variant"),
             "expected an unknown-variant error, got: {err}"

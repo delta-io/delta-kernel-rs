@@ -2,20 +2,18 @@
 #![cfg(feature = "adaptive-metadata-in-dev")]
 
 use std::collections::HashMap;
-use std::{error, fs, result};
 
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{DataType, StructField, schema_ref};
 use delta_kernel::snapshot::{Snapshot, SnapshotRef};
 use delta_kernel::transaction::{Transaction, UpdateTableOperation, UpdateTableTransactionBuilder};
-use delta_kernel::{Engine, Error, FileMeta, KernelError, Result};
+use delta_kernel::{Engine, FileMeta, KernelError, Result};
 use rstest::rstest;
-use serde_json::{Value, from_str, json};
-use tempfile::{TempDir, tempdir};
+use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_utils::{
     assert_result_error_with_message, begin_transaction_with, create_table,
-    create_table_with_column_mapping_mode, engine_store_setup, load_and_begin_transaction,
-    read_actions_from_commit,
+    create_table_with_column_mapping_mode, engine_store_setup, read_actions_from_commit,
 };
 use url::Url;
 
@@ -38,8 +36,9 @@ const WRITER_FEATURES: &[&str] = &[
 /// for the table's lifetime.
 async fn setup_adaptive_metadata_table(
     table_name: &str,
-) -> result::Result<(impl Engine + use<>, TempDir, Url, SnapshotRef), Box<dyn error::Error>> {
-    let temp_dir = tempdir()?;
+) -> std::result::Result<(impl Engine + use<>, TempDir, Url, SnapshotRef), Box<dyn std::error::Error>>
+{
+    let temp_dir = tempfile::tempdir()?;
     let dir_url = Url::from_directory_path(temp_dir.path()).expect("valid directory url");
     let (store, engine, table_url) = engine_store_setup(table_name, Some(&dir_url));
     let schema = schema_ref! { nullable "id": INTEGER };
@@ -62,7 +61,7 @@ async fn setup_adaptive_metadata_table(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_with_root_manifest_file_produces_a_self_contained_checkpoint_action()
--> result::Result<(), Box<dyn error::Error>> {
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_checkpoint").await?;
 
@@ -108,7 +107,8 @@ async fn test_with_root_manifest_file_produces_a_self_contained_checkpoint_actio
         .iter()
         .find_map(|e| e.get("metaData"))
         .expect("metaData entry");
-    let schema: Value = from_str(metadata["schemaString"].as_str().unwrap())?;
+    let schema: serde_json::Value =
+        serde_json::from_str(metadata["schemaString"].as_str().unwrap())?;
     let fields = schema["fields"].as_array().expect("schema fields");
     assert!(
         fields
@@ -120,7 +120,8 @@ async fn test_with_root_manifest_file_produces_a_self_contained_checkpoint_actio
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn alter_table_commit_rejects_root_manifest() -> result::Result<(), Box<dyn error::Error>> {
+async fn alter_table_commit_rejects_root_manifest()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, before) =
         setup_adaptive_metadata_table("alter_table_root_manifest").await?;
     let file = FileMeta {
@@ -137,7 +138,7 @@ async fn alter_table_commit_rejects_root_manifest() -> result::Result<(), Box<dy
 
     let error = txn.commit(&engine).unwrap_err();
     assert!(
-        matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
+        matches!(&error, delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(message))
         if message == "ALTER TABLE cannot include manifest writes")
     );
     let fresh = Snapshot::builder_for(table_url).build(&engine)?;
@@ -148,14 +149,14 @@ async fn alter_table_commit_rejects_root_manifest() -> result::Result<(), Box<dy
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions()
--> result::Result<(), Box<dyn error::Error>> {
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_merge").await?;
 
     let txn = begin_transaction_with(
         snapshot,
         &engine,
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| {
@@ -174,7 +175,7 @@ async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions()
     let txn = begin_transaction_with(
         snapshot,
         &engine,
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| {
@@ -222,7 +223,7 @@ async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions()
 
 #[tokio::test]
 async fn test_with_root_manifest_file_requires_the_feature()
--> result::Result<(), Box<dyn error::Error>> {
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (store, engine, table_url) = engine_store_setup("root_manifest_file_no_feature", None);
     let schema = schema_ref! { nullable "id": INTEGER };
     create_table(store, table_url.clone(), schema, &[], true, vec![], vec![]).await?;
@@ -232,8 +233,8 @@ async fn test_with_root_manifest_file_requires_the_feature()
         last_modified: 0,
         size: 1024,
     };
-    let result =
-        load_and_begin_transaction(table_url.as_str(), &engine)?.with_root_manifest_file(file);
+    let result = test_utils::load_and_begin_transaction(table_url.as_str(), &engine)?
+        .with_root_manifest_file(file);
     assert_result_error_with_message(
         result,
         "root manifest file commit requires the adaptiveMetadata-preview feature",
@@ -242,7 +243,10 @@ async fn test_with_root_manifest_file_requires_the_feature()
 }
 
 /// Returns the single `commitInfo` action written at `version`.
-fn commit_info_at(table_url: &Url, version: u64) -> result::Result<Value, Box<dyn error::Error>> {
+fn commit_info_at(
+    table_url: &Url,
+    version: u64,
+) -> std::result::Result<Value, Box<dyn std::error::Error>> {
     let mut commit_infos = read_actions_from_commit(table_url, version, "commitInfo")?;
     assert_eq!(
         commit_infos.len(),
@@ -273,7 +277,7 @@ fn begin_with_data_change(
 async fn test_commit_info_data_change(
     #[values(false, true)] data_change: bool,
     #[values(false, true)] root_manifest: bool,
-) -> result::Result<(), Box<dyn error::Error>> {
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("commit_info_data_change").await?;
 
@@ -308,12 +312,12 @@ async fn test_commit_info_data_change(
 async fn test_commit_info_records_data_change_and_last_manifest_commit(
     #[values(true, false)] data_change: bool,
     #[values(true, false)] crc_at_read_version: bool,
-) -> result::Result<(), Box<dyn error::Error>> {
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("commit_info_last_manifest_commit").await?;
     let assert_commit_info = |version: u64,
                               expected_last_manifest_commit: &Value|
-     -> result::Result<(), Box<dyn error::Error>> {
+     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let commit_info = commit_info_at(&table_url, version)?;
         assert_eq!(commit_info["dataChange"], json!(data_change));
         assert_eq!(
@@ -324,19 +328,20 @@ async fn test_commit_info_records_data_change_and_last_manifest_commit(
         );
         Ok(())
     };
-    let commit_root_manifest = |snapshot: SnapshotRef,
-                                version: u64|
-     -> result::Result<SnapshotRef, Box<dyn error::Error>> {
-        let file = FileMeta {
-            location: table_url.join(&format!("metadata/root-v{version}.parquet"))?,
-            last_modified: 0,
-            size: 1024,
+    let commit_root_manifest =
+        |snapshot: SnapshotRef,
+         version: u64|
+         -> std::result::Result<SnapshotRef, Box<dyn std::error::Error>> {
+            let file = FileMeta {
+                location: table_url.join(&format!("metadata/root-v{version}.parquet"))?,
+                last_modified: 0,
+                size: 1024,
+            };
+            Ok(begin_with_data_change(snapshot, &engine, data_change)?
+                .with_root_manifest_file(file)?
+                .commit(&engine)?
+                .unwrap_post_commit_snapshot())
         };
-        Ok(begin_with_data_change(snapshot, &engine, data_change)?
-            .with_root_manifest_file(file)?
-            .commit(&engine)?
-            .unwrap_post_commit_snapshot())
-    };
 
     // v1: log commit before any manifest commit.
     let snapshot = begin_with_data_change(snapshot, &engine, data_change)?
@@ -366,22 +371,22 @@ async fn test_commit_info_records_data_change_and_last_manifest_commit(
         .to_file_path()
         .expect("file url")
         .join("_delta_log/00000000000000000004.crc");
-    let crc: Value = from_str(&fs::read_to_string(crc_path)?)?;
+    let crc: Value = serde_json::from_str(&std::fs::read_to_string(crc_path)?)?;
     assert_eq!(crc["lastManifestCommit"], expected_last_manifest_commit);
     Ok(())
 }
 
 #[tokio::test]
 async fn test_commit_info_omits_adaptive_metadata_fields_without_the_feature()
--> result::Result<(), Box<dyn error::Error>> {
-    let temp_dir = tempdir()?;
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
     let dir_url = Url::from_directory_path(temp_dir.path()).expect("valid directory url");
     let (store, engine, table_url) =
         engine_store_setup("commit_info_no_adaptive_metadata", Some(&dir_url));
     let schema = schema_ref! { nullable "id": INTEGER };
     create_table(store, table_url.clone(), schema, &[], true, vec![], vec![]).await?;
 
-    load_and_begin_transaction(table_url.as_str(), &engine)?
+    test_utils::load_and_begin_transaction(table_url.as_str(), &engine)?
         .commit(&engine)?
         .unwrap_committed();
 
@@ -403,7 +408,7 @@ fn commit_around_root_manifest(
     before: Configure,
     manifest: Configure,
     after: Configure,
-) -> result::Result<SnapshotRef, Box<dyn error::Error>> {
+) -> std::result::Result<SnapshotRef, Box<dyn std::error::Error>> {
     let commit = |snapshot, configure, root_manifest: Option<FileMeta>| {
         let mut txn = begin_transaction_with(
             snapshot,
@@ -416,7 +421,7 @@ fn commit_around_root_manifest(
         if let Some(file) = root_manifest {
             txn = txn.with_root_manifest_file(file)?;
         }
-        Ok::<_, Box<dyn error::Error>>(txn.commit(engine)?.unwrap_post_commit_snapshot())
+        Ok::<_, Box<dyn std::error::Error>>(txn.commit(engine)?.unwrap_post_commit_snapshot())
     };
     let root_manifest = FileMeta {
         location: table_url.join("metadata/root-v2.parquet")?,
@@ -431,7 +436,7 @@ fn commit_around_root_manifest(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_app_id_versions_read_across_a_root_manifest_commit()
--> result::Result<(), Box<dyn error::Error>> {
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_app_id_versions").await?;
 
@@ -464,7 +469,7 @@ async fn test_app_id_versions_read_across_a_root_manifest_commit()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_domain_metadata_read_across_a_root_manifest_commit()
--> result::Result<(), Box<dyn error::Error>> {
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_domain_metadata").await?;
 

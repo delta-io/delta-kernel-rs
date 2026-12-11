@@ -456,20 +456,14 @@ impl UrlExt for Url {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-    use std::{future, thread};
-
     use delta_kernel::object_store::local::LocalFileSystem;
-    use tempfile::tempdir;
-    use test_utils::TestCancellationToken;
     use test_utils::engine_contract::test_arrow_engine;
-    use tokio::runtime::Builder;
 
     use super::*;
 
     #[test]
     fn test_default_engine() {
-        let tmp = tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(tmp.path()).unwrap();
         let object_store = Arc::new(LocalFileSystem::new());
         let engine = DefaultEngineBuilder::new(object_store).build();
@@ -487,7 +481,7 @@ mod tests {
 
     #[test]
     fn test_default_engine_builder_new_and_build() {
-        let tmp = tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(tmp.path()).unwrap();
         let object_store = Arc::new(LocalFileSystem::new());
         let engine = DefaultEngineBuilder::new(object_store).build();
@@ -496,8 +490,11 @@ mod tests {
 
     #[test]
     fn test_default_engine_builder_with_custom_executor() {
-        let rt = Builder::new_multi_thread().enable_all().build().unwrap();
-        let tmp = tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(tmp.path()).unwrap();
         let object_store = Arc::new(LocalFileSystem::new());
         let executor = Arc::new(executor::tokio::TokioMultiThreadExecutor::new(
@@ -511,7 +508,7 @@ mod tests {
 
     #[test]
     fn test_default_engine_builder_method() {
-        let tmp = tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(tmp.path()).unwrap();
         let object_store = Arc::new(LocalFileSystem::new());
         let engine = DefaultEngine::builder(object_store).build();
@@ -520,7 +517,7 @@ mod tests {
 
     #[test]
     fn test_default_engine_builder_all_options() {
-        let tmp = tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(tmp.path()).unwrap();
         let object_store = Arc::new(LocalFileSystem::new());
         let executor = Arc::new(executor::tokio::TokioBackgroundExecutor::new());
@@ -568,17 +565,17 @@ mod tests {
     #[test]
     fn block_on_or_cancelled_none_when_cancel_wins_race() {
         let executor = Arc::new(executor::tokio::TokioBackgroundExecutor::new());
-        let token = Arc::new(TestCancellationToken::default());
+        let token = Arc::new(test_utils::TestCancellationToken::default());
         let ct: CancellationTokenRef = token.clone();
 
         // Fire cancellation shortly after the block begins; the only way out is the cancel arm.
         let firing = token.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
             firing.cancel();
         });
 
-        let out: Option<i32> = block_on_or_cancelled(&executor, ct, future::pending::<i32>());
+        let out: Option<i32> = block_on_or_cancelled(&executor, ct, std::future::pending::<i32>());
         assert!(out.is_none(), "cancel must win the select and yield None");
     }
 
@@ -589,13 +586,13 @@ mod tests {
         use futures::stream;
 
         let executor = Arc::new(executor::tokio::TokioBackgroundExecutor::new());
-        let token = Arc::new(TestCancellationToken::default());
+        let token = Arc::new(test_utils::TestCancellationToken::default());
         let ct: CancellationTokenRef = token.clone();
 
         // 0, 1, then a pending tail that never resolves on its own.
         let make_stream = async move {
             let head = stream::iter(vec![Ok(0i32), Ok(1i32)]);
-            let tail = stream::once(future::pending::<KernelResult<i32>>());
+            let tail = stream::once(std::future::pending::<KernelResult<i32>>());
             Ok(head.chain(tail).boxed())
         };
         let mut iter = stream_future_to_cancellable_iter(executor, make_stream, Some(ct)).unwrap();
@@ -604,8 +601,8 @@ mod tests {
         assert!(matches!(iter.next(), Some(Ok(1))));
 
         let firing = token.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
             firing.cancel();
         });
 

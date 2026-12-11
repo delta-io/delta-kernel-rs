@@ -6,7 +6,6 @@ use std::fs::{File, create_dir_all};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::{error, fs};
 
 use delta_kernel::Snapshot;
 use delta_kernel::arrow::array::{ArrayRef, Int64Array, StringArray};
@@ -16,18 +15,17 @@ use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::parquet::arrow::ArrowWriter;
 use delta_kernel::parquet::file::properties::WriterProperties;
 use delta_kernel_default_engine::DefaultEngineBuilder;
-use dhat::{Alloc, HeapStats, Profiler};
 use serde_json::json;
 use tempfile::tempdir;
 use url::Url;
 
 #[global_allocator]
-static ALLOC: Alloc = Alloc;
+static ALLOC: dhat::Alloc = dhat::Alloc;
 
 const NUM_ROWS: u64 = 1_000_000;
 
 /// write a 1M row parquet file that is 1GB in size
-fn write_large_parquet_to(path: &Path) -> Result<(), Box<dyn error::Error>> {
+fn write_large_parquet_to(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let path = path.join("1.parquet");
     let file = File::create(&path)?;
 
@@ -42,7 +40,7 @@ fn write_large_parquet_to(path: &Path) -> Result<(), Box<dyn error::Error>> {
     let parquet_metadata = writer.close()?;
 
     // read to show file sizes
-    let metadata = fs::metadata(&path)?;
+    let metadata = std::fs::metadata(&path)?;
     let file_size = metadata.len();
     let total_row_group_size: i64 = parquet_metadata
         .row_groups()
@@ -57,7 +55,7 @@ fn write_large_parquet_to(path: &Path) -> Result<(), Box<dyn error::Error>> {
 
 /// create a _delta_log/00000000000000000000.json file with a single add file for our 1.parquet
 /// above
-fn create_commit(path: &Path) -> Result<(), Box<dyn error::Error>> {
+fn create_commit(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let delta_log_path = path.join("_delta_log");
     create_dir_all(&delta_log_path)?;
     let commit_path = delta_log_path.join("00000000000000000000.json");
@@ -99,14 +97,14 @@ fn create_commit(path: &Path) -> Result<(), Box<dyn error::Error>> {
 
 #[ignore = "mem-test - run manually"]
 #[test]
-fn test_dhat_large_table_data() -> Result<(), Box<dyn error::Error>> {
+fn test_dhat_large_table_data() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let table_path = dir.path();
-    let _profiler = Profiler::builder().testing().build();
+    let _profiler = dhat::Profiler::builder().testing().build();
 
     // Step 1: Write the large parquet file
     write_large_parquet_to(table_path)?;
-    let stats = HeapStats::get();
+    let stats = dhat::HeapStats::get();
     println!("Heap stats after writing parquet:\n{stats:?}");
 
     // Step 2: Create the Delta log
@@ -121,7 +119,7 @@ fn test_dhat_large_table_data() -> Result<(), Box<dyn error::Error>> {
         .build(engine.as_ref())
         .expect("Failed to create snapshot");
 
-    let stats = HeapStats::get();
+    let stats = dhat::HeapStats::get();
     println!("Heap stats after creating snapshot:\n{stats:?}");
 
     // Step 4: Build and execute scan
@@ -130,7 +128,7 @@ fn test_dhat_large_table_data() -> Result<(), Box<dyn error::Error>> {
         .build()
         .expect("Failed to build scan");
 
-    let stats = HeapStats::get();
+    let stats = dhat::HeapStats::get();
     println!("Heap stats after building scan:\n{stats:?}");
 
     // Step 5: Execute the scan and read data
@@ -140,7 +138,7 @@ fn test_dhat_large_table_data() -> Result<(), Box<dyn error::Error>> {
         row_count += batch.num_rows();
     }
 
-    let stats = HeapStats::get();
+    let stats = dhat::HeapStats::get();
     println!("Heap stats after scan execution:\n{stats:?}");
     println!("Total rows read: {row_count}");
 

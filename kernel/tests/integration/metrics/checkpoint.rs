@@ -4,7 +4,6 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use std::{iter, thread};
 
 use bytes::Bytes;
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
@@ -23,18 +22,14 @@ use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::{
     Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, FileSlice,
     FilteredEngineData, JsonHandler, KernelError, KernelResult, KernelResultIterator,
-    ParquetFooter, ParquetHandler, Result, Snapshot, StorageHandler, try_parse_uri,
+    ParquetFooter, ParquetHandler, Snapshot, StorageHandler,
 };
 use futures::TryStreamExt;
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use test_utils::table_builder::{FeatureSet, LogState, TestTable, TestTableBuilder};
-use test_utils::{
-    CapturingReporter, create_default_engine_mt_executor, install_thread_local_metrics_reporter,
-    load_test_data,
-};
-use tokio::runtime::Handle;
+use test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 use url::Url;
 
 use crate::common::write_utils::get_scan_files;
@@ -65,7 +60,7 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     #[case] num_sidecars: u64,
     #[values(false, true)] previous_checkpoint: bool,
     #[values(1, 16)] batch_size: usize,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let features = if v2 {
         FeatureSet::new().v2_checkpoint()
     } else {
@@ -198,7 +193,7 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars() -> Result<()> {
+async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars() -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
         .build()?;
@@ -245,7 +240,7 @@ async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars() -> Result<()>
 async fn invalid_checkpoint_spec_reports_error_without_selecting_mode(
     #[case] v2: bool,
     #[case] spec: CheckpointSpec,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_features(if v2 {
             FeatureSet::new().v2_checkpoint()
@@ -277,7 +272,7 @@ async fn invalid_checkpoint_spec_reports_error_without_selecting_mode(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_duration_includes_data_writes_and_excludes_hint_writes(
     #[values(false, true)] fail_hint: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .build()?;
@@ -349,7 +344,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     #[values(false, true)] sidecars: bool,
     #[case] fail_setup: bool,
     #[case] fail_after: Option<usize>,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
         .with_log_state(LogState::with_latest_version(1))
@@ -434,7 +429,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_write_errors_preserve_mode_and_duration(
     #[case] error: InjectedWriteError,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new().build()?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -476,7 +471,8 @@ async fn checkpoint_write_errors_preserve_mode_and_duration(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_with_newer_hint_reports_written_without_publishing_hint() -> Result<()> {
+async fn checkpoint_with_newer_hint_reports_written_without_publishing_hint()
+-> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([2]))
         .build()?;
@@ -523,7 +519,7 @@ async fn previous_checkpoint_input_timing_includes_setup_and_pulls(
     #[values(false, true)] sidecars: bool,
     #[case] fail_setup: bool,
     #[case] fail_after: Option<usize>,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_features(if sidecars {
             FeatureSet::new().v2_checkpoint()
@@ -587,7 +583,7 @@ async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
     #[case] fail_at: usize,
     #[case] error: InjectedWriteError,
     #[case] write_before_error: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
         .with_log_state(LogState::with_latest_version(4))
@@ -673,7 +669,7 @@ async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
 async fn checkpoint_output_includes_writes_before_verification_failure(
     #[values(false, true)] sidecars: bool,
     #[case] error: Option<InjectedVerificationError>,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
         .with_log_state(LogState::with_latest_version(3))
@@ -749,11 +745,12 @@ async fn checkpoint_output_includes_writes_before_verification_failure(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_checkpoint_input_is_accounted_by_source_role(
     #[values(false, true)] fail_setup: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let name = "v2-checkpoints-json-with-sidecars";
-    let test_dir = load_test_data("tests/data", name).unwrap();
-    let table_root = try_parse_uri(test_dir.path().join(name).to_str().unwrap()).unwrap();
-    let inner = create_default_engine_mt_executor(&table_root)?;
+    let test_dir = test_utils::load_test_data("tests/data", name).unwrap();
+    let table_root =
+        delta_kernel::try_parse_uri(test_dir.path().join(name).to_str().unwrap()).unwrap();
+    let inner = test_utils::create_default_engine_mt_executor(&table_root)?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let snapshot = Snapshot::builder_for(table_root).build(inner.as_ref())?;
@@ -808,7 +805,9 @@ async fn json_checkpoint_input_is_accounted_by_source_role(
 fn checkpoint_engine(table: &TestTable, batch_size: usize) -> Arc<dyn Engine> {
     Arc::new(
         DefaultEngineBuilder::new(table.store().clone())
-            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(Handle::current())))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
             .with_batch_size(NonZeroUsize::new(batch_size).unwrap())
             .build(),
     )
@@ -954,7 +953,7 @@ impl JsonHandler for ControlledJsonHandler {
     ) -> KernelResult<FileSize> {
         if path.path().ends_with("/_last_checkpoint") {
             let started = Instant::now();
-            thread::sleep(self.hint_delay);
+            std::thread::sleep(self.hint_delay);
             let result = if self.fail_hint {
                 Err(KernelError::generic("injected hint write failure"))
             } else {
@@ -1003,7 +1002,7 @@ impl ParquetHandler for ControlledParquetHandler {
         data: FileDataReadResultIterator,
     ) -> KernelResult<FileSize> {
         let call = self.write_calls.fetch_add(1, Ordering::Relaxed) + 1;
-        thread::sleep(self.checkpoint_delay);
+        std::thread::sleep(self.checkpoint_delay);
         let error = self.checkpoint_error.filter(|_| call == self.fail_write_at);
         let size = if error.is_none() || self.write_before_error {
             Some(self.inner.write_parquet_file(location.clone(), data)?)
@@ -1036,7 +1035,7 @@ struct ControlledInput {
 
 impl ControlledInput {
     fn pause(&self) {
-        thread::sleep(self.delay);
+        std::thread::sleep(self.delay);
         self.waits.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1060,7 +1059,7 @@ impl ControlledInput {
         let mut input = create()?;
         let control = self.clone();
         let mut num_pulls = 0;
-        Ok(Box::new(iter::from_fn(move || {
+        Ok(Box::new(std::iter::from_fn(move || {
             control.pause();
             let fail = control.fail_after == Some(num_pulls);
             num_pulls += 1;
@@ -1128,7 +1127,7 @@ impl StorageHandler for ControlledStorageHandler {
             return self.inner.head(path);
         }
         let call = self.verification_calls.fetch_add(1, Ordering::Relaxed) + 1;
-        thread::sleep(self.verification_delay);
+        std::thread::sleep(self.verification_delay);
         let error = self
             .verification_error
             .filter(|_| call == self.fail_verification_at);

@@ -1,10 +1,8 @@
-use std::error;
-
 use ::test_utils::table_builder::{FeatureSet, TableConfig, TestTableBuilder};
 use ::test_utils::{add_commit, record_batch_to_bytes};
 use itertools::Itertools as _;
 use rstest::rstest;
-use serde_json::{Value, from_str, from_value, json, to_value};
+use serde_json::{Value, json};
 
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::actions::{ADD_SCHEMA, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol};
@@ -38,7 +36,7 @@ pub(super) fn add(path: &str, dv_offset: Option<i32>) -> Value {
 async fn checkpoint_plan_prefers_source_json_for_structured_stats(
     #[case] source_json: Option<Value>,
     #[values(false, true)] write_json: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a checkpoint whose native statistics differ from its optional JSON column.
     let table = TestTableBuilder::new()
         .with_table_config(
@@ -110,7 +108,7 @@ async fn checkpoint_plan_prefers_source_json_for_structured_stats(
     );
     if write_json && !expected.is_null() {
         assert_eq!(
-            from_str::<Value>(add["stats"].as_str().unwrap())?,
+            serde_json::from_str::<Value>(add["stats"].as_str().unwrap())?,
             *expected
         );
     }
@@ -126,7 +124,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
     #[case] indexed_columns: i32,
     #[case] clustered: bool,
     #[values(false, true)] transaction_retention: bool,
-) -> KernelResult<(), Box<dyn error::Error>> {
+) -> KernelResult<(), Box<dyn std::error::Error>> {
     // GIVEN: a checkpoint and newer commits with superseded files, transactions, and domains.
     let features = FeatureSet::new().deletion_vectors().domain_metadata();
     let builder = TestTableBuilder::new()
@@ -148,7 +146,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
     let initial = Snapshot::builder_for(table.table_root())
         .build(&engine)
         .unwrap();
-    let mut metadata = to_value(initial.table_configuration().metadata())?;
+    let mut metadata = serde_json::to_value(initial.table_configuration().metadata())?;
     let mut protocol = json!({"protocol": initial.table_configuration().protocol()});
     let mut keep = add("keep.parquet", None);
     keep["add"]["stats"] = json!(
@@ -156,8 +154,8 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         "maxValues":{"long_col":7},"nullCount":{"long_col":0}})
         .to_string()
     );
-    let keep_stats: Value = from_str(keep["add"]["stats"].as_str().unwrap())?;
-    let file_stats: Value = from_str(
+    let keep_stats: Value = serde_json::from_str(keep["add"]["stats"].as_str().unwrap())?;
+    let file_stats: Value = serde_json::from_str(
         add("same-path.parquet", Some(10))["add"]["stats"]
             .as_str()
             .unwrap(),
@@ -173,8 +171,8 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         .as_array_mut()
         .unwrap()
         .push(json!("appendOnly"));
-    let expected_metadata: Metadata = from_value(metadata.clone())?;
-    let expected_protocol: Protocol = from_value(protocol["protocol"].clone())?;
+    let expected_metadata: Metadata = serde_json::from_value(metadata.clone())?;
+    let expected_protocol: Protocol = serde_json::from_value(protocol["protocol"].clone())?;
     for (version, actions) in [
         vec![
             add("expired.parquet", None),
@@ -325,16 +323,16 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         );
         if !row["protocol"].is_null() {
             assert_eq!(
-                from_value::<Protocol>(row["protocol"].clone())?,
+                serde_json::from_value::<Protocol>(row["protocol"].clone())?,
                 expected_protocol
             );
         } else if !row["metaData"].is_null() {
             assert_eq!(
-                from_value::<Metadata>(row["metaData"].clone())?,
+                serde_json::from_value::<Metadata>(row["metaData"].clone())?,
                 expected_metadata
             );
         } else if !row["add"].is_null() {
-            let stats: Value = from_str(row["add"]["stats"].as_str().unwrap())?;
+            let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
             assert_eq!(
                 stats,
                 if row["add"]["path"] == "keep.parquet" {

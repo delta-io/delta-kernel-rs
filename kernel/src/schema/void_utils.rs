@@ -188,8 +188,6 @@ fn add_void_stripping_inner<'a>(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::from_str;
-
     use super::*;
     use crate::schema::{
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, StructType,
@@ -213,7 +211,7 @@ mod tests {
         }"#;
 
         // Deserialization succeeds — serde populates fields directly
-        let field: StructField = from_str(json).unwrap();
+        let field: StructField = serde_json::from_str(json).unwrap();
         if let DataType::Map(map_type) = field.data_type() {
             assert_eq!(*map_type.value_type(), DataType::VOID);
         } else {

@@ -1268,17 +1268,15 @@ fn try_new_create_table<MODE: ExecutionMode>(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::sync::Arc;
 
     use rstest::rstest;
-    use serde_json::{Value, from_str};
-    use tempfile::tempdir;
 
     use super::*;
     use crate::arrow::array::StringArray;
     use crate::arrow::datatypes::Schema as ArrowSchema;
     use crate::arrow::record_batch::RecordBatch;
+    use crate::clustering::CLUSTERING_DOMAIN_NAME;
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
@@ -1337,9 +1335,9 @@ mod tests {
         #[values(false, true)] expected_data_change: bool,
         #[values(false, true)] skip_dedup_validation: bool,
     ) -> Result<()> {
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let table_path = tempdir.path().join("table");
-        fs::create_dir(&table_path).map_err(KernelError::from)?;
+        std::fs::create_dir(&table_path).map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -1395,9 +1393,9 @@ mod tests {
     #[case(0)]
     #[case(2)]
     fn builder_rejects_non_single_row_commit_info(#[case] row_count: usize) -> KernelResult<()> {
-        let tempdir = tempdir()?;
+        let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
-        fs::create_dir(&table_path)?;
+        std::fs::create_dir(&table_path)?;
         let commit_info_schema = schema_ref! { nullable "tag": STRING };
         let arrow_schema: ArrowSchema = commit_info_schema.as_ref().try_into_arrow()?;
         let commit_info = Box::new(ArrowEngineData::new(RecordBatch::try_new(
@@ -1425,9 +1423,9 @@ mod tests {
 
     #[test]
     fn duplicate_transaction_ids_are_rejected() -> KernelResult<()> {
-        let tempdir = tempdir()?;
+        let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
-        fs::create_dir(&table_path)?;
+        std::fs::create_dir(&table_path)?;
         let error = CreateTableTransactionBuilder::new(
             table_path.to_string_lossy(),
             test_schema(),
@@ -1459,9 +1457,9 @@ mod tests {
         #[case] property: Option<(&str, &str)>,
         #[case] expected: &str,
     ) -> KernelResult<()> {
-        let tempdir = tempdir()?;
+        let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
-        fs::create_dir(&table_path)?;
+        std::fs::create_dir(&table_path)?;
         let mut builder = CreateTableTransactionBuilder::new(
             table_path.to_string_lossy(),
             test_schema(),
@@ -1482,9 +1480,9 @@ mod tests {
 
     #[test]
     fn user_domain_cannot_conflict_with_generated_clustering_domain() -> KernelResult<()> {
-        let tempdir = tempdir()?;
+        let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
-        fs::create_dir(&table_path)?;
+        std::fs::create_dir(&table_path)?;
         let error = CreateTableTransactionBuilder::new(
             table_path.to_string_lossy(),
             test_schema(),
@@ -1558,9 +1556,9 @@ mod tests {
 
     #[test]
     fn create_table_rejects_generation_expressions() -> KernelResult<()> {
-        let tempdir = tempdir()?;
+        let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
-        fs::create_dir(&table_path)?;
+        std::fs::create_dir(&table_path)?;
         let schema = schema_ref! {
             nullable "event_time": TIMESTAMP,
             (field_with_generation_expression("event_year", DataType::INTEGER, "YEAR(event_time)")),
@@ -1938,9 +1936,6 @@ mod tests {
 
     #[test]
     fn test_clustering_support_valid() {
-        use crate::clustering::CLUSTERING_DOMAIN_NAME;
-        use crate::expressions::column_name;
-
         let schema = schema_ref! {
             not_null "id": INTEGER,
             nullable "name": STRING,
@@ -1967,8 +1962,6 @@ mod tests {
 
     #[test]
     fn test_clustering_support_multiple_columns() {
-        use crate::expressions::column_name;
-
         let schema = schema_ref! {
             not_null "id": INTEGER,
             nullable "date": STRING,
@@ -1987,7 +1980,7 @@ mod tests {
         .unwrap();
 
         // Verify domain metadata contains both columns with correct names
-        let config: Value = from_str(dm.configuration()).unwrap();
+        let config: serde_json::Value = serde_json::from_str(dm.configuration()).unwrap();
         let clustering_cols = config["clusteringColumns"].as_array().unwrap();
         assert_eq!(clustering_cols.len(), 2);
         assert_eq!(clustering_cols[0], serde_json::json!(["id"]));
@@ -1996,8 +1989,6 @@ mod tests {
 
     #[test]
     fn test_clustering_column_not_in_schema() {
-        use crate::expressions::column_name;
-
         let schema = schema_ref! { not_null "id": INTEGER };
 
         let mut reader_features = vec![];
@@ -2021,9 +2012,6 @@ mod tests {
 
     #[test]
     fn test_clustering_nested_column_accepted() {
-        use crate::clustering::CLUSTERING_DOMAIN_NAME;
-        use crate::expressions::column_name;
-
         let schema = schema_ref! {
             not_null "id": INTEGER,
             nullable "address": {
@@ -3126,9 +3114,9 @@ mod tests {
         schema: SchemaRef,
         properties: &[(&str, &str)],
     ) -> Result<CreateTableTransaction> {
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let table_path = tempdir.path().join("table");
-        fs::create_dir(&table_path).map_err(KernelError::from)?;
+        std::fs::create_dir(&table_path).map_err(KernelError::from)?;
         CreateTableTransactionBuilder::new(
             table_path.to_string_lossy(),
             schema,
@@ -3352,7 +3340,7 @@ mod tests {
 
     /// Extracts the `delta.columnMapping.nested.ids` JSON object from a field, panicking if
     /// it's missing or wrongly typed.
-    fn extract_nested_ids(field: &StructField) -> Value {
+    fn extract_nested_ids(field: &StructField) -> serde_json::Value {
         let MetadataValue::Other(value) = field
             .metadata
             .get(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())

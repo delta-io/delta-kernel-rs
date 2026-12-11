@@ -4,9 +4,8 @@
 //! behavior lives in [`Snapshot::try_new_from`].
 
 use std::sync::Arc;
-use std::time;
 
-use tracing::{Span, debug, error, instrument};
+use tracing::{debug, error, instrument};
 
 use super::{IncrementalReplay, PreparedSnapshot, Snapshot};
 use crate::log_segment::{LogSegment, PmResolution, validate_end_version};
@@ -147,7 +146,7 @@ impl Snapshot {
     ) -> Result<Arc<Self>> {
         let existing_snapshot_version = existing_snapshot.version();
         if let Some(requested_version) = requested_version {
-            Span::current().record("version", requested_version);
+            tracing::Span::current().record("version", requested_version);
             // Case 1. Reuse the requested version.
             if requested_version == existing_snapshot_version {
                 // TODO(#3833): Promote cached freshness for latest requests.
@@ -173,7 +172,7 @@ impl Snapshot {
                 .into());
             }
         } else {
-            Span::current().record("version", existing_snapshot_version);
+            tracing::Span::current().record("version", existing_snapshot_version);
         }
 
         let existing_log_segment = &existing_snapshot.log_segment;
@@ -181,7 +180,7 @@ impl Snapshot {
 
         // Assemble the new segment as one fallible unit so a load failure emits exactly once, via
         // the `inspect_err` below.
-        let segment_load_start = time::Instant::now();
+        let segment_load_start = std::time::Instant::now();
         let (combined_log_segment, new_end_version) = match Self::build_new_segment(
             engine,
             existing_log_segment,
@@ -275,7 +274,7 @@ impl Snapshot {
         // on-disk CRC the combined segment carries) to the new end version, subject to
         // `incremental_replay`. Time from here so the CRC-advance cost lands in the P&M duration,
         // matching the fresh path.
-        let pm_start = time::Instant::now();
+        let pm_start = std::time::Instant::now();
         let base_crc = combined_log_segment
             .pick_latest_base_crc(engine, existing_snapshot.base_crc(), metric_context)
             .inspect_err(|_| {
@@ -336,7 +335,7 @@ impl Snapshot {
             new_end_version,
         )?;
 
-        Span::current().record("version", table_configuration.version());
+        tracing::Span::current().record("version", table_configuration.version());
         let crc = Self::validate_configuration_and_crc(
             combined_log_segment,
             &table_configuration,
@@ -561,14 +560,11 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::{error, fs, time};
 
     use rstest::rstest;
-    use serde_json::{Value, json, to_value};
+    use serde_json::json;
     use test_utils::table_builder::TestTableBuilder;
-    use test_utils::{
-        LoggingTest, add_commit, compacted_log_path_for_versions, delta_path_for_version,
-    };
+    use test_utils::{LoggingTest, add_commit, delta_path_for_version};
     use url::Url;
 
     use super::*;
@@ -642,11 +638,11 @@ mod tests {
 
     // Action builders for incremental-snapshot tests. Centralized so commit setup stays
     // consistent across tests (e.g. the schema matches `make_test_crc_json`).
-    fn protocol_action(min_reader: u32, min_writer: u32) -> Value {
+    fn protocol_action(min_reader: u32, min_writer: u32) -> serde_json::Value {
         json!({"protocol": {"minReaderVersion": min_reader, "minWriterVersion": min_writer}})
     }
 
-    fn metadata_action(configuration: Value) -> Value {
+    fn metadata_action(configuration: serde_json::Value) -> serde_json::Value {
         json!({
             "metaData": {
                 "id": "test-id",
@@ -659,7 +655,7 @@ mod tests {
         })
     }
 
-    fn add_action(path: &str) -> Value {
+    fn add_action(path: &str) -> serde_json::Value {
         json!({
             "add": {
                 "path": path,
@@ -703,7 +699,7 @@ mod tests {
         let content = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#;
         store
             .put(
-                &compacted_log_path_for_versions(start, end, "json"),
+                &test_utils::compacted_log_path_for_versions(start, end, "json"),
                 content.into(),
             )
             .await?;
@@ -739,7 +735,7 @@ mod tests {
     }
 
     // CRC JSON for the standard test table (see `setup_test_table_with_commits`).
-    fn make_test_crc_json(table_size_bytes: i64, num_files: i64) -> Value {
+    fn make_test_crc_json(table_size_bytes: i64, num_files: i64) -> serde_json::Value {
         json!({
             "tableSizeBytes": table_size_bytes,
             "numFiles": num_files,
@@ -1295,7 +1291,7 @@ mod tests {
             error.condition(),
             DeltaErrorCondition::DeltaVersionsNotContiguous
         );
-        let source = error::Error::source(&error)
+        let source = std::error::Error::source(&error)
             .unwrap()
             .downcast_ref::<KernelError>()
             .unwrap();
@@ -1505,8 +1501,9 @@ mod tests {
     //     iv. commits have (no protocol, no metadata)
     #[tokio::test]
     async fn test_snapshot_new_from() -> Result<()> {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
 
         let engine = SyncEngine::new();
         let old_snapshot = Snapshot::builder_for(url.clone())
@@ -1620,7 +1617,7 @@ mod tests {
             }
         });
         checkpoint1[2]["partitionColumns"] =
-            to_value(["some_partition_column"]).map_err(KernelError::from)?;
+            serde_json::to_value(["some_partition_column"]).map_err(KernelError::from)?;
 
         let handler = engine.json_handler();
         let json_strings: StringArray = checkpoint1
@@ -1664,7 +1661,7 @@ mod tests {
             }
         });
         commit1[2]["partitionColumns"] =
-            to_value(["some_partition_column"]).map_err(KernelError::from)?;
+            serde_json::to_value(["some_partition_column"]).map_err(KernelError::from)?;
         commit(table_root, store_3c_i.as_ref(), 1, commit1).await;
         test_new_from(store_3c_i.clone())?;
 
@@ -1697,7 +1694,7 @@ mod tests {
         let store_3c_iii = store.fork();
         let mut commit1 = commit0.clone();
         commit1[2]["partitionColumns"] =
-            to_value(["some_partition_column"]).map_err(KernelError::from)?;
+            serde_json::to_value(["some_partition_column"]).map_err(KernelError::from)?;
         commit1.remove(1); // remove protocol
         commit(table_root, &store_3c_iii, 1, commit1).await;
         test_new_from(store_3c_iii.into())?;
@@ -2454,7 +2451,7 @@ mod tests {
 
         // The CRC-advance replay cost is folded into the P&M duration on the advanced case.
         if expected_source == ProtocolMetadataSource::CrcAdvancedByReplay {
-            assert!(pm.duration > time::Duration::ZERO);
+            assert!(pm.duration > std::time::Duration::ZERO);
         }
         Ok(())
     }

@@ -1,7 +1,5 @@
 //! Construction and export of snapshot hints.
 
-use std::sync::Arc;
-
 use delta_kernel::snapshot::{SnapshotHint, SnapshotHintError, SnapshotHintFreshness};
 use delta_kernel::{KernelError, KernelResult, Version};
 
@@ -158,7 +156,7 @@ unsafe fn snapshot_builder_with_snapshot_hint_impl(
         .map(|crc_value| unsafe { crc_value.try_to_kernel() })
         .map(|result| result.map_err(invalid_crc))
         .transpose()?
-        .map(Arc::new);
+        .map(std::sync::Arc::new);
     let snapshot_hint = SnapshotHint::try_new(
         table_root,
         value.version,

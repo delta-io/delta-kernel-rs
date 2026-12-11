@@ -1,10 +1,3 @@
-#[cfg(all(feature = "declarative-plans", feature = "vendored-protoc"))]
-use std::env;
-
-#[cfg(feature = "declarative-plans")]
-use prost_build::Config;
-#[cfg(all(feature = "declarative-plans", feature = "vendored-protoc"))]
-use protoc_bin_vendored::protoc_bin_path;
 use rustc_version::{Channel, version_meta};
 
 fn main() {
@@ -46,7 +39,7 @@ fn compile_proto_definitions() {
     // Don't propagate `.proto` comments into the generated code as doc comments: they contain
     // angle-bracket generics (`Vec<...>`, `Option<...>`) that rustdoc would parse as unclosed
     // HTML tags. The `.proto` files stay the canonical reference for the wire format.
-    Config::new()
+    prost_build::Config::new()
         .disable_comments(["."])
         .compile_protos(&files, &[proto_dir])
         .expect("failed to compile .proto files");
@@ -55,8 +48,8 @@ fn compile_proto_definitions() {
 #[cfg(all(feature = "declarative-plans", feature = "vendored-protoc"))]
 fn set_vendored_protoc() {
     // Leave a caller-supplied `protoc` alone, so a pinned toolchain wins over the vendored binary.
-    if env::var_os("PROTOC").is_none() {
-        let protoc = protoc_bin_path().expect("vendored protoc binary");
-        unsafe { env::set_var("PROTOC", protoc) };
+    if std::env::var_os("PROTOC").is_none() {
+        let protoc = protoc_bin_vendored::protoc_bin_path().expect("vendored protoc binary");
+        unsafe { std::env::set_var("PROTOC", protoc) };
     }
 }

@@ -13,7 +13,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::{error, iter};
 
 use delta_kernel::arrow::array::{Array, BooleanArray, Int64Array, RecordBatch, StructArray};
 use delta_kernel::arrow::compute::filter_record_batch;
@@ -25,7 +24,6 @@ use delta_kernel::expressions::{
     Expression as Expr, Predicate as Pred, PredicateRef, Scalar, col, column_name, expr, lit,
 };
 use delta_kernel::metrics::{MetricEvent, ScanType};
-use delta_kernel::object_store::DynObjectStore;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::scan::{Scan, StatsOptions};
 use delta_kernel::schema::{
@@ -34,11 +32,10 @@ use delta_kernel::schema::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{Error, KernelError, Snapshot, SnapshotRef, try_parse_uri};
+use delta_kernel::{Error, KernelError, Snapshot, SnapshotRef};
 use rstest::rstest;
 use serde::Serialize;
-use serde_json::{Result as JsonResult, Value, json, to_string, to_value};
-use tempfile::TempDir;
+use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use test_utils::{
@@ -69,7 +66,7 @@ fn long_batch(schema: &SchemaRef, c0_start: i64, rows: i64) -> RecordBatch {
     let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow().unwrap();
     let c0 = Int64Array::from_iter_values(c0_start..c0_start + rows);
     let c1 = Int64Array::from_iter_values(c0_start + 100..c0_start + 100 + rows);
-    let cn = Int64Array::from_iter_values(iter::repeat_n(c0_start, rows as usize));
+    let cn = Int64Array::from_iter_values(std::iter::repeat_n(c0_start, rows as usize));
     RecordBatch::try_new(
         Arc::new(arrow_schema),
         vec![
@@ -87,7 +84,7 @@ fn long_batch(schema: &SchemaRef, c0_start: i64, rows: i64) -> RecordBatch {
 /// disjoint `c0`/`c1` ranges, then checkpoints. Returns `(temp_dir, table_path, engine)`.
 /// The `temp_dir` keeps the on-disk table alive for the duration of the test.
 async fn build_capped_table_with_checkpoint()
--> Result<(TempDir, String, Arc<TestEngine>), Box<dyn error::Error>> {
+-> Result<(tempfile::TempDir, String, Arc<TestEngine>), Box<dyn std::error::Error>> {
     let schema = capped_schema();
     let (tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path)
@@ -126,7 +123,7 @@ fn selected_paths(
     engine: Arc<TestEngine>,
     predicate: PredicateRef,
     use_parallel: bool,
-) -> Result<Vec<String>, Box<dyn error::Error>> {
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let scan = snapshot.scan_builder().with_predicate(predicate).build()?;
     collect_scan_paths(&scan, engine, use_parallel)
 }
@@ -138,7 +135,7 @@ fn surviving_files(
     engine: Arc<TestEngine>,
     predicate: PredicateRef,
     use_parallel: bool,
-) -> Result<usize, Box<dyn error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
     Ok(surviving_paths(table_path, engine, predicate, use_parallel)?.len())
 }
 
@@ -154,8 +151,8 @@ fn surviving_paths(
     engine: Arc<TestEngine>,
     predicate: PredicateRef,
     use_parallel: bool,
-) -> Result<Vec<String>, Box<dyn error::Error>> {
-    let url = try_parse_uri(table_path)?;
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let url = delta_kernel::try_parse_uri(table_path)?;
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let mut paths = selected_paths(snapshot, engine, predicate, use_parallel)?;
     paths.sort();
@@ -174,7 +171,7 @@ fn surviving_paths(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_in_cap_prunes(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
     let pred = Arc::new(Pred::from_expr(expr!(col("c0") > 60i64)));
     assert_eq!(surviving_files(&table_path, engine, pred, use_parallel)?, 1);
@@ -185,7 +182,7 @@ async fn all_in_cap_prunes(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_in_cap_keeps_all(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
     let pred = Arc::new(Pred::from_expr(expr!(col("c0") > 0i64)));
     assert_eq!(surviving_files(&table_path, engine, pred, use_parallel)?, 3);
@@ -196,7 +193,7 @@ async fn all_in_cap_keeps_all(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_past_cap_keeps_all(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
     let pred = Arc::new(Pred::from_expr(expr!(col("c4") > 1_000_000i64)));
     assert_eq!(surviving_files(&table_path, engine, pred, use_parallel)?, 3);
@@ -207,7 +204,7 @@ async fn all_past_cap_keeps_all(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_and_in_cap_prunes(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
     // c0 > 60 prunes files A and B; c4 > 50 is past-cap and folds to NULL.
     // AND(false, NULL) = false keeps the prune; AND(true, NULL) = NULL keeps file C.
@@ -223,7 +220,7 @@ async fn mixed_and_in_cap_prunes(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_or_keeps_all(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
     // c0 > 1000 would prune all 3 by max; c4 > 50 is past-cap and folds to NULL.
     // OR(false, NULL) = NULL keeps every file.
@@ -239,7 +236,7 @@ async fn mixed_or_keeps_all(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boundary_c1_prunes_all(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
     // c1 max across files is 209 < 250 so the in-cap arm rules out everything.
     // c2 > 50 is past-cap and folds to NULL; AND(false, NULL) = false everywhere.
@@ -258,7 +255,7 @@ async fn boundary_c1_prunes_all(
 /// original `add.stats` verbatim, so the past-cap stats survive into the checkpoint.
 async fn build_table_with_past_cap_stats(
     checkpoint: bool,
-) -> Result<(TempDir, String, Arc<TestEngine>), Box<dyn error::Error>> {
+) -> Result<(tempfile::TempDir, String, Arc<TestEngine>), Box<dyn std::error::Error>> {
     let schema = capped_schema();
     let (tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path)
@@ -296,8 +293,8 @@ fn surviving_paths_with_stats(
     predicate: PredicateRef,
     stats: StatsOptions,
     use_parallel: bool,
-) -> Result<Vec<String>, Box<dyn error::Error>> {
-    let url = try_parse_uri(table_path)?;
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let url = delta_kernel::try_parse_uri(table_path)?;
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let scan = snapshot
         .scan_builder()
@@ -322,7 +319,7 @@ fn read_stats_parsed_output(
     scan: &Scan,
     engine: Arc<TestEngine>,
     probe: &str,
-) -> Result<StatsParsedOutput, Box<dyn error::Error>> {
+) -> Result<StatsParsedOutput, Box<dyn std::error::Error>> {
     let mut min_fields: Option<Vec<String>> = None;
     let mut min_max = Vec::new();
     for sm in scan.scan_metadata(engine.as_ref())? {
@@ -394,9 +391,9 @@ fn read_stats_parsed_output(
 async fn past_cap_column_surfaces_in_stats_parsed_output(
     #[case] stats: StatsOptions,
     #[case] expected_min_fields: &[&str],
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = build_table_with_past_cap_stats(false).await?;
-    let url = try_parse_uri(&table_path)?;
+    let url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let scan = snapshot.scan_builder().with_stats(stats).build()?;
 
@@ -421,7 +418,7 @@ async fn past_cap_stats_column_enables_pruning(
         StatsOptions::struct_columns(vec![column_name!("c2")])
     )]
     bypass_stats: StatsOptions,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = build_table_with_past_cap_stats(checkpoint).await?;
     let predicate = || Arc::new(Pred::from_expr(expr!(col("c2") > 60i64)));
 
@@ -452,7 +449,7 @@ async fn past_cap_stats_column_enables_pruning(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extra_indexed_file_missing_the_stat_is_never_pruned(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = capped_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path)
@@ -521,13 +518,13 @@ fn timestamp_stats_table_setup(
     properties: &[(&str, &str)],
 ) -> Result<
     (
-        TempDir,
+        tempfile::TempDir,
         String,
         Arc<DefaultEngine<TokioMultiThreadExecutor>>,
         Url,
-        Arc<DynObjectStore>,
+        Arc<delta_kernel::object_store::DynObjectStore>,
     ),
-    Box<dyn error::Error>,
+    Box<dyn std::error::Error>,
 > {
     let (tmp_dir, table_path, engine) = test_table_setup_mt()?;
     create_table_and_load_snapshot(
@@ -536,7 +533,7 @@ fn timestamp_stats_table_setup(
         engine.as_ref(),
         properties,
     )?;
-    let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
+    let store: Arc<delta_kernel::object_store::DynObjectStore> = Arc::new(LocalFileSystem::new());
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table_path should be a valid file URL")?;
     Ok((tmp_dir, table_path, engine, table_url, store))
@@ -566,7 +563,7 @@ fn commit_with_adds(version: u64, adds: &[(&str, String)]) -> String {
         r#"{{"commitInfo":{{"timestamp":1700000000000,"operation":"WRITE","version":{version}}}}}"#
     )];
     for (path, stats) in adds {
-        let stats_escaped = Value::String(stats.clone()).to_string();
+        let stats_escaped = serde_json::Value::String(stats.clone()).to_string();
         lines.push(format!(
             r#"{{"add":{{"path":"{path}","size":1024,"modificationTime":1700000000000,"dataChange":true,"partitionValues":{{}},"stats":{stats_escaped}}}}}"#
         ));
@@ -589,7 +586,7 @@ fn commit_with_remove(version: u64, path: &str, deletion_timestamp: i64) -> Stri
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_year_timestamp_stats_dont_collapse_skipping(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine, table_url, store) = timestamp_stats_table_setup(&[])?;
     let table_url_string = table_url.to_string();
 
@@ -717,7 +714,7 @@ async fn extended_year_timestamp_stats_dont_collapse_skipping(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_year_timestamp_round_trip_via_checkpoint_and_remove(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // writeStatsAsStruct makes the checkpoint materialize stats_parsed, the column where the
     // safe-cast result lands.
     let (_tmp_dir, table_path, engine, table_url, store) =
@@ -846,7 +843,7 @@ async fn millisecond_truncated_timestamp_stats_dont_overprune(
     #[case] predicate: PredicateRef,
     #[case] expected_survivors: usize,
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine, table_url, store) = timestamp_stats_table_setup(&[])?;
 
     // Real values span [.298677, .307735]; a protocol-conforming writer floors the stats to
@@ -907,7 +904,7 @@ async fn scan_with_replace_table_schema_change(
     #[case] expected_active_bytes: u64,
     #[values(false, true)] use_parallel: bool,
     #[values(false, true)] checkpoint_old_add: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
 
     // Commit 1 creates the table with a string partition column.
@@ -922,7 +919,7 @@ async fn scan_with_replace_table_schema_change(
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
 
-    let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
+    let store: Arc<delta_kernel::object_store::DynObjectStore> = Arc::new(LocalFileSystem::new());
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table_path should be a valid file URL")?;
 
@@ -988,7 +985,7 @@ async fn scan_with_replace_table_schema_change(
             "metaData": {
                 "id": "replacement-table",
                 "format": { "provider": "parquet", "options": {} },
-                "schemaString": to_string(&replacement_schema)?,
+                "schemaString": serde_json::to_string(&replacement_schema)?,
                 "partitionColumns": ["part"],
                 "configuration": {},
                 "createdTime": 1700000001000i64,
@@ -1155,7 +1152,7 @@ async fn scan_with_replace_table_schema_change(
         "not-an-integer-active-partition"
     );
     assert_eq!(error.parameters()[1].value(), "long");
-    let source = error::Error::source(error)
+    let source = std::error::Error::source(error)
         .unwrap()
         .downcast_ref::<KernelError>()
         .unwrap();
@@ -1190,7 +1187,7 @@ fn commit_with_ts_partitioned_adds(version: u64, adds: &[(&str, &str)]) -> Strin
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partition_pruning_honors_rfc3339_offset_partition_values(
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let schema = schema_ref! {
         nullable "ts": TIMESTAMP,
@@ -1205,7 +1202,7 @@ async fn partition_pruning_honors_rfc3339_offset_partition_values(
     // v1: adds in the style of an offset-emitting foreign writer. Pruning never opens data
     // files, so fake paths are fine. The two partition values denote *different* instants:
     // file_A is 2024-06-15T09:30:00Z once its +05:00 offset is honored, file_B is 14:30:00Z.
-    let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
+    let store: Arc<delta_kernel::object_store::DynObjectStore> = Arc::new(LocalFileSystem::new());
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table_path should be a valid file URL")?;
     add_commit(
@@ -1331,7 +1328,7 @@ async fn interval_partition_values_do_not_prune_files(
     #[case] first_value: Scalar,
     #[case] second_value: Scalar,
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let schema = schema_ref! {
         nullable "period": (interval),
@@ -1432,7 +1429,7 @@ async fn all_null_files_pruned_regardless_of_source(
     )]
     source: AllNullSource,
     #[values(false, true)] use_parallel: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let schema = schema_ref! { nullable "value": LONG };
     // For the struct-stats cases, also disable `writeStatsAsJson` so the checkpoint carries ONLY
@@ -1448,7 +1445,7 @@ async fn all_null_files_pruned_regardless_of_source(
         AllNullSource::CommitOnly | AllNullSource::CheckpointJsonStats => &[],
     };
     let _ = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), table_properties)?;
-    let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
+    let store: Arc<delta_kernel::object_store::DynObjectStore> = Arc::new(LocalFileSystem::new());
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table_path should be a valid file URL")?;
     let table_url_string = table_url.to_string();
@@ -1558,8 +1555,8 @@ fn add_file_action<T: Clone + Serialize>(
     size: i64,
     partition_value: &str,
     data_value: T,
-) -> JsonResult<Value> {
-    let stats = to_string(&StatsFixture {
+) -> serde_json::Result<Value> {
+    let stats = serde_json::to_string(&StatsFixture {
         num_records: 1,
         min_values: ValueFixture {
             value: data_value.clone(),
@@ -1567,7 +1564,7 @@ fn add_file_action<T: Clone + Serialize>(
         max_values: ValueFixture { value: data_value },
         null_count: ValueFixture { value: 0 },
     })?;
-    to_value(AddActionFixture {
+    serde_json::to_value(AddActionFixture {
         add: AddFileFixture {
             path: path.to_string(),
             size,
@@ -1593,8 +1590,8 @@ struct RemoveFileFixture {
     extended_file_metadata: bool,
 }
 
-fn remove_file_action(path: &str) -> JsonResult<Value> {
-    to_value(RemoveActionFixture {
+fn remove_file_action(path: &str) -> serde_json::Result<Value> {
+    serde_json::to_value(RemoveActionFixture {
         remove: RemoveFileFixture {
             path: path.to_string(),
             deletion_timestamp: 1700000001000,

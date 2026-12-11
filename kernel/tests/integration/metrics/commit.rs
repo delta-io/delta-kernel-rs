@@ -3,9 +3,9 @@
 //! Each test builds a table, attaches a metrics reporter, runs a commit, and asserts the
 //! commit metrics a real connector would observe.
 
-use std::iter;
 use std::sync::{Arc, Mutex};
 
+use delta_kernel::Snapshot;
 use delta_kernel::arrow::array::Int32Array;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::metrics::{MetricEvent, MetricsReporter, TableType, TransactionCommitSuccess};
@@ -13,9 +13,7 @@ use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{DataType, StructField, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
-use delta_kernel::{KernelError, Result, Snapshot, try_parse_uri};
 use rstest::rstest;
-use tempfile::TempDir;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::{
     assert_result_error_with_message, begin_transaction_with, create_add_files_metadata,
@@ -52,9 +50,9 @@ impl LastCommitSuccess {
     }
 }
 
-fn setup_empty_table() -> Result<(TempDir, Url)> {
+fn setup_empty_table() -> delta_kernel::Result<(tempfile::TempDir, Url)> {
     let (temp_dir, table_path, setup_engine) = test_table_setup_mt()?;
-    let table_url = try_parse_uri(&table_path)?;
+    let table_url = delta_kernel::try_parse_uri(&table_path)?;
     create_table(&table_path, simple_schema(), "Test/1.0", true)
         .build(setup_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(setup_engine.as_ref())?
@@ -72,7 +70,7 @@ async fn commit_append_emits_success_metrics(
     #[case] operation: &str,
     #[case] data_change: bool,
     #[case] is_blind_append: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_url) = setup_empty_table()?;
     let reporter = Arc::new(LastCommitSuccess::default());
     let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
@@ -110,7 +108,7 @@ async fn commit_append_emits_success_metrics(
 async fn empty_update_commit_preserves_explicit_data_change(
     #[values(false, true)] data_change: bool,
     #[values(false, true)] schema_change: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_url) = setup_empty_table()?;
     let reporter = Arc::new(LastCommitSuccess::default());
     let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
@@ -138,7 +136,7 @@ async fn empty_update_commit_preserves_explicit_data_change(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_reports_added_file_count_not_batch_count() -> Result<()> {
+async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Result<()> {
     // num_add_files counts added FILES, not add_files() batches: two batches of two files each
     // must report 4. A regression to add_files_metadata.len() (a batch count) would report 2.
     let (_temp_dir, table_url) = setup_empty_table()?;
@@ -150,7 +148,7 @@ async fn commit_reports_added_file_count_not_batch_count() -> Result<()> {
     let mut txn = begin_transaction_with(
         snap,
         engine.as_ref(),
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder,
@@ -169,7 +167,7 @@ async fn commit_reports_added_file_count_not_batch_count() -> Result<()> {
     ];
     for batch in batches {
         let metadata = create_add_files_metadata(add_files_schema, batch)
-            .map_err(|e| KernelError::generic(e.to_string()))?;
+            .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
         txn.add_files(metadata);
     }
     txn.commit(engine.as_ref())?.unwrap_committed();
@@ -181,7 +179,7 @@ async fn commit_reports_added_file_count_not_batch_count() -> Result<()> {
 
 /// Sets the correlation id on the create-table builder and checks it reaches the commit metric.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_success_carries_correlation_id() -> Result<()> {
+async fn commit_success_carries_correlation_id() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, setup_engine) = test_table_setup_mt()?;
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -209,7 +207,7 @@ async fn commit_success_carries_correlation_id() -> Result<()> {
 async fn create_table_builder_carries_correlation_id(
     #[case] correlation_id: Option<&str>,
     #[case] expected: Option<&str>,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -239,7 +237,7 @@ async fn create_table_builder_carries_correlation_id(
 async fn alter_table_builder_carries_correlation_id(
     #[case] correlation_id: Option<&str>,
     #[case] expected: Option<&str>,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     create_table(&table_path, simple_schema(), "Test/1.0", true)
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
@@ -250,7 +248,7 @@ async fn alter_table_builder_carries_correlation_id(
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
-    let table_url = try_parse_uri(&table_path)?;
+    let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let mut builder = snapshot.update_table(UpdateTableOperation::AlterTable, "test-engine", false);
     if let Some(id) = correlation_id {
@@ -270,7 +268,7 @@ async fn alter_table_builder_carries_correlation_id(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_conflict_emits_conflict_metric() -> Result<()> {
+async fn commit_conflict_emits_conflict_metric() -> delta_kernel::Result<()> {
     // GIVEN a table at v0 (00.json) and a snapshot pinned to it.
     let (_temp_dir, table_url) = setup_empty_table()?;
     let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
@@ -301,9 +299,11 @@ async fn commit_conflict_emits_conflict_metric() -> Result<()> {
 #[case::path_based(false)]
 #[case::catalog_managed(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_success_carries_table_type(#[case] catalog_managed: bool) -> Result<()> {
+async fn commit_success_carries_table_type(
+    #[case] catalog_managed: bool,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    let table_url = try_parse_uri(&table_path)?;
+    let table_url = delta_kernel::try_parse_uri(&table_path)?;
     create_simple_table(engine.as_ref(), &table_path, catalog_managed)?;
 
     let reporter = Arc::new(LastCommitSuccess::default());
@@ -337,7 +337,7 @@ async fn commit_success_carries_table_type(#[case] catalog_managed: bool) -> Res
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> Result<()> {
+async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_kernel::Result<()> {
     // Three files get a new deletion vector in a single update_deletion_vectors call.
     // num_dv_updates must be the count of updated FILES (3), not the number of scan-metadata
     // batches they arrive in -- a single batch carrying all three would otherwise report 1.
@@ -356,7 +356,7 @@ async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> Result
     let mut txn = begin_transaction_with(
         snapshot.clone(),
         engine.as_ref(),
-        UpdateTableOperation::Update,
+        delta_kernel::transaction::UpdateTableOperation::Update,
         "test-engine",
         true,
         |builder| builder,
@@ -385,7 +385,7 @@ async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_dv_update_accumulates_file_count_across_calls() -> Result<()> {
+async fn commit_dv_update_accumulates_file_count_across_calls() -> delta_kernel::Result<()> {
     // num_dv_updates must accumulate (`+=`) across multiple update_deletion_vectors calls on one
     // transaction: two calls updating one file each must report 2, not the last call's 1.
     let schema = schema_ref! {
@@ -403,7 +403,7 @@ async fn commit_dv_update_accumulates_file_count_across_calls() -> Result<()> {
     let mut txn = begin_transaction_with(
         snapshot.clone(),
         engine.as_ref(),
-        UpdateTableOperation::Update,
+        delta_kernel::transaction::UpdateTableOperation::Update,
         "test-engine",
         true,
         |builder| builder,
@@ -414,7 +414,7 @@ async fn commit_dv_update_accumulates_file_count_across_calls() -> Result<()> {
     let all_descriptors = sequential_dv_descriptors(&file_paths);
     for path in &file_paths {
         let mut scan_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
-        let dv_map = iter::once((path.clone(), all_descriptors[path].clone())).collect();
+        let dv_map = std::iter::once((path.clone(), all_descriptors[path].clone())).collect();
         txn.update_deletion_vectors(dv_map, scan_files.drain(..).map(Ok))?;
     }
     txn.commit(engine.as_ref())?.unwrap_committed();

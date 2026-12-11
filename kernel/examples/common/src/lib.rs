@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use clap::{Args, CommandFactory, FromArgMatches, Parser};
+use clap::{Args, CommandFactory, FromArgMatches};
 use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::object_store::aws::AmazonS3Builder;
 use delta_kernel::object_store::azure::MicrosoftAzureBuilder;
@@ -11,7 +11,7 @@ use delta_kernel::object_store::gcp::GoogleCloudStorageBuilder;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreScheme};
 use delta_kernel::scan::Scan;
 use delta_kernel::schema::MetadataColumnSpec;
-use delta_kernel::{KernelError, KernelResult, Result, SnapshotRef};
+use delta_kernel::{KernelResult, Result, SnapshotRef};
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use delta_kernel_default_engine::storage::store_from_url_opts;
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
@@ -91,7 +91,7 @@ pub trait ParseWithExamples<T> {
 
 impl<T> ParseWithExamples<T> for T
 where
-    T: Parser,
+    T: clap::Parser,
 {
     fn parse_with_examples(
         program_name: &str,
@@ -129,8 +129,9 @@ pub fn get_engine(
     args: &LocationArgs,
 ) -> KernelResult<DefaultEngine<TokioBackgroundExecutor>> {
     if args.env_creds {
-        let (scheme, _path) = ObjectStoreScheme::parse(url)
-            .map_err(|e| KernelError::Generic(format!("Object store could not parse url: {e}")))?;
+        let (scheme, _path) = ObjectStoreScheme::parse(url).map_err(|e| {
+            delta_kernel::KernelError::Generic(format!("Object store could not parse url: {e}"))
+        })?;
         use ObjectStoreScheme::*;
         let url_str = url.to_string();
         let store: Arc<DynObjectStore> = match scheme {
@@ -146,13 +147,13 @@ pub fn get_engine(
                     .build()?,
             ),
             Local | Memory | Http => {
-                return Err(KernelError::Generic(format!(
+                return Err(delta_kernel::KernelError::Generic(format!(
                     "Scheme {scheme:?} doesn't support getting credentials from environment"
                 )));
             }
             _ => {
                 // scheme is non-exhaustive
-                return Err(KernelError::Generic(format!(
+                return Err(delta_kernel::KernelError::Generic(format!(
                     "Unknown schema {scheme:?} doesn't support getting credentials from environment"
                 )));
             }

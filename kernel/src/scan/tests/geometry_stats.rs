@@ -1,7 +1,4 @@
-use std::iter;
-
 use ::test_utils::add_commit;
-use serde_json::{Value, from_str};
 
 use super::*;
 use crate::actions::{TIGHT_BOUNDS, get_commit_schema};
@@ -128,7 +125,7 @@ async fn setup_geometry_stats_table() -> (DelegatingEngine, String) {
         .unwrap()
         .lines()
         .filter(|line| {
-            let action: Value = from_str(line).unwrap();
+            let action: serde_json::Value = serde_json::from_str(line).unwrap();
             action.get("protocol").is_some() || action.get("metaData").is_some()
         })
         .map(ToOwned::to_owned)
@@ -185,7 +182,7 @@ async fn setup_geometry_stats_table() -> (DelegatingEngine, String) {
                 .unwrap()
                 .join("_delta_log/00000000000000000001.checkpoint.parquet")
                 .unwrap(),
-            Box::new(iter::once(Ok(checkpoint))),
+            Box::new(std::iter::once(Ok(checkpoint))),
         )
         .unwrap();
     add_commit(
@@ -347,7 +344,7 @@ impl ArrowOpaqueExpressionOp for DecodePointStats {
             .as_string::<i32>()
             .iter()
             .map(|json| {
-                let mut value: Value = from_str(json?).unwrap();
+                let mut value: serde_json::Value = serde_json::from_str(json?).unwrap();
                 normalize_point_stats(&mut value, &self.0);
                 Some(value.to_string())
             })
@@ -367,7 +364,7 @@ impl ArrowOpaqueExpressionOp for DecodePointStats {
 }
 
 // Only accepts the finite, two-dimensional POINT subset used by these fixtures.
-fn normalize_point_stats(value: &mut Value, schema: &StructType) {
+fn normalize_point_stats(value: &mut serde_json::Value, schema: &StructType) {
     for field in schema.fields() {
         let Some(value) = value.get_mut(field.name()) else {
             continue;

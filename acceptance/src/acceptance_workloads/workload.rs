@@ -1,7 +1,6 @@
 //! Workload execution logic for Delta workload specifications.
 
 use std::sync::Arc;
-use std::{error, path};
 
 use delta_kernel::actions::{Metadata, Protocol};
 use delta_kernel::arrow::array::RecordBatch;
@@ -11,7 +10,7 @@ use delta_kernel::engine::arrow_expression::evaluate_expression::evaluate_predic
 use delta_kernel::expressions::Predicate;
 use delta_kernel::schema::Schema;
 use delta_kernel::snapshot::Snapshot;
-use delta_kernel::{Engine, KernelError, KernelResult, Result as DeltaResult, Version};
+use delta_kernel::{Engine, KernelError, KernelResult, Version};
 use delta_kernel_workloads::models::{ReadSpec, SnapshotConstructionSpec, Spec, TimeTravel};
 use delta_kernel_workloads::predicate_parser::parse_predicate;
 use itertools::Itertools;
@@ -46,7 +45,7 @@ fn build_snapshot(
     engine: &dyn Engine,
     table_root: &Url,
     time_travel: Option<&TimeTravel>,
-) -> DeltaResult<Arc<Snapshot>> {
+) -> delta_kernel::Result<Arc<Snapshot>> {
     let version = time_travel
         .map(TimeTravel::as_version)
         .transpose()
@@ -64,7 +63,7 @@ pub fn execute_read_workload(
     engine: Arc<dyn Engine>,
     table_root: &Url,
     read_spec: &ReadSpec,
-) -> DeltaResult<ReadResult> {
+) -> delta_kernel::Result<ReadResult> {
     let snapshot = build_snapshot(engine.as_ref(), table_root, read_spec.time_travel.as_ref())?;
 
     let table_schema = snapshot.schema();
@@ -173,7 +172,7 @@ pub fn execute_snapshot_workload(
     engine: Arc<dyn Engine>,
     table_root: &Url,
     snapshot_spec: &SnapshotConstructionSpec,
-) -> DeltaResult<SnapshotResult> {
+) -> delta_kernel::Result<SnapshotResult> {
     let snapshot = build_snapshot(
         engine.as_ref(),
         table_root,
@@ -194,8 +193,8 @@ pub fn execute_and_validate_workload(
     engine: Arc<dyn Engine>,
     table_root: &Url,
     spec: &Spec,
-    expected_dir: &path::Path,
-) -> KernelResult<(), Box<dyn error::Error>> {
+    expected_dir: &std::path::Path,
+) -> KernelResult<(), Box<dyn std::error::Error>> {
     match spec {
         Spec::Read(read_spec) => {
             let expected = read_spec

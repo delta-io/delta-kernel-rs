@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use clap::Parser;
-use common::{LocationArgs, ParseWithExamples, get_engine};
+use common::{LocationArgs, ParseWithExamples};
+use delta_kernel::KernelError;
 use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::util::pretty::print_batches;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
 use delta_kernel::table_changes::TableChanges;
-use delta_kernel::{Error, KernelError, Result, try_parse_uri};
 use itertools::Itertools;
 
 #[derive(Parser)]
@@ -24,21 +24,21 @@ struct Cli {
     end_version: Option<u64>,
 }
 
-fn main() -> Result<()> {
+fn main() -> delta_kernel::Result<()> {
     let cli = Cli::parse_with_examples(
         env!("CARGO_PKG_NAME"),
         "Read changes in",
         "read changes in",
         "",
     );
-    let url = try_parse_uri(cli.location_args.path.as_str())?;
-    let engine = get_engine(&url, &cli.location_args)?;
+    let url = delta_kernel::try_parse_uri(cli.location_args.path.as_str())?;
+    let engine = common::get_engine(&url, &cli.location_args)?;
     let table_changes = TableChanges::try_new(url, &engine, cli.start_version, cli.end_version)?;
 
     let table_changes_scan = table_changes.into_scan_builder().build()?;
     let batches: Vec<RecordBatch> = table_changes_scan
         .execute(Arc::new(engine))?
-        .map(|data| Ok::<_, Error>(data?.try_into_record_batch()?))
+        .map(|data| Ok::<_, delta_kernel::Error>(data?.try_into_record_batch()?))
         .try_collect()?;
     print_batches(&batches).map_err(KernelError::from)?;
     Ok(())

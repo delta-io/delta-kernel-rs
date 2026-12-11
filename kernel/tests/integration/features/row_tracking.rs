@@ -12,12 +12,11 @@ use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt};
 use delta_kernel::schema::{MetadataColumnSpec, SchemaRef, StructField, schema_ref};
-use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
-use delta_kernel::{Engine, KernelError, KernelResult, Result, Snapshot, Version};
-use futures::future::join_all;
+use delta_kernel::transaction::CommitResult;
+use delta_kernel::{KernelError, KernelResult, Snapshot, Version};
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::{Deserializer, Value, from_str};
+use serde_json::{Deserializer, Value};
 use tempfile::{TempDir, tempdir};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
@@ -30,8 +29,6 @@ use test_utils::{
     load_and_begin_transaction_with, read_actions_from_commit, read_add_infos, read_scan,
     record_batch_to_bytes, test_read, test_table_setup,
 };
-use tokio::task::spawn;
-use tracing_subscriber::fmt::try_init;
 use url::Url;
 
 use crate::common::read_utils::read_row_tracking_scan;
@@ -96,11 +93,11 @@ async fn write_data_to_table(
     table_url: &Url,
     engine: Arc<DefaultEngine<TokioBackgroundExecutor>>,
     data: Vec<ArrowEngineData>,
-) -> Result<CommitResult> {
+) -> delta_kernel::Result<CommitResult> {
     let mut txn = load_and_begin_transaction_with(
         table_url.clone(),
         engine.as_ref(),
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder,
@@ -111,10 +108,10 @@ async fn write_data_to_table(
     let tasks = data.into_iter().map(|data| {
         let engine = engine.clone();
         let write_context = write_context.clone();
-        spawn(async move { engine.write_parquet(&data, write_context.as_ref()).await })
+        tokio::task::spawn(async move { engine.write_parquet(&data, write_context.as_ref()).await })
     });
 
-    let add_files_metadata = join_all(tasks).await.into_iter().flatten();
+    let add_files_metadata = futures::future::join_all(tasks).await.into_iter().flatten();
 
     for meta in add_files_metadata {
         let metadata = meta?;
@@ -264,7 +261,7 @@ async fn verify_row_tracking_in_commit(
         "There must be exactly one row tracking domain metadata action"
     );
 
-    let row_id_high_water_mark = from_str::<Value>(row_tracking_domain_config[0])?
+    let row_id_high_water_mark = serde_json::from_str::<Value>(row_tracking_domain_config[0])?
         .get("rowIdHighWaterMark")
         .expect("rowIdHighWaterMark should be present")
         .as_i64()
@@ -278,9 +275,9 @@ async fn verify_row_tracking_in_commit(
 }
 
 #[tokio::test]
-async fn test_row_tracking_append() -> Result<()> {
+async fn test_row_tracking_append() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) =
         setup_number_table(&tmp_test_dir, "test_append").await?;
@@ -331,9 +328,9 @@ async fn test_row_tracking_append() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_row_tracking_single_record_batches() -> Result<()> {
+async fn test_row_tracking_single_record_batches() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) =
         setup_number_table(&tmp_test_dir, "test_single_records").await?;
@@ -367,9 +364,9 @@ async fn test_row_tracking_single_record_batches() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_row_tracking_large_batch() -> Result<()> {
+async fn test_row_tracking_large_batch() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) =
         setup_number_table(&tmp_test_dir, "test_large_batch").await?;
@@ -415,9 +412,9 @@ async fn test_row_tracking_large_batch() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_row_tracking_consecutive_transactions() -> Result<()> {
+async fn test_row_tracking_consecutive_transactions() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) =
         setup_number_table(&tmp_test_dir, "test_consecutive_commits").await?;
@@ -488,9 +485,9 @@ async fn test_row_tracking_consecutive_transactions() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_row_tracking_three_consecutive_transactions() -> Result<()> {
+async fn test_row_tracking_three_consecutive_transactions() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let schema = schema_ref! {
         nullable "id": LONG,
@@ -586,9 +583,9 @@ async fn test_row_tracking_three_consecutive_transactions() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_row_tracking_with_regular_and_empty_adds() -> Result<()> {
+async fn test_row_tracking_with_regular_and_empty_adds() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) =
         setup_number_table(&tmp_test_dir, "test_append").await?;
@@ -640,9 +637,9 @@ async fn test_row_tracking_with_regular_and_empty_adds() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_row_tracking_with_empty_adds() -> Result<()> {
+async fn test_row_tracking_with_empty_adds() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) =
         setup_number_table(&tmp_test_dir, "test_append").await?;
@@ -686,9 +683,9 @@ async fn test_row_tracking_with_empty_adds() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_row_tracking_without_adds() -> Result<()> {
+async fn test_row_tracking_without_adds() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let (_schema, table_url, engine, store) =
         setup_number_table(&tmp_test_dir, "test_consecutive_commits").await?;
@@ -722,9 +719,9 @@ async fn test_row_tracking_without_adds() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_row_tracking_parallel_transactions_conflict() -> Result<()> {
+async fn test_row_tracking_parallel_transactions_conflict() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) =
         setup_number_table(&tmp_test_dir, "test_parallel_row_tracking").await?;
@@ -740,7 +737,7 @@ async fn test_row_tracking_parallel_transactions_conflict() -> Result<()> {
     let mut txn1 = begin_transaction_with(
         snapshot1,
         engine1.as_ref(),
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "transaction 1",
         true,
         |builder| builder,
@@ -748,7 +745,7 @@ async fn test_row_tracking_parallel_transactions_conflict() -> Result<()> {
     let mut txn2 = begin_transaction_with(
         snapshot2,
         engine2.as_ref(),
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "transaction 2",
         true,
         |builder| builder,
@@ -869,9 +866,9 @@ async fn test_row_tracking_parallel_transactions_conflict() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_no_row_tracking_fields_without_feature() -> Result<()> {
+async fn test_no_row_tracking_fields_without_feature() -> delta_kernel::Result<()> {
     // Setup
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let schema = schema_ref! { nullable "number": INTEGER };
 
@@ -969,21 +966,24 @@ async fn test_no_row_tracking_fields_without_feature() -> Result<()> {
     Ok(())
 }
 
-fn read_row_id_scan(snapshot: Arc<Snapshot>, engine: Arc<dyn Engine>) -> Result<Vec<RecordBatch>> {
+fn read_row_id_scan(
+    snapshot: Arc<Snapshot>,
+    engine: Arc<dyn delta_kernel::Engine>,
+) -> delta_kernel::Result<Vec<RecordBatch>> {
     read_row_tracking_scan(snapshot, engine, [MetadataColumnSpec::RowId])
 }
 
 fn read_row_commit_version_scan(
     snapshot: Arc<Snapshot>,
-    engine: Arc<dyn Engine>,
-) -> Result<Vec<RecordBatch>> {
+    engine: Arc<dyn delta_kernel::Engine>,
+) -> delta_kernel::Result<Vec<RecordBatch>> {
     read_row_tracking_scan(snapshot, engine, [MetadataColumnSpec::RowCommitVersion])
 }
 
 /// Basic read: write one file with 3 rows, verify row IDs are sequential starting from 0.
 #[tokio::test]
-async fn test_read_row_ids_basic() -> Result<()> {
-    let _ = try_init();
+async fn test_read_row_ids_basic() -> delta_kernel::Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
         setup_number_table(&tmp_dir, "test_read_row_ids_basic").await?;
@@ -1013,7 +1013,7 @@ async fn test_read_row_ids_basic() -> Result<()> {
 /// scan-schema order.
 fn generated_row_tracking_and_partition_columns_preserve_scan_schema_order(
     #[case] column_mapping_mode: &str,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let table_schema = schema_ref! {
         nullable "value": INTEGER,
         nullable "part_a": STRING,
@@ -1031,7 +1031,7 @@ fn generated_row_tracking_and_partition_columns_preserve_scan_schema_order(
         .with_data(1, 3)
         .build()?;
 
-    let engine: Arc<dyn Engine> = Arc::new(table.engine());
+    let engine: Arc<dyn delta_kernel::Engine> = Arc::new(table.engine());
     let snapshot = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
     let snapshot_schema = snapshot.schema();
     let scan_schema = schema_ref! {
@@ -1131,7 +1131,7 @@ impl RowTrackingTestCase {
 #[tokio::test]
 async fn test_read_row_commit_versions_use_add_action_defaults(
     #[case] test_case: RowTrackingTestCase,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "number": INTEGER };
     let table_url = Url::from_directory_path(&table_path)
@@ -1200,7 +1200,7 @@ async fn test_read_row_commit_versions_use_add_action_defaults(
 }
 
 #[tokio::test]
-async fn test_read_row_commit_versions_prefer_materialized_values() -> Result<()> {
+async fn test_read_row_commit_versions_prefer_materialized_values() -> delta_kernel::Result<()> {
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (_schema, table_url, engine, store) =
         setup_number_table(&tmp_dir, "test_read_materialized_row_commit_versions").await?;
@@ -1296,8 +1296,8 @@ async fn test_read_row_tracking_metadata_stable_across_deletion_vector_update(
     #[values(false, true)] compact: bool,
     #[values(MetadataColumnSpec::RowId, MetadataColumnSpec::RowCommitVersion)]
     metadata_column: MetadataColumnSpec,
-) -> Result<()> {
-    let _ = try_init();
+) -> delta_kernel::Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) = setup_number_table_with_features(
         &tmp_dir,
@@ -1401,8 +1401,8 @@ async fn test_read_row_tracking_metadata_stable_across_deletion_vector_update(
 
 /// Multiple files in one commit: each file's row IDs start at its baseRowId with no overlap.
 #[tokio::test]
-async fn test_read_row_ids_multiple_files_one_commit() -> Result<()> {
-    let _ = try_init();
+async fn test_read_row_ids_multiple_files_one_commit() -> delta_kernel::Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
         setup_number_table(&tmp_dir, "test_read_row_ids_multiple_files").await?;
@@ -1452,8 +1452,8 @@ async fn test_read_row_ids_multiple_files_one_commit() -> Result<()> {
 
 /// Multiple commits: row IDs are globally unique and monotonically increasing across commits.
 #[tokio::test]
-async fn test_read_row_ids_multiple_commits() -> Result<()> {
-    let _ = try_init();
+async fn test_read_row_ids_multiple_commits() -> delta_kernel::Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
         setup_number_table(&tmp_dir, "test_read_row_ids_multiple_commits").await?;
@@ -1500,8 +1500,8 @@ async fn test_read_row_ids_multiple_commits() -> Result<()> {
 /// instead, which requires a multi-threaded runtime to delegate work to other workers.
 /// Writes use the standard `TokioBackgroundExecutor` engine, matching all other tests in this file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_read_row_tracking_values_after_checkpoint() -> Result<()> {
-    let _ = try_init();
+async fn test_read_row_tracking_values_after_checkpoint() -> delta_kernel::Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
         setup_number_table(&tmp_dir, "test_read_row_ids_after_checkpoint").await?;
@@ -1569,8 +1569,8 @@ async fn test_read_row_tracking_values_after_checkpoint() -> Result<()> {
 ///
 /// Row index is file-local (resets to 0 per file); row ID is global (baseRowId + row_index).
 #[tokio::test]
-async fn test_read_row_ids_coexist_with_row_index() -> Result<()> {
-    let _ = try_init();
+async fn test_read_row_ids_coexist_with_row_index() -> delta_kernel::Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
         setup_number_table(&tmp_dir, "test_read_row_ids_coexist_with_row_index").await?;
@@ -1664,8 +1664,8 @@ async fn test_read_row_ids_coexist_with_row_index() -> Result<()> {
 async fn test_read_row_ids_after_log_compaction(
     #[case] start: Version,
     #[case] end: Version,
-) -> Result<()> {
-    let _ = try_init();
+) -> delta_kernel::Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) =
         setup_number_table(&tmp_dir, "test_read_row_ids_after_log_compaction").await?;

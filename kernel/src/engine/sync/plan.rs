@@ -8,13 +8,11 @@
 // PlanBasedEngine (backed by this PlanExecutor)
 
 use std::collections::{HashMap, HashSet};
-use std::iter;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use itertools::Itertools;
-use url::Url;
 
 use super::aggs::eval_aggregate;
 use super::inner_join::eval_inner_join;
@@ -158,7 +156,7 @@ impl SyncPlanExecutor {
             }
             IoOperation::HeadFile { url } => {
                 let meta = self.storage.head(&url)?;
-                Ok(PlanResult::FileMeta(Box::new(iter::once(Ok(meta)))))
+                Ok(PlanResult::FileMeta(Box::new(std::iter::once(Ok(meta)))))
             }
             IoOperation::AtomicCopy {
                 source,
@@ -363,7 +361,7 @@ impl SyncPlanExecutor {
 
     fn write_file_result(
         &self,
-        file_path: &Url,
+        file_path: &url::Url,
         bytes: Bytes,
         overwrite: bool,
     ) -> KernelResult<RecordBatch> {
@@ -776,7 +774,6 @@ fn values_to_record_batch(values: Values) -> KernelResult<RecordBatch> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use tempfile::tempdir;
     use test_utils::assert_batches_sorted_eq;
     use url::Url;
 
@@ -892,7 +889,7 @@ mod tests {
         #[values(false, true)] in_memory: bool,
         #[values(false, true)] overwrite: bool,
     ) -> KernelResult<()> {
-        let dir = tempdir()?;
+        let dir = tempfile::tempdir()?;
         let path = if in_memory {
             Url::parse("memory:///nested/output")?
         } else {

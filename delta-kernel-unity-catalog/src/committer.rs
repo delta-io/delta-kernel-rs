@@ -12,14 +12,11 @@ use delta_kernel::{
     Engine, FileMeta, FilteredEngineData, KernelError as DeltaError, KernelResult,
     KernelResultIterator,
 };
-use tokio::runtime::Handle;
-use tokio::task::block_in_place;
 use tracing::{debug, info};
 use unity_catalog_delta_client_api::{
     Commit, DeltaTableRequirement, DeltaTableUpdate, TableIdentifier, UpdateTableClient,
     UpdateTableRequest,
 };
-use url::Url;
 
 use crate::constants::{
     CATALOG_MANAGED_FEATURE, CLUSTERING_DOMAIN_NAME, ENABLE_IN_COMMIT_TIMESTAMPS,
@@ -144,7 +141,7 @@ impl<C: UpdateTableClient> UCCommitter<C> {
     fn commit_version_0(
         &self,
         commit_metadata: &CommitMetadata,
-        write: impl FnOnce(&Url) -> KernelResult<FileMeta>,
+        write: impl FnOnce(&url::Url) -> KernelResult<FileMeta>,
     ) -> KernelResult<CommitResponse> {
         debug_assert!(
             commit_metadata.version() == 0,
@@ -176,7 +173,7 @@ impl<C: UpdateTableClient> UCCommitter<C> {
     fn commit_version_non_zero(
         &self,
         commit_metadata: CommitMetadata,
-        write: impl FnOnce(&Url) -> KernelResult<FileMeta>,
+        write: impl FnOnce(&url::Url) -> KernelResult<FileMeta>,
     ) -> KernelResult<CommitResponse>
     where
         C: 'static,
@@ -214,7 +211,7 @@ impl<C: UpdateTableClient> UCCommitter<C> {
         .map_err(|e| DeltaError::generic(format!("invalid UC update_table request: {e}")))?;
         let target = self.table.clone();
 
-        let handle = Handle::try_current().map_err(|_| {
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
             DeltaError::generic("UCCommitter may only be used within a tokio runtime")
         })?;
         // `block_in_place` panics if the current runtime isn't multi-threaded. We can't check for
@@ -222,7 +219,7 @@ impl<C: UpdateTableClient> UCCommitter<C> {
         // panics) apart from the FFI case (single-threaded on top of multi-threaded, where it's
         // fine). So we let it run and catch the panic.
         let result = catch_unwind(AssertUnwindSafe(|| {
-            block_in_place(|| {
+            tokio::task::block_in_place(|| {
                 handle.block_on(async move {
                     self.update_table_client
                         .update_table(&target, update_req)
@@ -332,7 +329,7 @@ fn u64_to_wire_i64(value: u64, field: &str) -> KernelResult<i64> {
         .map_err(|_| DeltaError::generic(format!("{field} does not fit into i64 for UC commit")))
 }
 
-fn staged_commit_file_name(path: &Url) -> KernelResult<String> {
+fn staged_commit_file_name(path: &url::Url) -> KernelResult<String> {
     path.path_segments()
         .and_then(|mut segments| segments.next_back())
         .filter(|segment| !segment.is_empty())
@@ -359,7 +356,6 @@ mod tests {
     use delta_kernel::{EngineData, FilteredEngineData, Version};
     use delta_kernel_default_engine::DefaultEngine;
     use rstest::rstest;
-    use tempfile::tempdir;
     use unity_catalog_delta_client_api::error::Result;
 
     use super::*;
@@ -389,7 +385,7 @@ mod tests {
     }
 
     /// Creates a valid catalog-managed CommitMetadata with all required UC features and properties.
-    fn catalog_managed_commit_metadata(table_root: Url, version: Version) -> CommitMetadata {
+    fn catalog_managed_commit_metadata(table_root: url::Url, version: Version) -> CommitMetadata {
         CommitMetadata::new_unchecked_with(
             table_root,
             version,
@@ -421,7 +417,7 @@ mod tests {
         engine: &dyn Engine,
         style: CommitStyle,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> delta_kernel::KernelResult<CommitResponse> {
         commit_with_values(committer, engine, style, commit_metadata, &["value"])
     }
 
@@ -431,7 +427,7 @@ mod tests {
         style: CommitStyle,
         commit_metadata: CommitMetadata,
         values: &[&str],
-    ) -> KernelResult<CommitResponse> {
+    ) -> delta_kernel::KernelResult<CommitResponse> {
         match style {
             CommitStyle::Imperative => {
                 let actions = values.iter().map(|value| {
@@ -461,7 +457,7 @@ mod tests {
                         .build()?;
                         executor.execute_and_retain(&format!("actions-{i}"), source)
                     })
-                    .collect::<KernelResult<Vec<_>>>()?;
+                    .collect::<delta_kernel::KernelResult<Vec<_>>>()?;
                 committer.commit_declarative(
                     &executor,
                     Box::new(actions.into_iter()),
@@ -478,8 +474,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_0_writes_published_commit(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let commit_metadata = catalog_managed_commit_metadata(table_root.clone(), 0);
         let committer = test_committer();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
@@ -528,8 +524,8 @@ mod tests {
     )]
     #[tokio::test(flavor = "multi_thread")]
     async fn commit_version_non_zero_writes_staged_commit_and_ratifies(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         fs::create_dir_all(tmp_dir.path().join("_delta_log/_staged_commits")).unwrap();
         let committer = test_committer();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
@@ -578,8 +574,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_0_conflict_when_file_exists(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let committer = test_committer();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
 
@@ -603,8 +599,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_0_rejects_missing_catalog_managed_feature(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let commit_metadata = CommitMetadata::new_unchecked(table_root, 0).unwrap();
         let committer = test_committer();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
@@ -624,8 +620,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_0_rejects_missing_table_id(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         // Has features but missing io.unitycatalog.tableId in config
         let commit_metadata = CommitMetadata::new_unchecked_with(
             table_root,
@@ -656,8 +652,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_0_rejects_missing_ict_enablement(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         // Has features and tableId but missing delta.enableInCommitTimestamps=true
         let commit_metadata = CommitMetadata::new_unchecked_with(
             table_root,
@@ -688,8 +684,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_non_zero_rejects_non_catalog_managed_table(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         // Version >= 1 but without catalogManaged feature (simulates downgrade attempt)
         let commit_metadata = CommitMetadata::new_unchecked(table_root, 1).unwrap();
         let committer = test_committer();
@@ -712,8 +708,8 @@ mod tests {
     )]
     #[tokio::test]
     async fn commit_version_non_zero_rejects_current_thread_runtime(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let commit_metadata = catalog_managed_commit_metadata(table_root, 1);
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
         fs::create_dir_all(tmp_dir.path().join("_delta_log")).unwrap();
@@ -733,8 +729,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_non_zero_rejects_protocol_change(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let commit_metadata = catalog_managed_commit_metadata(table_root, 1).with_protocol_change();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
 
@@ -753,8 +749,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_non_zero_rejects_metadata_change(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let commit_metadata = catalog_managed_commit_metadata(table_root, 1).with_metadata_change();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
 
@@ -773,8 +769,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_non_zero_rejects_clustering_change(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let commit_metadata =
             catalog_managed_commit_metadata(table_root, 1).with_domain_change("delta.clustering");
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
@@ -794,8 +790,8 @@ mod tests {
         case::declarative(CommitStyle::Declarative)
     )]
     fn commit_version_non_zero_rejects_mismatched_table_id(#[case] style: CommitStyle) {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let commit_metadata = catalog_managed_commit_metadata(table_root, 1);
         // Committer initialized with a different table ID than what's in the metadata.
         let committer = UCCommitter::new(
@@ -812,7 +808,7 @@ mod tests {
         );
     }
 
-    fn staged_commit_url(table_root: &Url, version: Version) -> Url {
+    fn staged_commit_url(table_root: &url::Url, version: Version) -> url::Url {
         table_root
             .join(&format!(
                 "_delta_log/_staged_commits/{version:020}.uuid.json"
@@ -820,7 +816,7 @@ mod tests {
             .unwrap()
     }
 
-    fn published_commit_url(table_root: &Url, version: Version) -> Url {
+    fn published_commit_url(table_root: &url::Url, version: Version) -> url::Url {
         table_root
             .join(&format!("_delta_log/{version:020}.json"))
             .unwrap()
@@ -828,8 +824,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_publish() {
-        let tmp_dir = tempdir().unwrap();
-        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let staged_dir = tmp_dir.path().join("_delta_log/_staged_commits");
         let versions = [10u64, 11, 12];
 

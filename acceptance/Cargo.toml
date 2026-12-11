@@ -26,6 +26,7 @@ delta_kernel = { path = "../kernel", features = [
   "internal-api",
   "prettyprint",
 ] }
+delta_kernel_default_engine = { path = "../default-engine", features = ["rustls"] }
 delta_kernel_workloads = { path = "../workloads" }
 itertools = "0.14"
 serde = { version = "1", features = ["derive"] }
@@ -58,6 +59,3 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 [[test]]
 name = "acceptance_workloads_reader"
 harness = false
-
-[lints]
-workspace = true

@@ -3,8 +3,6 @@
 //! This module contains the methods that perform a lightweight log replay to extract the latest
 //! Protocol and Metadata actions from a [`LogSegment`].
 
-#[cfg(feature = "declarative-plans")]
-use std::iter;
 use std::sync::{Arc, LazyLock};
 
 use itertools::Itertools as _;
@@ -244,7 +242,7 @@ impl LogSegment {
             Predicate::or(filter, action.keep.clone())
         });
 
-        let relevant_actions = PlanBuilder::union_all(iter::once(commits).chain(checkpoint))?
+        let relevant_actions = PlanBuilder::union_all(std::iter::once(commits).chain(checkpoint))?
             .filter(relevant_action)?;
         Self::newest_pm_plan(relevant_actions, &extra_actions)
     }
@@ -1176,14 +1174,12 @@ fn versions_from_plan_output<const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::PathBuf;
     #[cfg(feature = "declarative-plans")]
     use std::sync::Arc;
 
     use itertools::Itertools;
     use test_log::test;
-    use url::Url;
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use super::PmReplaySegment;
@@ -1228,8 +1224,8 @@ mod tests {
     // txn.version  INT64   0      "4390" / "4390"
     #[test]
     fn test_replay_for_metadata() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
-        let url = Url::from_directory_path(path.unwrap()).unwrap();
+        let path = std::fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
+        let url = url::Url::from_directory_path(path.unwrap()).unwrap();
         let engine = SyncEngine::new();
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -1286,8 +1282,9 @@ mod tests {
 
     #[cfg(feature = "declarative-plans")]
     fn app_txn_checkpoint_snapshot() -> SnapshotRef {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/app-txn-checkpoint/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/app-txn-checkpoint/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         Snapshot::builder_for(url)
             .build(&SyncEngine::new())
             .unwrap()
@@ -1356,8 +1353,9 @@ mod tests {
     // `scan_plan::execution_tests::declarative_metadata_reconciles_checkpoint_with_later_commits`.
     #[test]
     fn test_snapshot_build_via_plan_over_parquet_checkpoint_with_entries_named_maps() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/app-txn-checkpoint/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/app-txn-checkpoint/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -1372,8 +1370,8 @@ mod tests {
     // every `metaData` action, so its element name is checked on every P&M replay.
     #[test]
     fn test_snapshot_build_via_plan_over_parquet_checkpoint_with_item_named_arrays() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -1385,8 +1383,9 @@ mod tests {
     #[cfg(feature = "declarative-plans")]
     #[test]
     fn test_snapshot_build_via_failing_plan_executor_surfaces_error_without_fallback() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/app-txn-checkpoint/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/app-txn-checkpoint/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
             .with_plan_executor(Arc::new(FailingPlanExecutor));
 
@@ -1399,7 +1398,6 @@ mod tests {
     }
 
     mod empty_batches {
-        use std::iter;
         use std::sync::Arc;
 
         use rstest::rstest;
@@ -1427,7 +1425,9 @@ mod tests {
                 ));
                 let error =
                     inject_error.then(|| Err(KernelError::generic("injected JSON read error")));
-                Ok(Box::new(iter::once(Ok(empty)).chain(error).chain(batches)))
+                Ok(Box::new(
+                    std::iter::once(Ok(empty)).chain(error).chain(batches),
+                ))
             }));
             let engine = reads.engine();
 

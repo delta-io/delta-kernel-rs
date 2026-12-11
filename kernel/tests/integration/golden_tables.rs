@@ -18,15 +18,14 @@ use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::parquet::arrow::async_reader::{
     ParquetObjectReader, ParquetRecordBatchStreamBuilder,
 };
-use delta_kernel::{KernelError, KernelResult, Result, Snapshot, try_parse_uri};
+use delta_kernel::{KernelError, KernelResult, Snapshot};
 use futures::StreamExt;
 use futures::stream::TryStreamExt;
 use itertools::Itertools;
 use paste::paste;
-use tempfile::TempDir;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
-use test_utils::{create_default_engine, load_test_data};
+use test_utils::load_test_data;
 use url::Url;
 
 // NB adapted from DAT: read all parquet files in the directory and concatenate them
@@ -167,7 +166,7 @@ async fn latest_snapshot_test(
     engine: DefaultEngine<TokioBackgroundExecutor>,
     url: Url,
     expected_path: Option<PathBuf>,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let snapshot = Snapshot::builder_for(url).build(&engine)?;
     let scan = snapshot.scan_builder().build()?;
     let scan_res = scan.execute(Arc::new(engine))?;
@@ -197,14 +196,14 @@ fn setup_golden_table(
     DefaultEngine<TokioBackgroundExecutor>,
     Url,
     Option<PathBuf>,
-    TempDir,
+    tempfile::TempDir,
 ) {
     let test_dir = load_test_data("tests/golden_data", test_name).unwrap();
     let test_path = test_dir.path().join(test_name);
     let table_path = test_path.join("delta");
-    let url =
-        try_parse_uri(table_path.to_str().expect("table path to string")).expect("table from uri");
-    let engine = Arc::try_unwrap(create_default_engine(&url).unwrap())
+    let url = delta_kernel::try_parse_uri(table_path.to_str().expect("table path to string"))
+        .expect("table from uri");
+    let engine = Arc::try_unwrap(test_utils::create_default_engine(&url).unwrap())
         .expect("Arc should have single reference");
     let expected_path = test_path.join("expected");
     let expected_path = expected_path.exists().then_some(expected_path);

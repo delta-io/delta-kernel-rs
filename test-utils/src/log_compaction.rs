@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt};
 use delta_kernel::{KernelError, KernelResult};
-use serde_json::{Deserializer, Value, json};
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::{resolve_table_path, try_parse_uri};
@@ -41,7 +41,7 @@ pub async fn write_compaction_from_commits(
         )?;
         let bytes = store.get(&path).await?.bytes().await?;
         let mut seen = HashSet::new();
-        for action in Deserializer::from_slice(&bytes).into_iter::<Value>() {
+        for action in serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>() {
             let action = action?;
             let Some(key) = action_key(&action)? else {
                 continue;
@@ -102,14 +102,9 @@ fn action_key(action: &Value) -> KernelResult<Option<(String, String)>> {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    use std::{fs, os::unix::fs::symlink};
-
-    #[cfg(unix)]
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use rstest::rstest;
-    #[cfg(unix)]
-    use tempfile::tempdir;
 
     use super::*;
     use crate::{add_commit, assert_result_error_with_message};
@@ -117,11 +112,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn fixture_returns_canonical_url_for_symlinked_table_root() {
-        let directory = tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let actual = directory.path().join("actual");
         let alias = directory.path().join("alias");
-        fs::create_dir(&actual).unwrap();
-        symlink(&actual, &alias).unwrap();
+        std::fs::create_dir(&actual).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
         let root = Url::from_directory_path(alias).unwrap();
         let store = LocalFileSystem::new();
         add_commit(root.as_str(), &store, 0, r#"{"protocol":{}}"#.into())
@@ -204,7 +199,7 @@ mod tests {
             .await?
             .bytes()
             .await?;
-        let actual = Deserializer::from_slice(&bytes)
+        let actual = serde_json::Deserializer::from_slice(&bytes)
             .into_iter::<Value>()
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(actual.len(), expected.len());

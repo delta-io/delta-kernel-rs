@@ -1,11 +1,7 @@
 use std::future::Future;
-use std::result;
 
-use reqwest::{Client, Error as ReqwestError, Response, StatusCode, header};
-use serde::de::DeserializeOwned;
-use tokio::time::sleep;
+use reqwest::{Client, Response, StatusCode, header};
 use tracing::warn;
-use unity_catalog_delta_client_api::Error as CatalogError;
 
 use crate::config::ClientConfig;
 use crate::error::{Error, Result};
@@ -42,7 +38,7 @@ pub fn build_http_client(config: &ClientConfig) -> Result<Client> {
 pub async fn execute_with_retry<F, Fut>(config: &ClientConfig, f: F) -> Result<Response>
 where
     F: Fn() -> Fut,
-    Fut: Future<Output = result::Result<Response, ReqwestError>>,
+    Fut: Future<Output = std::result::Result<Response, reqwest::Error>>,
 {
     for retry in 0..=config.max_retries {
         match f().await {
@@ -72,7 +68,7 @@ where
             Err(e) => return Err(Error::from(e)),
         }
 
-        sleep(config.retry_base_delay * (retry + 1)).await;
+        tokio::time::sleep(config.retry_base_delay * (retry + 1)).await;
     }
 
     // this is actually unreachable since we return in the loop for Ok/Err after all retries
@@ -82,7 +78,7 @@ where
 pub async fn execute_without_retry<F, Fut>(f: F) -> Result<Response>
 where
     F: Fn() -> Fut,
-    Fut: Future<Output = result::Result<Response, ReqwestError>>,
+    Fut: Future<Output = std::result::Result<Response, reqwest::Error>>,
 {
     f().await.map_err(Error::from)
 }
@@ -90,7 +86,7 @@ where
 /// Handle HTTP response and deserialize.
 pub async fn handle_response<T>(response: Response) -> Result<T>
 where
-    T: DeserializeOwned,
+    T: serde::de::DeserializeOwned,
 {
     if response.status().is_success() {
         response.json::<T>().await.map_err(Error::from)
@@ -119,7 +115,9 @@ async fn error_from_response(response: Response) -> Error {
         .unwrap_or_else(|_| "Unknown error".to_string());
 
     match status {
-        StatusCode::UNAUTHORIZED => CatalogError::AuthenticationFailed.into(),
+        StatusCode::UNAUTHORIZED => {
+            unity_catalog_delta_client_api::Error::AuthenticationFailed.into()
+        }
         StatusCode::NOT_FOUND => Error::HttpStatusError {
             status: status.as_u16(),
             message: format!("Resource not found: {error_body}"),

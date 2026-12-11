@@ -3,15 +3,13 @@ use std::fmt;
 
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde_json::Deserializer as JsonDeserializer;
-use serde_stacker::Deserializer as StackerDeserializer;
 
 use crate::schema::StructType;
 use crate::{KernelError, KernelResult, Result};
 
 /// Decodes a schema with a finite budget for visited JSON containers.
 pub(super) fn parse(json: &str, recursion_limit: usize) -> Result<StructType> {
-    let mut deserializer = JsonDeserializer::from_str(json);
+    let mut deserializer = serde_json::Deserializer::from_str(json);
     deserializer.disable_recursion_limit();
     let exceeded = Cell::new(false);
     let budget = Budget {
@@ -19,20 +17,22 @@ pub(super) fn parse(json: &str, recursion_limit: usize) -> Result<StructType> {
         exceeded: &exceeded,
     };
     // The depth budget bounds JSON nesting, not stack use across recursive Serde calls.
-    StructType::deserialize(StackerDeserializer::new(budget.wrap(&mut deserializer)))
-        .and_then(|schema| deserializer.end().map(|()| schema))
-        .map_err(|error| {
-            if exceeded.get() {
-                KernelError::schema(format!(
-                    "Table schema is too deeply nested: decoding metaData.schemaString \
+    StructType::deserialize(serde_stacker::Deserializer::new(
+        budget.wrap(&mut deserializer),
+    ))
+    .and_then(|schema| deserializer.end().map(|()| schema))
+    .map_err(|error| {
+        if exceeded.get() {
+            KernelError::schema(format!(
+                "Table schema is too deeply nested: decoding metaData.schemaString \
                  reached the JSON recursion limit of {recursion_limit}"
-                ))
-                .with_backtrace()
-                .into()
-            } else {
-                super::schema_decode_error(error)
-            }
-        })
+            ))
+            .with_backtrace()
+            .into()
+        } else {
+            super::schema_decode_error(error)
+        }
+    })
 }
 
 // Copying keeps sibling values at the same depth without restoring a shared counter on exit.
@@ -224,7 +224,6 @@ mod tests {
 
     use rstest::rstest;
     use serde::Deserialize;
-    use serde_json::{Deserializer as JsonDeserializer, from_str, to_string};
 
     use super::{Budget, parse};
     use crate::actions::SCHEMA_RECURSION_LIMIT;
@@ -243,13 +242,13 @@ mod tests {
         #[case] limit: usize,
         #[case] succeeds: bool,
     ) {
-        let expected = from_str::<Option<NestedArrays>>(json).unwrap();
+        let expected = serde_json::from_str::<Option<NestedArrays>>(json).unwrap();
         let exceeded = Cell::new(false);
         let budget = Budget {
             remaining: limit,
             exceeded: &exceeded,
         };
-        let mut deserializer = JsonDeserializer::from_str(json);
+        let mut deserializer = serde_json::Deserializer::from_str(json);
         let result = Option::<NestedArrays>::deserialize(budget.wrap(&mut deserializer));
         if succeeds {
             assert_eq!(result.unwrap(), expected);
@@ -282,13 +281,13 @@ mod tests {
             }
         });
         let expected = StructType::try_new([StructField::nullable("nested", data_type)]).unwrap();
-        let json = to_string(&expected).unwrap();
+        let json = serde_json::to_string(&expected).unwrap();
         let result = parse(&json, SCHEMA_RECURSION_LIMIT);
         if succeeds {
             let parsed = result.unwrap();
             let cloned = parsed.clone();
             assert_eq!(cloned, expected);
-            assert_eq!(to_string(&cloned).unwrap(), json);
+            assert_eq!(serde_json::to_string(&cloned).unwrap(), json);
         } else {
             let Error::Kernel(error) = result.unwrap_err() else {
                 panic!("expected Kernel error");
@@ -308,7 +307,7 @@ mod tests {
             "[".repeat(1100),
             "]".repeat(1100),
         );
-        let expected = from_str::<StructType>(&json).unwrap();
+        let expected = serde_json::from_str::<StructType>(&json).unwrap();
         assert_eq!(parse(&json, SCHEMA_RECURSION_LIMIT).unwrap(), expected);
     }
 
@@ -339,7 +338,7 @@ mod tests {
             "[".repeat(nesting),
             "]".repeat(nesting)
         );
-        let default = from_str::<StructType>(&json);
+        let default = serde_json::from_str::<StructType>(&json);
         let equivalent = parse(&json, 128);
         assert_eq!(default.is_ok(), equivalent.is_ok());
         let result = parse(&json, SCHEMA_RECURSION_LIMIT).unwrap();
@@ -371,7 +370,7 @@ mod tests {
         #[case] limit: usize,
         #[case] succeeds: bool,
     ) {
-        let expected = from_str::<StructType>(json).unwrap();
+        let expected = serde_json::from_str::<StructType>(json).unwrap();
         let result = parse(json, limit);
         if succeeds {
             assert_eq!(result.unwrap(), expected);
@@ -394,7 +393,7 @@ mod tests {
     #[case::schema(include_str!("../../tests/serde/schema.json"))]
     #[case::checkpoint_schema(include_str!("../../tests/serde/checkpoint_schema.json"))]
     fn parse_schema_preserves_schema_fixtures(#[case] json: &str) {
-        let expected = from_str::<StructType>(json).unwrap();
+        let expected = serde_json::from_str::<StructType>(json).unwrap();
         assert_eq!(parse(json, SCHEMA_RECURSION_LIMIT).unwrap(), expected);
     }
 

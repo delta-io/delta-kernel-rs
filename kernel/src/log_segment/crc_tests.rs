@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use rstest::rstest;
-use serde_json::{Value, json, to_value};
+use serde_json::{Value, json};
 use test_utils::delta_path_for_version;
 use url::Url;
 
@@ -121,7 +121,7 @@ fn metadata_ict() -> Metadata {
 // Action JSON helpers
 // ============================================================================
 
-fn create_table_actions() -> Vec<Value> {
+fn create_table_actions() -> Vec<serde_json::Value> {
     vec![
         commit_info("CREATE", None),
         protocol(protocol_a()),
@@ -129,7 +129,7 @@ fn create_table_actions() -> Vec<Value> {
     ]
 }
 
-fn create_table_actions_with_ict() -> Vec<Value> {
+fn create_table_actions_with_ict() -> Vec<serde_json::Value> {
     vec![
         commit_info("CREATE", None),
         protocol(protocol_ict()),
@@ -138,7 +138,7 @@ fn create_table_actions_with_ict() -> Vec<Value> {
 }
 
 /// A commitInfo action with the given operation and optional in-commit timestamp.
-fn commit_info(op: &str, ict: Option<i64>) -> Value {
+fn commit_info(op: &str, ict: Option<i64>) -> serde_json::Value {
     let mut obj = json!({"commitInfo": {"timestamp": COMMIT_INFO_TIMESTAMP, "operation": op}});
     if let Some(ict) = ict {
         obj["commitInfo"]["inCommitTimestamp"] = json!(ict);
@@ -146,12 +146,12 @@ fn commit_info(op: &str, ict: Option<i64>) -> Value {
     obj
 }
 
-fn protocol(p: Protocol) -> Value {
-    json!({"protocol": to_value(&p).unwrap()})
+fn protocol(p: Protocol) -> serde_json::Value {
+    json!({"protocol": serde_json::to_value(&p).unwrap()})
 }
 
-fn metadata(m: Metadata) -> Value {
-    json!({"metaData": to_value(&m).unwrap()})
+fn metadata(m: Metadata) -> serde_json::Value {
+    json!({"metaData": serde_json::to_value(&m).unwrap()})
 }
 
 // A `checkpoint` action carrying `p` and `m` at `checkpoint_version`.
@@ -160,8 +160,8 @@ fn amt_checkpoint_action(checkpoint_version: i64, p: Protocol, m: Metadata) -> V
     json!({ "checkpoint": [
         { "checkpointMetadata": { "version": checkpoint_version } },
         { "contentRoot": { "path": "metadata/root.parquet", "sizeInBytes": 1, "version": checkpoint_version } },
-        { "protocol": to_value(&p).unwrap() },
-        { "metaData": to_value(&m).unwrap() },
+        { "protocol": serde_json::to_value(&p).unwrap() },
+        { "metaData": serde_json::to_value(&m).unwrap() },
     ] })
 }
 
@@ -185,7 +185,7 @@ fn manifest_commit_actions(
         .collect()
 }
 
-fn add(path: &str, size: i64) -> Value {
+fn add(path: &str, size: i64) -> serde_json::Value {
     json!({"add": {
         "path": path,
         "size": size,
@@ -195,7 +195,7 @@ fn add(path: &str, size: i64) -> Value {
     }})
 }
 
-fn remove(path: &str, size: Option<i64>) -> Value {
+fn remove(path: &str, size: Option<i64>) -> serde_json::Value {
     let mut obj = json!({"remove": {
         "path": path,
         "dataChange": true,
@@ -207,7 +207,7 @@ fn remove(path: &str, size: Option<i64>) -> Value {
     obj
 }
 
-fn domain_metadata(domain: &str, configuration: &str) -> Value {
+fn domain_metadata(domain: &str, configuration: &str) -> serde_json::Value {
     json!({"domainMetadata": {
         "domain": domain,
         "configuration": configuration,
@@ -215,7 +215,7 @@ fn domain_metadata(domain: &str, configuration: &str) -> Value {
     }})
 }
 
-fn domain_metadata_tombstone(domain: &str) -> Value {
+fn domain_metadata_tombstone(domain: &str) -> serde_json::Value {
     json!({"domainMetadata": {
         "domain": domain,
         "configuration": "",
@@ -223,7 +223,7 @@ fn domain_metadata_tombstone(domain: &str) -> Value {
     }})
 }
 
-fn set_txn(app_id: &str, version: i64, last_updated: Option<i64>) -> Value {
+fn set_txn(app_id: &str, version: i64, last_updated: Option<i64>) -> serde_json::Value {
     let mut obj = json!({"txn": {"appId": app_id, "version": version}});
     if let Some(lu) = last_updated {
         obj["txn"]["lastUpdated"] = json!(lu);
@@ -237,7 +237,7 @@ fn crc_json(
     ict: Option<i64>,
     file_sizes: &[i64],
     last_manifest_commit: Option<Value>,
-) -> Value {
+) -> serde_json::Value {
     let total_bytes: i64 = file_sizes.iter().sum();
     let num_files = file_sizes.len() as i64;
     let mut obj = json!({
@@ -245,15 +245,15 @@ fn crc_json(
         "numFiles": num_files,
         "numMetadata": 1,
         "numProtocol": 1,
-        "metadata": to_value(metadata).unwrap(),
-        "protocol": to_value(protocol).unwrap(),
+        "metadata": serde_json::to_value(metadata).unwrap(),
+        "protocol": serde_json::to_value(protocol).unwrap(),
     });
     if !file_sizes.is_empty() {
         let mut hist = FileSizeHistogram::create_default();
         for &s in file_sizes {
             hist.insert(s).unwrap();
         }
-        obj["fileSizeHistogram"] = to_value(&hist).unwrap();
+        obj["fileSizeHistogram"] = serde_json::to_value(&hist).unwrap();
     }
     if let Some(ict) = ict {
         obj["inCommitTimestampOpt"] = json!(ict);
@@ -277,7 +277,7 @@ enum Op {
     },
     Commit {
         version: u64,
-        actions: Vec<Value>,
+        actions: Vec<serde_json::Value>,
     },
     Crc {
         version: u64,
@@ -312,8 +312,12 @@ impl CrcReadTest {
     }
 
     /// Write a commit file containing exactly the given actions, in order.
-    fn commit(mut self, version: u64, actions: impl IntoIterator<Item = Value>) -> Self {
-        let actions: Vec<Value> = actions.into_iter().collect();
+    fn commit(
+        mut self,
+        version: u64,
+        actions: impl IntoIterator<Item = serde_json::Value>,
+    ) -> Self {
+        let actions: Vec<serde_json::Value> = actions.into_iter().collect();
         self.ops.push(Op::Commit { version, actions });
         self
     }
@@ -329,7 +333,7 @@ impl CrcReadTest {
         content_root_version: i64,
         protocol: Protocol,
         metadata: Metadata,
-        actions: impl IntoIterator<Item = Value>,
+        actions: impl IntoIterator<Item = serde_json::Value>,
     ) -> Self {
         self.commit(
             version,
@@ -369,7 +373,7 @@ impl CrcReadTest {
         ict: impl Into<Option<i64>>,
         last_manifest_commit: LastManifestCommit,
     ) -> Self {
-        let last_manifest_commit = to_value(last_manifest_commit).unwrap();
+        let last_manifest_commit = serde_json::to_value(last_manifest_commit).unwrap();
         self.push_crc(
             version,
             protocol,

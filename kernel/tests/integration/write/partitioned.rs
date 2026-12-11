@@ -2,16 +2,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::{error, fs};
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
+use delta_kernel::Snapshot;
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use delta_kernel::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
     Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
     TimestampMicrosecondArray,
 };
-use delta_kernel::arrow::compute::{concat_batches, sort_to_indices, take};
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
@@ -24,15 +23,8 @@ use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{Engine, Snapshot};
 use rstest::rstest;
-use serde_json::{Deserializer, Value, from_str};
-use tempfile::TempDir;
-use test_utils::{
-    begin_transaction_with, get_column, load_and_begin_transaction_with, read_scan,
-    test_table_setup_mt, write_batch_to_table,
-};
-use tracing_subscriber::fmt::try_init;
+use test_utils::{get_column, read_scan, test_table_setup_mt, write_batch_to_table};
 use url::Url;
 
 use crate::common::read_utils::read_parquet_file;
@@ -51,7 +43,7 @@ use crate::common::read_utils::read_parquet_file;
 async fn test_write_partitioned_normal_values_roundtrip(
     #[case] cm_mode: ColumnMappingMode,
     #[values(true, false)] write_partition_values_parsed: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // ===== Step 1: Create table and write one row with normal partition values. =====
     let (_tmp_dir, table_path, snapshot, engine) = setup_and_write(
         all_types_schema(),
@@ -234,7 +226,7 @@ async fn write_partitioned_interval_roundtrip(
     partition_value: Scalar,
     expected_partition_value: &str,
     cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "value": INTEGER,
         nullable "period": (interval),
@@ -268,7 +260,7 @@ async fn write_partitioned_interval_roundtrip(
     );
 
     // The partition value round-trips: scan materializes `period` back as its physical integer.
-    let sorted = read_sorted(&snapshot, engine as Arc<dyn Engine>)?;
+    let sorted = read_sorted(&snapshot, engine as Arc<dyn delta_kernel::Engine>)?;
     assert_eq!(
         get_column!(&sorted, "value", Int32Array).value(0),
         7,
@@ -292,7 +284,7 @@ async fn write_partitioned_interval_roundtrip(
 async fn test_write_rejects_qualifier_mismatch(
     #[case] interval: DataType,
     #[case] partition_value: Scalar,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "value": INTEGER,
         nullable "period": (interval),
@@ -433,7 +425,7 @@ async fn materialized_partitioned_interval_roundtrip(
     partition_value: Scalar,
     expected_partition_value: &str,
     cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "value": INTEGER,
         nullable "period": (interval),
@@ -484,7 +476,7 @@ async fn materialized_partitioned_interval_roundtrip(
     );
     assert_interval_value(&file_batch, period_physical, &partition_value);
 
-    let stats: Value = from_str(add["stats"].as_str().unwrap()).unwrap();
+    let stats: serde_json::Value = serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
     assert!(
         stats[MIN_VALUES].get(value_physical).is_some(),
         "data column 'value' should have minValues"
@@ -502,7 +494,7 @@ async fn materialized_partitioned_interval_roundtrip(
         "materialized partition column should not have nullCount"
     );
 
-    let sorted = read_sorted(&snapshot, engine.clone() as Arc<dyn Engine>)?;
+    let sorted = read_sorted(&snapshot, engine.clone() as Arc<dyn delta_kernel::Engine>)?;
     assert_eq!(get_column!(sorted, "value", Int32Array).value(0), 7);
     assert_interval_value(&sorted, "period", &partition_value);
 
@@ -519,7 +511,7 @@ async fn materialized_partitioned_interval_roundtrip(
 async fn test_write_partitioned_null_values_roundtrip(
     #[case] cm_mode: ColumnMappingMode,
     #[values(true, false)] write_partition_values_parsed: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // ===== Step 1: Create table and write one row with all-null partition values. =====
     let (_tmp_dir, table_path, snapshot, engine) = setup_and_write(
         all_types_schema(),
@@ -627,7 +619,7 @@ async fn test_write_partitioned_path_encodes_special_chars(
         ColumnMappingMode::Id
     )]
     cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // ===== Step 1: Create a single-STRING-partition table and write one row. =====
     let schema = schema_ref! {
         nullable "value": INTEGER,
@@ -781,7 +773,7 @@ fn normal_arrow_columns() -> Vec<ArrayRef> {
 }
 
 /// Typed partition values matching `normal_arrow_columns`.
-fn normal_partition_values() -> Result<HashMap<String, Scalar>, Box<dyn error::Error>> {
+fn normal_partition_values() -> Result<HashMap<String, Scalar>, Box<dyn std::error::Error>> {
     let ts = ts_to_micros("2025-03-31 15:30:00.123456");
     Ok(HashMap::from([
         ("p_string".into(), Scalar::String("hello".into())),
@@ -846,7 +838,7 @@ fn null_arrow_columns() -> Vec<ArrayRef> {
 }
 
 /// Typed null partition values for all 13 partition columns.
-fn null_partition_values() -> Result<HashMap<String, Scalar>, Box<dyn error::Error>> {
+fn null_partition_values() -> Result<HashMap<String, Scalar>, Box<dyn std::error::Error>> {
     Ok(HashMap::from([
         ("p_string".into(), Scalar::Null(DataType::STRING)),
         ("p_int".into(), Scalar::Null(DataType::INTEGER)),
@@ -977,11 +969,11 @@ fn cm_mode_str(mode: ColumnMappingMode) -> &'static str {
 
 fn create_interval_partitioned_table(
     table_path: &str,
-    engine: &dyn Engine,
+    engine: &dyn delta_kernel::Engine,
     schema: Arc<StructType>,
     cm_mode: ColumnMappingMode,
     materialize_partition_columns: bool,
-) -> Result<Arc<Snapshot>, Box<dyn error::Error>> {
+) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
     let mut properties = vec![];
     if materialize_partition_columns {
         properties.push(("delta.feature.materializePartitionColumns", "supported"));
@@ -1000,12 +992,12 @@ fn create_interval_partitioned_table(
 
 fn create_partitioned_table(
     table_path: &str,
-    engine: &dyn Engine,
+    engine: &dyn delta_kernel::Engine,
     schema: Arc<StructType>,
     partition_cols: &[&str],
     cm_mode: ColumnMappingMode,
     write_partition_values_parsed: bool,
-) -> Result<Arc<Snapshot>, Box<dyn error::Error>> {
+) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
     let mut builder = create_table(table_path, schema, "test/1.0", true)
         .with_data_layout(DataLayout::partitioned(partition_cols))
         .with_table_properties([(
@@ -1026,17 +1018,17 @@ fn create_partitioned_table(
 
 fn read_sorted(
     snapshot: &Arc<Snapshot>,
-    engine: Arc<dyn Engine>,
-) -> Result<RecordBatch, Box<dyn error::Error>> {
+    engine: Arc<dyn delta_kernel::Engine>,
+) -> Result<RecordBatch, Box<dyn std::error::Error>> {
     let scan = snapshot.clone().scan_builder().build()?;
     let batches = read_scan(&scan, engine)?;
     assert!(!batches.is_empty(), "expected at least one batch");
-    let merged = concat_batches(&batches[0].schema(), &batches)?;
-    let sort_indices = sort_to_indices(merged.column(0), None, None)?;
+    let merged = delta_kernel::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    let sort_indices = delta_kernel::arrow::compute::sort_to_indices(merged.column(0), None, None)?;
     let sorted_columns: Vec<ArrayRef> = merged
         .columns()
         .iter()
-        .map(|col| take(col.as_ref(), &sort_indices, None).unwrap())
+        .map(|col| delta_kernel::arrow::compute::take(col.as_ref(), &sort_indices, None).unwrap())
         .collect();
     Ok(RecordBatch::try_new(merged.schema(), sorted_columns)?)
 }
@@ -1044,7 +1036,7 @@ fn read_sorted(
 fn ts_to_micros(s: &str) -> i64 {
     let ndt = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").unwrap();
     Utc.from_utc_datetime(&ndt)
-        .signed_duration_since(DateTime::UNIX_EPOCH)
+        .signed_duration_since(chrono::DateTime::UNIX_EPOCH)
         .num_microseconds()
         .unwrap()
 }
@@ -1052,7 +1044,8 @@ fn ts_to_micros(s: &str) -> i64 {
 fn date_to_days(s: &str) -> i32 {
     let date = NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
     let dt = Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap());
-    dt.signed_duration_since(DateTime::UNIX_EPOCH).num_days() as i32
+    dt.signed_duration_since(chrono::DateTime::UNIX_EPOCH)
+        .num_days() as i32
 }
 
 fn ts_array(micros: i64) -> ArrayRef {
@@ -1081,7 +1074,15 @@ async fn setup_and_write(
     write_partition_values_parsed: bool,
     arrow_columns: Vec<ArrayRef>,
     partition_values: HashMap<String, Scalar>,
-) -> Result<(TempDir, String, Arc<Snapshot>, Arc<dyn Engine>), Box<dyn error::Error>> {
+) -> Result<
+    (
+        tempfile::TempDir,
+        String,
+        Arc<Snapshot>,
+        Arc<dyn delta_kernel::Engine>,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let (tmp_dir, table_path, engine) = test_table_setup_mt()?;
     // Data fields must not contain partition columns.
     let (data_fields, data_columns): (Vec<_>, Vec<ArrayRef>) = schema
@@ -1105,16 +1106,21 @@ async fn setup_and_write(
     let snapshot =
         write_batch_to_table(&snapshot, engine.as_ref(), batch, partition_values).await?;
 
-    Ok((tmp_dir, table_path, snapshot, engine as Arc<dyn Engine>))
+    Ok((
+        tmp_dir,
+        table_path,
+        snapshot,
+        engine as Arc<dyn delta_kernel::Engine>,
+    ))
 }
 
 /// Reads the snapshot, runs `assert_fn` on the sorted scan result, then checkpoints,
 /// reloads a fresh snapshot from disk, and runs `assert_fn` again on the reloaded scan.
 fn verify_and_checkpoint(
     snapshot: &Arc<Snapshot>,
-    engine: Arc<dyn Engine>,
+    engine: Arc<dyn delta_kernel::Engine>,
     assert_fn: impl Fn(&RecordBatch),
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let sorted = read_sorted(snapshot, engine.clone())?;
     assert_fn(&sorted);
 
@@ -1143,11 +1149,11 @@ fn hive_prefix(cols: &[&str], value: &str) -> String {
 fn read_add_actions_json(
     table_path: &str,
     version: u64,
-) -> Result<Vec<Value>, Box<dyn error::Error>> {
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
     let commit_path = format!("{table_path}/_delta_log/{version:020}.json");
-    let content = fs::read_to_string(commit_path)?;
-    let parsed: Vec<Value> = Deserializer::from_str(&content)
-        .into_iter::<Value>()
+    let content = std::fs::read_to_string(commit_path)?;
+    let parsed: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&content)
+        .into_iter::<serde_json::Value>()
         .collect::<Result<Vec<_>, _>>()?;
     Ok(parsed
         .into_iter()
@@ -1160,7 +1166,7 @@ fn read_add_actions_json(
 fn read_single_add(
     table_path: &str,
     version: u64,
-) -> Result<(Value, String), Box<dyn error::Error>> {
+) -> Result<(serde_json::Value, String), Box<dyn std::error::Error>> {
     let adds = read_add_actions_json(table_path, version)?;
     assert_eq!(adds.len(), 1, "should have exactly one add action");
     let add = adds.into_iter().next().unwrap();
@@ -1182,8 +1188,8 @@ fn read_single_add(
 /// builder.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_materialized_partition_columns_excluded_from_stats()
--> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+-> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     let partition_col = "partition";
     let table_schema = schema_ref! {
@@ -1198,7 +1204,7 @@ async fn test_materialized_partition_columns_excluded_from_stats()
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let mut txn = load_and_begin_transaction_with(
+    let mut txn = test_utils::load_and_begin_transaction_with(
         &table_path,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -1229,7 +1235,7 @@ async fn test_materialized_partition_columns_excluded_from_stats()
     assert!(txn.commit(engine.as_ref())?.is_committed());
 
     let (add, _) = read_single_add(&table_path, 1)?;
-    let stats: Value = from_str(add["stats"].as_str().unwrap()).unwrap();
+    let stats: serde_json::Value = serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
 
     // Stats should contain the data column but NOT the partition column.
     assert!(
@@ -1265,7 +1271,7 @@ async fn test_materialized_partition_columns_excluded_from_stats()
 #[tokio::test(flavor = "multi_thread")]
 async fn test_materialize_partition_columns_e2e(
     #[case] cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let cm = cm_mode_str(cm_mode);
     // Partition columns p1, p2 sit in the middle of the data columns.
     let table_schema = schema_ref! {
@@ -1373,7 +1379,7 @@ async fn test_materialize_partition_columns_e2e(
     );
 
     // ===== Scan round-trip across both partitions. =====
-    let sorted = read_sorted(&snapshot, engine.clone() as Arc<dyn Engine>)?;
+    let sorted = read_sorted(&snapshot, engine.clone() as Arc<dyn delta_kernel::Engine>)?;
     let int_col = |name: &str| get_column!(sorted, name, Int32Array).values().to_vec();
     let p1_scan: Vec<Option<&str>> = get_column!(sorted, "p1", StringArray).iter().collect();
     assert_eq!(int_col("d1"), vec![1, 2, 3, 4, 5]);
@@ -1388,7 +1394,8 @@ async fn test_materialize_partition_columns_e2e(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_materialize_all_primitive_partition_types() -> Result<(), Box<dyn error::Error>> {
+async fn test_materialize_all_primitive_partition_types() -> Result<(), Box<dyn std::error::Error>>
+{
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let _ = create_table(&table_path, all_types_schema(), "test/1.0", true)
         .with_data_layout(DataLayout::partitioned(PARTITION_COLS.iter().copied()))
@@ -1421,7 +1428,7 @@ async fn test_materialize_all_primitive_partition_types() -> Result<(), Box<dyn 
     assert_normal_values(&read_parquet_file(&parquet_path));
 
     // Validate the scan result for partition columns.
-    let sorted = read_sorted(&snapshot, engine.clone() as Arc<dyn Engine>)?;
+    let sorted = read_sorted(&snapshot, engine.clone() as Arc<dyn delta_kernel::Engine>)?;
     assert_normal_values(&sorted);
 
     Ok(())
@@ -1439,7 +1446,7 @@ async fn test_input_data_with_partition_column_errors(
         ColumnMappingMode::Id
     )]
     cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let cm = cm_mode_str(cm_mode);
     let partition_col = "partition";
     let table_schema = schema_ref! {
@@ -1458,7 +1465,7 @@ async fn test_input_data_with_partition_column_errors(
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let txn = load_and_begin_transaction_with(
+    let txn = test_utils::load_and_begin_transaction_with(
         &table_path,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -1544,8 +1551,8 @@ async fn test_partition_null_validation(
         (Scalar::String(String::new()), Some("not nullable")),
     )]
     case: (Scalar, Option<&'static str>),
-) -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
     let (value, expected_err) = case;
 
     // Schema: a nullable data column + a NOT NULL string partition column.
@@ -1566,7 +1573,7 @@ async fn test_partition_null_validation(
         .commit(engine.as_ref())?;
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
-    let txn = begin_transaction_with(
+    let txn = test_utils::begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -1611,8 +1618,8 @@ async fn test_partition_null_validation_mixed_nullability(
         ColumnMappingMode::Id
     )]
     cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     let schema = schema_ref! {
         nullable "value": INTEGER,
@@ -1630,7 +1637,7 @@ async fn test_partition_null_validation_mixed_nullability(
         false, // write_partition_values_parsed; unused, no checkpoint in this test
     )?;
 
-    let txn = begin_transaction_with(
+    let txn = test_utils::begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,

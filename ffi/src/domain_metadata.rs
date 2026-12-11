@@ -1,8 +1,5 @@
+use delta_kernel::KernelResult;
 use delta_kernel::snapshot::{Snapshot, SnapshotReader};
-use delta_kernel::{
-    KernelResult,
-    ROW_TRACKING_INITIAL_HIGH_WATER_MARK as KERNEL_ROW_TRACKING_INITIAL_HIGH_WATER_MARK,
-};
 
 use crate::error::{ExternResult, IntoExternResult};
 use crate::expressions::kernel_visitor::NullTypeTag;
@@ -26,7 +23,7 @@ fn reader_for_request(snapshot: &Snapshot, correlation_id: String) -> SnapshotRe
 pub const ROW_TRACKING_INITIAL_HIGH_WATER_MARK: i64 = -1;
 
 const _: [(); 1] = [(); (ROW_TRACKING_INITIAL_HIGH_WATER_MARK
-    == KERNEL_ROW_TRACKING_INITIAL_HIGH_WATER_MARK) as usize];
+    == delta_kernel::ROW_TRACKING_INITIAL_HIGH_WATER_MARK) as usize];
 
 /// Get the domain metadata as an optional string allocated by `AllocatedStringFn` for a specific
 /// domain in this snapshot
@@ -335,14 +332,11 @@ mod tests {
     use std::sync::Arc;
 
     use delta_kernel::KernelResult;
-    use delta_kernel::metrics::MetricEvent;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use rstest::rstest;
-    use serde_json::{Value, json};
-    use test_utils::{CapturingReporter, add_commit};
-    use tracing::Dispatch;
-    use tracing_subscriber::registry;
+    use serde_json::json;
+    use test_utils::add_commit;
 
     use super::*;
     use crate::error::FFIKernelError;
@@ -437,8 +431,8 @@ mod tests {
 
         // Keep a second dispatcher registered so callsite interest is evaluated across
         // dispatchers even when another test thread has no local subscriber.
-        let _dispatch = Dispatch::new(registry());
-        let reporter = Arc::new(CapturingReporter::default());
+        let _dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+        let reporter = Arc::new(test_utils::CapturingReporter::default());
         let _guard = ffi_test_utils::install_thread_local_metrics_reporter(reporter.clone());
         let snapshot =
             unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
@@ -460,7 +454,9 @@ mod tests {
             .events()
             .into_iter()
             .filter_map(|event| match event {
-                MetricEvent::DomainMetadataLoadSuccess(read) => Some(read.ctx.correlation_id),
+                delta_kernel::metrics::MetricEvent::DomainMetadataLoadSuccess(read) => {
+                    Some(read.ctx.correlation_id)
+                }
                 _ => None,
             })
             .collect();
@@ -542,7 +538,7 @@ mod tests {
 
     // === visit_clustering_columns tests ===
 
-    fn protocol_action(clustering: bool) -> Value {
+    fn protocol_action(clustering: bool) -> serde_json::Value {
         if clustering {
             json!({
                 "protocol": {
@@ -561,7 +557,7 @@ mod tests {
         }
     }
 
-    fn metadata_action(schema_json: &str) -> Value {
+    fn metadata_action(schema_json: &str) -> serde_json::Value {
         json!({
             "metaData": {
                 "id": "5fba94ed-9794-4965-ba6e-6ee3c0d22af9",
@@ -594,7 +590,7 @@ mod tests {
         .to_string()
     }
 
-    fn clustering_domain_action(config: &str, removed: bool) -> Value {
+    fn clustering_domain_action(config: &str, removed: bool) -> serde_json::Value {
         json!({
             "domainMetadata": {
                 "domain": "delta.clustering",
@@ -604,7 +600,7 @@ mod tests {
         })
     }
 
-    fn join_actions(actions: &[Value]) -> String {
+    fn join_actions(actions: &[serde_json::Value]) -> String {
         actions
             .iter()
             .map(|j| j.to_string())
@@ -665,7 +661,7 @@ mod tests {
         table_root: &str,
         clustering_feature: bool,
         domain_config: Option<&str>,
-        follow_up_commits: &[Value],
+        follow_up_commits: &[serde_json::Value],
     ) -> (Handle<SharedExternEngine>, Handle<SharedSnapshot>) {
         let storage = Arc::new(InMemory::new());
         let engine = DefaultEngineBuilder::new(storage.clone()).build();
@@ -818,7 +814,7 @@ mod tests {
         #[case] expected: Option<Vec<(&str, &str, u8)>>,
         #[case] table_root: &str,
     ) -> KernelResult<()> {
-        let follow_up_commits: Vec<Value> = follow_up
+        let follow_up_commits: Vec<serde_json::Value> = follow_up
             .into_iter()
             .map(|(config, removed)| clustering_domain_action(config, removed))
             .collect();

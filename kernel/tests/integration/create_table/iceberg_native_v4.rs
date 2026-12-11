@@ -2,7 +2,6 @@
 #![cfg(feature = "adaptive-metadata-in-dev")]
 
 use std::collections::HashSet;
-use std::error;
 
 use delta_kernel::FileMeta;
 use delta_kernel::committer::FileSystemCommitter;
@@ -16,7 +15,7 @@ use url::Url;
 
 #[test]
 fn test_create_table_iceberg_native_v4_then_commit_root_manifest_only()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "id": LONG,

@@ -1,6 +1,5 @@
 //! Integration tests for the in-commit timestamp (ICT) write path.
 
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::Snapshot;
@@ -11,13 +10,11 @@ use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
 use delta_kernel::schema::SchemaRef;
-use delta_kernel::transaction::{CommitResult, Transaction, UpdateTableOperation};
-use serde_json::{Value, from_str};
+use delta_kernel::transaction::CommitResult;
 use tempfile::TempDir;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
-use test_utils::{create_table, engine_store_setup, load_and_begin_transaction_with};
-use tracing_subscriber::fmt::try_init;
+use test_utils::{engine_store_setup, load_and_begin_transaction_with};
 use url::Url;
 
 use crate::common::write_utils::get_simple_int_schema;
@@ -26,7 +23,7 @@ async fn get_ict_at_version(
     store: Arc<DynObjectStore>,
     table_url: &Url,
     version: u64,
-) -> Result<i64, Box<dyn error::Error>> {
+) -> Result<i64, Box<dyn std::error::Error>> {
     let commit_path = table_url.join(&format!("_delta_log/{version:020}.json"))?;
     let commit = store.get(&Path::from_url_path(commit_path.path())?).await?;
     let commit_content = String::from_utf8(commit.bytes().await?.to_vec())?;
@@ -43,7 +40,7 @@ async fn get_ict_at_version(
     );
 
     // First line should contain commitInfo with inCommitTimestamp
-    let first_action: Value = from_str(lines[0])?;
+    let first_action: serde_json::Value = serde_json::from_str(lines[0])?;
     let commit_info = first_action
         .get("commitInfo")
         .expect("First action must be commitInfo when ICT is enabled");
@@ -58,11 +55,11 @@ async fn get_ict_at_version(
 /// Helper function to generate a simple data file and add it to the transaction
 /// This simplifies repetitive data generation in tests
 async fn generate_and_add_data_file(
-    txn: &mut Transaction,
+    txn: &mut delta_kernel::transaction::Transaction,
     engine: &DefaultEngine<TokioBackgroundExecutor>,
     schema: SchemaRef,
     values: Vec<i32>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let data = RecordBatch::try_new(
         Arc::new(schema.as_ref().try_into_arrow()?),
         vec![Arc::new(Int32Array::from(values))],
@@ -77,8 +74,8 @@ async fn generate_and_add_data_file(
 }
 
 #[tokio::test]
-async fn test_ict_commit_e2e() -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+async fn test_ict_commit_e2e() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     // create a simple table: one int column named 'number' with ICT enabled
     let schema = get_simple_int_schema();
@@ -90,7 +87,7 @@ async fn test_ict_commit_e2e() -> Result<(), Box<dyn error::Error>> {
         engine_store_setup("test_ict_first_commit", Some(&tmp_test_dir_url));
 
     // Create table with ICT enabled (writer version 7)
-    let table_url = create_table(
+    let table_url = test_utils::create_table(
         store.clone(),
         table_location,
         schema.clone(),
@@ -114,7 +111,7 @@ async fn test_ict_commit_e2e() -> Result<(), Box<dyn error::Error>> {
     let mut txn = load_and_begin_transaction_with(
         table_url.clone(),
         &engine,
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "ict test",
         true,
         |builder| builder,
@@ -165,7 +162,7 @@ async fn test_ict_commit_e2e() -> Result<(), Box<dyn error::Error>> {
     let mut txn2 = load_and_begin_transaction_with(
         table_url.clone(),
         &engine,
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "ict test 2",
         true,
         |builder| builder,

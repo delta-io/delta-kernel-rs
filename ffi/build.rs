@@ -3,7 +3,7 @@ extern crate cbindgen;
 use std::env;
 use std::path::{Path, PathBuf};
 
-use cbindgen::{Config, Language, generate_with_config};
+use cbindgen::{Config, Language};
 
 fn get_target_dir(manifest_dir: &str) -> PathBuf {
     if let Ok(target) = env::var("CARGO_TARGET_DIR") {
@@ -32,7 +32,7 @@ fn main() {
         .to_string();
     let mut config_hpp = config.clone();
     config_hpp.language = Language::Cxx;
-    generate_with_config(&crate_dir, config_hpp)
+    cbindgen::generate_with_config(&crate_dir, config_hpp)
         .expect("generate_with_config should have worked for Cxx")
         .write_to_file(output_file_hpp);
 
@@ -42,7 +42,7 @@ fn main() {
         .display()
         .to_string();
     config.language = Language::C;
-    generate_with_config(&crate_dir, config)
+    cbindgen::generate_with_config(&crate_dir, config)
         .expect("generate_with_config should have worked for C")
         .write_to_file(output_file_h);
 }

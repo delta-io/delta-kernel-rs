@@ -1,12 +1,10 @@
 use std::error::Error as _;
-use std::iter;
 use std::sync::Arc;
 
 use ::test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder, VersionTarget};
 use ::test_utils::{add_commit, add_staged_commit, assert_batches_sorted_eq, build_snapshot};
-use futures::executor::block_on;
 use rstest::rstest;
-use serde_json::{Deserializer, Result as JsonResult, Value, from_str};
+use serde_json::Value;
 use url::Url;
 
 use super::*;
@@ -62,7 +60,7 @@ fn compaction_preserves_action_payloads(
     #[case] action: &str,
     #[values(false, true)] checkpoint: bool,
 ) -> Result<()> {
-    let mut action: Value = from_str(action).map_err(KernelError::from)?;
+    let mut action: Value = serde_json::from_str(action).map_err(KernelError::from)?;
     let table = TestTableBuilder::new()
         .with_features(
             FeatureSet::new()
@@ -84,7 +82,7 @@ fn compaction_preserves_action_payloads(
             .checkpoint(&engine, None)?;
     }
     for version in 1..=2 {
-        block_on(add_commit(
+        futures::executor::block_on(add_commit(
             table.table_root(),
             table.store().as_ref(),
             version,
@@ -95,11 +93,12 @@ fn compaction_preserves_action_payloads(
     let snapshot = build_snapshot!(VersionTarget::Latest, table.table_root(), &engine);
     let meta = snapshot.compact_log(&engine, 1, 2)?;
     let path = Path::from_url_path(meta.location.path()).map_err(KernelError::from)?;
-    let bytes = block_on(async { table.store().get(&path).await?.bytes().await })
-        .map_err(KernelError::from)?;
-    let rows = Deserializer::from_slice(&bytes)
+    let bytes =
+        futures::executor::block_on(async { table.store().get(&path).await?.bytes().await })
+            .map_err(KernelError::from)?;
+    let rows = serde_json::Deserializer::from_slice(&bytes)
         .into_iter::<Value>()
-        .collect::<JsonResult<Vec<_>>>()
+        .collect::<serde_json::Result<Vec<_>>>()
         .map_err(KernelError::from)?;
     for name in [ADD_NAME, REMOVE_NAME] {
         if let Some(file) = action.get_mut(name) {
@@ -242,7 +241,7 @@ fn compaction_input_failure_does_not_publish(#[values(false, true)] corrupt: boo
     let path = ParsedLogPath::new_log_compaction(snapshot.table_root(), 0, 3)?.location;
     // Replay reads newest first, so this input fails after the other commits have been read.
     let commit = Path::from("_delta_log/00000000000000000000.json");
-    block_on(async {
+    futures::executor::block_on(async {
         if corrupt {
             let mut bytes = table.store().get(&commit).await?.bytes().await?.to_vec();
             bytes.extend_from_slice(b"\n{");
@@ -281,7 +280,7 @@ fn compaction_maps_missing_file_errors(
             assert!(matches!(op, Operation::QueryPlan(_)));
             let error = KernelError::FileNotFound(self.path.clone()).with_backtrace();
             if self.lazy {
-                Ok(PlanResult::Data(Box::new(iter::once(Err(error)))))
+                Ok(PlanResult::Data(Box::new(std::iter::once(Err(error)))))
             } else {
                 Err(error)
             }

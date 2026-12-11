@@ -1,10 +1,7 @@
-use std::iter;
 use std::sync::{Arc, Mutex};
 
-use bytes::Bytes;
 use rstest::rstest;
 use url::Url;
-use uuid::Uuid;
 
 use super::*;
 use crate::engine::sync::SyncEngine;
@@ -37,7 +34,7 @@ fn log_path_for_file_type(version: Version, file_type: &LogPathFileType) -> Stri
             format!("_delta_log/{version:020}.json")
         }
         LogPathFileType::StagedCommit => {
-            let uuid = Uuid::new_v4();
+            let uuid = uuid::Uuid::new_v4();
             format!("_delta_log/_staged_commits/{version:020}.{uuid}.json")
         }
         LogPathFileType::ClassicCheckpoint => {
@@ -79,7 +76,7 @@ async fn create_storage_with_raw_paths(
 
     for path in raw_paths {
         store
-            .put(&ObjectPath::from(*path), Bytes::from("raw").into())
+            .put(&ObjectPath::from(*path), bytes::Bytes::from("raw").into())
             .await
             .expect("Failed to put raw test file");
     }
@@ -87,8 +84,8 @@ async fn create_storage_with_raw_paths(
     for (version, file_type, source) in log_files {
         let path = log_path_for_file_type(version, &file_type);
         let data = match source {
-            CommitSource::Filesystem => Bytes::from("filesystem"),
-            CommitSource::Catalog => Bytes::from("catalog"),
+            CommitSource::Filesystem => bytes::Bytes::from("filesystem"),
+            CommitSource::Catalog => bytes::Bytes::from("catalog"),
         };
         store
             .put(&ObjectPath::from(path.as_str()), data.into())
@@ -199,7 +196,7 @@ impl StorageHandler for CountingStorageHandler {
     fn read_files(
         &self,
         files: Vec<FileSlice>,
-    ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+    ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
         assert!(
             self.subsequent.is_some() && self.call_count() == 0,
             "read_files should not be called during listing"
@@ -207,7 +204,7 @@ impl StorageHandler for CountingStorageHandler {
         self.inner.read_files(files)
     }
 
-    fn put(&self, _path: &Url, _data: Bytes, _overwrite: bool) -> KernelResult<()> {
+    fn put(&self, _path: &Url, _data: bytes::Bytes, _overwrite: bool) -> KernelResult<()> {
         panic!("put should not be called during listing");
     }
 
@@ -387,15 +384,15 @@ fn test_log_tail_covers_entire_range_empty_filesystem() {
             _path: &Url,
             _end: Option<&Url>,
         ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-            Ok(Box::new(iter::empty()))
+            Ok(Box::new(std::iter::empty()))
         }
         fn read_files(
             &self,
             _files: Vec<FileSlice>,
-        ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+        ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
             panic!("read_files should not be called during listing");
         }
-        fn put(&self, _path: &Url, _data: Bytes, _overwrite: bool) -> KernelResult<()> {
+        fn put(&self, _path: &Url, _data: bytes::Bytes, _overwrite: bool) -> KernelResult<()> {
             panic!("put should not be called during listing");
         }
         fn copy_atomic(&self, _src: &Url, _dest: &Url) -> KernelResult<()> {
@@ -1039,9 +1036,9 @@ async fn create_storage_with_empty_files(
     for (version, file_type, is_empty) in log_files {
         let path = log_path_for_file_type(version, &file_type);
         let data = if is_empty {
-            Bytes::new()
+            bytes::Bytes::new()
         } else {
-            Bytes::from("placeholder")
+            bytes::Bytes::from("placeholder")
         };
         store
             .put(&ObjectPath::from(path.as_str()), data.into())
@@ -1724,7 +1721,7 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
         let lower = v - i * BACKWARD_SCAN_WINDOW_SIZE;
         (lower, lower + BACKWARD_SCAN_WINDOW_SIZE - 1)
     });
-    let expected_ranges = iter::once((v, Version::MAX))
+    let expected_ranges = std::iter::once((v, Version::MAX))
         .chain(backward_ranges)
         .chain([(v, tip)])
         .map(|(start, end)| {
@@ -2104,11 +2101,11 @@ impl StorageHandler for FiniteListingHandler {
     fn read_files(
         &self,
         _files: Vec<FileSlice>,
-    ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+    ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
         panic!("read_files should not be called during listing");
     }
 
-    fn put(&self, _path: &Url, _data: Bytes, _overwrite: bool) -> KernelResult<()> {
+    fn put(&self, _path: &Url, _data: bytes::Bytes, _overwrite: bool) -> KernelResult<()> {
         panic!("put should not be called during listing");
     }
 

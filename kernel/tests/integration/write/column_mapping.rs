@@ -2,13 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::{error, path};
 
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES};
 use delta_kernel::arrow::array::{
     Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
 };
-use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
@@ -22,8 +20,6 @@ use delta_kernel::schema::{DataType, MetadataValue, StructField, schema, schema_
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Engine, FileMeta, Snapshot};
-use serde_json::{Value, from_str, to_string};
-use tempfile::tempdir;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use test_utils::{
@@ -33,8 +29,6 @@ use test_utils::{
     read_scan, remove_all_and_get_remove_actions, resolve_field, test_table_setup,
     write_batch_to_table,
 };
-use tokio::runtime::Handle;
-use tracing_subscriber::fmt::try_init;
 use url::Url;
 
 use crate::common::write_utils::{
@@ -54,8 +48,8 @@ use crate::common::write_utils::{
 #[tokio::test(flavor = "multi_thread")]
 async fn test_column_mapping_write(
     #[case] cm_mode: ColumnMappingMode,
-) -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     let schema = nested_schema()?;
 
@@ -64,7 +58,9 @@ async fn test_column_mapping_write(
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
-            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(Handle::current())))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
             .build(),
     );
 
@@ -253,7 +249,7 @@ async fn test_column_mapping_write(
             .collect();
 
         let result_schema = batches[0].schema();
-        let combined = concat_batches(&result_schema, &batches)?;
+        let combined = delta_kernel::arrow::compute::concat_batches(&result_schema, &batches)?;
         assert_eq!(
             combined.num_rows(),
             6,
@@ -282,7 +278,7 @@ async fn test_column_mapping_write(
 
     // Step 6: Remove files and verify remove.stats matches original add.stats
     {
-        let original_add_stats: Vec<Value> =
+        let original_add_stats: Vec<serde_json::Value> =
             add_actions.iter().filter_map(|a| a.stats.clone()).collect();
         assert!(
             !original_add_stats.is_empty(),
@@ -296,9 +292,13 @@ async fn test_column_mapping_write(
             "Expected at least one remove action"
         );
 
-        let remove_stats: Vec<Value> = remove_actions
+        let remove_stats: Vec<serde_json::Value> = remove_actions
             .iter()
-            .filter_map(|r| r["stats"].as_str().map(|s| from_str(s).unwrap()))
+            .filter_map(|r| {
+                r["stats"]
+                    .as_str()
+                    .map(|s| serde_json::from_str(s).unwrap())
+            })
             .collect();
         assert_eq!(
             remove_stats, original_add_stats,
@@ -317,17 +317,19 @@ async fn test_column_mapping_write(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_column_mapping_partitioned_write(
     #[case] table_dir: &str,
-) -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     // Copy test data to a temp dir so we can write to it
-    let tmp_dir = tempdir()?;
-    copy_directory(path::Path::new(table_dir), tmp_dir.path())?;
+    let tmp_dir = tempfile::tempdir()?;
+    copy_directory(std::path::Path::new(table_dir), tmp_dir.path())?;
     let table_url = Url::from_directory_path(tmp_dir.path()).unwrap();
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
-            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(Handle::current())))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
             .build(),
     );
 
@@ -391,13 +393,15 @@ async fn test_column_mapping_partitioned_write(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_same_phy_name_different_path(
     #[values("name", "id")] cm_mode: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, _) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
-            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(Handle::current())))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
             .build(),
     );
 
@@ -450,11 +454,11 @@ async fn test_same_phy_name_different_path(
 #[tokio::test]
 async fn test_duplicated_phy_path_rejected(
     #[values("name", "id")] cm_mode: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (store, engine, table_url) = engine_store_setup("dup_phys_path", None);
     let schema = fixtures::nested_field_with_same_phy_path();
-    let schema_json = to_string(&schema)?;
-    let escaped = to_string(&schema_json)?;
+    let schema_json = serde_json::to_string(&schema)?;
+    let escaped = serde_json::to_string(&schema_json)?;
     // Create a v0 commit in a hack way to bypass create_table validation.
     let v0 = format!(
         r#"{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["columnMapping"],"writerFeatures":["columnMapping"]}}}}
@@ -481,13 +485,15 @@ async fn test_duplicated_phy_path_rejected(
 /// Kernel matches delta-spark, which ignores residual annotations in `NoMapping` mode.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled()
--> Result<(), Box<dyn error::Error>> {
-    let tmp_dir = tempdir()?;
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp_dir = tempfile::tempdir()?;
     let table_url = Url::from_directory_path(tmp_dir.path()).unwrap();
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
-            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(Handle::current())))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
             .build(),
     );
 
@@ -503,7 +509,7 @@ async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled()
             ),
         ])),
     };
-    let escaped = to_string(&to_string(&stale_schema)?)?;
+    let escaped = serde_json::to_string(&serde_json::to_string(&stale_schema)?)?;
     // Create a v0 commit directly to bypass create_table validation (which would reject the
     // stale annotations on the write path).
     let v0 = format!(

@@ -1,7 +1,6 @@
 //! Integration tests for type-specific writes (timestampNtz, variant, shredded variant).
 
 use std::collections::HashMap;
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
@@ -10,9 +9,7 @@ use delta_kernel::arrow::array::{
 };
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::compute::cast;
-use delta_kernel::arrow::datatypes::{
-    DataType as ArrowDataType, Field, FieldRef, Schema as ArrowSchema,
-};
+use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field, FieldRef};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::{TryFromKernel, TryIntoArrow as _};
@@ -20,26 +17,23 @@ use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::schema::{DataType, SchemaRef, StructField, schema_ref};
-use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table as kernel_create_table;
-use delta_kernel::{Error, KernelError, Snapshot};
+use delta_kernel::{KernelError, Snapshot};
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::{Deserializer, Value, from_str};
+use serde_json::Deserializer;
 use tempfile::tempdir;
 use test_utils::{
-    begin_transaction_with, create_add_files_metadata, create_table,
-    create_table_and_load_snapshot, engine_store_setup, load_and_begin_transaction_with, test_read,
-    test_table_setup, write_batch_to_table,
+    create_add_files_metadata, create_table, create_table_and_load_snapshot, engine_store_setup,
+    test_read, test_table_setup, write_batch_to_table,
 };
-use tracing_subscriber::fmt::try_init;
 use url::Url;
 
 #[tokio::test]
-async fn test_append_timestamp_ntz() -> Result<(), Box<dyn error::Error>> {
+async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
     // setup tracing
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
 
     // create a table with TIMESTAMP_NTZ column
     let schema = schema_ref! { nullable "ts_ntz": TIMESTAMP_NTZ };
@@ -56,7 +50,7 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn error::Error>> {
     )
     .await?;
 
-    let mut txn = load_and_begin_transaction_with(
+    let mut txn = test_utils::load_and_begin_transaction_with(
         table_url.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -102,7 +96,7 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn error::Error>> {
         .await?;
 
     let parsed_commits: Vec<_> = Deserializer::from_slice(&commit1.bytes().await?)
-        .into_iter::<Value>()
+        .into_iter::<serde_json::Value>()
         .try_collect()?;
 
     // Check that we have the expected number of commits (commitInfo + add)
@@ -121,7 +115,8 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn error::Error>> {
             .unwrap()
     );
 
-    let stats: Value = from_str(parsed_commits[1]["add"]["stats"].as_str().unwrap())?;
+    let stats: serde_json::Value =
+        serde_json::from_str(parsed_commits[1]["add"]["stats"].as_str().unwrap())?;
     assert_eq!(stats["minValues"]["ts_ntz"], "0001-01-01T00:00:00.000");
     assert_eq!(stats["maxValues"]["ts_ntz"], "9999-12-31T23:59:59.999");
 
@@ -132,9 +127,9 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn error::Error>> {
 }
 
 #[tokio::test]
-async fn test_append_timestamp_stats_are_millisecond_truncated() -> Result<(), Box<dyn error::Error>>
-{
-    let _ = try_init();
+async fn test_append_timestamp_stats_are_millisecond_truncated()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     let schema = schema_ref! { nullable "ts": TIMESTAMP };
 
@@ -150,7 +145,7 @@ async fn test_append_timestamp_stats_are_millisecond_truncated() -> Result<(), B
     )
     .await?;
 
-    let mut txn = load_and_begin_transaction_with(
+    let mut txn = test_utils::load_and_begin_transaction_with(
         table_url.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -182,10 +177,11 @@ async fn test_append_timestamp_stats_are_millisecond_truncated() -> Result<(), B
         ))
         .await?;
     let parsed_commits: Vec<_> = Deserializer::from_slice(&commit1.bytes().await?)
-        .into_iter::<Value>()
+        .into_iter::<serde_json::Value>()
         .try_collect()?;
 
-    let stats: Value = from_str(parsed_commits[1]["add"]["stats"].as_str().unwrap())?;
+    let stats: serde_json::Value =
+        serde_json::from_str(parsed_commits[1]["add"]["stats"].as_str().unwrap())?;
     assert_eq!(stats["minValues"]["ts"], "2026-07-02T15:55:55.298Z");
     assert_eq!(stats["maxValues"]["ts"], "2026-07-02T15:55:55.307Z");
 
@@ -199,9 +195,11 @@ async fn test_append_timestamp_stats_are_millisecond_truncated() -> Result<(), B
 #[case::shredding_preview(vec!["variantType", "variantShredding-preview"])]
 #[case::shredding(vec!["variantType", "variantShredding"])]
 #[tokio::test]
-async fn test_append_variant(#[case] features: Vec<&str>) -> Result<(), Box<dyn error::Error>> {
+async fn test_append_variant(
+    #[case] features: Vec<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // setup tracing
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     fn unshredded_variant_schema_flipped() -> DataType {
         DataType::variant_type([
             StructField::not_null("value", DataType::BINARY),
@@ -248,7 +246,7 @@ async fn test_append_variant(#[case] features: Vec<&str>) -> Result<(), Box<dyn 
     )
     .await?;
 
-    let mut txn = load_and_begin_transaction_with(
+    let mut txn = test_utils::load_and_begin_transaction_with(
         table_url.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -364,7 +362,7 @@ async fn test_append_variant(#[case] features: Vec<&str>) -> Result<(), Box<dyn 
         .await?;
 
     let parsed_commits: Vec<_> = Deserializer::from_slice(&commit1.bytes().await?)
-        .into_iter::<Value>()
+        .into_iter::<serde_json::Value>()
         .try_collect()?;
 
     // Check that we have the expected number of commits (commitInfo + add)
@@ -413,11 +411,11 @@ async fn test_append_variant(#[case] features: Vec<&str>) -> Result<(), Box<dyn 
 }
 
 #[tokio::test]
-async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn error::Error>> {
+async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn std::error::Error>> {
     // Ensure that shredded variants are rejected by the default engine's parquet reader
 
     // setup tracing
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     let table_schema = schema_ref! { nullable "v": unshredded_variant() };
 
     // The table will be attempted to be written in this form but be read into
@@ -447,7 +445,7 @@ async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn error::Err
     )
     .await?;
 
-    let mut txn = load_and_begin_transaction_with(
+    let mut txn = test_utils::load_and_begin_transaction_with(
         table_url.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -525,7 +523,7 @@ async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn error::Err
         .await?;
 
     let parsed_commits: Vec<_> = Deserializer::from_slice(&commit1.bytes().await?)
-        .into_iter::<Value>()
+        .into_iter::<serde_json::Value>()
         .try_collect()?;
 
     // Check that we have the expected number of commits (commitInfo + add)
@@ -569,8 +567,8 @@ async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn error::Err
 #[tokio::test]
 async fn test_not_null_data_column_rejects_null_in_batch(
     #[case] data_type: DataType,
-) -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     // Create a table with a NOT NULL column.
     let schema = schema_ref! { not_null "c": (data_type.clone()) };
@@ -586,11 +584,11 @@ async fn test_not_null_data_column_rejects_null_in_batch(
             .table_configuration()
             .protocol()
             .writer_features()
-            .is_some_and(|f| f.contains(&TableFeature::Invariants)),
+            .is_some_and(|f| f.contains(&delta_kernel::table_features::TableFeature::Invariants)),
         "non-null schema must auto-enable the `invariants` writer feature",
     );
 
-    let txn = begin_transaction_with(
+    let txn = test_utils::begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -610,7 +608,8 @@ async fn test_not_null_data_column_rejects_null_in_batch(
         !physical_field.nullable,
         "physical schema must preserve `nullable: false` for column 'c'",
     );
-    let arrow_schema: ArrowSchema = physical.as_ref().try_into_arrow()?;
+    let arrow_schema: delta_kernel::arrow::datatypes::Schema =
+        physical.as_ref().try_into_arrow()?;
     assert!(
         !arrow_schema.field(0).is_nullable(),
         "Arrow conversion of physical schema must preserve `nullable: false`",
@@ -640,7 +639,7 @@ async fn test_write_columns_of_each_arrow_list_type(
     )]
     list_type: fn(FieldRef) -> ArrowDataType,
     #[values("none", "id", "name")] column_mapping_mode: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "tags": [ nullable STRING ],
         nullable "items": [ nullable { nullable "label": STRING } ],
@@ -713,7 +712,7 @@ async fn test_write_columns_of_each_arrow_list_type(
 
 /// Helper to create a table with a given schema and attempt a commit with dummy add_files.
 /// Returns the commit error (panics if commit succeeds).
-async fn try_write_with_void_schema(schema: SchemaRef) -> Error {
+async fn try_write_with_void_schema(schema: SchemaRef) -> delta_kernel::Error {
     let (store, engine, table_location) = engine_store_setup("void_write_test", None);
     let table_url = create_table(store, table_location, schema, &[], false, vec![], vec![])
         .await
@@ -876,7 +875,8 @@ async fn write_state_creation_fails_fast_on_invalid_void_schema(
 }
 
 #[tokio::test]
-async fn write_context_excludes_void_from_physical_schema() -> Result<(), Box<dyn error::Error>> {
+async fn write_context_excludes_void_from_physical_schema() -> Result<(), Box<dyn std::error::Error>>
+{
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "v": VOID,
@@ -913,7 +913,8 @@ async fn write_context_excludes_void_from_physical_schema() -> Result<(), Box<dy
 // Metadata-only operations should always succeed, even for schemas that are
 // invalid for data writes (void-in-array, void-in-map, all-void structs).
 #[tokio::test]
-async fn metadata_only_commit_with_void_in_array_succeeds() -> Result<(), Box<dyn error::Error>> {
+async fn metadata_only_commit_with_void_in_array_succeeds() -> Result<(), Box<dyn std::error::Error>>
+{
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "arr": [ nullable VOID ],
@@ -942,7 +943,7 @@ async fn metadata_only_commit_with_void_in_array_succeeds() -> Result<(), Box<dy
 // Physical: {id: int, s: struct<a: int>}
 #[tokio::test]
 async fn write_context_excludes_nested_void_from_physical_schema()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "s": {
@@ -995,7 +996,7 @@ async fn write_context_excludes_nested_void_from_physical_schema()
 // The transform expression should contain a nested transform that drops the void sub-field,
 // matching the physical schema which has void stripped recursively.
 #[tokio::test]
-async fn write_transform_drops_nested_void_fields() -> Result<(), Box<dyn error::Error>> {
+async fn write_transform_drops_nested_void_fields() -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "s": {

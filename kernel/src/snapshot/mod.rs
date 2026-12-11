@@ -2,24 +2,15 @@
 //! has schema etc.)
 
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "declarative-plans")]
-use std::mem;
-#[cfg(feature = "declarative-plans")]
-use std::sync;
 use std::sync::Arc;
 #[cfg(feature = "declarative-plans")]
 use std::sync::Mutex;
 #[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
 use std::sync::OnceLock;
 use std::time::Instant;
-use std::{fmt, time};
 
 use delta_kernel_derive::internal_api;
-#[cfg(test)]
-use serde_json::Value;
-#[cfg(test)]
-use test_utils::add_commit;
-use tracing::{Span, debug, error, info, instrument, trace, warn};
+use tracing::{debug, error, info, instrument, trace, warn};
 use url::Url;
 
 #[cfg(feature = "declarative-plans")]
@@ -152,7 +143,7 @@ pub enum CheckpointWriteResult {
 ///
 /// [snapshot management guide]: https://docs.delta.io/kernel/rust/reading/time_travel.html
 pub struct Snapshot {
-    span: Span,
+    span: tracing::Span,
     log_segment: LogSegment,
     table_configuration: TableConfiguration,
     /// The newest CRC resolved at construction, kept so later queries and CRC writes reuse it
@@ -206,8 +197,8 @@ impl Drop for Snapshot {
     }
 }
 
-impl fmt::Debug for Snapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Snapshot")
             .field("path", &self.log_segment.log_root.as_str())
             .field("version", &self.version())
@@ -363,7 +354,7 @@ impl Snapshot {
         last_manifest_commit: LastManifestCommitResolution,
     ) -> Self {
         let span = tracing::info_span!(
-            parent: Span::none(),
+            parent: tracing::Span::none(),
             "snap",
             path = %table_configuration.table_root(),
             version = table_configuration.version(),
@@ -451,7 +442,7 @@ impl Snapshot {
             .checkpoint_info_init
             .lock()
             // A panicking initializer cannot publish partial state, so retry after poisoning.
-            .unwrap_or_else(sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(Some(cached)) = self.checkpoint_info.get() {
             metrics.source = Some(CheckpointSource::SnapshotCache);
             return Some(CheckpointResolveResult {
@@ -625,7 +616,7 @@ impl Snapshot {
         metric_context: &SnapshotLoadMetricContext,
         incremental_replay: IncrementalReplay,
     ) -> Result<PreparedSnapshot> {
-        let pm_start = time::Instant::now();
+        let pm_start = std::time::Instant::now();
 
         // Step 1: read the latest on-disk CRC and, if usable, advance it to the end version
         //         (or use it as-is when already there) per `incremental_replay`.
@@ -978,7 +969,7 @@ impl Snapshot {
                 .and_then(Option::as_ref)
                 .map(|info| info.sidecars.as_ref())
                 .map_or(0, |sidecars| {
-                    mem::size_of_val(sidecars)
+                    std::mem::size_of_val(sidecars)
                         + sidecars
                             .iter()
                             .map(|file| file.location.as_str().len())
@@ -1102,7 +1093,7 @@ impl Snapshot {
         engine: &dyn Engine,
     ) -> KernelResult<Option<i64>> {
         fn record_metric(from_cache: bool, found: bool) {
-            let span = Span::current();
+            let span = tracing::Span::current();
             span.record("from_cache", from_cache);
             span.record("found", found);
         }
@@ -1330,7 +1321,7 @@ impl Snapshot {
         correlation_id: Option<&str>,
     ) -> KernelResult<DomainMetadataMap> {
         fn record_metric(from_cache: bool, num_domains_returned: usize) {
-            let span = Span::current();
+            let span = tracing::Span::current();
             span.record("from_cache", from_cache);
             span.record("num_domains_returned", num_domains_returned as u64);
         }
@@ -1855,13 +1846,14 @@ impl Snapshot {
                 "CRC file already exists on disk at version {}",
                 self.version()
             );
-            Span::current().record("outcome", ChecksumWriteOutcome::AlreadyExists.as_ref());
+            tracing::Span::current()
+                .record("outcome", ChecksumWriteOutcome::AlreadyExists.as_ref());
             return Ok((ChecksumWriteResult::AlreadyExists, Arc::clone(self)));
         }
 
         self.table_configuration().ensure_read_write_supported()?;
 
-        let crc = self.resolve_crc_for_write(engine, &Span::current())?;
+        let crc = self.resolve_crc_for_write(engine, &tracing::Span::current())?;
 
         let crc_path = ParsedLogPath::new_crc(self.table_root(), self.version())?;
 
@@ -1876,7 +1868,7 @@ impl Snapshot {
                     self.built_as_latest,
                     self.skipped_new_checkpoints,
                 )?);
-                Span::current().record("bytes_written", bytes_written);
+                tracing::Span::current().record("bytes_written", bytes_written);
                 Ok((ChecksumWriteResult::Written, new_snapshot))
             }
             Err(KernelError::FileAlreadyExists(_)) => {
@@ -1884,7 +1876,8 @@ impl Snapshot {
                     "Another writer beat us to writing CRC file at {}",
                     crc_path.location
                 );
-                Span::current().record("outcome", ChecksumWriteOutcome::AlreadyExists.as_ref());
+                tracing::Span::current()
+                    .record("outcome", ChecksumWriteOutcome::AlreadyExists.as_ref());
                 Ok((ChecksumWriteResult::AlreadyExists, Arc::clone(self)))
             }
             Err(e) => Err(Error::Kernel(e)),
@@ -1911,9 +1904,9 @@ impl Snapshot {
     fn resolve_crc_for_write(
         &self,
         engine: &dyn Engine,
-        write_span: &Span,
+        write_span: &tracing::Span,
     ) -> KernelResult<Arc<Crc>> {
-        let span = Span::current();
+        let span = tracing::Span::current();
         let record_root = |root: &str, mode: ChecksumWriteResolutionMode| {
             span.record("root", root);
             write_span.record("resolution_mode", mode.as_ref());
@@ -2080,7 +2073,7 @@ impl Snapshot {
         spec: Option<&CheckpointSpec>,
     ) -> Result<(CheckpointWriteResult, SnapshotRef)> {
         let start = Instant::now();
-        let span = Span::current();
+        let span = tracing::Span::current();
         if self.log_segment.checkpoint_version == Some(self.log_segment.end_version) {
             info!(
                 "Checkpoint already exists for snapshot version {}",
@@ -2262,7 +2255,7 @@ impl Snapshot {
         committer: &dyn Committer,
     ) -> Result<SnapshotRef> {
         self.table_configuration().ensure_no_load_only_features()?;
-        let span = Span::current();
+        let span = tracing::Span::current();
         let unpublished_catalog_commits = self.log_segment().get_unpublished_catalog_commits()?;
 
         let max_published_version = if unpublished_catalog_commits.is_empty() {
@@ -2347,7 +2340,7 @@ impl Snapshot {
 }
 
 fn record_publish_phase<T, E>(
-    span: &Span,
+    span: &tracing::Span,
     duration_field: &'static str,
     outcome_field: &'static str,
     run: impl FnOnce() -> KernelResult<T, E>,
@@ -2371,14 +2364,14 @@ async fn commit(
     table_root: impl AsRef<str>,
     store: &object_store::memory::InMemory,
     version: Version,
-    commit: Vec<Value>,
+    commit: Vec<serde_json::Value>,
 ) {
     let commit_data = commit
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<String>>()
         .join("\n");
-    add_commit(table_root, store, version, commit_data)
+    test_utils::add_commit(table_root, store, version, commit_data)
         .await
         .unwrap();
 }
@@ -2388,24 +2381,20 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::{error, fs};
 
     use bytes::Bytes;
-    use chrono::Utc;
-    use futures::executor::block_on;
     use rstest::rstest;
-    use serde_json::{Value, from_str, json};
-    use tempfile::tempdir;
+    use serde_json::json;
     use test_utils::table_builder::{
         FeatureSet, LogState, TestTableBuilder, VersionTarget, checkpoint_json_stats, unpartitioned,
     };
     use test_utils::{add_commit, delta_path_for_version};
 
     use super::{commit, *};
-    use crate::actions::{DomainMetadata, Protocol};
+    use crate::actions::{self, DomainMetadata, Protocol};
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
-    use crate::committer::{CommitMetadata, CommitResponse, FileSystemCommitter};
+    use crate::committer::{self, CommitMetadata, CommitResponse, FileSystemCommitter};
     use crate::engine::CountingEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
@@ -2427,6 +2416,7 @@ mod tests {
     };
     use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
     use crate::transaction::create_table::create_table;
+    use crate::transaction::data_layout::DataLayout;
     use crate::unit_test_utils::{
         Action, CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
         assert_result_error_with_message, create_log_path, install_thread_local_metrics_reporter,
@@ -2435,7 +2425,6 @@ mod tests {
     use crate::utils::FoldWithOption as _;
     use crate::{
         FileMeta, FilteredEngineData, KernelError, ROW_TRACKING_INITIAL_HIGH_WATER_MARK, Result,
-        actions, committer,
     };
 
     /// Records publication requests and can fail before or after writing the first destination.
@@ -3083,7 +3072,7 @@ mod tests {
     }
 
     /// Helper function to create a commitInfo action with optional ICT
-    fn create_commit_info(timestamp: i64, ict: Option<i64>) -> Value {
+    fn create_commit_info(timestamp: i64, ict: Option<i64>) -> serde_json::Value {
         let mut commit_info = json!({
             "timestamp": timestamp,
             "operation": "WRITE",
@@ -3098,7 +3087,7 @@ mod tests {
         })
     }
 
-    fn create_protocol(ict_enabled: bool, min_reader_version: Option<u32>) -> Value {
+    fn create_protocol(ict_enabled: bool, min_reader_version: Option<u32>) -> serde_json::Value {
         let reader_version = min_reader_version.unwrap_or(1);
 
         if ict_enabled {
@@ -3132,7 +3121,7 @@ mod tests {
         created_time: Option<u64>,
         ict_config: Option<(String, String)>,
         ict_enabled_but_missing_version: bool,
-    ) -> Value {
+    ) -> serde_json::Value {
         let config = if ict_enabled_but_missing_version {
             // Special case for testing ICT enabled but missing enablement info
             json!({
@@ -3206,8 +3195,9 @@ mod tests {
 
     #[test]
     fn test_snapshot_read_metadata() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
 
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(url)
@@ -3219,14 +3209,15 @@ mod tests {
         assert_eq!(snapshot.table_configuration().protocol(), &expected);
 
         let schema_string = r#"{"type":"struct","fields":[{"name":"value","type":"integer","nullable":true,"metadata":{}}]}"#;
-        let expected: SchemaRef = from_str(schema_string).unwrap();
+        let expected: SchemaRef = serde_json::from_str(schema_string).unwrap();
         assert_eq!(snapshot.schema(), expected);
     }
 
     #[test]
     fn test_new_snapshot() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
 
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -3235,18 +3226,18 @@ mod tests {
         assert_eq!(snapshot.table_configuration().protocol(), &expected);
 
         let schema_string = r#"{"type":"struct","fields":[{"name":"value","type":"integer","nullable":true,"metadata":{}}]}"#;
-        let expected: SchemaRef = from_str(schema_string).unwrap();
+        let expected: SchemaRef = serde_json::from_str(schema_string).unwrap();
         assert_eq!(snapshot.schema(), expected);
     }
 
     #[test]
     fn test_read_table_with_missing_last_checkpoint() {
         // this table doesn't have a _last_checkpoint file
-        let path = fs::canonicalize(PathBuf::from(
+        let path = std::fs::canonicalize(PathBuf::from(
             "./tests/data/table-with-dv-small/_delta_log/",
         ))
         .unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
 
         let engine = SyncEngine::new();
         let storage = engine.storage_handler();
@@ -3360,11 +3351,11 @@ mod tests {
 
     #[test_log::test]
     fn test_read_table_with_checkpoint() {
-        let path = fs::canonicalize(PathBuf::from(
+        let path = std::fs::canonicalize(PathBuf::from(
             "./tests/data/with_checkpoint_no_last_checkpoint/",
         ))
         .unwrap();
-        let location = Url::from_directory_path(path).unwrap();
+        let location = url::Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(location).build(&engine).unwrap();
 
@@ -3550,8 +3541,9 @@ mod tests {
     #[test]
     #[ignore = "log compaction disabled (#2337)"]
     fn test_log_compaction_writer() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
 
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -3576,8 +3568,9 @@ mod tests {
     // TODO(#2337): remove this test when log compaction is re-enabled.
     #[test]
     fn test_log_compaction_writer_unsupported() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
 
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -3587,7 +3580,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_timestamp_with_ict_disabled() -> KernelResult<(), Box<dyn error::Error>> {
+    async fn test_timestamp_with_ict_disabled() -> KernelResult<(), Box<dyn std::error::Error>> {
         let store = Arc::new(InMemory::new());
         let table_root = "memory://test/";
         let engine = SyncEngine::new_with_store(store.clone());
@@ -3606,8 +3599,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_timestamp_with_ict_enablement_timeline() -> KernelResult<(), Box<dyn error::Error>>
-    {
+    async fn test_timestamp_with_ict_enablement_timeline()
+    -> KernelResult<(), Box<dyn std::error::Error>> {
         let store = Arc::new(InMemory::new());
         let table_root = "memory://test/";
         let engine = SyncEngine::new_with_store(store.clone());
@@ -3855,7 +3848,7 @@ mod tests {
     #[case::ict_disabled(false)]
     #[case::ict_enabled(true)]
     fn test_get_timestamp_returns_valid_timestamp(#[case] ict_enabled: bool) -> Result<()> {
-        let temp_dir = tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
         let table_path = Url::from_directory_path(temp_dir.path())
             .unwrap()
             .to_string();
@@ -3875,7 +3868,7 @@ mod tests {
 
         let snapshot = Snapshot::builder_for(&table_path).build(&engine)?;
         let ts = snapshot.get_timestamp(&engine)?;
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let two_days_ms = 2 * 24 * 60 * 60 * 1000_i64;
         assert!(
             (now_ms - two_days_ms..=now_ms).contains(&ts),
@@ -4027,8 +4020,8 @@ mod tests {
     #[test]
     fn test_new_post_commit_simple() {
         // GIVEN
-        let path = fs::canonicalize(PathBuf::from("./tests/data/basic_partitioned/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path = std::fs::canonicalize(PathBuf::from("./tests/data/basic_partitioned/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
         let base_snapshot = Snapshot::builder_for(url.clone()).build(&engine).unwrap();
         let next_version = base_snapshot.version() + 1;
@@ -4054,8 +4047,9 @@ mod tests {
     // retaining it lets a later write reuse the parsed CRC.
     #[test]
     fn test_new_post_commit_from_stale_base_keeps_base() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
 
         // Rebuild the v1 snapshot so it holds a stale CRC@0 (base only, not at-version).
@@ -4099,8 +4093,9 @@ mod tests {
 
     #[test]
     fn test_get_protocol_derived_properties() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
 
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -4188,9 +4183,6 @@ mod tests {
         #[case] expected_logical: Option<Vec<&str>>,
         #[case] physical_differs: bool,
     ) {
-        use crate::transaction::create_table::create_table;
-        use crate::transaction::data_layout::DataLayout;
-
         let storage = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(storage);
         let schema = schema_ref! {
@@ -4419,7 +4411,9 @@ mod tests {
             total_commit_file_bytes: (first_commit..=3)
                 .map(|v| {
                     let path = delta_path_for_version(v, "json");
-                    block_on(table.store().head(&path)).unwrap().size
+                    futures::executor::block_on(table.store().head(&path))
+                        .unwrap()
+                        .size
                 })
                 .sum(),
         };

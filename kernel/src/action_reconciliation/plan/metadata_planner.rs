@@ -1,4 +1,3 @@
-use std::mem;
 use std::sync::Arc;
 
 use super::action_set::{ACTION_KEY, ActionSet, ActionSource};
@@ -207,7 +206,7 @@ impl<'a> MetadataPlanner<'a> {
         });
         self.report.base_version = self.segment.checkpoint_version;
         let checkpoint_info = self.checkpoint_info.as_deref();
-        let mut report = mem::take(&mut self.report);
+        let mut report = std::mem::take(&mut self.report);
         let result =
             self.build_metadata_plan(ActionSource::Checkpoint, checkpoint_info, |schema| {
                 sources::checkpoint_actions(
@@ -247,7 +246,7 @@ impl<'a> MetadataPlanner<'a> {
         &mut self,
         base_version: Option<Version>,
     ) -> KernelResult<PlanBuilder> {
-        let mut report = mem::take(&mut self.report);
+        let mut report = std::mem::take(&mut self.report);
         let result = self.build_metadata_plan(ActionSource::Commit, None, |schema| {
             sources::commit_arm(
                 self.segment,

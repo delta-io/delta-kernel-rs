@@ -7,14 +7,12 @@ use quote::{quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
-use syn::{
-    BinOp, Error, Expr, ExprCall, ExprLit, Ident, Lit, Path, Result as SynResult, Token, UnOp,
-};
+use syn::{BinOp, Error, Expr, ExprCall, ExprLit, Ident, Lit, Path, Token, UnOp};
 
 /// Expands an expression preceded by the Kernel crate path supplied by the `macro_rules!` wrapper.
 /// Keeping that path's tokens preserves `$crate` hygiene when a caller renames the dependency.
 /// Returns builder tokens, or an error for unsupported syntax and invalid constructor arguments.
-pub(crate) fn expand(input: TokenStream) -> SynResult<TokenStream> {
+pub(crate) fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let parser = |input: ParseStream| {
         let kernel: Path = input.parse()?;
         input.parse::<Token![;]>()?;
@@ -24,7 +22,7 @@ pub(crate) fn expand(input: TokenStream) -> SynResult<TokenStream> {
     parser.parse2(input)
 }
 
-fn emit(expr: &Expr, kernel: &Path) -> SynResult<TokenStream> {
+fn emit(expr: &Expr, kernel: &Path) -> syn::Result<TokenStream> {
     match expr {
         Expr::Group(group) if group.attrs.is_empty() => emit(&group.expr, kernel),
         Expr::Paren(paren) if paren.attrs.is_empty() => emit(&paren.expr, kernel),
@@ -86,7 +84,7 @@ fn emit(expr: &Expr, kernel: &Path) -> SynResult<TokenStream> {
     }
 }
 
-fn emit_call(call: &ExprCall, kernel: &Path) -> SynResult<TokenStream> {
+fn emit_call(call: &ExprCall, kernel: &Path) -> syn::Result<TokenStream> {
     let method = match &*call.func {
         Expr::Path(path) if path.qself.is_none() && path.attrs.is_empty() => path.path.get_ident(),
         _ => None,
@@ -176,7 +174,7 @@ fn emit_call(call: &ExprCall, kernel: &Path) -> SynResult<TokenStream> {
             let guard = emit(guard, kernel)?;
             let fields = args
                 .map(|arg| emit(arg, kernel))
-                .collect::<SynResult<Vec<_>>>()?;
+                .collect::<syn::Result<Vec<_>>>()?;
             let guard_binding = Ident::new("__kernel_struct_guard", Span::mixed_site());
             // The builder takes fields first. Bind the guard first without capturing names in
             // caller-supplied field arguments.
@@ -192,7 +190,7 @@ fn emit_call(call: &ExprCall, kernel: &Path) -> SynResult<TokenStream> {
             let children = args
                 .iter()
                 .map(|arg| emit(arg, kernel))
-                .collect::<SynResult<Vec<_>>>()?;
+                .collect::<syn::Result<Vec<_>>>()?;
             match name.as_str() {
                 "coalesce" => Ok(quote! {
                     #kernel::expressions::Expression::coalesce(

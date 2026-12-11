@@ -82,7 +82,6 @@ mod tests {
 
     use std::io::Write as _;
     use std::sync::Arc;
-    use std::{fs, iter};
 
     use rstest::rstest;
     use tempfile::{NamedTempFile, tempdir};
@@ -98,7 +97,7 @@ mod tests {
     use crate::schema::{SchemaRef, schema_ref};
     use crate::{
         Engine as _, EngineData, FileDataReadResultIterator, FileMeta, JsonHandler as _,
-        KernelResult, ParquetHandler as _,
+        KernelResult, ParquetHandler as _, arrow,
     };
 
     fn make_handler() -> PlanBasedJsonHandler {
@@ -126,9 +125,9 @@ mod tests {
             single_column_data(vec!["a", "b"]),
         ));
         let written_size = make_handler()
-            .write_json_file(&url, Box::new(iter::once(filtered)), false)
+            .write_json_file(&url, Box::new(std::iter::once(filtered)), false)
             .unwrap();
-        let contents = fs::read_to_string(&path).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
         assert_eq!(written_size, contents.len() as u64);
         assert_eq!(contents, "{\"x\":\"a\"}\n{\"x\":\"b\"}\n");
     }
@@ -147,7 +146,7 @@ mod tests {
         }
         let path = temp_file.path();
         let file_url = Url::from_file_path(path).unwrap();
-        let size = fs::metadata(path).unwrap().len();
+        let size = std::fs::metadata(path).unwrap().len();
         let file_meta = FileMeta {
             location: file_url,
             last_modified: 0,
@@ -198,9 +197,11 @@ mod tests {
     #[test]
     fn test_parse_json() {
         let json_strings = StringArray::from(vec![r#"{"x": 1}"#, r#"{"x": 2}"#, r#"{"x": 3}"#]);
-        let input_batch =
-            RecordBatch::try_from_iter(vec![("json", Arc::new(json_strings) as Arc<dyn Array>)])
-                .unwrap();
+        let input_batch = RecordBatch::try_from_iter(vec![(
+            "json",
+            Arc::new(json_strings) as Arc<dyn arrow::array::Array>,
+        )])
+        .unwrap();
         let input: Box<dyn EngineData> = Box::new(ArrowEngineData::new(input_batch));
 
         let output_schema = schema_ref! { not_null "x": INTEGER };

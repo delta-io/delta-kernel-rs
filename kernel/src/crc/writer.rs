@@ -1,6 +1,5 @@
 //! CRC file writing functionality.
 
-use serde_json::to_vec;
 use url::Url;
 
 use super::{Crc, FileStatsState};
@@ -45,7 +44,7 @@ pub(crate) fn try_write_crc_file(engine: &dyn Engine, path: &Url, crc: &Crc) -> 
                 .to_string()
         )
     );
-    let data = to_vec(crc)?;
+    let data = serde_json::to_vec(crc)?;
     let bytes_written = data.len() as u64;
     engine
         .storage_handler()
@@ -58,7 +57,6 @@ mod tests {
     use std::collections::HashMap;
 
     use rstest::rstest;
-    use serde_json::{Value, to_value, to_vec};
 
     use super::*;
     use crate::actions::{DomainMetadata, Metadata, Protocol, SetTransaction};
@@ -133,7 +131,7 @@ mod tests {
     #[test]
     fn test_serde_round_trip() {
         let crc = test_crc(/* ict_supported */ true, /* ict_enabled */ true);
-        let json_bytes = to_vec(&crc).unwrap();
+        let json_bytes = serde_json::to_vec(&crc).unwrap();
         let round_tripped = Crc::try_from_json_bytes(&json_bytes, crc.version).unwrap();
 
         assert_eq!(round_tripped, crc);
@@ -160,7 +158,7 @@ mod tests {
     #[test]
     fn test_crc_serialized_json_content() {
         let crc = test_crc(/* ict_supported */ true, /* ict_enabled */ true);
-        let actual: Value = to_value(&crc).unwrap();
+        let actual: serde_json::Value = serde_json::to_value(&crc).unwrap();
 
         // Verify non-histogram fields match exactly.
         let actual_obj = actual.as_object().unwrap();

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use delta_kernel::arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
     Int8Array, Int16Array, Int32Array, Int64Array, MapArray, RecordBatch, StringArray, StructArray,
-    TimestampMicrosecondArray, new_empty_array, new_null_array,
+    TimestampMicrosecondArray, new_null_array,
 };
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{
@@ -30,7 +30,6 @@ use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transforms::{SchemaTransform, transform_output_type};
-use serde_json::to_string;
 use test_utils::delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
 };
@@ -39,7 +38,6 @@ use test_utils::{
     add_commit, create_add_files_metadata, into_record_batch, read_add_infos, test_table_setup_mt,
     write_batch_to_table,
 };
-use tokio::runtime::Handle;
 use url::Url;
 
 use crate::common::write_utils::{collect_all_parquet_field_ids, read_parquet_root_schema};
@@ -81,7 +79,7 @@ async fn snapshot_blocked_when_v3_schema_has_legacy_nested_ids() {
             ),
         ])),
     };
-    let schema_string = to_string(&schema).unwrap();
+    let schema_string = serde_json::to_string(&schema).unwrap();
 
     let commit = [
         serde_json::json!({
@@ -125,7 +123,7 @@ async fn snapshot_blocked_when_v3_schema_has_legacy_nested_ids() {
         }),
     ]
     .into_iter()
-    .map(|action| to_string(&action).unwrap())
+    .map(|action| serde_json::to_string(&action).unwrap())
     .collect::<Vec<_>>()
     .join("\n");
     add_commit(TABLE_ROOT, storage.as_ref(), 0, commit)
@@ -167,7 +165,7 @@ async fn v3_invalid_type_change_blocks_writes_but_not_snapshot_loading() {
             ),
         ])),
     };
-    let schema_string = to_string(&schema).unwrap();
+    let schema_string = serde_json::to_string(&schema).unwrap();
 
     let commit = [
         serde_json::json!({
@@ -216,7 +214,7 @@ async fn v3_invalid_type_change_blocks_writes_but_not_snapshot_loading() {
         }),
     ]
     .into_iter()
-    .map(|action| to_string(&action).unwrap())
+    .map(|action| serde_json::to_string(&action).unwrap())
     .collect::<Vec<_>>()
     .join("\n");
     add_commit(TABLE_ROOT, storage.as_ref(), 0, commit)
@@ -255,7 +253,7 @@ async fn v2_and_deletion_vectors_active_blocks_writes() {
             ),
         ])),
     };
-    let schema_string = to_string(&schema).unwrap();
+    let schema_string = serde_json::to_string(&schema).unwrap();
     let commit = [
         serde_json::json!({
             "protocol": {
@@ -282,7 +280,7 @@ async fn v2_and_deletion_vectors_active_blocks_writes() {
         }),
     ]
     .into_iter()
-    .map(|action| to_string(&action).unwrap())
+    .map(|action| serde_json::to_string(&action).unwrap())
     .collect::<Vec<_>>()
     .join("\n");
     add_commit(TABLE_ROOT, storage.as_ref(), 0, commit)
@@ -351,7 +349,9 @@ async fn v2_partitioned_write_materializes_partition_and_nested_field_ids() {
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
     let engine = Arc::new(
         DefaultEngineBuilder::new(store)
-            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(Handle::current())))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
             .build(),
     );
     let schema = schema_ref! {
@@ -451,7 +451,9 @@ async fn v3_e2e_partitioned_writes_with_field_ids(
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
     let engine = Arc::new(
         DefaultEngineBuilder::new(store.clone())
-            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(Handle::current())))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
             .build(),
     );
 
@@ -789,7 +791,7 @@ fn entries_field_arrays_empty(entries_field: &ArrowField) -> Vec<ArrayRef> {
     match entries_field.data_type() {
         ArrowDataType::Struct(fields) => fields
             .iter()
-            .map(|f| new_empty_array(f.data_type()))
+            .map(|f| delta_kernel::arrow::array::new_empty_array(f.data_type()))
             .collect(),
         other => panic!("expected struct entries, got {other:?}"),
     }

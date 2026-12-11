@@ -1,10 +1,9 @@
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::commit_range::CommitRange;
 use delta_kernel::history_manager::{HistoryCommitType, first_version_after, latest_version_as_of};
 use delta_kernel::object_store::memory::InMemory;
-use delta_kernel::{Error, KernelError, Snapshot};
+use delta_kernel::{KernelError, Snapshot};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
@@ -15,7 +14,6 @@ use test_utils::{
     add_staged_commit, create_log_path, delta_path_for_version,
     install_thread_local_metrics_reporter,
 };
-use tokio::runtime::Handle;
 use url::Url;
 
 fn setup_test() -> (
@@ -36,7 +34,9 @@ fn setup_test_mt() -> (
 ) {
     let storage = Arc::new(InMemory::new());
     let table_root = Url::parse("memory:///").unwrap();
-    let executor = Arc::new(TokioMultiThreadExecutor::new(Handle::current()));
+    let executor = Arc::new(TokioMultiThreadExecutor::new(
+        tokio::runtime::Handle::current(),
+    ));
     let engine = Arc::new(
         DefaultEngineBuilder::new(storage.clone())
             .with_task_executor(executor)
@@ -46,7 +46,7 @@ fn setup_test_mt() -> (
 }
 
 #[tokio::test]
-async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn error::Error>> {
+async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -192,7 +192,7 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn err
 /// commits carry in-commit timestamps, so resolution feeds them in as the log_tail rather than
 /// erroring on snapshots that contain staged commits.
 #[tokio::test]
-async fn timestamp_resolution_with_staged_commits() -> Result<(), Box<dyn error::Error>> {
+async fn timestamp_resolution_with_staged_commits() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -250,7 +250,7 @@ async fn timestamp_resolution_with_staged_commits() -> Result<(), Box<dyn error:
 }
 
 #[tokio::test]
-async fn basic_snapshot_with_log_tail() -> Result<(), Box<dyn error::Error>> {
+async fn basic_snapshot_with_log_tail() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -280,7 +280,7 @@ async fn basic_snapshot_with_log_tail() -> Result<(), Box<dyn error::Error>> {
 }
 
 #[tokio::test]
-async fn log_tail_behind_filesystem() -> Result<(), Box<dyn error::Error>> {
+async fn log_tail_behind_filesystem() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -317,7 +317,7 @@ async fn log_tail_behind_filesystem() -> Result<(), Box<dyn error::Error>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incremental_snapshot_skip_new_checkpoints_with_log_tail(
     #[case] with_checkpoint: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // ===== GIVEN =====
     let (storage, engine, table_url) = setup_test_mt();
     let table_root = table_url.as_str();
@@ -443,7 +443,8 @@ async fn incremental_snapshot_skip_new_checkpoints_with_log_tail(
 /// Verify that `builder_from` with `max_catalog_version` stops at the catalog-ratified version
 /// even when later commits exist on the filesystem.
 #[tokio::test]
-async fn incremental_snapshot_caps_at_max_catalog_version() -> Result<(), Box<dyn error::Error>> {
+async fn incremental_snapshot_caps_at_max_catalog_version() -> Result<(), Box<dyn std::error::Error>>
+{
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -493,7 +494,7 @@ async fn incremental_snapshot_caps_at_max_catalog_version() -> Result<(), Box<dy
 }
 
 #[tokio::test]
-async fn log_tail_exceeds_requested_version() -> Result<(), Box<dyn error::Error>> {
+async fn log_tail_exceeds_requested_version() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -529,7 +530,7 @@ async fn log_tail_exceeds_requested_version() -> Result<(), Box<dyn error::Error
 }
 
 #[tokio::test]
-async fn log_tail_behind_requested_version() -> Result<(), Box<dyn error::Error>> {
+async fn log_tail_behind_requested_version() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -559,7 +560,7 @@ async fn log_tail_behind_requested_version() -> Result<(), Box<dyn error::Error>
 
     assert!(matches!(
         result,
-        Err(Error::Kernel(KernelError::MissingVersion(3)))
+        Err(delta_kernel::Error::Kernel(KernelError::MissingVersion(3)))
     ));
 
     Ok(())

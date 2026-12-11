@@ -16,15 +16,12 @@
 
 use std::sync::Arc;
 
+use delta_kernel::Snapshot;
 use delta_kernel::arrow::array::Int32Array;
-use delta_kernel::object_store::ObjectStore;
 use delta_kernel::schema::{SchemaRef, schema_ref};
-use delta_kernel::{Result, Snapshot};
-use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use test_utils::table_builder::{LogState, TestTableBuilder};
 use test_utils::{CountingReporter, insert_data, install_thread_local_metrics_reporter};
-use tracing::subscriber::DefaultGuard;
 use url::Url;
 
 mod checkpoint;
@@ -41,11 +38,13 @@ mod table_type;
 /// Returns the engine, the reporter, and a tracing `DefaultGuard` that must be kept alive
 /// for the duration of the test. When the guard is dropped the subscriber is uninstalled.
 fn measuring_engine(
-    store: Arc<dyn ObjectStore>,
+    store: Arc<dyn delta_kernel::object_store::ObjectStore>,
 ) -> (
-    DefaultEngine<TokioBackgroundExecutor>,
+    DefaultEngine<
+        test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor,
+    >,
     Arc<CountingReporter>,
-    DefaultGuard,
+    tracing::subscriber::DefaultGuard,
 ) {
     let reporter = Arc::new(CountingReporter::default());
     let engine = DefaultEngineBuilder::new(store).build();
@@ -62,10 +61,14 @@ fn simple_schema() -> SchemaRef {
 /// `post_commit_snapshot` to chain snapshots instead of rebuilding from scratch.
 async fn insert_rows(
     table_url: &Url,
-    engine: &Arc<DefaultEngine<TokioBackgroundExecutor>>,
+    engine: &Arc<
+        DefaultEngine<
+            test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor,
+        >,
+    >,
     start_val: i32,
     count: i32,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let mut snap = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     for val in start_val..(start_val + count) {
         let committed = insert_data(snap, engine, vec![Arc::new(Int32Array::from(vec![val]))])

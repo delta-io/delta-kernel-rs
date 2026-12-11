@@ -1,6 +1,5 @@
 use rstest::rstest;
 use serde_json::json;
-use tempfile::tempdir;
 use test_utils::assert_batches_sorted_eq;
 
 use super::*;
@@ -97,7 +96,7 @@ fn assembles_create_actions_with_commit_info_first(
     #[case] expected_adds: &[&str],
 ) -> Result<()> {
     // GIVEN: A row-tracking create transaction stages add relations with matching schemas.
-    let tempdir = tempdir().map_err(KernelError::from)?;
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default();
     let mut txn = create_table(
@@ -218,7 +217,7 @@ fn rejects_add_relations_with_different_optional_columns(
     #[values(false, true)] row_tracking: bool,
 ) -> Result<()> {
     // GIVEN: Staged adds differ in their optional columns.
-    let tempdir = tempdir().map_err(KernelError::from)?;
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default();
     let mut txn = create_table(
@@ -306,7 +305,7 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
 #[case::negative_num_records(Stats::with_num_records(-1))]
 fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> Result<()> {
     // GIVEN: One staged add has missing or negative row-count statistics.
-    let tempdir = tempdir().map_err(KernelError::from)?;
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default();
     let mut txn = create_table(
@@ -374,7 +373,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
     #[values(false, true)] empty_add_relation: bool,
 ) -> Result<()> {
     // GIVEN: A table has a reserved row ID range and user domain metadata to remove.
-    let tempdir = tempdir().map_err(KernelError::from)?;
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default();
     let snapshot = create_table(

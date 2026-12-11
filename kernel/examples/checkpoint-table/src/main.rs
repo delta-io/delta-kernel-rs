@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use clap::Parser;
 use common::{LocationArgs, ParseWithExamples};
 use delta_kernel::arrow::array::RecordBatch;
@@ -9,14 +8,10 @@ use delta_kernel::engine::arrow_data::EngineDataArrowExt;
 use delta_kernel::parquet::arrow::AsyncArrowWriter;
 use delta_kernel::parquet::arrow::async_writer::AsyncFileWriter;
 use delta_kernel::parquet::errors::Result as ParquetResult;
-use delta_kernel::{
-    ActionReconciliationIterator, KernelError, KernelResult, Result, Snapshot, try_parse_uri,
-};
+use delta_kernel::{ActionReconciliationIterator, KernelError, KernelResult, Snapshot};
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
-use env_logger::init;
 use futures::future::{BoxFuture, FutureExt};
-use tokio::runtime::Handle;
 
 /// An example program that checkpoints a table.
 /// !!!WARNING!!!: This doesn't use put-if-absent, or a catalog based commit, so it is UNSAFE.
@@ -39,7 +34,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init();
+    env_logger::init();
     match try_main().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -63,15 +58,17 @@ async fn write_data<W: AsyncFileWriter>(
     Ok(())
 }
 
-async fn try_main() -> Result<()> {
+async fn try_main() -> delta_kernel::Result<()> {
     let cli = Cli::parse_with_examples(env!("CARGO_PKG_NAME"), "Write", "write", "");
 
-    let url = try_parse_uri(&cli.location_args.path)?;
+    let url = delta_kernel::try_parse_uri(&cli.location_args.path)?;
     println!("Checkpointing Delta table at: {url}");
 
     use delta_kernel_default_engine::storage::store_from_url;
     let store = store_from_url(&url)?;
-    let executor = Arc::new(TokioMultiThreadExecutor::new(Handle::current()));
+    let executor = Arc::new(TokioMultiThreadExecutor::new(
+        tokio::runtime::Handle::current(),
+    ));
     let engine = DefaultEngineBuilder::new(store)
         .with_task_executor(executor)
         .build();
@@ -130,7 +127,7 @@ pub struct BlackholeWriter {
 }
 
 impl AsyncFileWriter for BlackholeWriter {
-    fn write(&mut self, bs: Bytes) -> BoxFuture<'_, ParquetResult<()>> {
+    fn write(&mut self, bs: bytes::Bytes) -> BoxFuture<'_, ParquetResult<()>> {
         self.len += bs.len() as u64;
         async move { Ok(()) }.boxed()
     }

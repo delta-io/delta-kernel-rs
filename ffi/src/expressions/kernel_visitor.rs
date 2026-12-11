@@ -1,8 +1,8 @@
 //! Defines [`KernelExpressionVisitorState`]. This is a visitor that can be used to convert an
 //! engine's native expressions into kernel's [`Expression`] and [`Predicate`] types.
-use std::slice;
 use std::sync::Arc;
 
+use delta_kernel::KernelResult;
 #[cfg(feature = "default-engine-base")]
 use delta_kernel::engine::arrow_expression::opaque::ArrowOpaquePredicate;
 use delta_kernel::expressions::{
@@ -10,7 +10,6 @@ use delta_kernel::expressions::{
     Scalar, UnaryPredicateOp, lit, null_lit,
 };
 use delta_kernel::schema::{DataType, PrimitiveType};
-use delta_kernel::{KernelError, KernelResult};
 
 #[cfg(feature = "default-engine-base")]
 use crate::expressions::FfiOpaquePredicateOp;
@@ -255,18 +254,20 @@ unsafe fn visit_expression_column_impl(
     parts_len: usize,
 ) -> KernelResult<usize> {
     if parts_len == 0 {
-        return Err(KernelError::generic(
+        return Err(delta_kernel::KernelError::generic(
             "column must have at least one field part",
         ));
     }
 
-    let slices = unsafe { slice::from_raw_parts(parts, parts_len) };
+    let slices = unsafe { std::slice::from_raw_parts(parts, parts_len) };
     let fields = slices
         .iter()
         .map(|slice| unsafe { String::try_from_slice(slice) })
         .collect::<KernelResult<Vec<String>>>()?;
     if fields.iter().any(|field| field.is_empty()) {
-        return Err(KernelError::generic("column field part must not be empty"));
+        return Err(delta_kernel::KernelError::generic(
+            "column field part must not be empty",
+        ));
     }
     let name = ColumnName::new(fields);
     Ok(wrap_expression(state, name))
@@ -429,7 +430,7 @@ pub unsafe extern "C" fn visit_expression_literal_binary(
     value: *const u8,
     len: usize,
 ) -> usize {
-    let bytes = unsafe { slice::from_raw_parts(value, len) };
+    let bytes = unsafe { std::slice::from_raw_parts(value, len) };
     wrap_expression(state, lit(bytes))
 }
 
@@ -524,7 +525,7 @@ pub(crate) enum NullTypeTag {
 }
 
 impl TryFrom<u8> for NullTypeTag {
-    type Error = KernelError;
+    type Error = delta_kernel::KernelError;
 
     fn try_from(value: u8) -> KernelResult<Self> {
         match value {
@@ -544,7 +545,7 @@ impl TryFrom<u8> for NullTypeTag {
             13 => Ok(Self::IntervalYearMonth),
             14 => Ok(Self::IntervalDayTime),
             255 => Ok(Self::NonPrimitive),
-            other => Err(KernelError::generic(format!(
+            other => Err(delta_kernel::KernelError::generic(format!(
                 "Unrecognized null type tag: {other}"
             ))),
         }
@@ -619,7 +620,7 @@ impl NullTypeTag {
             Self::Decimal => Ok(DataType::Primitive(PrimitiveType::decimal(
                 precision, scale,
             )?)),
-            Self::NonPrimitive => Err(KernelError::generic(
+            Self::NonPrimitive => Err(delta_kernel::KernelError::generic(
                 "Non-primitive null types (struct, array, map, variant) cannot be reconstructed \
                  from a type tag. Use opaque expressions or a schema visitor instead.",
             )),
@@ -757,7 +758,7 @@ fn visit_engine_expression_impl(
     let expr_id = (engine_expression.visitor)(engine_expression.expression, &mut visitor_state);
 
     let expr = unwrap_kernel_expression(&mut visitor_state, expr_id).ok_or_else(|| {
-        KernelError::generic(format!(
+        delta_kernel::KernelError::generic(format!(
             "Invalid expression ID {expr_id} returned from engine visitor"
         ))
     })?;
@@ -792,7 +793,7 @@ fn visit_engine_predicate_impl(
     let pred_id = (engine_predicate.visitor)(engine_predicate.predicate, &mut visitor_state);
 
     let pred = unwrap_kernel_predicate(&mut visitor_state, pred_id).ok_or_else(|| {
-        KernelError::generic(format!(
+        delta_kernel::KernelError::generic(format!(
             "Invalid predicate ID {pred_id} returned from engine visitor"
         ))
     })?;
@@ -919,8 +920,6 @@ fn visit_predicate_opaque_with_eval_impl(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::ptr;
-
     use delta_kernel::expressions::{MapToStructOptions, Scalar, col, lit};
     use delta_kernel::schema::{
         ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, schema,
@@ -929,6 +928,10 @@ mod tests {
 
     use super::*;
     use crate::OptionalValue;
+    #[cfg(feature = "default-engine-base")]
+    use crate::engine_data::ArrowFFIData;
+    #[cfg(feature = "default-engine-base")]
+    use crate::error::EngineExecResult;
     use crate::expressions::FfiMapToStructOptions;
 
     #[rstest]
@@ -941,7 +944,7 @@ mod tests {
             MapToStructOptions::default().with_timestamp_timezone(timezone)
         });
         let ffi_timezone = timestamp_timezone
-            .map(|timezone| crate::kernel_string_slice!(timezone))
+            .map(|timezone| kernel_string_slice!(timezone))
             .into();
         let ffi_options = FfiMapToStructOptions {
             timestamp_timezone: ffi_timezone,
@@ -1309,7 +1312,7 @@ mod tests {
         // `IterState`; the iterator is single-threaded and never re-entered.
         let state = unsafe { &mut *(data.as_ptr() as *mut IterState) };
         if state.idx >= state.ids.len() {
-            return ptr::null();
+            return std::ptr::null();
         }
         let id = state.ids[state.idx];
         state.idx += 1;
@@ -1407,9 +1410,6 @@ mod tests {
         use std::ffi::c_void;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use crate::engine_data::ArrowFFIData;
-        use crate::error::EngineExecResult;
-
         static FREED: AtomicUsize = AtomicUsize::new(0);
 
         unsafe extern "C" fn stub_eval(
@@ -1425,7 +1425,7 @@ mod tests {
         }
         fn callbacks() -> COpaqueEvalCallbacks {
             COpaqueEvalCallbacks {
-                engine_state: ptr::null_mut(),
+                engine_state: std::ptr::null_mut(),
                 eval_pred_rows: stub_eval,
                 eval_pred_stats: stub_eval,
                 free_state: counting_free,
@@ -1505,9 +1505,6 @@ mod tests {
         use delta_kernel_default_engine::DefaultEngineBuilder;
         use test_utils::add_commit;
 
-        use crate::engine_data::ArrowFFIData;
-        use crate::error::EngineExecResult;
-
         static CALLS: AtomicUsize = AtomicUsize::new(0);
 
         // StatsMode `IN_RANGE`: keep a file iff the target (arg1) falls within the column's
@@ -1578,7 +1575,7 @@ mod tests {
                 kernel_string_slice!(name),
                 &mut it,
                 COpaqueEvalCallbacks {
-                    engine_state: ptr::null_mut(),
+                    engine_state: std::ptr::null_mut(),
                     eval_pred_rows: engine_in_range,
                     eval_pred_stats: engine_in_range,
                     free_state: noop_free,
@@ -1659,9 +1656,6 @@ mod tests {
         use delta_kernel_default_engine::DefaultEngineBuilder;
         use test_utils::add_commit;
 
-        use crate::engine_data::ArrowFFIData;
-        use crate::error::EngineExecResult;
-
         // Contract violation: skip (false) any row whose min/max bounds are null instead of
         // keeping it. Remove rows carry null stats, so without a kernel-side guard this would
         // drop tombstones from log replay.
@@ -1707,7 +1701,7 @@ mod tests {
                 kernel_string_slice!(name),
                 &mut it,
                 COpaqueEvalCallbacks {
-                    engine_state: ptr::null_mut(),
+                    engine_state: std::ptr::null_mut(),
                     eval_pred_rows: engine_skip_null_bounds,
                     eval_pred_stats: engine_skip_null_bounds,
                     free_state: noop_free,

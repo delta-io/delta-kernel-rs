@@ -2,7 +2,6 @@
 
 #![allow(dead_code)]
 
-use std::iter;
 use std::sync::LazyLock;
 
 use crate::KernelResult;
@@ -189,7 +188,7 @@ impl ActionSet {
 
 fn action_predicate(names: impl Iterator<Item = &'static str>) -> Predicate {
     Predicate::or_from(names.map(|name| {
-        let column = ColumnName::new(iter::once(name).chain(action_presence_leaf(name)));
+        let column = ColumnName::new(std::iter::once(name).chain(action_presence_leaf(name)));
         Expr::column(column).is_not_null()
     }))
 }

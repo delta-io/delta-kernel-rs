@@ -517,13 +517,9 @@ pub use private::{Boolean, False, Handle, True, Unconstructable};
 
 #[cfg(test)]
 mod tests {
-    use std::ptr;
     use std::sync::Arc;
 
     use delta_kernel_ffi_macros::handle_descriptor;
-    use rand::random;
-    #[cfg(feature = "internal-api")]
-    use trybuild::TestCases;
 
     use super::*;
 
@@ -592,21 +588,21 @@ mod tests {
     #[test]
     #[cfg(feature = "internal-api")]
     fn invalid_handle_code() {
-        let t = TestCases::new();
+        let t = trybuild::TestCases::new();
         t.compile_fail("tests/invalid-handle-code/*.rs");
     }
 
     #[test]
     fn test_handle_use_cases_compile() {
         let s = NotSync {
-            ptr: ptr::null_mut(),
+            ptr: std::ptr::null_mut(),
         };
         let h: Handle<MutNotSync> = Box::new(s).into();
         unsafe { h.drop_handle() };
 
         let f = Foo {
-            x: random::<u64>() as usize,
-            y: random::<u64>().to_string(),
+            x: rand::random::<u64>() as usize,
+            y: rand::random::<u64>().to_string(),
         };
         let s = format!("{f:?}");
         let mut h: Handle<MutableFoo> = Box::new(f).into();
@@ -616,8 +612,8 @@ mod tests {
         unsafe { h.drop_handle() };
 
         let b = Bar {
-            x: random::<u64>() as usize,
-            y: random::<u64>().to_string(),
+            x: rand::random::<u64>() as usize,
+            y: rand::random::<u64>().to_string(),
         };
         let s = format!("{b:?}");
         let h: Handle<SharedBar> = Arc::new(b).into();
@@ -629,8 +625,8 @@ mod tests {
         unsafe { h.drop_handle() };
 
         let b = Bar {
-            x: random::<u64>() as usize,
-            y: random::<u64>().to_string(),
+            x: rand::random::<u64>() as usize,
+            y: rand::random::<u64>().to_string(),
         };
         let s = b.squawk();
         let t: Arc<dyn Baz> = Arc::new(b);
@@ -644,8 +640,8 @@ mod tests {
         let s2 = s;
         unsafe { h.drop_handle() };
 
-        let randstr = random::<u64>().to_string();
-        let randint = random::<u64>() as usize;
+        let randstr = rand::random::<u64>().to_string();
+        let randint = rand::random::<u64>() as usize;
 
         let b = Bar {
             x: randint,

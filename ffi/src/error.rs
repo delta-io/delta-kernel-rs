@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 
 use delta_kernel::snapshot::SnapshotHintError;
-use delta_kernel::{Error, KernelError, KernelResult, Result};
+use delta_kernel::{Error, KernelError, KernelResult};
 use tracing::warn;
 
 use crate::handle::Handle;
@@ -276,7 +276,7 @@ impl<T> IntoExternResult<T> for KernelResult<T> {
     }
 }
 
-impl<T> IntoExternResult<T> for Result<T> {
+impl<T> IntoExternResult<T> for delta_kernel::Result<T> {
     unsafe fn into_extern_result(self, alloc: &dyn AllocateError) -> ExternResult<T> {
         match self {
             Ok(value) => ExternResult::Ok(value),

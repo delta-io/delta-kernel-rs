@@ -156,8 +156,9 @@ impl From<LogHistoryError> for KernelError {
 
 #[cfg(test)]
 mod tests {
+    use KernelError;
+
     use super::*;
-    use crate::KernelError;
 
     #[rstest::rstest]
     #[case(Some(KernelError::Cancelled), true)]

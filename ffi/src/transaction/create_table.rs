@@ -1,10 +1,5 @@
 //! Create-table transaction FFI lifecycle.
 
-use std::slice::from_raw_parts;
-
-use delta_kernel::Result;
-use delta_kernel::transaction::create_table::create_table;
-
 use super::committed::commit_result_to_committed_handle;
 use super::*;
 use crate::delta_types::FfiColumnNameArray;
@@ -388,7 +383,7 @@ pub(super) unsafe fn collect_create_table_columns(
     if num_columns == 0 {
         return Ok(Vec::new());
     }
-    let slices = unsafe { from_raw_parts(columns, num_columns) };
+    let slices = unsafe { std::slice::from_raw_parts(columns, num_columns) };
     slices
         .iter()
         .map(|slice| {
@@ -510,7 +505,7 @@ fn new_create_table_txn_builder_impl(
     data_change: bool,
 ) -> KernelResult<Handle<ExclusiveCreateTableTransactionBuilder>> {
     let schema = decode_engine_schema(schema)?;
-    let builder = create_table(
+    let builder = delta_kernel::transaction::create_table::create_table(
         path?,
         Arc::new(schema),
         engine_info?.to_string(),
@@ -604,7 +599,7 @@ fn create_table_txn_builder_build_impl(
     builder: CreateTableTransactionBuilder,
     committer: Box<dyn Committer>,
     extern_engine: &dyn ExternEngine,
-) -> Result<Handle<ExclusiveCreateTableTransaction>> {
+) -> delta_kernel::Result<Handle<ExclusiveCreateTableTransaction>> {
     let engine = extern_engine.engine();
     let create_txn = builder.build(engine.as_ref(), committer)?;
     Ok(Box::new(create_txn).into())

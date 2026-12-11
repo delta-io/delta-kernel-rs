@@ -37,15 +37,12 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as MapEntry;
 
-use proc_macro::TokenStream as ProcMacroTokenStream;
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote, quote_spanned};
-use syn::parse::{Parse, ParseStream, Parser};
+use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 use syn::token::{Brace, Bracket, Paren};
-use syn::{
-    Error, Expr, Ident, LitStr, Result as SynResult, Token, braced, bracketed, parenthesized,
-};
+use syn::{Expr, Ident, LitStr, Token, braced, bracketed, parenthesized};
 
 mod kw {
     syn::custom_keyword!(nullable);
@@ -61,13 +58,13 @@ mod kw {
 /// are emitted only if parsing otherwise succeeds. A fatal parse error short-circuits via `?` and
 /// is reported on its own (suppressing any duplicates seen to that point).
 pub(crate) fn parse_schema(
-    input: ProcMacroTokenStream,
+    input: proc_macro::TokenStream,
     fallible: bool,
     wrap: impl FnOnce(TokenStream) -> TokenStream,
-) -> ProcMacroTokenStream {
+) -> proc_macro::TokenStream {
     // Emits a block of 1+ errors, in case parsing failed or duplicate fields were detected.
-    let compile_errors_block = |errors: Vec<Error>| {
-        let invocations = errors.iter().map(Error::to_compile_error);
+    let compile_errors_block = |errors: Vec<syn::Error>| {
+        let invocations = errors.iter().map(syn::Error::to_compile_error);
         quote!({ #( #invocations )* })
     };
     try_parse_schema(input.into(), fallible)
@@ -78,8 +75,8 @@ pub(crate) fn parse_schema(
 /// Runs the parser over a [`proc_macro2::TokenStream`], returning the schema-building tokens or the
 /// accumulated errors. Splitting this out from [`parse_schema`] separates the wrapping of the
 /// `compile_error!` block from its rendering, and lets unit tests drive the parser directly.
-fn try_parse_schema(input: TokenStream, fallible: bool) -> Result<TokenStream, Vec<Error>> {
-    let mut errors: Vec<Error> = Vec::new();
+fn try_parse_schema(input: TokenStream, fallible: bool) -> Result<TokenStream, Vec<syn::Error>> {
+    let mut errors: Vec<syn::Error> = Vec::new();
     let parser = |input: ParseStream| emit_struct(input, fallible, &mut errors);
     match parser.parse2(input) {
         Ok(block) if errors.is_empty() => Ok(block),
@@ -96,8 +93,8 @@ fn try_parse_schema(input: TokenStream, fallible: bool) -> Result<TokenStream, V
 fn emit_struct(
     input: ParseStream,
     fallible: bool,
-    errors: &mut Vec<Error>,
-) -> SynResult<TokenStream> {
+    errors: &mut Vec<syn::Error>,
+) -> syn::Result<TokenStream> {
     // Track and reject duplicate literal field names and duplicate identifiers
     let mut literals = HashMap::new();
     let mut idents = HashMap::new();
@@ -130,8 +127,8 @@ fn emit_field_entry(
     fallible: bool,
     literals: &mut HashMap<String, Span>,
     idents: &mut HashMap<String, Span>,
-    errors: &mut Vec<Error>,
-) -> SynResult<TokenStream> {
+    errors: &mut Vec<syn::Error>,
+) -> syn::Result<TokenStream> {
     // `..(xs)` -- splice an iterator of fields.
     if input.peek(Token![..]) {
         input.parse::<Token![..]>()?;
@@ -171,8 +168,8 @@ fn emit_field_name(
     input: ParseStream,
     literals: &mut HashMap<String, Span>,
     idents: &mut HashMap<String, Span>,
-    errors: &mut Vec<Error>,
-) -> SynResult<TokenStream> {
+    errors: &mut Vec<syn::Error>,
+) -> syn::Result<TokenStream> {
     if input.peek(LitStr) {
         let lit: LitStr = input.parse()?;
         check_for_duplicates(literals, lit.value().to_lowercase(), lit.span(), errors);
@@ -193,8 +190,8 @@ fn emit_field_name(
 fn emit_type(
     input: ParseStream,
     fallible: bool,
-    errors: &mut Vec<Error>,
-) -> SynResult<TokenStream> {
+    errors: &mut Vec<syn::Error>,
+) -> syn::Result<TokenStream> {
     // `(EXPR)` -- anything that evaluates to `impl Into<DataType>`
     if input.peek(Paren) {
         let expr: Expr = parse_paren_to_end(input, "parenthesized type")?;
@@ -235,7 +232,7 @@ fn emit_type(
 }
 
 /// `nullability := 'nullable' | 'not_null'`, returning `contains_null`-style booleans.
-fn parse_nullability(input: ParseStream) -> SynResult<bool> {
+fn parse_nullability(input: ParseStream) -> syn::Result<bool> {
     if input.peek(kw::nullable) {
         input.parse::<kw::nullable>()?;
         Ok(true)
@@ -249,25 +246,25 @@ fn parse_nullability(input: ParseStream) -> SynResult<bool> {
 
 /// Validates that a bare type is a single-segment path or call (e.g. `LONG` -> `DataType::LONG`),
 /// rejecting qualified paths (e.g. `a::b`) and non-path expressions.
-fn validate_bare_datatype(expr: &Expr) -> SynResult<()> {
+fn validate_bare_datatype(expr: &Expr) -> syn::Result<()> {
     let path = match expr {
         Expr::Path(path) if path.qself.is_none() => &path.path,
         Expr::Call(call) => match &*call.func {
             Expr::Path(path) if path.qself.is_none() => &path.path,
-            other => return Err(Error::new_spanned(other, "expected a data type")),
+            other => return Err(syn::Error::new_spanned(other, "expected a data type")),
         },
-        other => return Err(Error::new_spanned(other, "expected a data type")),
+        other => return Err(syn::Error::new_spanned(other, "expected a data type")),
     };
     // A turbofish (`foo::<T>`) stays within a single segment, so segment count alone distinguishes
     // it from a qualified path (`a::b`).
     if path.leading_colon.is_some() || path.segments.len() != 1 {
-        return Err(Error::new_spanned(path, "unexpected qualified path"));
+        return Err(syn::Error::new_spanned(path, "unexpected qualified path"));
     }
     Ok(())
 }
 
 /// Parses a parenthesized `( T )`, requiring `T` to be its sole remaining content.
-fn parse_paren_to_end<T: Parse>(input: ParseStream, what: &str) -> SynResult<T> {
+fn parse_paren_to_end<T: syn::parse::Parse>(input: ParseStream, what: &str) -> syn::Result<T> {
     let content;
     parenthesized!(content in input);
     let value = content.parse()?;
@@ -276,7 +273,7 @@ fn parse_paren_to_end<T: Parse>(input: ParseStream, what: &str) -> SynResult<T> 
 }
 
 /// Errors out (pointing at the trailing tokens) if `content` is not fully consumed.
-fn ensure_empty(content: ParseStream, what: &str) -> SynResult<()> {
+fn ensure_empty(content: ParseStream, what: &str) -> syn::Result<()> {
     if content.is_empty() {
         Ok(())
     } else {
@@ -291,12 +288,12 @@ fn check_for_duplicates(
     seen: &mut HashMap<String, Span>,
     key: String,
     span: Span,
-    errors: &mut Vec<Error>,
+    errors: &mut Vec<syn::Error>,
 ) {
     match seen.entry(key) {
         MapEntry::Occupied(first) => {
-            errors.push(Error::new(span, "duplicate field name"));
-            errors.push(Error::new(*first.get(), "first defined here"));
+            errors.push(syn::Error::new(span, "duplicate field name"));
+            errors.push(syn::Error::new(*first.get(), "first defined here"));
         }
         MapEntry::Vacant(slot) => {
             slot.insert(span);

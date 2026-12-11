@@ -1,7 +1,6 @@
 //! An implementation of parquet row group skipping using data skipping predicates over footer
 //! stats.
 use std::collections::{HashMap, HashSet};
-use std::str;
 use std::sync::Arc;
 
 use chrono::{DateTime, Days};
@@ -13,6 +12,7 @@ use crate::arrow::datatypes::DataType as ArrowDataType;
 use crate::engine::arrow_utils::RowIndexBuilder;
 use crate::engine::ensure_data_types::decimal_upcast_factor;
 use crate::expressions::{ColumnName, DecimalData, Predicate, Scalar};
+use crate::kernel_predicates::KernelPredicateEvaluator as _;
 use crate::kernel_predicates::parquet_stats_skipping::ParquetStatsProvider;
 use crate::parquet::arrow::arrow_reader::ArrowReaderBuilder;
 use crate::parquet::arrow::parquet_to_arrow_schema;
@@ -134,7 +134,6 @@ impl<'a> RowGroupFilter<'a> {
 
     /// Applies a filtering predicate to a row group. Return value false means to skip it.
     fn apply(row_group: &'a RowGroupMetaData, predicate: &Predicate) -> bool {
-        use crate::kernel_predicates::KernelPredicateEvaluator as _;
         RowGroupFilter::new(row_group, predicate).eval_sql_where(predicate) != Some(false)
     }
 
@@ -186,7 +185,7 @@ fn extract_min_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
     let value = match (data_type.as_primitive_opt()?, stats) {
         (PrimitiveType::String, _) => {
             let bytes = byte_array_bound(stats, StatBound::Min)?;
-            str::from_utf8(bytes).ok()?.into()
+            std::str::from_utf8(bytes).ok()?.into()
         }
         (PrimitiveType::Long, Statistics::Int64(s)) => s.min_opt()?.into(),
         (PrimitiveType::Long, Statistics::Int32(s)) => (*s.min_opt()? as i64).into(),
@@ -241,7 +240,7 @@ fn extract_max_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
     let value = match (data_type.as_primitive_opt()?, stats) {
         (PrimitiveType::String, _) => {
             let bytes = byte_array_bound(stats, StatBound::Max)?;
-            str::from_utf8(bytes).ok()?.into()
+            std::str::from_utf8(bytes).ok()?.into()
         }
         (PrimitiveType::Long, Statistics::Int64(s)) => s.max_opt()?.into(),
         (PrimitiveType::Long, Statistics::Int32(s)) => (*s.max_opt()? as i64).into(),
@@ -515,7 +514,6 @@ impl<'a> CheckpointRowGroupFilter<'a> {
         predicate: &Predicate,
         partition_columns: &'a HashSet<String>,
     ) -> bool {
-        use crate::kernel_predicates::KernelPredicateEvaluator as _;
         CheckpointRowGroupFilter::new(row_group, predicate, partition_columns)
             .eval_sql_where(predicate)
             != Some(false)

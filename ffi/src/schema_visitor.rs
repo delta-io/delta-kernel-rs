@@ -23,10 +23,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::slice::from_raw_parts;
 
-#[cfg(feature = "udt-in-dev")]
-use delta_kernel::schema::UserDefinedType;
 use delta_kernel::schema::{
     ArrayType, DataType, DecimalType, IntervalDayToSecondType, IntervalYearToMonthType, MapType,
     MetadataKey, MetadataValue, PrimitiveType, StructField, StructType,
@@ -34,7 +31,6 @@ use delta_kernel::schema::{
 #[cfg(feature = "geo-type-in-dev")]
 use delta_kernel::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
 use delta_kernel::{KernelError, KernelResult};
-use serde_json::from_str;
 use tracing::warn;
 
 use crate::delta_types::FfiNullableStringMap;
@@ -137,7 +133,7 @@ fn visit_metadata_value_impl(
                 KernelError::schema("Invalid Boolean metadata value: expected true or false")
             })?)
         }
-        CMetadataValueKind::MetadataJson => from_str(value)?,
+        CMetadataValueKind::MetadataJson => serde_json::from_str(value)?,
     };
     state.insert(key.into(), value)
 }
@@ -809,7 +805,7 @@ pub unsafe extern "C" fn visit_field_struct(
     let result = catch_panic(|| {
         let name_str: KernelResult<&str> = unsafe { TryFromStringSlice::try_from_slice(&name) };
         let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-        let field_ids = unsafe { from_raw_parts(field_ids, field_count) };
+        let field_ids = unsafe { std::slice::from_raw_parts(field_ids, field_count) };
 
         visit_field_struct_impl(state, name_str, field_ids, nullable, metadata)
     });
@@ -1009,7 +1005,8 @@ pub unsafe extern "C" fn visit_field_user_defined(
             let physical = unwrap_field(state, sql_type_id).ok_or_else(|| {
                 KernelError::schema(format!("Invalid UDT physical type ID {sql_type_id}"))
             })?;
-            let udt = UserDefinedType::try_new(physical.data_type, annotation)?;
+            let udt =
+                delta_kernel::schema::UserDefinedType::try_new(physical.data_type, annotation)?;
             Ok(wrap_field(
                 state,
                 StructField::new(name, udt, nullable).with_metadata(metadata),
@@ -1089,14 +1086,10 @@ fn create_variant_data_type(
 #[cfg(test)]
 mod tests {
     use std::ffi::c_void;
-    use std::ptr;
     use std::ptr::{NonNull, null};
 
     use delta_kernel::schema::{DataType, MetadataValue, PrimitiveType};
-    #[cfg(feature = "udt-in-dev")]
-    use delta_kernel::schema::{MetadataColumnSpec, UserDefinedType};
     use rstest::rstest;
-    use serde_json::Value;
 
     use super::*;
     #[cfg(feature = "udt-in-dev")]
@@ -1274,12 +1267,12 @@ mod tests {
     #[cfg(feature = "udt-in-dev")]
     #[rstest]
     #[case::nested_udt(
-        DataType::from(UserDefinedType::try_new(DataType::LONG, HashMap::new()).unwrap()),
+        DataType::from(delta_kernel::schema::UserDefinedType::try_new(DataType::LONG, HashMap::new()).unwrap()),
         "must not contain another UDT"
     )]
     #[case::metadata_column(
         DataType::from(StructType::try_new([StructField::create_metadata_column(
-            "row_index", MetadataColumnSpec::RowIndex
+            "row_index", delta_kernel::schema::MetadataColumnSpec::RowIndex
         )]).unwrap()),
         "must not contain a metadata column"
     )]
@@ -1386,14 +1379,14 @@ mod tests {
 
     fn rejected_engine_metadata() -> EngineMetadata {
         EngineMetadata {
-            metadata: ptr::null_mut(),
+            metadata: std::ptr::null_mut(),
             visitor: reject_metadata,
         }
     }
 
     fn test_engine_metadata(metadata: &mut TestMetadata) -> EngineMetadata {
         EngineMetadata {
-            metadata: ptr::from_mut(metadata).cast(),
+            metadata: std::ptr::from_mut(metadata).cast(),
             visitor: visit_all_metadata,
         }
     }
@@ -1407,7 +1400,7 @@ mod tests {
                 KernelStringSlice::new_unsafe("field"),
                 false,
                 &EngineMetadata {
-                    metadata: ptr::null_mut(),
+                    metadata: std::ptr::null_mut(),
                     visitor: reject_metadata,
                 },
                 &TEST_ERROR_ALLOCATORS,
@@ -1637,7 +1630,7 @@ mod tests {
                 MetadataValue::Other(serde_json::json!({"nested": 1})),
             ),
             ("float".into(), MetadataValue::Other(serde_json::json!(2.5))),
-            ("null".into(), MetadataValue::Other(Value::Null)),
+            ("null".into(), MetadataValue::Other(serde_json::Value::Null)),
             (
                 "large".into(),
                 MetadataValue::Other(serde_json::json!(9_223_372_036_854_775_808_u64)),
@@ -1664,7 +1657,7 @@ mod tests {
         expected.insert("json_boolean".into(), MetadataValue::Boolean(true));
         let mut source = CMetadataMap::from(values.clone());
         let metadata = EngineMetadata {
-            metadata: ptr::from_mut(&mut source).cast(),
+            metadata: std::ptr::from_mut(&mut source).cast(),
             visitor: visit_metadata_from_map,
         };
         let mut state = KernelSchemaVisitorState::default();
@@ -2905,15 +2898,15 @@ mod tests {
         // expect errors.
         #[unsafe(no_mangle)]
         unsafe extern "C" fn ensure_map_err(
-            _: *mut c_void,
+            _: *mut std::ffi::c_void,
             info: *const error::allocation::KernelErrorInfo,
-        ) -> *mut c_void {
+        ) -> *mut std::ffi::c_void {
             let msg = unsafe { (*info).message.try_to_string().unwrap() };
             assert_eq!(
                 msg,
                 "Generic delta kernel error: Delta Map keys may not be nullable"
             );
-            ptr::null_mut()
+            std::ptr::null_mut()
         }
 
         let mut state = KernelSchemaVisitorState::default();

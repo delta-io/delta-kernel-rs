@@ -1,4 +1,3 @@
-use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use delta_kernel::commit_range::{
@@ -6,7 +5,7 @@ use delta_kernel::commit_range::{
 };
 use delta_kernel::path::ParsedLogPath;
 use delta_kernel::snapshot::SnapshotRef;
-use delta_kernel::{KernelError, KernelResult, KernelResultIterator, LogPath, Result, Version};
+use delta_kernel::{KernelError, KernelResult, KernelResultIterator, LogPath, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 use url::Url;
 
@@ -356,7 +355,7 @@ unsafe fn parse_actions(ptr: *const DeltaAction, len: usize) -> Vec<KernelDeltaA
     if ptr.is_null() || len == 0 {
         return Vec::new();
     }
-    let slice = unsafe { slice::from_raw_parts(ptr, len) };
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     slice.iter().map(|action| (*action).into()).collect()
 }
 
@@ -433,7 +432,7 @@ pub unsafe extern "C" fn free_commit_action(commit_action: Handle<SharedCommitAc
     unsafe { commit_action.drop_handle() }
 }
 
-type CommitActionIter = Box<dyn Iterator<Item = Result<CommitAction>> + Send>;
+type CommitActionIter = Box<dyn Iterator<Item = delta_kernel::Result<CommitAction>> + Send>;
 
 /// Iterator handle returned by [`commit_range_commits`]. Holds the boxed kernel iterator behind a
 /// mutex (so it is safe to share across threads) plus an engine reference for error allocation.
@@ -523,7 +522,7 @@ fn commit_range_commits_impl(
     engine: Arc<dyn ExternEngine>,
     start_snapshot: Option<SnapshotRef>,
     actions: Vec<KernelDeltaAction>,
-) -> Result<Handle<SharedCommitActionsIterator>> {
+) -> delta_kernel::Result<Handle<SharedCommitActionsIterator>> {
     let inner = commit_range.commits(engine.engine(), start_snapshot, &actions)?;
     let boxed: CommitActionIter = Box::new(inner);
     let iter = FfiCommitActionsIterator {
@@ -567,7 +566,7 @@ fn commit_range_commits_next_impl(
         engine_context: NullableCvoid,
         commit_action: Handle<SharedCommitAction>,
     ),
-) -> Result<bool> {
+) -> delta_kernel::Result<bool> {
     let mut iter = data.lock_iter()?;
     match iter.next().transpose()? {
         Some(commit_action) => {
@@ -691,9 +690,7 @@ mod tests {
     use std::ptr::NonNull;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::{iter, ptr};
 
-    use bytes::Bytes;
     use delta_kernel::engine::DelegatingEngine;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::{FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler};
@@ -867,7 +864,7 @@ mod tests {
             ))
         };
         let log_tail = LogPathArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         };
 
@@ -1157,7 +1154,12 @@ mod tests {
         let range = unsafe { build_range(table_root, 0, 1, engine.shallow_copy()) };
 
         let result = unsafe {
-            commit_range_commits(range.shallow_copy(), engine.shallow_copy(), ptr::null(), 0)
+            commit_range_commits(
+                range.shallow_copy(),
+                engine.shallow_copy(),
+                std::ptr::null(),
+                0,
+            )
         };
         assert_extern_result_error_with_message(result, FFIKernelError::CommitRangeError, None);
 
@@ -1272,7 +1274,7 @@ mod tests {
             let pulls = self.pulls.clone();
             let marker = ListingDropMarker(self.dropped.clone());
             let mut version = 0;
-            Ok(Box::new(iter::from_fn(move || {
+            Ok(Box::new(std::iter::from_fn(move || {
                 let _keep_alive = &marker;
                 pulls.fetch_add(1, Ordering::SeqCst);
                 if version == 2 {
@@ -1287,13 +1289,13 @@ mod tests {
         fn read_files(
             &self,
             _: Vec<FileSlice>,
-        ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+        ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
             panic!("unexpected read")
         }
         fn copy_atomic(&self, _: &Url, _: &Url) -> KernelResult<()> {
             panic!("unexpected copy")
         }
-        fn put(&self, _: &Url, _: Bytes, _: bool) -> KernelResult<()> {
+        fn put(&self, _: &Url, _: bytes::Bytes, _: bool) -> KernelResult<()> {
             panic!("unexpected put")
         }
         fn head(&self, _: &Url) -> KernelResult<FileMeta> {
@@ -1401,7 +1403,7 @@ mod tests {
     fn commit_actions_next_reports_panic_and_poisons_iterator() {
         // GIVEN: an iterator that panics before yielding a commit action.
         let engine = unsafe { error_only_engine_handle().into_inner() };
-        let actions = iter::from_fn(|| panic!("commit action iterator panicked"));
+        let actions = std::iter::from_fn(|| panic!("commit action iterator panicked"));
         let iter: Handle<SharedCommitActionsIterator> = Arc::new(FfiCommitActionsIterator {
             data: Mutex::new(Box::new(actions)),
             engine,
@@ -1438,7 +1440,7 @@ mod tests {
     #[test]
     fn commit_files_next_reports_a_panic_once() {
         // GIVEN: advancing the listing panics before it can yield a file.
-        let listing = iter::from_fn(|| panic!("storage listing panicked"));
+        let listing = std::iter::from_fn(|| panic!("storage listing panicked"));
         let engine = unsafe { error_only_engine_handle().into_inner() };
         let iter = FfiCommitFilesIterator::into_handle(Box::new(listing), engine);
         let mut visited = Vec::<CollectedCommitFile>::new();

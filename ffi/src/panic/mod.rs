@@ -2,7 +2,6 @@
 //!
 //! Caught panics use the existing Kernel error and tracing paths.
 
-use std::mem::forget;
 use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 
 use delta_kernel::KernelError;
@@ -33,7 +32,7 @@ where
             let error = KernelError::InternalError(format!("Rust panic in {operation}: {message}"));
             // A custom panic payload can panic again when dropped.
             if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-                forget(nested);
+                std::mem::forget(nested);
             }
             tracing::error!("{error}");
             Err(error.into())

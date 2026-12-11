@@ -10,8 +10,6 @@ pub(crate) mod v3;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) mod v4;
 
-use serde_json::from_value;
-
 use crate::schema::PrimitiveType::{Byte, Decimal, Double, Float, Integer, Long, Short};
 use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField};
 use crate::table_configuration::TableConfiguration;
@@ -266,7 +264,7 @@ impl TypeChangesValidator {
                  {metadata}"
             )));
         };
-        let type_changes: Vec<TypeChange> = from_value(value.clone()).map_err(|e| {
+        let type_changes: Vec<TypeChange> = serde_json::from_value(value.clone()).map_err(|e| {
             KernelError::schema(format!(
                 "Field '{path}' has an invalid `{type_changes_key}` annotation: {e}"
             ))

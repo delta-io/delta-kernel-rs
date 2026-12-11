@@ -383,8 +383,6 @@ fn parse_bool_option(key: &str, value: Option<&String>) -> KernelResult<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::str;
-
     use url::Url;
 
     use super::*;
@@ -413,7 +411,7 @@ mod tests {
     fn option_key_bytes_match_const(key: &[u8], expected: &str) {
         let without_nul = &key[..key.len() - 1];
         assert_eq!(
-            str::from_utf8(without_nul).expect("option key bytes should be valid UTF-8"),
+            std::str::from_utf8(without_nul).expect("option key bytes should be valid UTF-8"),
             expected
         );
     }

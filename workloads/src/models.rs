@@ -2,12 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
 use delta_kernel::actions::{Metadata, Protocol};
 use delta_kernel::schema::Schema;
 use serde::Deserialize;
-use serde_json::{Error as JsonError, from_str};
 use url::Url;
 
 /// Info needed to access a UC-managed table via credential vending.
@@ -90,12 +88,12 @@ impl TableInfo {
         self.table_info_dir.file_name()?.to_str()
     }
 
-    pub fn from_json_path<P: AsRef<Path>>(path: P) -> Result<Self, JsonError> {
-        let content = fs::read_to_string(path.as_ref()).map_err(JsonError::io)?;
-        let mut table_info: TableInfo = from_str(&content)?;
+    pub fn from_json_path<P: AsRef<Path>>(path: P) -> Result<Self, serde_json::Error> {
+        let content = std::fs::read_to_string(path.as_ref()).map_err(serde_json::Error::io)?;
+        let mut table_info: TableInfo = serde_json::from_str(&content)?;
         if table_info.catalog_info.is_some() && table_info.table_path.is_some() {
-            return Err(JsonError::io(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(serde_json::Error::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
                 "catalog_info and table_path are mutually exclusive",
             )));
         }
@@ -244,9 +242,9 @@ impl Spec {
         }
     }
 
-    pub fn from_json_path<P: AsRef<Path>>(path: P) -> Result<Self, JsonError> {
-        let content = fs::read_to_string(path.as_ref()).map_err(JsonError::io)?;
-        let spec: Spec = from_str(&content)?;
+    pub fn from_json_path<P: AsRef<Path>>(path: P) -> Result<Self, serde_json::Error> {
+        let content = std::fs::read_to_string(path.as_ref()).map_err(serde_json::Error::io)?;
+        let spec: Spec = serde_json::from_str(&content)?;
         Ok(spec)
     }
 }
@@ -319,21 +317,17 @@ pub struct Workload {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use rstest::rstest;
-    use serde_json::{from_str, to_string};
-    use tempfile::tempdir;
 
     use super::*;
 
     fn make_table_info(tags: &[&str]) -> TableInfo {
-        let tags_json = to_string(tags).unwrap();
+        let tags_json = serde_json::to_string(tags).unwrap();
         let json = format!(
             r#"{{"name":"t","description":"d","schema":{{"type":"struct","fields":[]}},"protocol":{{"minReaderVersion":1,"minWriterVersion":2}},"logInfo":{{"numAddFiles":0,"numRemoveFiles":0,"sizeInBytes":0,"numCommits":1,"numActions":1}},"properties":{{}},"dataLayout":{{}},"tags":{}}}"#,
             tags_json
         );
-        from_str(&json).unwrap()
+        serde_json::from_str(&json).unwrap()
     }
 
     #[rstest]
@@ -409,7 +403,8 @@ mod tests {
         #[case] expected_table_path: Option<Url>,
         #[case] expected_tags: &[&str],
     ) {
-        let table_info: TableInfo = from_str(json).expect("Failed to deserialize table info");
+        let table_info: TableInfo =
+            serde_json::from_str(json).expect("Failed to deserialize table info");
 
         assert_eq!(table_info.name, expected_name);
         assert_eq!(table_info.description, expected_description);
@@ -447,7 +442,8 @@ mod tests {
         #[case] expect_present: bool,
         #[case] expected_table_name: &str,
     ) {
-        let table_info: TableInfo = from_str(json).expect("Failed to deserialize table info");
+        let table_info: TableInfo =
+            serde_json::from_str(json).expect("Failed to deserialize table info");
         assert_eq!(table_info.catalog_info.is_some(), expect_present);
         if expect_present {
             assert_eq!(
@@ -467,7 +463,7 @@ mod tests {
         "missing field"
     )]
     fn test_deserialize_table_info_errors(#[case] json: &str, #[case] expected_msg: &str) {
-        let error = from_str::<TableInfo>(json).unwrap_err();
+        let error = serde_json::from_str::<TableInfo>(json).unwrap_err();
         assert!(error.to_string().contains(expected_msg));
     }
 
@@ -501,7 +497,7 @@ mod tests {
         #[case] expected_type: &str,
         #[case] expected_version: Option<i64>,
     ) {
-        let spec: Spec = from_str(json).expect("Failed to deserialize spec");
+        let spec: Spec = serde_json::from_str(json).expect("Failed to deserialize spec");
         assert_eq!(spec.as_str(), expected_type);
         let version = match &spec {
             Spec::Read(read_spec) => match &read_spec.time_travel {
@@ -532,16 +528,16 @@ mod tests {
     #[case(r#"{"version": 10}"#, "missing field")]
     #[case(r#"{"type": "write", "version": 3}"#, "unknown variant")]
     fn test_deserialize_spec_errors(#[case] json: &str, #[case] expected_msg: &str) {
-        let error = from_str::<Spec>(json).unwrap_err();
+        let error = serde_json::from_str::<Spec>(json).unwrap_err();
         assert!(error.to_string().contains(expected_msg));
     }
 
     #[test]
     fn registry_table_key_uses_directory_basename_not_name_field() {
         // The registry key is the directory basename, not the JSON `name` field.
-        let dir = tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let table_dir = dir.path().join("dirBasename");
-        fs::create_dir(&table_dir).unwrap();
+        std::fs::create_dir(&table_dir).unwrap();
         let json = r#"{
             "name": "humanLabel", "description": "d", "tablePath": "s3://b/t",
             "schema": {"type": "struct", "fields": []},
@@ -549,7 +545,7 @@ mod tests {
             "logInfo": {"numAddFiles": 0, "numRemoveFiles": 0, "sizeInBytes": 0, "numCommits": 1, "numActions": 1},
             "properties": {}, "dataLayout": {}, "tags": []
         }"#;
-        fs::write(table_dir.join("tableInfo.json"), json).unwrap();
+        std::fs::write(table_dir.join("tableInfo.json"), json).unwrap();
 
         let table_info = TableInfo::from_json_path(table_dir.join("tableInfo.json")).unwrap();
         assert_eq!(table_info.registry_table_key(), Some("dirBasename"));

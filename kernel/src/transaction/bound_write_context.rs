@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::num::NonZero;
 use std::sync::Arc;
 
-use rand::{Rng, rng};
+use rand::Rng;
 use url::Url;
 
 use super::WriteState;
@@ -304,7 +304,7 @@ impl BoundWriteContext {
 /// mapping is enabled.
 fn random_alphanumeric_prefix(len: NonZero<usize>) -> String {
     const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut rng = rng();
+    let mut rng = rand::rng();
     (0..len.get())
         .map(|_| CHARSET[rng.random_range(0..CHARSET.len())] as char)
         .collect()

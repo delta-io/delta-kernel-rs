@@ -1,7 +1,6 @@
 //! Shared configuration for create-table and update-table transaction builders.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::Arc;
 
 use crate::actions::DomainMetadata;
@@ -12,20 +11,20 @@ use crate::{EngineData, KernelError, KernelResult};
 
 /// Shared transaction configuration collected before build.
 #[derive(Default)]
-pub(in crate::transaction) struct TransactionBuilderState {
-    pub(in crate::transaction) correlation_id: Option<Arc<str>>,
-    pub(in crate::transaction) operation_parameters: Option<HashMap<String, Option<String>>>,
-    pub(in crate::transaction) operation_metrics: Option<HashMap<String, Option<String>>>,
-    pub(in crate::transaction) engine_info: String,
-    pub(in crate::transaction) engine_commit_info: Option<(Arc<dyn EngineData>, SchemaRef)>,
-    pub(in crate::transaction) transaction_ids: Vec<(String, i64)>,
-    pub(in crate::transaction) domain_metadata_additions: Vec<DomainMetadata>,
-    pub(in crate::transaction) data_change: bool,
-    pub(in crate::transaction) skip_dedup_validation: bool,
+pub(in super::super) struct TransactionBuilderState {
+    pub(in super::super) correlation_id: Option<Arc<str>>,
+    pub(in super::super) operation_parameters: Option<HashMap<String, Option<String>>>,
+    pub(in super::super) operation_metrics: Option<HashMap<String, Option<String>>>,
+    pub(in super::super) engine_info: String,
+    pub(in super::super) engine_commit_info: Option<(Arc<dyn EngineData>, SchemaRef)>,
+    pub(in super::super) transaction_ids: Vec<(String, i64)>,
+    pub(in super::super) domain_metadata_additions: Vec<DomainMetadata>,
+    pub(in super::super) data_change: bool,
+    pub(in super::super) skip_dedup_validation: bool,
 }
 
-impl fmt::Debug for TransactionBuilderState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for TransactionBuilderState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TransactionBuilderState")
             .field("correlation_id", &self.correlation_id)
             .field("operation_parameters", &self.operation_parameters)

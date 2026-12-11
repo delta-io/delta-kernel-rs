@@ -138,7 +138,6 @@ pub(crate) fn commit_arm(
 
 #[cfg(test)]
 mod tests {
-    use std::slice;
     use std::sync::Arc;
 
     use ::test_utils::assert_batches_sorted_eq;
@@ -278,7 +277,7 @@ mod tests {
             let checkpoint = &segment.listed.checkpoint_parts[0];
             let mut visitor = SidecarVisitor::default();
             for batch in engine.parquet_handler().read_parquet_files(
-                slice::from_ref(&checkpoint.location),
+                std::slice::from_ref(&checkpoint.location),
                 LogSegment::sidecar_read_schema(),
                 None,
             )? {

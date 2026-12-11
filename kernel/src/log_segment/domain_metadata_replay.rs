@@ -135,7 +135,6 @@ fn visit_domain_metadata_actions(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync;
     use std::sync::Arc;
 
     use url::Url;
@@ -156,7 +155,7 @@ mod tests {
     ///
     /// Log replay visits commits newest-first, so commit 1 is the first batch and commit 0
     /// is the second batch.
-    fn build_two_commit_log() -> (impl Engine, sync::Arc<Snapshot>) {
+    fn build_two_commit_log() -> (impl Engine, std::sync::Arc<Snapshot>) {
         let store = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(store);
         let url = Url::parse("memory:///").unwrap();
@@ -326,7 +325,7 @@ mod tests {
     }
 
     /// Adds a third commit to [`build_two_commit_log`] that tombstones "domainA".
-    fn build_log_with_tombstone() -> (impl Engine, sync::Arc<Snapshot>) {
+    fn build_log_with_tombstone() -> (impl Engine, std::sync::Arc<Snapshot>) {
         let (engine, snapshot) = build_two_commit_log();
         let table_root = snapshot.table_root().clone();
         let _ = snapshot

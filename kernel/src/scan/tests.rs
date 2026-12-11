@@ -1,7 +1,7 @@
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::{error, fs, iter, mem};
 
 use ::test_utils::table_builder::{DataLayoutConfig, LogState, TableConfig, TestTableBuilder};
 use ::test_utils::{
@@ -10,7 +10,6 @@ use ::test_utils::{
 };
 use bytes::Bytes;
 use rstest::rstest;
-use serde_json::{Map, Value, from_str};
 use url::Url;
 
 use super::*;
@@ -461,7 +460,7 @@ fn column_lookup_catalog_metadata(
         );
     }
     assert!(
-        error::Error::source(&error)
+        std::error::Error::source(&error)
             .unwrap()
             .downcast_ref::<KernelError>()
             .is_some()
@@ -508,7 +507,7 @@ fn test_scan_builder_accepts_predicate_on_unprojected_data_column() {
         .unwrap()
         .unwrap_committed();
 
-    let snapshot = Snapshot::builder_for(Url::parse(url).unwrap())
+    let snapshot = Snapshot::builder_for(url::Url::parse(url).unwrap())
         .build(&engine)
         .unwrap();
 
@@ -539,7 +538,7 @@ fn test_scan_builder_rejects_predicate_on_projection_only_metadata_column() {
         .unwrap()
         .unwrap_committed();
 
-    let snapshot = Snapshot::builder_for(Url::parse(url).unwrap())
+    let snapshot = Snapshot::builder_for(url::Url::parse(url).unwrap())
         .build(&engine)
         .unwrap();
 
@@ -568,8 +567,8 @@ fn test_scan_builder_rejects_predicate_on_projection_only_metadata_column() {
 
 /// Loads `table`'s v0 snapshot with a [`SyncEngine`], for the `without_row_transforms` tests.
 fn without_transforms_snapshot(table: &str) -> (Arc<SyncEngine>, Arc<Snapshot>) {
-    let path = fs::canonicalize(PathBuf::from(table)).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from(table)).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
     let snapshot = Snapshot::builder_for(url)
         .at_version(0)
@@ -646,7 +645,7 @@ fn test_without_row_transforms_scan_metadata_lists_files_column_mapping() {
     let tempdir = load_test_data("tests/golden_data", table).unwrap();
     // Golden tables extract to `<name>/delta/` (with a sibling `expected/`).
     let table_path = tempdir.path().join(table).join("delta");
-    let url = Url::from_directory_path(table_path).unwrap();
+    let url = url::Url::from_directory_path(table_path).unwrap();
     let engine = SyncEngine::new();
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
     let scan = snapshot
@@ -720,8 +719,8 @@ fn test_scan_rejects_row_commit_version_when_row_tracking_is_disabled(
 #[test]
 fn test_without_row_transforms_scan_metadata_surfaces_deletion_vectors() {
     // The deletion vector is added at the latest version, so load the full table (not v0).
-    let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
     let scan = snapshot
@@ -768,8 +767,9 @@ fn get_files_for_scan(scan: Scan, engine: &dyn Engine) -> Result<Vec<String>> {
 
 #[test]
 fn test_scan_metadata_paths() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path =
+        std::fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
 
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -784,8 +784,9 @@ fn test_scan_metadata_paths() {
 
 #[test_log::test]
 fn test_scan_metadata() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path =
+        std::fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
@@ -799,8 +800,9 @@ fn test_scan_metadata() {
 
 #[test_log::test]
 fn test_scan_metadata_from_same_version() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path =
+        std::fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
@@ -1051,8 +1053,9 @@ fn scan_metadata_from_requires_timezone_support_only_for_timestamp_partitions(
 
 #[test_log::test]
 fn scan_metadata_from_cancels_cached_metadata_consumption() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path =
+        std::fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
@@ -1102,8 +1105,8 @@ fn scan_metadata_from_binds_token_to_new_reads(
     #[case] expected_reads: &[Read],
     #[values(false, true)] pre_cancelled: bool,
 ) {
-    let path = fs::canonicalize(PathBuf::from(format!("./tests/data/{table_name}/"))).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from(format!("./tests/data/{table_name}/"))).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let base_engine = SyncEngine::new();
 
     let snapshot = Snapshot::builder_for(url.clone())
@@ -1236,8 +1239,8 @@ fn test_get_partition_value() {
 
 #[test]
 fn test_replay_for_scan_metadata() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
-    let url = Url::from_directory_path(path.unwrap()).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
+    let url = url::Url::from_directory_path(path.unwrap()).unwrap();
     let engine = SyncEngine::new();
 
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -1251,8 +1254,8 @@ fn test_replay_for_scan_metadata() {
 
 #[test]
 fn test_data_row_group_skipping() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
-    let url = Url::from_directory_path(path.unwrap()).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
+    let url = url::Url::from_directory_path(path.unwrap()).unwrap();
     let engine = Arc::new(SyncEngine::new());
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
@@ -1292,8 +1295,8 @@ fn test_data_row_group_skipping() {
 
 #[test]
 fn test_missing_column_row_group_skipping() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
-    let url = Url::from_directory_path(path.unwrap()).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parquet_row_group_skipping/"));
+    let url = url::Url::from_directory_path(path.unwrap()).unwrap();
     let engine = Arc::new(SyncEngine::new());
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
@@ -1324,12 +1327,12 @@ fn test_missing_column_row_group_skipping() {
 
 #[test_log::test]
 fn test_scan_with_checkpoint() -> Result<()> {
-    let path = fs::canonicalize(PathBuf::from(
+    let path = std::fs::canonicalize(PathBuf::from(
         "./tests/data/with_checkpoint_no_last_checkpoint/",
     ))
     .map_err(KernelError::from)?;
 
-    let url = Url::from_directory_path(path).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
 
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
@@ -1354,7 +1357,7 @@ fn test_scan_with_checkpoint() -> Result<()> {
 /// Helper to validate that JSON stats object values match the corresponding parsed struct array.
 fn assert_stats_struct_matches_json(
     struct_array: &StructArray,
-    json_object: &Map<String, Value>,
+    json_object: &serde_json::Map<String, serde_json::Value>,
     row_idx: usize,
     field_name: &str,
 ) {
@@ -1382,8 +1385,8 @@ fn assert_stats_struct_matches_json(
 fn test_scan_metadata_with_stats_columns() {
     const STATS_PARSED_COL: &str = "stats_parsed";
 
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
 
@@ -1442,8 +1445,8 @@ fn test_scan_metadata_with_stats_columns() {
                 continue;
             }
 
-            let json_stats: Value =
-                from_str(stats_json.value(i)).expect("stats JSON should be valid");
+            let json_stats: serde_json::Value =
+                serde_json::from_str(stats_json.value(i)).expect("stats JSON should be valid");
 
             // Validate numRecords
             if let Some(json_num) = json_stats.get(NUM_RECORDS).and_then(|v| v.as_i64()) {
@@ -1479,8 +1482,8 @@ fn test_scan_metadata_with_stats_columns() {
 
 #[test]
 fn test_build_actions_meta_predicate_with_predicate() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
 
@@ -1515,8 +1518,8 @@ fn test_build_actions_meta_predicate_with_predicate() {
 
 #[test]
 fn test_build_actions_meta_predicate_no_predicate() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
 
@@ -1531,8 +1534,8 @@ fn test_build_actions_meta_predicate_no_predicate() {
 
 #[test]
 fn test_build_actions_meta_predicate_static_skip_all() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
 
@@ -1569,8 +1572,8 @@ fn test_build_actions_meta_predicate_partition_only(
     #[case] expected_cast: Option<&str>,
 ) {
     // `app-txn-checkpoint` is partitioned by `modified` (string), no column mapping.
-    let path = fs::canonicalize(PathBuf::from("./tests/data/app-txn-checkpoint/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/app-txn-checkpoint/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
 
@@ -1611,8 +1614,8 @@ fn test_build_actions_meta_predicate_partition_column_mapping(
     // `partition_cm/{name,id}` use column mapping, partitioned by `category`
     // (physical name col-6dc68f07-711d-4f00-8bd6-1f5bc698e8ad in both fixtures).
     let path =
-        fs::canonicalize(PathBuf::from(format!("./tests/data/partition_cm/{mode}/"))).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+        std::fs::canonicalize(PathBuf::from(format!("./tests/data/partition_cm/{mode}/"))).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
 
@@ -2148,7 +2151,7 @@ impl RecordingParquetHandler {
     }
 
     fn take_reads(&self) -> Vec<RecordedParquetRead> {
-        mem::take(&mut *self.reads.lock().unwrap())
+        std::mem::take(&mut *self.reads.lock().unwrap())
     }
 }
 
@@ -2174,7 +2177,7 @@ impl ParquetHandler for RecordingParquetHandler {
 
     fn write_parquet_file(
         &self,
-        location: Url,
+        location: url::Url,
         data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
     ) -> KernelResult<FileSize> {
         self.inner.write_parquet_file(location, data)
@@ -2370,8 +2373,8 @@ fn test_checkpoint_predicate_reaches_parquet_handler(
     #[case] expected_ref: ColumnName,
     #[case] expected_file_fragment: &str,
 ) {
-    let path = fs::canonicalize(PathBuf::from(format!("./tests/data/{table}/"))).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from(format!("./tests/data/{table}/"))).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let sync = Arc::new(SyncEngine::new());
     let recorder = Arc::new(RecordingParquetHandler::new(sync.parquet_handler()));
     let engine = DelegatingEngine::new(sync).with_parquet_handler(recorder.clone());
@@ -2404,8 +2407,8 @@ fn test_checkpoint_predicate_reaches_parquet_handler(
 
 #[test]
 fn test_skip_stats_disables_data_skipping() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
 
@@ -2438,8 +2441,8 @@ fn test_skip_stats_disables_data_skipping() {
 /// Calling `with_stats` twice replaces the prior value; the last call wins.
 #[test]
 fn test_with_stats_last_call_wins() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
 
@@ -2471,8 +2474,8 @@ fn test_with_stats_last_call_wins() {
 #[test]
 fn test_default_stats_options_no_struct_output() {
     // StatsOptions::default() produces no stats_parsed output.
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
 
@@ -2661,8 +2664,8 @@ fn scan_builder_validates_predicate_and_stats_columns(
     )]
     stats: (StatsOptions, bool),
 ) {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
     let (predicate, predicate_exists) = predicate;
@@ -2685,8 +2688,8 @@ fn scan_builder_validates_predicate_and_stats_columns(
 /// Test that [`StructStats::Columns`] rejects nonexistent columns.
 #[test]
 fn test_scan_metadata_with_nonexistent_stats_columns() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
 
@@ -2706,8 +2709,8 @@ fn test_scan_metadata_with_nonexistent_stats_columns() {
 
 #[test]
 fn scan_builder_tolerates_nonexistent_extra_indexed_column() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(SyncEngine::new());
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref()).unwrap();
 
@@ -3067,8 +3070,8 @@ fn scan_builder_stats_output_schemas_follow_struct_columns(
 fn scan_builder_stats_output_schemas_returns_none_without_struct_output(
     #[case] stats: StatsOptions,
 ) {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     let builder = Snapshot::builder_for(url)
         .build(&engine)
@@ -3090,7 +3093,7 @@ impl ParquetHandler for EmptyParquetHandler {
         _schema: schema::SchemaRef,
         _predicate: Option<PredicateRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        Ok(Box::new(iter::empty()))
+        Ok(Box::new(std::iter::empty()))
     }
 
     fn read_parquet_footer(&self, _file: &FileMeta) -> KernelResult<ParquetFooter> {
@@ -3099,7 +3102,7 @@ impl ParquetHandler for EmptyParquetHandler {
 
     fn write_parquet_file(
         &self,
-        _location: Url,
+        _location: url::Url,
         _data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
     ) -> KernelResult<FileSize> {
         unimplemented!()
@@ -3110,8 +3113,9 @@ impl ParquetHandler for EmptyParquetHandler {
 /// iterator, `execute` must surface an error rather than silently producing no rows.
 #[test]
 fn execute_errors_when_parquet_returns_empty_for_file_with_positive_stats() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path =
+        std::fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(
         DelegatingEngine::new(Arc::new(SyncEngine::new()))
             .with_parquet_handler(Arc::new(EmptyParquetHandler)),
@@ -3134,8 +3138,8 @@ fn execute_errors_when_parquet_returns_empty_for_file_with_positive_stats() {
 /// -- we conservatively treat the file as possibly legitimately empty.
 #[test]
 fn execute_does_not_error_when_parquet_returns_empty_and_stats_absent() {
-    let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-cdf/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(PathBuf::from("./tests/data/table-with-cdf/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = Arc::new(
         DelegatingEngine::new(Arc::new(SyncEngine::new()))
             .with_parquet_handler(Arc::new(EmptyParquetHandler)),
@@ -3157,11 +3161,8 @@ mod scan_metadata_completed_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
-    use std::{fs, result};
 
     use rstest::rstest;
-    use tracing::subscriber::DefaultGuard;
-    use url::Url;
 
     use super::ScanBuilder;
     use crate::Snapshot;
@@ -3175,9 +3176,13 @@ mod scan_metadata_completed_tests {
         table: &str,
         predicate: Option<Arc<Pred>>,
         correlation_id: Option<&str>,
-    ) -> (Arc<CapturingReporter>, DefaultGuard, usize) {
-        let path = fs::canonicalize(PathBuf::from(table)).unwrap();
-        let url = Url::from_directory_path(&path).unwrap();
+    ) -> (
+        Arc<CapturingReporter>,
+        tracing::subscriber::DefaultGuard,
+        usize,
+    ) {
+        let path = std::fs::canonicalize(PathBuf::from(table)).unwrap();
+        let url = url::Url::from_directory_path(&path).unwrap();
         let reporter = Arc::new(CapturingReporter::default());
         let engine = Arc::new(SyncEngine::new());
         let guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -3191,7 +3196,7 @@ mod scan_metadata_completed_tests {
         let results: Vec<_> = scan
             .scan_metadata(engine.as_ref())
             .unwrap()
-            .collect::<result::Result<Vec<_>, _>>()
+            .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
         (reporter, guard, results.len())
     }
@@ -3273,8 +3278,8 @@ mod scan_metadata_completed_tests {
 
     #[test]
     fn scan_metadata_completed_not_emitted_on_early_drop() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
-        let url = Url::from_directory_path(&path).unwrap();
+        let path = std::fs::canonicalize(PathBuf::from("./tests/data/parsed-stats/")).unwrap();
+        let url = url::Url::from_directory_path(&path).unwrap();
         let reporter = Arc::new(CapturingReporter::default());
         let engine = Arc::new(SyncEngine::new());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());

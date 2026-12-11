@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use delta_kernel::committer::{CommitMetadata, CommitResponse, Committer, PublishMetadata};
-use delta_kernel::{Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator};
+use delta_kernel::committer::Committer;
+use delta_kernel::{KernelResult, KernelResultIterator};
 use delta_kernel_default_engine::DefaultEngine;
 use delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
@@ -14,7 +14,7 @@ use delta_kernel_ffi_macros::handle_descriptor;
 use delta_kernel_unity_catalog::UCCommitter;
 use tracing::trace;
 use unity_catalog_delta_client_api::{
-    Error as ApiError, Result as ApiResult, TableIdentifier, UpdateTableClient,
+    Result as ApiResult, TableIdentifier, UpdateTableClient,
     UpdateTableRequest as ClientUpdateTableRequest,
 };
 
@@ -78,7 +78,7 @@ impl UpdateTableClient for FfiUCCommitClient {
         let table_id = request
             .table_uuid()
             .ok_or_else(|| {
-                ApiError::UnsupportedOperation(
+                unity_catalog_delta_client_api::Error::UnsupportedOperation(
                     "FFI UC commit client requires an assert-table-uuid requirement".to_string(),
                 )
             })?
@@ -107,7 +107,7 @@ impl UpdateTableClient for FfiUCCommitClient {
                     let boxed_str = unsafe { e.into_inner() }; // get the string back into
                     // Box<String>
                     let s: String = *boxed_str; // move back onto the stack
-                    Err(ApiError::Generic(s))
+                    Err(unity_catalog_delta_client_api::Error::Generic(s))
                 }
                 OptionalValue::None => Ok(()),
             }
@@ -172,10 +172,10 @@ struct FfiUCCommitter<C: UpdateTableClient> {
 impl<C: UpdateTableClient + 'static> Committer for FfiUCCommitter<C> {
     fn commit(
         &self,
-        engine: &dyn Engine,
-        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
-        commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+        engine: &dyn delta_kernel::Engine,
+        actions: Box<dyn KernelResultIterator<delta_kernel::FilteredEngineData> + '_>,
+        commit_metadata: delta_kernel::committer::CommitMetadata,
+    ) -> KernelResult<delta_kernel::committer::CommitResponse> {
         // We hold this guard until the end of the function so we stay in the tokio context until
         // we're done
         let _guard = engine
@@ -189,7 +189,9 @@ impl<C: UpdateTableClient + 'static> Committer for FfiUCCommitter<C> {
                     .map(|e| e.enter())
             })
             .ok_or_else(|| {
-                KernelError::generic("FFIUCCommitter can only be used with the default engine")
+                delta_kernel::KernelError::generic(
+                    "FFIUCCommitter can only be used with the default engine",
+                )
             })?;
         self.inner.commit(engine, actions, commit_metadata)
     }
@@ -198,7 +200,11 @@ impl<C: UpdateTableClient + 'static> Committer for FfiUCCommitter<C> {
         self.inner.is_catalog_committer()
     }
 
-    fn publish(&self, engine: &dyn Engine, publish_metadata: PublishMetadata) -> KernelResult<()> {
+    fn publish(
+        &self,
+        engine: &dyn delta_kernel::Engine,
+        publish_metadata: delta_kernel::committer::PublishMetadata,
+    ) -> KernelResult<()> {
         self.inner.publish(engine, publish_metadata)
     }
 }
@@ -424,7 +430,7 @@ pub(crate) mod tests {
 
         let error = result.unwrap_err();
         assert!(matches!(error, ApiError::Generic(_)));
-        if let ApiError::Generic(msg) = error {
+        if let unity_catalog_delta_client_api::Error::Generic(msg) = error {
             assert_eq!(msg, "Test commit failure");
         }
 

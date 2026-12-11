@@ -657,14 +657,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
 
     use ::test_utils::get_column;
     use rstest::rstest;
-    use tempfile::{TempDir, tempdir};
-    use url::Url;
 
     use super::*;
     use crate::actions::{
@@ -890,7 +887,9 @@ mod tests {
         Ok(())
     }
 
-    fn existing_table_txn(data_change: bool) -> Result<(SyncEngine, Transaction, TempDir)> {
+    fn existing_table_txn(
+        data_change: bool,
+    ) -> Result<(SyncEngine, Transaction, tempfile::TempDir)> {
         let (url, tempdir) = copy_test_table("table-without-dv-small")?;
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
@@ -902,8 +901,9 @@ mod tests {
 
     fn non_dv_table() -> (SyncEngine, Arc<Snapshot>) {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
         (engine, snapshot)
     }
@@ -999,7 +999,7 @@ mod tests {
     fn create_table_add_actions_preserve_data_change(
         #[values(false, true)] data_change: bool,
     ) -> Result<()> {
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let mut transaction = create_table(
             tempdir.path().to_string_lossy(),

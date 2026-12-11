@@ -29,7 +29,6 @@ use std::collections::{HashMap, HashSet};
 
 use delta_kernel::actions::Protocol;
 use delta_kernel::{Engine, KernelError, KernelResult, Snapshot};
-use serde_json::{Value, from_str, to_value};
 use unity_catalog_delta_client_api::{
     CreateTableRequest, Protocol as WireProtocol, StorageCredential,
 };
@@ -126,7 +125,7 @@ pub fn build_uc_create_table_request(
         )));
     }
 
-    let columns = to_value(snapshot.schema().as_ref())
+    let columns = serde_json::to_value(snapshot.schema().as_ref())
         .map_err(|e| KernelError::generic(format!("Failed to serialize table schema: {e}")))?;
 
     let table_config = snapshot.table_configuration();
@@ -143,12 +142,12 @@ pub fn build_uc_create_table_request(
 
     // UC only recognizes the `delta.clustering` and `delta.rowTracking` domain metadatas.
     let uc_recognized_domains = HashSet::from([CLUSTERING_DOMAIN_NAME, ROW_TRACKING_DOMAIN_NAME]);
-    let mut domain_metadata: HashMap<String, Value> = HashMap::new();
+    let mut domain_metadata: HashMap<String, serde_json::Value> = HashMap::new();
     for (domain, dm) in snapshot
         .reader()
         .get_domain_metadatas_internal(engine, Some(&uc_recognized_domains))?
     {
-        let value = from_str(dm.configuration()).map_err(|e| {
+        let value = serde_json::from_str(dm.configuration()).map_err(|e| {
             KernelError::generic(format!("malformed {domain} domain metadata: {e}"))
         })?;
         domain_metadata.insert(domain, value);
@@ -204,7 +203,6 @@ mod tests {
     use delta_kernel::transaction::data_layout::DataLayout;
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use rstest::rstest;
-    use serde_json::from_value;
     use test_utils::TestCatalogCommitter;
 
     use super::*;
@@ -403,7 +401,7 @@ mod tests {
         );
 
         let cols = req.domain_metadata[CLUSTERING_DOMAIN_NAME]["clusteringColumns"].clone();
-        let parsed: Vec<Vec<String>> = from_value(cols).unwrap();
+        let parsed: Vec<Vec<String>> = serde_json::from_value(cols).unwrap();
         if column_mapping {
             assert_eq!(parsed.len(), 2);
             let flat: Vec<&str> = parsed.iter().flatten().map(String::as_str).collect();

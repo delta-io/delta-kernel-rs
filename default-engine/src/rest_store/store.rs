@@ -1,25 +1,21 @@
 //! [`RestObjectStore`]: a generic REST/HTTP-backed
 //! [`ObjectStore`](delta_kernel::object_store::ObjectStore). See the [module docs](super).
 
-use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{
     self, Attributes, CopyOptions, Error as ObjectStoreError, GetOptions, GetRange, GetResult,
     GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
 };
+use futures::StreamExt as _;
 use futures::stream::BoxStream;
-use futures::{StreamExt as _, future, stream};
-use reqwest::header::{self, HeaderMap, HeaderValue};
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use tokio::time::sleep;
+use reqwest::Client;
+use reqwest::header::HeaderMap;
 use tracing::{info, warn};
 
 use super::auth::AuthHeaderProvider;
@@ -45,8 +41,8 @@ pub struct RestObjectStore {
     verify_on_ambiguous: bool,
 }
 
-impl fmt::Display for RestObjectStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for RestObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "RestObjectStore({})", self.base_url)
     }
 }
@@ -93,8 +89,8 @@ impl RestObjectStore {
     async fn send_idempotent(
         &self,
         target: &str,
-        make: impl Fn(&Client, HeaderMap) -> RequestBuilder,
-    ) -> ObjectStoreResult<Response> {
+        make: impl Fn(&Client, HeaderMap) -> reqwest::RequestBuilder,
+    ) -> ObjectStoreResult<reqwest::Response> {
         let mut retries = 0u32;
         let mut last_failure = None::<RetryFailure>;
         loop {
@@ -247,16 +243,16 @@ impl RestObjectStore {
         &self,
         path: &str,
         range_header: Option<&str>,
-    ) -> ObjectStoreResult<(Bytes, HeaderMap, StatusCode)> {
+    ) -> ObjectStoreResult<(Bytes, HeaderMap, reqwest::StatusCode)> {
         let url = self.config.file_url(&self.base_url, path);
         let range = range_header
-            .map(HeaderValue::from_str)
+            .map(reqwest::header::HeaderValue::from_str)
             .transpose()
             .map_err(generic_error)?;
         let response = self
             .send_idempotent(path, |c, mut h| {
                 if let Some(v) = &range {
-                    h.insert(header::RANGE, v.clone());
+                    h.insert(reqwest::header::RANGE, v.clone());
                 }
                 c.get(&url).headers(h)
             })
@@ -277,7 +273,7 @@ impl RestObjectStore {
             .await?;
         let response = ensure_success_response(response, path)?;
         let headers = response.headers();
-        let size = match headers.get(header::CONTENT_LENGTH) {
+        let size = match headers.get(reqwest::header::CONTENT_LENGTH) {
             None => {
                 return Err(generic_error(format!(
                     "HEAD for `{path}` is missing a Content-Length header"
@@ -404,7 +400,7 @@ fn get_range_to_header(range: &GetRange) -> String {
 /// Errors on a malformed header rather than guessing, matching `object_store`'s own HTTP client:
 /// a server that sends a partial response with a bogus `Content-Range` should surface as an error,
 /// not silently degrade the reported range/size.
-fn parse_content_range(header: &str) -> ObjectStoreResult<(Range<u64>, u64)> {
+fn parse_content_range(header: &str) -> ObjectStoreResult<(std::ops::Range<u64>, u64)> {
     let invalid = || generic_error(format!("malformed Content-Range header: `{header}`"));
     let (range_part, total_part) = header
         .strip_prefix("bytes ")
@@ -464,24 +460,24 @@ fn log_retry_outcome(target: &str, retries: u32, last_failure: &RetryFailure, su
 /// the shift (`50 << 6` already exceeds the ceiling).
 async fn backoff(n: u32) {
     let ms = (50u64 << n.min(6)).min(2_000);
-    sleep(Duration::from_millis(ms)).await;
+    tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
 /// Parse the `Last-Modified` response header (RFC 2822), defaulting to the Unix epoch when it is
 /// absent or unparseable.
-fn parse_last_modified(headers: &HeaderMap) -> DateTime<Utc> {
+fn parse_last_modified(headers: &HeaderMap) -> chrono::DateTime<chrono::Utc> {
     headers
-        .get(header::LAST_MODIFIED)
+        .get(reqwest::header::LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| DateTime::parse_from_rfc2822(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(DateTime::UNIX_EPOCH)
+        .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
 }
 
 /// Extract the `ETag` response header, if present and valid UTF-8.
 fn parse_etag(headers: &HeaderMap) -> Option<String> {
     headers
-        .get(header::ETAG)
+        .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
 }
@@ -502,7 +498,7 @@ impl ObjectStore for RestObjectStore {
             options.check_preconditions(&meta)?;
             let size = meta.size;
             return Ok(object_store::delta_kernel_compat::get_result(
-                GetResultPayload::Stream(Box::pin(stream::empty())),
+                GetResultPayload::Stream(Box::pin(futures::stream::empty())),
                 meta,
                 0..size,
                 Attributes::new(),
@@ -515,14 +511,14 @@ impl ObjectStore for RestObjectStore {
         let (range, total_size) = if let Some(requested) = &options.range {
             // A ranged request that comes back non-partial (a 200 with the full body) must not be
             // silently treated as the requested slice. Mirror object_store's `NotPartial` behavior.
-            if status != StatusCode::PARTIAL_CONTENT {
+            if status != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(generic_error(format!(
                     "ranged GET for `{path_str}` returned a non-partial response (HTTP {status}); \
                      expected 206 Partial Content"
                 )));
             }
             let content_range = headers
-                .get(header::CONTENT_RANGE)
+                .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| {
                     generic_error(format!(
@@ -543,7 +539,7 @@ impl ObjectStore for RestObjectStore {
         } else {
             // Derive byte range + total size from Content-Range (if present) or the body length.
             match headers
-                .get(header::CONTENT_RANGE)
+                .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
             {
                 Some(cr) => parse_content_range(cr)?,
@@ -565,7 +561,7 @@ impl ObjectStore for RestObjectStore {
         // if_modified_since / if_unmodified_since) against the resolved metadata.
         options.check_preconditions(&meta)?;
 
-        let stream = Box::pin(stream::once(future::ready(Ok(content))));
+        let stream = Box::pin(futures::stream::once(futures::future::ready(Ok(content))));
         Ok(object_store::delta_kernel_compat::get_result(
             GetResultPayload::Stream(stream),
             meta,

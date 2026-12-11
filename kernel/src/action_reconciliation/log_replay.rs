@@ -32,7 +32,6 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::{fmt, mem};
 
 use url::Url;
 
@@ -183,8 +182,8 @@ impl ActionReconciliationIterator {
     }
 }
 
-impl fmt::Debug for ActionReconciliationIterator {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for ActionReconciliationIterator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActionReconciliationIterator")
             .field("state", &self.state)
             .finish()
@@ -504,7 +503,7 @@ impl ActionReconciliationVisitor<'_> {
         let result = getter
             .get_int(i, Self::PROTOCOL_MIN_READER_VERSION.name)?
             .is_some()
-            .then(|| !mem::replace(&mut self.seen_protocol, true));
+            .then(|| !std::mem::replace(&mut self.seen_protocol, true));
         Ok(result)
     }
 
@@ -526,7 +525,7 @@ impl ActionReconciliationVisitor<'_> {
         let result = getter
             .get_str(i, Self::METADATA_ID.name)?
             .is_some()
-            .then(|| !mem::replace(&mut self.seen_metadata, true));
+            .then(|| !std::mem::replace(&mut self.seen_metadata, true));
         Ok(result)
     }
 

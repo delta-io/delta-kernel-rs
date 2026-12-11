@@ -1,7 +1,4 @@
 use std::borrow::{Cow, ToOwned};
-use std::fmt;
-
-use stacker::maybe_grow;
 
 #[cfg(feature = "udt-in-dev")]
 use crate::schema::UserDefinedType;
@@ -150,7 +147,7 @@ pub trait SchemaTransform<'a> {
     fn transform(&mut self, data_type: &'a DataType) -> Self::Output<DataType> {
         // Decoding accepts schemas whose traversal can exhaust the caller's stack.
         // Match serde_stacker's defaults: keep 64 KiB in reserve and use 2 MiB stack segments.
-        maybe_grow(64 * 1024, 2 * 1024 * 1024, || match data_type {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || match data_type {
             DataType::Primitive(ptype) => {
                 let child = self.transform_primitive(ptype);
                 map_owned_or_else(data_type, child, DataType::from)
@@ -255,7 +252,7 @@ impl SchemaDepthChecker {
 
     // Triggers the requested recursion only if doing so would not exceed the depth limit.
     // If the next step would exceed the limit, short-circuit the traversal.
-    fn depth_limited<'a, T: ToOwned + fmt::Debug + ?Sized>(
+    fn depth_limited<'a, T: ToOwned + std::fmt::Debug + ?Sized>(
         &mut self,
         recurse: impl FnOnce(&mut Self, &'a T) -> Result<(), ()>,
         arg: &'a T,

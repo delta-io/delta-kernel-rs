@@ -7,7 +7,6 @@ use test_utils::load_and_begin_transaction_with;
 
 mod supported {
     use std::collections::HashMap;
-    use std::error;
 
     use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, STATS_PARSED};
     use delta_kernel::arrow::array::{
@@ -18,10 +17,8 @@ mod supported {
     use delta_kernel::committer::FileSystemCommitter;
     use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
     use delta_kernel::engine::arrow_data::ArrowEngineData;
-    use delta_kernel::transaction::UpdateTableOperation;
     use delta_kernel::transaction::create_table::create_table as create_table_transaction;
     use rstest::rstest;
-    use serde_json::{Value, from_str};
     use test_utils::{
         get_column, read_actions_from_commit, test_read, test_table_setup, test_table_setup_mt,
         write_batch_to_table,
@@ -47,7 +44,7 @@ mod supported {
     async fn test_append_interval_roundtrip(
         #[case] interval: DataType,
         #[case] column: ArrayRef,
-    ) -> Result<(), Box<dyn error::Error>> {
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let schema = schema_ref! {
             not_null "id": LONG,
             nullable "nested": {
@@ -67,7 +64,7 @@ mod supported {
         let mut txn = load_and_begin_transaction_with(
             table_url.clone(),
             engine.as_ref(),
-            UpdateTableOperation::Write,
+            delta_kernel::transaction::UpdateTableOperation::Write,
             "default engine",
             true,
             |builder| builder,
@@ -107,7 +104,7 @@ mod supported {
             .get("stats")
             .and_then(|s| s.as_str())
             .expect("add action must carry stats");
-        let stats: Value = from_str(stats)?;
+        let stats: serde_json::Value = serde_json::from_str(stats)?;
         assert_eq!(
             stats.pointer("/nullCount/id"),
             Some(&serde_json::json!(0)),
@@ -200,7 +197,7 @@ mod supported {
         #[values(DataType::INTERVAL_YEAR_MONTH, DataType::INTERVAL_DAY_TIME)] interval: DataType,
         #[case] property_name: &str,
         #[case] property_value: &str,
-    ) -> Result<(), Box<dyn error::Error>> {
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let schema = schema_ref! {
             not_null "value": LONG,
             nullable "iv": (interval.clone()),
@@ -229,7 +226,7 @@ mod supported {
         let _ = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
 
         let add_actions = read_actions_from_commit(snapshot.table_root(), 1, "add")?;
-        let stats: Value = from_str(
+        let stats: serde_json::Value = serde_json::from_str(
             add_actions[0]
                 .get("stats")
                 .and_then(|value| value.as_str())

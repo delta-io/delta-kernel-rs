@@ -6,7 +6,6 @@
 //! [collation RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/collated-string-type.md
 
 use std::collections::HashMap;
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{ArrayRef, RecordBatch, StructArray};
@@ -18,7 +17,7 @@ use delta_kernel::schema::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Snapshot, SnapshotRef};
-use serde_json::{Value, from_str, json};
+use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
 use test_utils::{IntoArray, generate_batch, write_batch_to_table};
@@ -233,7 +232,7 @@ async fn create_fixture(
     engine: &DefaultEngine<impl TaskExecutor>,
     fixture: &CollationTable,
     properties: &[(&str, &str)],
-) -> Result<SnapshotRef, Box<dyn error::Error>> {
+) -> Result<SnapshotRef, Box<dyn std::error::Error>> {
     let mut snapshot = create_table(table_path, fixture.schema.clone(), "collation-test", false)
         .with_table_properties(properties.iter().copied())
         .build(engine, committer())?
@@ -246,7 +245,7 @@ async fn create_fixture(
             let mut adds = 0;
             rewrite_commit(table_path, snapshot.version(), |action| {
                 if let Some(add) = action.get_mut("add") {
-                    let mut stats: Value = from_str(add["stats"].as_str().unwrap())?;
+                    let mut stats: Value = serde_json::from_str(add["stats"].as_str().unwrap())?;
                     assert!(stats.get("statsWithCollation").is_none());
                     stats["statsWithCollation"] = json!({ collation_stats.identifier: bounds });
                     add["stats"] = Value::String(stats.to_string());
@@ -261,7 +260,7 @@ async fn create_fixture(
     Ok(snapshot)
 }
 
-fn rewrite_as_preview_table(table_path: &str) -> Result<(), Box<dyn error::Error>> {
+fn rewrite_as_preview_table(table_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     rewrite_commit(table_path, 0, |action| {
         if let Some(protocol) = action.get_mut("protocol") {
             let feature = protocol["writerFeatures"]

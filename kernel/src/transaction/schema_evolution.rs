@@ -304,7 +304,6 @@ pub(crate) fn evolve_table_config(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::ptr;
 
     use rstest::rstest;
 
@@ -575,7 +574,7 @@ mod tests {
             StructType::try_new([StructField::nullable("container", parent_type)]).unwrap();
         let expected_source = schema.clone();
         let shared = schema.share_selected_fields(|_| true);
-        assert!(ptr::eq(
+        assert!(std::ptr::eq(
             schema.field("container").unwrap(),
             shared.field("container").unwrap()
         ));
@@ -669,7 +668,7 @@ mod tests {
             schema
                 .fields()
                 .zip(shared.fields())
-                .all(|(source, retained)| ptr::eq(source, retained))
+                .all(|(source, retained)| std::ptr::eq(source, retained))
         );
         let ops = vec![SchemaOperation::SetNullable {
             column: column.clone(),

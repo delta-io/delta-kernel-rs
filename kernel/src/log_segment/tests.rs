@@ -1,11 +1,9 @@
 use std::error::Error as _;
+use std::iter;
 use std::sync::{Arc, LazyLock};
-use std::{collections, error, iter, ops};
 
-use bytes::Bytes;
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::to_string;
 use test_utils::{
     compacted_log_path_for_versions, delta_path_for_version, staged_commit_path_for_version,
 };
@@ -20,7 +18,7 @@ use crate::actions::{
     METADATA_NAME, MIN_VALUES, NUM_RECORDS, REMOVE_NAME, Remove, SIDECAR_FILE_SCHEMA_TAG,
     SIDECAR_NAME, Sidecar, get_all_actions_schema, get_commit_schema,
 };
-use crate::arrow::array::{StringArray, StructArray};
+use crate::arrow::array::{Array, AsArray, MapArray, StringArray, StructArray};
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::engine::arrow_expression::evaluate_expression::extract_column_ref;
 use crate::engine::sync::SyncEngine;
@@ -136,7 +134,7 @@ async fn build_log_with_paths_and_checkpoint_impl(
 ) -> (Arc<SyncEngine>, Url) {
     let store = Arc::new(InMemory::new());
 
-    let data = Bytes::from("kernel-data");
+    let data = bytes::Bytes::from("kernel-data");
 
     // add log files to store
     for path in paths {
@@ -146,7 +144,8 @@ async fn build_log_with_paths_and_checkpoint_impl(
             .expect("put log file in store");
     }
     if let Some(checkpoint_metadata) = checkpoint_metadata {
-        let checkpoint_str = to_string(checkpoint_metadata).expect("Serialize checkpoint");
+        let checkpoint_str =
+            serde_json::to_string(checkpoint_metadata).expect("Serialize checkpoint");
         store
             .put(
                 &Path::from("_delta_log/_last_checkpoint"),
@@ -332,7 +331,7 @@ async fn write_json_to_store(
 ) -> KernelResult<()> {
     let json_lines: Vec<String> = actions
         .into_iter()
-        .map(|action| to_string(&action).expect("action to string"))
+        .map(|action| serde_json::to_string(&action).expect("action to string"))
         .collect();
     let content = json_lines.join("\n");
     let checkpoint_path = format!("_delta_log/{filename}");
@@ -877,7 +876,7 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
         (Error::Delta(error), Some(condition)) => {
             assert_eq!(error.name(), condition);
             assert!(
-                matches!(error::Error::source(&error).and_then(|e| e.downcast_ref::<KernelError>()), Some(KernelError::MissingVersion(v)) if *v == missing)
+                matches!(std::error::Error::source(&error).and_then(|e| e.downcast_ref::<KernelError>()), Some(KernelError::MissingVersion(v)) if *v == missing)
             );
         }
         (Error::Kernel(error), None) => {
@@ -895,7 +894,7 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
 #[case::across_hint(6..=8)]
 #[tokio::test]
 async fn missing_checkpoint_recovery_pins_latest_to_catalog_tail(
-    #[case] tail_versions: ops::RangeInclusive<Version>,
+    #[case] tail_versions: std::ops::RangeInclusive<Version>,
 ) {
     let (storage, root) = build_log_with_paths_and_checkpoint(
         &[
@@ -2764,7 +2763,7 @@ async fn commit_cover_in_range_reads_required_commits_as_their_own_files(
 async fn test_commit_cover_zero_byte_compaction_uses_commits() {
     let store = Arc::new(InMemory::new());
 
-    let commit_data = Bytes::from("kernel-data");
+    let commit_data = bytes::Bytes::from("kernel-data");
     for v in 0..=4u64 {
         let path = delta_path_for_version(v, "json");
         store
@@ -2775,7 +2774,7 @@ async fn test_commit_cover_zero_byte_compaction_uses_commits() {
     // Write a 0-byte compaction file covering v0-v4
     let compaction_path = compacted_log_path_for_versions(0, 4, "json");
     store
-        .put(&compaction_path, Bytes::new().into())
+        .put(&compaction_path, bytes::Bytes::new().into())
         .await
         .expect("put empty compaction");
 
@@ -3742,8 +3741,9 @@ fn sidecar_hint_schema() -> StructType {
 fn checkpoint_metadata_action(tag: Option<(&str, &str)>) -> HintAction {
     HintAction::CheckpointMetadata(CheckpointMetadata {
         version: 1,
-        tags: tag
-            .map(|(key, value)| collections::HashMap::from([(key.to_string(), value.to_string())])),
+        tags: tag.map(|(key, value)| {
+            std::collections::HashMap::from([(key.to_string(), value.to_string())])
+        }),
     })
 }
 
@@ -3754,12 +3754,12 @@ fn checkpoint_metadata_action(tag: Option<(&str, &str)>) -> HintAction {
 #[rstest]
 #[case::valid_tag_applicable(
     true,
-    Some(vec![checkpoint_metadata_action(Some((SIDECAR_FILE_SCHEMA_TAG, &to_string(&sidecar_hint_schema()).unwrap())))]),
+    Some(vec![checkpoint_metadata_action(Some((SIDECAR_FILE_SCHEMA_TAG, &serde_json::to_string(&sidecar_hint_schema()).unwrap())))]),
     true
 )]
 #[case::valid_tag_mismatched_checkpoint(
     false,
-    Some(vec![checkpoint_metadata_action(Some((SIDECAR_FILE_SCHEMA_TAG, &to_string(&sidecar_hint_schema()).unwrap())))]),
+    Some(vec![checkpoint_metadata_action(Some((SIDECAR_FILE_SCHEMA_TAG, &serde_json::to_string(&sidecar_hint_schema()).unwrap())))]),
     false
 )]
 #[case::no_checkpoint_metadata(true, Some(vec![]), false)]
@@ -5229,7 +5229,6 @@ fn assert_log_segment_extended(orig: LogSegment, new: LogSegment) {
 
     // Check: What should be the same
     fn normalize(log_segment: LogSegment) -> LogSegment {
-        use crate::log_segment_files::LogSegmentFiles;
         LogSegment {
             end_version: 0,
             listed: LogSegmentFiles {
@@ -6225,8 +6224,6 @@ async fn read_actions_with_null_map_values(
     #[case] map_field: &str,
     #[case] json_action: &str,
 ) {
-    use crate::arrow::array::{Array, AsArray, MapArray, StructArray};
-
     let store = Arc::new(InMemory::new());
     let log_root = Url::parse("memory:///_delta_log/").unwrap();
 
@@ -6637,7 +6634,7 @@ async fn snapshot_checkpoint_gap_preserves_replay_context(
         ]
     );
     assert!(matches!(
-        error::Error::source(&error).and_then(|source| source.downcast_ref::<KernelError>()),
+        std::error::Error::source(&error).and_then(|source| source.downcast_ref::<KernelError>()),
         Some(KernelError::MissingVersion(5)),
     ));
     assert!(matches!(
@@ -6735,7 +6732,7 @@ async fn snapshot_commit_gap_reports_full_replay_sequence(
         versions.last().unwrap().to_string()
     );
     assert!(matches!(
-        error::Error::source(&error).and_then(|source| source.downcast_ref::<KernelError>()),
+        std::error::Error::source(&error).and_then(|source| source.downcast_ref::<KernelError>()),
         Some(KernelError::MissingVersion(version)) if *version == missing,
     ));
 }

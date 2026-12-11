@@ -1,7 +1,6 @@
 //! Integration tests for V1 checkpoints written through both public APIs.
 
 use std::collections::HashMap;
-use std::{error, fs};
 
 use delta_kernel::arrow::array::RecordBatchReader;
 use delta_kernel::checkpoint::CheckpointSpec;
@@ -24,7 +23,7 @@ use crate::common::write_utils::{
 async fn test_snapshot_checkpoint_on_v1_table(
     #[case] spec: Option<CheckpointSpec>,
     #[case] declarative: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a V1 table with data committed through the public transaction API.
     let schema = get_simple_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
@@ -58,7 +57,7 @@ async fn test_snapshot_checkpoint_on_v1_table(
 
     // THEN: the actual stored checkpoint has the V1 physical format.
     let ckpt_path = load_existing_single_file_checkpoint_path(&table_path, version);
-    let file = fs::File::open(&ckpt_path)?;
+    let file = std::fs::File::open(&ckpt_path)?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
     let schema = reader.schema();
     assert!(

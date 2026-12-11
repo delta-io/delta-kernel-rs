@@ -1,4 +1,3 @@
-use std::fmt;
 use std::time::Duration;
 
 use url::Url;
@@ -37,8 +36,8 @@ pub struct ClientConfig {
 }
 
 // Manual Debug to avoid leaking the bearer token.
-impl fmt::Debug for ClientConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientConfig")
             .field("workspace_url", &self.workspace_url)
             .field("token", &"***")

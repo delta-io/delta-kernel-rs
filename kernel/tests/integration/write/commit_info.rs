@@ -1,7 +1,6 @@
 //! Integration tests that exercise CommitInfo generation for kernel-authored commits.
 
 use std::sync::Arc;
-use std::{error, iter};
 
 use delta_kernel::Snapshot;
 use delta_kernel::arrow::array::{ArrayRef, MapBuilder, RecordBatch, StringArray, StringBuilder};
@@ -14,9 +13,8 @@ use delta_kernel::schema::schema_ref;
 use delta_kernel::transaction::UpdateTableOperation;
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::{Deserializer, Value, from_slice, json};
+use serde_json::{Deserializer, json};
 use test_utils::{load_and_begin_transaction_with, set_json_value, setup_test_tables};
-use tracing_subscriber::fmt::try_init;
 
 use crate::common::write_utils::{
     ZERO_UUID, get_simple_int_schema, validate_timestamp, validate_txn_id,
@@ -33,9 +31,9 @@ async fn test_commit_info_defaults_to_empty_parameters_and_omitted_metrics(
     #[case] operation: UpdateTableOperation,
     #[case] expected_operation: &str,
     #[values("default engine", "")] engine_info: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // setup tracing
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
 
     // create a simple table: one int column named 'number'
     let schema = get_simple_int_schema();
@@ -58,7 +56,7 @@ async fn test_commit_info_defaults_to_empty_parameters_and_omitted_metrics(
             )))
             .await?;
 
-        let mut parsed_commit: Value = from_slice(&commit1.bytes().await?)?;
+        let mut parsed_commit: serde_json::Value = serde_json::from_slice(&commit1.bytes().await?)?;
 
         validate_txn_id(&parsed_commit["commitInfo"]);
 
@@ -93,7 +91,7 @@ async fn test_commit_info_defaults_to_empty_parameters_and_omitted_metrics(
 
 #[tokio::test]
 async fn transaction_builder_writes_operation_parameters_and_metrics()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let schema = get_simple_int_schema();
 
     for (table_url, engine, store, table_name) in
@@ -113,7 +111,7 @@ async fn transaction_builder_writes_operation_parameters_and_metrics()
                 "/{table_name}/_delta_log/00000000000000000001.json"
             )))
             .await?;
-        let parsed_commit: Value = from_slice(&commit.bytes().await?)?;
+        let parsed_commit: serde_json::Value = serde_json::from_slice(&commit.bytes().await?)?;
 
         assert_eq!(
             parsed_commit["commitInfo"]["operationParameters"],
@@ -128,9 +126,9 @@ async fn transaction_builder_writes_operation_parameters_and_metrics()
 }
 
 #[tokio::test]
-async fn test_commit_info_action() -> Result<(), Box<dyn error::Error>> {
+async fn test_commit_info_action() -> Result<(), Box<dyn std::error::Error>> {
     // setup tracing
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
     // create a simple table: one int column named 'number'
     let schema = get_simple_int_schema();
 
@@ -151,7 +149,7 @@ async fn test_commit_info_action() -> Result<(), Box<dyn error::Error>> {
             .await?;
 
         let mut parsed_commits: Vec<_> = Deserializer::from_slice(&commit.bytes().await?)
-            .into_iter::<Value>()
+            .into_iter::<serde_json::Value>()
             .try_collect()?;
 
         validate_txn_id(&parsed_commits[0]["commitInfo"]);
@@ -178,8 +176,8 @@ async fn test_commit_info_action() -> Result<(), Box<dyn error::Error>> {
 }
 
 #[tokio::test]
-async fn test_commit_info_with_operation_maps() -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+async fn test_commit_info_with_operation_maps() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
     let schema = get_simple_int_schema();
 
     for (table_url, engine, store, table_name) in
@@ -214,7 +212,7 @@ async fn test_commit_info_with_operation_maps() -> Result<(), Box<dyn error::Err
                 "/{table_name}/_delta_log/00000000000000000001.json"
             )))
             .await?;
-        let parsed: Value = from_slice(&commit.bytes().await?)?;
+        let parsed: serde_json::Value = serde_json::from_slice(&commit.bytes().await?)?;
         let commit_info = &parsed["commitInfo"];
 
         assert_eq!(
@@ -242,8 +240,8 @@ enum EmptyOperationMap {
 async fn test_commit_info_with_empty_operation_map(
     #[case] operation_map: EmptyOperationMap,
     #[case] field_name: &str,
-) -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
     let schema = get_simple_int_schema();
 
     for (table_url, engine, store, table_name) in
@@ -257,10 +255,10 @@ async fn test_commit_info_with_empty_operation_map(
             true,
             |builder| match operation_map {
                 EmptyOperationMap::Parameters => {
-                    builder.with_operation_parameters(iter::empty::<(&str, Option<&str>)>())
+                    builder.with_operation_parameters(std::iter::empty::<(&str, Option<&str>)>())
                 }
                 EmptyOperationMap::Metrics => {
-                    builder.with_operation_metrics(iter::empty::<(&str, Option<&str>)>())
+                    builder.with_operation_metrics(std::iter::empty::<(&str, Option<&str>)>())
                 }
             },
         )?;
@@ -272,7 +270,7 @@ async fn test_commit_info_with_empty_operation_map(
                 "/{table_name}/_delta_log/00000000000000000001.json"
             )))
             .await?;
-        let parsed: Value = from_slice(&commit.bytes().await?)?;
+        let parsed: serde_json::Value = serde_json::from_slice(&commit.bytes().await?)?;
 
         assert_eq!(parsed["commitInfo"][field_name], json!({}));
     }
@@ -295,8 +293,8 @@ enum OperationMapSetters {
 #[tokio::test]
 async fn test_commit_info_merges_custom_fields_and_ignores_reserved_fields(
     #[case] setters: OperationMapSetters,
-) -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
     let schema = get_simple_int_schema();
 
     for (table_url, engine, store, table_name) in
@@ -387,7 +385,7 @@ async fn test_commit_info_merges_custom_fields_and_ignores_reserved_fields(
             .await?;
 
         let mut parsed_commits: Vec<_> = Deserializer::from_slice(&commit.bytes().await?)
-            .into_iter::<Value>()
+            .into_iter::<serde_json::Value>()
             .try_collect()?;
 
         validate_txn_id(&parsed_commits[0]["commitInfo"]);

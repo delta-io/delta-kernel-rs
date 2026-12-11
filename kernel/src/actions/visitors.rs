@@ -3,8 +3,6 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use std::ops;
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
@@ -877,16 +875,16 @@ impl RowVisitor for CheckpointVisitor {
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[derive(Default)]
 struct CheckpointElementRanges {
-    checkpoint_metadata: ops::Range<usize>,
-    content_root: ops::Range<usize>,
-    protocol: ops::Range<usize>,
-    metadata: ops::Range<usize>,
-    domain_metadata: ops::Range<usize>,
-    txn: ops::Range<usize>,
+    checkpoint_metadata: std::ops::Range<usize>,
+    content_root: std::ops::Range<usize>,
+    protocol: std::ops::Range<usize>,
+    metadata: std::ops::Range<usize>,
+    domain_metadata: std::ops::Range<usize>,
+    txn: std::ops::Range<usize>,
     /// Index of the sidecar element's leading `type` leaf.
     sidecar_type: usize,
     /// The [`Sidecar`] leaves following `type` (`path`, `sizeInBytes`, ...).
-    sidecar: ops::Range<usize>,
+    sidecar: std::ops::Range<usize>,
 }
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -1069,11 +1067,6 @@ fn visit_content_root_at<'a>(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use std::iter;
-
-    use serde_json::{Map, Value, to_value};
-
     use super::*;
     use crate::Engine;
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -1098,6 +1091,11 @@ mod tests {
     use crate::expressions::{Expression, column_expr_ref};
     use crate::schema::schema_ref;
     use crate::table_features::TableFeature;
+    use crate::table_properties::{
+        COLUMN_MAPPING_MODE, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS,
+    };
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils::checkpoint_action_batch;
     use crate::unit_test_utils::{action_batch, parse_json_batch, string_array_to_engine_data};
 
     #[rstest::rstest]
@@ -1164,10 +1162,15 @@ mod tests {
     fn test_parse_metadata_format_options(
         #[case] format_options: Option<HashMap<String, String>>,
     ) -> KernelResult<()> {
-        let mut format =
-            Map::from_iter([("provider".to_string(), Value::String("parquet".to_string()))]);
+        let mut format = serde_json::Map::from_iter([(
+            "provider".to_string(),
+            serde_json::Value::String("parquet".to_string()),
+        )]);
         if let Some(options) = &format_options {
-            format.insert("options".to_string(), to_value(options).unwrap());
+            format.insert(
+                "options".to_string(),
+                serde_json::to_value(options).unwrap(),
+            );
         }
         let metadata_json = serde_json::json!({
             "metaData": {
@@ -1293,9 +1296,9 @@ mod tests {
         let engine = SyncEngine::new();
         let scalar = action.clone().try_into_scalar()?;
         let data = create_row(&engine, LOG_CHECKPOINT_SCHEMA.clone(), scalar)?;
-        let bytes = to_json_bytes(iter::once(Ok(FilteredEngineData::with_all_rows_selected(
-            data,
-        ))))?;
+        let bytes = to_json_bytes(std::iter::once(Ok(
+            FilteredEngineData::with_all_rows_selected(data),
+        )))?;
         let commit_json = String::from_utf8(bytes).unwrap();
 
         let data = parse_json_batch(StringArray::from(vec![commit_json]));
@@ -1308,8 +1311,6 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn test_parse_checkpoint_action() -> KernelResult<()> {
-        use crate::unit_test_utils::checkpoint_action_batch;
-
         let data = checkpoint_action_batch();
         let checkpoint = CheckpointAction::try_new_from_data(data.as_ref())?
             .expect("checkpoint action should be present");
@@ -1355,8 +1356,6 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn test_parse_checkpoint_action_first_row_wins() -> KernelResult<()> {
-        use crate::unit_test_utils::parse_json_batch;
-
         let element = |version: i64| {
             format!(
                 r#"{{"checkpoint":[{{"checkpointMetadata":{{"version":{version}}}}},{{"contentRoot":{{"path":"p","sizeInBytes":1,"version":{version}}}}},{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}},{{"metaData":{{"id":"id{version}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{{\"type\":\"struct\",\"fields\":[]}}","partitionColumns":[],"configuration":{{}}}}}}]}}"#
@@ -1383,7 +1382,6 @@ mod tests {
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
     fn checkpoint_commit(elements: &[&str]) -> Box<dyn EngineData> {
-        use crate::unit_test_utils::parse_json_batch;
         let commit = format!(r#"{{"checkpoint":[{}]}}"#, elements.join(","));
         parse_json_batch(StringArray::from(vec![commit]))
     }
@@ -1498,10 +1496,6 @@ mod tests {
     fn test_parse_metadata() -> KernelResult<()> {
         let data = action_batch();
         let parsed = Metadata::try_new_from_data(data.as_ref())?.unwrap();
-
-        use crate::table_properties::{
-            COLUMN_MAPPING_MODE, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS,
-        };
 
         let configuration = HashMap::from_iter([
             (ENABLE_DELETION_VECTORS.to_string(), "true".to_string()),

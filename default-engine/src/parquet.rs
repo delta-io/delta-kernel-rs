@@ -1,7 +1,6 @@
 //! Default Parquet handler implementation
 
 use std::collections::HashMap;
-use std::iter;
 use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
@@ -40,8 +39,6 @@ use delta_kernel::{
 };
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
-use reqwest::Client;
-use url::Url;
 use uuid::Uuid;
 
 use crate::UrlExt;
@@ -74,7 +71,7 @@ impl DataFileMetadata {
     }
 
     /// Returns the absolute URL of the written file.
-    pub fn location(&self) -> &Url {
+    pub fn location(&self) -> &url::Url {
         &self.file_meta.location
     }
 
@@ -197,7 +194,7 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
     // order to obtain metadata about the object just written.
     async fn write_parquet(
         &self,
-        path: &Url,
+        path: &url::Url,
         data: Box<dyn EngineData>,
         stats_columns: &[ColumnName],
         physical_schema: &StructType,
@@ -213,7 +210,7 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
         let buffer = to_parquet_bytes(
             record_batch.schema(),
             options,
-            iter::once(Ok(record_batch.clone())),
+            std::iter::once(Ok(record_batch.clone())),
         )?;
 
         let size: u64 = buffer
@@ -372,7 +369,7 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
     /// The exact number of bytes written to the parquet file.
     fn write_parquet_file(
         &self,
-        location: Url,
+        location: url::Url,
         mut data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
     ) -> KernelResult<FileSize> {
         let store = self.store.clone();
@@ -425,7 +422,7 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
 
         let footer_future = async move {
             let metadata = if location.is_presigned() {
-                let client = Client::new();
+                let client = reqwest::Client::new();
                 let response = client.get(location.as_str()).send().await.map_err(|e| {
                     KernelError::generic(format!("Failed to fetch presigned URL: {e}"))
                 })?;
@@ -528,7 +525,7 @@ struct PresignedUrlOpener {
     predicate: Option<PredicateRef>,
     limit: Option<usize>,
     table_schema: SchemaRef,
-    client: Client,
+    client: reqwest::Client,
 }
 
 impl PresignedUrlOpener {
@@ -542,7 +539,7 @@ impl PresignedUrlOpener {
             table_schema: schema,
             predicate,
             limit: None,
-            client: Client::new(),
+            client: reqwest::Client::new(),
         }
     }
 }
@@ -579,7 +576,7 @@ impl FileOpener for PresignedUrlOpener {
                 .build()?;
 
             let mut row_indexes = row_indexes.map(|rb| rb.build()).transpose()?;
-            let stream = stream::iter(reader);
+            let stream = futures::stream::iter(reader);
             let stream = stream.map(move |rbr| {
                 fixup_parquet_read(
                     rbr?,
@@ -599,8 +596,8 @@ impl FileOpener for PresignedUrlOpener {
 mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::slice;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::{fmt, fs, slice};
 
     use bytes::Bytes;
     use delta_kernel::EngineData;
@@ -632,7 +629,6 @@ mod tests {
         try_into_record_batch as into_record_batch,
     };
     use itertools::Itertools;
-    use tempfile::tempdir;
     use test_utils::engine_contract::{
         test_parquet_handler_footer_errors_on_missing_file,
         test_parquet_handler_footer_preserves_field_ids,
@@ -675,14 +671,14 @@ mod tests {
         }
     }
 
-    impl<T: ObjectStore> fmt::Display for GetOptsCountingStore<T> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    impl<T: ObjectStore> std::fmt::Display for GetOptsCountingStore<T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "GetOptsCountingStore({})", self.get_opts_count())
         }
     }
 
     #[async_trait::async_trait]
-    impl<T: ObjectStore> ObjectStore for GetOptsCountingStore<T> {
+    impl<T: ObjectStore> delta_kernel::object_store::ObjectStore for GetOptsCountingStore<T> {
         // ===== The method we instrument: count footer-fetch GETs =====
         async fn get_opts(
             &self,
@@ -776,17 +772,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_open_parquet_file_with_size() {
-        let path = fs::canonicalize(PathBuf::from(
+        let path = std::fs::canonicalize(PathBuf::from(
             "../kernel/tests/data/table-with-dv-small/part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet"
         )).unwrap();
-        let file_size = fs::metadata(&path).unwrap().len();
+        let file_size = std::fs::metadata(&path).unwrap().len();
         let url = Url::from_file_path(path).unwrap();
         let file_meta = FileMeta {
             location: url,
             last_modified: 0,
             size: file_size,
         };
-        let data: KernelResult<_> = read_all_rows_helper(file_meta).await;
+        let data: delta_kernel::KernelResult<_> = read_all_rows_helper(file_meta).await;
         let data = data.unwrap();
 
         assert_eq!(data.len(), 1);
@@ -795,7 +791,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_open_parquet_file_without_size() {
-        let path = fs::canonicalize(PathBuf::from(
+        let path = std::fs::canonicalize(PathBuf::from(
             "../kernel/tests/data/table-with-dv-small/part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet"
         )).unwrap();
         let url = Url::from_file_path(path).unwrap();
@@ -812,10 +808,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_open_parquet_file_fetches_footer_once() {
-        let path = fs::canonicalize(PathBuf::from(
+        let path = std::fs::canonicalize(PathBuf::from(
             "../kernel/tests/data/table-with-dv-small/part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet"
         )).unwrap();
-        let file_size = fs::metadata(&path).unwrap().len();
+        let file_size = std::fs::metadata(&path).unwrap().len();
         let url = Url::from_file_path(&path).unwrap();
         let location = Path::from_url_path(url.path()).unwrap();
 
@@ -866,10 +862,10 @@ mod tests {
     async fn test_read_parquet_files() {
         let store = Arc::new(LocalFileSystem::new());
 
-        let path = fs::canonicalize(PathBuf::from(
+        let path = std::fs::canonicalize(PathBuf::from(
             "../kernel/tests/data/table-with-dv-small/part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet"
         )).unwrap();
-        let url = Url::from_file_path(path).unwrap();
+        let url = url::Url::from_file_path(path).unwrap();
         let location = Path::from_url_path(url.path()).unwrap();
         let meta = store.head(&location).await.unwrap();
 
@@ -993,7 +989,7 @@ mod tests {
         #[case] lower_bound_us: Option<i64>,
         #[case] expected_us: &[i64],
     ) {
-        let temp_dir = tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("timestamps.parquet");
 
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
@@ -1005,7 +1001,7 @@ mod tests {
             Field::new("ts_ntz", ArrowDataType::Timestamp(unit, None), true),
         ]));
         let mut writer = ArrowWriter::try_new(
-            fs::File::create(&file_path).unwrap(),
+            std::fs::File::create(&file_path).unwrap(),
             arrow_schema.clone(),
             None,
         )
@@ -1026,7 +1022,7 @@ mod tests {
         }
         writer.close().unwrap();
 
-        let file_size = fs::metadata(&file_path).unwrap().len();
+        let file_size = std::fs::metadata(&file_path).unwrap().len();
         let file_meta = FileMeta {
             location: Url::from_file_path(&file_path).unwrap(),
             last_modified: 0,
@@ -1130,7 +1126,7 @@ mod tests {
 
         // Build expected schema dynamically based on stats
         let stats_field = Field::new("stats", stats.data_type().clone(), true);
-        let schema = Arc::new(ArrowSchema::new(vec![
+        let schema = Arc::new(delta_kernel::arrow::datatypes::Schema::new(vec![
             Field::new("path", ArrowDataType::Utf8, false),
             Field::new(
                 "partitionValues",
@@ -1308,7 +1304,7 @@ mod tests {
 
         // Create iterator with single batch
         let data_iter: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
-            Box::new(iter::once(Ok(engine_data)));
+            Box::new(std::iter::once(Ok(engine_data)));
 
         // Test writing through the trait method
         let file_url = Url::parse("memory:///test/data.parquet").unwrap();
@@ -1369,7 +1365,7 @@ mod tests {
         ));
         let file_url = Url::parse("memory:///test/batch_size.parquet").unwrap();
         writer
-            .write_parquet_file(file_url.clone(), Box::new(iter::once(Ok(engine_data))))
+            .write_parquet_file(file_url.clone(), Box::new(std::iter::once(Ok(engine_data))))
             .unwrap();
 
         let path = Path::from_url_path(file_url.path()).unwrap();
@@ -1515,7 +1511,7 @@ mod tests {
 
         // Create iterator with single batch
         let data_iter: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
-            Box::new(iter::once(Ok(engine_data)));
+            Box::new(std::iter::once(Ok(engine_data)));
 
         // Write the data
         let file_url = Url::parse("memory:///roundtrip/test.parquet").unwrap();
@@ -1701,7 +1697,7 @@ mod tests {
         ));
         let arrow_schema = Arc::new(ArrowSchema::new(vec![field]));
 
-        let temp_dir = tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("field_id_test.parquet");
         let batch = RecordBatch::try_new(
             arrow_schema.clone(),
@@ -1709,7 +1705,7 @@ mod tests {
         )
         .unwrap();
 
-        let file = fs::File::create(&file_path).unwrap();
+        let file = std::fs::File::create(&file_path).unwrap();
         let mut writer = ArrowWriter::try_new(file, arrow_schema, None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
@@ -1717,7 +1713,7 @@ mod tests {
         // Read footer and verify field ID accessibility
         let store = Arc::new(LocalFileSystem::new());
         let handler = DefaultParquetHandler::new(store, Arc::new(TokioBackgroundExecutor::new()));
-        let file_size = fs::metadata(&file_path).unwrap().len();
+        let file_size = std::fs::metadata(&file_path).unwrap().len();
         let file_meta = FileMeta {
             location: Url::from_file_path(&file_path).unwrap(),
             last_modified: 0,
@@ -1745,8 +1741,8 @@ mod tests {
             .expect("Field ID should be accessible via ColumnMetadataKey::ParquetFieldId per lib.rs:836-837");
 
         match field_id {
-            MetadataValue::String(id) => assert_eq!(id, "42"),
-            MetadataValue::Number(id) => assert_eq!(*id, 42),
+            delta_kernel::schema::MetadataValue::String(id) => assert_eq!(id, "42"),
+            delta_kernel::schema::MetadataValue::Number(id) => assert_eq!(*id, 42),
             other => panic!("Expected String or Number, got {other:?}"),
         }
     }
@@ -1773,7 +1769,7 @@ mod tests {
         ];
         let arrow_schema = Arc::new(ArrowSchema::new(fields));
 
-        let temp_dir = tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("field_id_matching.parquet");
         let batch = RecordBatch::try_new(
             arrow_schema.clone(),
@@ -1784,19 +1780,19 @@ mod tests {
         )
         .unwrap();
 
-        let file = fs::File::create(&file_path).unwrap();
+        let file = std::fs::File::create(&file_path).unwrap();
         let mut writer = ArrowWriter::try_new(file, arrow_schema, None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
         // Create kernel schema with DIFFERENT names but SAME field IDs
         let kernel_schema = schema_ref! {
-            (StructField::not_null("user_id", DataType::LONG)
+            (StructField::not_null("user_id", delta_kernel::schema::DataType::LONG)
                     .with_metadata([(
                         ColumnMetadataKey::ParquetFieldId.as_ref(),
                         MetadataValue::Number(1),
                     )])),
-            (StructField::not_null("user_name", DataType::STRING)
+            (StructField::not_null("user_name", delta_kernel::schema::DataType::STRING)
                     .with_metadata([(
                         ColumnMetadataKey::ParquetFieldId.as_ref(),
                         MetadataValue::Number(2),
@@ -1809,7 +1805,7 @@ mod tests {
         let file_meta = FileMeta {
             location: Url::from_file_path(&file_path).unwrap(),
             last_modified: 0,
-            size: fs::metadata(&file_path).unwrap().len(),
+            size: std::fs::metadata(&file_path).unwrap().len(),
         };
 
         // Should successfully match by field ID despite different names
@@ -1890,7 +1886,7 @@ mod tests {
     #[tokio::test]
     async fn write_parquet_file_creates_parent_directories() {
         // GIVEN a file path whose parent directories do not exist
-        let temp_dir = tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
         let nested_path = temp_dir.path().join("a/b/c/output.parquet");
         assert!(!nested_path.parent().unwrap().exists());
 
@@ -1908,7 +1904,7 @@ mod tests {
             .unwrap(),
         ));
         let data_iter: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
-            Box::new(iter::once(Ok(engine_data)));
+            Box::new(std::iter::once(Ok(engine_data)));
 
         // WHEN we write a parquet file to that path
         let file_url = Url::from_file_path(&nested_path).unwrap();

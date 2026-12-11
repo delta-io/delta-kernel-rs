@@ -14,7 +14,7 @@
 use std::str::FromStr;
 
 use chrono::{FixedOffset, LocalResult, NaiveDateTime, Offset, TimeDelta, TimeZone, Utc};
-use chrono_tz::{Tz, UTC};
+use chrono_tz::Tz;
 
 use crate::arrow::compute::kernels::cast_utils::string_to_datetime;
 use crate::expressions::MapToStructOptions;
@@ -36,7 +36,7 @@ pub(crate) enum TimestampTimezone {
 
 impl Default for TimestampTimezone {
     fn default() -> Self {
-        Self::Named(UTC)
+        Self::Named(chrono_tz::UTC)
     }
 }
 

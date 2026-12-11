@@ -1,4 +1,3 @@
-use std::slice;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{AsArray, Int32Array};
@@ -10,7 +9,7 @@ use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::{MetadataColumnSpec, schema_ref};
 use delta_kernel::transaction::create_table::create_table as kernel_create_table;
 use delta_kernel::transaction::{RowTrackingMetadataColumns, UpdateTableOperation};
-use delta_kernel::{Engine, KernelError, KernelResult, Result, Snapshot};
+use delta_kernel::{Engine, KernelResult, Snapshot};
 use test_utils::{
     assert_result_error_with_message, insert_data, into_record_batch, read_scan, test_table_setup,
     test_table_setup_mt,
@@ -19,13 +18,10 @@ use test_utils::{
 use crate::common::read_utils::read_row_tracking_scan;
 mod row_tracking_preservation {
     use std::collections::HashMap;
-    use std::{path, slice};
 
     use delta_kernel::actions::deletion_vector_writer::KernelDeletionVector;
     use delta_kernel::arrow::array::{Array, ArrayRef, MapBuilder, StringArray, StringBuilder};
     use delta_kernel::schema::{DataType, SchemaRef, StructField};
-    use delta_kernel::{KernelError, Result};
-    use tempfile::tempdir;
     use test_utils::delta_kernel_default_engine::DefaultEngine;
     use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
     use test_utils::{read_actions_from_commit, read_add_infos};
@@ -84,7 +80,7 @@ mod row_tracking_preservation {
     #[tokio::test]
     async fn insert_commit_info_preservation_tag_requires_row_tracking_enabled(
         #[case] test_case: CommitInfoTagTestCase,
-    ) -> Result<()> {
+    ) -> delta_kernel::Result<()> {
         // === Create a table in the requested Row Tracking state ===
         let (_temp_dir, table_path, engine) = test_table_setup()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
@@ -124,7 +120,7 @@ mod row_tracking_preservation {
     }
 
     #[test]
-    fn create_table_does_not_emit_row_tracking_preservation_tag() -> Result<()> {
+    fn create_table_does_not_emit_row_tracking_preservation_tag() -> delta_kernel::Result<()> {
         let (_temp_dir, table_path, engine) = test_table_setup()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
         let commit_version = kernel_create_table(
@@ -144,7 +140,7 @@ mod row_tracking_preservation {
     }
 
     #[test]
-    fn alter_table_emits_row_tracking_preservation_tag() -> Result<()> {
+    fn alter_table_emits_row_tracking_preservation_tag() -> delta_kernel::Result<()> {
         let (_temp_dir, table_path, engine) = test_table_setup()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
         let snapshot = kernel_create_table(
@@ -176,7 +172,7 @@ mod row_tracking_preservation {
     fn commit_info_preservation_tag_merges_connector_commit_info(
         #[case] test_case: ConnectorCommitInfoTestCase,
         #[values(false, true)] set_commit_info_after_build: bool,
-    ) -> Result<()> {
+    ) -> delta_kernel::Result<()> {
         // === Create a Row Tracking table ===
         let (_temp_dir, table_path, engine) = test_table_setup()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
@@ -353,7 +349,7 @@ mod row_tracking_preservation {
     #[tokio::test(flavor = "multi_thread")]
     async fn remove_files_requires_row_tracking_preservation_acknowledgment(
         #[case] test_case: RemoveTestCase,
-    ) -> Result<()> {
+    ) -> delta_kernel::Result<()> {
         // === Create the table and insert data ===
         let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
         let schema = schema_ref! { nullable "number": INTEGER };
@@ -415,9 +411,10 @@ mod row_tracking_preservation {
     }
 
     #[tokio::test]
-    async fn deletion_vector_update_requires_preservation_acknowledgment() -> Result<()> {
+    async fn deletion_vector_update_requires_preservation_acknowledgment()
+    -> delta_kernel::Result<()> {
         // === Create a Row Tracking table with deletion vectors and insert data ===
-        let tmp_dir = tempdir().map_err(KernelError::from)?;
+        let tmp_dir = tempfile::tempdir().map_err(delta_kernel::KernelError::from)?;
         let (_schema, table_url, engine, store) = setup_number_table_with_features(
             &tmp_dir,
             "dv_update_without_preservation_acknowledgment",
@@ -475,7 +472,7 @@ mod row_tracking_preservation {
     #[tokio::test(flavor = "multi_thread")]
     async fn optimize_preserves_row_tracking_metadata_in_data_and_checkpoint(
         #[case] table_properties: &[(&str, &str)],
-    ) -> Result<()> {
+    ) -> delta_kernel::Result<()> {
         // === Write two source files ===
         let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
         let schema = schema_ref! { nullable "number": INTEGER };
@@ -512,12 +509,12 @@ mod row_tracking_preservation {
             .first()
             .expect("source scan must return data")
             .schema();
-        let merged_batch =
-            concat_batches(&source_schema, &source_batches).map_err(KernelError::from)?;
+        let merged_batch = concat_batches(&source_schema, &source_batches)
+            .map_err(delta_kernel::KernelError::from)?;
         let expected_rows = vec![(10, 0, 1), (20, 1, 1), (30, 2, 2), (40, 3, 2), (50, 4, 2)];
         assert_eq!(
             collect_rows(
-                slice::from_ref(&merged_batch),
+                std::slice::from_ref(&merged_batch),
                 "number",
                 "row_id",
                 "row_commit_version",
@@ -545,7 +542,7 @@ mod row_tracking_preservation {
 
         // === Checkpoint the OPTIMIZE commit ===
         optimized_snapshot.checkpoint(engine.as_ref(), None)?;
-        let checkpoint_path = path::Path::new(&table_path)
+        let checkpoint_path = std::path::Path::new(&table_path)
             .join("_delta_log")
             .join(format!("{optimize_version:020}.checkpoint.parquet"));
         let checkpoint = read_parquet_file(&checkpoint_path);
@@ -579,7 +576,8 @@ mod row_tracking_preservation {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn optimize_preserves_row_tracking_metadata_after_deletion_vector_update() -> Result<()> {
+    async fn optimize_preserves_row_tracking_metadata_after_deletion_vector_update()
+    -> delta_kernel::Result<()> {
         // === Write the source file ===
         let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
@@ -642,12 +640,12 @@ mod row_tracking_preservation {
             .first()
             .expect("deletion vector scan must return data")
             .schema();
-        let merged_batch =
-            concat_batches(&survivor_schema, &survivor_batches).map_err(KernelError::from)?;
+        let merged_batch = concat_batches(&survivor_schema, &survivor_batches)
+            .map_err(delta_kernel::KernelError::from)?;
         let expected_rows = vec![(10, 0, 1), (30, 2, 1), (50, 4, 1)];
         assert_eq!(
             collect_rows(
-                slice::from_ref(&merged_batch),
+                std::slice::from_ref(&merged_batch),
                 "number",
                 "row_id",
                 "row_commit_version",
@@ -680,7 +678,7 @@ mod row_tracking_preservation {
         snapshot: Arc<Snapshot>,
         engine: &Arc<DefaultEngine<TokioMultiThreadExecutor>>,
         batch: RecordBatch,
-    ) -> Result<Arc<Snapshot>> {
+    ) -> delta_kernel::Result<Arc<Snapshot>> {
         let source_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Optimize, "test-engine", false)
@@ -756,7 +754,7 @@ mod row_tracking_preservation {
 fn write_context_row_tracking_columns_respect_iceberg_compat_v3(
     #[case] table_properties: &[(&str, &str)],
     #[case] expected_error: Option<&str>,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = kernel_create_table(
         table_path.as_str(),
@@ -792,7 +790,7 @@ fn write_context_row_tracking_columns_respect_iceberg_compat_v3(
 #[tokio::test(flavor = "multi_thread")]
 async fn write_context_maps_row_tracking_metadata_to_physical(
     #[values("none", "name", "id")] column_mapping_mode: &str,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     // === Create table and insert data ===
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let schema = schema_ref! { nullable "number": INTEGER };
@@ -830,14 +828,14 @@ async fn write_context_maps_row_tracking_metadata_to_physical(
     )?;
 
     // === Merge the batches ===
-    let merged_batch =
-        concat_batches(&source_batches[0].schema(), &source_batches).map_err(KernelError::from)?;
+    let merged_batch = concat_batches(&source_batches[0].schema(), &source_batches)
+        .map_err(delta_kernel::KernelError::from)?;
 
     // === Assert merged logical data ===
     let expected_rows = vec![(10, 0, 1), (20, 1, 1), (30, 2, 2), (40, 3, 2), (50, 4, 2)];
     assert_eq!(
         collect_rows(
-            slice::from_ref(&merged_batch),
+            std::slice::from_ref(&merged_batch),
             "number",
             "row_id",
             "row_commit_version",
@@ -896,7 +894,7 @@ async fn write_context_maps_row_tracking_metadata_to_physical(
         [physical_row_id_name, physical_row_commit_version_name]
     );
     let physical_rows = collect_rows(
-        slice::from_ref(&physical_batch),
+        std::slice::from_ref(&physical_batch),
         expected_physical_names[0],
         physical_row_id_name,
         physical_row_commit_version_name,

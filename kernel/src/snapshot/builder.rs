@@ -1,11 +1,9 @@
 //! Builder for creating [`Snapshot`] instances.
 
-use std::fmt;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use tracing::field::Empty;
-use tracing::{Span, debug, info, instrument};
+use tracing::{debug, info, instrument};
 
 use crate::cancellation::CancellationTokenRef;
 use crate::engine::CancellableEngine;
@@ -71,8 +69,8 @@ pub type IncrementalSnapshotBuilder = SnapshotBuilder<FromSnapshot>;
 
 // Hand-written because `CancellationToken` is not `Debug`: the token is projected to a bool. Ends
 // with `finish_non_exhaustive` so a future field is not silently dropped from the output.
-impl<Mode> fmt::Debug for SnapshotBuilder<Mode> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<Mode> std::fmt::Debug for SnapshotBuilder<Mode> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SnapshotBuilder")
             .field("table_root", &self.table_root)
             .field("existing_snapshot", &self.existing_snapshot)
@@ -368,7 +366,7 @@ impl<Mode> SnapshotBuilder<Mode> {
     #[instrument(
         name = SNAPSHOT_COMPLETED_SPAN,
         skip_all,
-        fields(path = %self.table_path(), report, enable_call_frame, checkpoint_hint_outcome = Empty, version = Empty, operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
+        fields(path = %self.table_path(), report, enable_call_frame, checkpoint_hint_outcome = tracing::field::Empty, version = tracing::field::Empty, operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
         err
     )]
     pub fn build(self, engine: &dyn Engine) -> Result<SnapshotRef> {
@@ -404,7 +402,7 @@ impl<Mode> SnapshotBuilder<Mode> {
         } = self;
 
         let metric_context = SnapshotLoadMetricContext {
-            build_span: Span::current(),
+            build_span: tracing::Span::current(),
             operation_id,
             is_catalog_managed: max_catalog_version.is_some(),
             correlation_id,
@@ -503,7 +501,7 @@ impl<Mode> SnapshotBuilder<Mode> {
 
         // Post-build validations for catalog-managed tables
         Self::validate_catalog_managed_build_result(&snapshot, version, max_catalog_version)?;
-        Span::current().record("version", snapshot.version());
+        tracing::Span::current().record("version", snapshot.version());
         Ok(snapshot)
     }
 
@@ -650,17 +648,12 @@ fn classify_log_segment_error(
 pub(super) mod tests {
     use std::error::Error as _;
     use std::mem::discriminant;
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
     use std::sync::Arc;
     use std::time::Duration;
-    use std::{error, fs, path};
 
     use itertools::Itertools;
-    use serde_json::{json, to_string};
-    use tempfile::tempdir;
+    use serde_json::json;
     use test_utils::{TestAction, actions_to_string, add_commit};
-    use tracing::subscriber::DefaultGuard;
     use url::Url;
 
     use super::*;
@@ -674,7 +667,7 @@ pub(super) mod tests {
     use crate::utils::FoldWithOption as _;
     use crate::{DeltaErrorCondition, Result};
 
-    pub(in crate::snapshot) fn setup_test() -> (Arc<SyncEngine>, Arc<DynObjectStore>, String) {
+    pub(in super::super) fn setup_test() -> (Arc<SyncEngine>, Arc<DynObjectStore>, String) {
         let table_root = String::from("memory:///");
         let store = Arc::new(InMemory::new());
         let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
@@ -682,7 +675,7 @@ pub(super) mod tests {
     }
 
     /// Returns the snapshot's active file paths in sorted order.
-    pub(in crate::snapshot) fn scan_paths(
+    pub(in super::super) fn scan_paths(
         snapshot: SnapshotRef,
         engine: &dyn Engine,
     ) -> Result<Vec<String>> {
@@ -695,10 +688,10 @@ pub(super) mod tests {
         Ok(paths)
     }
 
-    pub(in crate::snapshot) async fn create_table(
+    pub(in super::super) async fn create_table(
         store: &Arc<DynObjectStore>,
         table_root: &str,
-    ) -> KernelResult<(), Box<dyn error::Error>> {
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
         add_commit(
             table_root,
             store.as_ref(),
@@ -721,7 +714,7 @@ pub(super) mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn test_snapshot_builder() -> KernelResult<(), Box<dyn error::Error>> {
+    async fn test_snapshot_builder() -> KernelResult<(), Box<dyn std::error::Error>> {
         let (engine, store, table_root) = setup_test();
         let engine = engine.as_ref();
         create_table(&store, &table_root).await?;
@@ -746,7 +739,7 @@ pub(super) mod tests {
     async fn snapshot_deep_schema_survives_updates_and_hint_reconstruction(
         #[case] depth: usize,
         #[case] container: &str,
-    ) -> KernelResult<(), Box<dyn error::Error>> {
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
         let (engine, store, table_root) = setup_test();
         let data_type = (0..depth).fold(DataType::INTEGER, |nested, level| match container {
             "struct" => {
@@ -762,7 +755,7 @@ pub(super) mod tests {
         let mut metadata = json!({"metaData": {
             "id": "nested-schema",
             "format": {"provider": "parquet", "options": {}},
-            "schemaString": to_string(&schema)?,
+            "schemaString": serde_json::to_string(&schema)?,
             "partitionColumns": [],
             "configuration": {}
         }});
@@ -847,7 +840,7 @@ pub(super) mod tests {
             DeltaErrorCondition::DeltaParsingUnsupportedDataType
         );
         assert_eq!(error.parameters()[0].value(), "interval year to second");
-        let source = error::Error::source(&error)
+        let source = std::error::Error::source(&error)
             .unwrap()
             .downcast_ref::<KernelError>()
             .unwrap();
@@ -856,7 +849,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    pub(in crate::snapshot) fn measuring_reporter() -> (Arc<CapturingReporter>, DefaultGuard) {
+    pub(in super::super) fn measuring_reporter()
+    -> (Arc<CapturingReporter>, tracing::subscriber::DefaultGuard) {
         let reporter = Arc::new(CapturingReporter::default());
         let guard = install_thread_local_metrics_reporter(reporter.clone());
         (reporter, guard)
@@ -964,25 +958,25 @@ pub(super) mod tests {
         assert_eq!(discriminant(source), discriminant(expected_source));
     }
 
-    fn absent_local_path(dir: &path::Path) -> String {
+    fn absent_local_path(dir: &std::path::Path) -> String {
         dir.join("absent").to_str().unwrap().to_string()
     }
 
-    fn absent_file_url(dir: &path::Path) -> String {
+    fn absent_file_url(dir: &std::path::Path) -> String {
         Url::from_directory_path(dir.join("absent"))
             .unwrap()
             .to_string()
     }
 
-    fn empty_local_directory(dir: &path::Path) -> String {
+    fn empty_local_directory(dir: &std::path::Path) -> String {
         dir.to_str().unwrap().to_string()
     }
 
     // `_last_checkpoint` that fails to parse is ignored, so the build lists the whole log.
-    fn unparseable_last_checkpoint(dir: &path::Path) -> String {
+    fn unparseable_last_checkpoint(dir: &std::path::Path) -> String {
         let log_dir = dir.join("_delta_log");
-        fs::create_dir(&log_dir).unwrap();
-        fs::write(log_dir.join("_last_checkpoint"), "not json").unwrap();
+        std::fs::create_dir(&log_dir).unwrap();
+        std::fs::write(log_dir.join("_last_checkpoint"), "not json").unwrap();
         dir.to_str().unwrap().to_string()
     }
 
@@ -997,11 +991,11 @@ pub(super) mod tests {
     #[case::empty_local_directory(empty_local_directory, None, KernelError::EmptyLog)]
     #[case::unparseable_last_checkpoint(unparseable_last_checkpoint, None, KernelError::EmptyLog)]
     fn build_reports_missing_table_as_path_does_not_exist(
-        #[case] table_root: fn(&path::Path) -> String,
+        #[case] table_root: fn(&std::path::Path) -> String,
         #[case] version: Option<Version>,
         #[case] expected_source: KernelError,
     ) {
-        let dir = tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let table_root = table_root(dir.path());
         let error = SnapshotBuilder::new_for(&table_root)
             .fold_with(version, SnapshotBuilder::at_version)
@@ -1059,20 +1053,20 @@ pub(super) mod tests {
     // resolved with a trailing slash (ENOTDIR), and a self-referential symlink loops (ELOOP).
     #[cfg(unix)]
     #[rstest::rstest]
-    #[case::regular_file(|dir: &path::Path| {
+    #[case::regular_file(|dir: &std::path::Path| {
         let file = dir.join("file");
-        fs::write(&file, "").unwrap();
+        std::fs::write(&file, "").unwrap();
         file
     })]
-    #[case::self_referential_symlink(|dir: &path::Path| {
+    #[case::self_referential_symlink(|dir: &std::path::Path| {
         let link = dir.join("loop");
-        symlink(&link, &link).unwrap();
+        std::os::unix::fs::symlink(&link, &link).unwrap();
         link
     })]
     fn build_keeps_kernel_error_for_local_root_that_is_not_proven_absent(
-        #[case] create_root: fn(&path::Path) -> path::PathBuf,
+        #[case] create_root: fn(&std::path::Path) -> std::path::PathBuf,
     ) {
-        let dir = tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let table_root = create_root(dir.path());
         let error = SnapshotBuilder::new_for(table_root.to_str().unwrap())
             .build(&SyncEngine::new())
@@ -1085,7 +1079,7 @@ pub(super) mod tests {
 
     #[test_log::test(tokio::test)]
     async fn protocol_metadata_load_failure_emits_metric_when_actions_absent()
-    -> KernelResult<(), Box<dyn error::Error>> {
+    -> KernelResult<(), Box<dyn std::error::Error>> {
         let (engine, store, table_root) = setup_test();
         // A commit with no protocol/metadata: the segment lists fine, then the read fails.
         add_commit(
@@ -1120,8 +1114,8 @@ pub(super) mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn snapshot_update_from_existing_emits_metric() -> KernelResult<(), Box<dyn error::Error>>
-    {
+    async fn snapshot_update_from_existing_emits_metric()
+    -> KernelResult<(), Box<dyn std::error::Error>> {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
 
@@ -1151,7 +1145,7 @@ pub(super) mod tests {
 
     #[test_log::test(tokio::test)]
     async fn snapshot_update_to_earlier_version_emits_failed_metric()
-    -> KernelResult<(), Box<dyn error::Error>> {
+    -> KernelResult<(), Box<dyn std::error::Error>> {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
 
@@ -1187,7 +1181,7 @@ pub(super) mod tests {
 
     #[test_log::test(tokio::test)]
     async fn snapshot_completed_duration_exceeds_log_segment_load_duration()
-    -> KernelResult<(), Box<dyn error::Error>> {
+    -> KernelResult<(), Box<dyn std::error::Error>> {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
 
@@ -1227,7 +1221,7 @@ pub(super) mod tests {
     #[test_log::test(tokio::test)]
     async fn snapshot_build_and_child_events_carry_correlation_id(
         #[case] correlation_id: Option<&str>,
-    ) -> KernelResult<(), Box<dyn error::Error>> {
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
 
@@ -1285,14 +1279,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    pub(in crate::snapshot) mod catalog_managed_tests {
-        use std::{error, iter};
-
+    pub(in super::super) mod catalog_managed_tests {
         use rstest::rstest;
-        use serde_json::{Error as JsonError, Value, from_str};
         use test_utils::{
             TestAction, actions_to_string, actions_to_string_catalog_managed, add_commit,
-            add_staged_commit, delta_path_for_version,
+            add_staged_commit,
         };
 
         use super::*;
@@ -1305,7 +1296,10 @@ pub(super) mod tests {
         use crate::table_features::TableFeature;
         use crate::utils::try_parse_uri;
 
-        pub(in crate::snapshot) fn create_log_path(table_root: &str, commit_path: Path) -> LogPath {
+        pub(in super::super::super) fn create_log_path(
+            table_root: &str,
+            commit_path: Path,
+        ) -> LogPath {
             let table_url = try_parse_uri(table_root).expect("Failed to parse table root");
             let commit_url = table_url.join(commit_path.as_ref()).unwrap();
             let file_meta = FileMeta {
@@ -1318,7 +1312,7 @@ pub(super) mod tests {
 
         /// Creates an in-memory engine, store, and table root with an initial catalog-managed
         /// commit at version 0 (protocol + metadata).
-        pub(in crate::snapshot) async fn setup_catalog_managed_test()
+        pub(in super::super::super) async fn setup_catalog_managed_test()
         -> (Arc<SyncEngine>, Arc<DynObjectStore>, String) {
             let (engine, store, table_root) = setup_test();
             let actions = vec![TestAction::Metadata];
@@ -1343,14 +1337,14 @@ pub(super) mod tests {
             #[case] published: bool,
             #[values(None, Some(0), Some(1))] requested_version: Option<Version>,
             #[values(false, true)] incremental: bool,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             let base = SnapshotBuilder::new_for(&table_root)
                 .with_max_catalog_version(0)
                 .build(engine.as_ref())?;
             let actions = if downgrade {
                 json!({"protocol": Protocol::try_new_modern(
-                    iter::empty::<TableFeature>(),
+                    std::iter::empty::<TableFeature>(),
                     [TableFeature::InCommitTimestamp],
                 )?})
                 .to_string()
@@ -1403,7 +1397,7 @@ pub(super) mod tests {
 
         #[test_log::test(tokio::test)]
         async fn test_log_tail_last_version_mismatch_errors()
-        -> KernelResult<(), Box<dyn error::Error>> {
+        -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             let actions = vec![TestAction::Add("file_1.parquet".to_string())];
             add_commit(&table_root, store.as_ref(), 1, actions_to_string(actions)).await?;
@@ -1411,8 +1405,8 @@ pub(super) mod tests {
             add_commit(&table_root, store.as_ref(), 2, actions_to_string(actions)).await?;
 
             let log_tail = vec![
-                create_log_path(&table_root, delta_path_for_version(1, "json")),
-                create_log_path(&table_root, delta_path_for_version(2, "json")),
+                create_log_path(&table_root, test_utils::delta_path_for_version(1, "json")),
+                create_log_path(&table_root, test_utils::delta_path_for_version(2, "json")),
             ];
 
             // log_tail ends at v2, max_catalog_version=3, no time-travel -> error
@@ -1458,7 +1452,7 @@ pub(super) mod tests {
             #[values(None, Some(0), Some(1), Some(2), Some(3))] requested_version: Option<Version>,
             #[values(false, true)] with_catalog_bound: bool,
             #[values(None, Some(0), Some(1))] base_version: Option<Version>,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             // Given: published history that can cross catalog-managed boundaries.
             let (engine, store, table_root) = setup_test();
             let engine = Arc::new(MeteredDeltaEngine::new(engine));
@@ -1470,13 +1464,13 @@ pub(super) mod tests {
                 ],
             )?;
             let filesystem_protocol = Protocol::try_new_modern(
-                iter::empty::<TableFeature>(),
+                std::iter::empty::<TableFeature>(),
                 [TableFeature::InCommitTimestamp],
             )?;
             let initial_actions = actions_to_string_catalog_managed(vec![TestAction::Metadata])
                 .lines()
-                .map(|line| -> KernelResult<_, JsonError> {
-                    let mut action: Value = from_str(line)?;
+                .map(|line| -> KernelResult<_, serde_json::Error> {
+                    let mut action: serde_json::Value = serde_json::from_str(line)?;
                     if action.get("protocol").is_some() && !catalog_managed_at_version[0] {
                         action["protocol"] = json!(filesystem_protocol);
                     }
@@ -1608,7 +1602,7 @@ pub(super) mod tests {
             #[values("catalogManaged", "catalogOwned-preview")] catalog_feature: &str,
             #[values(false, true)] incremental: bool,
             #[values(false, true)] checkpointed: bool,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             // Given: a ratified downgrade with the selected publication and checkpoint state.
             let (engine, store, table_root) = setup_test();
             let engine = Arc::new(MeteredDeltaEngine::new(engine));
@@ -1629,7 +1623,7 @@ pub(super) mod tests {
             };
             let downgrade = json!({
                 "protocol": Protocol::try_new_modern(
-                    iter::empty::<TableFeature>(),
+                    std::iter::empty::<TableFeature>(),
                     [TableFeature::InCommitTimestamp],
                 )?
             })
@@ -1648,7 +1642,7 @@ pub(super) mod tests {
                 if supply_tail {
                     staged_downgrade
                 } else {
-                    delta_path_for_version(1, "json")
+                    test_utils::delta_path_for_version(1, "json")
                 },
             );
             let log_tail = if supply_tail {
@@ -1755,7 +1749,7 @@ pub(super) mod tests {
         #[test_log::test(tokio::test(flavor = "multi_thread"))]
         async fn test_cached_downgrade_refresh_after_publication(
             #[case] refresh: DowngradeRefresh,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             // Given: a cached snapshot of a ratified downgrade before publication.
             let downgrade_version = 2;
             let (engine, store, table_root) = setup_catalog_managed_test().await;
@@ -1767,7 +1761,7 @@ pub(super) mod tests {
                 "{}\n{}",
                 json!({"commitInfo": {"inCommitTimestamp": 1587968586155i64}}),
                 json!({"protocol": Protocol::try_new_modern(
-                    iter::empty::<TableFeature>(),
+                    std::iter::empty::<TableFeature>(),
                     [TableFeature::InCommitTimestamp],
                 )?}),
             );
@@ -1889,7 +1883,7 @@ pub(super) mod tests {
             #[values(false, true)] explicit_version: bool,
             #[values(false, true)] restore_hint: bool,
             #[values(false, true)] new_checkpoint: bool,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             // Given: cached catalog history and a complete ratified tail through the new target.
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             add_commit(
@@ -1989,13 +1983,13 @@ pub(super) mod tests {
             #[case] supplied_staged: Option<bool>,
             #[case] changed_metadata: bool,
             #[values(false, true)] staged_snapshot: bool,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             // Given: a published downgrade cached using either its staged or published path.
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             let engine = Arc::new(MeteredDeltaEngine::new(engine));
             let downgrade = json!({
                 "protocol": Protocol::try_new_modern(
-                    iter::empty::<TableFeature>(),
+                    std::iter::empty::<TableFeature>(),
                     [TableFeature::InCommitTimestamp],
                 )?
             })
@@ -2018,7 +2012,7 @@ pub(super) mod tests {
                 None => vec![],
                 Some(false) => vec![create_log_path(
                     &table_root,
-                    delta_path_for_version(1, "json"),
+                    test_utils::delta_path_for_version(1, "json"),
                 )],
                 Some(true) if changed_metadata => {
                     let mut parsed: ParsedLogPath = staged.into();
@@ -2052,14 +2046,14 @@ pub(super) mod tests {
             #[values(0, 1, 2)] max_catalog_version: Version,
             #[values(false, true)] published: bool,
             #[values(false, true)] incremental: bool,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             let base = SnapshotBuilder::new_for(&table_root)
                 .with_max_catalog_version(0)
                 .build(engine.as_ref())?;
             let downgrade = json!({
                 "protocol": Protocol::try_new_modern(
-                    iter::empty::<TableFeature>(),
+                    std::iter::empty::<TableFeature>(),
                     [TableFeature::InCommitTimestamp],
                 )?
             })
@@ -2098,7 +2092,7 @@ pub(super) mod tests {
         #[test_log::test(tokio::test)]
         async fn test_catalog_downgrade_stays_bounded_after_publication_without_io_on_reuse(
             #[values(false, true)] with_checksum: bool,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             // Given: a cached ratified downgrade whose publication may advance independently.
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             let engine = Arc::new(MeteredDeltaEngine::new(engine));
@@ -2113,7 +2107,7 @@ pub(super) mod tests {
                 }),
                 json!({
                     "protocol": Protocol::try_new_modern(
-                        iter::empty::<TableFeature>(),
+                        std::iter::empty::<TableFeature>(),
                         [TableFeature::InCommitTimestamp],
                     )?
                 }),
@@ -2219,7 +2213,7 @@ pub(super) mod tests {
         async fn test_catalog_downgrade_and_reupgrade_follow_catalog_bound(
             #[case] catalog_feature: &str,
             #[values(false, true)] incremental: bool,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             // Given: a table that repeatedly downgrades and re-upgrades.
             let (engine, store, table_root) = setup_test();
             add_commit(
@@ -2235,7 +2229,7 @@ pub(super) mod tests {
                 .build(engine.as_ref())?;
             let downgrade = json!({
                 "protocol": Protocol::try_new_modern(
-                    iter::empty::<TableFeature>(),
+                    std::iter::empty::<TableFeature>(),
                     [TableFeature::InCommitTimestamp],
                 )?
             })
@@ -2331,11 +2325,11 @@ pub(super) mod tests {
         #[test_log::test(tokio::test)]
         async fn test_catalog_downgrade_reuses_loaded_state_but_fresh_replay_propagates_errors(
             #[case] replacement_commit: Option<&str>,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             let downgrade = json!({
                 "protocol": Protocol::try_new_modern(
-                    iter::empty::<TableFeature>(),
+                    std::iter::empty::<TableFeature>(),
                     [TableFeature::InCommitTimestamp],
                 )?
             })
@@ -2379,14 +2373,14 @@ pub(super) mod tests {
 
         #[test_log::test(tokio::test)]
         async fn test_log_tail_last_version_less_than_time_travel_version_errors()
-        -> KernelResult<(), Box<dyn error::Error>> {
+        -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             let actions = vec![TestAction::Add("file_1.parquet".to_string())];
             add_commit(&table_root, store.as_ref(), 1, actions_to_string(actions)).await?;
 
             let log_tail = vec![create_log_path(
                 &table_root,
-                delta_path_for_version(1, "json"),
+                test_utils::delta_path_for_version(1, "json"),
             )];
 
             // Time travel to v2, but log tail only goes up to v1
@@ -2406,7 +2400,7 @@ pub(super) mod tests {
 
         #[test_log::test(tokio::test)]
         async fn test_max_catalog_version_as_effective_version()
-        -> KernelResult<(), Box<dyn error::Error>> {
+        -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             let actions = vec![TestAction::Add("file_1.parquet".to_string())];
             add_commit(&table_root, store.as_ref(), 1, actions_to_string(actions)).await?;
@@ -2424,7 +2418,7 @@ pub(super) mod tests {
 
         #[test_log::test(tokio::test)]
         async fn test_time_travel_with_max_catalog_version()
-        -> KernelResult<(), Box<dyn error::Error>> {
+        -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             let actions = vec![TestAction::Add("file_1.parquet".to_string())];
             add_commit(&table_root, store.as_ref(), 1, actions_to_string(actions)).await?;
@@ -2445,7 +2439,7 @@ pub(super) mod tests {
             #[values(false, true)] catalog_managed: bool,
             #[values(None, Some(1))] requested_version: Option<Version>,
             #[values(None, Some(0), Some(1))] max_catalog_version: Option<Version>,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, store, table_root) = setup_test();
             let engine = MeteredDeltaEngine::new(engine);
             let metadata = if catalog_managed {
@@ -2508,7 +2502,7 @@ pub(super) mod tests {
             #[case] commit_versions: Vec<u64>,
             #[case] log_tail_versions: Vec<u64>,
             #[case] mcv: u64,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, store, table_root) = setup_catalog_managed_test().await;
             for v in &commit_versions {
                 let actions = vec![TestAction::Add(format!("file_{v}.parquet"))];
@@ -2517,7 +2511,9 @@ pub(super) mod tests {
 
             let log_tail: Vec<_> = log_tail_versions
                 .iter()
-                .map(|v| create_log_path(&table_root, delta_path_for_version(*v, "json")))
+                .map(|v| {
+                    create_log_path(&table_root, test_utils::delta_path_for_version(*v, "json"))
+                })
                 .collect();
 
             let result = SnapshotBuilder::new_for(table_root)
@@ -2536,7 +2532,7 @@ pub(super) mod tests {
                 );
                 assert_eq!(error.parameters()[0].value(), "1,3");
                 assert!(matches!(
-                    error::Error::source(&error)
+                    std::error::Error::source(&error)
                         .and_then(|source| source.downcast_ref::<KernelError>()),
                     Some(KernelError::LogTailVersionsNotContiguous { .. })
                 ));
@@ -2559,11 +2555,11 @@ pub(super) mod tests {
         #[test_log::test(tokio::test)]
         async fn test_non_commit_log_tail_errors(
             #[case] suffix: &str,
-        ) -> KernelResult<(), Box<dyn error::Error>> {
+        ) -> KernelResult<(), Box<dyn std::error::Error>> {
             let (engine, _store, table_root) = setup_catalog_managed_test().await;
             let log_tail = vec![create_log_path(
                 &table_root,
-                delta_path_for_version(1, suffix),
+                test_utils::delta_path_for_version(1, suffix),
             )];
 
             let result = SnapshotBuilder::new_for(table_root)

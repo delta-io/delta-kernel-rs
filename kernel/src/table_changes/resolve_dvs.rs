@@ -155,15 +155,12 @@ pub(crate) fn resolve_scan_file_dv(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
 
     use bytes::BufMut;
     use itertools::Itertools;
     use roaring::RoaringTreemap;
-    use url::Url;
-    use z85::encode;
 
     use super::resolve_scan_file_dv;
     use crate::KernelError;
@@ -179,7 +176,7 @@ mod tests {
         writer.write_all(&magic.to_le_bytes()).unwrap();
         map.serialize_into(&mut writer).unwrap();
         let buf = writer.into_inner();
-        let inline_dv = encode(&buf);
+        let inline_dv = z85::encode(&buf);
         DeletionVectorDescriptor {
             storage_type: DeletionVectorStorageType::Inline,
             path_or_inline_dv: inline_dv,
@@ -211,8 +208,9 @@ mod tests {
     #[test]
     fn add_with_dv() {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
 
         let deletion_vector = Some(DeletionVectorDescriptor {
             storage_type: DeletionVectorStorageType::PersistedRelative,
@@ -240,8 +238,9 @@ mod tests {
     #[test]
     fn rm_with_dv() {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
 
         let deletion_vector = Some(DeletionVectorDescriptor {
             storage_type: DeletionVectorStorageType::PersistedRelative,
@@ -270,8 +269,9 @@ mod tests {
     #[test]
     fn restore_subset() {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
 
         let rm_dv = treemap_to_dv_descriptor(RoaringTreemap::from([0, 1, 4, 5]));
         let add_dv = treemap_to_dv_descriptor(RoaringTreemap::from([0, 5]));
@@ -292,8 +292,9 @@ mod tests {
     #[test]
     fn delete_subset() {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
 
         let rm_dv = treemap_to_dv_descriptor(RoaringTreemap::from([0, 5]));
         let add_dv = treemap_to_dv_descriptor(RoaringTreemap::from([0, 1, 4, 5]));
@@ -315,8 +316,9 @@ mod tests {
     #[test]
     fn adds_and_removes() {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
 
         let rm_dv = treemap_to_dv_descriptor(RoaringTreemap::from([0, 2]));
         let add_dv = treemap_to_dv_descriptor(RoaringTreemap::from([0, 1]));
@@ -346,8 +348,9 @@ mod tests {
     #[test]
     fn cdc_and_remove_with_remove_dv_fails() {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
 
         let rm_dv = treemap_to_dv_descriptor(RoaringTreemap::from([0, 2]));
 
@@ -375,8 +378,9 @@ mod tests {
     #[test]
     fn cdc_file_resolution() {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
 
         let scan_file = get_scan_file(CdfScanFileType::Cdc, Default::default(), None);
 
@@ -390,8 +394,9 @@ mod tests {
     #[test]
     fn remove_file_resolution() {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
 
         let scan_file = get_scan_file(CdfScanFileType::Remove, Default::default(), None);
 
@@ -404,8 +409,9 @@ mod tests {
     #[test]
     fn add_file_no_dv_resolution() {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
 
         let scan_file = get_scan_file(CdfScanFileType::Add, Default::default(), None);
 

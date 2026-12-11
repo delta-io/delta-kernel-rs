@@ -77,7 +77,6 @@ mod summary;
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::vec;
 
 pub use actions::{CommitAction, DeltaAction};
 pub use builder::{CommitOrdering, CommitRangeBuilder};
@@ -265,7 +264,7 @@ impl CommitRange {
 pub(crate) struct CommitActionsIterator {
     engine: Arc<dyn Engine>,
     table_root: Url,
-    log_path_iter: vec::IntoIter<ParsedLogPath>,
+    log_path_iter: std::vec::IntoIter<ParsedLogPath>,
     commit_ordering: CommitOrdering,
     read_schema: SchemaRef,
     latest_protocol: Option<Protocol>,
@@ -404,13 +403,10 @@ impl<'a> SchemaTransform<'a> for NullableActionTransform {
 
 #[cfg(test)]
 mod tests {
-    use std::backtrace::Backtrace;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::{error, fs};
 
-    use serde_json::{Value, from_str};
     use test_utils::{add_commit, assert_result_error_with_message};
 
     use super::*;
@@ -426,13 +422,14 @@ mod tests {
     use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
     use crate::unit_test_utils::TestCancellationToken;
     use crate::utils::FoldWithOption as _;
-    use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot};
+    use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot, arrow};
 
     /// Open a `CommitRange` over `table-with-dv-small` with a matching anchor snapshot.
     /// `start_version` drives both the range's start version and the snapshot's version.
     fn open_test_range_at(start_version: Version) -> (CommitRange, Arc<dyn Engine>, SnapshotRef) {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
         let engine: Arc<dyn Engine> = Arc::new(SyncEngine::new());
         let range = CommitRange::builder_for(table_root.as_str(), start_version)
             .with_end_version(1)
@@ -454,7 +451,7 @@ mod tests {
         .with_context("commit v=7".to_owned());
         assert_eq!(error.condition(), DeltaErrorCondition::DeltaVersionInvalid);
         assert_eq!(error.parameters()[0].value(), "-1");
-        let context = error::Error::source(&error).unwrap();
+        let context = std::error::Error::source(&error).unwrap();
         assert_eq!(context.to_string(), "commit v=7");
         assert!(matches!(
             context.source().unwrap().downcast_ref::<KernelError>(),
@@ -469,7 +466,7 @@ mod tests {
         ordering: CommitOrdering,
     ) {
         let valid_commit = format!("{VALID_PROTOCOL_LINE}\n{VALID_METADATA_LINE}");
-        let mut metadata: Value = from_str(VALID_METADATA_LINE).unwrap();
+        let mut metadata: serde_json::Value = serde_json::from_str(VALID_METADATA_LINE).unwrap();
         metadata["metaData"]["schemaString"] = serde_json::json!(
             r#"{"type":"struct","fields":[{"name":"p","type":"integer","nullable":true,"metadata":{}}]}"#
         );
@@ -500,7 +497,7 @@ mod tests {
             DeltaErrorCondition::DeltaDuplicateColumnsFoundPartitionColumns
         );
         assert_eq!(error.parameters()[0].value(), "p");
-        let context = error::Error::source(&error).unwrap();
+        let context = std::error::Error::source(&error).unwrap();
         assert_eq!(context.to_string(), "commit v=1");
         let source = context
             .source()
@@ -783,7 +780,10 @@ mod tests {
         assert!(commit_iter.next().is_none(), "single-commit range");
     }
 
-    fn single_commit_info_batch(commit: &CommitAction, engine: &dyn Engine) -> StructArray {
+    fn single_commit_info_batch(
+        commit: &CommitAction,
+        engine: &dyn Engine,
+    ) -> arrow::array::StructArray {
         let mut batches = commit.get_actions(engine).unwrap();
         let record_batch = batches
             .next()
@@ -801,7 +801,7 @@ mod tests {
     }
 
     fn commit_info_map(
-        commit_info: &StructArray,
+        commit_info: &arrow::array::StructArray,
         field_name: &str,
     ) -> HashMap<String, Option<String>> {
         let map = commit_info
@@ -981,8 +981,9 @@ mod tests {
         #[case] snapshot_version: Version,
         #[case] expected_anchor_name: &str,
     ) {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let table_root = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let table_root = url::Url::from_directory_path(path).unwrap();
         let engine: Arc<dyn Engine> = Arc::new(SyncEngine::new());
         let range = CommitRange::builder_for(table_root.as_str(), 0)
             .with_end_version(1)
@@ -1008,8 +1009,8 @@ mod tests {
     fn test_commits_errors_on_snapshot_table_root_mismatch() {
         let (range, engine, _) = open_test_range_at(0);
         let other_path =
-            fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
-        let other_table_root = Url::from_directory_path(other_path).unwrap();
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
+        let other_table_root = url::Url::from_directory_path(other_path).unwrap();
         let other_snapshot = Snapshot::builder_for(other_table_root.as_str())
             .at_version(0)
             .build(engine.as_ref())
@@ -1633,7 +1634,7 @@ mod tests {
     fn version_context_keeps_the_kind_and_the_backtrace_of_a_backtraced_schema_error() {
         let error = KernelError::Backtraced {
             source: Box::new(KernelError::schema("shares its physical name")),
-            backtrace: Box::new(Backtrace::force_capture()),
+            backtrace: Box::new(std::backtrace::Backtrace::force_capture()),
         };
 
         let error = with_version_context(3, error);

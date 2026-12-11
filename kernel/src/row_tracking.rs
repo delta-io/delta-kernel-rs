@@ -2,11 +2,9 @@
 // making the pub items reachable from integration tests.
 #![allow(unreachable_pub)]
 
-use std::mem;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{from_str, to_string};
 
 use crate::actions::{DomainMetadata, NUM_RECORDS};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
@@ -49,7 +47,7 @@ impl RowTrackingDomainMetadata {
 }
 
 pub(crate) fn parse_row_tracking_high_water_mark(configuration: &str) -> KernelResult<i64> {
-    Ok(from_str::<RowTrackingDomainMetadata>(configuration)?.high_water_mark())
+    Ok(serde_json::from_str::<RowTrackingDomainMetadata>(configuration)?.high_water_mark())
 }
 
 impl TryFrom<RowTrackingDomainMetadata> for DomainMetadata {
@@ -58,7 +56,7 @@ impl TryFrom<RowTrackingDomainMetadata> for DomainMetadata {
     fn try_from(metadata: RowTrackingDomainMetadata) -> KernelResult<Self> {
         Ok(DomainMetadata::new(
             ROW_TRACKING_DOMAIN_NAME.to_string(),
-            to_string(&metadata)?,
+            serde_json::to_string(&metadata)?,
         ))
     }
 }
@@ -102,7 +100,7 @@ impl RowTrackingVisitor {
 
     /// Takes all rowid bases materialized so far.
     pub(crate) fn take_base_row_ids(&mut self) -> Vec<i64> {
-        mem::take(&mut self.base_row_ids)
+        std::mem::take(&mut self.base_row_ids)
     }
 }
 
@@ -150,7 +148,6 @@ impl RowVisitor for RowTrackingVisitor {
 #[cfg(test)]
 mod tests {
     use derive_more::Constructor;
-    use serde_json::{from_str, to_string};
 
     use super::*;
     use crate::engine_data::GetData;
@@ -308,8 +305,8 @@ mod tests {
     #[test]
     fn test_serialization_roundtrip() -> KernelResult<()> {
         let original = RowTrackingDomainMetadata::new(-42);
-        let json = to_string(&original)?;
-        let deserialized: RowTrackingDomainMetadata = from_str(&json)?;
+        let json = serde_json::to_string(&original)?;
+        let deserialized: RowTrackingDomainMetadata = serde_json::from_str(&json)?;
 
         assert_eq!(
             original.row_id_high_water_mark,

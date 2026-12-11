@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::sync::Arc;
-use std::{fmt, fs, path};
 
 use chrono::{DateTime, NaiveDateTime};
 use delta_kernel::arrow::array::{
@@ -30,8 +29,6 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, Snapshot, SnapshotRef};
 use rstest::rstest;
-use serde_json::{Map, Value};
-use tempfile::tempdir;
 #[cfg(feature = "declarative-plans")]
 use test_utils::CapturingReporter;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
@@ -160,7 +157,7 @@ fn scan_metadata_emits_partition_values_parsed_across_column_mapping(
 }
 
 /// Returns `(source, has_partitionValues_parsed_column)` for every batch that has selected rows.
-fn batch_partition_values_sources<E: fmt::Debug>(
+fn batch_partition_values_sources<E: std::fmt::Debug>(
     batches: impl IntoIterator<Item = Result<ScanMetadata, E>>,
 ) -> Vec<(Option<ParsedColumnSource>, bool)> {
     let mut sources = Vec::new();
@@ -338,8 +335,11 @@ fn parallel_scan_metadata_reports_derived_partition_values_source() {
 /// and integer partition columns (with `writeStatsAsStruct` enabled so a checkpoint writes its own
 /// `partitionValues_parsed` column), followed by one `add` commit holding `add_actions`.
 /// Returns the table URL.
-async fn write_foreign_partition_table(table_path: &path::Path, add_actions: &[String]) -> Url {
-    fs::create_dir_all(table_path).unwrap();
+async fn write_foreign_partition_table(
+    table_path: &std::path::Path,
+    add_actions: &[String],
+) -> Url {
+    std::fs::create_dir_all(table_path).unwrap();
     let url = Url::from_directory_path(table_path).unwrap();
     let table_root = url.to_string();
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
@@ -409,7 +409,7 @@ fn add_action(path: &str, p_str: &str, p_bin: &str, p_int: &str) -> String {
 async fn parsed_partition_values_read_foreign_empty_string(
     #[values(false, true)] native_checkpoint: bool,
 ) {
-    let temp_dir = tempdir().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
     let table_path = temp_dir.path().join("foreign-empty-string");
     let url = write_foreign_partition_table(
         &table_path,
@@ -492,7 +492,7 @@ fn collect_path(paths: &mut Vec<String>, scan_file: ScanFile) {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint: bool) {
-    let temp_dir = tempdir().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
     let table_path = temp_dir.path().join("empty-string-pruning");
     let url = write_foreign_partition_table(
         &table_path,
@@ -1238,11 +1238,11 @@ async fn insert_raw_timestamp_partitions(
                 ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), None).unwrap();
             writer.write(&batch).unwrap();
             writer.close().unwrap();
-            let file_size = fs::metadata(path).unwrap().len();
-            let partition_values: Map<_, _> = physical_names
+            let file_size = std::fs::metadata(path).unwrap().len();
+            let partition_values: serde_json::Map<_, _> = physical_names
                 .iter()
                 .zip([file.timestamp, "2024-01-15 12:30:45.123456", "7"])
-                .map(|(name, value)| (name.clone(), Value::String(value.to_string())))
+                .map(|(name, value)| (name.clone(), serde_json::Value::String(value.to_string())))
                 .collect();
             serde_json::json!({
                 "add": {

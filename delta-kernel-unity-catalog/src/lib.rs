@@ -92,11 +92,10 @@ pub fn snapshot_builder_from_load_table(resp: &LoadTableResponse) -> Result<Snap
 
 #[cfg(test)]
 mod tests {
-    use std::error;
     use std::sync::Arc;
 
     use delta_kernel::object_store::memory::InMemory;
-    use delta_kernel::{DeltaErrorCondition, Error, FileMeta, Snapshot};
+    use delta_kernel::{FileMeta, Snapshot};
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use rstest::rstest;
     use unity_catalog_delta_client_api::{Commit, InMemoryUpdateTableClient, TableData};
@@ -143,16 +142,16 @@ mod tests {
             .with_max_catalog_version(max_catalog_version)
             .build(&engine);
 
-        let Error::Delta(error) = result.unwrap_err() else {
+        let delta_kernel::Error::Delta(error) = result.unwrap_err() else {
             panic!("expected Delta error")
         };
         assert_eq!(
             error.condition(),
-            DeltaErrorCondition::DeltaVersionsNotContiguous
+            delta_kernel::DeltaErrorCondition::DeltaVersionsNotContiguous
         );
         assert_eq!(error.parameters()[0].value(), "1,3");
         assert!(matches!(
-            error::Error::source(&error)
+            std::error::Error::source(&error)
                 .unwrap()
                 .downcast_ref::<KernelError>(),
             Some(KernelError::LogTailVersionsNotContiguous {
@@ -179,14 +178,14 @@ mod tests {
     fn snapshot_builder_from_load_table_rejects_negative_version() {
         let resp = load_table_response("memory:///my_table", -1);
         let err = snapshot_builder_from_load_table(&resp).unwrap_err();
-        let Error::Delta(error) = err else {
+        let delta_kernel::Error::Delta(error) = err else {
             panic!("expected Delta error")
         };
         assert_eq!(error.name(), "DELTA_VERSION_INVALID");
         assert_eq!(error.sql_state(), Some("42815"));
         assert_eq!(error.parameters()[0].name(), "version");
         assert_eq!(error.parameters()[0].value(), "-1");
-        assert!(matches!(error::Error::source(&error)
+        assert!(matches!(std::error::Error::source(&error)
             .and_then(|source| source.downcast_ref::<KernelError>()),
             Some(KernelError::Generic(message)) if message == "catalog reported a negative table version"));
     }
@@ -256,13 +255,16 @@ mod tests {
         let err = log_tail_from_commits(&commits, table_root).unwrap_err();
 
         let expected_kind = if expected_invalid_log_path_error {
-            matches!(err, Error::Kernel(KernelError::InvalidLogPath(_)))
+            matches!(
+                err,
+                delta_kernel::Error::Kernel(KernelError::InvalidLogPath(_))
+            )
         } else if version < 0 {
-            matches!(&err, Error::Delta(error)
+            matches!(&err, delta_kernel::Error::Delta(error)
                 if error.name() == "DELTA_VERSION_INVALID" && error.parameters()[0].value() == version.to_string()
-                && error::Error::source(error).is_some())
+                && std::error::Error::source(error).is_some())
         } else {
-            matches!(err, Error::Kernel(KernelError::Generic(_)))
+            matches!(err, delta_kernel::Error::Kernel(KernelError::Generic(_)))
         };
         assert!(expected_kind, "{err:?}");
     }

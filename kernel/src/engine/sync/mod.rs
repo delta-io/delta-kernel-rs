@@ -17,10 +17,8 @@
 //! [`LocalFileSystem`]: crate::object_store::local::LocalFileSystem
 
 use std::sync::Arc;
-use std::{fs, path};
 
 use bytes::Bytes;
-use futures::executor::block_on;
 use itertools::Itertools;
 use tracing::trace;
 use url::Url;
@@ -207,7 +205,7 @@ pub(super) fn resolve_scope(
         .strip_prefix(&prefix)
         .map_err(|e| KernelError::generic(format!("Failed to strip prefix: {e}")))?;
     let path = Path::from_iter(relative.components().filter_map(|c| match c {
-        path::Component::Normal(s) => s.to_str().map(String::from),
+        std::path::Component::Normal(s) => s.to_str().map(String::from),
         _ => None,
     }));
     let base_url = Url::from_directory_path(&prefix)
@@ -222,8 +220,8 @@ pub(super) fn get_bytes(
     location: &Url,
 ) -> KernelResult<Bytes> {
     let (store, _, path) = resolve_scope(default_store, location)?;
-    let get_result = block_on(store.get(&path))?;
-    Ok(block_on(get_result.bytes())?)
+    let get_result = futures::executor::block_on(store.get(&path))?;
+    Ok(futures::executor::block_on(get_result.bytes())?)
 }
 
 /// Write `data` to `location` via [`resolve_scope`].
@@ -243,7 +241,7 @@ pub(super) fn put_bytes(
         && let Some(parent) = file_path.parent()
         && !parent.exists()
     {
-        fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent)?;
     }
     let (store, _, object_path) = resolve_scope(default_store, location)?;
     let opts = if overwrite {
@@ -254,11 +252,13 @@ pub(super) fn put_bytes(
             ..Default::default()
         }
     };
-    block_on(store.put_opts(&object_path, data.into(), opts)).map_err(|e| match e {
-        object_store::Error::AlreadyExists { .. } => {
-            KernelError::FileAlreadyExists(location.to_string())
+    futures::executor::block_on(store.put_opts(&object_path, data.into(), opts)).map_err(|e| {
+        match e {
+            object_store::Error::AlreadyExists { .. } => {
+                KernelError::FileAlreadyExists(location.to_string())
+            }
+            other => KernelError::generic(other.to_string()),
         }
-        other => KernelError::generic(other.to_string()),
     })?;
     Ok(())
 }

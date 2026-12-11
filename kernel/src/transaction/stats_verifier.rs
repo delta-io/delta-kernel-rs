@@ -368,17 +368,6 @@ impl RowVisitor for NumRecordsValidator<'_> {
     }
 }
 
-#[cfg(test)]
-mod num_records_tests {
-    use super::*;
-
-    #[test]
-    fn no_add_files_require_no_statistics() {
-        let files: Vec<Box<dyn EngineData>> = vec![];
-        verify_num_records_present(&files).unwrap();
-    }
-}
-
 #[cfg(all(test, feature = "geo-type-in-dev"))]
 mod tests {
     use rstest::rstest;

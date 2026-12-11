@@ -20,6 +20,10 @@
 //!   literal.
 
 use crate::expressions::{Expression, Scalar, parse_sql};
+#[cfg(test)]
+use crate::schema::ColumnMetadataKey;
+#[cfg(test)]
+use crate::schema::MetadataValue;
 use crate::schema::{DataType, StructField, StructType};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult};
@@ -220,7 +224,6 @@ pub(crate) fn field_with_default(
     data_type: impl Into<DataType>,
     raw_sql: &str,
 ) -> StructField {
-    use crate::schema::{ColumnMetadataKey, MetadataValue};
     StructField::nullable(name, data_type).add_metadata([(
         ColumnMetadataKey::CurrentDefault.as_ref().to_string(),
         MetadataValue::String(raw_sql.to_string()),
@@ -230,7 +233,6 @@ pub(crate) fn field_with_default(
 /// A nullable field named `name` whose `CURRENT_DEFAULT` metadata is a non-string value (corrupt).
 #[cfg(test)]
 pub(crate) fn field_with_invalid_default(name: &str) -> StructField {
-    use crate::schema::{ColumnMetadataKey, MetadataValue};
     StructField::nullable(name, DataType::INTEGER).add_metadata([(
         ColumnMetadataKey::CurrentDefault.as_ref().to_string(),
         MetadataValue::Number(7),

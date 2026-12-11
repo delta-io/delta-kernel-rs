@@ -3,10 +3,7 @@
 //! `(num_files, bytes_read)` exactly once when the returned iterator is exhausted or
 //! dropped. `read_parquet_footer` and `write_parquet_file` pass through.
 
-use std::fmt;
 use std::sync::Arc;
-
-use url::Url;
 
 use crate::metrics::events::emit_parquet_read_completed;
 use crate::metrics::{MetricId, PrecountedMetricsIterator};
@@ -36,8 +33,8 @@ impl MeteredParquetHandler {
     }
 }
 
-impl fmt::Debug for MeteredParquetHandler {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for MeteredParquetHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MeteredParquetHandler")
             .finish_non_exhaustive()
     }
@@ -96,7 +93,7 @@ impl ParquetHandler for MeteredParquetHandler {
 
     fn write_parquet_file(
         &self,
-        location: Url,
+        location: url::Url,
         data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
     ) -> KernelResult<FileSize> {
         self.inner.write_parquet_file(location, data)
@@ -119,10 +116,7 @@ impl ParquetHandler for MeteredParquetHandler {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::{iter, sync, thread};
 
-    use tracing::dispatcher::{get_default, with_default};
-    use tracing::subscriber::DefaultGuard;
     use url::Url;
 
     use super::*;
@@ -134,7 +128,7 @@ mod tests {
     struct StubParquetHandler {
         /// Set when the cancellation-aware read variant is invoked, so a test can assert the
         /// metered wrapper forwards to it (rather than the plain read).
-        cancellation_read_called: sync::atomic::AtomicBool,
+        cancellation_read_called: std::sync::atomic::AtomicBool,
     }
 
     impl ParquetHandler for StubParquetHandler {
@@ -144,7 +138,7 @@ mod tests {
             _physical_schema: SchemaRef,
             _predicate: Option<PredicateRef>,
         ) -> KernelResult<FileDataReadResultIterator> {
-            Ok(Box::new(iter::empty()))
+            Ok(Box::new(std::iter::empty()))
         }
 
         fn read_parquet_files_with_cancellation(
@@ -155,8 +149,8 @@ mod tests {
             _cancellation_token: Option<CancellationTokenRef>,
         ) -> KernelResult<FileDataReadResultIterator> {
             self.cancellation_read_called
-                .store(true, sync::atomic::Ordering::SeqCst);
-            Ok(Box::new(iter::empty()))
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(std::iter::empty()))
         }
 
         fn write_parquet_file(
@@ -180,7 +174,7 @@ mod tests {
         }
     }
 
-    fn install_capture() -> (Arc<CapturingReporter>, DefaultGuard) {
+    fn install_capture() -> (Arc<CapturingReporter>, tracing::subscriber::DefaultGuard) {
         let reporter = Arc::new(CapturingReporter::default());
         let guard = install_thread_local_metrics_reporter(reporter.clone());
         (reporter, guard)
@@ -229,11 +223,11 @@ mod tests {
             .read_parquet_files(&files, delta_schema(), None)
             .unwrap();
         assert!(reporter.events().is_empty());
-        let dispatch = get_default(Clone::clone);
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
         // WHEN: each iterator completes or drops on another thread.
-        thread::spawn(move || {
-            with_default(&dispatch, || {
+        std::thread::spawn(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
                 for mut iter in [first, second] {
                     if !drop_early {
                         while iter.next().is_some() {}
@@ -279,7 +273,7 @@ mod tests {
 
         assert!(
             stub.cancellation_read_called
-                .load(sync::atomic::Ordering::SeqCst),
+                .load(std::sync::atomic::Ordering::SeqCst),
             "metered wrapper must forward to the inner cancellation-aware read"
         );
         let events = reporter.events();

@@ -5,11 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::{error, fs};
 
 use delta_kernel_workloads::models::{Spec, Workload};
 use serde::Deserialize;
-use serde_json::from_str;
 
 // === Harness configs ===
 
@@ -44,7 +42,7 @@ pub enum ParallelScan {
 // === Registry ===
 
 /// Error type for registry loading and lookup.
-pub type RegistryResult<T> = Result<T, Box<dyn error::Error>>;
+pub type RegistryResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Read harness configs keyed by table directory name and workload spec filename.
 ///
@@ -76,9 +74,10 @@ impl BenchRegistry {
     /// Returns an error when the file cannot be read or deserialized. Call [`Self::validate`]
     /// before using the registry.
     pub fn load_from_path(path: &Path) -> RegistryResult<Self> {
-        let content = fs::read_to_string(path)
+        let content = std::fs::read_to_string(path)
             .map_err(|e| format!("reading registry {}: {e}", path.display()))?;
-        from_str(&content).map_err(|e| format!("parsing registry {}: {e}", path.display()).into())
+        serde_json::from_str(&content)
+            .map_err(|e| format!("parsing registry {}: {e}", path.display()).into())
     }
 
     /// Returns the registry configs for a read workload, or the built-in serial config when the
@@ -163,18 +162,17 @@ mod tests {
     use std::path::PathBuf;
 
     use delta_kernel_workloads::models::{Spec, TableInfo, Workload};
-    use serde_json::from_str;
 
     use super::*;
 
     fn registry_from_str(json: &str) -> BenchRegistry {
-        let registry: BenchRegistry = from_str(json).expect("failed to parse registry");
+        let registry: BenchRegistry = serde_json::from_str(json).expect("failed to parse registry");
         registry.validate(&[]).expect("registry should validate");
         registry
     }
 
     fn read_workload(table: &str, case: &str) -> Workload {
-        let mut table_info: TableInfo = from_str(
+        let mut table_info: TableInfo = serde_json::from_str(
             r#"{
                 "name": "test", "description": "test", "tablePath": "s3://bucket/table",
                 "schema": {"type": "struct", "fields": []},
@@ -189,7 +187,7 @@ mod tests {
         Workload {
             table_info,
             case_name: case.to_string(),
-            spec: from_str::<Spec>(r#"{"type": "read"}"#).unwrap(),
+            spec: serde_json::from_str::<Spec>(r#"{"type": "read"}"#).unwrap(),
         }
     }
 
@@ -259,7 +257,7 @@ mod tests {
     fn workload_validation_rejects_read_configs_for_snapshot_workload() {
         let registry = registry_from_str(FULL_REGISTRY);
         let mut workload = read_workload("v2", "readMetadataLatest");
-        workload.spec = from_str(r#"{"type":"snapshotConstruction"}"#).unwrap();
+        workload.spec = serde_json::from_str(r#"{"type":"snapshotConstruction"}"#).unwrap();
 
         let error = registry.validate(&[workload]).unwrap_err().to_string();
         assert!(
@@ -276,7 +274,7 @@ mod tests {
                 { "name": "dup", "parallelScan": "disabled" }
             ] }
         }"#;
-        let registry: BenchRegistry = from_str(json).unwrap();
+        let registry: BenchRegistry = serde_json::from_str(json).unwrap();
         let err = registry.validate(&[]).unwrap_err().to_string();
         assert!(err.contains("duplicate config names"), "got: {err}");
     }
@@ -287,7 +285,7 @@ mod tests {
         // is rejected at load rather than accepted like a missing key (which falls back to
         // default).
         let json = r#"{ "t": { "readMetadataLatest": [] } }"#;
-        let registry: BenchRegistry = from_str(json).unwrap();
+        let registry: BenchRegistry = serde_json::from_str(json).unwrap();
         let err = registry.validate(&[]).unwrap_err().to_string();
         assert!(err.contains("empty config list"), "got: {err}");
     }
@@ -298,13 +296,13 @@ mod tests {
         let json = r#"{
             "t": { "c": [ { "name": "x", "parallelScn": "disabled" } ] }
         }"#;
-        assert!(from_str::<BenchRegistry>(json).is_err());
+        assert!(serde_json::from_str::<BenchRegistry>(json).is_err());
     }
 
     #[test]
     fn non_object_table_entry_errors() {
         // Each table key must map to an object of case -> config list, not a scalar.
-        let result: Result<BenchRegistry, _> = from_str(r#"{ "t": 1 }"#);
+        let result: Result<BenchRegistry, _> = serde_json::from_str(r#"{ "t": 1 }"#);
         assert!(result.is_err());
     }
 

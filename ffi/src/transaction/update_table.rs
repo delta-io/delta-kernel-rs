@@ -1,12 +1,7 @@
 //! Existing-table transaction FFI lifecycle.
 
-use std::slice::from_raw_parts;
-
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use delta_kernel::FileMeta as KernelFileMeta;
+use delta_kernel::Result;
 use delta_kernel::engine_data::FilteredEngineData;
-use delta_kernel::schema::StructField;
-use delta_kernel::{KernelError, Result};
 
 use super::committed::commit_result_to_committed_handle;
 use super::*;
@@ -437,11 +432,11 @@ pub unsafe extern "C" fn update_table_txn_builder_with_table_properties_removed(
     unsafe { result.into_extern_result(&engine) }
 }
 
-fn decode_single_field(schema: &EngineSchema) -> KernelResult<StructField> {
+fn decode_single_field(schema: &EngineSchema) -> KernelResult<delta_kernel::schema::StructField> {
     let mut fields = decode_engine_schema(schema)?.into_fields();
     match (fields.next(), fields.next()) {
         (Some(field), None) => Ok(field),
-        _ => Err(KernelError::invalid_transaction_state(
+        _ => Err(delta_kernel::KernelError::invalid_transaction_state(
             "add-column schema must contain exactly one field",
         )),
     }
@@ -713,8 +708,8 @@ fn with_root_manifest_file_impl(
     let size = file
         .size
         .try_into()
-        .map_err(|_| KernelError::generic("manifest size does not fit a FileSize"))?;
-    let delta_file = KernelFileMeta {
+        .map_err(|_| delta_kernel::KernelError::generic("manifest size does not fit a FileSize"))?;
+    let delta_file = delta_kernel::FileMeta {
         location,
         last_modified: file.last_modified,
         size,
@@ -768,7 +763,7 @@ pub unsafe extern "C" fn update_table_txn_remove_files(
         let selection_vector = if selection_vector.is_null() || selection_vector_len == 0 {
             vec![]
         } else {
-            let raw = unsafe { from_raw_parts(selection_vector, selection_vector_len) };
+            let raw = unsafe { std::slice::from_raw_parts(selection_vector, selection_vector_len) };
             raw.iter().map(|&value| value != 0).collect()
         };
         let filtered = FilteredEngineData::try_new(data, selection_vector)?;

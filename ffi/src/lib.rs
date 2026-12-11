@@ -10,14 +10,11 @@
 // we re-allow panics in tests
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use std::collections::HashMap;
 use std::default::Default;
-#[cfg(feature = "default-engine-base")]
-use std::num::NonZero;
+use std::fmt;
 use std::os::raw::{c_char, c_void};
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 use std::sync::Arc;
-use std::{fmt, slice, str};
 
 use delta_kernel::actions::Protocol;
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
@@ -30,15 +27,15 @@ use delta_kernel::history_manager::{
 use delta_kernel::object_store::ObjectStore;
 use delta_kernel::schema::Schema;
 use delta_kernel::snapshot::{CheckpointWriteResult, LogSegmentStats, Snapshot, SnapshotRef};
-use delta_kernel::{
-    Engine, EngineData, FileStats, KernelError, KernelResult, Result as DeltaResult, Version,
-    try_parse_uri,
-};
-#[cfg(feature = "default-engine-base")]
-use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+use delta_kernel::{Engine, EngineData, FileStats, KernelResult, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 use tracing::trace;
 use url::Url;
+#[cfg(feature = "default-engine-base")]
+use {
+    delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor,
+    std::collections::HashMap, std::num::NonZero,
+};
 
 use crate::panic::catch_panic;
 
@@ -183,7 +180,7 @@ impl<T> FfiSlice<T> {
     /// Creates an empty borrowed FFI slice.
     pub fn empty() -> Self {
         Self {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 0,
         }
     }
@@ -215,12 +212,12 @@ impl<T> FfiSlice<T> {
             return Ok(&[]);
         }
         if self.ptr.is_null() {
-            return Err(KernelError::generic(format!(
+            return Err(delta_kernel::KernelError::generic(format!(
                 "slice pointer is null with length {}",
                 self.len
             )));
         }
-        Ok(unsafe { slice::from_raw_parts(self.ptr, self.len) })
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
     }
 
     /// Converts this value into a borrowed Rust slice.
@@ -238,7 +235,7 @@ impl<T> FfiSlice<T> {
 ///
 /// The returned pointer does not extend the lifetime of the referenced value.
 pub(crate) fn optional_pointer<T>(value: Option<&T>) -> *const T {
-    value.map_or(ptr::null(), ptr::from_ref)
+    value.map_or(std::ptr::null(), std::ptr::from_ref)
 }
 
 /// A non-owned slice of a UTF8 string, intended for arg-passing between kernel and engine. The
@@ -303,7 +300,7 @@ impl KernelStringSlice {
             return Ok(String::new());
         }
         if self.ptr.is_null() {
-            return Err(KernelError::generic(format!(
+            return Err(delta_kernel::KernelError::generic(format!(
                 "string pointer is null with length {}",
                 self.len
             )));
@@ -357,12 +354,12 @@ impl KernelBytesSlice {
             return Ok(&[]);
         }
         if self.ptr.is_null() {
-            return Err(KernelError::generic(format!(
+            return Err(delta_kernel::KernelError::generic(format!(
                 "byte pointer is null with length {}",
                 self.len
             )));
         }
-        Ok(unsafe { slice::from_raw_parts(self.ptr, self.len) })
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
     }
 }
 
@@ -467,8 +464,8 @@ impl<'a> TryFromStringSlice<'a> for &'a str {
     /// The slice must be a valid (non-null) pointer, and must point to the indicated number of
     /// valid utf8 bytes.
     unsafe fn try_from_slice(slice: &'a KernelStringSlice) -> KernelResult<Self> {
-        let slice = unsafe { slice::from_raw_parts(slice.ptr.cast(), slice.len) };
-        Ok(str::from_utf8(slice)?)
+        let slice = unsafe { std::slice::from_raw_parts(slice.ptr.cast(), slice.len) };
+        Ok(std::str::from_utf8(slice)?)
     }
 }
 
@@ -538,7 +535,7 @@ pub unsafe extern "C" fn allocate_kernel_bytes(
     let copied = if bytes.len == 0 {
         Vec::new()
     } else {
-        unsafe { slice::from_raw_parts(bytes.ptr, bytes.len) }.to_vec()
+        unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) }.to_vec()
     };
     Box::new(copied).into()
 }
@@ -547,7 +544,6 @@ pub unsafe extern "C" fn allocate_kernel_bytes(
 // directly. It can only be created by converting `From<Vec<bool>>`.
 mod private {
     use std::ptr::NonNull;
-    use std::slice;
 
     use crate::handle::BoxExt;
 
@@ -643,7 +639,7 @@ mod private {
             if self.len == 0 {
                 Default::default()
             } else {
-                unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+                unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
             }
         }
 
@@ -812,7 +808,7 @@ impl ExternEngine for ExternEngineVtable {
 /// Caller is responsible for passing a valid path pointer.
 unsafe fn unwrap_and_parse_path_as_url(path: KernelStringSlice) -> KernelResult<Url> {
     let path: &str = unsafe { TryFromStringSlice::try_from_slice(&path) }?;
-    try_parse_uri(path)
+    delta_kernel::try_parse_uri(path)
 }
 
 /// How [`FfiEngineBuilder`] resolves an [`ObjectStore`](delta_kernel::object_store::ObjectStore) at
@@ -1070,7 +1066,7 @@ fn builder_with_rest_object_store_impl(
 ) -> KernelResult<()> {
     // SAFETY: caller guarantees a non-null, valid `endpoint_config` for the duration of the call.
     let endpoint_config = unsafe { endpoint_config.as_ref() }
-        .ok_or_else(|| KernelError::generic("null CRestEndpointConfig pointer"))?;
+        .ok_or_else(|| delta_kernel::KernelError::generic("null CRestEndpointConfig pointer"))?;
     builder.object_store_backend =
         ObjectStoreBackend::Rest(Box::new(rest_engine::rest_builder_state_from_ffi(
             endpoint_config,
@@ -1633,7 +1629,7 @@ fn get_earliest_commit_impl(
     log_root: KernelResult<Url>,
     earliest_ratified_commit_version: OptionalValue<Version>,
     commit_type: FfiHistoryCommitType,
-) -> DeltaResult<Version> {
+) -> delta_kernel::Result<Version> {
     kernel_get_earliest_commit(
         extern_engine.engine().as_ref(),
         &log_root?,
@@ -1942,7 +1938,7 @@ pub unsafe extern "C" fn free_string_slice_data(data: Handle<StringSliceIterator
 
 /// A set that can identify its contents by address
 pub struct ReferenceSet<T> {
-    map: HashMap<usize, T>,
+    map: std::collections::HashMap<usize, T>,
     next_id: usize,
 }
 
@@ -1994,12 +1990,8 @@ impl<T> Default for ReferenceSet<T> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::error::Error;
-    use std::ffi::c_void;
     use std::ptr::NonNull;
-    use std::{fs, ptr, time};
 
-    use delta_kernel::KernelError;
     use delta_kernel::actions::Metadata;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
@@ -2008,7 +2000,7 @@ mod tests {
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
     use rstest::rstest;
-    use serde_json::{Value, from_slice};
+    use serde_json::Value;
     use test_utils::table_builder::{LogState, TestTableBuilder};
     use test_utils::{
         METADATA, METADATA_WITH_FEATURES, METADATA_WITH_TABLE_PROPERTIES,
@@ -2017,7 +2009,6 @@ mod tests {
         actions_to_string_with_metadata, add_commit, add_staged_commit,
         assert_result_error_with_message, create_table,
     };
-    use tokio::runtime::{Handle as TokioHandle, Runtime};
     use url::Url;
 
     use super::*;
@@ -2030,10 +2021,10 @@ mod tests {
     };
 
     unsafe extern "C" fn allocate_null_err(
-        _: *mut c_void,
+        _: *mut std::ffi::c_void,
         _: *const error::allocation::KernelErrorInfo,
-    ) -> *mut c_void {
-        ptr::null_mut()
+    ) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
     }
 
     #[derive(Default)]
@@ -2079,7 +2070,7 @@ mod tests {
             len: values.len(),
         };
         let null_nonempty = FfiSlice::<i32> {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         };
 
@@ -2095,18 +2086,18 @@ mod tests {
     #[test]
     fn kernel_bytes_slice_pointer_length_contract() {
         let null_empty = KernelBytesSlice {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 0,
         };
         let null_nonempty = KernelBytesSlice {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 4,
         };
 
         assert!(unsafe { null_empty.try_as_slice() }.unwrap().is_empty());
         assert!(matches!(
             unsafe { null_nonempty.try_as_slice() },
-            Err(KernelError::Generic(_))
+            Err(delta_kernel::KernelError::Generic(_))
         ));
     }
 
@@ -2131,7 +2122,7 @@ mod tests {
             ))
         };
         let log_tail = log_path::LogPathArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         };
 
@@ -2331,7 +2322,7 @@ mod tests {
                 &TEST_ERROR_ALLOCATORS,
             ));
             assert_extern_result_error_contains(
-                builder_with_rest_object_store(builder, ptr::null(), None, None),
+                builder_with_rest_object_store(builder, std::ptr::null(), None, None),
                 FFIKernelError::GenericError,
                 "null CRestEndpointConfig pointer",
             );
@@ -2396,7 +2387,7 @@ mod tests {
         #[case] mode: Option<FfiIncrementalReplay>,
         #[case] expect_file_stats: bool,
         #[values(false, true)] from_existing: bool,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(1).with_crc_at([0]))
             .build()?;
@@ -2446,9 +2437,9 @@ mod tests {
     #[test]
     fn test_snapshot_file_stats_present() -> KernelResult<()> {
         // The crc-full fixture has a CRC at version 0 with complete file stats.
-        let table_path = fs::canonicalize("../kernel/tests/data/crc-full/")?;
+        let table_path = std::fs::canonicalize("../kernel/tests/data/crc-full/")?;
         let table_root = Url::from_directory_path(&table_path)
-            .map_err(|()| KernelError::generic("invalid table path"))?
+            .map_err(|()| delta_kernel::KernelError::generic("invalid table path"))?
             .to_string();
 
         let engine = get_default_engine(&table_root);
@@ -2490,9 +2481,9 @@ mod tests {
 
     #[test]
     fn test_snapshot_row_tracking_high_water_mark_present() -> KernelResult<()> {
-        let table_path = fs::canonicalize("../kernel/tests/data/crc-full/")?;
+        let table_path = std::fs::canonicalize("../kernel/tests/data/crc-full/")?;
         let table_root = Url::from_directory_path(&table_path)
-            .map_err(|()| KernelError::generic("invalid table path"))?
+            .map_err(|()| delta_kernel::KernelError::generic("invalid table path"))?
             .to_string();
 
         let engine = get_default_engine(&table_root);
@@ -2736,8 +2727,8 @@ mod tests {
             ))
         };
         // ICT is not enabled -- falls back to commit file mtime (written "now").
-        let now_ms = time::SystemTime::now()
-            .duration_since(time::UNIX_EPOCH)
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
         let two_days_ms = 2 * 24 * 60 * 60 * 1000_i64;
@@ -2967,7 +2958,9 @@ mod tests {
             seed_v1_table(storage.as_ref(), table_root, num_add_actions).await?;
         }
 
-        let executor = Arc::new(TokioMultiThreadExecutor::new(TokioHandle::current()));
+        let executor = Arc::new(TokioMultiThreadExecutor::new(
+            tokio::runtime::Handle::current(),
+        ));
         let engine = engine_to_handle(
             Arc::new(
                 DefaultEngineBuilder::new(storage.clone())
@@ -3185,7 +3178,7 @@ mod tests {
         let last_checkpoint = storage
             .get(&Path::from("_delta_log/_last_checkpoint"))
             .await?;
-        let v: Value = from_slice(last_checkpoint.bytes().await?.as_ref())?;
+        let v: Value = serde_json::from_slice(last_checkpoint.bytes().await?.as_ref())?;
         assert_eq!(v["version"].as_u64(), Some(2));
         // 2 adds at versions 1..=2, no removes => 2 live add files.
         assert_eq!(v["numOfAddFiles"].as_u64(), Some(2));
@@ -3234,13 +3227,13 @@ mod tests {
         let tmp_path = tmp_dir.path();
         let table_root = tmp_path
             .to_str()
-            .ok_or_else(|| KernelError::generic("Invalid path"))?;
+            .ok_or_else(|| delta_kernel::KernelError::generic("Invalid path"))?;
         let storage = Arc::new(LocalFileSystem::new());
 
         // Use a temporary runtime for async setup, then drop it before the FFI calls so the engine
         // built below drives all async work through its own (FFI-configured) executor.
         {
-            let rt = Runtime::new()?;
+            let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(seed_v1_table(storage.as_ref(), table_root, 2))?;
         } // runtime dropped here, before FFI calls
 
@@ -3297,7 +3290,7 @@ mod tests {
         let tmp_path = tmp_dir.path();
         let table_root = tmp_path
             .to_str()
-            .ok_or_else(|| KernelError::generic("Invalid path"))?;
+            .ok_or_else(|| delta_kernel::KernelError::generic("Invalid path"))?;
         let storage = Arc::new(LocalFileSystem::new());
 
         let protocol_and_metadata = METADATA
@@ -3307,7 +3300,7 @@ mod tests {
             .join("\n");
 
         {
-            let rt = Runtime::new()?;
+            let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
                 add_commit(&table_root, storage.as_ref(), 0, protocol_and_metadata).await?;
                 add_commit(
@@ -3320,7 +3313,7 @@ mod tests {
                     ]),
                 )
                 .await?;
-                Ok::<_, KernelError>(())
+                Ok::<_, delta_kernel::KernelError>(())
             })?;
         }
 

@@ -538,11 +538,9 @@ fn apply_schema_to_inner(
 #[cfg(test)]
 mod apply_schema_validation_tests {
     use std::collections::HashMap;
-    use std::iter;
     use std::sync::Arc;
 
     use rstest::rstest;
-    use test_utils::nested_ids_json;
 
     use super::*;
     use crate::arrow::array::{
@@ -550,8 +548,6 @@ mod apply_schema_validation_tests {
         TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
         TimestampSecondArray, make_array,
     };
-    #[cfg(feature = "udt-in-dev")]
-    use crate::arrow::array::{StringArray, new_empty_array};
     use crate::arrow::buffer::{BooleanBuffer, NullBuffer};
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema, TimeUnit,
@@ -563,8 +559,6 @@ mod apply_schema_validation_tests {
     use crate::engine::arrow_utils::{ReorderIndex, list_type_with_element, reorder_struct_array};
     use crate::engine::test_utils::{ListFlavor, struct_list_fixture_as};
     use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-    #[cfg(feature = "udt-in-dev")]
-    use crate::schema;
     use crate::schema::{
         ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema,
     };
@@ -573,6 +567,8 @@ mod apply_schema_validation_tests {
         array_in_map_with_field_ids, assert_result_error_with_message,
         collect_arrow_field_metadata, complex_nested_with_field_ids,
     };
+    #[cfg(feature = "udt-in-dev")]
+    use crate::{arrow, schema};
 
     /// Flattening `{ value: 8 }` beneath a NULL root requires a nullable output field.
     /// A non-nullable target must produce an error instead of exposing the hidden value or
@@ -638,7 +634,7 @@ mod apply_schema_validation_tests {
         #[case] physical: DataType,
     ) {
         let physical: ArrowDataType = (&physical).try_into_arrow().unwrap();
-        let input = new_empty_array(&physical);
+        let input = arrow::array::new_empty_array(&physical);
         let udt = schema::UserDefinedType::try_new(logical.clone(), Default::default()).unwrap();
         let output = apply_schema_to(&input, &DataType::from(udt)).unwrap();
         let expected: ArrowDataType = (&logical).try_into_arrow().unwrap();
@@ -655,7 +651,7 @@ mod apply_schema_validation_tests {
         let fields: Fields = (0..count)
             .map(|i| ArrowField::new(format!("field{i}"), ArrowDataType::Int64, false))
             .collect();
-        let input = new_empty_array(&ArrowDataType::Struct(fields));
+        let input = arrow::array::new_empty_array(&ArrowDataType::Struct(fields));
         assert_result_error_with_message(
             apply_schema_to(&input, &DataType::from(udt)),
             "Struct field count mismatch",
@@ -667,7 +663,7 @@ mod apply_schema_validation_tests {
     #[cfg(feature = "udt-in-dev")]
     #[test]
     fn apply_schema_rejects_udt_long_over_utf8() {
-        let input: ArrayRef = Arc::new(StringArray::from(vec!["42"]));
+        let input: ArrayRef = Arc::new(arrow::array::StringArray::from(vec!["42"]));
         let udt = schema::UserDefinedType::try_new(DataType::LONG, Default::default()).unwrap();
         assert!(apply_schema_to(&input, &DataType::from(udt)).is_err());
     }
@@ -719,7 +715,7 @@ mod apply_schema_validation_tests {
         let schema = schema! {
             (StructField::nullable("a", ArrayType::new(element_type, true)).with_metadata([(
                 ColumnMetadataKey::ColumnMappingNestedIds.as_ref().to_string(),
-                MetadataValue::Other(nested_ids_json(&[("a.element", 7)])),
+                MetadataValue::Other(test_utils::nested_ids_json(&[("a.element", 7)])),
             )])),
         };
         let data = StructArray::from(vec![(
@@ -1152,14 +1148,14 @@ mod apply_schema_validation_tests {
 
     #[rstest]
     /// The nested ids JSON map is missing (i.e. `delta.columnMapping.nested.ids` is not present).
-    #[case::without_nested_id_metadata(array_in_map_kernel_schema(iter::empty::<(
+    #[case::without_nested_id_metadata(array_in_map_kernel_schema(std::iter::empty::<(
         String,
         MetadataValue,
     )>()), /* expected_field_ids */ &[])]
     /// Only some of the nested ids are present.
     #[case::only_partial_nested_ids_match(array_in_map_kernel_schema([(
         ColumnMetadataKey::ColumnMappingNestedIds.as_ref().to_string(),
-        MetadataValue::Other(nested_ids_json(&[
+        MetadataValue::Other(test_utils::nested_ids_json(&[
             ("array_in_map.key", 100),
             ("array_in_map.value.element", 102),
             ("array_in_map.notTheKey", 999),

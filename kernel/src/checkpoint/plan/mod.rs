@@ -2,8 +2,6 @@
 
 use std::time::Instant;
 
-use serde_json::{to_string, to_vec};
-use tracing::{Span, field};
 use url::Url;
 
 use super::{CheckpointWriter, SelectedCheckpointType};
@@ -100,7 +98,7 @@ impl CheckpointWriter {
             table_path: Some(self.snapshot.table_root().as_str().into()),
             ..MetricContext::new(MetricId::new())
         };
-        Span::current().record("metric_context", field::debug(&metric_context));
+        tracing::Span::current().record("metric_context", tracing::field::debug(&metric_context));
         let mut report = DeclarativeCheckpointWriteReport::new(
             metric_context,
             self.snapshot.version(),
@@ -204,7 +202,7 @@ impl CheckpointWriter {
             }
             let hint =
                 statistics.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
-            let bytes = to_vec(&hint).map_err(KernelError::from)?;
+            let bytes = serde_json::to_vec(&hint).map_err(KernelError::from)?;
             metrics.serialized_size_bytes = bytes.len() as u64;
             executor
                 .execute_op(Operation::IoOperation(IoOperation::write_bytes(
@@ -415,7 +413,7 @@ impl CheckpointStatistics {
         version: Version,
         checkpoint_schema: SchemaRef,
     ) -> KernelResult<LastCheckpointHint> {
-        let schema_json = to_string(&checkpoint_schema)?;
+        let schema_json = serde_json::to_string(&checkpoint_schema)?;
         let checkpoint_schema = (schema_json.encode_utf16().count() <= CHECKPOINT_SCHEMA_THRESHOLD)
             .then_some(checkpoint_schema);
         Ok(LastCheckpointHint {

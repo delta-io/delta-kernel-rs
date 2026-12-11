@@ -8,28 +8,19 @@ use std::error::Error as StdError;
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
-use std::{io, sync};
 
-use delta_kernel::actions::Protocol;
 use delta_kernel::arrow::array::{
     Array, ArrayRef, ListArray, MapArray, RecordBatch, StructArray, TimestampNanosecondArray,
     new_null_array,
 };
 use delta_kernel::arrow::compute::{cast, concat_batches};
-use delta_kernel::arrow::datatypes::{
-    DataType, Field, Fields, Schema as ArrowSchema, SchemaRef, TimeUnit,
-};
-use delta_kernel::arrow::error::ArrowError;
+use delta_kernel::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
 use delta_kernel::engine::arrow_conversion::TryFromKernel;
-use delta_kernel::object_store::Error as ObjectStoreError;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use delta_kernel::parquet::errors::ParquetError;
-use delta_kernel::{
-    DeltaError, DeltaErrorCondition, Error, KernelError, KernelResult, Result as DeltaResult,
-};
+use delta_kernel::{DeltaError, DeltaErrorCondition, KernelError, KernelResult};
 use delta_kernel_workloads::models::{ExpectedError, ReadExpected, SnapshotExpected, TimeTravel};
 use itertools::Itertools;
-use serde_json::{Value, to_value};
+use serde_json::Value;
 use tracing::debug;
 
 use super::workload::{ReadResult, SnapshotResult};
@@ -136,8 +127,8 @@ fn align_array(array: &ArrayRef, data_type: &DataType) -> KernelResult<ArrayRef>
         )?));
     }
     if let (
-        DataType::Timestamp(TimeUnit::Nanosecond, None),
-        DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
+        DataType::Timestamp(delta_kernel::arrow::datatypes::TimeUnit::Nanosecond, None),
+        DataType::Timestamp(delta_kernel::arrow::datatypes::TimeUnit::Microsecond, Some(timezone)),
     ) = (array.data_type(), data_type)
         && timezone.as_ref() == "UTC"
     {
@@ -223,9 +214,12 @@ fn require_map_compatibility(
     require_same_nullability("map entry", source_field, target_field)
 }
 
-fn protocols_equal(actual: &Protocol, expected: &Protocol) -> KernelResult<bool, String> {
-    fn normalized(protocol: &Protocol) -> KernelResult<Value, String> {
-        let mut value = to_value(protocol).map_err(|error| error.to_string())?;
+fn protocols_equal(
+    actual: &delta_kernel::actions::Protocol,
+    expected: &delta_kernel::actions::Protocol,
+) -> KernelResult<bool, String> {
+    fn normalized(protocol: &delta_kernel::actions::Protocol) -> KernelResult<Value, String> {
+        let mut value = serde_json::to_value(protocol).map_err(|error| error.to_string())?;
         for name in ["readerFeatures", "writerFeatures"] {
             if let Some(features) = value.get_mut(name).and_then(Value::as_array_mut) {
                 features.sort_by_key(Value::to_string);
@@ -239,14 +233,14 @@ fn protocols_equal(actual: &Protocol, expected: &Protocol) -> KernelResult<bool,
 
 fn source_is_not_found(error: &(dyn StdError + 'static)) -> bool {
     if error
-        .downcast_ref::<io::Error>()
-        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
         return true;
     }
     if error
-        .downcast_ref::<ObjectStoreError>()
-        .is_some_and(|error| matches!(error, ObjectStoreError::NotFound { .. }))
+        .downcast_ref::<delta_kernel::object_store::Error>()
+        .is_some_and(|error| matches!(error, delta_kernel::object_store::Error::NotFound { .. }))
     {
         return true;
     }
@@ -257,10 +251,10 @@ fn is_file_not_found_error(error: &KernelError) -> bool {
     match error {
         KernelError::FileNotFound(_) => true,
         KernelError::ObjectStore(error) => source_is_not_found(error),
-        KernelError::Arrow(ArrowError::ExternalError(source)) => {
+        KernelError::Arrow(delta_kernel::arrow::error::ArrowError::ExternalError(source)) => {
             source_is_not_found(source.as_ref())
         }
-        KernelError::Parquet(ParquetError::External(source)) => {
+        KernelError::Parquet(delta_kernel::parquet::errors::ParquetError::External(source)) => {
             source_is_not_found(source.as_ref())
         }
         _ => false,
@@ -374,10 +368,13 @@ fn delta_error_matches(expected_code: &str, actual: &DeltaError) -> bool {
     }
 }
 
-fn validate_expected_error(actual: &Error, expected: &ExpectedError) -> KernelResult<(), String> {
+fn validate_expected_error(
+    actual: &delta_kernel::Error,
+    expected: &ExpectedError,
+) -> KernelResult<(), String> {
     let matches = match actual {
-        Error::Delta(delta) => delta_error_matches(&expected.error_code, delta),
-        Error::Kernel(kernel) => expected_error_matches(expected, kernel),
+        delta_kernel::Error::Delta(delta) => delta_error_matches(&expected.error_code, delta),
+        delta_kernel::Error::Kernel(kernel) => expected_error_matches(expected, kernel),
         _ => false,
     };
     if matches {
@@ -454,7 +451,7 @@ fn read_expected_data(expected_dir: &Path) -> KernelResult<RecordBatch, String> 
 
 /// Validate read results against expected outcome.
 pub fn validate_read_result(
-    result: DeltaResult<ReadResult>,
+    result: delta_kernel::Result<ReadResult>,
     expected_dir: &Path,
     expected: &ReadExpected,
 ) -> KernelResult<(), String> {
@@ -468,7 +465,7 @@ pub fn validate_read_result(
             // Validate data content
             let schema = ArrowSchema::try_from_kernel(read_result.schema.as_ref())
                 .map_err(|e| e.to_string())?;
-            let schema = sync::Arc::new(schema);
+            let schema = std::sync::Arc::new(schema);
             let expected_data = read_expected_data(expected_dir)?;
             assert_aligned_data_matches(read_result.batches, &schema, expected_data)
                 .map_err(|e| e.to_string())?;
@@ -498,7 +495,7 @@ pub fn validate_read_result(
 
 /// Validate snapshot result against expected outcome.
 pub fn validate_snapshot(
-    result: DeltaResult<SnapshotResult>,
+    result: delta_kernel::Result<SnapshotResult>,
     time_travel: Option<&TimeTravel>,
     expected: &SnapshotExpected,
 ) -> KernelResult<(), String> {
@@ -543,16 +540,9 @@ pub fn validate_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-
-    use delta_kernel::Error;
     use delta_kernel::arrow::array::{ArrayRef, Int32Array, TimestampNanosecondArray};
     use delta_kernel::arrow::datatypes::{Field, Schema, TimeUnit};
-    use delta_kernel::arrow::error::ArrowError;
-    use delta_kernel::object_store::Error as ObjectStoreError;
     use delta_kernel_workloads::models::{ExpectedError, SnapshotExpected};
-    use serde::de;
-    use serde_json::{Error as JsonError, from_value};
 
     use super::*;
 
@@ -564,7 +554,7 @@ mod tests {
     }
 
     fn snapshot_expected() -> SnapshotExpected {
-        from_value(serde_json::json!({
+        serde_json::from_value(serde_json::json!({
             "expected": {
                 "protocol": { "minReaderVersion": 1, "minWriterVersion": 2 },
                 "metadata": {
@@ -658,7 +648,7 @@ mod tests {
 
     #[test]
     fn column_already_exists_accepts_duplicate_schema_field() {
-        let malformed_json = <JsonError as de::Error>::custom(
+        let malformed_json = <serde_json::Error as serde::de::Error>::custom(
             "Schema error: Duplicate field name (case-insensitive): 'id'",
         );
         assert!(expected_error_matches(
@@ -708,7 +698,7 @@ mod tests {
 
     #[test]
     fn missing_table_codes_require_the_delta_path_condition() {
-        let missing_path: Error =
+        let missing_path: delta_kernel::Error =
             DeltaError::for_test(DeltaErrorCondition::DeltaPathDoesNotExist, &["/t"], None)
                 .unwrap()
                 .into();
@@ -762,10 +752,10 @@ mod tests {
         ));
         assert!(!expected_error_matches(
             &expected,
-            &KernelError::ObjectStore(ObjectStoreError::Generic {
+            &KernelError::ObjectStore(delta_kernel::object_store::Error::Generic {
                 store: "test",
-                source: Box::new(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
                     "permission denied"
                 )),
             })
@@ -780,7 +770,9 @@ mod tests {
         ));
         assert!(!expected_error_matches(
             &expected_error("DELTA_INVALID_PROTOCOL_VERSION"),
-            &KernelError::Arrow(ArrowError::JsonError("metadata decode failed".to_string()))
+            &KernelError::Arrow(delta_kernel::arrow::error::ArrowError::JsonError(
+                "metadata decode failed".to_string()
+            ))
         ));
     }
 
@@ -804,14 +796,14 @@ mod tests {
 
     #[test]
     fn protocol_feature_order_is_semantically_irrelevant() {
-        let first = from_value(serde_json::json!({
+        let first = serde_json::from_value(serde_json::json!({
             "minReaderVersion": 3,
             "minWriterVersion": 7,
             "readerFeatures": ["columnMapping", "deletionVectors"],
             "writerFeatures": ["columnMapping", "deletionVectors"]
         }))
         .unwrap();
-        let second = from_value(serde_json::json!({
+        let second = serde_json::from_value(serde_json::json!({
             "minReaderVersion": 3,
             "minWriterVersion": 7,
             "readerFeatures": ["deletionVectors", "columnMapping"],

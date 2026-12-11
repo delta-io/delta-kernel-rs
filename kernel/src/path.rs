@@ -1,9 +1,9 @@
 //! Utilities to make working with directory and file paths easier
 
+use std::slice;
 use std::str::FromStr;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use std::sync::LazyLock;
-use std::{slice, str};
 
 use delta_kernel_derive::internal_api;
 use percent_encoding::percent_decode_str;
@@ -186,7 +186,7 @@ impl AsUrl for Url {
     }
 }
 
-fn path_contains_delta_log_dir(mut path_segments: str::Split<'_, char>) -> bool {
+fn path_contains_delta_log_dir(mut path_segments: std::str::Split<'_, char>) -> bool {
     path_segments.any(|p| p == DELTA_LOG_DIR)
 }
 
@@ -637,7 +637,7 @@ impl LogRoot {
         &self,
         version: Version,
     ) -> KernelResult<ParsedLogPath<Url>> {
-        let uuid = Uuid::new_v4();
+        let uuid = uuid::Uuid::new_v4();
         let filename = format!("{version:020}.{uuid}.json");
         let path = self.log_root().join(STAGED_COMMITS_DIR)?.join(&filename)?;
         ParsedLogPath::new(path).ok_or_else(|| {
@@ -648,7 +648,6 @@ impl LogRoot {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -727,18 +726,18 @@ pub(crate) mod tests {
 
     fn table_root_dir_url() -> Url {
         let path = PathBuf::from("./tests/data/table-with-dv-small/");
-        let path = fs::canonicalize(path).unwrap();
+        let path = std::fs::canonicalize(path).unwrap();
         assert!(path.is_dir());
-        let url = Url::from_directory_path(path).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         assert!(url.path().ends_with('/'));
         url
     }
 
     fn table_log_dir_url() -> Url {
         let path = PathBuf::from("./tests/data/table-with-dv-small/_delta_log/");
-        let path = fs::canonicalize(path).unwrap();
+        let path = std::fs::canonicalize(path).unwrap();
         assert!(path.is_dir());
-        let url = Url::from_directory_path(path).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         assert!(url.path().ends_with('/'));
         url
     }
@@ -989,7 +988,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let parsed_path =
-            ParsedLogPath::create_parsed_published_commit(&Url::parse(table_root).unwrap(), 0);
+            ParsedLogPath::create_parsed_published_commit(&url::Url::parse(table_root).unwrap(), 0);
 
         let result = parsed_path.read_in_commit_timestamp(&engine);
         match expected {
@@ -1016,7 +1015,7 @@ pub(crate) mod tests {
         #[case] read: fn(&ParsedLogPath<FileMeta>, &dyn Engine) -> KernelResult<()>,
     ) {
         let engine = SyncEngine::new();
-        let table_url = Url::try_from("file:///tmp/test_table").unwrap();
+        let table_url = url::Url::try_from("file:///tmp/test_table").unwrap();
         let checkpoint_path = table_url
             .join("_delta_log/00000000000000000000.checkpoint.parquet")
             .unwrap();
@@ -1091,7 +1090,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let parsed_path = ParsedLogPath::create_parsed_published_commit(
-            &Url::parse(table_root).unwrap(),
+            &url::Url::parse(table_root).unwrap(),
             commit_version,
         );
 

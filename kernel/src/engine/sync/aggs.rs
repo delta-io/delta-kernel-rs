@@ -1,6 +1,5 @@
 //! Aggregate evaluation for the synchronous plan executor.
 
-use std::any;
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -416,7 +415,7 @@ fn downcast_state<T: 'static>(state: &dyn Any) -> KernelResult<&T> {
     state.downcast_ref().ok_or_else(|| {
         KernelError::generic(format!(
             "Aggregate state is not a {}",
-            any::type_name::<T>()
+            std::any::type_name::<T>()
         ))
     })
 }
@@ -425,7 +424,7 @@ fn downcast_state_mut<T: 'static>(state: &mut dyn Any) -> KernelResult<&mut T> {
     state.downcast_mut().ok_or_else(|| {
         KernelError::generic(format!(
             "Aggregate state is not a {}",
-            any::type_name::<T>()
+            std::any::type_name::<T>()
         ))
     })
 }
@@ -436,9 +435,10 @@ mod tests {
     use test_utils::{assert_batches_sorted_eq, sort_lines};
 
     use super::*;
+    use crate::arrow;
     use crate::arrow::array::{BooleanArray, StringArray, StructArray};
-    use crate::arrow::buffer::{BooleanBuffer, NullBuffer};
-    use crate::arrow::datatypes::{Field, Fields};
+    use crate::arrow::buffer::NullBuffer;
+    use crate::arrow::datatypes::Field;
     use crate::expressions::column_name;
     use crate::schema::schema_ref;
 
@@ -484,7 +484,7 @@ mod tests {
     fn first_non_null_on_struct_field(
         #[values(false, true)] all_children_null: bool,
     ) -> KernelResult<()> {
-        let fields: Fields = vec![
+        let fields: arrow::datatypes::Fields = vec![
             Arc::new(Field::new("path", ArrowDataType::Utf8, true)),
             Arc::new(Field::new("size", ArrowDataType::Int64, true)),
         ]
@@ -816,11 +816,11 @@ mod tests {
             Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
         )]));
         // Make the middle struct itself NULL while keeping child arrays aligned.
-        let validity = BooleanBuffer::from(vec![true, false, true]);
+        let validity = arrow::buffer::BooleanBuffer::from(vec![true, false, true]);
         let structs = Arc::new(StructArray::new(
             nested.fields().clone(),
             nested.columns().to_vec(),
-            Some(NullBuffer::new(validity)),
+            Some(arrow::buffer::NullBuffer::new(validity)),
         ));
         let input = RecordBatch::try_from_iter([("payload", structs as ArrayRef)])?;
         let aggregate = Aggregate {

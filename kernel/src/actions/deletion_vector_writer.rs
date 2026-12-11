@@ -7,7 +7,6 @@ use std::io::Write;
 
 use bytes::Bytes;
 use roaring::RoaringTreemap;
-use roaring::treemap::IntoIter;
 
 use crate::actions::deletion_vector::{
     DeletionVectorDescriptor, DeletionVectorPath, DeletionVectorStorageType, create_dv_crc32,
@@ -154,7 +153,7 @@ impl KernelDeletionVector {
 }
 
 impl DeletionVector for KernelDeletionVector {
-    type IndexIterator = IntoIter;
+    type IndexIterator = roaring::treemap::IntoIter;
 
     fn into_iter(self) -> Self::IndexIterator {
         self.dv.into_iter()
@@ -371,11 +370,12 @@ impl<'a, W: Write> StreamingDeletionVectorWriter<'a, W> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use std::{fs, io, vec};
 
     use derive_more::Constructor;
 
     use super::*;
+    use crate::Engine;
+    use crate::engine::sync::SyncEngine;
 
     #[test]
     fn test_kernel_deletion_vector_new() {
@@ -445,8 +445,6 @@ mod tests {
         use tempfile::tempdir;
         use url::Url;
 
-        use crate::Engine;
-
         // Create a temporary directory and file
         let temp_dir = tempdir().unwrap();
         let table_url = Url::from_directory_path(temp_dir.path()).unwrap();
@@ -456,7 +454,7 @@ mod tests {
 
         // Create parent directory if it doesn't exist
         if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent).unwrap();
+            std::fs::create_dir_all(parent).unwrap();
         }
 
         let mut file = File::create(&file_path).unwrap();
@@ -475,7 +473,7 @@ mod tests {
         assert!(write_result.size_in_bytes > 0); // Still has magic number
 
         // Read back using the descriptor to verify empty bitmap can be read
-        use crate::engine::sync::SyncEngine;
+
         let engine = SyncEngine::new();
         let storage = engine.storage_handler();
 
@@ -506,24 +504,24 @@ mod tests {
 
         // Read size
         let mut size_buf = [0u8; 4];
-        io::Read::read_exact(&mut cursor, &mut size_buf).unwrap();
+        std::io::Read::read_exact(&mut cursor, &mut size_buf).unwrap();
         let size = u32::from_be_bytes(size_buf);
         assert_eq!(size, descriptor.size_in_bytes as u32);
 
         // Read magic
         let mut magic_buf = [0u8; 4];
-        io::Read::read_exact(&mut cursor, &mut magic_buf).unwrap();
+        std::io::Read::read_exact(&mut cursor, &mut magic_buf).unwrap();
         let magic = u32::from_le_bytes(magic_buf);
         assert_eq!(magic, 1681511377);
 
         // Read the serialized data (size includes magic, so actual data is size - 4)
         let serialized_data_len = (size - 4) as usize;
         let mut serialized_data = vec![0u8; serialized_data_len];
-        io::Read::read_exact(&mut cursor, &mut serialized_data).unwrap();
+        std::io::Read::read_exact(&mut cursor, &mut serialized_data).unwrap();
 
         // Read and verify CRC32 checksum
         let mut crc_buf = [0u8; 4];
-        io::Read::read_exact(&mut cursor, &mut crc_buf).unwrap();
+        std::io::Read::read_exact(&mut cursor, &mut crc_buf).unwrap();
         let stored_checksum = u32::from_be_bytes(crc_buf);
 
         // Calculate expected checksum (must include magic + serialized data)
@@ -552,7 +550,7 @@ mod tests {
         }
 
         impl DeletionVector for TestDV {
-            type IndexIterator = vec::IntoIter<u64>;
+            type IndexIterator = std::vec::IntoIter<u64>;
 
             fn into_iter(self) -> Self::IndexIterator {
                 self.indexes.into_iter()
@@ -581,8 +579,6 @@ mod tests {
         use tempfile::tempdir;
         use url::Url;
 
-        use crate::Engine;
-
         // Custom DeletionVector implementation that wraps an array of u64
         #[derive(Constructor)]
         struct ArrayDeletionVector {
@@ -590,7 +586,7 @@ mod tests {
         }
 
         impl DeletionVector for ArrayDeletionVector {
-            type IndexIterator = vec::IntoIter<u64>;
+            type IndexIterator = std::vec::IntoIter<u64>;
 
             fn into_iter(self) -> Self::IndexIterator {
                 self.deleted_rows.into_iter()
@@ -610,7 +606,7 @@ mod tests {
 
         // Create parent directory if it doesn't exist
         if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent).unwrap();
+            std::fs::create_dir_all(parent).unwrap();
         }
 
         let mut file = File::create(&file_path).unwrap();
@@ -631,7 +627,7 @@ mod tests {
         assert!(write_result.size_in_bytes > 0);
 
         // Read back using the descriptor to verify the data was written correctly
-        use crate::engine::sync::SyncEngine;
+
         let engine = SyncEngine::new();
         let storage = engine.storage_handler();
 
@@ -733,8 +729,6 @@ mod tests {
         use tempfile::tempdir;
         use url::Url;
 
-        use crate::Engine;
-
         // Create a temporary directory and file
         let temp_dir = tempdir().unwrap();
         let table_url = Url::from_directory_path(temp_dir.path()).unwrap();
@@ -744,7 +738,7 @@ mod tests {
 
         // Create parent directory if it doesn't exist
         if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent).unwrap();
+            std::fs::create_dir_all(parent).unwrap();
         }
 
         let mut file = File::create(&file_path).unwrap();
@@ -772,7 +766,7 @@ mod tests {
         drop(file); // Ensure file is closed
 
         // Create a storage handler using sync engine
-        use crate::engine::sync::SyncEngine;
+
         let engine = SyncEngine::new();
         let storage = engine.storage_handler();
 

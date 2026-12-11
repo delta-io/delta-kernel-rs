@@ -1,20 +1,18 @@
 //! Integration tests that verify kernel-written files are referenced by relative path.
 
 use std::collections::HashMap;
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::Snapshot;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table as create_table_txn;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
-    begin_transaction_with, create_table_and_load_snapshot, read_add_infos, read_scan,
-    test_table_setup, write_batch_to_table,
+    begin_transaction_with, create_table_and_load_snapshot, read_add_infos, test_table_setup,
+    write_batch_to_table,
 };
 use url::Url;
 
@@ -25,11 +23,11 @@ async fn write_batch_to_table_simple(
     snapshot: &Arc<Snapshot>,
     engine: &DefaultEngine<TokioBackgroundExecutor>,
     data: RecordBatch,
-) -> Result<Arc<Snapshot>, Box<dyn error::Error>> {
+) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
     let mut txn = begin_transaction_with(
         snapshot.clone(),
         engine,
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "test",
         true,
         |builder| builder,
@@ -44,7 +42,7 @@ async fn write_batch_to_table_simple(
 }
 
 #[tokio::test]
-async fn test_write_uses_relative_paths_and_readback() -> Result<(), Box<dyn error::Error>> {
+async fn test_write_uses_relative_paths_and_readback() -> Result<(), Box<dyn std::error::Error>> {
     let schema = get_simple_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
@@ -68,7 +66,7 @@ async fn test_write_uses_relative_paths_and_readback() -> Result<(), Box<dyn err
 
     // Verify data is readable via scan
     let scan = snapshot.scan_builder().build()?;
-    let batches = read_scan(&scan, engine)?;
+    let batches = test_utils::read_scan(&scan, engine)?;
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].num_rows(), 3);
 
@@ -76,8 +74,8 @@ async fn test_write_uses_relative_paths_and_readback() -> Result<(), Box<dyn err
 }
 
 #[tokio::test]
-async fn test_multiple_files_in_commit_all_use_relative_paths() -> Result<(), Box<dyn error::Error>>
-{
+async fn test_multiple_files_in_commit_all_use_relative_paths()
+-> Result<(), Box<dyn std::error::Error>> {
     let schema = get_simple_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
@@ -86,7 +84,7 @@ async fn test_multiple_files_in_commit_all_use_relative_paths() -> Result<(), Bo
     let mut txn = begin_transaction_with(
         snapshot.clone(),
         engine.as_ref(),
-        UpdateTableOperation::Write,
+        delta_kernel::transaction::UpdateTableOperation::Write,
         "test",
         true,
         |builder| builder,
@@ -119,7 +117,7 @@ async fn test_multiple_files_in_commit_all_use_relative_paths() -> Result<(), Bo
 
 #[tokio::test]
 async fn test_multiple_commits_with_relative_paths_all_readable()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let schema = get_simple_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let mut snapshot =
@@ -136,7 +134,7 @@ async fn test_multiple_commits_with_relative_paths_all_readable()
     }
 
     let scan = snapshot.scan_builder().build()?;
-    let batches = read_scan(&scan, engine)?;
+    let batches = test_utils::read_scan(&scan, engine)?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 6);
 
@@ -144,7 +142,8 @@ async fn test_multiple_commits_with_relative_paths_all_readable()
 }
 
 #[tokio::test]
-async fn test_create_table_with_data_uses_relative_paths() -> Result<(), Box<dyn error::Error>> {
+async fn test_create_table_with_data_uses_relative_paths() -> Result<(), Box<dyn std::error::Error>>
+{
     let schema = get_simple_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
@@ -172,7 +171,7 @@ async fn test_create_table_with_data_uses_relative_paths() -> Result<(), Box<dyn
 
     // Verify data is readable
     let scan = snapshot.scan_builder().build()?;
-    let batches = read_scan(&scan, engine)?;
+    let batches = test_utils::read_scan(&scan, engine)?;
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].num_rows(), 2);
 

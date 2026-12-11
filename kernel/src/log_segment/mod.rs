@@ -5,11 +5,9 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::num::NonZero;
 use std::sync::{Arc, LazyLock};
-use std::{iter, mem, slice, time};
 
 use delta_kernel_derive::internal_api;
 use itertools::Itertools;
-use serde_json::from_str;
 use tracing::{debug, info, trace, warn};
 use url::Url;
 
@@ -516,7 +514,7 @@ impl LogSegment {
             _ => None,
         })?;
         let raw = tags.get(SIDECAR_FILE_SCHEMA_TAG)?;
-        from_str::<StructType>(raw)
+        serde_json::from_str::<StructType>(raw)
             .inspect_err(|e| warn!("Unparseable sidecarFileSchema tag, ignoring: {e}"))
             .ok()
     }
@@ -566,7 +564,7 @@ impl LogSegment {
         time_travel_version: impl Into<Option<Version>>,
         metric_context: SnapshotLoadMetricContext,
     ) -> Result<Self> {
-        let start = time::Instant::now();
+        let start = std::time::Instant::now();
         let build = || {
             let checkpoint_hint =
                 LastCheckpointHint::try_read(storage, &log_root, &metric_context)?;
@@ -1295,7 +1293,7 @@ impl LogSegment {
                 "this log segment does not list that commit",
             )
         })?;
-        let files = slice::from_ref(&commit.location);
+        let files = std::slice::from_ref(&commit.location);
         let batches =
             engine
                 .json_handler()
@@ -1406,7 +1404,7 @@ impl LogSegment {
         // Create an iterator sorted in ascending order by (initial version, end version), e.g.
         // [00.json, 00.09.compacted.json, 00.99.compacted.json, 01.json, 02.json, ..., 10.json,
         //  10.19.compacted.json, 11.json, ...]
-        let all_files = Itertools::merge_by(commits, compactions, |path_a, path_b| {
+        let all_files = itertools::Itertools::merge_by(commits, compactions, |path_a, path_b| {
             path_a.version <= path_b.version
         })
         .filter(|path| oldest_exclusive.is_none_or(|oldest| path.version > oldest));
@@ -1797,7 +1795,7 @@ impl LogSegment {
             }
             // This is the case when there are no checkpoints in the log segment
             // so we return an empty iterator
-            None => Box::new(iter::empty()),
+            None => Box::new(std::iter::empty()),
         };
 
         // Read sidecars with the same schema as checkpoint (including stats_parsed if available).
@@ -1811,7 +1809,7 @@ impl LogSegment {
                 meta_predicate,
             )?
         } else {
-            Box::new(iter::empty())
+            Box::new(std::iter::empty())
         };
 
         // Chain checkpoint batches with sidecar batches.
@@ -1849,12 +1847,12 @@ impl LogSegment {
         // Read checkpoint with just the sidecar column
         let batches = match checkpoint.extension.as_str() {
             "json" => engine.json_handler().read_json_files(
-                slice::from_ref(&checkpoint.location),
+                std::slice::from_ref(&checkpoint.location),
                 Self::sidecar_read_schema(),
                 None,
             )?,
             "parquet" => engine.parquet_handler().read_parquet_files(
-                slice::from_ref(&checkpoint.location),
+                std::slice::from_ref(&checkpoint.location),
                 Self::sidecar_read_schema(),
                 None,
             )?,
@@ -2332,7 +2330,7 @@ impl LogSegment {
             checkpoint_version,
             log_root,
             last_checkpoint_metadata,
-            listed: mem::take(listed_files),
+            listed: std::mem::take(listed_files),
         };
 
         if has_compactions

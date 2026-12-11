@@ -298,7 +298,6 @@ impl FileSizeHistogram {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use serde_json::{from_str, to_string, to_value};
     use test_utils::assert_result_error_with_message;
 
     use super::*;
@@ -468,8 +467,8 @@ mod tests {
     #[test]
     fn serde_round_trip_default_histogram() {
         let hist = FileSizeHistogram::create_default();
-        let json = to_string(&hist).unwrap();
-        let deserialized: FileSizeHistogram = from_str(&json).unwrap();
+        let json = serde_json::to_string(&hist).unwrap();
+        let deserialized: FileSizeHistogram = serde_json::from_str(&json).unwrap();
         assert_eq!(hist, deserialized);
     }
 
@@ -478,15 +477,15 @@ mod tests {
         let mut hist = FileSizeHistogram::create_default();
         hist.insert(500).unwrap();
         hist.insert(10_000_000).unwrap();
-        let json = to_string(&hist).unwrap();
-        let deserialized: FileSizeHistogram = from_str(&json).unwrap();
+        let json = serde_json::to_string(&hist).unwrap();
+        let deserialized: FileSizeHistogram = serde_json::from_str(&json).unwrap();
         assert_eq!(hist, deserialized);
     }
 
     #[test]
     fn serde_uses_camel_case_field_names() {
         let hist = FileSizeHistogram::try_new(vec![0, 100], vec![1, 2], vec![10, 200]).unwrap();
-        let json_value = to_value(&hist).unwrap();
+        let json_value = serde_json::to_value(&hist).unwrap();
         assert!(json_value.get("sortedBinBoundaries").is_some());
         assert!(json_value.get("fileCounts").is_some());
         assert!(json_value.get("totalBytes").is_some());
@@ -503,7 +502,7 @@ mod tests {
             "fileCounts": [10, 0, 0],
             "totalBytes": [5259, 0, 0]
         }"#;
-        let hist: FileSizeHistogram = from_str(json).unwrap();
+        let hist: FileSizeHistogram = serde_json::from_str(json).unwrap();
         assert_eq!(hist.sorted_bin_boundaries, vec![0, 8192, 16384]);
         assert_eq!(hist.file_counts, vec![10, 0, 0]);
         assert_eq!(hist.total_bytes, vec![5259, 0, 0]);

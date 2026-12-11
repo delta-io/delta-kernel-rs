@@ -171,7 +171,6 @@ impl Validation for UnclusteredFile {
 
 #[cfg(test)]
 mod tests {
-    use std::iter;
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -243,7 +242,7 @@ mod tests {
         }
 
         assert_result_error_with_message(
-            StagedDataValidator::for_add_files(iter::empty(), Some(&mut uniqueness_validator))
+            StagedDataValidator::for_add_files(std::iter::empty(), Some(&mut uniqueness_validator))
                 .validate_batches(&adds),
             "multiple AddFile actions",
         );

@@ -1,7 +1,5 @@
 //! Winning commits and their published or catalog-ratified staged file locations.
 
-use std::{slice, vec};
-
 use url::Url;
 
 use crate::log_segment::{
@@ -147,7 +145,7 @@ impl From<WinningCommits> for Vec<WinningCommit> {
 
 impl IntoIterator for WinningCommits {
     type Item = WinningCommit;
-    type IntoIter = vec::IntoIter<WinningCommit>;
+    type IntoIter = std::vec::IntoIter<WinningCommit>;
     fn into_iter(self) -> Self::IntoIter {
         self.commits.into_iter()
     }
@@ -155,7 +153,7 @@ impl IntoIterator for WinningCommits {
 
 impl<'a> IntoIterator for &'a WinningCommits {
     type Item = &'a WinningCommit;
-    type IntoIter = slice::Iter<'a, WinningCommit>;
+    type IntoIter = std::slice::Iter<'a, WinningCommit>;
     fn into_iter(self) -> Self::IntoIter {
         self.commits.iter()
     }

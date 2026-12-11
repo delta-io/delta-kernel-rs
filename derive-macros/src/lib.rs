@@ -1,18 +1,14 @@
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use proc_macro::TokenStream as ProcMacroTokenStream;
-use proc_macro2::{Ident, Literal, Span, TokenStream};
-use quote::{ToTokens, format_ident, quote, quote_spanned};
+use proc_macro2::{Ident, Span, TokenStream};
+use quote::{format_ident, quote, quote_spanned};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::token::Pub;
 use syn::{
-    Attribute, Data, DataStruct, DeriveInput, Error, Expr, ExprLit, Field, Fields, GenericArgument,
-    Index, Item, ItemMacro, Lit, Meta, PathArguments, PathSegment, Token, Type, Visibility,
-    parse_macro_input,
+    Attribute, Data, DataStruct, DeriveInput, Error, Expr, ExprLit, Field, Fields, Item, ItemMacro,
+    Lit, Meta, PathArguments, Token, Type, Visibility, parse_macro_input,
 };
 
 mod enum_derives;
@@ -23,7 +19,7 @@ mod schema_macro;
 /// and an expression; invalid syntax or constructors produce a compile error.
 #[doc(hidden)]
 #[proc_macro]
-pub fn expr(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn expr(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     expr_macro::expand(input.into())
         .unwrap_or_else(Error::into_compile_error)
         .into()
@@ -32,14 +28,14 @@ pub fn expr(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
 // Builds a `StructType`; see `delta_kernel::schema::schema` re-export for details.
 #[doc(hidden)]
 #[proc_macro]
-pub fn schema(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn schema(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     schema_macro::parse_schema(input, false, |block| block)
 }
 
 // Fallible version of `schema!`; see `delta_kernel::schema::try_schema` re-export for details.
 #[doc(hidden)]
 #[proc_macro]
-pub fn try_schema(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn try_schema(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     // Wrap the block in a closure that anchors the block's `?` operators
     schema_macro::parse_schema(input, true, |block| {
         quote! { (|| -> delta_kernel::KernelResult<_> #block)() }
@@ -49,14 +45,14 @@ pub fn try_schema(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
 // `Arc`-wrapped `schema!`; see `delta_kernel::schema::schema_ref` for details.
 #[doc(hidden)]
 #[proc_macro]
-pub fn schema_ref(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn schema_ref(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     schema_macro::parse_schema(input, false, |block| quote!(::std::sync::Arc::new(#block)))
 }
 
 // `LazyLock<SchemaRef>`-wrapped `schema!`; see `delta_kernel::schema::lazy_schema_ref`.
 #[doc(hidden)]
 #[proc_macro]
-pub fn lazy_schema_ref(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn lazy_schema_ref(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     schema_macro::parse_schema(
         input,
         false,
@@ -68,7 +64,7 @@ pub fn lazy_schema_ref(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
 /// dot-separated path, split into individual segments; every other (constant) argument is taken as
 /// a single segment, validated at const-eval time. All segments must match `[a-zA-Z0-9_]+`.
 #[proc_macro]
-pub fn column_name_segments(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn column_name_segments(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     column_name_segments_impl(input.into())
         .unwrap_or_else(Error::into_compile_error)
         .into()
@@ -93,7 +89,7 @@ fn column_name_segments_impl(input: TokenStream) -> Result<TokenStream, Error> {
             }) => {
                 for segment in lit_str.value().split('.') {
                     validate_single_segment(segment, lit_str.span())?;
-                    let literal = Literal::string(segment);
+                    let literal = proc_macro2::Literal::string(segment);
                     emitted.push(quote_spanned! { lit_str.span() => #literal });
                 }
             }
@@ -165,7 +161,7 @@ fn validate_single_segment(segment: &str, span: Span) -> Result<(), Error> {
         schema_rename
     )
 )]
-pub fn derive_to_schema(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn derive_to_schema(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let struct_ident = &input.ident;
     let schema_fields = match &input.data {
@@ -203,7 +199,7 @@ pub fn derive_to_schema(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
             }
         }
     };
-    ProcMacroTokenStream::from(output)
+    proc_macro::TokenStream::from(output)
 }
 
 // turn our struct name into the schema name, goes from snake_case to camelCase
@@ -274,7 +270,7 @@ fn get_named_attr_id(
 
 /// Check if a path segment is `Option<{inner}<..>>` (e.g. `Option<HashMap<K, V>>`), matching on the
 /// inner type's last segment identifier.
-fn is_option_of(seg: &PathSegment, inner: &str) -> bool {
+fn is_option_of(seg: &syn::PathSegment, inner: &str) -> bool {
     if seg.ident != "Option" {
         return false;
     }
@@ -282,7 +278,7 @@ fn is_option_of(seg: &PathSegment, inner: &str) -> bool {
         return false;
     };
     // Option has exactly one type argument
-    let Some(GenericArgument::Type(Type::Path(inner_type))) = angle_args.args.first() else {
+    let Some(syn::GenericArgument::Type(Type::Path(inner_type))) = angle_args.args.first() else {
         return false;
     };
     inner_type
@@ -293,7 +289,7 @@ fn is_option_of(seg: &PathSegment, inner: &str) -> bool {
 }
 
 /// Check if a path segment is a list-shaped type: `Vec<T>` or `Option<Vec<T>>`.
-fn is_list_segment(seg: &PathSegment) -> bool {
+fn is_list_segment(seg: &syn::PathSegment) -> bool {
     seg.ident == "Vec" || is_option_of(seg, "Vec")
 }
 
@@ -467,7 +463,7 @@ fn gen_schema_fields(data: &Data, span: Span) -> Result<TokenStream, Error> {
     IntoStructData,
     attributes(allow_null_container_values, skip_schema, schema_rename)
 )]
-pub fn into_struct_data_derive(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn into_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     if matches!(input.data, Data::Enum(_)) {
         return enum_derives::into_struct_data(&input)
@@ -549,7 +545,7 @@ fn struct_data_encoder(
     TryFromStructData,
     attributes(allow_null_container_values, skip_schema, schema_rename)
 )]
-pub fn try_from_struct_data_derive(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn try_from_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     try_from_struct_data_impl(&input)
         .unwrap_or_else(Error::into_compile_error)
@@ -606,7 +602,7 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
 /// Collector structs must use concrete field types. Payload rows need both struct and scalar
 /// conversions, as generated by `TryFromStructData`.
 #[proc_macro_derive(TryFromStructRows)]
-pub fn try_from_struct_rows_derive(input: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn try_from_struct_rows_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     try_from_struct_rows_impl(&input)
         .unwrap_or_else(Error::into_compile_error)
@@ -628,7 +624,7 @@ fn try_from_struct_rows_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
         .iter()
         .map(|field| field.ident.as_ref().map(get_schema_name))
         .collect();
-    let mut seen = HashSet::new();
+    let mut seen = std::collections::HashSet::new();
     for field in names.iter().flatten() {
         if !seen.insert(field.to_string().to_lowercase()) {
             return Err(Error::new(field.span(), "duplicate schema field name"));
@@ -636,7 +632,7 @@ fn try_from_struct_rows_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
     }
 
     let row_name = format_ident!("__{}Row", name);
-    let indices: Vec<_> = (0..fields.len()).map(Index::from).collect();
+    let indices: Vec<_> = (0..fields.len()).map(syn::Index::from).collect();
     let where_clause = &input.generics.where_clause;
     let output = quote! {
         const _: () = {
@@ -696,7 +692,7 @@ fn try_from_struct_rows_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
 
 fn struct_data_decoder(
     struct_name: &Ident,
-    field_types: impl IntoIterator<Item = impl ToTokens>,
+    field_types: impl IntoIterator<Item = impl quote::ToTokens>,
     result: TokenStream,
 ) -> TokenStream {
     let field_types = field_types.into_iter();
@@ -788,7 +784,10 @@ fn struct_data_decoder(
 /// pub use __identity_<hash> as identity;
 /// ```
 #[proc_macro_attribute]
-pub fn pub_macro(_attr: ProcMacroTokenStream, item: ProcMacroTokenStream) -> ProcMacroTokenStream {
+pub fn pub_macro(
+    _attr: proc_macro::TokenStream,
+    item: proc_macro::TokenStream,
+) -> proc_macro::TokenStream {
     let input = parse_macro_input!(item as Item);
     expand_attribute(input, pub_macro_impl).into()
 }
@@ -804,9 +803,9 @@ pub fn pub_macro(_attr: ProcMacroTokenStream, item: ProcMacroTokenStream) -> Pro
 /// cfg-gated `pub mod` / `pub(crate) mod` for module visibility control instead.
 #[proc_macro_attribute]
 pub fn internal_api(
-    _attr: ProcMacroTokenStream,
-    item: ProcMacroTokenStream,
-) -> ProcMacroTokenStream {
+    _attr: proc_macro::TokenStream,
+    item: proc_macro::TokenStream,
+) -> proc_macro::TokenStream {
     let input = parse_macro_input!(item as Item);
     expand_attribute(input, internal_api_impl).into()
 }
@@ -912,14 +911,14 @@ fn make_public(mut item: Item) -> Result<Item, Error> {
     /// it as user-written code and normal lints apply. We want this because it allows us to catch
     /// "private_in_public" violations that are tricky to notice when just slapping
     /// `#[internal_api]` on something.
-    fn set_pub(vis: &mut Visibility, span: Span) -> Result<(), Error> {
+    fn set_pub(vis: &mut Visibility, span: Span) -> Result<(), syn::Error> {
         if matches!(vis, Visibility::Public(_)) {
             return Err(Error::new(
                 vis.span(),
                 "ineligible for #[internal_api]: item is already public",
             ));
         }
-        *vis = Visibility::Public(Pub { span });
+        *vis = Visibility::Public(syn::token::Pub { span });
         Ok(())
     }
 
@@ -952,7 +951,7 @@ fn make_public(mut item: Item) -> Result<Item, Error> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use syn::{parse_quote, parse_str};
+    use syn::parse_quote;
 
     use super::*;
 
@@ -969,7 +968,7 @@ mod tests {
         #[case] source: &str,
         #[case] expected: &str,
     ) {
-        let input = parse_str::<DeriveInput>(source).unwrap();
+        let input = syn::parse_str::<DeriveInput>(source).unwrap();
         let error = try_from_struct_rows_impl(&input).unwrap_err();
         assert_eq!(error.to_string(), expected);
     }
@@ -1073,7 +1072,7 @@ mod tests {
     /// errors are embedded as `compile_error!` tokens in that string; `Err` only signals that the
     /// input itself failed to parse as a `DeriveInput`.
     fn schema_fields_tokens(input: &str) -> Result<String, String> {
-        let input = parse_str::<DeriveInput>(input).map_err(|e| e.to_string())?;
+        let input = syn::parse_str::<DeriveInput>(input).map_err(|e| e.to_string())?;
         let tokens = gen_schema_fields(&input.data, input.ident.span())
             .unwrap_or_else(|e| e.to_compile_error());
         Ok(tokens.to_string())
@@ -1186,7 +1185,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         let input = format!("struct TestStruct {{ {attribute} field: String }}");
-        let input = parse_str::<DeriveInput>(&input).unwrap();
+        let input = syn::parse_str::<DeriveInput>(&input).unwrap();
         let error =
             try_from_struct_data_fields(&input.data, "TryFromStructData", input.ident.span())
                 .unwrap_err();

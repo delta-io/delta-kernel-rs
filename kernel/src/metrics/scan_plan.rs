@@ -6,10 +6,6 @@ use std::sync::Arc;
 use serde::Deserialize;
 #[cfg(any(feature = "declarative-plans", test))]
 use serde::Serialize;
-#[cfg(any(feature = "declarative-plans", test))]
-use serde_json::to_string;
-use serde_json::{Deserializer as JsonDeserializer, Result as JsonResult, from_str};
-use serde_stacker::Deserializer as StackerDeserializer;
 use strum::{AsRefStr, Display as StrumDisplay, EnumString, IntoStaticStr};
 #[cfg(any(feature = "declarative-plans", test))]
 use tracing::field::Empty;
@@ -18,7 +14,6 @@ use tracing::field::{Field, Visit};
 use tracing::info_span;
 use tracing::span::Attributes;
 use tracing::warn;
-use url::Url;
 
 use super::{MetricContext, MetricId};
 use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
@@ -286,7 +281,7 @@ impl ScanPlanReport {
                 }
             }
             "stats_columns" => {
-                let columns: Vec<ColumnName> = from_str(value).map_err(|_| ())?;
+                let columns: Vec<ColumnName> = serde_json::from_str(value).map_err(|_| ())?;
                 match &mut metadata.stats.struct_stats {
                     StructStats::AllIndexed { extra_indexed } => *extra_indexed = columns,
                     StructStats::Columns { requested } => *requested = columns,
@@ -295,7 +290,7 @@ impl ScanPlanReport {
                 }
             }
             "collation_stats" => {
-                metadata.stats.collation_stats = from_str(value).map_err(|_| ())?
+                metadata.stats.collation_stats = serde_json::from_str(value).map_err(|_| ())?
             }
             "checkpoint_source" => {
                 self.checkpoint.get_or_insert_default().source =
@@ -313,7 +308,7 @@ impl ScanPlanReport {
 
 #[cfg(any(feature = "declarative-plans", test))]
 fn json_field<T: Serialize + ?Sized>(value: &T) -> Option<String> {
-    to_string(value)
+    serde_json::to_string(value)
         .map_err(|error| {
             warn!(%error, "Failed to encode metric JSON field");
         })
@@ -338,18 +333,18 @@ pub(super) fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
     ))
 }
 
-pub(super) fn checkpoint_info_from_json(value: &str) -> JsonResult<CheckpointInfo> {
+pub(super) fn checkpoint_info_from_json(value: &str) -> serde_json::Result<CheckpointInfo> {
     type Fields = (
         bool,
         SchemaRef,
-        Vec<(Url, i64, u64)>,
+        Vec<(url::Url, i64, u64)>,
         u64,
         Box<LastCheckpointHint>,
     );
-    let mut deserializer = JsonDeserializer::from_str(value);
+    let mut deserializer = serde_json::Deserializer::from_str(value);
     deserializer.disable_recursion_limit();
     let (v2, leaf_checkpoint_schema, sidecars, size_in_bytes, last_checkpoint) =
-        Fields::deserialize(StackerDeserializer::new(&mut deserializer))?;
+        Fields::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
     deserializer.end()?;
     Ok(CheckpointInfo {
         checkpoint_type: if v2 {

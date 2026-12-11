@@ -204,14 +204,18 @@ mod execution_tests;
 mod tests {
     use ::test_utils::record_batch_to_bytes;
     use delta_kernel_derive::{ToSchema, TryFromStructData};
-    use futures::executor::block_on;
-    use serde_json::{Value, from_str, from_value, json};
+    use serde_json::json;
     use url::Url;
 
     use super::execution_tests::{declarative_metadata, metadata_row_count};
     use super::*;
     use crate::actions::LOG_ADD_SCHEMA;
-    use crate::arrow::array::{Array as _, AsArray as _, StringArray, StructArray};
+    use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
+    use crate::arrow::array::{
+        Array, AsArray as _, BooleanArray, Int64Array, RecordBatch, StringArray as SA, StringArray,
+        StructArray,
+    };
+    use crate::arrow::datatypes::{DataType as ADT, Field, Fields, Schema};
     use crate::checkpoint::CheckpointKind;
     use crate::checkpoint::collation_stats::source_collation_stats;
     use crate::crc::Crc;
@@ -223,6 +227,7 @@ mod tests {
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
+    use crate::parquet::arrow::arrow_writer::ArrowWriter;
     use crate::plans::PlanExecutorExt as _;
     use crate::plans::ir::nodes::{FileType, Operator, Project};
     use crate::plans::ir::plan::PlanNode;
@@ -365,13 +370,6 @@ mod tests {
 
     // One add with JSON stats and no `stats_parsed`.
     fn write_parquet_checkpoint(store: &Arc<InMemory>, path: &str) -> KernelResult<()> {
-        use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
-        use crate::arrow::array::{
-            Array, BooleanArray, Int64Array, RecordBatch, StringArray as SA,
-        };
-        use crate::arrow::datatypes::{DataType as ADT, Field, Fields, Schema};
-        use crate::parquet::arrow::arrow_writer::ArrowWriter;
-
         // An empty (non-null) `partitionValues` map for the single row; the canonical add schema
         // requires the field, so the checkpoint file must physically carry it. The inner field
         // names must match kernel's map convention (`key_value` / `key` / `value`).
@@ -427,7 +425,7 @@ mod tests {
         let mut writer = ArrowWriter::try_new(&mut buf, schema, None)?;
         writer.write(&batch)?;
         writer.close()?;
-        block_on(store.put(&Path::from(path), buf.into()))?;
+        futures::executor::block_on(store.put(&Path::from(path), buf.into()))?;
         Ok(())
     }
 
@@ -723,7 +721,7 @@ mod tests {
             .iter()
             .map(|add| json!({"add": add}).to_string())
             .collect::<Vec<_>>();
-        block_on(async {
+        futures::executor::block_on(async {
             store
                 .put(
                     &Path::from("_delta_log/00000000000000000000.json"),
@@ -776,7 +774,7 @@ mod tests {
             .with_table_root("memory:///")
             .with_version(1)
             .try_build()?;
-        let all_files = from_value(json!(adds)).map_err(KernelError::from)?;
+        let all_files = serde_json::from_value(json!(adds)).map_err(KernelError::from)?;
         let crc = (base == "crc").then(|| {
             Arc::new(Crc {
                 version: 0,
@@ -853,7 +851,7 @@ mod tests {
         #[case] native_type: DataType,
         #[case] expected: &str,
         #[case] expected_native: &str,
-        #[case] source_json: Option<Value>,
+        #[case] source_json: Option<serde_json::Value>,
         #[case] native_is_null: bool,
         #[case] output_stats: StatsOptions,
     ) -> Result<()> {
@@ -872,7 +870,7 @@ mod tests {
                 )?),
             },
         };
-        let stats = |value: Value| {
+        let stats = |value: serde_json::Value| {
             serde_json::json!({
                 "numRecords": 1,
                 "minValues": {"x": value},
@@ -889,7 +887,7 @@ mod tests {
             "stats_parsed": (!native_is_null).then(|| stats(1.into())),
         }});
         let batch = parse_json_impl(&StringArray::from(vec![add.to_string()]), file_schema)?;
-        block_on(store.put(
+        futures::executor::block_on(store.put(
             &Path::from("_delta_log/00000000000000000000.checkpoint.parquet"),
             record_batch_to_bytes(&batch).into(),
         ))
@@ -905,11 +903,12 @@ mod tests {
         let expected_native = StructArray::from(parse_json_impl(&native, stats_schema)?);
         for batch in batches {
             let json = batch.column_by_name(STATS).unwrap().as_string::<i32>();
-            if source_json.as_ref().is_some_and(Value::is_null) {
+            if source_json.as_ref().is_some_and(serde_json::Value::is_null) {
                 assert!(json.is_null(0));
             } else {
                 assert_eq!(
-                    from_str::<Value>(json.value(0)).map_err(KernelError::from)?,
+                    serde_json::from_str::<serde_json::Value>(json.value(0))
+                        .map_err(KernelError::from)?,
                     source_json
                         .clone()
                         .unwrap_or_else(|| stats(expected.into())),
@@ -985,7 +984,7 @@ mod tests {
         let json = StringArray::from(vec![add.to_string()]);
         let batch = parse_json_impl(&json, file_schema)?;
         let store = Arc::new(InMemory::new());
-        block_on(store.put(
+        futures::executor::block_on(store.put(
             &Path::from("_delta_log/00000000000000000000.checkpoint.parquet"),
             record_batch_to_bytes(&batch).into(),
         ))

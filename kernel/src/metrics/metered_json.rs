@@ -8,10 +8,9 @@
 //! Outcomes describe the entire handler request. A failure is reported for every requested path;
 //! it does not identify which file failed or how far reading progressed.
 
-use std::fmt;
 use std::sync::Arc;
 
-use tracing::{Dispatch, Level, dispatcher};
+use tracing::{Dispatch, Level};
 use url::Url;
 
 use crate::metrics::events::emit_json_read_completed;
@@ -42,8 +41,8 @@ impl MeteredJsonHandler {
     }
 }
 
-impl fmt::Debug for MeteredJsonHandler {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for MeteredJsonHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MeteredJsonHandler").finish_non_exhaustive()
     }
 }
@@ -120,7 +119,7 @@ impl JsonHandler for MeteredJsonHandler {
 
     fn write_json_file(
         &self,
-        path: &Url,
+        path: &url::Url,
         data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         overwrite: bool,
     ) -> KernelResult<FileSize> {
@@ -140,13 +139,13 @@ impl JsonReadTrace {
         }
         Some(Self {
             paths: files.iter().map(|file| file.location.clone()).collect(),
-            dispatch: dispatcher::get_default(Clone::clone),
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
         })
     }
 
     fn finish(&mut self, outcome: &'static str) {
         // Keep the initiating subscriber when a different thread consumes or drops the iterator.
-        dispatcher::with_default(&self.dispatch, || {
+        tracing::dispatcher::with_default(&self.dispatch, || {
             for path in self.paths.drain(..) {
                 tracing::debug!(name: "json_read_finished", path = path.as_str(), outcome);
             }
@@ -182,11 +181,9 @@ impl<I: Iterator<Item = KernelResult<Box<dyn EngineData>>>> Iterator for TracedJ
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::{iter, sync, thread};
 
     use rstest::rstest;
     use test_utils::JsonReadCapture;
-    use tracing::subscriber::DefaultGuard;
     use url::Url;
 
     use super::*;
@@ -202,7 +199,7 @@ mod tests {
     struct StubJsonHandler {
         /// Set when the cancellation-aware read variant is invoked, so a test can assert the
         /// metered wrapper forwards to it (rather than the plain read).
-        cancellation_read_called: sync::atomic::AtomicBool,
+        cancellation_read_called: std::sync::atomic::AtomicBool,
         write_size: Option<FileSize>,
         read_error: bool,
         batch_error: bool,
@@ -233,11 +230,11 @@ mod tests {
                 return Err(KernelError::generic("read failed"));
             }
             if self.batch_error {
-                return Ok(Box::new(iter::once(Err(KernelError::generic(
+                return Ok(Box::new(std::iter::once(Err(KernelError::generic(
                     "batch failed",
                 )))));
             }
-            Ok(Box::new(iter::empty()))
+            Ok(Box::new(std::iter::empty()))
         }
 
         fn read_json_files_with_cancellation(
@@ -248,7 +245,7 @@ mod tests {
             _cancellation_token: Option<CancellationTokenRef>,
         ) -> KernelResult<FileDataReadResultIterator> {
             self.cancellation_read_called
-                .store(true, sync::atomic::Ordering::SeqCst);
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.read_json_files(_files, _physical_schema, _predicate)
         }
 
@@ -271,7 +268,7 @@ mod tests {
         }
     }
 
-    fn install_capture() -> (Arc<CapturingReporter>, DefaultGuard) {
+    fn install_capture() -> (Arc<CapturingReporter>, tracing::subscriber::DefaultGuard) {
         let reporter = Arc::new(CapturingReporter::default());
         let guard = install_thread_local_metrics_reporter(reporter.clone());
         (reporter, guard)
@@ -318,7 +315,7 @@ mod tests {
                 }
             };
             if other_thread {
-                thread::spawn(consume).join().unwrap();
+                std::thread::spawn(consume).join().unwrap();
             } else {
                 consume();
             }
@@ -413,7 +410,7 @@ mod tests {
 
         assert!(
             stub.cancellation_read_called
-                .load(sync::atomic::Ordering::SeqCst),
+                .load(std::sync::atomic::Ordering::SeqCst),
             "metered wrapper must forward to the inner cancellation-aware read"
         );
         let events = reporter.events();
@@ -457,7 +454,7 @@ mod tests {
         let path = Url::parse("memory:///_delta_log/0.json").unwrap();
 
         let written_size = handler
-            .write_json_file(&path, Box::new(iter::empty()), false)
+            .write_json_file(&path, Box::new(std::iter::empty()), false)
             .unwrap();
 
         assert_eq!(written_size, 42);
@@ -471,7 +468,7 @@ mod tests {
         let path = Url::parse("memory:///_delta_log/0.json").unwrap();
 
         let error = handler
-            .write_json_file(&path, Box::new(iter::empty()), false)
+            .write_json_file(&path, Box::new(std::iter::empty()), false)
             .unwrap_err();
 
         assert!(error.to_string().contains("does not support writes"));

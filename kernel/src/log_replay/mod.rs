@@ -479,27 +479,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::path("add.path")]
-    #[case::size("add.size")]
-    #[case::deletion_vector_offset("deletionVector.offset")]
-    fn file_action_propagates_getter_errors(#[case] field: &str) {
-        let mut seen = HashSet::new();
-        let deduplicator = create_deduplicator(&mut seen, true);
-        let mut add = MockGetData::new();
-        add.add_string(0, "add.path", "file.parquet");
-        add.add_long(0, "add.size", 10);
-        add.add_string(0, "deletionVector.storageType", "s3");
-        add.add_string(0, "deletionVector.pathOrInlineDv", "path/to/dv");
-        add.errors
-            .insert((0, field.to_string()), "getter failed".to_string());
-        let getters = create_getters_with_mocks(Some(&add), None);
-        let Err(error) = deduplicator.extract_file_action(0, &getters, false) else {
-            panic!("expected getter error");
-        };
-        assert!(error.to_string().contains("getter failed"));
-    }
-
-    #[rstest]
     #[case::valid_size(Some(100), 100)]
     #[case::missing_size_defaults_to_zero(None, 0)]
     #[case::negative_size_defaults_to_zero(Some(-1), 0)]

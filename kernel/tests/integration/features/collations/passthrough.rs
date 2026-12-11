@@ -8,11 +8,10 @@
 //! [Delta protocol]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata
 
 use std::collections::HashMap;
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::Snapshot;
-use delta_kernel::arrow::array::{Int32Array, RecordBatch};
+use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
@@ -27,7 +26,7 @@ use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use rstest::rstest;
-use serde_json::{Value, from_str, json, to_string, to_value};
+use serde_json::{Value, json};
 use test_utils::{
     add_commit, assert_result_error_with_message, read_add_infos, read_scan, test_table_setup,
     test_table_setup_mt, write_batch_to_table,
@@ -83,7 +82,7 @@ fn assert_annotations(logical: &StructType, physical: &StructType, mapped: bool)
 async fn reads_all_collation_bounds_and_annotations(
     #[values(false, true)] nested: bool,
     #[values("none", "name", "id")] mapping: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fields: &[&str] = if nested {
         &["first", "last", "email"]
@@ -129,7 +128,7 @@ async fn reads_all_collation_bounds_and_annotations(
                 let id = batch
                     .column(0)
                     .as_any()
-                    .downcast_ref::<Int32Array>()
+                    .downcast_ref::<delta_kernel::arrow::array::Int32Array>()
                     .unwrap();
                 stats["minValues"][physical_name(snapshot.schema().field("id").unwrap())]
                     == id.value(0)
@@ -164,7 +163,7 @@ async fn reads_all_collation_bounds_and_annotations(
 async fn predicates_use_binary_semantics_on_collated_columns(
     #[values(false, true)] nested: bool,
     #[values("none", "name", "id")] mapping: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = generated_table(
         nested,
@@ -227,7 +226,7 @@ async fn create_stable_tables_and_preserve_existing_features_on_append(
     #[case] feature: TableFeature,
     #[case] absent: TableFeature,
     #[values(false, true)] nested: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = generated_table(
         nested,
@@ -312,7 +311,7 @@ async fn create_stable_tables_and_preserve_existing_features_on_append(
 async fn arrow_round_trip_schema_can_create_table(
     #[case] data_type: DataType,
     #[case] target: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let schema = schema_ref! { (annotated_field("value", data_type, target, "test.ASCII_CI")) };
     let arrow: ArrowSchema = schema.as_ref().try_into_arrow()?;
@@ -340,7 +339,7 @@ async fn arrow_round_trip_schema_can_create_table(
 async fn alter_requires_existing_feature_without_upgrade(
     #[case] signal: Option<&str>,
     #[case] supported: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let mut builder = create_table(&path, schema_ref! { nullable "id": INTEGER }, "test", false);
     if signal.is_some() {
@@ -412,7 +411,7 @@ async fn alter_requires_existing_feature_without_upgrade(
 #[tokio::test]
 async fn annotations_inside_container_structs_auto_enable_feature(
     #[case] container: DataType,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "items": (container) };
     assert!(
@@ -445,7 +444,7 @@ async fn annotations_inside_container_structs_auto_enable_feature(
 #[tokio::test]
 async fn crc_and_time_travel_keep_schema_and_protocol_at_each_version(
     #[values(false, true)] nested: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = generated_table(nested, &[]);
     let before = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
@@ -468,8 +467,8 @@ async fn crc_and_time_travel_keep_schema_and_protocol_at_each_version(
             &["name"]
         },
     );
-    let mut metadata = to_value(before.table_configuration().metadata())?;
-    metadata["schemaString"] = Value::String(to_string(&collated.schema)?);
+    let mut metadata = serde_json::to_value(before.table_configuration().metadata())?;
+    metadata["schemaString"] = Value::String(serde_json::to_string(&collated.schema)?);
     let version = before.version() + 1;
     let table_root = before.table_root().as_str();
     let store = engine
@@ -538,7 +537,7 @@ async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
     #[case] spec: CheckpointSpec,
     #[case] v2: bool,
     #[values(false, true)] preview: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = generated_table(false, &["name"]);
     let configuration = json!({ "writeVersions": {
@@ -630,7 +629,7 @@ async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
 async fn malformed_annotations_rejected_before_create_and_alter(
     #[case] metadata: Value,
     #[case] message: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let invalid = StructField::nullable("bad", DataType::STRING).with_metadata([(
         ColumnMetadataKey::Collations.as_ref(),
@@ -671,7 +670,7 @@ async fn snapshot_loading_rejects_malformed_collation_annotations(
     #[case] annotation: Value,
     #[case] message: &str,
     #[values("collations", "collations-preview")] feature: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     create_table(
         &path,
@@ -694,7 +693,7 @@ async fn snapshot_loading_rejects_malformed_collation_annotations(
     };
     rewrite_commit(&path, 0, |action| {
         if let Some(metadata) = action.get_mut("metaData") {
-            metadata["schemaString"] = Value::String(to_string(&schema)?);
+            metadata["schemaString"] = Value::String(serde_json::to_string(&schema)?);
         }
         Ok(())
     })?;
@@ -716,7 +715,7 @@ async fn snapshot_loading_rejects_malformed_collation_annotations(
 #[tokio::test]
 async fn snapshot_loading_requires_collation_feature_for_annotated_schema(
     #[case] protocol: Value,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     create_table(
         &path,
@@ -735,7 +734,7 @@ async fn snapshot_loading_requires_collation_feature_for_annotated_schema(
             *target = protocol.clone();
         }
         if let Some(metadata) = action.get_mut("metaData") {
-            metadata["schemaString"] = Value::String(to_string(&schema)?);
+            metadata["schemaString"] = Value::String(serde_json::to_string(&schema)?);
         }
         Ok(())
     })?;
@@ -763,7 +762,7 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
     #[case] v2: bool,
     #[values("none", "name", "id")] mapping: &str,
     #[values((true, false), (false, true), (true, true))] stats_mode: (bool, bool),
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup_mt()?;
     let (write_json, write_struct) = stats_mode;
     let fixture = generated_table(true, &["first", "last", "email"]);
@@ -786,7 +785,7 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
     for version in 1..=snapshot.version() {
         rewrite_commit(&path, version, |action| {
             if let Some(add) = action.get_mut("add") {
-                let mut stats: Value = from_str(add["stats"].as_str().unwrap())?;
+                let mut stats: Value = serde_json::from_str(add["stats"].as_str().unwrap())?;
                 let mut value = json!("Alice");
                 for segment in leaf.iter().rev() {
                     value = json!({ segment: value });

@@ -105,8 +105,6 @@ fn visit_top_level_column_defaults_impl(
 mod tests {
     use std::ptr::NonNull;
 
-    use delta_kernel::try_parse_uri;
-
     use super::*;
     use crate::ffi_test_utils::{build_update_table_txn, ok_or_panic};
     use crate::tests::get_default_engine;
@@ -143,7 +141,7 @@ mod tests {
     /// Visit `table_path`'s top-level defaults through the FFI, returning the reported count and
     /// everything the callback saw. Panics if any FFI call fails.
     fn visit_defaults_of(table_path: &str) -> (usize, Vec<VisitedDefault>) {
-        let table_root = try_parse_uri(table_path).unwrap().to_string();
+        let table_root = delta_kernel::try_parse_uri(table_path).unwrap().to_string();
         let engine = get_default_engine(&table_root);
         let table_root = kernel_string_slice!(table_root);
         let txn = unsafe { ok_or_panic(build_update_table_txn(table_root, engine.shallow_copy())) };

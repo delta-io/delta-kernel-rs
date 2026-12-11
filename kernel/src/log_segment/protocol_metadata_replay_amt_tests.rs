@@ -1,13 +1,11 @@
 //! AMT (adaptiveMetadata) tests for Protocol & Metadata replay: manifest commits whose P&M is
 //! carried by a `checkpoint` action, exercised on both the plan and non-plan replay paths.
 
-use std::iter;
 use std::sync::Arc;
 #[cfg(feature = "declarative-plans")]
 use std::sync::Mutex;
 
 use rstest::rstest;
-use serde_json::to_vec;
 use test_utils::{
     add_commit, assert_result_error_with_message, compacted_log_path_for_versions,
     delta_path_for_version,
@@ -189,7 +187,7 @@ fn commit_info(last_manifest_commit: Option<LastManifestCommit>) -> String {
 // returns the store and table root.
 async fn manifest_commit_table(later_commits: &[String]) -> (Arc<InMemory>, Url) {
     let manifest_commit = checkpoint_commit(0, &[], one_column_schema());
-    let commits: Vec<String> = iter::once(manifest_commit)
+    let commits: Vec<String> = std::iter::once(manifest_commit)
         .chain(later_commits.iter().cloned())
         .collect();
     commit_table(&commits).await
@@ -233,7 +231,11 @@ impl ReplayLog {
     // `later_commits` after a root manifest commit at v0 that points at itself.
     fn after_manifest_commit(later_commits: Vec<String>) -> Self {
         let manifest_commit = checkpoint_commit(0, &[], one_column_schema());
-        Self::new(iter::once(manifest_commit).chain(later_commits).collect())
+        Self::new(
+            std::iter::once(manifest_commit)
+                .chain(later_commits)
+                .collect(),
+        )
     }
 
     fn with_checkpoint_at(mut self, version: u64) -> Self {
@@ -1819,7 +1821,7 @@ async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: LastManif
     store
         .put(
             &delta_path_for_version(version, "crc"),
-            to_vec(&crc).unwrap().into(),
+            serde_json::to_vec(&crc).unwrap().into(),
         )
         .await
         .unwrap();
@@ -1835,7 +1837,7 @@ async fn log_starting_above_zero_requires_a_covering_checkpoint(
     #[case] has_manifest_checkpoint: bool,
 ) {
     let store = Arc::new(InMemory::new());
-    let table_root = Url::parse("memory:///").unwrap();
+    let table_root = url::Url::parse("memory:///").unwrap();
     add_commit(table_root.as_str(), store.as_ref(), 2, commit_2)
         .await
         .unwrap();

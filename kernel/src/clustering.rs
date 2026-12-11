@@ -10,7 +10,6 @@
 
 use delta_kernel_derive::internal_api;
 use serde::{Deserialize, Serialize};
-use serde_json::{from_str, to_string};
 
 use crate::actions::DomainMetadata;
 use crate::expressions::ColumnName;
@@ -133,7 +132,7 @@ pub(crate) fn create_clustering_domain_metadata(columns: &[ColumnName]) -> Domai
     };
     // ClusteringDomainMetadata serialization cannot fail (only contains Vec<Vec<String>>)
     #[allow(clippy::unwrap_used)]
-    let config = to_string(&metadata).unwrap();
+    let config = serde_json::to_string(&metadata).unwrap();
 
     DomainMetadata::new(CLUSTERING_DOMAIN_NAME.to_string(), config)
 }
@@ -142,7 +141,7 @@ pub(crate) fn create_clustering_domain_metadata(columns: &[ColumnName]) -> Domai
 ///
 /// Returns `Ok(columns)` if the configuration is valid, or an error if malformed.
 pub(crate) fn parse_clustering_columns(json_str: &str) -> KernelResult<Vec<ColumnName>> {
-    let metadata: ClusteringDomainMetadata = from_str(json_str)?;
+    let metadata: ClusteringDomainMetadata = serde_json::from_str(json_str)?;
     Ok(metadata
         .clustering_columns
         .into_iter()

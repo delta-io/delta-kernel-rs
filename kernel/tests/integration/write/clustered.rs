@@ -2,13 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::{error, fs, path};
 
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES};
 use delta_kernel::arrow::array::{Array, Int64Array, StringArray, StructArray};
 use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::arrow::record_batch::RecordBatch;
-use delta_kernel::arrow::util::pretty::pretty_format_batches;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ArrayData, ColumnName, MapData, Scalar, column_name};
@@ -23,19 +21,17 @@ use delta_kernel::transaction::{
 };
 use delta_kernel::{EngineData as _, Snapshot};
 use itertools::Itertools;
-use serde_json::{Value, from_str, json};
-use tempfile::{TempDir, tempdir};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
 };
-use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use test_utils::{
-    assert_result_error_with_message, copy_directory, create_add_files_metadata,
-    create_default_engine_mt_executor, into_record_batch, nested_batches, nested_schema,
-    read_actions_from_commit, read_scan, test_table_setup, write_batch_to_table,
+    assert_result_error_with_message, create_add_files_metadata, create_default_engine_mt_executor,
+    into_record_batch, nested_batches, nested_schema, read_actions_from_commit, test_table_setup,
+    write_batch_to_table,
 };
-use tokio::runtime::Handle;
-use tracing_subscriber::fmt::try_init;
 use url::Url;
 
 use crate::common::write_utils::{
@@ -49,16 +45,20 @@ async fn test_checkpoint_non_kernel_written_table() {
     // parquet field nullabilities differ from the Delta schema. DefaultEngine reads it, coerces
     // nullabilities to match the Delta schema, creates a checkpoint, and verifies the data is
     // unchanged.
-    let source_path = path::Path::new("./tests/data/external-table-different-nullability");
-    let temp_dir = tempdir().unwrap();
+    let source_path = std::path::Path::new("./tests/data/external-table-different-nullability");
+    let temp_dir = tempfile::tempdir().unwrap();
     let table_path = temp_dir.path().join("test-checkpoint-table");
-    copy_directory(source_path, &table_path).unwrap();
+    test_utils::copy_directory(source_path, &table_path).unwrap();
 
     let url = Url::from_directory_path(&table_path).unwrap();
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
-    let executor = Arc::new(TokioMultiThreadExecutor::new(Handle::current()));
-    let engine: Arc<DefaultEngine<_>> = Arc::new(
-        DefaultEngineBuilder::new(store)
+    let executor = Arc::new(
+        test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor::new(
+            tokio::runtime::Handle::current(),
+        ),
+    );
+    let engine: Arc<test_utils::delta_kernel_default_engine::DefaultEngine<_>> = Arc::new(
+        test_utils::delta_kernel_default_engine::DefaultEngineBuilder::new(store)
             .with_task_executor(executor)
             .build(),
     );
@@ -68,7 +68,7 @@ async fn test_checkpoint_non_kernel_written_table() {
         .build(engine.as_ref())
         .unwrap();
     let scan_before = Arc::clone(&snapshot).scan_builder().build().unwrap();
-    let batches_before = read_scan(&scan_before, engine.clone()).unwrap();
+    let batches_before = test_utils::read_scan(&scan_before, engine.clone()).unwrap();
 
     // Create checkpoint via snapshot.checkpoint()
     snapshot.checkpoint(engine.as_ref(), None).unwrap();
@@ -78,11 +78,16 @@ async fn test_checkpoint_non_kernel_written_table() {
         .build(engine.as_ref())
         .unwrap();
     let scan_after = snapshot_after.scan_builder().build().unwrap();
-    let batches_after = read_scan(&scan_after, engine.clone()).unwrap();
+    let batches_after = test_utils::read_scan(&scan_after, engine.clone()).unwrap();
 
     // Verify data unchanged
-    let formatted_before = pretty_format_batches(&batches_before).unwrap().to_string();
-    let formatted_after = pretty_format_batches(&batches_after).unwrap().to_string();
+    let formatted_before =
+        delta_kernel::arrow::util::pretty::pretty_format_batches(&batches_before)
+            .unwrap()
+            .to_string();
+    let formatted_after = delta_kernel::arrow::util::pretty::pretty_format_batches(&batches_after)
+        .unwrap()
+        .to_string();
     assert_eq!(
         formatted_before, formatted_after,
         "Row data changed after checkpoint creation!"
@@ -90,7 +95,7 @@ async fn test_checkpoint_non_kernel_written_table() {
 
     // Verify checkpoint file exists
     let delta_log_path = table_path.join("_delta_log");
-    let has_checkpoint = fs::read_dir(&delta_log_path)
+    let has_checkpoint = std::fs::read_dir(&delta_log_path)
         .unwrap()
         .filter_map(|e| e.ok())
         .any(|e| {
@@ -115,7 +120,7 @@ fn setup_clustered_table(
     schema: Arc<StructType>,
     clustering_cols: Vec<ColumnName>,
     table_properties: &[(&str, &str)],
-) -> Result<ClusteredTableSetup, Box<dyn error::Error>> {
+) -> Result<ClusteredTableSetup, Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, _) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let engine = create_default_engine_mt_executor(&table_url)?;
@@ -155,8 +160,8 @@ fn setup_clustered_table(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_clustered_table_write_has_stats(
     #[case] cm_mode: &str,
-) -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     let clustering_cols = vec![column_name!("row_number"), column_name!("address.street")];
     let setup = setup_clustered_table(
@@ -209,7 +214,7 @@ async fn test_clustered_table_write_has_stats(
         );
 
         for add in &add_actions {
-            let stats: Value = from_str(
+            let stats: serde_json::Value = serde_json::from_str(
                 add.get("stats")
                     .and_then(|s| s.as_str())
                     .expect("add action should have stats"),
@@ -239,8 +244,8 @@ async fn test_clustered_table_write_has_stats(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_clustered_table_write_has_stats_parsed(
     #[case] cm_mode: &str,
-) -> Result<(), Box<dyn error::Error>> {
-    let _ = try_init();
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     let clustering_cols = vec![column_name!("row_number"), column_name!("address.street")];
     let setup = setup_clustered_table(
@@ -287,8 +292,8 @@ async fn test_clustered_table_write_has_stats_parsed(
     // `ScanBuilder::with_stats(StatsOptions::all())` doesn't support stats_parsed when
     // dataSkippingNumIndexedCols=0. Read directly from the checkpoint parquet file instead.
     use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    let delta_log = path::Path::new(&setup.table_path).join("_delta_log");
-    let ckpt_path = fs::read_dir(&delta_log)?
+    let delta_log = std::path::Path::new(&setup.table_path).join("_delta_log");
+    let ckpt_path = std::fs::read_dir(&delta_log)?
         .filter_map(|e| e.ok())
         .find(|e| {
             e.file_name()
@@ -297,7 +302,7 @@ async fn test_clustered_table_write_has_stats_parsed(
         })
         .expect("checkpoint parquet should exist")
         .path();
-    let file = fs::File::open(&ckpt_path)?;
+    let file = std::fs::File::open(&ckpt_path)?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
 
     let min_path = |field: &[String]| -> Vec<String> { [&[MIN_VALUES.into()], field].concat() };
@@ -362,7 +367,7 @@ struct NewFilesSetup {
 async fn write_new_files_to_clustered_table(
     row_tracking: bool,
     file_ids: Vec<Vec<i32>>,
-) -> Result<NewFilesSetup, Box<dyn error::Error>> {
+) -> Result<NewFilesSetup, Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let schema = get_simple_schema();
@@ -407,7 +412,7 @@ async fn test_add_file_tags_and_clustering_provider_written_to_add_actions(
     #[values(false, true)] row_tracking: bool,
     #[values(false, true)] tags: bool,
     #[values(false, true)] clustering_provider: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let NewFilesSetup {
         _tmp_dir,
         table_url,
@@ -499,7 +504,7 @@ async fn test_add_file_tags_and_clustering_provider_written_to_add_actions(
 #[tokio::test]
 async fn test_add_files_with_mixed_optional_columns(
     #[values(false, true)] row_tracking: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let NewFilesSetup {
         _tmp_dir,
         table_url,
@@ -578,7 +583,7 @@ fn test_add_file_clustering_provider_on_unclustered_table(
     #[values(false, true)] create_transaction: bool,
     #[values(false, true)] row_tracking: bool,
     #[case] providers: Option<[Option<&str>; 2]>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let properties = if row_tracking {
@@ -654,7 +659,7 @@ fn test_add_file_clustering_provider_on_unclustered_table(
 #[tokio::test]
 async fn test_add_file_reversed_optional_columns_rejected_at_commit(
     #[values(false, true)] row_tracking: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let NewFilesSetup {
         _tmp_dir,
         engine,
@@ -700,7 +705,7 @@ async fn test_add_file_optional_column_wrong_type_rejected(
     #[values(false, true)] row_tracking: bool,
     #[case] name: &str,
     #[case] data_type: DataType,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let NewFilesSetup {
         _tmp_dir,
         engine,

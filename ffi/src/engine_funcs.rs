@@ -5,7 +5,7 @@ use std::sync::Arc;
 use delta_kernel::schema::{DataType, Schema, SchemaRef};
 use delta_kernel::{
     EngineData, Expression, ExpressionEvaluator, ExpressionRef, FileDataReadResultIterator,
-    FileMeta as KernelFileMeta, KernelError, KernelResult,
+    KernelError, KernelResult,
 };
 use delta_kernel_ffi_macros::handle_descriptor;
 use tracing::trace;
@@ -139,7 +139,7 @@ fn read_parquet_file_impl(
     let engine = extern_engine.engine();
     let parquet_handler = engine.parquet_handler();
     let location = Url::parse(path?)?;
-    let delta_fm = KernelFileMeta {
+    let delta_fm = delta_kernel::FileMeta {
         location,
         last_modified: file.last_modified,
         size: file

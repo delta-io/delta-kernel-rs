@@ -1,8 +1,6 @@
 //! Expression handling based on arrow-rs compute kernels.
 use std::sync::Arc;
 
-#[cfg(test)]
-use chrono::DateTime;
 pub(crate) use evaluate_expression::extract_column;
 use evaluate_expression::{evaluate_expression, evaluate_predicate};
 use tracing::trace;
@@ -530,7 +528,7 @@ fn primitive_types_compatible(expected: &PrimitiveType, data_type: &ArrowDataTyp
 }
 #[cfg(test)]
 fn expected_timestamp_micros(value: &str) -> i64 {
-    DateTime::parse_from_rfc3339(value)
+    chrono::DateTime::parse_from_rfc3339(value)
         .unwrap()
         .timestamp_micros()
 }

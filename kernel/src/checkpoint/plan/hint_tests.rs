@@ -1,11 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{error, iter};
 
-use ::test_utils::assert_result_error_with_message;
 use ::test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder};
 use rstest::rstest;
-use serde_json::{Value, json, to_string};
+use serde_json::{Value, json};
 
 use super::write_tests::{checkpoint_table, file_bytes};
 use super::{CHECKPOINT_SCHEMA_THRESHOLD, CheckpointResult};
@@ -53,7 +51,7 @@ fn checkpoint_result(rows: [Value; 1]) -> KernelResult<CheckpointResult> {
         &StringArray::from(rows.map(|row| row.to_string()).to_vec()),
         CheckpointResult::schema_ref().clone(),
     )?;
-    CheckpointResult::collect_batches(iter::once(Ok(
+    CheckpointResult::collect_batches(std::iter::once(Ok(
         Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>
     )))
 }
@@ -86,7 +84,7 @@ fn checkpoint_result(rows: [Value; 1]) -> KernelResult<CheckpointResult> {
 fn checkpoint_statistics_decoder_validates_counts_and_root(
     #[case] counts: [i64; 3],
     #[case] expected_error: Option<&str>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a complete result whose counts or byte size may be inconsistent.
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
@@ -138,7 +136,7 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
     #[case] path: &str,
     #[case] size: i64,
     #[case] expected_error: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a result with a malformed or mismatched checkpoint descriptor.
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
@@ -165,7 +163,7 @@ fn checkpoint_result_requires_one_protocol_and_metadata(
     #[case] num_protocols: i64,
     #[case] num_metadata: i64,
     #[case] null_payload: Option<&str>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: aggregate counts with absent payloads or duplicate actions.
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
@@ -196,10 +194,10 @@ fn checkpoint_schema_respects_length_limit(
     #[case] length: usize,
     #[case] included: bool,
     #[values("", "雪😀")] prefix: &str,
-) -> KernelResult<(), Box<dyn error::Error>> {
+) -> KernelResult<(), Box<dyn std::error::Error>> {
     // GIVEN: a physical schema with exactly the requested UTF-16 JSON length.
     let empty = schema_ref! { nullable "": STRING };
-    let overhead = to_string(&empty)?.encode_utf16().count();
+    let overhead = serde_json::to_string(&empty)?.encode_utf16().count();
     let name = format!(
         "{prefix}{}",
         "x".repeat(length - overhead - prefix.encode_utf16().count())
@@ -220,7 +218,8 @@ fn checkpoint_schema_respects_length_limit(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn error::Error>> {
+async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn std::error::Error>>
+{
     // GIVEN: an existing hint and an executor returning duplicate protocol counts after writing.
     let (_table, snapshot, inner) = checkpoint_table("predecessor", None)?;
     let writer = snapshot.create_checkpoint_writer(&inner)?;
@@ -272,7 +271,7 @@ impl PlanExecutor for InvalidCheckpointResult {
                 .late_stream_error
                 .then(|| Err(KernelError::generic("late result failure")));
             return Ok(PlanResult::Data(Box::new(
-                iter::once(Ok(data)).chain(error),
+                std::iter::once(Ok(data)).chain(error),
             )));
         }
         Ok(result)
@@ -298,7 +297,7 @@ impl PlanExecutor for FailHintWrite {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     #[case] state: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a checkpoint executor that fails the first hint write, after writing the data.
     let (_table, snapshot, inner) = checkpoint_table(state, None)?;
     let hint_path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
@@ -312,7 +311,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
 
     // WHEN: hint publication fails after the checkpoint data has completed.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    assert_result_error_with_message(
+    ::test_utils::assert_result_error_with_message(
         writer.write_declarative_checkpoint(&engine),
         "hint publication failure",
     );
@@ -355,7 +354,7 @@ async fn checkpoint_reports_real_write_and_retry(
     #[case] scenario: &str,
     #[case] first_outcome: &str,
     #[case] first_hint: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: real checkpoint inputs, with only the selected operation boundary made to fail.
     let state = match scenario {
         "predecessor"
@@ -515,7 +514,7 @@ async fn checkpoint_reports_real_write_and_retry(
                         if Some(path) == missing_path.as_ref())));
             }
             "planning_error" => {
-                assert_result_error_with_message(
+                ::test_utils::assert_result_error_with_message(
                     result,
                     if no_executor {
                         "does not provide a PlanExecutor"

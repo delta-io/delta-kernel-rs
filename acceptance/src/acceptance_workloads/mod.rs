@@ -75,9 +75,6 @@
 //! }
 //! ```
 
-use std::fs;
-
-use serde_json::{Value, from_str, from_value};
 pub mod validation;
 pub mod workload;
 
@@ -135,22 +132,25 @@ impl TestCase {
             .ok_or("Invalid spec path: must be <test_case>/specs/<workload>.json")?
             .to_path_buf();
 
-        let content = fs::read_to_string(spec_path).map_err(|error| {
+        let content = std::fs::read_to_string(spec_path).map_err(|error| {
             format!("Failed to read spec file {}: {error}", spec_path.display())
         })?;
-        let value: Value = from_str(&content).map_err(|error| {
+        let value: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
             format!("Failed to parse spec file {}: {error}", spec_path.display())
         })?;
-        let spec_type = value.get("type").and_then(Value::as_str).ok_or_else(|| {
-            format!(
-                "Workload spec '{}' is missing a string 'type' field",
-                spec_path.display()
-            )
-        })?;
+        let spec_type = value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "Workload spec '{}' is missing a string 'type' field",
+                    spec_path.display()
+                )
+            })?;
         if !is_supported_spec_type(spec_type) {
             return Ok(LoadedTestCase::Unsupported(spec_type.to_string()));
         }
-        let spec: Spec = from_value(value).map_err(|error| {
+        let spec: Spec = serde_json::from_value(value).map_err(|error| {
             format!(
                 "Failed to deserialize spec file {}: {error}",
                 spec_path.display()
@@ -193,7 +193,6 @@ fn is_supported_spec_type(spec_type: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use delta_kernel_workloads::models::Spec;
-    use serde_json::from_value;
 
     use super::is_supported_spec_type;
 
@@ -201,7 +200,7 @@ mod tests {
     fn loader_accepts_all_snapshot_spec_aliases() {
         for spec_type in ["snapshot", "snapshotConstruction", "snapshot_construction"] {
             assert!(is_supported_spec_type(spec_type));
-            let spec: Spec = from_value(serde_json::json!({ "type": spec_type }))
+            let spec: Spec = serde_json::from_value(serde_json::json!({ "type": spec_type }))
                 .expect("snapshot alias should deserialize");
             assert!(matches!(spec, Spec::SnapshotConstruction(_)));
         }

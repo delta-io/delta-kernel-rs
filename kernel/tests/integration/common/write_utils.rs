@@ -11,7 +11,6 @@ use std::fs::File;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{error, fs, path, time};
 
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::actions::deletion_vector_writer::{
@@ -20,7 +19,6 @@ use delta_kernel::actions::deletion_vector_writer::{
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES};
 use delta_kernel::arrow::array::{Int32Array, StructArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
-use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 #[cfg(feature = "declarative-plans")]
@@ -40,16 +38,14 @@ use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::{
     BoundWriteContext, CommitResult, Transaction, UpdateTableOperation,
 };
-use delta_kernel::{Engine, KernelError, KernelResult, Result as DeltaResult, Snapshot, Version};
-use futures::future::join_all;
-use serde_json::{Deserializer, Value, from_str, json, to_string, to_writer};
+use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, Version};
+use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
     AddFilePartitionKeyModify, create_add_files_metadata, create_table, engine_store_setup,
-    into_record_batch, load_and_begin_transaction_with, modify_add_file_partition_keys,
+    into_record_batch, modify_add_file_partition_keys,
 };
-use tokio::task::spawn;
 use url::Url;
 use uuid::Uuid;
 
@@ -63,18 +59,18 @@ pub const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
 pub fn rewrite_commit(
     table_path: &str,
     version: Version,
-    mut edit: impl FnMut(&mut Value) -> Result<(), Box<dyn error::Error>>,
-) -> Result<(), Box<dyn error::Error>> {
-    let path = path::Path::new(table_path).join(format!("_delta_log/{version:020}.json"));
-    let mut actions = Deserializer::from_reader(File::open(&path)?)
-        .into_iter::<Value>()
+    mut edit: impl FnMut(&mut serde_json::Value) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::path::Path::new(table_path).join(format!("_delta_log/{version:020}.json"));
+    let mut actions = serde_json::Deserializer::from_reader(File::open(&path)?)
+        .into_iter::<serde_json::Value>()
         .collect::<Result<Vec<_>, _>>()?;
     for action in &mut actions {
         edit(action)?;
     }
     let mut file = File::create(path)?;
     for action in actions {
-        to_writer(&mut file, &action)?;
+        serde_json::to_writer(&mut file, &action)?;
         file.write_all(b"\n")?;
     }
     Ok(())
@@ -98,9 +94,12 @@ pub fn simple_id_batch(schema: &SchemaRef, values: Vec<i32>) -> RecordBatch {
 ///
 /// Recognizes V1 single-part, V2 classic-named, and V2 UUID-named variants. Does NOT support
 /// V1 multi-part checkpoints.
-pub fn load_existing_single_file_checkpoint_path(table_path: &str, version: u64) -> path::PathBuf {
-    let log_dir = path::Path::new(table_path).join("_delta_log");
-    for entry in fs::read_dir(&log_dir).expect("failed to read _delta_log") {
+pub fn load_existing_single_file_checkpoint_path(
+    table_path: &str,
+    version: u64,
+) -> std::path::PathBuf {
+    let log_dir = std::path::Path::new(table_path).join("_delta_log");
+    for entry in std::fs::read_dir(&log_dir).expect("failed to read _delta_log") {
         let entry = entry.unwrap();
         let url = Url::from_file_path(entry.path()).expect("entry path to url");
         let Some(parsed) = ParsedLogPath::new(url) else {
@@ -114,8 +113,8 @@ pub fn load_existing_single_file_checkpoint_path(table_path: &str, version: u64)
 }
 
 /// Open a parquet file and return its root schema.
-pub fn read_parquet_root_schema(parquet_file: &path::Path) -> ParquetType {
-    let file = fs::File::open(parquet_file).unwrap();
+pub fn read_parquet_root_schema(parquet_file: &std::path::Path) -> ParquetType {
+    let file = std::fs::File::open(parquet_file).unwrap();
     let reader = SerializedFileReader::new(file).unwrap();
     reader
         .metadata()
@@ -129,7 +128,10 @@ pub fn read_parquet_root_schema(parquet_file: &path::Path) -> ParquetType {
 /// or `None` if the field has no `field_id` set.
 ///
 /// Panics if the file cannot be read or the physical path doesn't exist in the parquet schema.
-pub fn get_parquet_field_id(parquet_file: &path::Path, physical_path: &[String]) -> Option<i32> {
+pub fn get_parquet_field_id(
+    parquet_file: &std::path::Path,
+    physical_path: &[String],
+) -> Option<i32> {
     let root = read_parquet_root_schema(parquet_file);
     let mut current = &root;
     for name in physical_path {
@@ -146,7 +148,7 @@ pub fn get_parquet_field_id(parquet_file: &path::Path, physical_path: &[String])
 
 /// Recursively walks a parquet schema tree and returns a map from each node's absolute
 /// dot-separated path to its `field_id`. Top-level fields appear under their bare name.
-pub fn collect_all_parquet_field_ids(parquet_file: &path::Path) -> HashMap<String, i64> {
+pub fn collect_all_parquet_field_ids(parquet_file: &std::path::Path) -> HashMap<String, i64> {
     fn walk(t: &ParquetType, path: &str, out: &mut HashMap<String, i64>) {
         let info = t.get_basic_info();
         if info.has_id() {
@@ -169,7 +171,7 @@ pub fn collect_all_parquet_field_ids(parquet_file: &path::Path) -> HashMap<Strin
 }
 
 /// Validate that `commitInfo["txnId"]` is a valid UUID.
-pub fn validate_txn_id(commit_info: &Value) {
+pub fn validate_txn_id(commit_info: &serde_json::Value) {
     let txn_id = commit_info["txnId"]
         .as_str()
         .expect("txnId should be present in commitInfo");
@@ -177,7 +179,7 @@ pub fn validate_txn_id(commit_info: &Value) {
 }
 
 /// Validate that `commitInfo["timestamp"]` is within the last two days.
-pub fn validate_timestamp(commit_info: &Value) {
+pub fn validate_timestamp(commit_info: &serde_json::Value) {
     let timestamp = commit_info["timestamp"]
         .as_i64()
         .expect("timestamp should be present in commitInfo");
@@ -196,10 +198,10 @@ pub fn validate_timestamp(commit_info: &Value) {
 
 /// Check that the timestamps in commit_info and add actions are within 10s of SystemTime::now().
 pub fn check_action_timestamps<'a>(
-    parsed_commits: impl Iterator<Item = &'a Value>,
-) -> KernelResult<(), Box<dyn error::Error>> {
-    let now: i64 = time::SystemTime::now()
-        .duration_since(time::UNIX_EPOCH)?
+    parsed_commits: impl Iterator<Item = &'a serde_json::Value>,
+) -> KernelResult<(), Box<dyn std::error::Error>> {
+    let now: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
         .as_millis()
         .try_into()
         .unwrap();
@@ -244,8 +246,8 @@ pub async fn write_data_and_check_result_and_stats(
     schema: SchemaRef,
     engine: Arc<DefaultEngine<TokioBackgroundExecutor>>,
     expected_since_commit: u64,
-) -> DeltaResult<()> {
-    let mut txn = load_and_begin_transaction_with(
+) -> delta_kernel::Result<()> {
+    let mut txn = test_utils::load_and_begin_transaction_with(
         table_url.clone(),
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -269,14 +271,14 @@ pub async fn write_data_and_check_result_and_stats(
         // arc clones
         let engine = engine.clone();
         let write_context = write_context.clone();
-        spawn(async move {
+        tokio::task::spawn(async move {
             engine
                 .write_parquet(data.as_ref().unwrap(), write_context.as_ref())
                 .await
         })
     });
 
-    let add_files_metadata = join_all(tasks).await.into_iter().flatten();
+    let add_files_metadata = futures::future::join_all(tasks).await.into_iter().flatten();
     for meta in add_files_metadata {
         txn.add_files(meta?);
     }
@@ -314,13 +316,13 @@ pub fn set_table_properties(
     engine: &dyn Engine,
     current_version: Version,
     properties: &[(&str, &str)],
-) -> DeltaResult<Arc<Snapshot>> {
-    let v0_path = path::Path::new(table_path).join("_delta_log/00000000000000000000.json");
-    let mut meta: Value = fs::read_to_string(&v0_path)
+) -> delta_kernel::Result<Arc<Snapshot>> {
+    let v0_path = std::path::Path::new(table_path).join("_delta_log/00000000000000000000.json");
+    let mut meta: serde_json::Value = std::fs::read_to_string(&v0_path)
         .map_err(KernelError::from)?
         .lines()
         .find_map(|line| {
-            from_str::<Value>(line)
+            serde_json::from_str::<serde_json::Value>(line)
                 .ok()
                 .filter(|v| v.get("metaData").is_some())
         })
@@ -330,10 +332,10 @@ pub fn set_table_properties(
         meta["metaData"]["configuration"][key] = json!(value);
     }
 
-    let new_commit =
-        path::Path::new(table_path).join(format!("_delta_log/{:020}.json", current_version + 1));
-    let meta = to_string(&meta).map_err(KernelError::from)?;
-    fs::write(&new_commit, meta).map_err(KernelError::from)?;
+    let new_commit = std::path::Path::new(table_path)
+        .join(format!("_delta_log/{:020}.json", current_version + 1));
+    let meta = serde_json::to_string(&meta).map_err(KernelError::from)?;
+    std::fs::write(&new_commit, meta).map_err(KernelError::from)?;
     Snapshot::builder_for(table_url.clone()).build(engine)
 }
 
@@ -379,17 +381,20 @@ pub fn resolve_struct_field<'a, T: 'static>(root: &'a StructArray, path: &[Strin
 
 /// Navigate into a nested JSON value by following a sequence of object keys.
 /// E.g. `resolve_json_path(stats, &["address", "street"])` returns `stats["address"]["street"]`.
-pub fn resolve_json_path<'a>(root: &'a Value, path: &[String]) -> &'a Value {
+pub fn resolve_json_path<'a>(
+    root: &'a serde_json::Value,
+    path: &[String],
+) -> &'a serde_json::Value {
     path.iter().fold(root, |v, key| &v[key])
 }
 
 /// Assert that `stats["minValues"]` and `stats["maxValues"]` at the given physical path equal the
 /// expected values.
 pub fn assert_min_max_stats(
-    stats: &Value,
+    stats: &serde_json::Value,
     physical_path: &[String],
-    expected_min: impl Into<Value>,
-    expected_max: impl Into<Value>,
+    expected_min: impl Into<serde_json::Value>,
+    expected_max: impl Into<serde_json::Value>,
 ) {
     assert_eq!(
         *resolve_json_path(&stats[MIN_VALUES], physical_path),
@@ -408,7 +413,12 @@ pub async fn create_dv_table_with_files(
     schema: Arc<StructType>,
     partition_values: &[(&str, Option<&str>)],
     file_paths: &[&str],
-) -> DeltaResult<(Arc<DynObjectStore>, Arc<dyn Engine>, Url, Vec<String>)> {
+) -> delta_kernel::Result<(
+    Arc<DynObjectStore>,
+    Arc<dyn delta_kernel::Engine>,
+    Url,
+    Vec<String>,
+)> {
     let (store, engine, table_url) = engine_store_setup(table_name, None);
     let engine = Arc::new(engine);
     let partition_columns: Vec<_> = partition_values.iter().map(|(key, _)| *key).collect();
@@ -429,7 +439,10 @@ pub async fn create_dv_table_with_files(
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(
+            engine.as_ref(),
+            Box::new(delta_kernel::committer::FileSystemCommitter::new()),
+        )?;
 
     let add_files_schema = txn.add_files_schema();
 
@@ -492,8 +505,8 @@ pub fn sequential_dv_descriptors(
 /// Extracts scan files from a snapshot for use in deletion vector updates.
 pub fn get_scan_files(
     snapshot: Arc<Snapshot>,
-    engine: &dyn Engine,
-) -> DeltaResult<Vec<FilteredEngineData>> {
+    engine: &dyn delta_kernel::Engine,
+) -> delta_kernel::Result<Vec<FilteredEngineData>> {
     let scan = snapshot.scan_builder().build()?;
     let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>, _>>()?;
 
@@ -527,11 +540,14 @@ pub async fn write_deletion_vector_to_store(
 pub fn create_dv_update_transaction(
     table_url: &Url,
     engine: &dyn Engine,
-) -> DeltaResult<Transaction> {
+) -> delta_kernel::Result<Transaction> {
     Snapshot::builder_for(table_url.clone())
         .build(engine)?
         .update_table(UpdateTableOperation::Delete, "test engine", true)
-        .build(engine, Box::new(FileSystemCommitter::new()))
+        .build(
+            engine,
+            Box::new(delta_kernel::committer::FileSystemCommitter::new()),
+        )
 }
 
 /// Writes a log compaction with the declarative planner when enabled, otherwise
@@ -542,7 +558,7 @@ pub fn write_log_compaction(
     store: Arc<DynObjectStore>,
     start: Version,
     end: Version,
-) -> DeltaResult<Url> {
+) -> delta_kernel::Result<Url> {
     #[cfg(feature = "declarative-plans")]
     {
         let _ = engine;

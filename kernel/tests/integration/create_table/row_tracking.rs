@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
+use delta_kernel::KernelError;
 use delta_kernel::arrow::array::{Int32Array, StringArray};
-use delta_kernel::arrow::datatypes::Schema;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
@@ -18,7 +18,6 @@ use delta_kernel::table_features::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{KernelError, Result};
 use rstest::rstest;
 use test_utils::{
     get_materialized_row_tracking_column_names, get_row_tracking_add_actions, insert_data,
@@ -73,7 +72,7 @@ async fn test_create_table_with_row_tracking(
     )]
     activation: (&str, &str),
     #[values(false, true)] with_data: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (key, value) = activation;
     let expect_property_enabled = key == "delta.enableRowTracking";
 
@@ -99,7 +98,7 @@ async fn test_create_table_with_row_tracking(
                 Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"])),
             ],
         )
-        .map_err(|e| KernelError::generic(e.to_string()))?;
+        .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
 
         let write_context = txn.write_state()?.write_context_builder().build()?;
         let add_files = engine
@@ -199,7 +198,7 @@ async fn test_create_table_with_row_tracking(
 /// Verifies that CTAS with multiple files assigns non-overlapping baseRowId ranges and
 /// computes the correct cumulative high water mark.
 #[tokio::test]
-async fn test_create_table_with_multiple_files_and_row_tracking() -> Result<()> {
+async fn test_create_table_with_multiple_files_and_row_tracking() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = super::simple_schema()?;
@@ -207,7 +206,7 @@ async fn test_create_table_with_multiple_files_and_row_tracking() -> Result<()> 
         .with_table_properties([("delta.enableRowTracking", "true")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
 
-    let arrow_schema: Arc<Schema> = Arc::new(
+    let arrow_schema: Arc<delta_kernel::arrow::datatypes::Schema> = Arc::new(
         schema
             .as_ref()
             .try_into_arrow()
@@ -222,7 +221,7 @@ async fn test_create_table_with_multiple_files_and_row_tracking() -> Result<()> 
             Arc::new(StringArray::from(vec!["a", "b", "c"])),
         ],
     )
-    .map_err(|e| KernelError::generic(e.to_string()))?;
+    .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
 
     let batch2 = RecordBatch::try_new(
         arrow_schema,
@@ -231,7 +230,7 @@ async fn test_create_table_with_multiple_files_and_row_tracking() -> Result<()> 
             Arc::new(StringArray::from(vec!["d", "e", "f", "g", "h"])),
         ],
     )
-    .map_err(|e| KernelError::generic(e.to_string()))?;
+    .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
 
     let write_context = txn.write_state()?.write_context_builder().build()?;
     let adds1 = engine
@@ -278,7 +277,7 @@ async fn test_create_table_with_multiple_files_and_row_tracking() -> Result<()> 
 /// DomainMetadata, which should appear exactly once in the protocol. Both domain metadata
 /// entries (delta.rowTracking and delta.clustering) should be present in the commit.
 #[test]
-fn test_create_table_with_row_tracking_and_clustering() -> Result<()> {
+fn test_create_table_with_row_tracking_and_clustering() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let committed = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
@@ -329,7 +328,7 @@ fn test_create_table_with_row_tracking_and_clustering() -> Result<()> {
 /// Both features generate domain metadata and the add files need row tracking columns.
 /// Verifies that both domain metadata entries survive when add files are also written.
 #[tokio::test]
-async fn test_create_table_with_row_tracking_and_clustering_and_data() -> Result<()> {
+async fn test_create_table_with_row_tracking_and_clustering_and_data() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = super::simple_schema()?;
@@ -351,7 +350,7 @@ async fn test_create_table_with_row_tracking_and_clustering_and_data() -> Result
             Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"])),
         ],
     )
-    .map_err(|e| KernelError::generic(e.to_string()))?;
+    .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
 
     let write_context = txn.write_state()?.write_context_builder().build()?;
     let add_files = engine
@@ -422,7 +421,8 @@ async fn test_create_table_with_row_tracking_and_clustering_and_data() -> Result
 /// subsequent data append. The initial create writes `rowIdHighWaterMark = -1`; the append must
 /// read that and assign `baseRowId = 0` to the first file.
 #[tokio::test]
-async fn test_feature_signal_create_then_append_assigns_correct_base_row_id() -> Result<()> {
+async fn test_feature_signal_create_then_append_assigns_correct_base_row_id()
+-> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Create empty table with feature signal only (no enablement property)

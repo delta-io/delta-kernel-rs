@@ -2,12 +2,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use common::{LocationArgs, ParseWithExamples, ScanArgs, get_engine, get_scan, truncate_batch};
+use common::{LocationArgs, ParseWithExamples, ScanArgs};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::arrow::util::pretty::print_batches;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
-use delta_kernel::{KernelError, Result, Snapshot, try_parse_uri};
-use env_logger::init;
+use delta_kernel::{KernelError, Snapshot};
 use itertools::Itertools;
 
 /// An example program that dumps out the data of a delta table.
@@ -26,7 +25,7 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    init();
+    env_logger::init();
     match try_main() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -36,13 +35,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn try_main() -> Result<()> {
+fn try_main() -> delta_kernel::Result<()> {
     let cli = Cli::parse_with_examples(env!("CARGO_PKG_NAME"), "Read", "read", "");
-    let url = try_parse_uri(&cli.location_args.path)?;
+    let url = delta_kernel::try_parse_uri(&cli.location_args.path)?;
     println!("Reading {url}");
-    let engine = get_engine(&url, &cli.location_args)?;
+    let engine = common::get_engine(&url, &cli.location_args)?;
     let snapshot = Snapshot::builder_for(url).build(&engine)?;
-    let Some(scan) = get_scan(snapshot, &cli.scan_args)? else {
+    let Some(scan) = common::get_scan(snapshot, &cli.scan_args)? else {
         return Ok(());
     };
 
@@ -61,7 +60,7 @@ fn try_main() -> Result<()> {
                 Some(limit) if **rows_so_far >= limit => return None,
                 Some(limit) => {
                     let batch = if **rows_so_far + batch_rows > limit {
-                        truncate_batch(batch, limit - **rows_so_far)
+                        common::truncate_batch(batch, limit - **rows_so_far)
                     } else {
                         batch
                     };

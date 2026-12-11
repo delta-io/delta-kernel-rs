@@ -356,7 +356,6 @@ mod tests {
     use std::ptr::{self, NonNull};
     #[cfg(feature = "default-engine-base")]
     use std::sync::Arc;
-    use std::thread::spawn;
 
     #[cfg(feature = "default-engine-base")]
     use delta_kernel::Engine;
@@ -366,7 +365,6 @@ mod tests {
     };
     #[cfg(feature = "default-engine-base")]
     use delta_kernel::object_store::{ObjectStoreExt, path::Path};
-    use delta_kernel::{Result, Snapshot};
     #[cfg(feature = "default-engine-base")]
     use delta_kernel::{
         arrow::{
@@ -378,10 +376,6 @@ mod tests {
         transaction::UpdateTableOperation,
     };
     use rstest::rstest;
-    use test_utils::{
-        create_add_files_metadata, create_table_and_load_snapshot, engine_store_setup,
-        into_record_batch, record_batch_to_bytes,
-    };
 
     use super::*;
     use crate::error::allocation::KernelErrorInfo;
@@ -917,7 +911,7 @@ mod tests {
         let mut output = Output::default();
         let callbacks = output.callbacks();
         let writer = ok_or_panic(unsafe { new_dv_writer(&callbacks, &TEST_ERROR_ALLOCATORS) });
-        let result = spawn(move || {
+        let result = std::thread::spawn(move || {
             let mut writer = writer;
             let result = ok_or_panic(unsafe {
                 dv_writer_write(&mut writer, vector(&[1, 3]), &TEST_ERROR_ALLOCATORS)
@@ -938,7 +932,7 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     async fn kernel_reader_decodes_independent_vectors_from_shared_and_separate_outputs() {
         let vectors: &[&[u64]] = &[&[1, 3, 7], &[2, 8], &[]];
-        let (store, engine, root) = engine_store_setup("ffi_dv_serializer", None);
+        let (store, engine, root) = test_utils::engine_store_setup("ffi_dv_serializer", None);
         for shared in [true, false] {
             let groups: Vec<&[&[u64]]> = if shared {
                 vec![vectors]
@@ -984,10 +978,10 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     async fn serialized_results_stage_with_new_files_and_commit_through_ffi(
         #[case] shared: bool,
-    ) -> Result<()> {
-        let (store, engine, root) = engine_store_setup("ffi_dv_commit", None);
+    ) -> delta_kernel::Result<()> {
+        let (store, engine, root) = test_utils::engine_store_setup("ffi_dv_commit", None);
         let engine = Arc::new(engine);
-        let snapshot = create_table_and_load_snapshot(
+        let snapshot = test_utils::create_table_and_load_snapshot(
             root.as_str(),
             schema_ref! { nullable "id": INTEGER },
             engine.as_ref(),
@@ -1005,7 +999,7 @@ mod tests {
             let batch =
                 RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(ids)) as ArrayRef)])
                     .map_err(KernelError::from)?;
-            let bytes = record_batch_to_bytes(&batch);
+            let bytes = test_utils::record_batch_to_bytes(&batch);
             let object_path =
                 Path::from_url_path(root.join(path).map_err(KernelError::from)?.path())
                     .map_err(KernelError::from)?;
@@ -1021,7 +1015,10 @@ mod tests {
             ));
             original_files.push((object_path, bytes));
         }
-        initial.add_files(create_add_files_metadata(initial.add_files_schema(), adds)?);
+        initial.add_files(test_utils::create_add_files_metadata(
+            initial.add_files_schema(),
+            adds,
+        )?);
         let snapshot = initial
             .commit(engine.as_ref())?
             .unwrap_post_commit_snapshot();
@@ -1092,7 +1089,7 @@ mod tests {
             Arc::new(Int32Array::from(vec![200, 300, 500])) as ArrayRef,
         )])
         .map_err(KernelError::from)?;
-        let bytes = record_batch_to_bytes(&replacement);
+        let bytes = test_utils::record_batch_to_bytes(&replacement);
         let replacement_path = "replacement.parquet";
         store
             .put(
@@ -1106,7 +1103,7 @@ mod tests {
             )
             .await
             .map_err(KernelError::from)?;
-        let adds = create_add_files_metadata(
+        let adds = test_utils::create_add_files_metadata(
             unsafe { txn.as_ref() }.add_files_schema(),
             vec![(replacement_path, bytes.len() as i64, 1_000_000, Some(3))],
         )?;
@@ -1132,7 +1129,7 @@ mod tests {
                 .build()?
                 .execute(engine.clone())?
                 .map(|batch| batch.map(|data| data.len()))
-                .collect::<Result<Vec<_>>>()?
+                .collect::<delta_kernel::Result<Vec<_>>>()?
                 .into_iter()
                 .sum::<usize>(),
             6
@@ -1143,10 +1140,10 @@ mod tests {
             unsafe { committed_transaction_version(&committed) },
             original_version + 1
         );
-        let current = Snapshot::builder_for(&root).build(engine.as_ref())?;
+        let current = delta_kernel::Snapshot::builder_for(&root).build(engine.as_ref())?;
         let mut ids = Vec::new();
         for batch in current.scan_builder().build()?.execute(engine.clone())? {
-            let batch = into_record_batch(batch?);
+            let batch = test_utils::into_record_batch(batch?);
             ids.extend(
                 batch
                     .column(0)

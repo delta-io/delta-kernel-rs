@@ -1,7 +1,6 @@
 //! Integration tests for [`Snapshot`] build semantics.
 
 use std::collections::HashMap;
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array};
@@ -14,17 +13,15 @@ use delta_kernel::snapshot::{
     CheckpointWriteResult, ChecksumWriteResult, IncrementalReplay, SnapshotBuilder,
 };
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{
-    Engine, Error, KernelError, KernelResult, Result as DeltaResult, Snapshot, Version,
-};
+use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, Version};
 use rstest::rstest;
-use serde_json::{json, to_string};
+use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
 use test_utils::table_builder::{LogState, TestTableBuilder};
 use test_utils::{
-    TestCatalogCommitter, add_commit, assert_result_error_with_message, delta_path_for_version,
-    engine_store_setup, insert_data_with, read_scan, test_table_setup_mt,
+    TestCatalogCommitter, add_commit, assert_result_error_with_message, engine_store_setup,
+    insert_data_with, read_scan, test_table_setup_mt,
 };
 
 /// The newest version of the table built by [`setup_multi_version_table`].
@@ -61,7 +58,7 @@ async fn append_row<E: TaskExecutor>(
     engine: &Arc<DefaultEngine<E>>,
     kind: TableKind,
     value: i32,
-) -> DeltaResult<Arc<Snapshot>> {
+) -> delta_kernel::Result<Arc<Snapshot>> {
     let column: ArrayRef = Arc::new(Int32Array::from(vec![value]));
     Ok(insert_data_with(
         snapshot,
@@ -83,7 +80,7 @@ async fn setup_multi_version_table<E: TaskExecutor>(
     engine: &Arc<DefaultEngine<E>>,
     table_path: &str,
     kind: TableKind,
-) -> DeltaResult<()> {
+) -> delta_kernel::Result<()> {
     let schema = schema_ref! { nullable "id": INTEGER };
     let builder = create_table(table_path, schema, "test_engine", true);
     let builder = match kind {
@@ -130,7 +127,7 @@ async fn snapshot_schema_nesting_boundary(
             "metaData": {
                 "id": "deeply-nested-schema",
                 "format": {"provider": "parquet", "options": {}},
-                "schemaString": to_string(&deeply_nested_schema)?,
+                "schemaString": serde_json::to_string(&deeply_nested_schema)?,
                 "partitionColumns": [],
                 "configuration": {},
                 "createdTime": 0
@@ -153,7 +150,7 @@ async fn snapshot_schema_nesting_boundary(
             "metaData.schemaString reached the JSON recursion limit of 1000"
         ),
     );
-    let Error::Kernel(error) = result.unwrap_err() else {
+    let delta_kernel::Error::Kernel(error) = result.unwrap_err() else {
         panic!("expected a kernel error");
     };
     let error = match error {
@@ -175,7 +172,7 @@ async fn snapshot_schema_without_field_metadata(
     #[case] mapping_mode: Option<&str>,
     #[case] expected_error: Option<&str>,
     #[values(None, Some(false), Some(true))] nullable: Option<bool>,
-) -> DeltaResult<()> {
+) -> delta_kernel::Result<()> {
     let (store, engine, table_url) = engine_store_setup("schema_without_field_metadata", None);
     let mut field = json!({"name": "value", "type": "long"});
     if let Some(nullable) = nullable {
@@ -277,7 +274,7 @@ async fn snapshot_load_validates_reader_protocol(
     #[case] case: SnapshotLoadProtocolCase,
     #[values(false, true)] incremental: bool,
     #[values(false, true)] time_travel: bool,
-) -> DeltaResult<()> {
+) -> delta_kernel::Result<()> {
     let (store, engine, table_url) = engine_store_setup("snapshot_feature_validation", None);
     create_table(
         table_url.as_str(),
@@ -330,7 +327,7 @@ async fn snapshot_load_validates_reader_protocol(
 /// features, so the raw v1 commit adds them.
 async fn snapshot_with_advanced_crc(
     writer_features: &[&str],
-) -> DeltaResult<(Arc<dyn Engine>, Arc<Snapshot>)> {
+) -> delta_kernel::Result<(Arc<dyn Engine>, Arc<Snapshot>)> {
     let (store, engine, table_url) = engine_store_setup("advanced_crc_snapshot", None);
     let created = create_table(
         table_url.as_str(),
@@ -358,7 +355,7 @@ async fn snapshot_with_advanced_crc(
 }
 
 #[tokio::test]
-async fn advanced_crc_without_load_only_feature_keeps_file_stats() -> DeltaResult<()> {
+async fn advanced_crc_without_load_only_feature_keeps_file_stats() -> delta_kernel::Result<()> {
     let (_engine, snapshot) = snapshot_with_advanced_crc(&["deletionVectors"]).await?;
 
     assert!(snapshot.get_file_stats_if_present().is_some());
@@ -372,7 +369,7 @@ async fn advanced_crc_without_load_only_feature_keeps_file_stats() -> DeltaResul
 #[tokio::test]
 async fn load_only_snapshot_rejects_metadata_reads_and_log_maintenance(
     #[case] feature: &str,
-) -> DeltaResult<()> {
+) -> delta_kernel::Result<()> {
     // GIVEN: a table whose v0 CRC advances across a v1 commit that adds the load-only feature.
     // WHEN: the snapshot is built with incremental CRC replay.
     let (engine, snapshot) = snapshot_with_advanced_crc(&["deletionVectors", feature]).await?;
@@ -432,7 +429,7 @@ async fn row_tracking_configuration_rejects_only_enabled_and_suspended(
     #[case] suspended: Option<bool>,
     #[case] expect_error: bool,
     #[values(false, true)] incremental: bool,
-) -> DeltaResult<()> {
+) -> delta_kernel::Result<()> {
     let configuration: HashMap<_, _> = [
         ("delta.enableRowTracking", enabled),
         ("delta.rowTrackingSuspended", suspended),
@@ -481,7 +478,7 @@ async fn row_tracking_configuration_rejects_only_enabled_and_suspended(
 async fn built_as_latest_is_inherited_by_derived_snapshots(
     #[values(true, false)] base_snap_time_travel_to_latest: bool,
     #[values(TableKind::FileSystem, TableKind::CatalogManaged)] kind: TableKind,
-) -> DeltaResult<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     setup_multi_version_table(&engine, &table_path, kind).await?;
 
@@ -526,7 +523,7 @@ async fn built_as_latest_is_inherited_by_derived_snapshots(
 async fn built_as_latest_on_fresh_and_incremental_build(
     #[values(None, Some(1), Some(3))] time_travel_version: Option<Version>,
     #[values(TableKind::FileSystem, TableKind::CatalogManaged)] kind: TableKind,
-) -> DeltaResult<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     setup_multi_version_table(&engine, &table_path, kind).await?;
 
@@ -587,7 +584,7 @@ struct SnapshotLoadProtocolCase {
 #[tokio::test(flavor = "multi_thread")]
 async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
     #[case] older_checkpoint: Option<Version>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(
             LogState::with_latest_version(5)
@@ -609,13 +606,13 @@ async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
     sort_lines!(expected);
     table
         .store()
-        .delete(&delta_path_for_version(3, "checkpoint.parquet"))
+        .delete(&test_utils::delta_path_for_version(3, "checkpoint.parquet"))
         .await?;
     if older_checkpoint.is_some() {
         // Recovery must use the surviving checkpoint when retention has removed commit zero.
         table
             .store()
-            .delete(&delta_path_for_version(0, "json"))
+            .delete(&test_utils::delta_path_for_version(0, "json"))
             .await?;
     }
     let recovered = pinned().build(engine.as_ref())?;
@@ -636,7 +633,7 @@ async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
 async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
     #[case] missing: Version,
     #[values(false, true)] pinned: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(6))
         .build()?;
@@ -646,15 +643,14 @@ async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
         .build(&engine)?;
     table
         .store()
-        .delete(&delta_path_for_version(missing, "json"))
+        .delete(&test_utils::delta_path_for_version(missing, "json"))
         .await?;
 
-    let assert_missing = |error: Error| {
+    let assert_missing = |error: delta_kernel::Error| {
         let source = match &error {
-            Error::Kernel(kernel) => Some(kernel),
-            Error::Delta(delta) => {
-                error::Error::source(delta).and_then(|cause| cause.downcast_ref::<KernelError>())
-            }
+            delta_kernel::Error::Kernel(kernel) => Some(kernel),
+            delta_kernel::Error::Delta(delta) => std::error::Error::source(delta)
+                .and_then(|cause| cause.downcast_ref::<KernelError>()),
             _ => None,
         };
         assert!(

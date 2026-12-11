@@ -8,7 +8,6 @@
 //! when the write context is built.
 
 use std::collections::HashMap;
-use std::slice::from_raw_parts;
 
 use delta_kernel::KernelResult;
 use delta_kernel::expressions::Scalar;
@@ -335,7 +334,7 @@ pub unsafe extern "C" fn partition_value_map_insert_binary(
         let bytes = if value.is_null() || len == 0 {
             &[]
         } else {
-            unsafe { from_raw_parts(value, len) }
+            unsafe { std::slice::from_raw_parts(value, len) }
         };
         partition_value_map_insert_impl(map, name, Ok(Scalar::Binary(bytes.to_vec())))
     });
@@ -404,10 +403,7 @@ pub unsafe extern "C" fn partition_value_map_insert_null(
 
 #[cfg(test)]
 mod tests {
-    use std::ptr;
-
     use delta_kernel::KernelError;
-    use delta_kernel::schema::DataType;
 
     use super::*;
 
@@ -470,7 +466,10 @@ mod tests {
             .and_then(|tag| tag.to_data_type(0, 0))
             .map(Scalar::Null);
         partition_value_map_insert_impl(&mut map, Ok("p"), scalar).unwrap();
-        assert_eq!(map.inner.get("p"), Some(&Scalar::Null(DataType::INTEGER)));
+        assert_eq!(
+            map.inner.get("p"),
+            Some(&Scalar::Null(delta_kernel::schema::DataType::INTEGER))
+        );
     }
 
     // The following tests drive the typed `extern "C"` wrappers through their real signatures
@@ -579,7 +578,7 @@ mod tests {
                 ok_or_panic(partition_value_map_insert_binary(
                     map.shallow_copy(),
                     kernel_string_slice!(n),
-                    ptr::null(),
+                    std::ptr::null(),
                     0,
                     engine.shallow_copy(),
                 ));

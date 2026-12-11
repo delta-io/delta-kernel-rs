@@ -11,12 +11,10 @@ use crate::arrow::array::{
     StringArray, StringBuilder, StringViewArray, StructArray, TimestampNanosecondArray,
     create_array,
 };
-#[cfg(feature = "geo-type-in-dev")]
-use crate::arrow::array::{ArrayBuilder, BinaryBuilder};
 use crate::arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use crate::arrow::compute::kernels::cmp::{gt_eq, lt};
 use crate::arrow::datatypes::{
-    DataType, Field, Fields, Schema, TimeUnit, TimestampMicrosecondType,
+    DataType, Field, Fields, Int32Type, Schema, TimeUnit, TimestampMicrosecondType,
 };
 use crate::arrow::error::ArrowError;
 use crate::engine::arrow_conversion::TryIntoKernel as _;
@@ -43,7 +41,7 @@ use crate::schema::{
 use crate::unit_test_utils::assert_result_error_with_message;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::unit_test_utils::{geography_type, geometry_type};
-use crate::{KernelResult, expressions};
+use crate::{KernelResult, arrow, expressions};
 
 #[test]
 fn test_array_column() {
@@ -280,7 +278,6 @@ fn test_literal_type_array() {
 
 #[test]
 fn null_variant_scalar_builds_null_struct_array() {
-    use crate::arrow::array::{Array as _, AsArray as _};
     // A variant is physically a struct, so a null variant scalar must build as an all-null struct
     // array rather than erroring ("Variant is not supported as scalar yet").
     let arr = Scalar::null(KernelDataType::unshredded_variant())
@@ -294,9 +291,6 @@ fn null_variant_scalar_builds_null_struct_array() {
 
 #[test]
 fn test_literal_complex_type_array() {
-    use crate::arrow::array::{Array as _, AsArray as _};
-    use crate::arrow::datatypes::Int32Type;
-
     let array_type = ArrayType::new(KernelDataType::INTEGER, true);
     let array_value = Scalar::Array(
         ArrayData::try_new(
@@ -1008,7 +1002,9 @@ fn test_to_json_with_null_struct() {
     let struct_array = StructArray::new(
         vec![int_field].into(),
         vec![int_array],
-        Some(NullBuffer::new(BooleanBuffer::from(vec![true, false]))),
+        Some(arrow::buffer::NullBuffer::new(
+            arrow::buffer::BooleanBuffer::from(vec![true, false]),
+        )),
     );
 
     // Test the to_json function
@@ -1941,7 +1937,8 @@ fn test_interval_scalar_to_array(#[case] scalar: Scalar, #[case] arrow_type: Dat
 #[case(geometry_type("EPSG:4326"))]
 #[case(geography_type("EPSG:4326", EdgeInterpolationAlgorithm::Spherical))]
 fn test_geo_append_null_unsupported(#[case] dt: KernelDataType) {
-    let mut builder: Box<dyn ArrayBuilder> = Box::new(BinaryBuilder::new());
+    let mut builder: Box<dyn arrow::array::ArrayBuilder> =
+        Box::new(arrow::array::BinaryBuilder::new());
     let err = Scalar::append_null(builder.as_mut(), &dt, 1).unwrap_err();
     assert!(
         matches!(err, KernelError::Unsupported(_)),

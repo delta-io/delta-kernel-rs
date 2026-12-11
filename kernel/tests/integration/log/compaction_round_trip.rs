@@ -1,4 +1,3 @@
-use std::error;
 use std::num::NonZero;
 use std::sync::Arc;
 
@@ -10,7 +9,6 @@ use delta_kernel::engine::DelegatingEngine;
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::expressions::{Predicate, PredicateRef, expr};
-use delta_kernel::history_manager::{HistoryCommitType, latest_version_as_of};
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::metrics::{MetricEvent, ReplayBase, ScanPlanOutcome};
 use delta_kernel::object_store::local::LocalFileSystem;
@@ -26,7 +24,7 @@ use delta_kernel::snapshot::IncrementalReplay;
 use delta_kernel::table_changes::TableChanges;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::UpdateTableOperation;
-use delta_kernel::{Engine, KernelResult, Result as DeltaResult, Snapshot};
+use delta_kernel::{Engine, KernelResult, Snapshot};
 use futures::TryStreamExt;
 use rstest::rstest;
 use serde_json::json;
@@ -40,7 +38,6 @@ use test_utils::{
     JsonReadCapture, add_commit, assert_result_error_with_message, begin_transaction,
     compacted_log_path_for_versions, into_record_batch, load_test_data, read_scan,
 };
-use tokio::runtime::Handle;
 use url::Url;
 
 #[cfg(feature = "declarative-plans")]
@@ -51,7 +48,7 @@ async fn snapshot_replay_and_non_amt_scans_use_compactions(
     #[values(false, true)] checkpoint: bool,
     #[values(false, true)] crc: bool,
     #[values(IncrementalReplay::Disabled, IncrementalReplay::Unlimited)] replay: IncrementalReplay,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut state = LogState::with_latest_version(4)
         .maybe_with_checkpoint_at(checkpoint.then_some(1))
         .with_compaction_ranges([(2, 3)]);
@@ -169,7 +166,7 @@ async fn snapshot_replay_and_non_amt_scans_use_compactions(
 async fn partial_compaction_preserves_suppression(
     #[values(false, true)] checkpoint_prefix: bool,
     #[values(None, Some(1))] deletion_timestamp: Option<i64>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_features(
@@ -272,7 +269,7 @@ async fn compaction_reads_match_commits(
     #[values(None, Some(2), Some(6))] crc: Option<u64>,
     #[values(false, true)] mapped_partitioned: bool,
     #[values(1, 1024)] batch_size: usize,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut state =
         LogState::with_latest_version(6).maybe_with_checkpoint_at(checkpoint.then_some(2));
     if let Some(v) = crc {
@@ -352,7 +349,7 @@ async fn compaction_reads_match_commits(
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_crossing_checkpoint_uses_original_commits(
     #[case] start: u64,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(6).with_checkpoint_at([2]))
         .with_schema(schema_ref! { nullable "id": INTEGER })
@@ -379,7 +376,7 @@ async fn compaction_crossing_checkpoint_uses_original_commits(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn checkpoint_from_compacted_log_preserves_rows() -> Result<(), Box<dyn error::Error>> {
+async fn checkpoint_from_compacted_log_preserves_rows() -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(3).with_compaction_ranges([(1, 3)]))
         .with_schema(schema_ref! { nullable "id": INTEGER })
@@ -400,7 +397,7 @@ async fn checkpoint_from_compacted_log_preserves_rows() -> Result<(), Box<dyn er
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn malformed_compaction_fails_snapshot_load() -> Result<(), Box<dyn error::Error>> {
+async fn malformed_compaction_fails_snapshot_load() -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(3))
         .build()?;
@@ -430,7 +427,7 @@ async fn malformed_compaction_fails_snapshot_load() -> Result<(), Box<dyn error:
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_requires_original_commit_versions(
     #[values(false, true)] existing_compaction: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(3))
         .build()?;
@@ -459,7 +456,7 @@ async fn checkpoint_hint_behavior_with_compaction(
     #[case] hint_version: Option<u64>,
     #[case] fails: bool,
     #[values(false, true)] compact: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(5).with_checkpoint_at([1, 3]))
         .with_schema(schema_ref! { nullable "id": INTEGER })
@@ -503,7 +500,7 @@ async fn checkpoint_hint_behavior_with_compaction(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn compaction_cannot_advance_latest_version() -> Result<(), Box<dyn error::Error>> {
+async fn compaction_cannot_advance_latest_version() -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(3))
         .with_schema(schema_ref! { nullable "id": INTEGER })
@@ -547,7 +544,7 @@ async fn compaction_cannot_advance_latest_version() -> Result<(), Box<dyn error:
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_without_adds_preserves_state(
     #[values("domain", "transaction", "removal", "empty")] action: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_schema(schema_ref! { nullable "id": INTEGER })
@@ -615,7 +612,7 @@ async fn compaction_without_adds_preserves_state(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn compaction_preserves_nested_variant_data() -> Result<(), Box<dyn error::Error>> {
+async fn compaction_preserves_nested_variant_data() -> Result<(), Box<dyn std::error::Error>> {
     let directory = load_test_data("./tests/data", "unshredded-variant")?;
     let table_root = Url::from_directory_path(directory.path().join("unshredded-variant"))
         .unwrap()
@@ -653,7 +650,7 @@ async fn compaction_preserves_nested_variant_data() -> Result<(), Box<dyn error:
 #[tokio::test(flavor = "multi_thread")]
 async fn existing_compaction_fixture_matches_original_commits(
     #[values(5, 15)] version: u64,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let directory = load_test_data("./tests/data", "compacted-log-files-table")?;
     let table_root = Url::from_directory_path(directory.path().join("compacted-log-files-table"))
         .unwrap()
@@ -698,7 +695,8 @@ async fn existing_compaction_fixture_matches_original_commits(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn commit_consumers_preserve_history_with_compaction() -> Result<(), Box<dyn error::Error>> {
+async fn commit_consumers_preserve_history_with_compaction()
+-> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(3))
         .with_features(FeatureSet::new().change_data_feed().ict())
@@ -735,7 +733,7 @@ async fn commit_consumers_preserve_history_with_compaction() -> Result<(), Box<d
     let scan = changes.into_scan_builder().build()?;
     let batches = scan
         .execute(engine.clone())?
-        .collect::<DeltaResult<Vec<_>>>()?;
+        .collect::<delta_kernel::Result<Vec<_>>>()?;
     assert_eq!(batches.iter().map(|b| b.len()).sum::<usize>(), 6);
     assert!(!reads.requested_paths().contains(&path));
     let compacted = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
@@ -743,11 +741,11 @@ async fn commit_consumers_preserve_history_with_compaction() -> Result<(), Box<d
         compacted.reader().get_timestamp(engine.as_ref())?,
         timestamp
     );
-    let resolved = latest_version_as_of(
+    let resolved = delta_kernel::history_manager::latest_version_as_of(
         &compacted,
         engine.as_ref(),
         timestamp,
-        HistoryCommitType::Recreatable,
+        delta_kernel::history_manager::HistoryCommitType::Recreatable,
     )?;
     assert_eq!(resolved.version, 3);
     Ok(())
@@ -757,7 +755,7 @@ async fn commit_consumers_preserve_history_with_compaction() -> Result<(), Box<d
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_preserves_schema_changes(
     #[values("none", "name", "id")] column_mapping: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_features(FeatureSet::new().column_mapping(column_mapping))
@@ -795,7 +793,7 @@ async fn compaction_preserves_schema_changes(
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_preserves_protocol_upgrades(
     #[values(false, true)] stale_crc: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut state = LogState::with_latest_version(1);
     if stale_crc {
         state = state.with_crc_at([1]);
@@ -865,7 +863,7 @@ async fn compaction_preserves_protocol_upgrades(
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_metadata_uses_compaction_for_non_amt_tables(
     #[values(false, true)] checkpoint: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(
             LogState::with_latest_version(6)
@@ -912,8 +910,8 @@ async fn parallel_metadata_uses_compaction_for_non_amt_tables(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn compaction_preserves_unsupported_reader_feature_error() -> Result<(), Box<dyn error::Error>>
-{
+async fn compaction_preserves_unsupported_reader_feature_error()
+-> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_schema(schema_ref! { nullable "id": INTEGER })
@@ -964,7 +962,7 @@ struct ScanResult {
 fn scan_results(
     snapshot: Arc<Snapshot>,
     engine: Arc<dyn Engine>,
-) -> Result<Vec<ScanResult>, Box<dyn error::Error>> {
+) -> Result<Vec<ScanResult>, Box<dyn std::error::Error>> {
     let mut predicates = vec![
         None,
         Some(Arc::new(Predicate::from_expr(expr!(col("id") >= 3000)))),
@@ -985,7 +983,7 @@ fn scan_results_with_predicates(
     snapshot: Arc<Snapshot>,
     engine: Arc<dyn Engine>,
     predicates: Vec<Option<PredicateRef>>,
-) -> Result<Vec<ScanResult>, Box<dyn error::Error>> {
+) -> Result<Vec<ScanResult>, Box<dyn std::error::Error>> {
     let mut schema = snapshot.schema().as_ref().clone();
     if snapshot.table_properties().enable_row_tracking == Some(true) {
         schema = schema
@@ -1037,7 +1035,9 @@ fn test_engine_with_plan(
     let inner = Arc::new(
         DefaultEngineBuilder::new(store)
             .with_batch_size(NonZero::new(batch_size).unwrap())
-            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(Handle::current())))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
             .build(),
     );
     let engine = DelegatingEngine::new(inner).without_plan_executor();

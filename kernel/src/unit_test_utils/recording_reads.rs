@@ -1,7 +1,6 @@
 //! Recording handlers for tests across adapter and snapshot read paths.
 
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -93,7 +92,7 @@ impl RecordingReads {
         }
         self.events.lock().unwrap().push(read);
         if self.cancel_on == Some(read) {
-            thread::sleep(self.cancel_delay);
+            std::thread::sleep(self.cancel_delay);
             self.token.cancel();
             if token.is_none() {
                 return Err(KernelError::Cancelled);

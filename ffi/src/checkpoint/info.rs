@@ -1,10 +1,7 @@
 //! Checkpoint metadata resolved through the engine's declarative executor.
 
-use std::ptr;
-
 use delta_kernel::KernelResult;
 use delta_kernel::checkpoint::{CheckpointInfo, CheckpointKind};
-use serde_json::to_string;
 
 use super::FfiSelectedCheckpointType;
 use crate::delta_types::{CheckpointBacking, FfiLastCheckpoint};
@@ -132,10 +129,10 @@ pub(crate) fn visit(
     visitor: impl FnOnce(*const FfiCheckpointInfo),
 ) -> KernelResult<()> {
     let Some(info) = info else {
-        visitor(ptr::null());
+        visitor(std::ptr::null());
         return Ok(());
     };
-    let schema = to_string(info.leaf_schema())?;
+    let schema = serde_json::to_string(info.leaf_schema())?;
     let checkpoint = CheckpointBacking::try_new(info.last_checkpoint())?;
     let value = FfiCheckpointInfo {
         checkpoint_type: info.checkpoint_type().into(),
@@ -165,14 +162,12 @@ pub(super) mod tests {
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
     use delta_kernel::parquet::arrow::ArrowWriter;
-    use delta_kernel::schema::{StructType, schema_ref};
+    use delta_kernel::schema::schema_ref;
     use delta_kernel::snapshot::{
         PublicationWatermark, Snapshot, SnapshotHint, SnapshotHintFreshness,
     };
     use delta_kernel::{Engine, FileMeta, LogPath};
     use rstest::rstest;
-    use serde_json::{from_str, from_value, to_vec};
-    use test_utils::create_table;
     use url::Url;
 
     use super::*;
@@ -273,7 +268,8 @@ pub(super) mod tests {
             if manifest {
                 assert_eq!(copied_schema, r#"{"type":"struct","fields":[]}"#);
             } else {
-                let schema: StructType = from_str(&copied_schema).unwrap();
+                let schema: delta_kernel::schema::StructType =
+                    serde_json::from_str(&copied_schema).unwrap();
                 assert!(schema.contains("add"));
             }
             assert_eq!(
@@ -308,7 +304,7 @@ pub(super) mod tests {
         // GIVEN: an in-memory checkpoint containing duplicate metadata actions.
         let store = Arc::new(InMemory::new());
         let root = Url::parse("memory:///checkpoint-error/").unwrap();
-        create_table(
+        test_utils::create_table(
             store.clone(),
             root.clone(),
             schema_ref! { nullable "id": LONG },
@@ -335,7 +331,7 @@ pub(super) mod tests {
         store
             .put(
                 &Path::from("checkpoint-error/_delta_log/_last_checkpoint"),
-                to_vec(&serde_json::json!({
+                serde_json::to_vec(&serde_json::json!({
                     "version": 0, "size": 4, "v2Checkpoint": { "path": filename }
                 }))
                 .unwrap()
@@ -477,7 +473,7 @@ pub(super) mod tests {
                     }
                 })
             };
-            from_value::<LastCheckpointHint>(value).unwrap()
+            serde_json::from_value::<LastCheckpointHint>(value).unwrap()
         });
         let path = if checkpoint.is_some() {
             filename
@@ -502,9 +498,11 @@ pub(super) mod tests {
                 })
                 .unwrap(),
             ],
-            from_value(serde_json::json!({ "minReaderVersion": 1, "minWriterVersion": 2 }))
-                .unwrap(),
-            from_value(serde_json::json!({
+            serde_json::from_value(
+                serde_json::json!({ "minReaderVersion": 1, "minWriterVersion": 2 }),
+            )
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
                 "id": "checkpoint-info", "format": { "provider": "parquet", "options": {} },
                 "schemaString": schema, "partitionColumns": [], "configuration": {}
             }))

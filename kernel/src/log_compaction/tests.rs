@@ -1,24 +1,30 @@
-use std::{collections, fs, path};
-
-use serde_json::to_string;
-use url::Url;
-
 use super::{COMPACTION_ACTIONS_SCHEMA, LogCompactionWriter, should_compact};
 use crate::SnapshotRef;
 use crate::action_reconciliation::RetentionCalculator;
+use crate::actions::{Add, Metadata, Protocol};
 use crate::engine::sync::SyncEngine;
+use crate::object_store::ObjectStoreExt as _;
+use crate::object_store::memory::InMemory;
+use crate::object_store::path::Path;
+use crate::schema::schema_ref;
 use crate::snapshot::Snapshot;
+use crate::table_features::TableFeature;
+use crate::unit_test_utils::Action;
 
 fn create_mock_snapshot() -> SnapshotRef {
-    let path = fs::canonicalize(path::PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path = std::fs::canonicalize(std::path::PathBuf::from(
+        "./tests/data/table-with-dv-small/",
+    ))
+    .unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     Snapshot::builder_for(url).build(&engine).unwrap()
 }
 
 fn create_multi_version_snapshot() -> SnapshotRef {
-    let path = fs::canonicalize(path::PathBuf::from("./tests/data/basic_partitioned/")).unwrap();
-    let url = Url::from_directory_path(path).unwrap();
+    let path =
+        std::fs::canonicalize(std::path::PathBuf::from("./tests/data/basic_partitioned/")).unwrap();
+    let url = url::Url::from_directory_path(path).unwrap();
     let engine = SyncEngine::new();
     Snapshot::builder_for(url).build(&engine).unwrap()
 }
@@ -253,21 +259,11 @@ fn test_version_filtering() {
 async fn test_no_compaction_staged_commits() {
     use std::sync::Arc;
 
-    use crate::actions::Add;
-    use crate::engine::sync::SyncEngine;
-    use crate::object_store::ObjectStoreExt as _;
-    use crate::object_store::memory::InMemory;
-    use crate::object_store::path::Path;
-    use crate::table_features::TableFeature;
-
     // Set up in-memory store
     let store = Arc::new(InMemory::new());
     let engine = SyncEngine::new_with_store(store.clone());
 
     // Create basic commits with proper metadata and protocol
-    use crate::actions::{Metadata, Protocol};
-    use crate::schema::schema_ref;
-    use crate::unit_test_utils::Action;
 
     let metadata = Action::Metadata(
         Metadata::try_new(
@@ -278,7 +274,7 @@ async fn test_no_compaction_staged_commits() {
             },
             vec![],
             0,
-            collections::HashMap::new(),
+            std::collections::HashMap::new(),
         )
         .unwrap(),
     );
@@ -286,8 +282,8 @@ async fn test_no_compaction_staged_commits() {
         Protocol::try_new_modern(TableFeature::EMPTY_LIST, TableFeature::EMPTY_LIST).unwrap(),
     );
 
-    let metadata_action = to_string(&metadata).unwrap();
-    let protocol_action = to_string(&protocol).unwrap();
+    let metadata_action = serde_json::to_string(&metadata).unwrap();
+    let protocol_action = serde_json::to_string(&protocol).unwrap();
 
     // Write version 0
     let commit_0_path = Path::from("_delta_log/00000000000000000000.json");
@@ -300,7 +296,7 @@ async fn test_no_compaction_staged_commits() {
         .unwrap();
 
     // Write version 1
-    let add_action = to_string(&Action::Add(Add::default())).unwrap();
+    let add_action = serde_json::to_string(&Action::Add(Add::default())).unwrap();
     let commit_1_path = Path::from("_delta_log/00000000000000000001.json");
     store
         .put(&commit_1_path, add_action.clone().into())
@@ -316,7 +312,7 @@ async fn test_no_compaction_staged_commits() {
         .await
         .unwrap();
 
-    let table_root = Url::parse("memory:///").unwrap();
+    let table_root = url::Url::parse("memory:///").unwrap();
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
 
     // Normal compaction should work fine since staged commits are filtered during listing

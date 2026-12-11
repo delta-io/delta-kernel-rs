@@ -4,30 +4,24 @@ use std::collections::HashMap;
 use std::ops::Add;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::{error, fs};
 
 use delta_kernel::actions::deletion_vector_writer::KernelDeletionVector;
 use delta_kernel::actions::{NUM_RECORDS, TIGHT_BOUNDS};
 use delta_kernel::arrow::array::{BooleanArray, Int64Array, StructArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
-use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::object_store::path::Path;
-use delta_kernel::object_store::{ObjectStore, ObjectStoreExt as _};
+use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use delta_kernel::{EngineData, KernelError, KernelResult, Result, ResultIterator, Snapshot};
 use itertools::Itertools;
-use serde_json::{Value, from_str, to_string};
 use tempfile::tempdir;
 use test_utils::{
-    IntoArray, add_commit, create_add_files_metadata, create_default_engine,
-    create_default_engine_mt_executor, create_table, engine_store_setup, generate_batch,
-    into_record_batch, read_actions_from_commit, record_batch_to_bytes,
+    IntoArray, add_commit, create_add_files_metadata, create_default_engine_mt_executor,
+    create_table, engine_store_setup, generate_batch, into_record_batch, read_actions_from_commit,
+    record_batch_to_bytes,
 };
-use tracing_subscriber::fmt::try_init;
-use url::Url;
 
 use crate::common::write_utils::{
     create_dv_update_transaction, get_scan_files, resolve_struct_field,
@@ -37,10 +31,10 @@ use crate::common::write_utils::{
 /// Helper to write a parquet file with the given data to the table.
 /// Returns the file path (relative to table root) that was written.
 async fn write_parquet_file(
-    store: &Arc<dyn ObjectStore>,
-    table_url: &Url,
+    store: &Arc<dyn delta_kernel::object_store::ObjectStore>,
+    table_url: &url::Url,
     file_suffix: &str,
-    data: &RecordBatch,
+    data: &delta_kernel::arrow::record_batch::RecordBatch,
 ) -> KernelResult<(String, usize)> {
     use delta_kernel::object_store::path::Path as ObjectStorePath;
 
@@ -67,10 +61,13 @@ fn count_total_scan_rows(
 #[test_log::test(rstest::rstest)]
 #[case::with_dv("./tests/data/table-with-dv-small/", 8)]
 #[case::without_dv("./tests/data/table-without-dv-small/", 10)]
-fn test_table_scan(#[case] table_path: &str, #[case] expected_rows: usize) -> Result<()> {
-    let path = fs::canonicalize(PathBuf::from(table_path)).map_err(KernelError::from)?;
-    let url = Url::from_directory_path(path).unwrap();
-    let engine = create_default_engine(&url)?;
+fn test_table_scan(
+    #[case] table_path: &str,
+    #[case] expected_rows: usize,
+) -> delta_kernel::Result<()> {
+    let path = std::fs::canonicalize(PathBuf::from(table_path)).map_err(KernelError::from)?;
+    let url = url::Url::from_directory_path(path).unwrap();
+    let engine = test_utils::create_default_engine(&url)?;
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let scan = snapshot.scan_builder().build()?;
@@ -84,7 +81,7 @@ fn test_table_scan(#[case] table_path: &str, #[case] expected_rows: usize) -> Re
 /// Helper to verify that scan results match expected ids and values (after sorting).
 /// Extracts int32 id column and string value column from batches and compares with expected.
 fn verify_sorted_scan_results(
-    batches: Vec<RecordBatch>,
+    batches: Vec<delta_kernel::arrow::record_batch::RecordBatch>,
     expected_ids: Vec<i32>,
     expected_values: &[&str],
 ) -> KernelResult<()> {
@@ -142,8 +139,8 @@ fn verify_sorted_scan_results(
 /// 5. Commits the deletion vectors in a transaction
 /// 6. Verifies that scanning only returns non-deleted rows
 #[tokio::test]
-async fn test_write_deletion_vectors_end_to_end() -> Result<()> {
-    let _ = try_init();
+async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
 
     // Create a table schema with id and value columns
     let schema = schema_ref! {
@@ -153,7 +150,7 @@ async fn test_write_deletion_vectors_end_to_end() -> Result<()> {
 
     // Setup table with deletion vector support
     let temp_dir = tempdir().map_err(KernelError::from)?;
-    let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
+    let base_url = url::Url::from_directory_path(temp_dir.path()).unwrap();
     let (store, engine, table_url) = engine_store_setup("test_table", Some(&base_url));
     let engine = Arc::new(engine);
 
@@ -200,7 +197,10 @@ async fn test_write_deletion_vectors_end_to_end() -> Result<()> {
     let mut txn = Snapshot::builder_for(table_url.clone())
         .build(engine.as_ref())?
         .update_table(UpdateTableOperation::Write, "test engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(
+            engine.as_ref(),
+            Box::new(delta_kernel::committer::FileSystemCommitter::new()),
+        )?;
 
     // Create add file metadata for both files
     let add_files_schema = txn.add_files_schema();
@@ -338,15 +338,15 @@ async fn test_write_deletion_vectors_end_to_end() -> Result<()> {
 /// differs. Scans a table whose log references a Puffin-framed DV and confirms the deleted rows are
 /// filtered.
 #[tokio::test]
-async fn test_scan_reads_puffin_framed_deletion_vector() -> KernelResult<(), Box<dyn error::Error>>
-{
+async fn test_scan_reads_puffin_framed_deletion_vector()
+-> KernelResult<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "value": STRING,
     };
 
     let temp_dir = tempdir()?;
-    let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
+    let base_url = url::Url::from_directory_path(temp_dir.path()).unwrap();
     let (store, engine, table_url) = engine_store_setup("test_table", Some(&base_url));
     let engine = Arc::new(engine);
 
@@ -374,9 +374,10 @@ async fn test_scan_reads_puffin_framed_deletion_vector() -> KernelResult<(), Box
 
     // A real Iceberg Puffin file (produced by iceberg-rust's PuffinWriter) holding a
     // `deletion-vector-v1` blob that deletes row positions 0 and 9.
-    let puffin = fs::read("./tests/data/deletion-vector-puffin/deletion-vector-61d16c75.puffin")?;
+    let puffin =
+        std::fs::read("./tests/data/deletion-vector-puffin/deletion-vector-61d16c75.puffin")?;
     let dv_url = table_url.join("deletion_vectors/dv.puffin")?;
-    let dv_object_path = Path::from_url_path(dv_url.path())?;
+    let dv_object_path = delta_kernel::object_store::path::Path::from_url_path(dv_url.path())?;
     store.put(&dv_object_path, puffin.into()).await?;
 
     // v1: add the data file, pointing its deletionVector at the Puffin file. The blob starts after
@@ -398,7 +399,13 @@ async fn test_scan_reads_puffin_framed_deletion_vector() -> KernelResult<(), Box
             },
         }
     });
-    add_commit(table_url.as_str(), store.as_ref(), 1, to_string(&add)?).await?;
+    add_commit(
+        table_url.as_str(),
+        store.as_ref(),
+        1,
+        serde_json::to_string(&add)?,
+    )
+    .await?;
 
     // Positions 0 and 9 are deleted, so ids 1..=8 survive.
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
@@ -423,19 +430,19 @@ async fn test_scan_reads_puffin_framed_deletion_vector() -> KernelResult<(), Box
 #[tokio::test(flavor = "multi_thread")]
 async fn test_dv_update_stats_tight_bound(
     #[case] initial_tight_bounds: Option<bool>,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     // Nested schema: a `point` struct with two leaf columns.
     let schema = schema_ref! {
         nullable "point": { nullable "x": INTEGER, nullable "y": INTEGER },
     };
 
     let temp_dir = tempdir().map_err(KernelError::from)?;
-    let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
+    let base_url = url::Url::from_directory_path(temp_dir.path()).unwrap();
     let (store, engine, table_url) = engine_store_setup("test_table", Some(&base_url));
     let engine = Arc::new(engine);
 
     // Hand-write v0 as create table doesn't support `delta.checkpoint.writeStatsAsStruct`.
-    fs::create_dir_all(table_url.to_file_path().unwrap()).map_err(KernelError::from)?;
+    std::fs::create_dir_all(table_url.to_file_path().unwrap()).map_err(KernelError::from)?;
     let protocol = serde_json::json!({
         "protocol": {
             "minReaderVersion": 3,
@@ -448,7 +455,7 @@ async fn test_dv_update_stats_tight_bound(
         "metaData": {
             "id": "test_id",
             "format": {"provider": "parquet", "options": {}},
-            "schemaString": to_string(&schema).map_err(KernelError::from)?,
+            "schemaString": serde_json::to_string(&schema).map_err(KernelError::from)?,
             "partitionColumns": [],
             "configuration": {
                 "delta.enableDeletionVectors": "true",
@@ -459,8 +466,8 @@ async fn test_dv_update_stats_tight_bound(
     });
     let v0 = format!(
         "{}\n{}\n",
-        to_string(&protocol).map_err(KernelError::from)?,
-        to_string(&metadata).map_err(KernelError::from)?
+        serde_json::to_string(&protocol).map_err(KernelError::from)?,
+        serde_json::to_string(&metadata).map_err(KernelError::from)?
     );
     add_commit(table_url.as_str(), store.as_ref(), 0, v0).await?;
 
@@ -474,9 +481,9 @@ async fn test_dv_update_stats_tight_bound(
         "maxValues": {"point": {"x": 100, "y": 50}},
     });
     if let Some(tb) = initial_tight_bounds {
-        stats["tightBounds"] = Value::Bool(tb);
+        stats["tightBounds"] = serde_json::Value::Bool(tb);
     }
-    let stats_str = to_string(&stats).map_err(KernelError::from)?;
+    let stats_str = serde_json::to_string(&stats).map_err(KernelError::from)?;
     let add = serde_json::json!({
         "add": {
             "path": data_file_path,
@@ -491,7 +498,7 @@ async fn test_dv_update_stats_tight_bound(
         table_url.as_str(),
         store.as_ref(),
         1,
-        to_string(&add).map_err(KernelError::from)?,
+        serde_json::to_string(&add).map_err(KernelError::from)?,
     )
     .await?;
 
@@ -512,7 +519,7 @@ async fn test_dv_update_stats_tight_bound(
     // The new AddFile must report tightBounds: false while preserving every other stats field.
     let v2_adds = read_actions_from_commit(&table_url, 2, "add")?;
     assert_eq!(v2_adds.len(), 1, "expected exactly one add at v2");
-    let add_stats: Value = from_str(
+    let add_stats: serde_json::Value = serde_json::from_str(
         v2_adds[0]["stats"]
             .as_str()
             .expect("add stats should be a JSON string"),
@@ -540,7 +547,7 @@ async fn test_dv_update_stats_tight_bound(
     // The paired RemoveFile must preserve the original stats unchanged.
     let v2_removes = read_actions_from_commit(&table_url, 2, "remove")?;
     assert_eq!(v2_removes.len(), 1, "expected exactly one remove at v2");
-    let remove_stats: Value = from_str(
+    let remove_stats: serde_json::Value = serde_json::from_str(
         v2_removes[0]["stats"]
             .as_str()
             .expect("remove stats should be a JSON string"),

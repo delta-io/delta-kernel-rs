@@ -79,7 +79,6 @@ mod tests {
 
     use std::path::Path;
     use std::sync::Arc;
-    use std::{fs, iter};
 
     use tempfile::tempdir;
     use url::Url;
@@ -116,7 +115,7 @@ mod tests {
         let url = Url::from_file_path(&path).unwrap();
         let data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(single_column_batch()));
         make_handler()
-            .write_parquet_file(url.clone(), Box::new(iter::once(Ok(data))))
+            .write_parquet_file(url.clone(), Box::new(std::iter::once(Ok(data))))
             .unwrap();
 
         // Read it back to confirm the fallback actually wrote the rows.
@@ -124,7 +123,7 @@ mod tests {
         let file_meta = FileMeta {
             location: url,
             last_modified: 0,
-            size: fs::metadata(&path).unwrap().len(),
+            size: std::fs::metadata(&path).unwrap().len(),
         };
         let rows: usize = make_handler()
             .read_parquet_files(&[file_meta], schema, None)
@@ -136,7 +135,7 @@ mod tests {
 
     fn file_meta_for(path: &Path) -> FileMeta {
         let url = Url::from_file_path(path).unwrap();
-        let size = fs::metadata(path).unwrap().len();
+        let size = std::fs::metadata(path).unwrap().len();
         FileMeta {
             location: url,
             last_modified: 0,
@@ -146,7 +145,8 @@ mod tests {
 
     fn make_test_parquet_file(path: &Path, batch: &RecordBatch) -> (FileMeta, SchemaRef) {
         let mut writer =
-            ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+            ArrowWriter::try_new(std::fs::File::create(path).unwrap(), batch.schema(), None)
+                .unwrap();
         writer.write(batch).unwrap();
         writer.close().unwrap();
 

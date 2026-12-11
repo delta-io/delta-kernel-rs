@@ -131,7 +131,7 @@ impl InMemoryUpdateTableClient {
             updated_time: 0,
             columns: serde_json::json!({ "type": "struct", "fields": [] }),
             partition_columns: vec![],
-            properties: HashMap::new(),
+            properties: std::collections::HashMap::new(),
             last_commit_version: Some(table.max_ratified_version),
             last_commit_timestamp_ms: Some(0),
         };

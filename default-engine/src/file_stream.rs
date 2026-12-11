@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
+use std::mem;
 use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
-use std::{future, mem};
 
 use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::datatypes::SchemaRef as ArrowSchemaRef;
@@ -186,7 +186,7 @@ impl FileStream {
                                         }
                                         NextOpen::Ready(reader) => {
                                             self.state = FileStreamState::Open {
-                                                future: Box::pin(future::ready(reader)),
+                                                future: Box::pin(std::future::ready(reader)),
                                             }
                                         }
                                     },
@@ -205,7 +205,7 @@ impl FileStream {
                                 }
                                 NextOpen::Ready(reader) => {
                                     self.state = FileStreamState::Open {
-                                        future: Box::pin(future::ready(reader)),
+                                        future: Box::pin(std::future::ready(reader)),
                                     }
                                 }
                             },

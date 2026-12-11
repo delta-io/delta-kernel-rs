@@ -28,16 +28,6 @@ pub fn test_default_engine_feature_flags() {
 ///  - `reqwest::Client::new()` explicitly constructs its provider, so it always succeeds.
 #[cfg(test)]
 mod tests {
-    #[cfg(any(
-        feature = "default-engine-native-tls",
-        feature = "default-engine-rustls"
-    ))]
-    use reqwest::Client;
-    #[cfg(any(
-        feature = "default-engine-native-tls",
-        feature = "default-engine-rustls"
-    ))]
-    use rustls::ClientConfig;
     // Verifies that `default-engine-native-tls` does not leak aws-lc-rs into the rustls
     // feature set. If this panics, kernel's reqwest is pulling in `default-tls` again.
     //
@@ -49,13 +39,13 @@ mod tests {
         not(feature = "default-engine-rustls")
     ))]
     fn test_native_tls_rustls_builder_no_dual_provider_panic() {
-        let _config = ClientConfig::builder();
+        let _config = rustls::ClientConfig::builder();
     }
 
     #[test]
     #[cfg(feature = "default-engine-native-tls")]
     fn test_native_tls_reqwest_client_no_panic() {
-        let _client = Client::new();
+        let _client = reqwest::Client::new();
     }
 
     // Arrow 59's object_store selects ring while reqwest selects aws-lc-rs, so rustls cannot
@@ -65,7 +55,7 @@ mod tests {
     #[cfg(all(feature = "default-engine-rustls", feature = "arrow-59"))]
     #[should_panic(expected = "Could not automatically determine the process-level CryptoProvider")]
     fn test_arrow_59_rustls_builder_has_dual_provider_panic() {
-        let _config = ClientConfig::builder();
+        let _config = rustls::ClientConfig::builder();
     }
 
     // Arrow 60's object_store and reqwest dependencies both select aws-lc-rs, so rustls can
@@ -73,12 +63,12 @@ mod tests {
     #[test]
     #[cfg(all(feature = "default-engine-rustls", not(feature = "arrow-59")))]
     fn test_arrow_60_rustls_builder_no_dual_provider_panic() {
-        let _config = ClientConfig::builder();
+        let _config = rustls::ClientConfig::builder();
     }
 
     #[test]
     #[cfg(feature = "default-engine-rustls")]
     fn test_rustls_reqwest_client_no_panic() {
-        let _client = Client::new();
+        let _client = reqwest::Client::new();
     }
 }

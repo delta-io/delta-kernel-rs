@@ -1,7 +1,7 @@
 use std::backtrace::Backtrace;
 use std::error::Error as StdError;
+use std::io;
 use std::num::{IntErrorKind, ParseIntError};
-use std::{fmt, io, iter, ptr};
 
 use delta_kernel::{
     DeltaError, DeltaErrorParameter, Error, KernelError, KernelResult, KernelResultIterator, Result,
@@ -24,7 +24,7 @@ fn test_error_preserves_kernel_display_and_source(#[case] kernel: KernelError) {
         panic!("expected a kernel error");
     };
     match (error.source(), kernel.source()) {
-        (Some(actual), Some(expected)) => assert!(ptr::eq(actual, expected)),
+        (Some(actual), Some(expected)) => assert!(std::ptr::eq(actual, expected)),
         (None, None) => {}
         _ => panic!("source changed when wrapping the kernel error"),
     }
@@ -56,7 +56,7 @@ fn test_kernel_result_preserves_custom_error() {
 
 #[test]
 fn test_kernel_result_iterator_explicitly_maps_into_error() {
-    let kernel: Box<dyn KernelResultIterator<()>> = Box::new(iter::once(Err(
+    let kernel: Box<dyn KernelResultIterator<()>> = Box::new(std::iter::once(Err(
         KernelError::file_not_found("missing.parquet"),
     )));
     let mut result = kernel.map(|item| item.map_err(Error::Kernel));
@@ -88,7 +88,7 @@ fn test_kernel_error_without_backtrace(#[case] wrapper_count: usize) {
 #[test]
 fn test_error_trait_bounds() {
     fn assert_error<T: StdError + Send + Sync + 'static>() {}
-    fn assert_parameter<T: Clone + fmt::Debug + Eq + Send + Sync + 'static>() {}
+    fn assert_parameter<T: Clone + std::fmt::Debug + Eq + Send + Sync + 'static>() {}
     assert_error::<Error>();
     assert_error::<DeltaError>();
     assert_parameter::<DeltaErrorParameter>();

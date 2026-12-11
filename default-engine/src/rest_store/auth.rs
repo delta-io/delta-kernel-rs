@@ -1,9 +1,8 @@
 //! Auth header providers for [`RestObjectStore`](super::RestObjectStore): the headers attached to
 //! every request, including refresh of short-lived credentials.
 
-use std::fmt;
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::PoisonError;
+use std::time::Duration;
 
 use delta_kernel::object_store::Result as ObjectStoreResult;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -16,7 +15,7 @@ use super::generic_error;
 /// Called once per request, so implementations own any caching and refresh of credentials.
 /// A static set of headers can use [`StaticHeaderProvider`]; a provider backed by a
 /// short-lived, refreshable token should return the current headers on each call.
-pub trait AuthHeaderProvider: fmt::Debug + Send + Sync {
+pub trait AuthHeaderProvider: std::fmt::Debug + Send + Sync {
     /// Return the headers to attach to the next request.
     fn headers(&self) -> ObjectStoreResult<HeaderMap>;
 }
@@ -77,11 +76,11 @@ const HEADER_REFRESH_BUFFER: Duration = Duration::from_secs(30);
 /// elapses, then produces fresh ones; `None` re-runs the closure on every request.
 pub struct RefreshingHeaderProvider {
     produce: Box<dyn Fn() -> ObjectStoreResult<(HeaderMap, Option<Duration>)> + Send + Sync>,
-    cached: Mutex<Option<(HeaderMap, Instant)>>,
+    cached: std::sync::Mutex<Option<(HeaderMap, std::time::Instant)>>,
 }
 
-impl fmt::Debug for RefreshingHeaderProvider {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for RefreshingHeaderProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RefreshingHeaderProvider")
             .finish_non_exhaustive()
     }
@@ -95,7 +94,7 @@ impl RefreshingHeaderProvider {
     ) -> Self {
         Self {
             produce: Box::new(produce),
-            cached: Mutex::new(None),
+            cached: std::sync::Mutex::new(None),
         }
     }
 }
@@ -105,13 +104,14 @@ impl AuthHeaderProvider for RefreshingHeaderProvider {
         // Hold the lock across the (rare) produce call so concurrent refreshes are single-flight.
         let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((headers, deadline)) = cached.as_ref()
-            && deadline.saturating_duration_since(Instant::now()) > HEADER_REFRESH_BUFFER
+            && deadline.saturating_duration_since(std::time::Instant::now()) > HEADER_REFRESH_BUFFER
         {
             return Ok(headers.clone());
         }
         let (headers, ttl) = (self.produce)()?;
         // Skip caching if an absurd TTL overflows `Instant`, rather than panicking.
-        *cached = ttl.and_then(|ttl| Some((headers.clone(), Instant::now().checked_add(ttl)?)));
+        *cached = ttl
+            .and_then(|ttl| Some((headers.clone(), std::time::Instant::now().checked_add(ttl)?)));
         Ok(headers)
     }
 }

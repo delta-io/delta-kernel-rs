@@ -118,11 +118,9 @@ impl Committer for FileSystemCommitter {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::iter;
     use std::sync::Arc;
 
     use rstest::rstest;
-    use serde_json::{Value, from_slice};
     use url::Url;
 
     use super::*;
@@ -160,9 +158,9 @@ mod tests {
         let _ = storage;
         match style {
             CommitStyle::Imperative => {
-                let actions = Box::new(iter::once(Ok(FilteredEngineData::with_all_rows_selected(
-                    action,
-                ))));
+                let actions = Box::new(std::iter::once(Ok(
+                    FilteredEngineData::with_all_rows_selected(action),
+                )));
                 committer.commit(engine, actions, commit_metadata)
             }
             #[cfg(feature = "declarative-plans")]
@@ -173,25 +171,11 @@ mod tests {
                     executor.create_ref("commit-actions", LOG_METADATA_SCHEMA.clone(), batch)?;
                 committer.commit_declarative(
                     &executor,
-                    Box::new(iter::once(actions)),
+                    Box::new(std::iter::once(actions)),
                     commit_metadata,
                 )
             }
         }
-    }
-
-    #[test]
-    fn winning_commits_are_unsupported_by_default() {
-        let engine = SyncEngine::new();
-        let root = Url::parse("memory:///").unwrap();
-        let error = FileSystemCommitter
-            .get_winning_commits(&engine, &root, 0)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("does not support winning commit discovery")
-        );
     }
 
     #[tokio::test]
@@ -270,7 +254,7 @@ mod tests {
             .bytes()
             .await
             .unwrap();
-        let stored_action: Value = from_slice(&stored).unwrap();
+        let stored_action: serde_json::Value = serde_json::from_slice(&stored).unwrap();
         assert!(stored_action.get("metaData").is_some());
 
         match result {

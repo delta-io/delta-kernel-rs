@@ -16,8 +16,7 @@ use delta_kernel::kernel_predicates::{
     IndirectDataSkippingPredicateEvaluator,
 };
 use delta_kernel::schema::{
-    ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, PrimitiveType,
-    schema_ref,
+    ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, schema_ref,
 };
 
 use crate::expressions::{SharedExpression, SharedPredicate};
@@ -81,7 +80,10 @@ impl OpaquePredicateOp for OpaqueTestOp {
 /// [`crate::expressions::free_kernel_expression`], or [`crate::handle::Handle::drop_handle`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpression> {
-    let array_type = ArrayType::new(DataType::Primitive(PrimitiveType::Short), false);
+    let array_type = ArrayType::new(
+        DataType::Primitive(delta_kernel::schema::PrimitiveType::Short),
+        false,
+    );
     let array_data =
         ArrayData::try_new(array_type.clone(), vec![Scalar::Short(5), Scalar::Short(0)]).unwrap();
 
@@ -204,7 +206,10 @@ pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpress
 /// [`crate::expressions::free_kernel_predicate`], or [`crate::handle::Handle::drop_handle`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_testing_kernel_predicate() -> Handle<SharedPredicate> {
-    let array_type = ArrayType::new(DataType::Primitive(PrimitiveType::Short), false);
+    let array_type = ArrayType::new(
+        DataType::Primitive(delta_kernel::schema::PrimitiveType::Short),
+        false,
+    );
     let array_data =
         ArrayData::try_new(array_type.clone(), vec![Scalar::Short(5), Scalar::Short(0)]).unwrap();
 

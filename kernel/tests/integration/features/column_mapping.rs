@@ -1,7 +1,6 @@
 //! Integration tests for reading column-mapping tables.
 
 use std::collections::HashMap;
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{Int32Array, RecordBatch, StringArray};
@@ -12,9 +11,9 @@ use delta_kernel::object_store::path::Path as ObjectStorePath;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
 use delta_kernel::schema::{DataType, schema};
 use delta_kernel::table_features::TableFeature;
-use delta_kernel::{Error, KernelError, Snapshot};
+use delta_kernel::{KernelError, Snapshot};
 use rstest::rstest;
-use serde_json::{Value, json, to_string};
+use serde_json::json;
 use test_utils::column_mapping_fixtures::cm_field;
 use test_utils::{add_commit, engine_store_setup, read_scan, record_batch_to_bytes};
 
@@ -30,7 +29,7 @@ const PAYLOAD_FIELD_ID: i64 = 2;
 /// Builds the `metaData` action for a column-mapping table in the given mode. `cm_field` attaches
 /// the per-field `delta.columnMapping.{id,physicalName}` metadata; the physical names differ from
 /// the logical ones so the two read paths stay distinguishable.
-fn metadata_action(mode: &str) -> Value {
+fn metadata_action(mode: &str) -> serde_json::Value {
     let schema = schema! {
         (cm_field(ID_LOGICAL, ID_FIELD_ID, ID_PHYSICAL, DataType::INTEGER)),
         (cm_field(
@@ -45,7 +44,7 @@ fn metadata_action(mode: &str) -> Value {
         "metaData": {
             "id": "cm-reader-features-test-table",
             "format": { "provider": "parquet", "options": {} },
-            "schemaString": to_string(&schema).unwrap(),
+            "schemaString": serde_json::to_string(&schema).unwrap(),
             "partitionColumns": [],
             "configuration": {
                 "delta.columnMapping.mode": mode,
@@ -57,7 +56,7 @@ fn metadata_action(mode: &str) -> Value {
 }
 
 /// `protocol` action for reader version 3 / writer version 7 with the supplied feature lists.
-fn protocol_action(reader_features: &[&str], writer_features: &[&str]) -> Value {
+fn protocol_action(reader_features: &[&str], writer_features: &[&str]) -> serde_json::Value {
     json!({
         "protocol": {
             "minReaderVersion": 3,
@@ -74,7 +73,7 @@ async fn setup_table(
     table_root: &str,
     reader_features: &[&str],
     writer_features: &[&str],
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let commit = format!(
         "{}\n{}\n",
         protocol_action(reader_features, writer_features),
@@ -101,7 +100,7 @@ async fn column_mapping_support_matrix(
     #[case] reader_features: &[&str],
     #[case] writer_features: &[&str],
     #[case] expected_supported: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let scenario = format!(
         "cm_support_{}_{}",
         reader_features.len(),
@@ -144,7 +143,7 @@ async fn column_mapping_support_matrix(
 #[tokio::test]
 async fn orphaned_column_mapping_resolves_data_columns(
     #[case] mode: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let scenario = format!("cm_orphan_read_{mode}");
     let (store, engine, table_url) = engine_store_setup(&scenario, None);
 
@@ -235,7 +234,11 @@ async fn orphaned_column_mapping_resolves_data_columns(
 }
 
 /// Commits the given feature lists, loads the snapshot, and returns the load error.
-async fn load_error(scenario: &str, reader_features: &[&str], writer_features: &[&str]) -> Error {
+async fn load_error(
+    scenario: &str,
+    reader_features: &[&str],
+    writer_features: &[&str],
+) -> delta_kernel::Error {
     let (store, engine, table_url) = engine_store_setup(scenario, None);
     setup_table(
         store.as_ref(),
@@ -269,7 +272,10 @@ async fn invalid_protocol_shapes_are_rejected(
     );
     let err = load_error(&scenario, reader_features, writer_features).await;
     assert!(
-        matches!(err, Error::Kernel(KernelError::InvalidProtocol(_))),
+        matches!(
+            err,
+            delta_kernel::Error::Kernel(KernelError::InvalidProtocol(_))
+        ),
         "{err}"
     );
 }
@@ -297,7 +303,10 @@ async fn reader_v3_without_reader_features_is_rejected() {
         .build(&engine)
         .expect_err("expected snapshot load to fail");
     assert!(
-        matches!(err, Error::Kernel(KernelError::InvalidProtocol(_))),
+        matches!(
+            err,
+            delta_kernel::Error::Kernel(KernelError::InvalidProtocol(_))
+        ),
         "{err}"
     );
 }

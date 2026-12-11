@@ -9,15 +9,13 @@
 //! 'test(live_)'
 #![cfg(feature = "integration-test")]
 
-use std::env;
-
 use unity_catalog_delta_client_api::{CreateStagingTableRequest, Operation};
 use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
 
 /// Reads the server URL + token from the environment, or `None` to skip the test.
 fn server_env() -> Option<(String, String)> {
-    let url = env::var("UC_SERVER_URL").ok()?;
-    let token = env::var("UC_TOKEN").unwrap_or_else(|_| "not-used".to_string());
+    let url = std::env::var("UC_SERVER_URL").ok()?;
+    let token = std::env::var("UC_TOKEN").unwrap_or_else(|_| "not-used".to_string());
     Some((url, token))
 }
 
@@ -35,7 +33,7 @@ async fn live_get_config_round_trips() {
         eprintln!("UC_SERVER_URL unset; skipping live_get_config_round_trips");
         return;
     };
-    let catalog = env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
+    let catalog = std::env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
 
     let resp = client(&url, &token)
         .get_config(&catalog, &["1.0"])
@@ -59,12 +57,12 @@ async fn live_load_table_reads_metadata() {
         eprintln!("UC_SERVER_URL unset; skipping live_load_table_reads_metadata");
         return;
     };
-    let Some(table) = env::var("UC_TEST_TABLE").ok() else {
+    let Some(table) = std::env::var("UC_TEST_TABLE").ok() else {
         eprintln!("UC_TEST_TABLE unset; skipping live_load_table_reads_metadata");
         return;
     };
-    let catalog = env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
-    let schema = env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
+    let catalog = std::env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
+    let schema = std::env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
 
     let resp = client(&url, &token)
         .load_table(&catalog, &schema, &table)
@@ -107,12 +105,12 @@ async fn live_get_table_credentials() {
         eprintln!("UC_SERVER_URL unset; skipping live_get_table_credentials");
         return;
     };
-    let Some(table) = env::var("UC_TEST_TABLE").ok() else {
+    let Some(table) = std::env::var("UC_TEST_TABLE").ok() else {
         eprintln!("UC_TEST_TABLE unset; skipping live_get_table_credentials");
         return;
     };
-    let catalog = env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
-    let schema = env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
+    let catalog = std::env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
+    let schema = std::env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
 
     let client = client(&url, &token);
 
@@ -163,8 +161,8 @@ async fn live_create_staging_table() {
         eprintln!("UC_SERVER_URL unset; skipping live_create_staging_table");
         return;
     };
-    let catalog = env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
-    let schema = env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
+    let catalog = std::env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
+    let schema = std::env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
     let table = "delta_rest_client_staging_test";
 
     let req = CreateStagingTableRequest {

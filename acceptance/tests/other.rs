@@ -1,4 +1,3 @@
-use std::fs;
 /// This module contains all of the miscellaneous acceptance tests for delta-kernel-rs
 ///
 /// Since each new `.rs` file in this directory results in increased build and link time, it is
@@ -10,7 +9,7 @@ use std::path::Path;
 #[test]
 fn acceptance_workloads_is_not_a_local_override() {
     let workloads = Path::new(env!("CARGO_MANIFEST_DIR")).join("workloads");
-    let meta = fs::symlink_metadata(&workloads).expect("workloads/ should exist after build");
+    let meta = std::fs::symlink_metadata(&workloads).expect("workloads/ should exist after build");
     assert!(
         !meta.file_type().is_symlink(),
         "acceptance/workloads is a symlink to a LOCAL corpus, so you are not testing the pinned \

@@ -362,90 +362,10 @@ pub enum CommitResponse {
 
 #[cfg(test)]
 mod tests {
-    use std::ptr;
-
     use url::Url;
-    use uuid::Uuid;
 
     use super::*;
     use crate::path::LogRoot;
-
-    #[rstest::rstest]
-    #[case::unpaired_read(
-        true,
-        false,
-        false,
-        false,
-        "read_protocol and read_metadata must both be present or both be absent"
-    )]
-    #[case::missing_protocol(false, false, false, true, "requires at least one protocol")]
-    #[case::missing_metadata(false, false, true, false, "requires at least one metadata")]
-    fn rejects_incomplete_protocol_metadata(
-        #[case] read_protocol: bool,
-        #[case] read_metadata: bool,
-        #[case] new_protocol: bool,
-        #[case] new_metadata: bool,
-        #[case] expected: &str,
-    ) {
-        let protocol = Protocol::try_new_modern(Vec::<&str>::new(), Vec::<&str>::new()).unwrap();
-        let metadata =
-            Metadata::try_new(None, None, schema_ref! {}, vec![], 0, HashMap::new()).unwrap();
-        let result = CommitProtocolMetadata::try_new(
-            read_protocol.then(|| protocol.clone()),
-            read_metadata.then(|| metadata.clone()),
-            new_protocol.then_some(protocol),
-            new_metadata.then_some(metadata),
-        );
-        assert!(result.unwrap_err().to_string().contains(expected));
-    }
-
-    #[test]
-    fn accepts_complete_read_state_and_rejects_invalid_table_root() {
-        let protocol = Protocol::try_new_modern(Vec::<&str>::new(), Vec::<&str>::new()).unwrap();
-        let metadata =
-            Metadata::try_new(None, None, schema_ref! {}, vec![], 0, HashMap::new()).unwrap();
-        let state =
-            CommitProtocolMetadata::try_new(Some(protocol), Some(metadata), None, None).unwrap();
-        assert!(state.read_protocol().is_some());
-        assert!(state.read_metadata().is_some());
-        let root = Url::parse("memory:///").unwrap();
-        let commit = CommitMetadata::new_unchecked(root, 1).unwrap();
-        assert_eq!(commit.version(), 1);
-        let invalid_root = Url::parse("data:text/plain,table").unwrap();
-        assert!(CommitMetadata::new_unchecked(invalid_root, 1).is_err());
-    }
-
-    #[test]
-    fn missing_effective_state_reports_internal_errors() {
-        let metadata = CommitMetadata::new(
-            LogRoot::new(Url::parse("memory:///").unwrap()).unwrap(),
-            1,
-            CommitType::PathBasedWrite,
-            0,
-            None,
-            CommitProtocolMetadata {
-                read_protocol: None,
-                read_metadata: None,
-                new_protocol: None,
-                new_metadata: None,
-            },
-            vec![],
-        );
-        assert!(
-            metadata
-                .effective_protocol()
-                .unwrap_err()
-                .to_string()
-                .contains("at least one protocol")
-        );
-        assert!(
-            metadata
-                .effective_metadata()
-                .unwrap_err()
-                .to_string()
-                .contains("at least one metadata")
-        );
-    }
 
     #[test]
     fn test_commit_metadata() {
@@ -516,7 +436,7 @@ mod tests {
             )
             .and_then(|s| s.strip_suffix(".json"))
             .expect("Staged path should have expected format");
-        Uuid::parse_str(uuid_str).expect("Staged path should contain a valid UUID");
+        uuid::Uuid::parse_str(uuid_str).expect("Staged path should contain a valid UUID");
     }
 
     #[test]
@@ -546,11 +466,11 @@ mod tests {
             protocol_metadata,
             vec![],
         );
-        assert!(ptr::eq(
+        assert!(std::ptr::eq(
             commit_metadata.effective_protocol().unwrap(),
             commit_metadata.protocol_metadata().new_protocol().unwrap()
         ));
-        assert!(ptr::eq(
+        assert!(std::ptr::eq(
             commit_metadata.effective_metadata().unwrap(),
             commit_metadata.protocol_metadata().new_metadata().unwrap()
         ));

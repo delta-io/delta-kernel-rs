@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::{fs, result};
 
 use ::test_utils::table_builder::VersionTarget;
 use ::test_utils::{assert_batches_sorted_eq, build_snapshot};
@@ -109,7 +108,7 @@ async fn replay_selects_latest_action_without_retention(
         let path = table
             .table_root()
             .join(format!("_delta_log/{version:020}.json"));
-        expected_bytes += fs::metadata(path).unwrap().len();
+        expected_bytes += std::fs::metadata(path).unwrap().len();
     }
     // When: shared replay reads the requested actions using complete checkpoint discovery.
     let snapshot = build_snapshot!(VersionTarget::Latest, &table_root, &engine);
@@ -231,7 +230,7 @@ async fn replay_selects_latest_action_without_retention(
             .iter()
             .chain([&VERSION])
             .map(|field| actual.schema().index_of(field))
-            .collect::<result::Result<Vec<_>, _>>()
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(KernelError::from)?;
         let batch = filter_record_batch(
             &actual.project(&columns).map_err(KernelError::from)?,

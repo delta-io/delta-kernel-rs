@@ -24,7 +24,7 @@ use delta_kernel::{
     KernelError, KernelResult, KernelResultIterator, PredicateRef,
 };
 use futures::stream::{self, BoxStream};
-use futures::{StreamExt, TryStreamExt, future, ready};
+use futures::{StreamExt, TryStreamExt, ready};
 use url::Url;
 
 use crate::executor::TaskExecutor;
@@ -224,7 +224,7 @@ async fn open_json_file(
     match result.payload {
         GetResultPayload::File(file, _) => {
             let reader = builder.build(BufReader::new(file))?;
-            let reader = stream::iter(reader).map_err(KernelError::from);
+            let reader = futures::stream::iter(reader).map_err(KernelError::from);
 
             // Emit exactly one error, then stop the stream. We check seen_error BEFORE
             // updating it so the first error passes through, but subsequent items don't.
@@ -235,7 +235,7 @@ async fn open_json_file(
                 if result.is_err() {
                     seen_error = true;
                 }
-                future::ready(return_this)
+                futures::future::ready(return_this)
             });
             Ok(reader.boxed())
         }
@@ -243,7 +243,7 @@ async fn open_json_file(
             let mut decoder = builder.build_decoder()?;
             let mut input = s.map_err(KernelError::from);
             let mut buffered = Bytes::new();
-            let s = stream::poll_fn(move |cx| {
+            let s = futures::stream::poll_fn(move |cx| {
                 loop {
                     if buffered.is_empty() {
                         buffered = match ready!(input.poll_next_unpin(cx)) {
@@ -285,7 +285,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, mpsc};
     use std::task::Waker;
-    use std::{fmt, fs, iter};
 
     use delta_kernel::actions::get_commit_schema;
     use delta_kernel::arrow::array::{Array, AsArray, Int32Array, RecordBatch, StringArray};
@@ -301,12 +300,9 @@ mod tests {
     use delta_kernel_default_engine_test_utils::{into_record_batch, string_array_to_engine_data};
     use futures::future;
     use itertools::Itertools;
-    use serde_json::{Deserializer, Value, json};
+    use serde_json::json;
     use test_utils::engine_contract::test_json_handler_file_path_contract;
-    use tokio::runtime::Handle;
-    use tokio::spawn;
     use tracing::info;
-    use tracing_subscriber::fmt as tracing_fmt;
 
     use super::*;
     use crate::executor::tokio::{TokioBackgroundExecutor, TokioMultiThreadExecutor};
@@ -357,15 +353,15 @@ mod tests {
         }
     }
 
-    impl<T: ObjectStore> fmt::Display for OrderedGetStore<T> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    impl<T: ObjectStore> std::fmt::Display for OrderedGetStore<T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             let state = self.state.lock().unwrap();
             write!(f, "OrderedGetStore({:?})", state.ordered_keys)
         }
     }
 
     #[async_trait::async_trait]
-    impl<T: ObjectStore> ObjectStore for OrderedGetStore<T> {
+    impl<T: ObjectStore> delta_kernel::object_store::ObjectStore for OrderedGetStore<T> {
         async fn put_opts(
             &self,
             location: &Path,
@@ -560,7 +556,7 @@ mod tests {
         let values = map_entries.column(1).as_string::<i32>();
 
         // Build a HashMap for easier lookup
-        let params: HashMap<_, _> = (0..keys.len())
+        let params: std::collections::HashMap<_, _> = (0..keys.len())
             .map(|i| (keys.value(i), values.value(i)))
             .collect();
 
@@ -598,7 +594,7 @@ mod tests {
     async fn test_read_json_files() {
         let store = Arc::new(LocalFileSystem::new());
 
-        let path = fs::canonicalize(PathBuf::from(
+        let path = std::fs::canonicalize(PathBuf::from(
             "../kernel/tests/data/table-with-dv-small/_delta_log/00000000000000000000.json",
         ))
         .unwrap();
@@ -669,7 +665,7 @@ mod tests {
         let handles = jumbled_paths.into_iter().map(|path| {
             let store = ordered_store.clone();
             let tx = tx.clone();
-            spawn(async move {
+            tokio::spawn(async move {
                 let _ = store.get(&path).await.unwrap();
                 tx.send(path).unwrap();
             })
@@ -714,7 +710,7 @@ mod tests {
 
     #[test]
     fn test_read_invalid_json() -> KernelResult<()> {
-        let _ = tracing_fmt().try_init();
+        let _ = tracing_subscriber::fmt().try_init();
         let (_temp_file1, file_url1) = make_invalid_named_temp();
         let (_temp_file2, file_url2) = make_invalid_named_temp();
         let schema = schema_ref! { nullable "name": BOOLEAN };
@@ -830,7 +826,9 @@ mod tests {
             // fire off the read_json_files call (for all the files in order)
             let handler = DefaultJsonHandler::new(
                 store,
-                Arc::new(TokioMultiThreadExecutor::new(Handle::current())),
+                Arc::new(TokioMultiThreadExecutor::new(
+                    tokio::runtime::Handle::current(),
+                )),
             );
             let handler = handler
                 .with_buffer_size(NonZero::new(*buffer_size).expect("buffer_size is non-zero"));
@@ -867,7 +865,10 @@ mod tests {
     }
 
     // Helper function to read JSON file asynchronously
-    async fn read_json_file(store: &Arc<InMemory>, path: &Path) -> KernelResult<Vec<Value>> {
+    async fn read_json_file(
+        store: &Arc<InMemory>,
+        path: &Path,
+    ) -> KernelResult<Vec<serde_json::Value>> {
         let content = store.get(path).await?;
         let file_bytes = content.bytes().await?;
         let file_string =
@@ -875,8 +876,8 @@ mod tests {
                 store: "memory",
                 source: Box::new(e),
             })?;
-        let json: Vec<_> = Deserializer::from_str(&file_string)
-            .into_iter::<Value>()
+        let json: Vec<_> = serde_json::Deserializer::from_str(&file_string)
+            .into_iter::<serde_json::Value>()
             .flatten()
             .collect();
         Ok(json)
@@ -902,7 +903,8 @@ mod tests {
         // First write with no existing file
         let data = create_test_data(vec!["remi", "wilson"])?;
         let filtered_data = Ok(FilteredEngineData::with_all_rows_selected(data));
-        let result = handler.write_json_file(&path, Box::new(iter::once(filtered_data)), overwrite);
+        let result =
+            handler.write_json_file(&path, Box::new(std::iter::once(filtered_data)), overwrite);
 
         let written_size = result.unwrap();
         assert_eq!(written_size, 32);
@@ -913,7 +915,8 @@ mod tests {
         // Second write with existing file
         let data = create_test_data(vec!["seb", "tia"])?;
         let filtered_data = Ok(FilteredEngineData::with_all_rows_selected(data));
-        let result = handler.write_json_file(&path, Box::new(iter::once(filtered_data)), overwrite);
+        let result =
+            handler.write_json_file(&path, Box::new(std::iter::once(filtered_data)), overwrite);
 
         if overwrite {
             let written_size = result.unwrap();
@@ -943,7 +946,7 @@ mod tests {
         let object_path = Path::from("/test/data/empty.json");
 
         let written_size = handler
-            .write_json_file(&path, Box::new(iter::empty()), false)
+            .write_json_file(&path, Box::new(std::iter::empty()), false)
             .unwrap();
         let stored_meta = store.head(&object_path).await.unwrap();
         let stored_bytes = store

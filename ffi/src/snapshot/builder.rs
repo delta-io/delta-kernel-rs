@@ -2,10 +2,8 @@
 
 use std::sync::Arc;
 
-use delta_kernel::snapshot::{
-    IncrementalReplay, Snapshot, SnapshotBuilder, SnapshotHint, SnapshotRef,
-};
-use delta_kernel::{Engine, KernelResult, LogPath, Result, Version};
+use delta_kernel::snapshot::{IncrementalReplay, Snapshot, SnapshotHint, SnapshotRef};
+use delta_kernel::{Engine, KernelResult, LogPath, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 use url::Url;
 
@@ -325,7 +323,9 @@ unsafe fn snapshot_builder_with_log_tail_impl(
     Ok(())
 }
 
-fn snapshot_builder_build_impl(builder: FfiSnapshotBuilder) -> Result<Handle<SharedSnapshot>> {
+fn snapshot_builder_build_impl(
+    builder: FfiSnapshotBuilder,
+) -> delta_kernel::Result<Handle<SharedSnapshot>> {
     let FfiSnapshotBuilder {
         engine,
         source,
@@ -348,14 +348,15 @@ fn snapshot_builder_build_impl(builder: FfiSnapshotBuilder) -> Result<Handle<Sha
     }
 
     fn build<Mode>(
-        mut builder: SnapshotBuilder<Mode>,
+        mut builder: delta_kernel::snapshot::SnapshotBuilder<Mode>,
         engine: &dyn Engine,
         options: BuildOptions,
         apply_snapshot_hint: impl FnOnce(
-            SnapshotBuilder<Mode>,
+            delta_kernel::snapshot::SnapshotBuilder<Mode>,
             Box<SnapshotHint>,
-        ) -> KernelResult<SnapshotBuilder<Mode>>,
-    ) -> Result<SnapshotRef> {
+        )
+            -> KernelResult<delta_kernel::snapshot::SnapshotBuilder<Mode>>,
+    ) -> delta_kernel::Result<SnapshotRef> {
         let BuildOptions {
             version,
             correlation_id,
@@ -417,7 +418,6 @@ fn snapshot_builder_build_impl(builder: FfiSnapshotBuilder) -> Result<Handle<Sha
 #[cfg(test)]
 mod tests {
     use std::ffi::c_char;
-    use std::ptr;
 
     use delta_kernel::metrics::MetricEvent;
     use rstest::rstest;
@@ -434,7 +434,7 @@ mod tests {
     #[rstest]
     fn correlation_id_setter_copies_input_and_consumes_builder_on_error(
         #[values(false, true)] fail: bool,
-        #[values(ptr::null(), b"\xff".as_ptr().cast())] correlation_id_ptr: *const c_char,
+        #[values(std::ptr::null(), b"\xff".as_ptr().cast())] correlation_id_ptr: *const c_char,
     ) {
         let engine = error_only_engine_handle();
         let table_root = "memory:///table/";

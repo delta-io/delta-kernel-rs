@@ -1,5 +1,4 @@
 use std::borrow::{Cow, ToOwned};
-use std::fmt;
 use std::sync::Arc;
 
 use crate::expressions::{
@@ -604,7 +603,7 @@ impl ExpressionDepthChecker {
     }
 
     // Triggers the requested recursion only doing so would not exceed the depth limit.
-    fn depth_limited<'a, T: fmt::Debug + ToOwned + ?Sized>(
+    fn depth_limited<'a, T: std::fmt::Debug + ToOwned + ?Sized>(
         &mut self,
         recurse: impl FnOnce(&mut Self, &'a T) -> KernelResult<()>,
         arg: &'a T,
@@ -1166,7 +1165,7 @@ mod tests {
         // Verify the default/no-op transform, since we have this nice complex expression handy.
         assert!(matches!(
             NoopTransform.transform_pred(&pred),
-            Cow::Borrowed(_)
+            std::borrow::Cow::Borrowed(_)
         ));
 
         // Similar to ExpressionDepthChecker::check_pred, but also returns call count

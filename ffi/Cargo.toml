@@ -18,7 +18,6 @@ release = false
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [lints.clippy]
-absolute_paths = "warn"
 # derive_more::Constructor trips a clippy 1.99 false positive; see rust-clippy#17525.
 # TODO(#3483): remove once the upstream fix lands.
 redundant_field_names = "allow"

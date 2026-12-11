@@ -16,7 +16,6 @@
 //! referenced buffers while the views are in use.
 
 use std::collections::HashMap;
-use std::ptr;
 
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::actions::{
@@ -31,7 +30,6 @@ use delta_kernel::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastChe
 use delta_kernel::snapshot::PublicationWatermark;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::{KernelError, KernelResult, Version};
-use serde_json::to_string;
 
 use crate::{
     FfiFileStats, FfiSlice, KernelI64Slice, KernelStringSlice, OptionalValue, kernel_string_slice,
@@ -529,7 +527,7 @@ impl<'a> CheckpointBacking<'a> {
     pub(crate) fn try_new(source: &'a LastCheckpointHint) -> KernelResult<Self> {
         let schema = source
             .checkpoint_schema()
-            .map(|schema| to_string(schema.as_ref()))
+            .map(|schema| serde_json::to_string(schema.as_ref()))
             .transpose()?;
         let tags = source
             .tags()
@@ -896,7 +894,7 @@ impl<'a> CrcBacking<'a> {
                     num_files: 0,
                     table_size_bytes: 0,
                 },
-                file_size_histogram: ptr::null(),
+                file_size_histogram: std::ptr::null(),
             },
             FileStatsState::Complete(stats) => FfiFileStatsState {
                 kind: FfiFileStatsStateKind::Complete,

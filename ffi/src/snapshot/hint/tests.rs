@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 use std::error::Error as _;
-use std::ptr;
 use std::ptr::NonNull;
-use std::slice::from_ref;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -18,8 +16,6 @@ use delta_kernel::metrics::{MetricEvent, SnapshotLoadType};
 use delta_kernel::path::{LogPathFileType, ParsedLogPath};
 use delta_kernel::snapshot::{IncrementalReplay, PublicationWatermark, Snapshot};
 use delta_kernel::{FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler};
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use serde_json::from_value;
 use test_utils::table_builder::{LogState, TestTableBuilder};
 use test_utils::{CapturingReporter, CountingEngine, TestCatalogCommitter};
 use url::Url;
@@ -38,7 +34,7 @@ use crate::{
     FfiFileStats, FfiIncrementalReplay, FfiLogSegmentStats, KernelI64Slice, KernelStringSlice,
     OptionalValue, SharedExternEngine, domain_metadata, engine_to_handle, free_engine,
     free_snapshot, free_snapshot_builder, get_snapshot_builder, get_snapshot_builder_from,
-    snapshot_builder_build, snapshot_builder_with_correlation_id,
+    kernel_string_slice, snapshot_builder_build, snapshot_builder_with_correlation_id,
     snapshot_builder_with_incremental_crc_replay, snapshot_builder_with_max_catalog_version,
     snapshot_builder_with_version, snapshot_log_segment_stats, snapshot_timestamp,
     snapshot_visit_metadata,
@@ -130,7 +126,7 @@ fn empty_crc() -> FfiCrc {
                 num_files: 0,
                 table_size_bytes: 0,
             },
-            file_size_histogram: ptr::null(),
+            file_size_histogram: std::ptr::null(),
         },
         in_commit_timestamp: none_i64(),
         set_transaction_state: FfiSetTransactionState {
@@ -145,7 +141,7 @@ fn empty_crc() -> FfiCrc {
         all_files: OptionalValue::None,
         num_deleted_records: none_i64(),
         num_deletion_vectors: none_i64(),
-        deleted_record_counts_histogram: ptr::null(),
+        deleted_record_counts_histogram: std::ptr::null(),
     }
 }
 
@@ -370,8 +366,8 @@ fn test_snapshot_hint(
         },
         protocol: test_protocol(),
         metadata: test_metadata(),
-        last_checkpoint: ptr::null(),
-        crc: ptr::null(),
+        last_checkpoint: std::ptr::null(),
+        crc: std::ptr::null(),
         publication_watermark: FfiPublicationWatermark::InferFromLogPaths,
         checkpoint_type: OptionalValue::None,
     }
@@ -385,7 +381,11 @@ unsafe fn with_minimal_hint(
         1,
         1,
     );
-    let hint = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Unverified);
+    let hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     unsafe { ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint)) }
 }
 
@@ -450,7 +450,11 @@ fn metadata_visit_preserves_original_schema_json_and_does_not_consume_snapshot()
         1,
         1,
     );
-    let mut hint = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Unverified);
+    let mut hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     hint.metadata.schema_string = slice("{ \"fields\" : [], \"type\" : \"struct\" }\n");
     let expected = unsafe { hint.metadata.try_to_kernel() }.unwrap();
     let builder = unsafe {
@@ -490,7 +494,7 @@ fn exported_hint_copy_outlives_snapshot_and_preserves_state(
     };
     let log_path = FfiLogPath::new(slice(location), 123, 456);
     let crc = empty_crc();
-    let mut hint = test_snapshot_hint(from_ref(&log_path), 0, freshness);
+    let mut hint = test_snapshot_hint(std::slice::from_ref(&log_path), 0, freshness);
     if with_crc {
         hint.crc = &crc;
     }
@@ -569,7 +573,11 @@ fn hint_checkpoint_type_round_trips_without_io(#[case] checkpoint_type: FfiSelec
         123,
         456,
     );
-    let mut hint = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Unverified);
+    let mut hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     hint.protocol = FfiProtocol {
         min_reader_version: 3,
         min_writer_version: 7,
@@ -873,7 +881,11 @@ fn publication_watermark_distinguishes_inference_from_explicit_state(
         1,
         1,
     );
-    let mut hint = test_snapshot_hint(from_ref(&path), 0, FfiSnapshotHintFreshness::Unverified);
+    let mut hint = test_snapshot_hint(
+        std::slice::from_ref(&path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     hint.publication_watermark = watermark;
     let builder = unsafe {
         ok_or_panic(snapshot_builder_with_snapshot_hint(
@@ -934,7 +946,11 @@ fn visited_hint_round_trips_explicit_watermark_and_outlives_source(
     let mut crc = empty_crc();
     crc.version = 10;
     crc.all_files = OptionalValue::Some(FfiAddArray::empty());
-    let mut hint = test_snapshot_hint(from_ref(&path), 10, FfiSnapshotHintFreshness::Latest);
+    let mut hint = test_snapshot_hint(
+        std::slice::from_ref(&path),
+        10,
+        FfiSnapshotHintFreshness::Latest,
+    );
     hint.publication_watermark = watermark.map_or(
         FfiPublicationWatermark::NoPublishedCommits,
         FfiPublicationWatermark::PublishedThrough,
@@ -1014,7 +1030,7 @@ fn visited_hint_preserves_partial_crc_maps_and_indeterminate_file_stats() {
                 num_files: 0,
                 table_size_bytes: 0,
             },
-            file_size_histogram: ptr::null(),
+            file_size_histogram: std::ptr::null(),
         },
         set_transaction_state: FfiSetTransactionState {
             kind: FfiSetTransactionStateKind::Partial,
@@ -1032,7 +1048,11 @@ fn visited_hint_preserves_partial_crc_maps_and_indeterminate_file_stats() {
         },
         ..empty_crc()
     };
-    let mut hint = test_snapshot_hint(from_ref(&path), 0, FfiSnapshotHintFreshness::Unverified);
+    let mut hint = test_snapshot_hint(
+        std::slice::from_ref(&path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     hint.crc = &crc;
     let builder = unsafe {
         ok_or_panic(snapshot_builder_with_snapshot_hint(
@@ -1266,7 +1286,7 @@ fn typed_export_rejects_adaptive_crc_without_visiting_or_consuming_snapshot(
     let crc = unsafe { crc.try_to_kernel() }.unwrap();
     let back_reference = with_back_reference
         .then(|| serde_json::json!({"manifest": "metadata/leaf.parquet", "pos": 0}));
-    let add: Add = from_value(serde_json::json!({
+    let add: Add = serde_json::from_value(serde_json::json!({
         "path": "part.parquet",
         "partitionValues": {},
         "size": 13,
@@ -1297,7 +1317,11 @@ fn typed_export_rejects_adaptive_crc_without_visiting_or_consuming_snapshot(
         1,
         1,
     );
-    let input = test_snapshot_hint(from_ref(&path), 0, FfiSnapshotHintFreshness::Unverified);
+    let input = test_snapshot_hint(
+        std::slice::from_ref(&path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     let hint = SnapshotHint::try_new(
         "memory:///hinted-table/",
         0,
@@ -1482,9 +1506,13 @@ fn aggregate_with_wraps_invalid_top_level_state(#[case] component: InvalidHintCo
         checkpoint_schema: none_string(),
         checksum: OptionalValue::Some(invalid_utf8()),
         tags: none_map(),
-        v2_checkpoint: ptr::null(),
+        v2_checkpoint: std::ptr::null(),
     };
-    let mut hint = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Unverified);
+    let mut hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     match component {
         InvalidHintComponent::Protocol => hint.protocol = invalid_protocol,
         InvalidHintComponent::Metadata => hint.metadata = invalid_metadata,
@@ -1520,12 +1548,15 @@ fn aggregate_with_late_failure_consumes_builder() {
                 num_files: -1,
                 table_size_bytes: 0,
             },
-            file_size_histogram: ptr::null(),
+            file_size_histogram: std::ptr::null(),
         },
         ..empty_crc()
     };
-    let mut replacement =
-        test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Latest);
+    let mut replacement = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Latest,
+    );
     replacement.crc = &invalid_crc_state;
     let result = unsafe { snapshot_builder_with_snapshot_hint(builder, &replacement) };
     assert_extern_result_error_contains(
@@ -1547,7 +1578,11 @@ fn aggregate_with_replaces_existing_hint_after_successful_validation() {
         1,
         1,
     );
-    let replacement = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Latest);
+    let replacement = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Latest,
+    );
     let builder =
         unsafe { ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &replacement)) };
 
@@ -1566,7 +1601,11 @@ fn aggregate_with_wraps_invalid_log_path_errors(#[case] location: &'static str) 
     let engine = test_engine();
     let builder = test_builder(&engine);
     let log_path = FfiLogPath::new(slice(location), 1, 1);
-    let hint = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Unverified);
+    let hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     let result = unsafe { snapshot_builder_with_snapshot_hint(builder, &hint) };
     assert_extern_result_error_contains(
         result,
@@ -1624,13 +1663,13 @@ fn aggregate_with_rejects_null_nonempty_log_path_array() {
         version: 0,
         freshness: FfiSnapshotHintFreshness::Unverified,
         log_paths: LogPathArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         },
         protocol: test_protocol(),
         metadata: test_metadata(),
-        last_checkpoint: ptr::null(),
-        crc: ptr::null(),
+        last_checkpoint: std::ptr::null(),
+        crc: std::ptr::null(),
         publication_watermark: FfiPublicationWatermark::InferFromLogPaths,
         checkpoint_type: OptionalValue::None,
     };
@@ -1758,7 +1797,11 @@ fn aggregate_with_rejects_single_bin_histogram() {
         },
         ..empty_crc()
     };
-    let mut hint = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Unverified);
+    let mut hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     hint.crc = &crc;
     let result = unsafe { snapshot_builder_with_snapshot_hint(builder, &hint) };
     assert_extern_result_error_with_message(result, FFIKernelError::InvalidSnapshotHint, None);
@@ -1829,7 +1872,7 @@ fn aggregate_with_builds_latest_snapshot_from_rich_crc(
             ptr: checkpoint_tags.as_ptr(),
             len: checkpoint_tags.len(),
         }),
-        v2_checkpoint: ptr::null(),
+        v2_checkpoint: std::ptr::null(),
     };
     let partition_value = FfiStringMapEntry {
         key: slice("p"),
@@ -1871,7 +1914,7 @@ fn aggregate_with_builds_latest_snapshot_from_rich_crc(
         .iter()
         .zip(&deletion_vectors)
         .map(|(path, deletion_vector)| FfiAdd {
-            path: crate::kernel_string_slice!(path),
+            path: kernel_string_slice!(path),
             partition_values: FfiStringMap {
                 ptr: &partition_value,
                 len: 1,
@@ -1887,7 +1930,7 @@ fn aggregate_with_builds_latest_snapshot_from_rich_crc(
             deletion_vector: if with_deletion_vectors {
                 deletion_vector
             } else {
-                ptr::null()
+                std::ptr::null()
             },
             base_row_id: OptionalValue::Some(29),
             default_row_commit_version: OptionalValue::Some(31),
@@ -1975,7 +2018,11 @@ fn aggregate_with_builds_latest_snapshot_from_rich_crc(
         deleted_record_counts_histogram: &deleted_record_counts_histogram,
         ..empty_crc()
     };
-    let mut hint = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Latest);
+    let mut hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Latest,
+    );
     hint.metadata = metadata();
     hint.last_checkpoint = &last_checkpoint;
     hint.crc = &crc;
@@ -2038,7 +2085,11 @@ fn aggregate_with_validates_explicit_builder_version_at_build(
         1,
         1,
     );
-    let hint = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Unverified);
+    let hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     let builder = unsafe { ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint)) };
 
     let result = unsafe { snapshot_builder_build(builder) };
@@ -2187,7 +2238,7 @@ fn typed_multipart_checkpoint_build(with_schema: bool) {
         checkpoint_schema: with_schema.then(|| slice(CHECKPOINT_SCHEMA)).into(),
         checksum: none_string(),
         tags: none_map(),
-        v2_checkpoint: ptr::null(),
+        v2_checkpoint: std::ptr::null(),
     };
     let expected = LastCheckpointHint::from_parts(
         0,
@@ -2375,7 +2426,11 @@ fn aggregate_with_reports_unsupported_for_existing_snapshot_builder() {
         1,
         1,
     );
-    let hint = test_snapshot_hint(from_ref(&log_path), 0, FfiSnapshotHintFreshness::Unverified);
+    let hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
     let result = unsafe { snapshot_builder_with_snapshot_hint(update_builder, &hint) };
     assert_extern_result_error_contains(
         result,

@@ -7,7 +7,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::{iter, vec};
 
 use delta_kernel_derive::internal_api;
 use derive_more::Constructor;
@@ -16,8 +15,6 @@ use tracing::trace;
 
 use self::apply_schema::apply_schema_to_struct;
 use self::file_type_validation::validate_file_values_for_read;
-#[cfg(all(feature = "declarative-plans", any(test, feature = "test-utils")))]
-use crate::arrow::array::RecordBatchOptions;
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::{
     Array as ArrowArray, ArrayRef as ArrowArrayRef, GenericListArray, GenericListViewArray,
@@ -25,12 +22,11 @@ use crate::arrow::array::{
     new_empty_array, new_null_array,
 };
 use crate::arrow::buffer::NullBuffer;
-use crate::arrow::compute::{CastOptions, cast, cast_with_options};
+use crate::arrow::compute::{CastOptions, cast_with_options};
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
     Fields as ArrowFields, Int64Type, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
-use crate::arrow::error::ArrowError;
 use crate::arrow::json::writer::{LineDelimited, NullableEncoder, make_encoder};
 use crate::arrow::json::{Encoder, EncoderFactory, EncoderOptions, ReaderBuilder, WriterBuilder};
 use crate::engine::arrow_conversion::{TryFromKernel as _, TryIntoArrow as _};
@@ -48,7 +44,7 @@ use crate::schema::{
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
-use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
+use crate::{EngineData, KernelError, KernelResult, KernelResultIterator, arrow};
 
 macro_rules! prim_array_cmp {
     ( $left_arr: ident, $right_arr: ident, $(($data_ty: pat, $prim_ty: ty)),+ ) => {
@@ -64,7 +60,7 @@ macro_rules! prim_array_cmp {
                         .ok_or(KernelError::invalid_expression(
                             format!("Cannot cast to list array: {}", $right_arr.data_type()))
                         )?;
-                crate::arrow::compute::kernels::comparison::in_list(prim_array, list_array)
+                $crate::arrow::compute::kernels::comparison::in_list(prim_array, list_array)
             }
         )+
             _ => Err(ArrowError::CastError(
@@ -110,7 +106,7 @@ pub(crate) fn list_type_with_element(
 }
 
 type FieldIndex = usize;
-type FlattenedRangeIterator<T> = iter::Flatten<vec::IntoIter<Range<T>>>;
+type FlattenedRangeIterator<T> = std::iter::Flatten<std::vec::IntoIter<Range<T>>>;
 
 /// contains information about a StructField matched to a parquet struct field
 ///
@@ -141,7 +137,7 @@ struct MatchedParquetField<'p, 'k> {
 /// Create a [`KernelError::Arrow`] with a backtrace from the given message.
 #[internal_api]
 pub(crate) fn make_arrow_error(s: impl Into<String>) -> KernelError {
-    KernelError::Arrow(ArrowError::InvalidArgumentError(s.into())).with_backtrace()
+    KernelError::Arrow(arrow::error::ArrowError::InvalidArgumentError(s.into())).with_backtrace()
 }
 
 /// Prepares to enumerate row indexes of rows in a parquet file, accounting for row group skipping.
@@ -987,7 +983,7 @@ pub(crate) fn reorder_struct_array(
             match &reorder_index.transform {
                 ReorderIndexTransform::Cast(target) => {
                     let col = input_cols[parquet_position].as_ref();
-                    let col = Arc::new(cast(col, target)?);
+                    let col = Arc::new(arrow::compute::cast(col, target)?);
                     let new_field = Arc::new(
                         input_fields[parquet_position]
                             .as_ref()
@@ -1265,7 +1261,7 @@ pub(crate) fn fix_record_batch_nested_null_masks(batch: RecordBatch) -> KernelRe
     Ok(RecordBatch::try_new_with_options(
         schema,
         columns,
-        &RecordBatchOptions::new().with_row_count(Some(row_count)),
+        &arrow::array::RecordBatchOptions::new().with_row_count(Some(row_count)),
     )?)
 }
 
@@ -1614,7 +1610,7 @@ impl EncoderFactory for NullValueMapEncoderFactory {
         field: &'a ArrowFieldRef,
         array: &'a dyn ArrowArray,
         _options: &'a EncoderOptions,
-    ) -> KernelResult<Option<NullableEncoder<'a>>, ArrowError> {
+    ) -> KernelResult<Option<NullableEncoder<'a>>, arrow::error::ArrowError> {
         // `make_encoder` needs a new `EncoderOptions` in order to set `with_explicit_nulls`. The
         // lifetime of the created encoder becomes tied to the lifetime of the `EncoderOptions`,
         // and local options would be freed here. We also can't put the options inside the
@@ -1756,10 +1752,8 @@ pub(crate) fn json_arrow_schema(schema: &StructType) -> KernelResult<ArrowSchema
 
 #[cfg(test)]
 mod tests {
-    use std::iter;
     use std::sync::Arc;
 
-    use bytes::Bytes;
     use rstest::rstest;
 
     use super::*;
@@ -1786,7 +1780,7 @@ mod tests {
     };
     use crate::table_features::ColumnMappingMode;
     use crate::unit_test_utils::assert_result_error_with_message;
-    use crate::{EngineData, schema};
+    use crate::{EngineData, arrow, parquet, schema};
 
     fn column_mapping_cases() -> [ColumnMappingMode; 3] {
         [
@@ -4131,7 +4125,7 @@ mod tests {
         )?;
         let data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(data));
         let filtered_data = FilteredEngineData::with_all_rows_selected(data);
-        let json = to_json_bytes(Box::new(iter::once(Ok(filtered_data))))?;
+        let json = to_json_bytes(Box::new(std::iter::once(Ok(filtered_data))))?;
         assert_eq!(
             json,
             "{\"string\":\"string1\"}\n{\"string\":\"string2\"}\n".as_bytes()
@@ -4161,7 +4155,7 @@ mod tests {
         // Test case 1: All rows selected (should include all 4 rows)
         let all_selected =
             FilteredEngineData::try_new(create_engine_data(), vec![true, true, true, true])?;
-        let json_all = to_json_bytes(Box::new(iter::once(Ok(all_selected))))?;
+        let json_all = to_json_bytes(Box::new(std::iter::once(Ok(all_selected))))?;
         assert_eq!(
             json_all,
             "{\"value\":\"row0\"}\n{\"value\":\"row1\"}\n{\"value\":\"row2\"}\n{\"value\":\"row3\"}\n".as_bytes()
@@ -4170,7 +4164,7 @@ mod tests {
         // Test case 2: Only first and last rows selected (should include only 2 rows)
         let partial_selected =
             FilteredEngineData::try_new(create_engine_data(), vec![true, false, false, true])?;
-        let json_partial = to_json_bytes(Box::new(iter::once(Ok(partial_selected))))?;
+        let json_partial = to_json_bytes(Box::new(std::iter::once(Ok(partial_selected))))?;
         assert_eq!(
             json_partial,
             "{\"value\":\"row0\"}\n{\"value\":\"row3\"}\n".as_bytes()
@@ -4179,7 +4173,7 @@ mod tests {
         // Test case 3: Only middle rows selected (should include only 2 rows)
         let middle_selected =
             FilteredEngineData::try_new(create_engine_data(), vec![false, true, true, false])?;
-        let json_middle = to_json_bytes(Box::new(iter::once(Ok(middle_selected))))?;
+        let json_middle = to_json_bytes(Box::new(std::iter::once(Ok(middle_selected))))?;
         assert_eq!(
             json_middle,
             "{\"value\":\"row1\"}\n{\"value\":\"row2\"}\n".as_bytes()
@@ -4188,19 +4182,19 @@ mod tests {
         // Test case 4: No rows selected (should produce empty output)
         let none_selected =
             FilteredEngineData::try_new(create_engine_data(), vec![false, false, false, false])?;
-        let json_none = to_json_bytes(Box::new(iter::once(Ok(none_selected))))?;
+        let json_none = to_json_bytes(Box::new(std::iter::once(Ok(none_selected))))?;
         assert_eq!(json_none, "".as_bytes());
 
         // Test case 5: Only one row selected (should include only 1 row)
         let one_selected =
             FilteredEngineData::try_new(create_engine_data(), vec![false, true, false, false])?;
-        let json_one = to_json_bytes(Box::new(iter::once(Ok(one_selected))))?;
+        let json_one = to_json_bytes(Box::new(std::iter::once(Ok(one_selected))))?;
         assert_eq!(json_one, "{\"value\":\"row1\"}\n".as_bytes());
 
         // Test case 6: Only one row selected implicitly by short vector
         let one_selected =
             FilteredEngineData::try_new(create_engine_data(), vec![false, false, false])?;
-        let json_one = to_json_bytes(Box::new(iter::once(Ok(one_selected))))?;
+        let json_one = to_json_bytes(Box::new(std::iter::once(Ok(one_selected))))?;
         assert_eq!(json_one, "{\"value\":\"row3\"}\n".as_bytes());
 
         Ok(())
@@ -4238,7 +4232,7 @@ mod tests {
 { "outer" : { "inner_non_null" : { "leaf_non_null" : 4 }, "inner_nullable" : { "leaf_non_null" : 5 } } }
 { "outer" : { "inner_non_null" : { "leaf_non_null" : 6 }, "inner_nullable" : { "leaf_non_null" : 7, "leaf_nullable": 8 } } }
 "#;
-        let batch1 = ReaderBuilder::new(schema.clone())
+        let batch1 = arrow::json::ReaderBuilder::new(schema.clone())
             .build(json_string.as_bytes())
             .unwrap()
             .next()
@@ -4271,10 +4265,11 @@ mod tests {
 
         // Write the batch to a parquet file and read it back
         let mut buffer = vec![];
-        let mut writer = ArrowWriter::try_new(&mut buffer, schema.clone(), None).unwrap();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut buffer, schema.clone(), None).unwrap();
         writer.write(&batch1).unwrap();
         writer.close().unwrap(); // writer must be closed to write footer
-        let batch2 = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buffer))
+        let batch2 = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(buffer))
             .unwrap()
             .build()
             .unwrap()
@@ -4492,7 +4487,7 @@ mod tests {
 
         let data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch));
         let filtered_data = FilteredEngineData::with_all_rows_selected(data);
-        let json = to_json_bytes(Box::new(iter::once(Ok(filtered_data)))).unwrap();
+        let json = to_json_bytes(Box::new(std::iter::once(Ok(filtered_data)))).unwrap();
         assert_eq!(
             json,
             concat!(
@@ -4519,7 +4514,7 @@ mod tests {
 
         let data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch));
         let filtered_data = FilteredEngineData::with_all_rows_selected(data);
-        let json = to_json_bytes(Box::new(iter::once(Ok(filtered_data)))).unwrap();
+        let json = to_json_bytes(Box::new(std::iter::once(Ok(filtered_data)))).unwrap();
 
         // This is the outer JSON row; the null `map_col` field is omitted.
         assert_eq!(json, b"{}\n");

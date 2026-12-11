@@ -380,11 +380,9 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::arrow;
     use crate::arrow::datatypes::DataType::{Decimal128, Int8, Int16, Int32, Int64};
-    use crate::arrow::datatypes::{
-        DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType as ArrowDataType,
-        Field as ArrowField, Fields,
-    };
+    use crate::arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Fields};
     use crate::engine::arrow_conversion::TryFromKernel as _;
     use crate::schema::{ArrayType, CheckpointFieldKind, DataType, MapType, PrimitiveType, schema};
     use crate::unit_test_utils::assert_result_error_with_message;
@@ -400,8 +398,8 @@ mod tests {
         assert!(
             decimal_upcast_factor(
                 &Decimal128(10, 5),
-                DECIMAL128_MAX_PRECISION,
-                DECIMAL128_MAX_SCALE - 5
+                arrow::datatypes::DECIMAL128_MAX_PRECISION,
+                arrow::datatypes::DECIMAL128_MAX_SCALE - 5
             )
             .is_some()
         );

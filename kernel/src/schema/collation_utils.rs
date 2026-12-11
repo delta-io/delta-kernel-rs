@@ -1,9 +1,5 @@
 //! Detection, validation, and physical-name rewriting of field-relative collation annotations.
 
-use std::mem;
-
-use serde_json::Value;
-
 use crate::schema::{
     ColumnMetadataKey, DataType, FieldMetadataKeyChecker, MetadataValue, Schema, StructField,
 };
@@ -61,10 +57,10 @@ pub(crate) fn rewrite_collation_field_prefix(
     if logical_name == physical_name {
         return;
     }
-    let MetadataValue::Other(Value::Object(collations)) = annotation else {
+    let MetadataValue::Other(serde_json::Value::Object(collations)) = annotation else {
         return;
     };
-    *collations = mem::take(collations)
+    *collations = std::mem::take(collations)
         .into_iter()
         .map(|(path, identifier)| {
             let physical_path = path
@@ -83,7 +79,7 @@ impl<'a> SchemaTransform<'a> for CollationAnnotationValidator {
 
     fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
         if field.has_collations() {
-            let Some(MetadataValue::Other(Value::Object(collations))) =
+            let Some(MetadataValue::Other(serde_json::Value::Object(collations))) =
                 field.get_config_value(&ColumnMetadataKey::Collations)
             else {
                 return Err(KernelError::schema(format!(
@@ -150,14 +146,18 @@ fn is_string_target(data_type: &DataType, suffix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
     use crate::schema::validation::validate_schema;
     use crate::schema::{ArrayType, MapType, StructType, schema};
     use crate::table_features::ColumnMappingMode;
 
-    fn annotated(name: &str, data_type: impl Into<DataType>, value: Value) -> StructField {
+    fn annotated(
+        name: &str,
+        data_type: impl Into<DataType>,
+        value: serde_json::Value,
+    ) -> StructField {
         StructField::nullable(name, data_type).with_metadata([(
             ColumnMetadataKey::Collations.as_ref(),
             MetadataValue::Other(value),
@@ -199,7 +199,7 @@ mod tests {
     #[case(json!({"field": ".name"}))]
     #[case(json!({"field": "provider."}))]
     #[case(json!({"field": "provider.name."}))]
-    fn malformed_annotations_are_rejected(#[case] annotation: Value) {
+    fn malformed_annotations_are_rejected(#[case] annotation: serde_json::Value) {
         let schema =
             StructType::try_new([annotated("field", DataType::STRING, annotation)]).unwrap();
         assert!(

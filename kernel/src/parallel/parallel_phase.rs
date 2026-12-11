@@ -125,8 +125,6 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use tracing::Dispatch;
-    use tracing::dispatcher::{get_default, set_default};
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
     use url::Url;
@@ -415,7 +413,7 @@ mod tests {
         predicate: Option<PredicateRef>,
         with_serde: bool,
         one_file_per_worker: bool,
-        dispatcher: Option<Dispatch>,
+        dispatcher: Option<tracing::Dispatch>,
     ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table(table_name)?;
 
@@ -466,7 +464,7 @@ mod tests {
 
                         thread::spawn(move || -> Result<Vec<String>> {
                             // Set the dispatcher in this thread to capture logs
-                            let _guard = dispatcher.map(|d| set_default(&d));
+                            let _guard = dispatcher.map(|d| tracing::dispatcher::set_default(&d));
 
                             assert!(!partition_files.is_empty());
 
@@ -1001,7 +999,7 @@ mod tests {
         let logging_test = LoggingTest::new();
 
         // Capture the dispatcher to share with spawned threads
-        let dispatcher = get_default(|d| d.clone());
+        let dispatcher = tracing::dispatcher::get_default(|d| d.clone());
 
         verify_parallel_workflow(
             test_case.path,

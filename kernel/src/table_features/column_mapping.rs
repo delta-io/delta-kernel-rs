@@ -7,7 +7,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use strum::{Display, EnumString};
 use tracing::debug;
 use uuid::Uuid;
@@ -471,7 +470,7 @@ pub(crate) fn assign_column_mapping_metadata(
 
 /// JSON object holding [`ColumnMetadataKey::ColumnMappingNestedIds`] entries for an Array/Map
 /// field.
-type NestedFieldIds = Map<String, Value>;
+type NestedFieldIds = serde_json::Map<String, serde_json::Value>;
 
 /// The number of field ids a `file` column reserves after its own id, one per sub-field (`uri` =
 /// +1, `offset` = +2, `size` = +3, `content_type` = +4, `checksum` = +5, `inline` = +6). The
@@ -711,7 +710,7 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<S
             DataType::Array(array_type) => {
                 let element_path = format!("{path}.element");
                 *max_id += 1;
-                nested_ids.insert(element_path.clone(), Value::from(*max_id));
+                nested_ids.insert(element_path.clone(), serde_json::Value::from(*max_id));
                 let slot_id = *max_id;
                 reserve_file_subfield_ids(array_type.element_type(), slot_id, max_id)?;
                 let new_element =
@@ -725,12 +724,12 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<S
                 let key_path = format!("{path}.key");
                 let value_path = format!("{path}.value");
                 *max_id += 1;
-                nested_ids.insert(key_path.clone(), Value::from(*max_id));
+                nested_ids.insert(key_path.clone(), serde_json::Value::from(*max_id));
                 let slot_id = *max_id;
                 reserve_file_subfield_ids(map_type.key_type(), slot_id, max_id)?;
                 let new_key = walk(map_type.key_type(), max_id, &key_path, nested_ids)?;
                 *max_id += 1;
-                nested_ids.insert(value_path.clone(), Value::from(*max_id));
+                nested_ids.insert(value_path.clone(), serde_json::Value::from(*max_id));
                 let slot_id = *max_id;
                 reserve_file_subfield_ids(map_type.value_type(), slot_id, max_id)?;
                 let new_value = walk(map_type.value_type(), max_id, &value_path, nested_ids)?;
@@ -783,7 +782,7 @@ fn expect_physical_name(field: &StructField) -> KernelResult<String> {
 fn insert_nested_field_ids_metadata(field: &mut StructField, ids: NestedFieldIds) {
     field.metadata.insert(
         ColumnMetadataKey::ColumnMappingNestedIds.as_ref().into(),
-        MetadataValue::Other(Value::Object(ids)),
+        MetadataValue::Other(serde_json::Value::Object(ids)),
     );
 }
 
@@ -822,7 +821,7 @@ impl<'a> SchemaTransform<'a> for MaxColumnId {
         // "<phys>.key": <id>, "<phys>.value": <id>, "<phys>.key.element": <id>, ... }
         // (string paths -> nested column-mapping ids). See the definition of
         // `ColumnMetadataKey::ColumnMappingNestedIds` for more details.
-        if let Some(MetadataValue::Other(Value::Object(obj))) = field
+        if let Some(MetadataValue::Other(serde_json::Value::Object(obj))) = field
             .metadata()
             .get(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())
         {
@@ -1032,8 +1031,6 @@ pub(crate) fn physical_to_logical_column_name_and_type(
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
-
-    use serde_json::{Value, from_str};
 
     use super::*;
     use crate::expressions::{ColumnName, column_name};
@@ -1282,7 +1279,7 @@ mod tests {
         );
         println!("{schema}");
         schema! {
-            (from_str::<StructField>(&schema).unwrap()),
+            (serde_json::from_str::<StructField>(&schema).unwrap()),
         }
     }
 
@@ -2327,7 +2324,7 @@ mod tests {
         let nested_id = |name: &str, suffix: &str| -> i64 {
             let field = result.field(name).unwrap();
             let physical = expect_physical_name(field).unwrap();
-            let Some(MetadataValue::Other(Value::Object(obj))) = field
+            let Some(MetadataValue::Other(serde_json::Value::Object(obj))) = field
                 .metadata()
                 .get(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())
             else {
@@ -2668,7 +2665,7 @@ mod tests {
     #[case::wrong_type_number(Some(MetadataValue::Number(7)), None /* expected(None means error) */)]
     #[case::wrong_type_boolean(Some(MetadataValue::Boolean(true)), None /* expected(None means error) */)]
     #[case::wrong_type_other(
-        Some(MetadataValue::Other(Value::from("col-x"))),
+        Some(MetadataValue::Other(serde_json::Value::from("col-x"))),
         None /* expected(None means error) */,
     )]
     fn test_expect_physical_name(

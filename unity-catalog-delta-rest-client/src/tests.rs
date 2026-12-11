@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use reqwest::Client;
 use rstest::rstest;
 use unity_catalog_delta_client_api::{
     Commit, CreateStagingTableRequest, DeltaTableUpdate, Error as ApiError, Operation,
@@ -113,7 +112,7 @@ async fn table_loads_retry_but_ratification_requests_do_not(
         .build()
         .unwrap();
     let client = if use_existing_http_client {
-        UCDeltaTableClient::with_http_client(Client::new(), config)
+        UCDeltaTableClient::with_http_client(reqwest::Client::new(), config)
     } else {
         UCDeltaTableClient::new(config).unwrap()
     };

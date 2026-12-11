@@ -1,25 +1,22 @@
 //! Integration coverage for scan cancellation through token-bound engine handlers.
 
 use std::sync::Arc;
-use std::{fs, path};
 
-use bytes::Bytes;
 use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::memory::InMemory;
 use delta_kernel::object_store::path::Path;
-use delta_kernel::scan::{ScanMetadata, StatsOptions};
+use delta_kernel::scan::StatsOptions;
 use delta_kernel::{
     CancellationToken as _, CancellationTokenRef, Engine, Error, FileMeta, FileSlice, KernelError,
-    KernelResult, KernelResultIterator, Result, Snapshot, StorageHandler,
+    KernelResult, KernelResultIterator, Snapshot, StorageHandler,
 };
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::{
-    TestAction, TestCancellationToken, actions_to_string, add_commit, create_default_engine,
-    generate_simple_batch, load_test_data, record_batch_to_bytes, token_capturing_engine,
+    TestAction, TestCancellationToken, actions_to_string, add_commit, generate_simple_batch,
+    load_test_data, record_batch_to_bytes, token_capturing_engine,
 };
-use url::Url;
 
 const PARQUET_FILE1: &str = "part-00000-a72b1fb3-f2df-41fe-a8f0-e65b746382dd-c000.snappy.parquet";
 
@@ -55,7 +52,9 @@ async fn json_only_table() -> KernelResult<(Arc<InMemory>, &'static str)> {
 #[case::default(None)]
 #[case::structured_stats(Some(StatsOptions::all_struct()))]
 #[tokio::test]
-async fn precancelled_scan_yields_cancelled(#[case] stats: Option<StatsOptions>) -> Result<()> {
+async fn precancelled_scan_yields_cancelled(
+    #[case] stats: Option<StatsOptions>,
+) -> delta_kernel::Result<()> {
     let (storage, table_root) = json_only_table().await?;
     let engine = DefaultEngineBuilder::new(storage).build();
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
@@ -73,7 +72,7 @@ async fn precancelled_scan_yields_cancelled(#[case] stats: Option<StatsOptions>)
 }
 
 #[tokio::test]
-async fn precancelled_snapshot_reader_yields_cancelled() -> Result<()> {
+async fn precancelled_snapshot_reader_yields_cancelled() -> delta_kernel::Result<()> {
     let (storage, table_root) = json_only_table().await?;
     let engine = DefaultEngineBuilder::new(storage).build();
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
@@ -94,7 +93,9 @@ async fn precancelled_snapshot_reader_yields_cancelled() -> Result<()> {
 }
 
 /// Asserts that `scan_metadata` reports cancellation before producing any data.
-fn assert_cancelled<I: Iterator<Item = Result<ScanMetadata>>>(result: Result<I>) {
+fn assert_cancelled<I: Iterator<Item = delta_kernel::Result<delta_kernel::scan::ScanMetadata>>>(
+    result: delta_kernel::Result<I>,
+) {
     match result {
         Err(Error::Kernel(KernelError::Cancelled)) => {}
         Err(other) => panic!("expected Cancelled, got {other:?}"),
@@ -113,7 +114,7 @@ fn assert_cancelled<I: Iterator<Item = Result<ScanMetadata>>>(result: Result<I>)
 // Control: the same scan with no cancellation token (the default) completes normally, proving
 // the cancellation path is opt-in and does not otherwise change behavior.
 #[tokio::test]
-async fn uncancelled_json_scan_completes() -> Result<()> {
+async fn uncancelled_json_scan_completes() -> delta_kernel::Result<()> {
     let (storage, table_root) = json_only_table().await?;
     let engine = DefaultEngineBuilder::new(storage).build();
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
@@ -136,7 +137,7 @@ async fn uncancelled_json_scan_completes() -> Result<()> {
 
 // End-to-end coverage that cancellation is checked between scan iterator pulls.
 #[tokio::test(flavor = "multi_thread")]
-async fn mid_stream_cancellation_yields_cancelled() -> Result<()> {
+async fn mid_stream_cancellation_yields_cancelled() -> delta_kernel::Result<()> {
     let (storage, table_root) = json_only_table().await?;
     let engine = DefaultEngineBuilder::new(storage).build();
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
@@ -173,7 +174,7 @@ async fn mid_stream_cancellation_yields_cancelled() -> Result<()> {
 async fn precancelled_scan_over_checkpoint_yields_cancelled(
     #[case] test_name: &str,
     #[case] packed: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     // `_tempdir` holds the unpacked fixture (packed case) for the test's lifetime.
     let (table_path, _tempdir) = if packed {
         let dir = load_test_data("./tests/data", test_name)?;
@@ -181,13 +182,15 @@ async fn precancelled_scan_over_checkpoint_yields_cancelled(
         (path, Some(dir))
     } else {
         (
-            path::PathBuf::from(format!("./tests/data/{test_name}")),
+            std::path::PathBuf::from(format!("./tests/data/{test_name}")),
             None,
         )
     };
-    let url =
-        Url::from_directory_path(fs::canonicalize(table_path).map_err(KernelError::from)?).unwrap();
-    let engine = create_default_engine(&url)?;
+    let url = url::Url::from_directory_path(
+        std::fs::canonicalize(table_path).map_err(KernelError::from)?,
+    )
+    .unwrap();
+    let engine = test_utils::create_default_engine(&url)?;
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let token: CancellationTokenRef = Arc::new(TestCancellationToken::cancelled());
@@ -225,7 +228,7 @@ fn assert_token_recovered_by_identity(
 // Pins the pass-through-identity guarantee on the JSON read path: the engine receives the very
 // `Arc` the caller supplied, not a wrapper, so it can downcast back to its own token type.
 #[tokio::test]
-async fn engine_receives_the_callers_token_by_identity_json() -> Result<()> {
+async fn engine_receives_the_callers_token_by_identity_json() -> delta_kernel::Result<()> {
     let (storage, table_root) = json_only_table().await?;
     let (engine, captured_tokens) =
         token_capturing_engine(Arc::new(DefaultEngineBuilder::new(storage).build()));
@@ -246,14 +249,15 @@ async fn engine_receives_the_callers_token_by_identity_json() -> Result<()> {
 // Same guarantee on the Parquet read path, which the JSON-only fixture cannot reach. A live token
 // lets the read execute so the Parquet handler can verify its identity.
 #[tokio::test]
-async fn engine_receives_the_callers_token_by_identity_parquet() -> Result<()> {
+async fn engine_receives_the_callers_token_by_identity_parquet() -> delta_kernel::Result<()> {
     let table_name = "with_checkpoint_no_last_checkpoint";
-    let url = Url::from_directory_path(
-        fs::canonicalize(format!("./tests/data/{table_name}")).map_err(KernelError::from)?,
+    let url = url::Url::from_directory_path(
+        std::fs::canonicalize(format!("./tests/data/{table_name}")).map_err(KernelError::from)?,
     )
     .unwrap();
 
-    let (engine, captured_tokens) = token_capturing_engine(create_default_engine(&url)?);
+    let (engine, captured_tokens) =
+        token_capturing_engine(test_utils::create_default_engine(&url)?);
     let snapshot = Snapshot::builder_for(url).build(&engine)?;
 
     let token = Arc::new(TestCancellationToken::default());
@@ -271,9 +275,10 @@ async fn engine_receives_the_callers_token_by_identity_parquet() -> Result<()> {
 // `parallel_scan_metadata` does not support cancellation; setting a token makes it error rather
 // than silently run to completion.
 #[tokio::test]
-async fn parallel_scan_metadata_errors_when_token_set() -> Result<()> {
+async fn parallel_scan_metadata_errors_when_token_set() -> delta_kernel::Result<()> {
     let (storage, table_root) = json_only_table().await?;
-    let engine: Arc<dyn Engine> = Arc::new(DefaultEngineBuilder::new(storage).build());
+    let engine: Arc<dyn delta_kernel::Engine> =
+        Arc::new(DefaultEngineBuilder::new(storage).build());
     let snapshot = Snapshot::builder_for(table_root).build(engine.as_ref())?;
 
     let token: CancellationTokenRef = Arc::new(TestCancellationToken::default());
@@ -303,7 +308,10 @@ async fn precancelled_snapshot_build_yields_cancelled() -> KernelResult<()> {
         .build(&engine);
 
     assert!(
-        matches!(result, Err(Error::Kernel(KernelError::Cancelled))),
+        matches!(
+            result,
+            Err(delta_kernel::Error::Kernel(KernelError::Cancelled))
+        ),
         "a cancelled snapshot build must surface KernelError::Cancelled"
     );
     Ok(())
@@ -312,7 +320,7 @@ async fn precancelled_snapshot_build_yields_cancelled() -> KernelResult<()> {
 // An uncancelled token leaves snapshot building unchanged, so the feature is opt-in and the token's
 // mere presence costs nothing.
 #[tokio::test]
-async fn snapshot_build_with_uncancelled_token_succeeds() -> Result<()> {
+async fn snapshot_build_with_uncancelled_token_succeeds() -> delta_kernel::Result<()> {
     let (storage, table_root) = json_only_table().await?;
     let engine = DefaultEngineBuilder::new(storage).build();
 
@@ -338,16 +346,16 @@ struct CancelOnListHandler {
 impl StorageHandler for CancelOnListHandler {
     fn list_from(
         &self,
-        path: &Url,
-        end: Option<&Url>,
+        path: &url::Url,
+        end: Option<&url::Url>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
         self.inner.list_from(path, end)
     }
 
     fn list_from_with_cancellation(
         &self,
-        path: &Url,
-        end: Option<&Url>,
+        path: &url::Url,
+        end: Option<&url::Url>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
         self.token.cancel();
@@ -358,7 +366,7 @@ impl StorageHandler for CancelOnListHandler {
     fn read_files(
         &self,
         files: Vec<FileSlice>,
-    ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+    ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
         self.inner.read_files(files)
     }
 
@@ -366,24 +374,24 @@ impl StorageHandler for CancelOnListHandler {
         &self,
         files: Vec<FileSlice>,
         cancellation_token: Option<CancellationTokenRef>,
-    ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+    ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
         self.inner
             .read_files_with_cancellation(files, cancellation_token)
     }
 
-    fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
+    fn put(&self, path: &url::Url, data: bytes::Bytes, overwrite: bool) -> KernelResult<()> {
         self.inner.put(path, data, overwrite)
     }
 
-    fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
+    fn copy_atomic(&self, src: &url::Url, dest: &url::Url) -> KernelResult<()> {
         self.inner.copy_atomic(src, dest)
     }
 
-    fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+    fn head(&self, path: &url::Url) -> KernelResult<FileMeta> {
         self.inner.head(path)
     }
 
-    fn delete(&self, path: &Url) -> KernelResult<()> {
+    fn delete(&self, path: &url::Url) -> KernelResult<()> {
         self.inner.delete(path)
     }
 }
@@ -409,7 +417,10 @@ async fn snapshot_build_cancelled_during_listing() -> KernelResult<()> {
         .with_cancellation_token(token.clone() as CancellationTokenRef)
         .build(&engine);
     assert!(
-        matches!(result, Err(Error::Kernel(KernelError::Cancelled))),
+        matches!(
+            result,
+            Err(delta_kernel::Error::Kernel(KernelError::Cancelled))
+        ),
         "cancellation during listing must surface from build()"
     );
     Ok(())
@@ -419,7 +430,7 @@ async fn snapshot_build_cancelled_during_listing() -> KernelResult<()> {
 // already-cancelled token stops it the same way it stops a from-scratch build -- rather than
 // returning a snapshot advanced from a partial listing.
 #[tokio::test]
-async fn precancelled_incremental_snapshot_build_yields_cancelled() -> Result<()> {
+async fn precancelled_incremental_snapshot_build_yields_cancelled() -> delta_kernel::Result<()> {
     let (storage, table_root) = json_only_table().await?;
     let engine = DefaultEngineBuilder::new(storage).build();
 
@@ -431,7 +442,10 @@ async fn precancelled_incremental_snapshot_build_yields_cancelled() -> Result<()
         .build(&engine);
 
     assert!(
-        matches!(result, Err(Error::Kernel(KernelError::Cancelled))),
+        matches!(
+            result,
+            Err(delta_kernel::Error::Kernel(KernelError::Cancelled))
+        ),
         "a cancelled incremental snapshot build must surface KernelError::Cancelled"
     );
     Ok(())

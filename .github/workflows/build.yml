@@ -411,7 +411,7 @@ jobs:
         if: *run-fresh
       - name: build and lint with clippy
         if: *run-fresh
-        run: cargo clippy --locked --benches --tests --all-features -- -D warnings
+        run: cargo xtask lint
       - name: lint without default features - packages which depend on kernel with features enabled
         if: *run-fresh
         run: cargo clippy-no-default-kernel-dependents

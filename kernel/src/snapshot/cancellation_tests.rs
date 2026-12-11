@@ -1,6 +1,5 @@
 //! Snapshot cancellation, CRC fallback, and unscoped read regressions.
 
-use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,7 +117,7 @@ fn only_cancelled_crc_read_blocks_incremental_snapshot_build(
         .build(&SyncEngine::new())
         .unwrap();
     assert_eq!(base.crc_at_version().unwrap().version, 0);
-    fs::write(
+    std::fs::write(
         url.to_file_path()
             .unwrap()
             .join("_delta_log/00000000000000000001.crc"),
@@ -252,7 +251,7 @@ fn reader_stale_crc_replay_is_cancellable(
     #[values(false, true)] cancelled: bool,
 ) {
     let (url, _temp) = stale_crc_table();
-    fs::write(
+    std::fs::write(
         url.to_file_path()
             .unwrap()
             .join("_delta_log/00000000000000000001.json"),
@@ -285,7 +284,7 @@ fn reader_stale_crc_replay_is_cancellable(
 /// Creates a table with CRC at version zero and a newer commit to replay.
 fn stale_crc_table() -> (Url, TempDir) {
     let (url, temp) = copy_test_table("crc-full").unwrap();
-    fs::write(
+    std::fs::write(
         url.to_file_path()
             .unwrap()
             .join("_delta_log/00000000000000000001.json"),
@@ -297,7 +296,7 @@ fn stale_crc_table() -> (Url, TempDir) {
 
 fn ordinary_replay_table() -> (Url, TempDir) {
     let (url, temp) = copy_test_table("table-without-dv-small").unwrap();
-    fs::write(
+    std::fs::write(
         url.to_file_path()
             .unwrap()
             .join("_delta_log/00000000000000000001.json"),

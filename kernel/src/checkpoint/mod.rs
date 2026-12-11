@@ -104,7 +104,6 @@
 //! [`LastCheckpointHint`]: crate::last_checkpoint_hint::LastCheckpointHint
 //! [`Snapshot::checkpoint`]: crate::Snapshot::checkpoint
 //! [`Snapshot::create_checkpoint_writer`]: crate::Snapshot::create_checkpoint_writer
-use std::iter;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use itertools::Itertools;
@@ -602,7 +601,7 @@ impl CheckpointWriter {
         let filtered_data = FilteredEngineData::with_all_rows_selected(data?);
         engine.json_handler().write_json_file(
             &last_checkpoint_path,
-            Box::new(iter::once(Ok(filtered_data))),
+            Box::new(std::iter::once(Ok(filtered_data))),
             true,
         )?;
 

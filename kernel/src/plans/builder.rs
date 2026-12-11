@@ -927,7 +927,7 @@ mod tests {
 
     fn test_file(path: &str) -> FileMeta {
         FileMeta {
-            location: Url::parse(path).unwrap(),
+            location: url::Url::parse(path).unwrap(),
             last_modified: 0,
             size: 0,
         }
@@ -1711,7 +1711,7 @@ mod tests {
             input_schema,
             out_schema,
             FileType::Parquet,
-            Url::parse("memory:///").unwrap(),
+            url::Url::parse("memory:///").unwrap(),
             ["version"],
             column_name!("path"),
             column_name!("size"),
@@ -1791,7 +1791,7 @@ mod tests {
             &input,
             dynamic_scan_output_schema(),
             FileType::Parquet,
-            Url::parse("memory:///").unwrap(),
+            url::Url::parse("memory:///").unwrap(),
             ["version"],
             column_name!("path"),
             column_name!("size"),
@@ -1835,7 +1835,7 @@ mod tests {
             &input,
             dynamic_scan_output_schema(),
             FileType::Parquet,
-            Url::parse("memory:///").unwrap(),
+            url::Url::parse("memory:///").unwrap(),
             ["version"],
             path_column,
             file_size_column,
@@ -1871,7 +1871,7 @@ mod tests {
             &input,
             dynamic_scan_output_schema(),
             FileType::Parquet,
-            Url::parse("memory:///").unwrap(),
+            url::Url::parse("memory:///").unwrap(),
             ["version"],
             column_name!("path"),
             column_name!("size"),
@@ -2033,7 +2033,7 @@ mod tests {
             &input,
             dynamic_scan_output_schema(),
             FileType::Parquet,
-            Url::parse("mailto:user@example.com").unwrap(),
+            url::Url::parse("mailto:user@example.com").unwrap(),
             ["version"],
             column_name!("path"),
             column_name!("size"),
@@ -2047,7 +2047,7 @@ mod tests {
             &input,
             dynamic_scan_output_schema(),
             FileType::Parquet,
-            Url::parse("s3://bucket/table/data").unwrap(),
+            url::Url::parse("s3://bucket/table/data").unwrap(),
             ["version"],
             column_name!("path"),
             column_name!("size"),
@@ -2077,7 +2077,7 @@ mod tests {
     fn dynamic_scan_attachment_revalidates_base_url() {
         let input = dynamic_scan_input_schema();
         let mut dynamic_scan = dynamic_scan_node(&input, dynamic_scan_output_schema()).unwrap();
-        dynamic_scan.base_url = Url::parse("s3://bucket/table/data").unwrap();
+        dynamic_scan.base_url = url::Url::parse("s3://bucket/table/data").unwrap();
 
         assert_result_error_with_message(
             vals(input).dynamic_scan(dynamic_scan),

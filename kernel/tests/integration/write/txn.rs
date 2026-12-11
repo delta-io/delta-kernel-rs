@@ -1,17 +1,14 @@
 //! Integration tests for transaction-identifier write paths.
 
-use std::{error, time};
-
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::transaction::UpdateTableOperation;
-use delta_kernel::{Error, KernelError, Snapshot};
+use delta_kernel::{KernelError, Snapshot};
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::{Deserializer, Value, json};
+use serde_json::{Deserializer, json};
 use test_utils::{assert_result_error_with_message, set_json_value, setup_test_tables};
-use tracing_subscriber::fmt::try_init;
 
 use crate::common::write_utils::{ZERO_UUID, get_simple_int_schema, validate_txn_id};
 
@@ -19,9 +16,11 @@ use crate::common::write_utils::{ZERO_UUID, get_simple_int_schema, validate_txn_
 #[case::builder(false)]
 #[case::transaction(true)]
 #[tokio::test]
-async fn test_write_txn_actions(#[case] after_build: bool) -> Result<(), Box<dyn error::Error>> {
+async fn test_write_txn_actions(
+    #[case] after_build: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // setup tracing
-    let _ = try_init();
+    let _ = tracing_subscriber::fmt::try_init();
 
     // create a simple table: one int column named 'number'
     let schema = get_simple_int_schema();
@@ -36,7 +35,7 @@ async fn test_write_txn_actions(#[case] after_build: bool) -> Result<(), Box<dyn
                 .with_transaction_id("app_id1".to_string(), 0)
                 .with_transaction_id("app_id1".to_string(), 1)
                 .build(&engine, Box::new(FileSystemCommitter::new())),
-            Err(Error::Kernel(KernelError::InvalidTransactionState(msg))) if msg.contains("app_id app_id1")
+            Err(delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(msg))) if msg.contains("app_id app_id1")
         ));
 
         if after_build {
@@ -88,13 +87,13 @@ async fn test_write_txn_actions(#[case] after_build: bool) -> Result<(), Box<dyn
             .await?;
 
         let mut parsed_commits: Vec<_> = Deserializer::from_slice(&commit1.bytes().await?)
-            .into_iter::<Value>()
+            .into_iter::<serde_json::Value>()
             .try_collect()?;
 
         set_json_value(&mut parsed_commits[0], "commitInfo.timestamp", json!(0)).unwrap();
 
-        let time_ms: i64 = time::SystemTime::now()
-            .duration_since(time::UNIX_EPOCH)?
+        let time_ms: i64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
             .as_millis()
             .try_into()
             .unwrap();
@@ -119,7 +118,7 @@ async fn test_write_txn_actions(#[case] after_build: bool) -> Result<(), Box<dyn
             .unwrap();
         // sanity check that last_updated time is within 10s of now
         assert!((last_updated.as_i64().unwrap() - time_ms).abs() < 10_000);
-        *last_updated = Value::Number(1.into());
+        *last_updated = serde_json::Value::Number(1.into());
 
         let last_updated = parsed_commits[2]
             .get_mut("txn")
@@ -128,7 +127,7 @@ async fn test_write_txn_actions(#[case] after_build: bool) -> Result<(), Box<dyn
             .unwrap();
         // sanity check that last_updated time is within 10s of now
         assert!((last_updated.as_i64().unwrap() - time_ms).abs() < 10_000);
-        *last_updated = Value::Number(2.into());
+        *last_updated = serde_json::Value::Number(2.into());
 
         validate_txn_id(&parsed_commits[0]["commitInfo"]);
 

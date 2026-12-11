@@ -74,7 +74,6 @@
 #[allow(unused_extern_crates)]
 extern crate self as delta_kernel;
 
-use std::any;
 use std::any::Any;
 use std::cmp::Ordering;
 use std::fs::DirEntry;
@@ -490,7 +489,7 @@ impl<T: Any + Send + Sync> AsAny for T {
         self
     }
     fn type_name(&self) -> &'static str {
-        any::type_name::<Self>()
+        std::any::type_name::<Self>()
     }
 }
 
@@ -1206,7 +1205,7 @@ pub trait ParquetHandler: AsAny {
     /// [IcebergCompatV2]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#iceberg-compatibility-v2
     fn write_parquet_file(
         &self,
-        location: Url,
+        location: url::Url,
         data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
     ) -> KernelResult<FileSize>;
 

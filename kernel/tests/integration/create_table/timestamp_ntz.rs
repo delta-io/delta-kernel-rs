@@ -14,7 +14,6 @@ use delta_kernel::table_features::{
     TableFeature,
 };
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{Result, try_parse_uri};
 use test_utils::{
     cm_properties, multiple_ntz_schema, nested_ntz_schema, test_table_setup, top_level_ntz_schema,
 };
@@ -44,7 +43,7 @@ fn test_create_table_with_timestamp_ntz(
         StructType,
     >,
     #[values("none", "name", "id")] cm_mode: &str,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
@@ -52,7 +51,7 @@ fn test_create_table_with_timestamp_ntz(
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = try_parse_uri(&table_path)?;
+    let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     assert_timestamp_ntz_protocol(&snapshot);
@@ -84,7 +83,7 @@ fn test_create_table_with_timestamp_ntz(
 
 /// A schema without TimestampNTZ columns should not add the timestampNtz feature.
 #[test]
-fn test_create_table_no_timestamp_ntz_no_feature() -> Result<()> {
+fn test_create_table_no_timestamp_ntz_no_feature() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -96,7 +95,7 @@ fn test_create_table_no_timestamp_ntz_no_feature() -> Result<()> {
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = try_parse_uri(&table_path)?;
+    let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     let table_config = snapshot.table_configuration();
@@ -110,7 +109,7 @@ fn test_create_table_no_timestamp_ntz_no_feature() -> Result<()> {
 
 /// A schema with both TimestampNTZ and Variant columns enables both features.
 #[test]
-fn test_create_table_timestamp_ntz_and_variant() -> Result<()> {
+fn test_create_table_timestamp_ntz_and_variant() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -123,7 +122,7 @@ fn test_create_table_timestamp_ntz_and_variant() -> Result<()> {
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    let table_url = try_parse_uri(&table_path)?;
+    let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     let table_config = snapshot.table_configuration();

@@ -43,6 +43,3 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 [[bench]]
 name = "workload_bench"
 harness = false
-
-[lints]
-workspace = true

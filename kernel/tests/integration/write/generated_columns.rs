@@ -1,7 +1,6 @@
 //! Integration tests for the `generatedColumns` writer feature: generated-column discovery on
 //! `Snapshot` and `Transaction`, and the `ack_generated_columns` gate on commits and `write_state`.
 
-use std::fmt;
 use std::sync::Arc;
 
 use delta_kernel::object_store::local::LocalFileSystem;
@@ -9,7 +8,7 @@ use delta_kernel::schema::{
     ColumnMetadataKey, DataType, GeneratedColumn, MetadataValue, SchemaRef, StructField, StructType,
 };
 use delta_kernel::transaction::{Transaction, UpdateTableOperation};
-use delta_kernel::{Error, KernelError, KernelResult, Result, Snapshot};
+use delta_kernel::{KernelError, KernelResult, Snapshot};
 use rstest::rstest;
 use serde_json::json;
 use test_utils::{
@@ -94,11 +93,11 @@ fn stage_one_file(txn: &mut Transaction) -> KernelResult<()> {
 }
 
 /// Asserts `result` failed with the acknowledgement gate error.
-fn assert_gate_error<T: fmt::Debug>(result: Result<T>) {
+fn assert_gate_error<T: std::fmt::Debug>(result: delta_kernel::Result<T>) {
     let err = result.expect_err("acknowledgement gate must reject this operation");
     let is_gate_error = matches!(
         &err,
-        Error::Kernel(KernelError::InvalidTransactionState(msg)) if msg.contains("ack_generated_columns")
+        delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(msg)) if msg.contains("ack_generated_columns")
     );
     assert!(
         is_gate_error,
@@ -118,7 +117,7 @@ fn generated_column_pairs(generated_columns: &[GeneratedColumn]) -> Vec<(&str, &
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_and_transaction_return_stored_generated_columns_in_schema_order(
     #[values(false, true)] checkpoint: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
     let table_url = write_table(
         &table_path,
@@ -152,7 +151,7 @@ async fn snapshot_and_transaction_return_stored_generated_columns_in_schema_orde
 async fn column_mapped_and_partitioned_tables_return_logical_names_and_require_ack_for_write_state(
     #[values(true, false)] column_mapping: bool,
     #[values(true, false)] partitioned: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let mut reader_features = vec![];
     let mut writer_features = GENERATED_COLUMNS_FEATURE.to_vec();
@@ -195,7 +194,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
     #[values(true, false)] declares_generated_columns: bool,
     #[values(true, false)] acknowledge: bool,
     #[values(true, false)] discover_first: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let generated = if declares_generated_columns {
         EVENT_YEAR
@@ -241,7 +240,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
     let result = if op == GatedOp::WriteState {
         txn.write_state()
             .map(|_write_state| ())
-            .map_err(Error::from)
+            .map_err(delta_kernel::Error::from)
     } else {
         txn.commit(engine.as_ref()).map(|committed| {
             let _committed = committed.unwrap_committed();
@@ -257,7 +256,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
 
 #[tokio::test]
 async fn expressions_without_feature_define_no_generated_columns_and_writes_need_no_ack()
--> Result<()> {
+-> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let table_url = write_table(&table_path, &[], EVENT_YEAR).await?;
 
@@ -274,7 +273,7 @@ async fn expressions_without_feature_define_no_generated_columns_and_writes_need
 
 #[tokio::test]
 async fn protocol_upgrade_turns_existing_expressions_into_generated_columns_that_require_ack()
--> Result<()> {
+-> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let table_url = write_table(&table_path, &[], EVENT_YEAR).await?;
     let before_upgrade = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
@@ -318,7 +317,7 @@ async fn schema_changes_fail_only_on_tables_with_generated_columns(
     #[case] data_change: bool,
     #[values(true, false)] lists_feature: bool,
     #[values(true, false)] has_expression: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let writer_features = if lists_feature {
         GENERATED_COLUMNS_FEATURE
@@ -340,8 +339,7 @@ async fn schema_changes_fail_only_on_tables_with_generated_columns(
 
     if lists_feature && has_expression {
         let expected = "Schema changes are not yet supported on tables with generated columns";
-        let rejected =
-            matches!(&result, Err(Error::Kernel(KernelError::Unsupported(msg))) if msg == expected);
+        let rejected = matches!(&result, Err(delta_kernel::Error::Kernel(KernelError::Unsupported(msg))) if msg == expected);
         assert!(rejected);
     } else {
         let _txn = result?;
@@ -357,7 +355,7 @@ async fn adding_a_column_with_a_generation_expression_fails(
     #[case] operation: UpdateTableOperation,
     #[case] data_change: bool,
     #[values(true, false)] nested: bool,
-) -> Result<()> {
+) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     // The table supports `generatedColumns` but has no generated columns, so other schema changes
     // pass.
@@ -387,8 +385,7 @@ async fn adding_a_column_with_a_generation_expression_fails(
     );
 
     let key = ColumnMetadataKey::GenerationExpression.as_ref();
-    let rejected =
-        matches!(&result, Err(Error::Kernel(KernelError::Schema(msg))) if msg.contains(key));
+    let rejected = matches!(&result, Err(delta_kernel::Error::Kernel(KernelError::Schema(msg))) if msg.contains(key));
     assert!(rejected);
     Ok(())
 }

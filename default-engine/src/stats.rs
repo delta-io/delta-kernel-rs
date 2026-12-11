@@ -2,7 +2,6 @@
 //!
 //! [`FileStatsAccumulator`] merges per-row-group statistics into one file-level statistics struct.
 
-use std::any::type_name;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -16,10 +15,10 @@ use delta_kernel::arrow::compute::kernels::aggregate::{
     bool_and, max, max_string, min, min_string, sum_checked,
 };
 use delta_kernel::arrow::datatypes::{
-    ArrowPrimitiveType, ArrowTimestampType, DataType, Date32Type, Date64Type, Decimal128Type,
-    Field, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    SchemaRef as ArrowSchemaRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type, Field, Float32Type,
+    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, SchemaRef as ArrowSchemaRef, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use delta_kernel::column_trie::ColumnTrie;
 use delta_kernel::engine::arrow_utils::fix_nested_null_masks;
@@ -139,7 +138,7 @@ where
     let array = column.as_primitive_opt::<T>().ok_or_else(|| {
         KernelError::generic(format!(
             "Failed to downcast column to PrimitiveArray<{}>",
-            type_name::<T>()
+            std::any::type_name::<T>()
         ))
     })?;
     let result = match agg {
@@ -156,13 +155,13 @@ fn agg_timestamp<T>(
     agg: Agg,
 ) -> KernelResult<Option<ArrayRef>>
 where
-    T: ArrowTimestampType,
+    T: delta_kernel::arrow::datatypes::ArrowTimestampType,
     PrimitiveArray<T>: From<Vec<Option<i64>>>,
 {
     let array = column.as_primitive_opt::<T>().ok_or_else(|| {
         KernelError::generic(format!(
             "Failed to downcast column to PrimitiveArray<{}>",
-            type_name::<T>()
+            std::any::type_name::<T>()
         ))
     })?;
     let result = match agg {
@@ -933,9 +932,6 @@ fn null_count_only_column_names(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-    use std::{fmt, fs, panic};
-
     use delta_kernel::arrow::array::{
         Array, AsArray, BinaryArray, Decimal128Array, DictionaryArray, Float64Array, Int32Array,
         Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
@@ -949,7 +945,6 @@ mod tests {
     use delta_kernel::expressions::column_name;
     use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use delta_kernel::schema::{StructField, schema};
-    use serde_json::{Value, from_str};
     use test_utils::{assert_batches_sorted_eq, assert_result_error_with_message};
 
     use super::*;
@@ -2081,7 +2076,7 @@ mod tests {
         field_name: &str,
     ) -> T::Native
     where
-        T: ArrowPrimitiveType,
+        T: delta_kernel::arrow::datatypes::ArrowPrimitiveType,
     {
         flat_stat::<T>(child_struct(stats, stat_name), struct_name, field_name)
     }
@@ -2089,7 +2084,7 @@ mod tests {
     /// Reads a primitive leaf of a top-level column: `stats[stat_name][field_name]`.
     fn flat_stat<T>(stats: &StructArray, stat_name: &str, field_name: &str) -> T::Native
     where
-        T: ArrowPrimitiveType,
+        T: delta_kernel::arrow::datatypes::ArrowPrimitiveType,
     {
         child_struct(stats, stat_name)
             .column_by_name(field_name)
@@ -2206,9 +2201,13 @@ mod tests {
 
     /// Recursively compares Spark stats JSON against kernel stats JSON.
     /// Only checks keys present in `spark_val`; kernel may have extra keys.
-    fn assert_stats_match(spark_val: &Value, kernel_val: &Value, path: &str) {
+    fn assert_stats_match(
+        spark_val: &serde_json::Value,
+        kernel_val: &serde_json::Value,
+        path: &str,
+    ) {
         match (spark_val, kernel_val) {
-            (Value::Object(spark_map), Value::Object(kernel_map)) => {
+            (serde_json::Value::Object(spark_map), serde_json::Value::Object(kernel_map)) => {
                 for (key, spark_child) in spark_map {
                     let child_path = if path.is_empty() {
                         key.clone()
@@ -2221,7 +2220,7 @@ mod tests {
                     assert_stats_match(spark_child, kernel_child, &child_path);
                 }
             }
-            (Value::Number(s), Value::Number(k)) => {
+            (serde_json::Value::Number(s), serde_json::Value::Number(k)) => {
                 let sv = s.as_f64().unwrap();
                 let kv = k.as_f64().unwrap();
                 assert!(
@@ -2229,7 +2228,7 @@ mod tests {
                     "Numeric mismatch at {path}: spark={sv}, kernel={kv}"
                 );
             }
-            (Value::String(s), Value::String(k)) => {
+            (serde_json::Value::String(s), serde_json::Value::String(k)) => {
                 // Spark uses "Z" suffix for TZ timestamps and no suffix for NTZ.
                 let s_normalized = s.trim_end_matches('Z').trim_end_matches("+00:00");
                 let k_normalized = k.trim_end_matches('Z').trim_end_matches("+00:00");
@@ -2300,21 +2299,21 @@ mod tests {
     // Verify that the `assert_stats_match` test helper correctly rejects mismatched values.
     #[test]
     fn test_assert_stats_match_rejects_mismatches() {
-        let result = panic::catch_unwind(|| {
+        let result = std::panic::catch_unwind(|| {
             let spark = serde_json::json!({"a": 1});
             let kernel = serde_json::json!({"b": 1});
             assert_stats_match(&spark, &kernel, "");
         });
         assert!(result.is_err(), "should panic on missing key");
 
-        let result = panic::catch_unwind(|| {
+        let result = std::panic::catch_unwind(|| {
             let spark = serde_json::json!({"val": 1.0});
             let kernel = serde_json::json!({"val": 2.0});
             assert_stats_match(&spark, &kernel, "");
         });
         assert!(result.is_err(), "should panic on numeric mismatch");
 
-        let result = panic::catch_unwind(|| {
+        let result = std::panic::catch_unwind(|| {
             let spark = serde_json::json!({"s": "alpha"});
             let kernel = serde_json::json!({"s": "beta"});
             assert_stats_match(&spark, &kernel, "");
@@ -2325,27 +2324,29 @@ mod tests {
     /// Loads the PySpark-generated `stats-writing-all-types` fixture: the whole parquet file as one
     /// batch, and Spark's own stats for it, taken from the `add` action of commit 1. The fixture
     /// covers every supported stat type.
-    fn load_spark_all_types_fixture() -> (RecordBatch, Value) {
-        let test_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    fn load_spark_all_types_fixture() -> (RecordBatch, serde_json::Value) {
+        let test_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../kernel/tests/data/stats-writing-all-types/delta");
         let commit_path = test_path
             .join("_delta_log")
             .join("00000000000000000001.json");
-        let commit_data = fs::read_to_string(&commit_path).expect("read commit 1 json");
+        let commit_data = std::fs::read_to_string(&commit_path).expect("read commit 1 json");
 
         let add = commit_data
             .lines()
             .filter_map(|line| {
-                let action: Value = from_str(line).expect("parse JSON line");
+                let action: serde_json::Value =
+                    serde_json::from_str(line).expect("parse JSON line");
                 action.get("add").cloned()
             })
             .next()
             .expect("commit 1 has an add action");
-        let spark_stats: Value =
-            from_str(add["stats"].as_str().expect("stats str")).expect("parse Spark stats JSON");
+        let spark_stats: serde_json::Value =
+            serde_json::from_str(add["stats"].as_str().expect("stats str"))
+                .expect("parse Spark stats JSON");
 
         let parquet_file_path = test_path.join(add["path"].as_str().expect("path str"));
-        let file = fs::File::open(&parquet_file_path).expect("open parquet file");
+        let file = std::fs::File::open(&parquet_file_path).expect("open parquet file");
         let builder =
             ParquetRecordBatchReaderBuilder::try_new(file).expect("parquet reader builder");
         let schema = builder.schema().clone();
@@ -2359,11 +2360,12 @@ mod tests {
     }
 
     /// Asserts kernel's stats agree with Spark's on numRecords and every key Spark published.
-    fn assert_matches_spark_stats(kernel_stats: &StructArray, spark_stats: &Value) {
+    fn assert_matches_spark_stats(kernel_stats: &StructArray, spark_stats: &serde_json::Value) {
         let json_array = to_json(kernel_stats).expect("convert stats to JSON");
         let json_strings = json_array.as_string::<i32>();
         assert_eq!(json_strings.len(), 1, "should have exactly one stats row");
-        let kernel_stats: Value = from_str(json_strings.value(0)).expect("parse kernel stats JSON");
+        let kernel_stats: serde_json::Value =
+            serde_json::from_str(json_strings.value(0)).expect("parse kernel stats JSON");
 
         assert_eq!(
             spark_stats[NUM_RECORDS], kernel_stats[NUM_RECORDS],
@@ -2696,7 +2698,7 @@ mod tests {
 
     // A malformed stats tree is a kernel bug, not bad caller input, so the guards report
     // `InternalError`.
-    fn assert_internal_error(result: KernelResult<impl fmt::Debug>, needle: &str) {
+    fn assert_internal_error(result: KernelResult<impl std::fmt::Debug>, needle: &str) {
         let err = result.expect_err("must be rejected");
         // `KernelError::internal_error` captures a backtrace, which wraps the variant in
         // `Backtraced`.

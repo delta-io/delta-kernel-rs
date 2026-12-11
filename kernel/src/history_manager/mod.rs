@@ -36,7 +36,8 @@ use crate::snapshot::Snapshot;
 use crate::table_configuration::InCommitTimestampEnablement;
 use crate::utils::require;
 use crate::{
-    DeltaError, Engine, Error, KernelError, KernelResult, KernelResultIterator, Result, Version,
+    DeltaError as ProtocolDeltaError, Engine, Error, KernelError as DeltaError, KernelResult,
+    KernelResultIterator, Result as DeltaResult, Version,
 };
 
 pub(crate) mod search;
@@ -429,7 +430,7 @@ pub(crate) fn timestamp_to_version(
                 HistoryCommitType::Recreatable,
             )
             .map_err(|e| match e {
-                Error::Kernel(KernelError::LogHistory(inner)) => *inner,
+                Error::Kernel(DeltaError::LogHistory(inner)) => *inner,
                 _ => LogHistoryError::internal("failed to get earliest commit", e),
             })?;
             let limit = snapshot
@@ -440,7 +441,7 @@ pub(crate) fn timestamp_to_version(
                 .ok_or_else(|| {
                     LogHistoryError::internal(
                         "earliest recreatable version exceeds snapshot version",
-                        KernelError::generic(format!(
+                        DeltaError::generic(format!(
                             "earliest = {earliest}, snapshot version = {}",
                             snapshot.version()
                         )),
@@ -690,7 +691,7 @@ pub fn timestamp_range_to_versions(
             // return an [`LogHistoryError::EmptyTimestampRange`].
             require!(
                 start_version <= end_version,
-                KernelError::from(LogHistoryError::EmptyTimestampRange {
+                DeltaError::from(LogHistoryError::EmptyTimestampRange {
                     start_timestamp,
                     end_timestamp: end,
                     between_version: end_version,
@@ -721,17 +722,17 @@ pub fn timestamp_range_to_versions(
 /// - [`crate::DeltaErrorCondition::DeltaPathDoesNotExist`] when the parsed log listing is empty and
 ///   there is no ratified commit.
 /// - [`LogHistoryError::NoCommitsFound`] when the log directory contains no commits otherwise.
-/// - [`KernelError::Generic`] when there is no publised file-system commit and the earliest
-///   ratified CCv2 commit is v0. For a catalog-managed table, v0 must be a published file-system
-///   commit before the catalog exposes the table. Otherwise a filesystem-only client could list an
-///   empty `_delta_log/` and "create" a table at the same location. An empty listing here therefore
+/// - [`DeltaError::Generic`] when there is no publised file-system commit and the earliest ratified
+///   CCv2 commit is v0. For a catalog-managed table, v0 must be a published file-system commit
+///   before the catalog exposes the table. Otherwise a filesystem-only client could list an empty
+///   `_delta_log/` and "create" a table at the same location. An empty listing here therefore
 ///   indicates a broken invariant rather than a normal missing version.
 #[tracing::instrument(skip(engine), ret, err)]
 fn get_earliest_published_commit_version(
     engine: &dyn Engine,
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
-) -> Result<Version> {
+) -> DeltaResult<Version> {
     let listing =
         list_delta_log_for_earliest_commit(engine, log_root, earliest_ratified_commit_version)?;
     listing
@@ -741,12 +742,12 @@ fn get_earliest_published_commit_version(
         .map(|f| f.version)
         .ok_or_else(|| {
             if earliest_ratified_commit_version == Some(0) {
-                return KernelError::generic(format!(
+                return DeltaError::generic(format!(
                     "expected a published v0 commit for catalog-managed table {log_root}, \
                        but the log listing returned no commits"
                 ));
             }
-            KernelError::from(LogHistoryError::NoCommitsFound {
+            DeltaError::from(LogHistoryError::NoCommitsFound {
                 log_root: log_root.clone(),
             })
         })
@@ -780,7 +781,7 @@ fn get_earliest_recreatable_commit(
     engine: &dyn Engine,
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
-) -> Result<Version> {
+) -> DeltaResult<Version> {
     let mut last_complete_checkpoint: Option<Version> = None;
     // Tracks (version, num_parts) -> set of part numbers observed so far, for multi-part
     // checkpoint completeness.
@@ -841,20 +842,20 @@ fn get_earliest_recreatable_commit(
     // which is always an error.
     if earliest_commit_version.is_some() {
         // Commits exist, but none is anchored by commit 0 or a complete checkpoint.
-        return Err(KernelError::from(LogHistoryError::NoRecreatableCommit {
+        return Err(DeltaError::from(LogHistoryError::NoRecreatableCommit {
             log_root: log_root.clone(),
         })
         .into());
     }
     if earliest_ratified_commit_version == Some(0) {
         // Broken CCv2 invariant: the catalog ratified commit 0, but no published commit exists.
-        return Err(KernelError::generic(format!(
+        return Err(DeltaError::generic(format!(
             "expected a published v0 commit for catalog-managed table {log_root}, \
              but the log listing returned no commits"
         ))
         .into());
     }
-    Err(KernelError::from(LogHistoryError::NoCommitsFound {
+    Err(DeltaError::from(LogHistoryError::NoCommitsFound {
         log_root: log_root.clone(),
     })
     .into())
@@ -893,7 +894,7 @@ pub enum HistoryCommitType {
 /// - [`LogHistoryError::NoRecreatableCommit`] when `commit_type` is
 ///   [`HistoryCommitType::Recreatable`], commits exist, but neither `00...00.json` nor a checkpoint
 ///   anchoring the smallest commit is present.
-/// - [`KernelError::Generic`] when the listing yields no commits and
+/// - [`DeltaError::Generic`] when the listing yields no commits and
 ///   `earliest_ratified_commit_version` is `Some(0)`, flagging a broken catalog-managed invariant
 ///   (ratified commit 0 with no published filesystem commit).
 #[tracing::instrument(skip(engine), err, ret, fields(enable_call_frame))]
@@ -902,7 +903,7 @@ pub fn get_earliest_commit(
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
     commit_type: HistoryCommitType,
-) -> Result<Version> {
+) -> DeltaResult<Version> {
     match commit_type {
         HistoryCommitType::Published => get_earliest_published_commit_version(
             engine,
@@ -924,16 +925,16 @@ fn list_delta_log_for_earliest_commit(
     engine: &dyn Engine,
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
-) -> Result<impl KernelResultIterator<ParsedLogPath> + use<>> {
+) -> DeltaResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
     // Listing inherits any token bound to the engine's storage handler.
     // TODO(#3188): accept cancellation tokens on the history-manager entry points.
     let mut listing =
         list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?
             .peekable();
     if listing.peek().is_none() && earliest_ratified_commit_version.is_none() {
-        return Err(DeltaError::path_does_not_exist(
+        return Err(ProtocolDeltaError::path_does_not_exist(
             log_root.as_str(),
-            Some(Box::new(KernelError::EmptyLog)),
+            Some(Box::new(DeltaError::EmptyLog)),
         )
         .into());
     }
@@ -943,7 +944,6 @@ fn list_delta_log_for_earliest_commit(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::fs;
     use std::fs::{OpenOptions, remove_file};
     use std::ops::RangeInclusive;
     use std::sync::Arc;
@@ -1196,7 +1196,7 @@ mod tests {
         let log_dir = table.table_root().join("_delta_log");
         for version in 0..3 {
             let file_name = format!("{:020}.json", version);
-            fs::remove_file(log_dir.join(&file_name)).unwrap();
+            std::fs::remove_file(log_dir.join(&file_name)).unwrap();
         }
 
         // Build a new log segment that only sees v3+ (simulating post-cleanup state)
@@ -1900,7 +1900,7 @@ mod tests {
         let snapshot = Snapshot::builder_for(path).build(&engine).unwrap();
 
         let log_dir = table.table_root().join("_delta_log");
-        fs::write(
+        std::fs::write(
             log_dir.join(format!("{checkpoint_version:020}.checkpoint.parquet")),
             b"x",
         )
@@ -2402,7 +2402,7 @@ mod tests {
     }
 
     impl Expected {
-        fn assert_result(self, result: Result<Version>, log_root: &Url) {
+        fn assert_result(self, result: DeltaResult<Version>, log_root: &Url) {
             match self {
                 Self::Version(v) => assert_eq!(result.unwrap(), v),
                 Self::PathDoesNotExist => {
@@ -2415,17 +2415,17 @@ mod tests {
                     );
                 }
                 Self::NoCommitsFound => assert!(
-                    matches!(&result, Err(Error::Kernel(KernelError::LogHistory(e)))
+                    matches!(&result, Err(Error::Kernel(DeltaError::LogHistory(e)))
                         if matches!(**e, LogHistoryError::NoCommitsFound { .. })),
                     "{result:?}"
                 ),
                 Self::NoRecreatableCommit => assert!(
-                    matches!(&result, Err(Error::Kernel(KernelError::LogHistory(e)))
+                    matches!(&result, Err(Error::Kernel(DeltaError::LogHistory(e)))
                         if matches!(**e, LogHistoryError::NoRecreatableCommit { .. })),
                     "{result:?}"
                 ),
                 Self::CCv2MissingV0FilesystemCommit => {
-                    let Error::Kernel(KernelError::Generic(message)) = result.unwrap_err() else {
+                    let Error::Kernel(DeltaError::Generic(message)) = result.unwrap_err() else {
                         panic!("expected the missing published v0 invariant error");
                     };
                     assert_eq!(
@@ -2490,10 +2490,10 @@ mod tests {
         // Write a staged commit at v1 with a fixed UUID. Staged commits should NOT influence
         // the earliest-published-commit result.
         let staged_dir = log_dir.join("_staged_commits");
-        fs::create_dir_all(&staged_dir).unwrap();
+        std::fs::create_dir_all(&staged_dir).unwrap();
         let staged_file =
             staged_dir.join("00000000000000000001.01234567-89ab-cdef-0123-456789abcdef.json");
-        fs::write(&staged_file, "{}").unwrap();
+        std::fs::write(&staged_file, "{}").unwrap();
 
         let res = get_earliest_published_commit_version(&engine, &log_root, None);
         assert_eq!(res.unwrap(), 0);

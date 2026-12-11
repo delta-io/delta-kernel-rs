@@ -118,13 +118,12 @@ fn decode_parquet_footer(footer: CParquetFooter) -> KernelResult<ParquetFooter> 
 #[cfg(test)]
 mod tests {
     use std::ptr::NonNull;
-    use std::slice;
     use std::sync::{Arc, Mutex};
 
+    use delta_kernel::KernelError;
     use delta_kernel::arrow::array::ffi::FFI_ArrowArray;
     use delta_kernel::plans::proto::{operation as proto, schema as proto_schema};
     use delta_kernel::schema::{DataType as KernelDataType, schema};
-    use delta_kernel::{IoOperation, KernelError};
     use prost::Message;
     use url::Url;
 
@@ -169,7 +168,7 @@ mod tests {
 
         // Construct a dummy op because we don't actually care about the plan bytes here.
         let url = Url::parse("memory:///table/").unwrap();
-        let op = Operation::IoOperation(IoOperation::file_listing(url, None));
+        let op = Operation::IoOperation(delta_kernel::IoOperation::file_listing(url, None));
 
         plan_executor.execute_op(op)
     }
@@ -210,7 +209,7 @@ mod tests {
         let plan_executor: Arc<dyn PlanExecutor> = unsafe { executor.into_inner() };
 
         let url = Url::parse("memory:///table/").unwrap();
-        let op = Operation::IoOperation(IoOperation::file_listing(url, None));
+        let op = Operation::IoOperation(delta_kernel::IoOperation::file_listing(url, None));
 
         let Err(err) = plan_executor.execute_op(op) else {
             panic!("execute_op should surface the engine failure");
@@ -236,7 +235,7 @@ mod tests {
         let plan_executor: Arc<dyn PlanExecutor> = unsafe { executor.into_inner() };
 
         let url = Url::parse("memory:///table/").unwrap();
-        let op = Operation::IoOperation(IoOperation::file_listing(url, None));
+        let op = Operation::IoOperation(delta_kernel::IoOperation::file_listing(url, None));
 
         let Err(err) = plan_executor.execute_op(op) else {
             panic!("execute_op should surface an error when the engine does not write the result");
@@ -347,7 +346,7 @@ mod tests {
             plan_proto: KernelBytesSlice,
             out: *mut EngineExecResult<CPlanResult>,
         ) {
-            let bytes = unsafe { slice::from_raw_parts(plan_proto.ptr, plan_proto.len) };
+            let bytes = unsafe { std::slice::from_raw_parts(plan_proto.ptr, plan_proto.len) };
             let op = proto::Operation::decode(bytes).expect("decode Operation proto");
             let Some(proto::operation::Op::Io(io)) = op.op else {
                 panic!("expected an IoOperation");
@@ -365,7 +364,7 @@ mod tests {
         let plan_executor: Arc<dyn PlanExecutor> = unsafe { executor.into_inner() };
 
         let url = Url::parse("memory:///table/").unwrap();
-        let op = Operation::IoOperation(IoOperation::file_listing(url, None));
+        let op = Operation::IoOperation(delta_kernel::IoOperation::file_listing(url, None));
 
         plan_executor
             .execute_op(op)

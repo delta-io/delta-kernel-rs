@@ -1,8 +1,6 @@
 use std::collections::HashMap;
-use std::ptr;
 
 use rstest::rstest;
-use serde_json::to_value;
 use test_utils::assert_result_error_with_message;
 
 use super::*;
@@ -37,7 +35,7 @@ fn optional_pointer_preserves_absence_and_borrows_present_value(
     let pointer = optional_pointer(present.then_some(&source));
     assert_eq!(pointer.is_null(), !present);
     if present {
-        assert_eq!(pointer, ptr::from_ref(&source));
+        assert_eq!(pointer, std::ptr::from_ref(&source));
         assert_eq!(unsafe { *pointer }, source);
     }
 }
@@ -72,14 +70,14 @@ fn last_checkpoint_with_parts(parts: u64) -> FfiLastCheckpoint {
         checkpoint_schema: OptionalValue::None,
         checksum: OptionalValue::None,
         tags: OptionalValue::None,
-        v2_checkpoint: ptr::null(),
+        v2_checkpoint: std::ptr::null(),
     }
 }
 
 fn empty_strings(present: bool) -> OptionalValue<FfiStringArray> {
     if present {
         OptionalValue::Some(FfiStringArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 0,
         })
     } else {
@@ -89,7 +87,7 @@ fn empty_strings(present: bool) -> OptionalValue<FfiStringArray> {
 
 fn empty_map() -> FfiStringMap {
     FfiStringMap {
-        ptr: ptr::null(),
+        ptr: std::ptr::null(),
         len: 0,
     }
 }
@@ -116,7 +114,7 @@ fn test_metadata() -> FfiMetadata {
         format_options: empty_map(),
         schema_string: slice(r#"{"type":"struct","fields":[]}"#),
         partition_columns: FfiStringArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 0,
         },
         created_time: none_i64(),
@@ -135,20 +133,20 @@ fn empty_crc() -> FfiCrc {
                 num_files: 0,
                 table_size_bytes: 0,
             },
-            file_size_histogram: ptr::null(),
+            file_size_histogram: std::ptr::null(),
         },
         in_commit_timestamp: none_i64(),
         set_transaction_state: FfiSetTransactionState {
             kind: FfiSetTransactionStateKind::Partial,
             transactions: FfiSetTransactionArray {
-                ptr: ptr::null(),
+                ptr: std::ptr::null(),
                 len: 0,
             },
         },
         domain_metadata_state: FfiDomainMetadataState {
             kind: FfiDomainMetadataStateKind::Partial,
             domain_metadata: FfiDomainMetadataArray {
-                ptr: ptr::null(),
+                ptr: std::ptr::null(),
                 len: 0,
             },
         },
@@ -156,7 +154,7 @@ fn empty_crc() -> FfiCrc {
         all_files: OptionalValue::None,
         num_deleted_records: none_i64(),
         num_deletion_vectors: none_i64(),
-        deleted_record_counts_histogram: ptr::null(),
+        deleted_record_counts_histogram: std::ptr::null(),
     }
 }
 
@@ -241,7 +239,7 @@ fn typed_components_construct_rich_snapshot_state() {
     let transaction_map = complete_crc.set_transaction_state.expect_complete();
     assert_eq!(transaction_map.len(), 2);
     for (app_id, version) in [("app-a", 7), ("app-b", 9)] {
-        let transaction = to_value(&transaction_map[app_id]).unwrap();
+        let transaction = serde_json::to_value(&transaction_map[app_id]).unwrap();
         assert_eq!(transaction["appId"], app_id);
         assert_eq!(transaction["version"], version);
     }
@@ -333,7 +331,7 @@ fn typed_components_construct_rich_snapshot_state() {
     };
     let checkpoint = unsafe { checkpoint.try_to_kernel() }.unwrap();
     assert_eq!(checkpoint.version, 5);
-    let checkpoint_json = to_value(checkpoint).unwrap();
+    let checkpoint_json = serde_json::to_value(checkpoint).unwrap();
     assert_eq!(checkpoint_json["sizeInBytes"], 123);
     assert_eq!(checkpoint_json["numOfAddFiles"], 7);
     assert_eq!(checkpoint_json["checksum"], "sha256");
@@ -424,7 +422,7 @@ fn typed_crc_accepts_full_kernel_state() {
                 num_files: 1,
                 table_size_bytes: 17,
             },
-            file_size_histogram: ptr::null(),
+            file_size_histogram: std::ptr::null(),
         },
         ..empty_crc()
     };
@@ -481,7 +479,7 @@ fn typed_crc_accepts_full_kernel_state() {
                 num_files: -1,
                 table_size_bytes: -1,
             },
-            file_size_histogram: ptr::null(),
+            file_size_histogram: std::ptr::null(),
         },
         ..empty_crc()
     };
@@ -510,7 +508,7 @@ fn typed_add_array_preserves_file_fields() {
         data_change: true,
         stats: OptionalValue::None,
         tags: OptionalValue::None,
-        deletion_vector: ptr::null(),
+        deletion_vector: std::ptr::null(),
         base_row_id: OptionalValue::None,
         default_row_commit_version: OptionalValue::None,
         clustering_provider: OptionalValue::None,
@@ -585,16 +583,16 @@ fn typed_arrays_preserve_absent_and_present_empty() {
         size_in_bytes: OptionalValue::None,
         modification_time: OptionalValue::None,
         sidecar_files: OptionalValue::Some(FfiSidecarArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 0,
         }),
         non_file_actions: OptionalValue::Some(FfiCheckpointNonFileActionArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 0,
         }),
     };
     let parsed_v2 = unsafe { v2.try_to_kernel() }.unwrap();
-    let parsed_v2_json = to_value(parsed_v2).unwrap();
+    let parsed_v2_json = serde_json::to_value(parsed_v2).unwrap();
     assert_eq!(parsed_v2_json["sidecarFiles"], serde_json::json!([]));
     assert_eq!(parsed_v2_json["nonFileActions"], serde_json::json!([]));
 
@@ -602,14 +600,14 @@ fn typed_arrays_preserve_absent_and_present_empty() {
         set_transaction_state: FfiSetTransactionState {
             kind: FfiSetTransactionStateKind::Complete,
             transactions: FfiSetTransactionArray {
-                ptr: ptr::null(),
+                ptr: std::ptr::null(),
                 len: 0,
             },
         },
         domain_metadata_state: FfiDomainMetadataState {
             kind: FfiDomainMetadataStateKind::Complete,
             domain_metadata: FfiDomainMetadataArray {
-                ptr: ptr::null(),
+                ptr: std::ptr::null(),
                 len: 0,
             },
         },
@@ -644,13 +642,13 @@ fn checkpoint_part_count_has_a_target_independent_bound() {
 #[test]
 fn typed_strings_accept_null_empty_and_reject_null_nonempty() {
     let null_empty = KernelStringSlice {
-        ptr: ptr::null(),
+        ptr: std::ptr::null(),
         len: 0,
     };
     assert_eq!(unsafe { null_empty.try_to_string() }.unwrap(), "");
 
     let null_nonempty = KernelStringSlice {
-        ptr: ptr::null(),
+        ptr: std::ptr::null(),
         len: 1,
     };
     assert_result_error_with_message(
@@ -771,7 +769,7 @@ fn typed_maps_reject_invalid_nested_state() {
     assert!(unsafe { map.try_to_hash_map() }.is_err());
 
     let null_map = FfiNullableStringMap {
-        ptr: ptr::null(),
+        ptr: std::ptr::null(),
         len: 1,
     };
     assert!(unsafe { null_map.try_to_hash_map() }.is_err());
@@ -816,7 +814,7 @@ fn typed_maps_reject_invalid_nested_state() {
 #[test]
 fn typed_array_rejects_null_nonempty_pointer() {
     let invalid_array = FfiStringArray {
-        ptr: ptr::null(),
+        ptr: std::ptr::null(),
         len: 1,
     };
     assert!(unsafe { invalid_array.try_to_strings() }.is_err());
@@ -940,7 +938,7 @@ fn typed_components_reject_invalid_strings() {
         size_in_bytes: 1,
         modification_time: 1,
         tags: OptionalValue::Some(FfiStringMap {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         }),
     };
@@ -955,7 +953,7 @@ fn typed_nested_arrays_reject_null_nonempty_pointers() {
         len: values.len(),
     };
     let null = KernelI64Slice {
-        ptr: ptr::null(),
+        ptr: std::ptr::null(),
         len: 1,
     };
     let invalid_boundaries = FfiFileSizeHistogram {
@@ -974,7 +972,7 @@ fn typed_nested_arrays_reject_null_nonempty_pointers() {
     let invalid_counts = FfiFileSizeHistogram {
         sorted_bin_boundaries: valid,
         file_counts: KernelI64Slice {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         },
         total_bytes: KernelI64Slice {
@@ -994,7 +992,7 @@ fn typed_nested_arrays_reject_null_nonempty_pointers() {
             len: values.len(),
         },
         total_bytes: KernelI64Slice {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         },
     };
@@ -1005,7 +1003,7 @@ fn typed_nested_arrays_reject_null_nonempty_pointers() {
         size_in_bytes: none_i64(),
         modification_time: none_i64(),
         sidecar_files: OptionalValue::Some(FfiSidecarArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         }),
         non_file_actions: OptionalValue::None,
@@ -1018,7 +1016,7 @@ fn typed_nested_arrays_reject_null_nonempty_pointers() {
         modification_time: none_i64(),
         sidecar_files: OptionalValue::None,
         non_file_actions: OptionalValue::Some(FfiCheckpointNonFileActionArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         }),
     };
@@ -1028,7 +1026,7 @@ fn typed_nested_arrays_reject_null_nonempty_pointers() {
         set_transaction_state: FfiSetTransactionState {
             kind: FfiSetTransactionStateKind::Complete,
             transactions: FfiSetTransactionArray {
-                ptr: ptr::null(),
+                ptr: std::ptr::null(),
                 len: 1,
             },
         },
@@ -1040,7 +1038,7 @@ fn typed_nested_arrays_reject_null_nonempty_pointers() {
         domain_metadata_state: FfiDomainMetadataState {
             kind: FfiDomainMetadataStateKind::Complete,
             domain_metadata: FfiDomainMetadataArray {
-                ptr: ptr::null(),
+                ptr: std::ptr::null(),
                 len: 1,
             },
         },
@@ -1078,7 +1076,7 @@ fn typed_nested_arrays_reject_null_nonempty_pointers() {
 
     let deleted_record_counts = FfiDeletedRecordCountsHistogram {
         deleted_record_counts: KernelI64Slice {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         },
     };
@@ -1115,11 +1113,11 @@ fn typed_actions_validate_tags_and_convert_each_payload() {
     }
 
     let null_actions = [
-        FfiCheckpointNonFileAction::Metadata(ptr::null()),
-        FfiCheckpointNonFileAction::Protocol(ptr::null()),
-        FfiCheckpointNonFileAction::Transaction(ptr::null()),
-        FfiCheckpointNonFileAction::DomainMetadata(ptr::null()),
-        FfiCheckpointNonFileAction::CheckpointMetadata(ptr::null()),
+        FfiCheckpointNonFileAction::Metadata(std::ptr::null()),
+        FfiCheckpointNonFileAction::Protocol(std::ptr::null()),
+        FfiCheckpointNonFileAction::Transaction(std::ptr::null()),
+        FfiCheckpointNonFileAction::DomainMetadata(std::ptr::null()),
+        FfiCheckpointNonFileAction::CheckpointMetadata(std::ptr::null()),
     ];
     for action in &null_actions {
         assert!(matches!(
@@ -1150,7 +1148,7 @@ fn typed_actions_reject_invalid_payload_contents() {
         removed: false,
     };
     let tags = FfiStringMap {
-        ptr: ptr::null(),
+        ptr: std::ptr::null(),
         len: 1,
     };
     let checkpoint_metadata = FfiCheckpointMetadata {
@@ -1180,7 +1178,7 @@ fn typed_add_rejects_invalid_nested_state() {
         data_change: true,
         stats: OptionalValue::None,
         tags: OptionalValue::None,
-        deletion_vector: ptr::null(),
+        deletion_vector: std::ptr::null(),
         base_row_id: OptionalValue::None,
         default_row_commit_version: OptionalValue::None,
         clustering_provider: OptionalValue::None,
@@ -1207,7 +1205,7 @@ fn typed_add_rejects_invalid_nested_state() {
 
     let add = FfiAdd {
         tags: OptionalValue::Some(FfiNullableStringMap {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         }),
         ..valid_add()
@@ -1228,7 +1226,7 @@ fn typed_add_rejects_invalid_nested_state() {
 
     let add = FfiAdd {
         partition_values: FfiStringMap {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         },
         ..valid_add()
@@ -1256,7 +1254,7 @@ fn typed_checkpoint_and_crc_reject_invalid_nested_state() {
         checkpoint_schema: OptionalValue::Some(slice("not a schema")),
         checksum: none_string(),
         tags: none_map(),
-        v2_checkpoint: ptr::null(),
+        v2_checkpoint: std::ptr::null(),
     };
     assert!(unsafe { checkpoint.try_to_kernel() }.is_err());
 
@@ -1275,7 +1273,7 @@ fn typed_checkpoint_and_crc_reject_invalid_nested_state() {
 
     let checkpoint = FfiLastCheckpoint {
         tags: OptionalValue::Some(FfiStringMap {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         }),
         ..last_checkpoint_with_parts(1)
@@ -1302,7 +1300,7 @@ fn typed_checkpoint_and_crc_reject_invalid_nested_state() {
                 num_files: -1,
                 table_size_bytes: 0,
             },
-            file_size_histogram: ptr::null(),
+            file_size_histogram: std::ptr::null(),
         },
         ..empty_crc()
     };
@@ -1346,7 +1344,7 @@ fn typed_checkpoint_and_crc_reject_invalid_nested_state() {
 
     let crc = FfiCrc {
         all_files: OptionalValue::Some(FfiAddArray {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         }),
         ..empty_crc()
@@ -1355,7 +1353,7 @@ fn typed_checkpoint_and_crc_reject_invalid_nested_state() {
 
     let deleted_record_counts = FfiDeletedRecordCountsHistogram {
         deleted_record_counts: KernelI64Slice {
-            ptr: ptr::null(),
+            ptr: std::ptr::null(),
             len: 1,
         },
     };
@@ -1454,7 +1452,7 @@ fn typed_crc_rejects_inconsistent_aggregates() {
         data_change: false,
         stats: OptionalValue::None,
         tags: OptionalValue::None,
-        deletion_vector: ptr::null(),
+        deletion_vector: std::ptr::null(),
         base_row_id: OptionalValue::None,
         default_row_commit_version: OptionalValue::None,
         clustering_provider: OptionalValue::None,
@@ -1473,7 +1471,7 @@ fn typed_crc_rejects_inconsistent_aggregates() {
             num_files: 1,
             table_size_bytes: 5,
         },
-        file_size_histogram: ptr::null(),
+        file_size_histogram: std::ptr::null(),
     };
     let crc = FfiCrc {
         file_stats_state: complete_file_stats(),

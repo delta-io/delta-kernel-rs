@@ -1,14 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::{error, fmt};
 
 use test_utils::{METADATA, TestAction, actions_to_string, add_commit, delta_path_for_version};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::subscriber::{DefaultGuard, set_default};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
-use tracing_subscriber::registry;
 use tracing_subscriber::registry::LookupSpan;
 
 use super::SnapshotBuilder;
@@ -83,10 +80,11 @@ fn trace_fields<'a>(traces: &'a CapturedTraces, span_name: &str) -> &'a TraceFie
         .unwrap_or_else(|| panic!("expected trace for {span_name}"))
 }
 
-fn install_capture() -> (SnapshotTraceCaptureLayer, DefaultGuard) {
+fn install_capture() -> (SnapshotTraceCaptureLayer, tracing::subscriber::DefaultGuard) {
     let captured = SnapshotTraceCaptureLayer::default();
     // The registry provides the span scope that `event_span` uses to find an event's active span.
-    let guard = set_default(registry().with(captured.clone()));
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
     (captured, guard)
 }
 
@@ -98,7 +96,7 @@ impl Visit for FieldValueVisitor {
         self.0.insert(field.name(), value.to_owned());
     }
 
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         self.0.insert(field.name(), format!("{value:?}"));
     }
 }
@@ -169,7 +167,7 @@ fn setup_test() -> (Arc<SyncEngine>, Arc<DynObjectStore>, String) {
 async fn create_table(
     store: &Arc<DynObjectStore>,
     table_root: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     add_commit(
         table_root,
         store.as_ref(),
@@ -202,7 +200,7 @@ fn commit_log_path(table_root: &str, version: u64) -> LogPath {
 
 #[tokio::test]
 async fn snapshot_spans_avoid_heavy_context_and_constructors_capture_failure_arguments()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (engine, store, table_root) = setup_test();
     create_table(&store, &table_root).await?;
 
@@ -353,7 +351,7 @@ async fn snapshot_spans_avoid_heavy_context_and_constructors_capture_failure_arg
 
 #[tokio::test]
 async fn snapshot_unsupported_reader_feature_emits_constructor_error()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (engine, store, table_root) = setup_test();
     let unsupported_table = METADATA.replace(
         r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#,
@@ -381,7 +379,8 @@ async fn snapshot_unsupported_reader_feature_emits_constructor_error()
 }
 
 #[tokio::test]
-async fn incremental_failure_captures_assembled_log_segment() -> Result<(), Box<dyn error::Error>> {
+async fn incremental_failure_captures_assembled_log_segment()
+-> Result<(), Box<dyn std::error::Error>> {
     let (engine, store, table_root) = setup_test();
     add_commit(&table_root, store.as_ref(), 0, METADATA.to_owned()).await?;
     let snapshot = SnapshotBuilder::new_for(&table_root)
@@ -419,7 +418,7 @@ async fn incremental_failure_captures_assembled_log_segment() -> Result<(), Box<
 
 #[tokio::test]
 async fn snapshot_rebuild_failure_emits_inner_and_outer_constructor_errors()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (engine, store, table_root) = setup_test();
     create_table(&store, &table_root).await?;
     let snapshot = SnapshotBuilder::new_for(table_root)

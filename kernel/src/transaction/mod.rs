@@ -1,10 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use delta_kernel_derive::internal_api;
-use tracing::Span;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LastManifestCommit};
@@ -288,7 +286,7 @@ pub struct CreateTable;
 /// }
 /// ```
 pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
-    span: Span,
+    span: tracing::Span,
     // Correlates all metric events emitted by this transaction.
     operation_id: MetricId,
     // Opaque, caller-supplied id recorded on this transaction's commit metric events alongside
@@ -376,8 +374,8 @@ enum ManifestWrite {
     Commit(ManifestCommitState),
 }
 
-impl<STATE, MODE: ExecutionMode> fmt::Debug for Transaction<STATE, MODE> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<STATE, MODE: ExecutionMode> std::fmt::Debug for Transaction<STATE, MODE> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let version_info = match &self.read_snapshot_opt {
             Some(snap) => format!("{}", snap.version()),
             None => "create_table".to_string(),
@@ -718,7 +716,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         effective_table_config: TableConfiguration,
         committer: Box<dyn Committer>,
         operation: CommitOperation,
-        span: Span,
+        span: tracing::Span,
         commit_timestamp: i64,
     ) -> Self {
         let set_transactions = common_state
@@ -1350,13 +1348,15 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 )?))
             }
             Ok(CommitResponse::Conflict { version }) => {
-                Span::current().record("failure_reason", CommitFailureReason::Conflict.as_ref());
+                tracing::Span::current()
+                    .record("failure_reason", CommitFailureReason::Conflict.as_ref());
                 Ok(CommitResult::Conflicted(self.into_conflicted(version)))
             }
             // TODO: we may want to be more or less selective about what is retryable (this is tied
             // to the idea of "what kind of Errors should write_json_file return?")
             Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
-                Span::current().record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
+                tracing::Span::current()
+                    .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
                 Ok(CommitResult::Retryable(self.into_retryable(e)))
             }
             Err(e) => Err(e.into()),
@@ -1370,7 +1370,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         prepare_duration: Duration,
         committer_duration: Duration,
     ) {
-        let span = Span::current();
+        let span = tracing::Span::current();
         if let Some(file_stats) = file_stats {
             span.record("num_add_files", file_stats.gross_add_files);
             span.record("num_remove_files", file_stats.gross_remove_files);
@@ -1565,7 +1565,7 @@ impl<STATE, MODE: ExecutionMode> CommitResult<STATE, MODE> {
     }
 }
 
-impl<STATE: fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
+impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
     /// Unwraps the [`CommittedTransaction`], panicking if the commit was not successful.
     #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::panic)]
@@ -1662,12 +1662,6 @@ mod tests {
     // (tests/manifest_commit_tests.rs) but as a submodule of `tests`, so they reuse this
     // module's private helpers (e.g. `create_existing_table_txn`) without widening their
     // visibility.
-    use std::{fs, io, iter, ptr};
-
-    use tempfile::{TempDir, tempdir};
-    use tokio::runtime::Runtime;
-    use tracing::subscriber::set_default;
-    use tracing_subscriber::registry;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     mod manifest_commit_tests;
 
@@ -1684,7 +1678,7 @@ mod tests {
 
     use super::*;
     use crate::actions::CommitInfo;
-    use crate::actions::deletion_vector::DeletionVectorDescriptor;
+    use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
     use crate::arrow::array::{
         ArrayRef, Float64Array, Int32Array, Int64Array, NullArray, StringArray,
     };
@@ -1739,7 +1733,7 @@ mod tests {
         #[values("", "test-engine")] expected_engine_info: &str,
     ) -> Result<()> {
         let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let _guard = set_default(registry());
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
         let expected_span = tracing::info_span!("transaction_constructor_defaults");
         assert!(expected_span.id().is_some());
         let expected_commit_timestamp = 1234;
@@ -1842,7 +1836,7 @@ mod tests {
             snapshot.table_configuration().clone(),
             Box::new(FileSystemCommitter::new()),
             UpdateTableOperation::Write.into(),
-            Span::none(),
+            tracing::Span::none(),
             1234,
         );
         let second = Transaction::<UpdateTable>::new(
@@ -1850,7 +1844,7 @@ mod tests {
             snapshot.table_configuration().clone(),
             Box::new(FileSystemCommitter::new()),
             UpdateTableOperation::Write.into(),
-            Span::none(),
+            tracing::Span::none(),
             1234,
         );
 
@@ -1867,7 +1861,7 @@ mod tests {
         let expected_commit_info_schema = schema_ref! { nullable "tag": STRING };
         let commit_info: Arc<dyn EngineData> =
             string_array_to_engine_data(StringArray::from(vec!["connector-tag"])).into();
-        let expected_commit_info = ptr::from_ref(commit_info.as_ref());
+        let expected_commit_info = std::ptr::from_ref(commit_info.as_ref());
         let expected_commit_timestamp = 5678;
 
         let transaction = Transaction::<CreateTable>::new(
@@ -1885,7 +1879,7 @@ mod tests {
             snapshot.table_configuration().clone(),
             Box::new(MockCatalogCommitter),
             CommitOperation::CreateTable,
-            Span::none(),
+            tracing::Span::none(),
             expected_commit_timestamp,
         );
 
@@ -1908,7 +1902,7 @@ mod tests {
             ]
         );
         let (commit_info, commit_info_schema) = transaction.engine_commit_info.unwrap();
-        assert!(ptr::eq(expected_commit_info, commit_info.as_ref()));
+        assert!(std::ptr::eq(expected_commit_info, commit_info.as_ref()));
         assert_eq!(commit_info_schema, expected_commit_info_schema);
         assert!(!transaction.data_change);
         assert!(transaction.skip_dedup_validation);
@@ -1943,8 +1937,9 @@ mod tests {
     /// Sets up a snapshot for a table with deletion vector support at version 1
     fn setup_dv_enabled_table() -> (SyncEngine, Arc<Snapshot>) {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let snapshot = Snapshot::builder_for(url)
             .at_version(1)
             .build(&engine)
@@ -1954,15 +1949,16 @@ mod tests {
 
     fn setup_non_dv_table() -> (SyncEngine, Arc<Snapshot>) {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-without-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
         (engine, snapshot)
     }
 
     fn setup_dv_supported_but_disabled_table() -> Result<(Arc<dyn Engine>, Arc<Snapshot>)> {
         let storage = Arc::new(InMemory::new());
-        let table_root = Url::parse("memory:///").unwrap();
+        let table_root = url::Url::parse("memory:///").unwrap();
         let engine = Arc::new(SyncEngine::new_with_store(storage.clone()));
         let schema_json = serde_json::json!({
             "type": "struct",
@@ -1990,7 +1986,7 @@ mod tests {
         .join("\n");
 
         let commit_path = Path::from("_delta_log/00000000000000000000.json");
-        let rt = Runtime::new().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(storage.put(&commit_path, actions.into()))
             .map_err(KernelError::from)?;
         let engine: Arc<dyn Engine> = engine;
@@ -2001,9 +1997,6 @@ mod tests {
     /// Creates a test deletion vector descriptor with default values (the DV might not exist on
     /// disk)
     fn create_test_dv_descriptor(path_suffix: &str) -> DeletionVectorDescriptor {
-        use crate::actions::deletion_vector::{
-            DeletionVectorDescriptor, DeletionVectorStorageType,
-        };
         DeletionVectorDescriptor {
             storage_type: DeletionVectorStorageType::PersistedRelative,
             path_or_inline_dv: format!("dv_{path_suffix}"),
@@ -2054,8 +2047,9 @@ mod tests {
     #[test]
     fn test_new_deletion_vector_path() -> Result<()> {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let snapshot = Snapshot::builder_for(url.clone())
             .at_version(1)
             .build(&engine)
@@ -2405,8 +2399,8 @@ mod tests {
     #[test]
     fn test_write_context_schemas_exclude_partition_columns() -> Result<()> {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from("./tests/data/basic_partitioned/")).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path = std::fs::canonicalize(PathBuf::from("./tests/data/basic_partitioned/")).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "default engine", true)
@@ -2454,8 +2448,8 @@ mod tests {
         partition_values: HashMap<String, Scalar>,
     ) -> Result<(Arc<Snapshot>, BoundWriteContext)> {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from(table_path)).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path = std::fs::canonicalize(PathBuf::from(table_path)).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
         let txn = snapshot
             .clone()
@@ -2671,8 +2665,8 @@ mod tests {
         #[case] unexpected_msg: Option<&str>,
     ) -> Result<()> {
         let engine = SyncEngine::new();
-        let path = fs::canonicalize(PathBuf::from(table_path)).unwrap();
-        let url = Url::from_directory_path(path).unwrap();
+        let path = std::fs::canonicalize(PathBuf::from(table_path)).unwrap();
+        let url = url::Url::from_directory_path(path).unwrap();
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
@@ -2709,7 +2703,7 @@ mod tests {
         let mut txn = create_dv_transaction(snapshot, &engine)?;
 
         let dv_map = HashMap::new();
-        let result = txn.update_deletion_vectors(dv_map, iter::empty());
+        let result = txn.update_deletion_vectors(dv_map, std::iter::empty());
 
         let err = result.expect_err("Should fail on table without DV support");
         let err_msg = err.to_string();
@@ -2727,7 +2721,7 @@ mod tests {
         let mut txn = create_dv_transaction(snapshot, engine.as_ref())?;
 
         let err = txn
-            .update_deletion_vectors(HashMap::new(), iter::empty())
+            .update_deletion_vectors(HashMap::new(), std::iter::empty())
             .expect_err("DV updates should require delta.enableDeletionVectors=true");
 
         assert!(
@@ -2752,7 +2746,7 @@ mod tests {
         let descriptor = create_test_dv_descriptor("non_existent");
         dv_map.insert("non_existent_file.parquet".to_string(), descriptor);
 
-        let result = txn.update_deletion_vectors(dv_map, iter::empty());
+        let result = txn.update_deletion_vectors(dv_map, std::iter::empty());
 
         assert!(
             result.is_err(),
@@ -2840,7 +2834,7 @@ mod tests {
             scan_metadata
                 .into_iter()
                 .map(|metadata| Ok(metadata.scan_files))
-                .chain(iter::once(Err(Error::Kernel(KernelError::generic(
+                .chain(std::iter::once(Err(Error::Kernel(KernelError::generic(
                     "simulated scan metadata failure",
                 ))))),
         );
@@ -2862,7 +2856,7 @@ mod tests {
         let mut txn = create_dv_transaction(snapshot, &engine)?;
 
         let dv_map = HashMap::new();
-        let result = txn.update_deletion_vectors(dv_map, iter::empty());
+        let result = txn.update_deletion_vectors(dv_map, std::iter::empty());
 
         assert!(
             result.is_ok(),
@@ -2915,8 +2909,11 @@ mod tests {
         txn.add_files(Box::new(ArrowEngineData::new(batch)));
     }
 
-    type ExistingTableTransaction<M = Imperative> =
-        (Arc<dyn Engine>, Transaction<UpdateTable, M>, TempDir);
+    type ExistingTableTransaction<M = Imperative> = (
+        Arc<dyn Engine>,
+        Transaction<UpdateTable, M>,
+        tempfile::TempDir,
+    );
 
     /// Build a transaction on a writable copy of the `table-without-dv-small` fixture.
     fn create_existing_table_txn() -> Result<ExistingTableTransaction> {
@@ -2971,9 +2968,9 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn test_ctas_rejected_on_iceberg_native_v4_table() -> Result<()> {
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let table_path = tempdir.path().join("table");
-        fs::create_dir(&table_path).map_err(KernelError::from)?;
+        std::fs::create_dir(&table_path).map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let mut txn = create_table(
             table_path.to_string_lossy(),
@@ -3033,7 +3030,7 @@ mod tests {
         // GIVEN: A create-table or update-table transaction built with valid intent.
         let state = helper.new_state(None);
         let result = if is_create_table {
-            let tempdir = tempdir().map_err(KernelError::from)?;
+            let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
             let engine = SyncEngine::new();
             let mut txn = helper.build_txn(
                 create_table(
@@ -3175,7 +3172,7 @@ mod tests {
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
         let state = helper.new_state(None);
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let schema = schema_ref! { nullable "id": INTEGER };
         let engine = Arc::new(engine::sync::SyncEngine::new());
         let mut txn = helper.build_txn(
@@ -3550,7 +3547,7 @@ mod tests {
     ) {
         let state = helper.new_state(None);
         let storage = Arc::new(InMemory::new());
-        let table_root = Url::parse("memory:///").unwrap();
+        let table_root = url::Url::parse("memory:///").unwrap();
         let engine = engine::sync::SyncEngine::new_with_store(storage.clone());
 
         // Create a non-catalog-managed table (no catalogManaged feature)
@@ -3561,7 +3558,7 @@ mod tests {
         ].join("\n");
 
         let commit_path = Path::from("_delta_log/00000000000000000000.json");
-        let rt = Runtime::new().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(storage.put(&commit_path, actions.into()))
             .unwrap();
 
@@ -3669,9 +3666,9 @@ mod tests {
         // monotonicity rule (max(wall_time, prev_ict + 1)) produces a value strictly
         // greater than the current wall time. This lets us verify the computed ICT is
         // passed to CommitMetadata (not the wall-clock timestamp).
-        let tempdir = tempdir().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
         let log_dir = tempdir.path().join("_delta_log");
-        fs::create_dir_all(&log_dir).unwrap();
+        std::fs::create_dir_all(&log_dir).unwrap();
 
         let future_ict: i64 = 9_999_999_999_999; // far-future timestamp in ms
         let commit_info = serde_json::json!({
@@ -3710,7 +3707,7 @@ mod tests {
             }
         });
         let commit0 = format!("{commit_info}\n{protocol}\n{metadata}\n");
-        fs::write(log_dir.join("00000000000000000000.json"), commit0).unwrap();
+        std::fs::write(log_dir.join("00000000000000000000.json"), commit0).unwrap();
 
         let table_url = Url::from_directory_path(tempdir.path()).unwrap();
         let engine = SyncEngine::new();
@@ -3749,7 +3746,7 @@ mod tests {
 
     #[apply(test_all_txn_modes)]
     #[case::conflict(Ok(CommitResponse::Conflict { version: 1 }))]
-    #[case::retryable(Err(KernelError::IOError(io::Error::other("submission failed"))))]
+    #[case::retryable(Err(KernelError::IOError(std::io::Error::other("submission failed"))))]
     #[case::terminal(Err(KernelError::generic("submission failed")))]
     fn failed_submissions_skip_file_statistics(
         helper: impl TransactionTestHelper,
@@ -3879,7 +3876,7 @@ mod tests {
     ) -> Result<()> {
         // GIVEN: A populated transaction whose committer fails its first submission with an I/O
         // error.
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let state = helper.new_state(None);
         let committer = FailingCommitter::io(with_backtrace).succeed_on_retry();
@@ -3926,7 +3923,7 @@ mod tests {
 
     #[apply(test_all_txn_modes)]
     fn submission_errors_are_terminal(helper: impl TransactionTestHelper) -> Result<()> {
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let state = helper.new_state(None);
         let committer = FailingCommitter::terminal();
@@ -3961,7 +3958,7 @@ mod tests {
         #[case] expected: &str,
     ) -> Result<()> {
         // GIVEN: A transaction with invalid intent or a negative add-file size.
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let state = helper.new_state(None);
         let committer = FailingCommitter::terminal();

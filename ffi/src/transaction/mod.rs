@@ -28,7 +28,7 @@ pub use deletion_vector_writer::{
 };
 use delta_kernel::EngineData;
 use delta_kernel::committer::{Committer, FileSystemCommitter};
-use delta_kernel::schema::{SchemaRef, StructType};
+use delta_kernel::schema::SchemaRef;
 use delta_kernel::transaction::create_table::{
     CreateTableTransaction, CreateTableTransactionBuilder,
 };
@@ -92,7 +92,7 @@ unsafe fn apply_domain_metadata<T>(
     Ok(apply(value, domain, configuration))
 }
 
-fn decode_engine_schema(schema: &EngineSchema) -> KernelResult<StructType> {
+fn decode_engine_schema(schema: &EngineSchema) -> KernelResult<delta_kernel::schema::StructType> {
     let mut visitor_state = KernelSchemaVisitorState::default();
     let schema_id = (schema.visitor)(schema.schema, &mut visitor_state);
     extract_kernel_schema(&mut visitor_state, schema_id)
@@ -116,19 +116,15 @@ use create_table::{collect_create_table_columns, create_table_txn_builder_with_d
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-    use std::io::{self, Cursor};
     use std::os::raw::c_void;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::{fs, ptr, time};
 
     use delta_kernel::arrow::array::{Array, ArrayRef, Int32Array, StringArray, StructArray};
-    use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+    use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
     use delta_kernel::arrow::ffi::to_ffi;
     use delta_kernel::arrow::json::reader::ReaderBuilder;
     use delta_kernel::arrow::record_batch::RecordBatch;
-    use delta_kernel::committer::{CommitMetadata, CommitResponse, Committer, PublishMetadata};
     use delta_kernel::engine::arrow_conversion::TryIntoArrow;
     use delta_kernel::engine::arrow_data::ArrowEngineData;
     use delta_kernel::engine_data::FilteredEngineData;
@@ -143,11 +139,7 @@ mod tests {
     };
     use delta_kernel::table_features::TableFeature;
     use delta_kernel::transaction::create_table::create_table;
-    use delta_kernel::{
-        Engine, EngineData, KernelError, KernelResult, KernelResultIterator, Result as DeltaResult,
-        Snapshot, try_parse_uri,
-    };
-    use delta_kernel_default_engine::DefaultEngineBuilder;
+    use delta_kernel::{KernelError, KernelResult, Snapshot};
     use delta_kernel_ffi::delta_types::{
         FfiColumnNameArray, FfiNullableStringMap, FfiNullableStringMapEntry, FfiStringArray,
         FfiStringMap, FfiStringMapEntry,
@@ -163,15 +155,12 @@ mod tests {
     use delta_kernel_ffi::tests::get_default_engine;
     use itertools::Itertools;
     use rstest::rstest;
-    use serde_json::{Deserializer, Value, json};
-    use tempfile::{TempDir, tempdir};
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use test_utils::create_table_with_column_mapping_mode;
+    use serde_json::{Deserializer, json};
+    use tempfile::tempdir;
     use test_utils::delta_kernel_default_engine::DefaultEngine;
     use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
     use test_utils::{
-        CapturingReporter, create_add_files_metadata, create_table as create_test_table,
-        engine_store_setup, install_thread_local_metrics_reporter, set_json_value,
+        CapturingReporter, install_thread_local_metrics_reporter, set_json_value,
         setup_test_tables, test_read,
     };
     use write_context::{
@@ -187,7 +176,10 @@ mod tests {
 
     use super::*;
     #[cfg(feature = "delta-kernel-unity-catalog")]
-    use crate::ExclusiveRustString;
+    use crate::delta_kernel_unity_catalog::{
+        CommitRequest, free_uc_commit_client, get_uc_commit_client, get_uc_committer,
+        tests::{cast_test_context, get_test_context, recover_test_context},
+    };
     use crate::engine_funcs::{free_expression_evaluator, new_expression_evaluator};
     use crate::expressions::free_kernel_expression;
     #[cfg(feature = "geo-type-in-dev")]
@@ -195,6 +187,8 @@ mod tests {
     use crate::schema_visitor::{
         visit_field_integer, visit_field_long, visit_field_string, visit_field_struct,
     };
+    #[cfg(feature = "delta-kernel-unity-catalog")]
+    use crate::{ExclusiveRustString, Handle, snapshot_publish_with_committer};
     use crate::{
         KernelStringSlice, NullableCvoid, OptionalValue, Url, delta_types, expressions,
         ffi_test_utils, free_engine, free_schema, free_snapshot, kernel_bytes_slice,
@@ -208,11 +202,13 @@ mod tests {
     impl Committer for IoErrorCommitter {
         fn commit(
             &self,
-            _engine: &dyn Engine,
-            _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
-            _commit_metadata: CommitMetadata,
-        ) -> KernelResult<CommitResponse> {
-            Err(KernelError::IOError(io::Error::other("simulated IO error")))
+            _engine: &dyn delta_kernel::Engine,
+            _actions: Box<dyn delta_kernel::KernelResultIterator<FilteredEngineData> + '_>,
+            _commit_metadata: delta_kernel::committer::CommitMetadata,
+        ) -> KernelResult<delta_kernel::committer::CommitResponse> {
+            Err(delta_kernel::KernelError::IOError(std::io::Error::other(
+                "simulated IO error",
+            )))
         }
 
         fn is_catalog_committer(&self) -> bool {
@@ -221,8 +217,8 @@ mod tests {
 
         fn publish(
             &self,
-            _engine: &dyn Engine,
-            _publish_metadata: PublishMetadata,
+            _engine: &dyn delta_kernel::Engine,
+            _publish_metadata: delta_kernel::committer::PublishMetadata,
         ) -> KernelResult<()> {
             Ok(())
         }
@@ -239,11 +235,11 @@ mod tests {
     impl Committer for DropTrackingCommitter {
         fn commit(
             &self,
-            _engine: &dyn Engine,
-            _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
-            _commit_metadata: CommitMetadata,
-        ) -> KernelResult<CommitResponse> {
-            Err(KernelError::generic(
+            _engine: &dyn delta_kernel::Engine,
+            _actions: Box<dyn delta_kernel::KernelResultIterator<FilteredEngineData> + '_>,
+            _commit_metadata: delta_kernel::committer::CommitMetadata,
+        ) -> KernelResult<delta_kernel::committer::CommitResponse> {
+            Err(delta_kernel::KernelError::generic(
                 "drop-tracking committer must not be called",
             ))
         }
@@ -254,8 +250,8 @@ mod tests {
 
         fn publish(
             &self,
-            _engine: &dyn Engine,
-            _publish_metadata: PublishMetadata,
+            _engine: &dyn delta_kernel::Engine,
+            _publish_metadata: delta_kernel::committer::PublishMetadata,
         ) -> KernelResult<()> {
             Ok(())
         }
@@ -275,7 +271,7 @@ mod tests {
         schema: SchemaRef,
         partition_columns: &[&str],
         table_base_name: &str,
-    ) -> KernelResult<(TempDir, LocalTestTables)> {
+    ) -> KernelResult<(tempfile::TempDir, LocalTestTables)> {
         let tmp_test_dir = tempdir()?;
         let tmp_dir_url = Url::from_directory_path(tmp_test_dir.path()).unwrap();
         let tables = setup_test_tables(
@@ -304,7 +300,7 @@ mod tests {
         version
     }
 
-    fn check_txn_id_exists(commit_info: &Value) {
+    fn check_txn_id_exists(commit_info: &serde_json::Value) {
         commit_info["txnId"]
             .as_str()
             .expect("txnId should be present in commitInfo");
@@ -314,7 +310,7 @@ mod tests {
         schema: ArrowSchema,
         json_string: &str,
     ) -> KernelResult<ArrowFFIData> {
-        let cursor = Cursor::new(json_string.as_bytes());
+        let cursor = std::io::Cursor::new(json_string.as_bytes());
         let mut reader = ReaderBuilder::new(schema.into()).build(cursor).unwrap();
         let batch = reader.next().unwrap().unwrap();
 
@@ -329,15 +325,17 @@ mod tests {
     }
 
     fn commit_info_engine_data(value: &str) -> Handle<ExclusiveEngineData> {
-        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
-            "connectorField",
-            ArrowDataType::Utf8,
-            true,
-        )]));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            delta_kernel::arrow::datatypes::Field::new(
+                "connectorField",
+                delta_kernel::arrow::datatypes::DataType::Utf8,
+                true,
+            ),
+        ]));
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![Some(value)]))])
                 .unwrap();
-        let data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch));
+        let data: Box<dyn delta_kernel::EngineData> = Box::new(ArrowEngineData::new(batch));
         data.into()
     }
 
@@ -377,8 +375,8 @@ mod tests {
         num_rows: i64,
         metadata_schema: ArrowSchema,
     ) -> KernelResult<ArrowFFIData> {
-        let current_time: i64 = time::SystemTime::now()
-            .duration_since(time::UNIX_EPOCH)
+        let current_time: i64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
 
@@ -399,14 +397,14 @@ mod tests {
         let props = WriterProperties::builder().build();
 
         let full_path = format!("{delta_path}{file_path}");
-        let file = fs::File::create(&full_path).unwrap();
+        let file = std::fs::File::create(&full_path).unwrap();
         let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
 
         writer.write(batch).expect("Writing batch");
 
         // writer must be closed to write footer
         let res = writer.close().unwrap();
-        let file_size_bytes = fs::metadata(&full_path)?.len();
+        let file_size_bytes = std::fs::metadata(&full_path)?.len();
         let num_rows = res.file_metadata().num_rows();
         create_file_metadata(file_path, file_size_bytes, num_rows, metadata_schema)
     }
@@ -451,7 +449,7 @@ mod tests {
         miri,
         ignore = "local-filesystem commit calls `linkat`, unsupported under Miri"
     )]
-    async fn test_basic_append() -> KernelResult<(), Box<dyn Error>> {
+    async fn test_basic_append() -> KernelResult<(), Box<dyn std::error::Error>> {
         let schema = schema_ref! {
             nullable "number": INTEGER,
             nullable "string": STRING,
@@ -502,8 +500,8 @@ mod tests {
             let unwrapped_url = recover_string(write_path.unwrap());
             let parsed_unwrapped_url = Url::parse(&unwrapped_url)?;
             assert_eq!(
-                fs::canonicalize(parsed_unwrapped_url.to_file_path().unwrap())?,
-                fs::canonicalize(table_url.to_file_path().unwrap())?
+                std::fs::canonicalize(parsed_unwrapped_url.to_file_path().unwrap())?,
+                std::fs::canonicalize(table_url.to_file_path().unwrap())?
             );
 
             // Create some test data
@@ -546,7 +544,7 @@ mod tests {
                 .get(&Path::from_url_path(commit1_url.path()).unwrap())
                 .await?;
             let mut parsed_commits: Vec<_> = Deserializer::from_slice(&commit1.bytes().await?)
-                .into_iter::<Value>()
+                .into_iter::<serde_json::Value>()
                 .try_collect()?;
 
             check_txn_id_exists(&parsed_commits[0]["commitInfo"]);
@@ -621,10 +619,10 @@ mod tests {
                     .collect()
             })
             .collect();
-        ptr::NonNull::new(Box::into_raw(Box::new(columns)).cast())
+        std::ptr::NonNull::new(Box::into_raw(Box::new(columns)).cast())
     }
 
-    fn recover_column_names(ptr: ptr::NonNull<c_void>) -> Vec<Vec<String>> {
+    fn recover_column_names(ptr: std::ptr::NonNull<c_void>) -> Vec<Vec<String>> {
         *unsafe { Box::from_raw(ptr.as_ptr().cast()) }
     }
 
@@ -837,7 +835,7 @@ mod tests {
                 unsafe {
                     visit_partition_values(
                         context.shallow_copy(),
-                        Some(ptr::NonNull::from_mut(&mut collected).cast()),
+                        Some(std::ptr::NonNull::from_mut(&mut collected).cast()),
                         collect_partition_value,
                     );
                 }
@@ -883,7 +881,7 @@ mod tests {
         miri,
         ignore = "local-filesystem commit calls `linkat`, unsupported under Miri"
     )]
-    async fn test_partitioned_append() -> DeltaResult<()> {
+    async fn test_partitioned_append() -> delta_kernel::Result<()> {
         // Partition column `part` is listed last in the schema; the physical write schema must
         // exclude it (CM=none, partition columns are not materialized).
         let schema = schema_ref! {
@@ -949,7 +947,7 @@ mod tests {
 
             // The serialized partition values surface the physical name and value.
             let mut collected: Vec<(String, String, bool)> = Vec::new();
-            let ctx = Some(ptr::NonNull::from_mut(&mut collected).cast());
+            let ctx = Some(std::ptr::NonNull::from_mut(&mut collected).cast());
             unsafe {
                 visit_partition_values(write_context.shallow_copy(), ctx, collect_partition_value)
             };
@@ -971,10 +969,10 @@ mod tests {
             ])
             .unwrap();
             let dir_path = write_dir_url.to_file_path().unwrap();
-            fs::create_dir_all(&dir_path).map_err(KernelError::from)?;
+            std::fs::create_dir_all(&dir_path).map_err(KernelError::from)?;
             let file_name = "my_file.parquet";
             let file_fs_path = dir_path.join(file_name);
-            let parquet_file = fs::File::create(&file_fs_path).map_err(KernelError::from)?;
+            let parquet_file = std::fs::File::create(&file_fs_path).map_err(KernelError::from)?;
             let mut writer = ArrowWriter::try_new(
                 parquet_file,
                 batch.schema(),
@@ -984,7 +982,7 @@ mod tests {
             writer.write(&batch).map_err(KernelError::from)?;
             let parquet_meta = writer.close().map_err(KernelError::from)?;
             let num_rows = parquet_meta.file_metadata().num_rows();
-            let size = fs::metadata(&file_fs_path)
+            let size = std::fs::metadata(&file_fs_path)
                 .map_err(KernelError::from)?
                 .len();
 
@@ -1032,7 +1030,7 @@ mod tests {
                 .map_err(KernelError::from)?;
             let parsed_commits: Vec<_> =
                 Deserializer::from_slice(&commit1.bytes().await.map_err(KernelError::from)?)
-                    .into_iter::<Value>()
+                    .into_iter::<serde_json::Value>()
                     .try_collect()
                     .map_err(KernelError::from)?;
             let add = &parsed_commits[1]["add"];
@@ -1154,7 +1152,7 @@ mod tests {
             });
 
             let mut collected: Vec<(String, String, bool)> = Vec::new();
-            let ctx = Some(ptr::NonNull::from_mut(&mut collected).cast());
+            let ctx = Some(std::ptr::NonNull::from_mut(&mut collected).cast());
             unsafe {
                 visit_partition_values(write_context.shallow_copy(), ctx, collect_partition_value)
             };
@@ -1217,7 +1215,7 @@ mod tests {
             });
 
             let mut collected: Vec<(String, String, bool)> = Vec::new();
-            let ctx = Some(ptr::NonNull::from_mut(&mut collected).cast());
+            let ctx = Some(std::ptr::NonNull::from_mut(&mut collected).cast());
             unsafe {
                 visit_partition_values(write_context.shallow_copy(), ctx, collect_partition_value)
             };
@@ -1237,17 +1235,18 @@ mod tests {
         store: &DynObjectStore,
         table_url: &Url,
         version: u64,
-    ) -> Value {
+    ) -> serde_json::Value {
         let path = format!("_delta_log/{version:020}.json");
         let commit_url = table_url.join(&path).unwrap();
         let data = store
             .get(&Path::from_url_path(commit_url.path()).unwrap())
             .await
             .unwrap();
-        let actions: Vec<Value> = Deserializer::from_slice(&data.bytes().await.unwrap())
-            .into_iter::<Value>()
-            .try_collect()
-            .unwrap();
+        let actions: Vec<serde_json::Value> =
+            Deserializer::from_slice(&data.bytes().await.unwrap())
+                .into_iter::<serde_json::Value>()
+                .try_collect()
+                .unwrap();
         actions
             .into_iter()
             .find(|a| a.get("domainMetadata").is_some())
@@ -1258,7 +1257,7 @@ mod tests {
         store: &DynObjectStore,
         table_url: &Url,
         version: u64,
-    ) -> Value {
+    ) -> serde_json::Value {
         let path = format!("_delta_log/{version:020}.json");
         let commit_url = table_url.join(&path).unwrap();
         let data = store
@@ -1266,7 +1265,7 @@ mod tests {
             .await
             .unwrap();
         Deserializer::from_slice(&data.bytes().await.unwrap())
-            .into_iter::<Value>()
+            .into_iter::<serde_json::Value>()
             .map(KernelResult::unwrap)
             .find(|action| action.get("commitInfo").is_some())
             .expect("commit should contain a commitInfo action")
@@ -1276,7 +1275,7 @@ mod tests {
         store: &DynObjectStore,
         table_url: &Url,
         version: u64,
-    ) -> Value {
+    ) -> serde_json::Value {
         let path = format!("_delta_log/{version:020}.json");
         let commit_url = table_url.join(&path).unwrap();
         let data = store
@@ -1284,7 +1283,7 @@ mod tests {
             .await
             .unwrap();
         Deserializer::from_slice(&data.bytes().await.unwrap())
-            .into_iter::<Value>()
+            .into_iter::<serde_json::Value>()
             .map(KernelResult::unwrap)
             .find(|action| action.get("txn").is_some())
             .expect("commit should contain a txn action")
@@ -1296,13 +1295,13 @@ mod tests {
         row_tracking: bool,
     ) -> KernelResult<(Url, Arc<DynObjectStore>, Handle<SharedExternEngine>)> {
         let schema = schema_ref! { nullable "id": INTEGER };
-        let (store, _test_engine, table_location) = engine_store_setup(name, None);
+        let (store, _test_engine, table_location) = test_utils::engine_store_setup(name, None);
         let writer_features = if row_tracking {
             vec!["rowTracking", "domainMetadata"]
         } else {
             vec!["domainMetadata"]
         };
-        let table_url = create_test_table(
+        let table_url = test_utils::create_table(
             store.clone(),
             table_location,
             schema,
@@ -1664,8 +1663,8 @@ mod tests {
         // Create a table WITHOUT the domainMetadata writer feature (v1/v1 protocol)
         let schema = schema_ref! { nullable "id": INTEGER };
         let (store, _test_engine, table_location) =
-            engine_store_setup("test_dm_no_feature", Some(&tmp_dir_url));
-        let table_url = create_test_table(
+            test_utils::engine_store_setup("test_dm_no_feature", Some(&tmp_dir_url));
+        let table_url = test_utils::create_table(
             store.clone(),
             table_location,
             schema,
@@ -1720,14 +1719,6 @@ mod tests {
             get_snapshot_builder, snapshot_builder_build, snapshot_builder_with_max_catalog_version,
         };
 
-        use crate::delta_kernel_unity_catalog::tests::{
-            cast_test_context, get_test_context, recover_test_context,
-        };
-        use crate::delta_kernel_unity_catalog::{
-            CommitRequest, free_uc_commit_client, get_uc_commit_client, get_uc_committer,
-        };
-        use crate::{Handle, NullableCvoid, OptionalValue, snapshot_publish_with_committer};
-
         #[unsafe(no_mangle)]
         extern "C" fn test_uc_commit(
             context: NullableCvoid,
@@ -1755,8 +1746,9 @@ mod tests {
         };
 
         // Create a catalog-managed table so UCCommitter (a catalog committer) is allowed.
-        let (store, _test_engine, table_location) = engine_store_setup("test_uc_table", None);
-        let table_url = create_test_table(
+        let (store, _test_engine, table_location) =
+            test_utils::engine_store_setup("test_uc_table", None);
+        let table_url = test_utils::create_table(
             store.clone(),
             table_location,
             schema,
@@ -1882,7 +1874,7 @@ mod tests {
             });
             assert_eq!(unsafe { version(published_snapshot.shallow_copy()) }, 1);
             assert!(
-                !ptr::eq(unsafe { post_commit_snapshot.as_ref() }, unsafe {
+                !std::ptr::eq(unsafe { post_commit_snapshot.as_ref() }, unsafe {
                     published_snapshot.as_ref()
                 },),
                 "first publish should return a new snapshot carrying published state"
@@ -1896,7 +1888,7 @@ mod tests {
                 .await?;
             let published_content = published_commit.bytes().await?;
             let published_actions: Vec<_> = Deserializer::from_slice(&published_content)
-                .into_iter::<Value>()
+                .into_iter::<serde_json::Value>()
                 .try_collect()?;
             assert!(
                 published_actions.iter().any(|a| a.get("add").is_some()),
@@ -1923,7 +1915,7 @@ mod tests {
                 )
             });
             assert!(
-                ptr::eq(unsafe { published_snapshot.as_ref() }, unsafe {
+                std::ptr::eq(unsafe { published_snapshot.as_ref() }, unsafe {
                     republished_snapshot.as_ref()
                 },),
                 "second publish should short-circuit and return the same snapshot"
@@ -1970,7 +1962,7 @@ mod tests {
                 .await?;
             let staged_content = staged_commit.bytes().await?;
             let staged_actions: Vec<_> = Deserializer::from_slice(&staged_content)
-                .into_iter::<Value>()
+                .into_iter::<serde_json::Value>()
                 .try_collect()?;
 
             assert!(
@@ -2032,21 +2024,21 @@ mod tests {
                             state,
                             kernel_string_slice!(name),
                             nullable,
-                            ptr::null(),
+                            std::ptr::null(),
                             &TEST_ERROR_ALLOCATORS,
                         ),
                         DataType::STRING => visit_field_string(
                             state,
                             kernel_string_slice!(name),
                             nullable,
-                            ptr::null(),
+                            std::ptr::null(),
                             &TEST_ERROR_ALLOCATORS,
                         ),
                         DataType::LONG => visit_field_long(
                             state,
                             kernel_string_slice!(name),
                             nullable,
-                            ptr::null(),
+                            std::ptr::null(),
                             &TEST_ERROR_ALLOCATORS,
                         ),
                         _ => panic!("Unsupported test field type: {:?}", field.data_type),
@@ -2062,7 +2054,7 @@ mod tests {
                 field_ids.as_ptr(),
                 field_ids.len(),
                 false,
-                ptr::null(),
+                std::ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         }
@@ -2078,7 +2070,7 @@ mod tests {
                 state,
                 kernel_string_slice!(field),
                 true,
-                ptr::null(),
+                std::ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         }
@@ -2170,9 +2162,9 @@ mod tests {
     async fn create_table_transaction_ids(
         #[case] builder_ids: usize,
         #[case] duplicate_app_id: bool,
-    ) -> DeltaResult<()> {
+    ) -> delta_kernel::Result<()> {
         let (store, test_engine, table_url) =
-            engine_store_setup("test_create_transaction_ids", None);
+            test_utils::engine_store_setup("test_create_transaction_ids", None);
         let (_table_path, engine, mut builder) = create_table_txn_builder(
             true,
             &store,
@@ -2241,7 +2233,7 @@ mod tests {
         #[values(false, true)] invalid_utf8: bool,
     ) {
         let (store, _test_engine, table_url) =
-            engine_store_setup("test_transaction_id_ownership", None);
+            test_utils::engine_store_setup("test_transaction_id_ownership", None);
         let (_table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -2329,7 +2321,8 @@ mod tests {
     async fn test_create_table_basic_preserves_data_change(
         #[values(false, true)] expected_data_change: bool,
     ) -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         let (table_path, engine, builder) = create_table_txn_builder(
             expected_data_change,
             &store,
@@ -2389,7 +2382,7 @@ mod tests {
                 kernel_string_slice!(name),
                 kernel_string_slice!(crs),
                 true,
-                ptr::null(),
+                std::ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         };
@@ -2402,7 +2395,7 @@ mod tests {
                 field_ids.as_ptr(),
                 field_ids.len(),
                 false,
-                ptr::null(),
+                std::ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))
         }
@@ -2412,12 +2405,12 @@ mod tests {
     #[tokio::test]
     async fn test_create_table_with_geospatial_schema() -> KernelResult<()> {
         let (store, _test_engine, table_url) =
-            engine_store_setup("test_create_table_with_geospatial_schema", None);
+            test_utils::engine_store_setup("test_create_table_with_geospatial_schema", None);
         let table_path = table_url.to_string();
         let engine = engine_handle_for_store(Arc::clone(&store));
         let engine_info = "test-engine/1.0";
         let schema_arg = EngineSchema {
-            schema: ptr::null_mut(),
+            schema: std::ptr::null_mut(),
             visitor: visit_single_geometry_field_schema,
         };
         let builder = ok_or_panic(unsafe {
@@ -2440,7 +2433,7 @@ mod tests {
     #[tokio::test]
     async fn test_create_table_txn_with_domain_metadata() -> KernelResult<()> {
         let (store, _test_engine, table_url) =
-            engine_store_setup("test_create_table_domain_metadata", None);
+            test_utils::engine_store_setup("test_create_table_domain_metadata", None);
         let (_table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -2486,7 +2479,7 @@ mod tests {
     #[tokio::test]
     async fn test_create_table_builder_commit_info_setters() {
         let (store, _test_engine, table_url) =
-            engine_store_setup("test_create_builder_setters", None);
+            test_utils::engine_store_setup("test_create_builder_setters", None);
         let (_table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -2757,7 +2750,7 @@ mod tests {
     #[test]
     fn create_table_builder_rejects_duplicate_operation_parameter_keys() {
         let (store, _test_engine, table_url) =
-            engine_store_setup("test_create_builder_duplicate_parameters", None);
+            test_utils::engine_store_setup("test_create_builder_duplicate_parameters", None);
         let (_table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -2829,12 +2822,12 @@ mod tests {
     #[tokio::test]
     async fn commit_info_builder_setters_consume_inputs_on_schema_error() -> KernelResult<()> {
         let invalid_schema = EngineSchema {
-            schema: ptr::null_mut(),
+            schema: std::ptr::null_mut(),
             visitor: visit_invalid_schema_not_struct,
         };
 
         let (store, _test_engine, table_url) =
-            engine_store_setup("test_create_builder_invalid_commit_info", None);
+            test_utils::engine_store_setup("test_create_builder_invalid_commit_info", None);
         let (_table_path, create_engine, create_builder) = create_table_txn_builder(
             true,
             &store,
@@ -2890,12 +2883,12 @@ mod tests {
     #[tokio::test]
     async fn commit_info_transaction_setters_consume_inputs_on_schema_error() -> KernelResult<()> {
         let invalid_schema = EngineSchema {
-            schema: ptr::null_mut(),
+            schema: std::ptr::null_mut(),
             visitor: visit_invalid_schema_not_struct,
         };
 
         let (store, _test_engine, table_url) =
-            engine_store_setup("test_create_txn_invalid_commit_info", None);
+            test_utils::engine_store_setup("test_create_txn_invalid_commit_info", None);
         let (_table_path, create_engine, create_builder) = create_table_txn_builder(
             true,
             &store,
@@ -3707,7 +3700,8 @@ mod tests {
     async fn test_with_root_manifest_file_commit(
         #[case] feature_enabled: bool,
     ) -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_root_manifest_file", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_root_manifest_file", None);
         let schema = schema_ref! { nullable "id": INTEGER };
         let mut reader_features = vec!["columnMapping", "deletionVectors"];
         let mut writer_features = vec![
@@ -3721,7 +3715,7 @@ mod tests {
             reader_features.push("adaptiveMetadata-preview");
             writer_features.push("adaptiveMetadata-preview");
         }
-        create_table_with_column_mapping_mode(
+        test_utils::create_table_with_column_mapping_mode(
             store.clone(),
             table_url.clone(),
             schema,
@@ -3788,7 +3782,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_table_with_clustering_columns() -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         let (_table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -3841,8 +3836,9 @@ mod tests {
     async fn test_create_table_with_clustering_column_paths(
         #[case] column_mapping: bool,
         #[values(false, true)] empty_columns: bool,
-    ) -> DeltaResult<()> {
-        let (store, test_engine, table_url) = engine_store_setup("clustering_paths", None);
+    ) -> delta_kernel::Result<()> {
+        let (store, test_engine, table_url) =
+            test_utils::engine_store_setup("clustering_paths", None);
         let engine = engine_handle_for_store(Arc::clone(&store));
         let schema = schema_ref! {
             nullable "parent": { nullable "child": STRING },
@@ -3958,7 +3954,8 @@ mod tests {
         #[case] paths: Vec<Vec<&str>>,
         #[case] expected_message: &str,
     ) {
-        let (store, _test_engine, table_url) = engine_store_setup("clustering_paths", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("clustering_paths", None);
         let engine = engine_handle_for_store(Arc::clone(&store));
         let schema = schema_ref! {
             nullable "id": INTEGER,
@@ -4004,7 +4001,8 @@ mod tests {
         #[case] null_array: bool,
         #[case] invalid_utf8: bool,
     ) {
-        let (store, _test_engine, table_url) = engine_store_setup("clustering_paths", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("clustering_paths", None);
         let (_, engine, builder) = create_table_txn_builder(
             false,
             &store,
@@ -4021,14 +4019,14 @@ mod tests {
                 unsafe { FfiStringArray::new_unsafe(&path) }
             } else {
                 FfiStringArray {
-                    ptr: ptr::null(),
+                    ptr: std::ptr::null(),
                     len: 1,
                 }
             },
         }];
         let columns = if null_array {
             FfiColumnNameArray {
-                ptr: ptr::null(),
+                ptr: std::ptr::null(),
                 len: 1,
             }
         } else {
@@ -4056,7 +4054,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_table_with_partition_columns() -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         // Partitioning requires at least one non-partition column, so partition on `date`
         // while keeping `id` as data.
         let (_table_path, engine, builder) = create_table_txn_builder(
@@ -4135,7 +4134,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_table_with_multiple_clustering_columns() -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         let (_table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -4180,7 +4180,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_table_data_layout_last_call_wins() -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         let (_table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -4234,7 +4235,7 @@ mod tests {
     #[test]
     fn test_collect_create_table_columns_empty_is_null_safe() {
         // num_columns == 0 must short-circuit before from_raw_parts, so a null pointer is sound.
-        let columns = unsafe { collect_create_table_columns(ptr::null(), 0) };
+        let columns = unsafe { collect_create_table_columns(std::ptr::null(), 0) };
         assert_eq!(columns.unwrap(), Vec::<String>::new());
     }
 
@@ -4242,7 +4243,8 @@ mod tests {
     fn test_with_data_layout_impl_propagates_column_error() {
         // A column-collection error must short-circuit the shared lowering and drop the consumed
         // builder, never producing a layout or a dangling handle.
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         let (_table_path, engine, builder_handle) = create_table_txn_builder(
             true,
             &store,
@@ -4250,7 +4252,8 @@ mod tests {
             vec![StructField::nullable("id", DataType::INTEGER)],
         );
         let builder = unsafe { *builder_handle.into_inner() };
-        let layout: KernelResult<DataLayout> = Err(KernelError::generic("bad column"));
+        let layout: KernelResult<DataLayout> =
+            Err(delta_kernel::KernelError::generic("bad column"));
         let result = create_table_txn_builder_with_data_layout_impl(builder, layout);
         assert!(result.is_err());
         unsafe { free_engine(engine) };
@@ -4260,7 +4263,8 @@ mod tests {
     /// without re-listing the log.
     #[tokio::test]
     async fn test_post_commit_snapshot_create_table() -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         let (_table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -4294,7 +4298,7 @@ mod tests {
     #[tokio::test]
     async fn test_post_commit_snapshot_existing_table() -> KernelResult<()> {
         let (store, _test_engine, table_url) =
-            engine_store_setup("test_post_commit_existing", None);
+            test_utils::engine_store_setup("test_post_commit_existing", None);
         // create_table_with_one_file commits v0 (create) and v1 (file add).
         let (table_path, engine) = create_table_with_one_file(&store, &table_url).await?;
 
@@ -4344,7 +4348,8 @@ mod tests {
 
     #[test]
     fn test_create_table_with_properties() {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         let (table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -4448,7 +4453,8 @@ mod tests {
     #[case::name_mode(Some("name"))]
     #[case::id_mode(Some("id"))]
     fn test_write_context_accessors(#[case] cm_mode: Option<&str>) {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         let (engine, txn, write_context) = cm_table_write_context(&store, &table_url, cm_mode);
 
         let logical = unsafe { get_write_schema(write_context.shallow_copy()) };
@@ -4515,7 +4521,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_table_already_exists() -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
 
         // Create the table first time -- should succeed
         let (_table_path, engine, builder) = create_table_txn_builder(
@@ -4559,7 +4566,12 @@ mod tests {
     #[test]
     fn test_free_create_table_txn_builder() {
         let schema = schema_ref! { nullable "id": INTEGER };
-        let builder = create_table("memory:///test", schema, "test", true);
+        let builder = delta_kernel::transaction::create_table::create_table(
+            "memory:///test",
+            schema,
+            "test",
+            true,
+        );
         let handle: Handle<ExclusiveCreateTableTransactionBuilder> = Box::new(builder).into();
         // Should not panic or leak
         unsafe { free_create_table_txn_builder(handle) };
@@ -4567,7 +4579,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_table_build_with_empty_schema_succeeds() -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         // CREATE TABLE with no columns is permitted by the Delta protocol; users may
         // populate the schema later via ALTER TABLE ADD COLUMN.
         let (_table_path, engine, builder) =
@@ -4582,21 +4595,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_update_table_txn_builder_applies_nested_schema_changes() -> DeltaResult<()> {
+    async fn test_update_table_txn_builder_applies_nested_schema_changes()
+    -> delta_kernel::Result<()> {
         let (store, kernel_engine, table_url) =
-            engine_store_setup("test_nested_schema_changes", None);
+            test_utils::engine_store_setup("test_nested_schema_changes", None);
         let nested =
             StructType::try_new(vec![StructField::not_null("required", DataType::STRING)])?;
         let schema = Arc::new(StructType::try_new(vec![StructField::nullable(
             "profile", nested,
         )])?);
-        create_table(table_url.as_str(), schema, "test-engine/1.0", true)
-            .build(&kernel_engine, Box::new(FileSystemCommitter::new()))?
-            .commit(&kernel_engine)?
-            .unwrap_committed();
+        delta_kernel::transaction::create_table::create_table(
+            table_url.as_str(),
+            schema,
+            "test-engine/1.0",
+            true,
+        )
+        .build(&kernel_engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&kernel_engine)?
+        .unwrap_committed();
         let engine = engine_handle_for_store(store);
 
-        let snapshot = Snapshot::builder_for(table_url.clone()).build(&kernel_engine)?;
+        let snapshot =
+            delta_kernel::Snapshot::builder_for(table_url.clone()).build(&kernel_engine)?;
         let snapshot_handle: Handle<SharedSnapshot> = snapshot.into();
         let mut builder = unsafe {
             ok_or_panic(new_update_table_txn_builder(
@@ -4648,7 +4668,7 @@ mod tests {
             free_engine(engine);
         }
 
-        let snapshot = Snapshot::builder_for(table_url).build(&kernel_engine)?;
+        let snapshot = delta_kernel::Snapshot::builder_for(table_url).build(&kernel_engine)?;
         let schema = snapshot.schema();
         let profile = schema.field("profile").expect("profile field");
         let DataType::Struct(profile) = &profile.data_type else {
@@ -4661,7 +4681,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_table_with_custom_committer() -> KernelResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_create_table", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_create_table", None);
         let (table_path, engine, builder) = create_table_txn_builder(
             true,
             &store,
@@ -4671,7 +4692,8 @@ mod tests {
         let table_path_str = table_path.as_str();
 
         // Create a FileSystemCommitter handle and pass it to build_with_committer
-        let committer: Box<dyn Committer> = Box::new(FileSystemCommitter::new());
+        let committer: Box<dyn delta_kernel::committer::Committer> =
+            Box::new(FileSystemCommitter::new());
         let committer_handle: Handle<MutableCommitter> = committer.into();
 
         let txn = ok_or_panic(unsafe {
@@ -4772,11 +4794,12 @@ mod tests {
     }
 
     fn assert_no_active_files(
-        kernel_engine: &Arc<dyn Engine>,
+        kernel_engine: &Arc<dyn delta_kernel::Engine>,
         table_path: &str,
-    ) -> DeltaResult<()> {
+    ) -> delta_kernel::Result<()> {
         let snapshot =
-            Snapshot::builder_for(try_parse_uri(table_path)?).build(kernel_engine.as_ref())?;
+            delta_kernel::snapshot::Snapshot::builder_for(delta_kernel::try_parse_uri(table_path)?)
+                .build(kernel_engine.as_ref())?;
         let scan = snapshot.scan_builder().build()?;
         let scan_meta: Vec<_> = scan
             .scan_metadata(kernel_engine.as_ref())?
@@ -4804,20 +4827,22 @@ mod tests {
     async fn setup_remove_files_test(
         store: &Arc<DynObjectStore>,
         table_url: &Url,
-    ) -> DeltaResult<(
-        Box<dyn EngineData>,
+    ) -> delta_kernel::Result<(
+        Box<dyn delta_kernel::EngineData>,
         Vec<bool>,
         Handle<ExclusiveUpdateTableTransaction>,
         Handle<SharedExternEngine>,
-        Arc<dyn Engine>,
+        Arc<dyn delta_kernel::Engine>,
         String,
     )> {
         let (table_path, engine) = create_table_with_one_file(store, table_url).await?;
         let table_path_str = table_path.as_str();
 
         let kernel_engine = unsafe { engine.as_ref() }.engine();
-        let snapshot =
-            Snapshot::builder_for(try_parse_uri(table_path_str)?).build(kernel_engine.as_ref())?;
+        let snapshot = delta_kernel::snapshot::Snapshot::builder_for(delta_kernel::try_parse_uri(
+            table_path_str,
+        )?)
+        .build(kernel_engine.as_ref())?;
 
         let scan = snapshot.scan_builder().build()?;
         let scan_meta_items: Vec<_> = scan
@@ -4842,8 +4867,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remove_files_with_null_sv_commits_and_removes_all() -> DeltaResult<()> {
-        let (store, _test_engine, table_url) = engine_store_setup("test_remove_files", None);
+    async fn test_remove_files_with_null_sv_commits_and_removes_all() -> delta_kernel::Result<()> {
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_remove_files", None);
         let (data, sv, txn, engine, kernel_engine, table_path) =
             setup_remove_files_test(&store, &table_url).await?;
         let data_handle: Handle<ExclusiveEngineData> = data.into();
@@ -4851,7 +4877,7 @@ mod tests {
         // Pass the original SV as u8 values
         let sv_u8: Vec<u8> = sv.iter().map(|&b| b as u8).collect();
         let sv_ptr = if sv_u8.is_empty() {
-            ptr::null()
+            std::ptr::null()
         } else {
             sv_u8.as_ptr()
         };
@@ -4883,7 +4909,7 @@ mod tests {
             Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
         )])
         .unwrap();
-        let data: Box<dyn EngineData> = Box::new(ArrowEngineData::from(batch));
+        let data: Box<dyn delta_kernel::EngineData> = Box::new(ArrowEngineData::from(batch));
 
         let filtered = FilteredEngineData::try_new(data, vec![]).unwrap();
         assert_eq!(filtered.selection_vector().len(), 0);
@@ -4892,7 +4918,7 @@ mod tests {
 
     /// End-to-end FFI round trip for connector-authored deletion vector updates.
     #[tokio::test]
-    async fn test_dv_update_round_trip_via_ffi() -> DeltaResult<()> {
+    async fn test_dv_update_round_trip_via_ffi() -> delta_kernel::Result<()> {
         use delta_kernel::actions::deletion_vector_writer::{
             KernelDeletionVector, StreamingDeletionVectorWriter,
         };
@@ -4907,8 +4933,9 @@ mod tests {
         // Build a DV-enabled table; create_table sets delta.enableDeletionVectors for the
         // writer feature.
         let schema = schema_ref! { nullable "id": INTEGER };
-        let (store, _test_engine, table_location) = engine_store_setup("test_dv_ffi", None);
-        let table_url = create_test_table(
+        let (store, _test_engine, table_location) =
+            test_utils::engine_store_setup("test_dv_ffi", None);
+        let table_url = test_utils::create_table(
             store.clone(),
             table_location.clone(),
             schema.clone(),
@@ -4940,15 +4967,17 @@ mod tests {
         // Add the file via a kernel transaction so the table has something to scan.
         // Build the kernel engine over the seeded store: `create_default_engine` resolves a fresh
         // store from the URL, which for `memory://` would not see this table.
-        let kernel_engine: Arc<dyn Engine> =
-            Arc::new(DefaultEngineBuilder::new(Arc::clone(&store)).build());
-        let snapshot = Snapshot::builder_for(table_url.clone()).build(kernel_engine.as_ref())?;
+        let kernel_engine: Arc<dyn delta_kernel::Engine> = Arc::new(
+            delta_kernel_default_engine::DefaultEngineBuilder::new(Arc::clone(&store)).build(),
+        );
+        let snapshot = delta_kernel::snapshot::Snapshot::builder_for(table_url.clone())
+            .build(kernel_engine.as_ref())?;
         let mut add_txn = snapshot
             .clone()
             .update_table(UpdateTableOperation::Write, "test-engine/1.0", true)
             .build(kernel_engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
         let add_files_schema = add_txn.add_files_schema();
-        let add_metadata = create_add_files_metadata(
+        let add_metadata = test_utils::create_add_files_metadata(
             add_files_schema,
             vec![(&data_file_path, parquet_len as i64, 1_000_000, Some(4))],
         )?;
@@ -5040,12 +5069,13 @@ mod tests {
         assert_eq!(committed_version, 2);
 
         // Verify: scan now returns 2 rows (10 and 40).
-        let snapshot = Snapshot::builder_for(table_url.clone()).build(kernel_engine.as_ref())?;
+        let snapshot = delta_kernel::snapshot::Snapshot::builder_for(table_url.clone())
+            .build(kernel_engine.as_ref())?;
         let scan_after = snapshot.scan_builder().build()?;
         let total: usize = scan_after
             .execute(kernel_engine.clone())?
             .map(|r| r.map(|data| data.len()))
-            .sum::<DeltaResult<_>>()?;
+            .sum::<delta_kernel::Result<_>>()?;
         assert_eq!(total, 2, "expected 2 surviving rows");
 
         unsafe {
@@ -5058,12 +5088,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remove_files_with_non_empty_sv_exercises_from_raw_parts() -> DeltaResult<()> {
+    async fn test_remove_files_with_non_empty_sv_exercises_from_raw_parts()
+    -> delta_kernel::Result<()> {
         // Exercises the from_raw_parts code path in the remove_files FFI wrapper by passing
         // a non-null selection vector pointer with non-zero length. The null-SV test always
         // passes a null pointer because scan_metadata for a single-file table returns an
         // empty selection vector.
-        let (store, _test_engine, table_url) = engine_store_setup("test_remove_files_sv", None);
+        let (store, _test_engine, table_url) =
+            test_utils::engine_store_setup("test_remove_files_sv", None);
         let (data, _sv, txn, engine, _kernel_engine, _table_path) =
             setup_remove_files_test(&store, &table_url).await?;
         let num_rows = data.len();
@@ -5095,7 +5127,6 @@ mod tests {
     /// is only obtainable after [`update_table_txn_ack_column_defaults`]. The column-default
     /// accessors themselves are tested in [`crate::column_default`].
     mod column_default_ack_gate {
-        use delta_kernel::try_parse_uri;
         use delta_kernel_ffi::column_default::{
             update_table_txn_ack_column_defaults, update_table_txn_visit_top_level_column_defaults,
         };
@@ -5121,7 +5152,7 @@ mod tests {
             Handle<SharedExternEngine>,
             Handle<ExclusiveUpdateTableTransaction>,
         ) {
-            let table_root = try_parse_uri(table_path).unwrap().to_string();
+            let table_root = delta_kernel::try_parse_uri(table_path).unwrap().to_string();
             let engine = get_default_engine(&table_root);
             let txn = ok_or_panic(unsafe {
                 build_update_table_txn(kernel_string_slice!(table_root), engine.shallow_copy())

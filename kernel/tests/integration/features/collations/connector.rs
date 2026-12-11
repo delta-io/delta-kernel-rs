@@ -8,7 +8,6 @@
 //! [collation RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/collated-string-type.md
 
 use std::cmp::Ordering;
-use std::error;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
@@ -275,7 +274,7 @@ async fn connector_uses_only_exact_operation_collation_stats(
     #[case] stats_id: Option<&'static str>,
     #[case] matching: bool,
     #[values(Operation::Equal, Operation::Greater)] operation: Operation,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = synthetic_fixture(stats_id, operation);
     let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
@@ -401,7 +400,7 @@ fn compound(and: bool) -> Filter {
 async fn conservative_predicates_prune_files_without_losing_original_matches(
     #[case] original: Filter,
     #[case] expected_candidates: usize,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
     let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
@@ -454,7 +453,7 @@ async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_los
     #[case] struct_stats: bool,
     #[case] stats_id: &'static str,
     #[values(StatsOptions::json_only(), StatsOptions::all_struct())] stats: StatsOptions,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: one-row files with bounds under `stats_id`, a file without collation bounds, and a
     // file whose collation bounds include a value that its binary bounds exclude.
     let (_temp, path, engine) = test_table_setup_mt()?;
@@ -503,7 +502,7 @@ async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_los
             .with_collation_stats(SYNTHETIC_ID, [column_name!("name")])
     };
     let candidate_rows =
-        |stats: StatsOptions, predicate: Predicate| -> Result<_, Box<dyn error::Error>> {
+        |stats: StatsOptions, predicate: Predicate| -> Result<_, Box<dyn std::error::Error>> {
             let scan = snapshot
                 .clone()
                 .scan_builder()
@@ -558,7 +557,7 @@ async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_los
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
     #[values("none", "name", "id")] mapping: &str,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     const LCASE: &str = "spark.UTF8_LCASE.75.1";
     // GIVEN: a table whose nested `name.first` records bounds under `LCASE`.
     let (_temp, path, engine) = test_table_setup_mt()?;
@@ -586,7 +585,7 @@ async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parallel_scan_metadata()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a V2 checkpoint with one sidecar per file, which parallel workers read.
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
@@ -620,7 +619,7 @@ async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parall
 /// These scans read no collation bounds, so the predicate has none to skip files with.
 #[tokio::test]
 async fn opaque_predicate_keeps_every_file_in_table_changes_and_incremental_scans()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
     let properties = [("delta.enableChangeDataFeed", "true")];

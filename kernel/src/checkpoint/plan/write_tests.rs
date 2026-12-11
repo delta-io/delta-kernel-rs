@@ -1,13 +1,8 @@
-use std::error;
 use std::sync::Arc;
 
-use ::test_utils::table_builder::{
-    FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder, partitioned_schema,
-};
-use ::test_utils::{add_commit, assert_result_error_with_message};
+use ::test_utils::table_builder::{FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder};
 use bytes::Bytes;
 use rstest::rstest;
-use serde_json::{Value, from_slice};
 use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
@@ -15,6 +10,7 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
+use crate::expressions::column_name;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
@@ -25,7 +21,7 @@ use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
 pub(super) fn checkpoint_table(
     state: &str,
     structured_stats: Option<bool>,
-) -> Result<(TestTable, SnapshotRef, SyncEngine), Box<dyn error::Error>> {
+) -> Result<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
     let empty = matches!(state, "empty" | "oversized_schema");
     let log_state = if empty {
         LogState::with_latest_version(0)
@@ -39,7 +35,7 @@ pub(super) fn checkpoint_table(
         .with_data(1, 1);
     let builder = if state == "oversized_schema" {
         let name = "x".repeat(CHECKPOINT_SCHEMA_THRESHOLD);
-        let schema = partitioned_schema();
+        let schema = ::test_utils::table_builder::partitioned_schema();
         let field = schema.field("part_long").unwrap().with_name(name.clone());
         builder
             .with_schema(schema.add([field])?.project(&["value", name.as_str()])?)
@@ -94,12 +90,12 @@ pub(super) fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes>
 async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     #[case] state: &str,
     #[values(None, Some(false), Some(true))] structured_stats: Option<bool>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a V1 table with default or explicit statistics settings and optional partitioning.
     let (table, mut snapshot, engine) = checkpoint_table(state, structured_stats)?;
     if state == "deletion_vector" {
         let action = super::tests::add("dv.parquet", Some(0));
-        add_commit(
+        ::test_utils::add_commit(
             table.table_root(),
             table.store().as_ref(),
             snapshot.version() + 1,
@@ -141,15 +137,13 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .schema;
     assert_eq!(
         disk_schema
-            .field_at(&crate::expressions::column_name!("add.stats_parsed"))
+            .field_at(&column_name!("add.stats_parsed"))
             .is_ok(),
         structured_stats.unwrap_or(false),
     );
     assert_eq!(
         disk_schema
-            .field_at(&crate::expressions::column_name!(
-                "add.partitionValues_parsed"
-            ))
+            .field_at(&column_name!("add.partitionValues_parsed"))
             .is_ok(),
         matches!(state, "partitioned" | "oversized_schema") && structured_stats.unwrap_or(false),
     );
@@ -182,10 +176,10 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     }
 
     let bytes = file_bytes(&engine, &hint_path)?;
-    let hint_json: Value = from_slice(&bytes)?;
+    let hint_json: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert!(!hint_json.as_object().unwrap().contains_key("checksum"));
     let oversized_schema = state == "oversized_schema" && structured_stats == Some(true);
-    let hint: LastCheckpointHint = from_slice(&bytes)?;
+    let hint: LastCheckpointHint = serde_json::from_slice(&bytes)?;
     assert_eq!(hint.version, snapshot.version());
     assert_eq!(hint.size, expected.len() as i64);
     assert_eq!(hint.num_of_add_files, Some(expected_adds as i64));
@@ -222,7 +216,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     ))));
     let no_executor = DelegatingEngine::new(counted.clone()).without_plan_executor();
     // WHEN: the snapshot knows its checkpoint, executor availability still takes precedence.
-    assert_result_error_with_message(
+    ::test_utils::assert_result_error_with_message(
         known_writer.write_declarative_checkpoint(&no_executor),
         "does not provide a PlanExecutor",
     );
@@ -276,7 +270,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
 #[case::with_checkpoint(true)]
 fn checkpoint_rejects_v2_output_without_io(
     #[case] checkpoint_exists: bool,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a V2 writer and the files stored before checkpointing.
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
@@ -300,19 +294,19 @@ fn checkpoint_rejects_v2_output_without_io(
     let no_io = Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::new())));
     let no_executor = DelegatingEngine::new(no_io.clone()).without_plan_executor();
     // WHEN: data planning rejects V2 without I/O.
-    assert_result_error_with_message(
+    ::test_utils::assert_result_error_with_message(
         writer.declarative_checkpoint_data_plan(&no_executor),
         "This plan requires a V1 checkpoint writer",
     );
     // WHEN: execution needs an executor before format validation.
-    assert_result_error_with_message(
+    ::test_utils::assert_result_error_with_message(
         writer.write_declarative_checkpoint(&no_executor),
         "does not provide a PlanExecutor",
     );
     // WHEN: an executor permits format validation without other handlers.
     let plan_only =
         DelegatingEngine::new(no_io).with_plan_executor(engine.require_plan_executor()?);
-    assert_result_error_with_message(
+    ::test_utils::assert_result_error_with_message(
         writer.write_declarative_checkpoint(&plan_only),
         "This plan requires a V1 checkpoint writer",
     );

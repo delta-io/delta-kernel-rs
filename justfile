@@ -8,7 +8,7 @@ test:
   
 # lint codebase
 lint:
-    cargo clippy --tests --features default-engine
+    cargo xtask lint
 
 # fix all fixable linitin errors
 fix:

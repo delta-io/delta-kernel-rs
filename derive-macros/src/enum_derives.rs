@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 use syn::ext::IdentExt;
-use syn::{Attribute, Data, DeriveInput, Error, Fields, LitStr, Type, parse2};
+use syn::{Attribute, Data, DeriveInput, Error, Fields, LitStr, Type};
 
 pub(super) struct Variant<'a> {
     ident: &'a Ident,
@@ -125,7 +125,7 @@ fn schema_name(ident: &Ident, attributes: &[Attribute]) -> Result<LitStr, Error>
             Error::new_spanned(attribute, "expected #[schema_rename = \"fieldName\"]")
         })?;
         let expr = &value.value;
-        let value = parse2::<LitStr>(quote! { #expr })
+        let value = syn::parse2::<LitStr>(quote! { #expr })
             .map_err(|_| Error::new_spanned(attribute, "schema name must be a string"))?;
         if value.value().is_empty() || name.replace(value).is_some() {
             return Err(Error::new_spanned(
@@ -150,7 +150,6 @@ fn schema_name(ident: &Ident, attributes: &[Attribute]) -> Result<LitStr, Error>
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use syn::parse_str;
 
     use super::*;
 
@@ -161,7 +160,7 @@ mod tests {
     #[case("#[schema_rename = 3] struct Row {}", None)]
     #[case(r#"#[schema_rename = "a"] #[schema_rename = "b"] struct Row {}"#, None)]
     fn enum_variant_name(#[case] input: &str, #[case] expected: Option<&str>) {
-        let input = parse_str::<DeriveInput>(input).unwrap();
+        let input = syn::parse_str::<DeriveInput>(input).unwrap();
         assert_eq!(
             schema_name(&input.ident, &input.attrs)
                 .ok()
@@ -193,7 +192,7 @@ mod tests {
     )]
     #[case::no_variants("enum Action {}", "struct-data enums require a variant")]
     fn invalid_enum_definitions_are_rejected(#[case] input: &str, #[case] expected: &str) {
-        let input = parse_str::<DeriveInput>(input).unwrap();
+        let input = syn::parse_str::<DeriveInput>(input).unwrap();
         assert_eq!(variants(&input).err().unwrap().to_string(), expected);
     }
 }

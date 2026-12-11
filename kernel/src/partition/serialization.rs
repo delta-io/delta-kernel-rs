@@ -12,8 +12,6 @@
 //!
 //! [`Scalar`]: crate::expressions::Scalar
 
-use std::str;
-
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::expressions::{
@@ -285,9 +283,11 @@ fn format_decimal(d: &DecimalData) -> String {
 /// Returns an error if the bytes are not valid UTF-8. For example, `[0x48, 0x49]`
 /// ("HI") succeeds, but `[0xDE, 0xAD]` fails because those bytes are not valid UTF-8.
 fn format_binary(bytes: &[u8]) -> KernelResult<String> {
-    str::from_utf8(bytes).map(|s| s.to_string()).map_err(|e| {
-        KernelError::generic(format!("binary partition value is not valid UTF-8: {e}"))
-    })
+    std::str::from_utf8(bytes)
+        .map(|s| s.to_string())
+        .map_err(|e| {
+            KernelError::generic(format!("binary partition value is not valid UTF-8: {e}"))
+        })
 }
 
 #[cfg(test)]

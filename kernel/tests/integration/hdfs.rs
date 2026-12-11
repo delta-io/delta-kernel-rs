@@ -8,14 +8,12 @@
 #![cfg(all(feature = "integration-test", not(target_os = "windows")))]
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
-use std::{error, fs};
 
 use delta_kernel::Snapshot;
 use hdfs_native::{Client, WriteOptions};
 use hdfs_native_object_store::minidfs::MiniDfs;
-use test_utils::create_default_engine;
-use url::Url;
 extern crate walkdir;
 use walkdir::WalkDir;
 
@@ -23,7 +21,7 @@ async fn write_local_path_to_hdfs(
     local_path: &Path,
     remote_path: &Path,
     client: &Client,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     for entry in WalkDir::new(local_path) {
         let entry = entry?;
         let path = entry.path();
@@ -53,7 +51,7 @@ async fn write_local_path_to_hdfs(
 
 #[tokio::test]
 #[ignore = "Skipping HDFS integration test"]
-async fn read_table_version_hdfs() -> Result<(), Box<dyn error::Error>> {
+async fn read_table_version_hdfs() -> Result<(), Box<dyn std::error::Error>> {
     let minidfs = MiniDfs::with_features(&HashSet::new());
     let hdfs_client = Client::default();
 
@@ -66,9 +64,9 @@ async fn read_table_version_hdfs() -> Result<(), Box<dyn error::Error>> {
     .await?;
 
     let url_str = format!("{}/my-delta-table", minidfs.url);
-    let url = Url::parse(&url_str).unwrap();
+    let url = url::Url::parse(&url_str).unwrap();
 
-    let engine = create_default_engine(&url)?;
+    let engine = test_utils::create_default_engine(&url)?;
 
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     assert_eq!(snapshot.version(), 1);

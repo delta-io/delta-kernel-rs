@@ -59,7 +59,6 @@ mod tests {
     use rstest::rstest;
     #[cfg(feature = "declarative-plans")]
     use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder};
-    use url::Url;
 
     use super::SelectedCheckpointType::{V1, V2};
     use super::*;
@@ -79,7 +78,7 @@ mod tests {
         "00000000000000000000.checkpoint.550e8400-e29b-41d4-a716-446655440000.parquet";
 
     fn path(filename: &str) -> ParsedLogPath {
-        let location = Url::parse("memory:///_delta_log/")
+        let location = url::Url::parse("memory:///_delta_log/")
             .unwrap()
             .join(filename)
             .unwrap();

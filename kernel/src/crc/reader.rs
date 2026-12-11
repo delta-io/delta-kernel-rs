@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tracing::{Span, instrument};
+use tracing::instrument;
 
 use super::Crc;
 use crate::metrics::events::CRC_READ_COMPLETED_SPAN;
@@ -43,7 +43,7 @@ pub(crate) fn try_read_crc_file(
     let data = storage
         .read_small_file((url, None))
         .inspect_err(record_storage_failure)?;
-    Span::current().record("bytes_read", data.len() as u64);
+    tracing::Span::current().record("bytes_read", data.len() as u64);
     Crc::try_from_json_bytes(&data, crc_path.version).inspect_err(|_| {
         record_failure_reason(if data.is_empty() {
             CrcReadFailureReason::Empty
@@ -78,7 +78,7 @@ fn record_storage_failure(error: &KernelError) {
 }
 
 fn record_failure_reason(reason: CrcReadFailureReason) {
-    Span::current().record("failure_reason", reason.as_ref());
+    tracing::Span::current().record("failure_reason", reason.as_ref());
 }
 
 #[cfg(test)]
@@ -87,7 +87,6 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::{fs, iter};
 
     use bytes::Bytes;
     use rstest::rstest;
@@ -106,9 +105,9 @@ mod tests {
         CapturingReporter, TestCancellationToken, install_thread_local_metrics_reporter,
     };
 
-    fn test_table_root(dir: &str) -> Url {
-        let path = fs::canonicalize(PathBuf::from(dir)).unwrap();
-        Url::from_directory_path(path).unwrap()
+    fn test_table_root(dir: &str) -> url::Url {
+        let path = std::fs::canonicalize(PathBuf::from(dir)).unwrap();
+        url::Url::from_directory_path(path).unwrap()
     }
 
     #[rstest::rstest]
@@ -390,8 +389,10 @@ mod tests {
     impl ReadBehavior {
         fn read_files(self) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
             match self {
-                ReadBehavior::Data(data) => Ok(Box::new(iter::once(Ok(Bytes::from_static(data))))),
-                ReadBehavior::EmptyIterator => Ok(Box::new(iter::empty())),
+                ReadBehavior::Data(data) => {
+                    Ok(Box::new(std::iter::once(Ok(Bytes::from_static(data)))))
+                }
+                ReadBehavior::EmptyIterator => Ok(Box::new(std::iter::empty())),
                 ReadBehavior::Error {
                     reason,
                     in_iterator,
@@ -411,7 +412,7 @@ mod tests {
                         error
                     };
                     if in_iterator {
-                        Ok(Box::new(iter::once(Err(error))))
+                        Ok(Box::new(std::iter::once(Err(error))))
                     } else {
                         Err(error)
                     }

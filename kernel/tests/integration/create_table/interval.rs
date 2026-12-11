@@ -6,7 +6,7 @@ use delta_kernel::expressions::column_name;
 use delta_kernel::schema::{DataType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use test_utils::{assert_result_error_with_message, test_table_setup};
+use test_utils::test_table_setup;
 
 #[rstest::rstest]
 fn test_create_table_rejects_interval_clustering(
@@ -37,7 +37,7 @@ fn test_create_table_rejects_interval_clustering(
             columns: vec![clustering_column],
         })
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
-    assert_result_error_with_message(result, "unsupported type");
+    test_utils::assert_result_error_with_message(result, "unsupported type");
     Ok(())
 }
 
@@ -45,7 +45,6 @@ mod supported {
     use delta_kernel::schema::SchemaRef;
     use delta_kernel::snapshot::Snapshot;
     use delta_kernel::table_features::ColumnMappingMode;
-    use delta_kernel::{Result, try_parse_uri};
     use rstest::rstest;
     use test_utils::cm_properties;
 
@@ -81,7 +80,7 @@ mod supported {
         )
             -> SchemaRef,
         #[values("none", "name", "id")] cm_mode: &str,
-    ) -> Result<()> {
+    ) -> delta_kernel::Result<()> {
         let (_temp_dir, table_path, engine) = test_table_setup()?;
         let schema = make_schema(interval);
 
@@ -90,7 +89,7 @@ mod supported {
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
             .commit(engine.as_ref())?;
 
-        let table_url = try_parse_uri(&table_path)?;
+        let table_url = delta_kernel::try_parse_uri(&table_path)?;
         let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
         let expected_cm_mode = match cm_mode {

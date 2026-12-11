@@ -82,9 +82,8 @@ impl JsonHandler for SyncJsonHandler {
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
-    use std::{fs, iter};
 
-    use serde_json::{Deserializer, Value, json};
+    use serde_json::json;
     use tempfile::TempDir;
     use url::Url;
 
@@ -106,10 +105,10 @@ mod tests {
     }
 
     // Helper function to read and parse JSON file
-    fn read_json_file(path: &Path) -> KernelResult<Vec<Value>> {
-        let file = fs::read_to_string(path)?;
-        let json: Vec<_> = Deserializer::from_str(&file)
-            .into_iter::<Value>()
+    fn read_json_file(path: &Path) -> KernelResult<Vec<serde_json::Value>> {
+        let file = std::fs::read_to_string(path)?;
+        let json: Vec<_> = serde_json::Deserializer::from_str(&file)
+            .into_iter::<serde_json::Value>()
             .flatten()
             .collect();
         Ok(json)
@@ -134,23 +133,25 @@ mod tests {
         // First write with no existing file
         let data = create_test_data(vec!["remi", "wilson"])?;
         let filtered_data = Ok(FilteredEngineData::with_all_rows_selected(data));
-        let result = handler.write_json_file(&url, Box::new(iter::once(filtered_data)), overwrite);
+        let result =
+            handler.write_json_file(&url, Box::new(std::iter::once(filtered_data)), overwrite);
 
         let written_size = result.unwrap();
         assert_eq!(written_size, 32);
-        assert_eq!(written_size, fs::metadata(&path).unwrap().len());
+        assert_eq!(written_size, std::fs::metadata(&path).unwrap().len());
         let json = read_json_file(&path)?;
         assert_eq!(json, vec![json!({"dog": "remi"}), json!({"dog": "wilson"})]);
 
         // Second write with existing file
         let data = create_test_data(vec!["seb", "tia"])?;
         let filtered_data = Ok(FilteredEngineData::with_all_rows_selected(data));
-        let result = handler.write_json_file(&url, Box::new(iter::once(filtered_data)), overwrite);
+        let result =
+            handler.write_json_file(&url, Box::new(std::iter::once(filtered_data)), overwrite);
 
         if overwrite {
             let written_size = result.unwrap();
             assert_eq!(written_size, 28);
-            assert_eq!(written_size, fs::metadata(&path).unwrap().len());
+            assert_eq!(written_size, std::fs::metadata(&path).unwrap().len());
             let json = read_json_file(&path)?;
             assert_eq!(json, vec![json!({"dog": "seb"}), json!({"dog": "tia"})]);
         } else {
@@ -169,11 +170,11 @@ mod tests {
         let url = Url::from_file_path(&path).unwrap();
 
         let written_size = handler
-            .write_json_file(&url, Box::new(iter::empty()), false)
+            .write_json_file(&url, Box::new(std::iter::empty()), false)
             .unwrap();
 
         assert_eq!(written_size, 0);
-        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
         Ok(())
     }
 

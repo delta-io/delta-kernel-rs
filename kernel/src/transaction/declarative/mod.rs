@@ -324,7 +324,6 @@ mod tests {
 
     use rstest::rstest;
     use serde_json::json;
-    use tempfile::tempdir;
 
     use super::*;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
@@ -467,7 +466,7 @@ mod tests {
         #[case] is_valid: bool,
     ) -> Result<()> {
         // GIVEN: A transaction and a candidate schema, with an existing ref for rejection cases.
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let snapshot = create_table(
             tempdir.path().to_string_lossy(),
@@ -620,7 +619,7 @@ mod tests {
         #[values(false, true)] append_only: bool,
         #[values(false, true)] data_change: bool,
     ) -> Result<()> {
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let txn = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
@@ -656,7 +655,7 @@ mod tests {
         #[case] columns: &[&str],
         #[values("none", "name")] column_mapping: &str,
     ) -> Result<()> {
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let layout = if columns.is_empty() {
             DataLayout::None
         } else {
@@ -708,7 +707,7 @@ mod tests {
     ) -> Result<()> {
         // GIVEN: a table partitioned by `part` and a staged add keyed by its logical or physical
         // partition column name.
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let mut txn = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG, nullable "part": STRING },
@@ -804,7 +803,7 @@ mod tests {
     #[test]
     fn successful_commits_return_maintenance_counts_without_a_snapshot() -> Result<()> {
         // GIVEN: A declarative create-table transaction with no staged data files.
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default();
         let txn = create_table(
@@ -871,7 +870,7 @@ mod tests {
     ) -> Result<()> {
         // GIVEN: A transaction with an unavailable input relation or unsupported commit-info
         // format.
-        let tempdir = tempdir().map_err(KernelError::from)?;
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default();
         let committer = FailingCommitter::terminal();

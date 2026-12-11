@@ -731,8 +731,6 @@ impl StateInfo {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashMap;
-    #[cfg(feature = "geo-type-in-dev")]
-    use std::iter;
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -1901,7 +1899,8 @@ pub(crate) mod tests {
                 ),
             ] {
                 for stat_name in [NULL_COUNT, MIN_VALUES, MAX_VALUES] {
-                    let path = ColumnName::new(iter::once(stat_name).chain(path.iter().copied()));
+                    let path =
+                        ColumnName::new(std::iter::once(stat_name).chain(path.iter().copied()));
                     let field = schema.field_at(&path).ok();
                     let present = included[index]
                         && (stat_name == NULL_COUNT || index == 0 || geometry_min_max);

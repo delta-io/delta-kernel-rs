@@ -752,8 +752,6 @@ mod tests {
     }
 
     mod macro_hygiene {
-        use std::vec;
-
         use crate::expressions::{Expression as KernelExpression, expr as kernel_expr, lit};
         use crate::{expressions, schema};
 
@@ -779,10 +777,10 @@ mod tests {
                     [
                         lit(7_i64),
                         KernelExpression::struct_with_nullability_from(
-                            vec::Vec::<KernelExpression>::new(),
+                            std::vec::Vec::<KernelExpression>::new(),
                             lit(false),
                         ),
-                        KernelExpression::struct_from(vec::Vec::<KernelExpression>::new()),
+                        KernelExpression::struct_from(std::vec::Vec::<KernelExpression>::new()),
                     ],
                     lit(true),
                 ),
@@ -794,14 +792,14 @@ mod tests {
             // Reference the aliases to avoid dead-code warnings.
             let _caller_types: (Vec, Expression, Predicate) = ((), (), ());
             assert_eq!(
-                crate::expressions::expr!(coalesce(lit(false), null(BOOLEAN))),
+                kernel_expr!(coalesce(lit(false), null(BOOLEAN))),
                 expressions::Expression::coalesce([
                     expressions::lit(false),
                     expressions::null_lit(schema::DataType::BOOLEAN),
                 ]),
             );
             assert_eq!(
-                crate::expressions::expr!(coalesce(path("a.b"), 0_i64) < 1_i64),
+                kernel_expr!(coalesce(path("a.b"), 0_i64) < 1_i64),
                 expressions::Expression::from_pred(
                     expressions::Expression::coalesce([
                         expressions::Expression::column(["a.b"]),

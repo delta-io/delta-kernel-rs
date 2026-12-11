@@ -2,9 +2,8 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::{Arc, LazyLock};
 
-use chrono::DateTime;
 use clap::{Parser, Subcommand};
-use common::{LocationArgs, ParseWithExamples, get_engine};
+use common::{LocationArgs, ParseWithExamples};
 use delta_kernel::actions::visitors::{
     AddVisitor, CdcVisitor, RemoveVisitor, SetTransactionVisitor, SidecarVisitor,
     visit_metadata_at, visit_protocol_at,
@@ -19,11 +18,9 @@ use delta_kernel::metrics::{LoggingMetricsReporter, WithMetricsReporterLayer};
 use delta_kernel::scan::ScanBuilder;
 use delta_kernel::scan::state::ScanFile;
 use delta_kernel::schema::{ColumnNamesAndTypes, DataType};
-use delta_kernel::{KernelError, KernelResult, Result, Snapshot, actions, try_parse_uri};
-use tracing::Level;
+use delta_kernel::{KernelError, KernelResult, Snapshot};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
-use tracing_subscriber::{EnvFilter, fmt, registry};
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -55,10 +52,13 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
-    registry()
-        .with(fmt::layer().with_span_events(fmt::format::FmtSpan::NONE))
-        .with_metrics_reporter_layer(Arc::new(LoggingMetricsReporter::new(Level::INFO)))
-        .with(EnvFilter::from_default_env())
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NONE),
+        )
+        .with_metrics_reporter_layer(Arc::new(LoggingMetricsReporter::new(tracing::Level::INFO)))
+        .with(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     match try_main() {
         Ok(()) => ExitCode::SUCCESS,
@@ -70,13 +70,13 @@ fn main() -> ExitCode {
 }
 
 enum Action {
-    Metadata(actions::Metadata),
-    Protocol(actions::Protocol),
-    Remove(actions::Remove),
-    Add(actions::Add),
-    SetTransaction(actions::SetTransaction),
-    Cdc(actions::Cdc),
-    Sidecar(actions::Sidecar),
+    Metadata(delta_kernel::actions::Metadata),
+    Protocol(delta_kernel::actions::Protocol),
+    Remove(delta_kernel::actions::Remove),
+    Add(delta_kernel::actions::Add),
+    SetTransaction(delta_kernel::actions::SetTransaction),
+    Cdc(delta_kernel::actions::Cdc),
+    Sidecar(delta_kernel::actions::Sidecar),
 }
 
 static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> =
@@ -174,7 +174,7 @@ fn print_scan_file(_: &mut (), file: ScanFile) {
     } else {
         "[unknown]".to_string()
     };
-    let mod_str = match DateTime::from_timestamp(file.modification_time / 1000, 0) {
+    let mod_str = match chrono::DateTime::from_timestamp(file.modification_time / 1000, 0) {
         Some(dt) => format!("{} ({})", dt, file.modification_time),
         None => format!("Invalid mod time: {}", file.modification_time),
     };
@@ -195,11 +195,11 @@ fn print_scan_file(_: &mut (), file: ScanFile) {
     );
 }
 
-fn try_main() -> Result<()> {
+fn try_main() -> delta_kernel::Result<()> {
     let cli = Cli::parse_with_examples(env!("CARGO_PKG_NAME"), "Inspect", "inspect", "<COMMAND>");
 
-    let url = try_parse_uri(&cli.location_args.path)?;
-    let engine = get_engine(&url, &cli.location_args)?;
+    let url = delta_kernel::try_parse_uri(&cli.location_args.path)?;
+    let engine = common::get_engine(&url, &cli.location_args)?;
     let snapshot = Snapshot::builder_for(url).build(&engine)?;
 
     match cli.command {

@@ -49,7 +49,7 @@ impl EngineDataArrowExt for Box<dyn EngineData> {
         Ok(self
             .into_any()
             .downcast::<ArrowEngineData>()
-            .map_err(|_| KernelError::EngineDataType("ArrowEngineData".to_string()))?
+            .map_err(|_| delta_kernel::KernelError::EngineDataType("ArrowEngineData".to_string()))?
             .into())
     }
 }
@@ -59,7 +59,7 @@ impl EngineDataArrowExt for KernelResult<Box<dyn EngineData>> {
         Ok(self?
             .into_any()
             .downcast::<ArrowEngineData>()
-            .map_err(|_| KernelError::EngineDataType("ArrowEngineData".to_string()))?
+            .map_err(|_| delta_kernel::KernelError::EngineDataType("ArrowEngineData".to_string()))?
             .into())
     }
 }
@@ -586,7 +586,7 @@ mod tests {
         LargeBinaryArray, LargeStringArray, ListArray, ListViewArray, MapArray, RecordBatch,
         RunArray, StringArray, StringViewArray, StructArray,
     };
-    use crate::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
@@ -597,7 +597,7 @@ mod tests {
     use crate::schema::{ArrayType, ColumnName, ColumnNamesAndTypes, DataType, schema, schema_ref};
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::{assert_result_error_with_message, string_array_to_engine_data};
-    use crate::{Engine as _, EngineData as _, KernelResult, engine_data};
+    use crate::{Engine as _, EngineData as _, KernelResult, arrow, engine_data};
 
     #[test]
     fn test_md_extract() -> KernelResult<()> {
@@ -1400,8 +1400,8 @@ mod tests {
             offsets.push(all_keys.len() as i32);
         }
 
-        let keys_array = Arc::new(StringArray::from(all_keys)) as Arc<dyn Array>;
-        let values_array = Arc::new(StringArray::from(all_values)) as Arc<dyn Array>;
+        let keys_array = Arc::new(StringArray::from(all_keys)) as Arc<dyn arrow::array::Array>;
+        let values_array = Arc::new(StringArray::from(all_values)) as Arc<dyn arrow::array::Array>;
 
         let entries_struct = StructArray::try_new(
             vec![
@@ -1553,14 +1553,14 @@ mod tests {
             Some("b"), // First element (2 entries)
             Some("c"), // Second element (1 entry, but element is null)
             Some("d"), // Third element (1 entry)
-        ])) as Arc<dyn Array>;
+        ])) as Arc<dyn arrow::array::Array>;
 
         let values_array = Arc::new(StringArray::from(vec![
             Some("1"),
             Some("2"), // First element values
             Some("3"), // Second element value (but element is null)
             Some("4"), // Third element value
-        ])) as Arc<dyn Array>;
+        ])) as Arc<dyn arrow::array::Array>;
 
         let entries_struct = StructArray::try_new(
             vec![
@@ -1577,7 +1577,7 @@ mod tests {
         let offsets_buffer = OffsetBuffer::new(vec![0i32, 2, 3, 4].into());
 
         // Create null buffer with second element (index 1) null
-        let null_buffer = Some(NullBuffer::from(vec![true, false, true]));
+        let null_buffer = Some(arrow::buffer::NullBuffer::from(vec![true, false, true]));
 
         let map_array = MapArray::try_new(
             Arc::new(ArrowField::new_struct(

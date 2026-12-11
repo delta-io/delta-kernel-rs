@@ -13,6 +13,3 @@ release = false
 
 [dependencies]
 delta_kernel = { path = "../../kernel" }
-
-[lints]
-workspace = true

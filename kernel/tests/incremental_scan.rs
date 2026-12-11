@@ -5,7 +5,6 @@
 //! compaction interactions, catalog-managed staged commits, and vacuum races.
 
 use std::collections::{HashMap, HashSet};
-use std::error;
 use std::num::NonZero;
 use std::sync::Arc;
 
@@ -14,7 +13,6 @@ use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
-use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::expressions::{Predicate as Pred, PredicateRef, Scalar, expr};
 use delta_kernel::incremental_scan::{
     IncrementalListing, IncrementalListingAgainstBase, IncrementalScanStream,
@@ -29,9 +27,8 @@ use delta_kernel::scan::state::ScanFile;
 use delta_kernel::schema::{StructType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{Engine, KernelError, Snapshot, SnapshotRef};
+use delta_kernel::{Engine, Snapshot, SnapshotRef};
 use rstest::rstest;
-use serde_json::Map;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::delta_kernel_default_engine::json::DefaultJsonHandler;
 use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
@@ -105,7 +102,7 @@ async fn within_range_cancellation(
     #[case] commits: Vec<Vec<TestAction>>,
     #[case] expected_live: usize,
     #[case] expected_removes: Vec<&'static str>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -144,7 +141,7 @@ async fn within_range_cancellation(
 // `IncrementalScanBuilder` must walk the snapshot's commit list -- not re-list storage --
 // or those commits are silently invisible and the diff is wrong.
 #[tokio::test]
-async fn picks_up_staged_commits_from_log_tail() -> Result<(), Box<dyn error::Error>> {
+async fn picks_up_staged_commits_from_log_tail() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -210,7 +207,7 @@ async fn picks_up_staged_commits_from_log_tail() -> Result<(), Box<dyn error::Er
 async fn commit_with_no_live_adds(
     #[case] v1_actions: Vec<TestAction>,
     #[case] expected_remove_paths: Vec<&'static str>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -247,7 +244,7 @@ async fn commit_with_no_live_adds(
 // processed, even when no commit produced a live Add. Polling past exhaustion stays
 // `None` and never panics.
 #[tokio::test]
-async fn next_returns_none_after_exhaustion() -> Result<(), Box<dyn error::Error>> {
+async fn next_returns_none_after_exhaustion() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -327,7 +324,7 @@ async fn same_path_across_commits_dedups_by_dv(
     #[case] v2_dv: (&'static str, &'static str, i32),
     #[case] expected_live: usize,
     #[case] expected_keys: Vec<(&'static str, &'static str)>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -368,7 +365,7 @@ async fn same_path_across_commits_dedups_by_dv(
 // key `(X, dv1)` -- distinct -- and stays live. The consumer sees one live Add
 // with the new DV and one Remove for the old (no-DV) version.
 #[tokio::test]
-async fn dv_update_remove_no_dv_add_with_dv() -> Result<(), Box<dyn error::Error>> {
+async fn dv_update_remove_no_dv_add_with_dv() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -411,8 +408,8 @@ async fn dv_update_remove_no_dv_add_with_dv() -> Result<(), Box<dyn error::Error
 // `FileNotFound` while reading the missing commit. Consumers fall back to a full scan
 // on any stream error.
 #[tokio::test]
-async fn missing_commit_file_surfaces_error_during_iteration() -> Result<(), Box<dyn error::Error>>
-{
+async fn missing_commit_file_surfaces_error_during_iteration()
+-> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -451,7 +448,7 @@ async fn missing_commit_file_surfaces_error_during_iteration() -> Result<(), Box
         Err(e) => e,
     };
     assert!(
-        matches!(err, KernelError::FileNotFound(_)),
+        matches!(err, delta_kernel::KernelError::FileNotFound(_)),
         "expected FileNotFound, got {err:?}"
     );
 
@@ -475,7 +472,9 @@ async fn missing_commit_file_surfaces_error_during_iteration() -> Result<(), Box
 #[case::base_above_target(2)]
 #[case::base_at_max(u64::MAX)]
 #[tokio::test]
-async fn rejects_invalid_base_version(#[case] bad_base: u64) -> Result<(), Box<dyn error::Error>> {
+async fn rejects_invalid_base_version(
+    #[case] bad_base: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -516,7 +515,7 @@ async fn rejects_invalid_base_version(#[case] bad_base: u64) -> Result<(), Box<d
 // only `ascending_commit_files`). The compaction is ignored. We assert the listing matches
 // what we'd get without the compaction file present at all.
 #[tokio::test]
-async fn compaction_file_in_range_is_ignored() -> Result<(), Box<dyn error::Error>> {
+async fn compaction_file_in_range_is_ignored() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -579,7 +578,7 @@ async fn compaction_file_in_range_is_ignored() -> Result<(), Box<dyn error::Erro
 // through the iterator first). Connectors that don't need per-batch streaming can drain
 // via `into_summary` and apply their own logic over the keys.
 #[tokio::test]
-async fn into_summary_returns_live_keys() -> Result<(), Box<dyn error::Error>> {
+async fn into_summary_returns_live_keys() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -634,7 +633,7 @@ async fn into_summary_returns_live_keys() -> Result<(), Box<dyn error::Error>> {
 // Removes do not produce an item, but they still update dedup state for older commits.
 #[tokio::test]
 async fn streaming_yields_batches_newest_first_skipping_cancelled_commits()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -687,7 +686,7 @@ async fn streaming_yields_batches_newest_first_skipping_cancelled_commits()
         .build(engine.as_ref())?
         .expect("expected Some(stream)");
 
-    let mut batches: Vec<FilteredEngineData> = Vec::new();
+    let mut batches: Vec<delta_kernel::engine_data::FilteredEngineData> = Vec::new();
     for item in stream.by_ref() {
         batches.push(item?);
     }
@@ -712,7 +711,7 @@ async fn streaming_yields_batches_newest_first_skipping_cancelled_commits()
 // non-trivial selection-vector path in `process_batch` (mixed booleans, not all-true
 // or all-false).
 #[tokio::test]
-async fn mixed_intra_batch_selection_vector() -> Result<(), Box<dyn error::Error>> {
+async fn mixed_intra_batch_selection_vector() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -818,7 +817,7 @@ fn custom_batch_size_engine(storage: Arc<InMemory>, batch_size: usize) -> Delega
 #[tokio::test]
 async fn single_commit_split_across_batches_dedups_correctly(
     #[case] batch_size: usize,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (storage, _, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -942,7 +941,7 @@ async fn classifies_metadata_only_re_adds(
     #[case] base_paths: Vec<&'static str>,
     #[case] expected_live: usize,
     #[case] expected_duplicates: Vec<&'static str>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -981,7 +980,7 @@ async fn classifies_metadata_only_re_adds(
 // pattern.
 #[tokio::test]
 async fn into_summary_after_manual_streaming_classifies_duplicates()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -1035,7 +1034,7 @@ async fn into_summary_after_manual_streaming_classifies_duplicates()
 // as the iterator variants. Asserts that for a fixed (range, base) pair both forms
 // agree on the classified output. Demonstrates HashMap-backed base via closure.
 #[tokio::test]
-async fn predicate_variants_match_iterator_variants() -> Result<(), Box<dyn error::Error>> {
+async fn predicate_variants_match_iterator_variants() -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::HashMap;
 
     let (storage, engine, table_url) = setup_test();
@@ -1100,7 +1099,7 @@ async fn predicate_variants_match_iterator_variants() -> Result<(), Box<dyn erro
 // Empty base: `duplicate_adds` is empty (nothing in the range overlaps the empty base),
 // but `removes` still surfaces every range remove. Exercises both against-base forms.
 #[tokio::test]
-async fn empty_base_keys_produces_no_duplicates() -> Result<(), Box<dyn error::Error>> {
+async fn empty_base_keys_produces_no_duplicates() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -1204,7 +1203,8 @@ enum Partitioning {
 
 async fn partitioned_snapshot(
     partitioning: Partitioning,
-) -> Result<(Arc<DefaultEngine<TokioBackgroundExecutor>>, SnapshotRef), Box<dyn error::Error>> {
+) -> Result<(Arc<DefaultEngine<TokioBackgroundExecutor>>, SnapshotRef), Box<dyn std::error::Error>>
+{
     let (storage, engine, table_url) = setup_test();
     let schema = schema_ref! {
         nullable "p_ts": TIMESTAMP,
@@ -1212,7 +1212,7 @@ async fn partitioned_snapshot(
         nullable "value": INTEGER,
     };
     let mut partition_columns = Vec::new();
-    let mut partition_values = Map::new();
+    let mut partition_values = serde_json::Map::new();
     if partitioning == Partitioning::Timestamp {
         partition_columns.push("p_ts");
         partition_values.insert(
@@ -1257,7 +1257,7 @@ async fn partitioned_snapshot(
 
 #[tokio::test]
 async fn incremental_scan_rejects_requested_parsed_partition_values()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (engine, target) = partitioned_snapshot(Partitioning::Timestamp).await?;
     let result = target
         .incremental_scan_builder(0 /* base_version */)
@@ -1274,7 +1274,7 @@ async fn incremental_scan_rejects_requested_parsed_partition_values()
 #[tokio::test]
 async fn incremental_scan_preserves_raw_partition_values_without_parsed_partition(
     #[values(None, Some("America/Los_Angeles"))] timezone: Option<&str>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (engine, target) = partitioned_snapshot(Partitioning::Timestamp).await?;
     let mut partition_values = PartitionValuesOptions::default();
     if let Some(timezone) = timezone {
@@ -1406,7 +1406,7 @@ async fn incremental_scan_partition_predicate_uses_timezone(
     #[case] predicate: Pred,
     #[case] timezone: Option<&str>,
     #[case] expected_file_num: usize,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (engine, target) = partitioned_snapshot(Partitioning::Timestamp).await?;
     let mut partition_values = PartitionValuesOptions::default();
     if let Some(timezone) = timezone {
@@ -1438,7 +1438,7 @@ async fn incremental_scan_partition_predicate_uses_timezone(
 async fn incremental_scan_reports_invalid_timezone_when_expression_used(
     #[case] partitioning: Partitioning,
     #[case] predicate: Pred,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (engine, target) = partitioned_snapshot(partitioning).await?;
     let stream = target
         .incremental_scan_builder(0 /* base_version */)
@@ -1471,7 +1471,7 @@ async fn incremental_scan_reports_invalid_timezone_when_expression_used(
 async fn incremental_scan_ignores_invalid_timezone_without_partition_predicate(
     #[case] partitioning: Partitioning,
     #[case] predicate: Option<Pred>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (engine, target) = partitioned_snapshot(partitioning).await?;
     let listing = target
         .incremental_scan_builder(0 /* base_version */)
@@ -1531,7 +1531,7 @@ async fn incremental_scan_ignores_invalid_timezone_without_partition_predicate(
 async fn incremental_scan_from_cached_snapshot_matches_full_scan_with_timezone(
     #[case] predicate: Pred,
     #[case] expected_paths: &[&str],
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // === Given a timestamp-partitioned table, a v1 base, and incremental changes in (v1, v3] ===
     let (storage, engine, table_url) = setup_test();
     let schema = schema_ref! {
@@ -1716,7 +1716,7 @@ fn add_with_dv_and_id_stats(
 async fn pushdown_keeps_only_matching_added_files(
     #[case] predicate: Option<PredicateRef>,
     #[case] expected_live: Vec<&str>,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -1759,7 +1759,7 @@ async fn pushdown_keeps_only_matching_added_files(
 // A file with no stats is always kept, even under a predicate whose range would exclude it if
 // stats were present. Conservative skipping never drops a stats-less file.
 #[tokio::test]
-async fn added_file_without_stats_is_always_kept() -> Result<(), Box<dyn error::Error>> {
+async fn added_file_without_stats_is_always_kept() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -1805,7 +1805,7 @@ async fn added_file_without_stats_is_always_kept() -> Result<(), Box<dyn error::
 // excludes must still appear in `removes` in full -- the consumer needs every removal to evict
 // stale cached entries.
 #[tokio::test]
-async fn removes_are_never_filtered_by_predicate() -> Result<(), Box<dyn error::Error>> {
+async fn removes_are_never_filtered_by_predicate() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -1869,7 +1869,7 @@ async fn removes_are_never_filtered_by_predicate() -> Result<(), Box<dyn error::
 async fn static_skip_all_and_tautology(
     #[case] predicate: Pred,
     #[case] expected_live: usize,
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -1914,8 +1914,8 @@ async fn static_skip_all_and_tautology(
 // intersection runs over the predicate-pruned live Adds, so a base key whose file the
 // predicate dropped is not reported as a duplicate.
 #[tokio::test]
-async fn against_base_classification_composes_with_predicate() -> Result<(), Box<dyn error::Error>>
-{
+async fn against_base_classification_composes_with_predicate()
+-> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -1965,8 +1965,8 @@ async fn against_base_classification_composes_with_predicate() -> Result<(), Box
 // metadata does not match the predicate, so a cold scan at the target would exclude it too --
 // net zero live Adds. Guards the "record seen regardless of the mask" invariant.
 #[tokio::test]
-async fn pruned_newest_add_suppresses_older_matching_duplicate() -> Result<(), Box<dyn error::Error>>
-{
+async fn pruned_newest_add_suppresses_older_matching_duplicate()
+-> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -2018,7 +2018,7 @@ async fn pruned_newest_add_suppresses_older_matching_duplicate() -> Result<(), B
 // A predicate referencing a column absent from the table schema fails at `build` (fail-fast),
 // not lazily mid-stream, matching the documented `# Errors` contract.
 #[tokio::test]
-async fn unknown_column_predicate_fails_at_build() -> Result<(), Box<dyn error::Error>> {
+async fn unknown_column_predicate_fails_at_build() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -2057,7 +2057,7 @@ async fn unknown_column_predicate_fails_at_build() -> Result<(), Box<dyn error::
 // parsed from the raw `add.partitionValues` map via `map_to_struct`, so `val = 'x'` drops the
 // file in partition `y`.
 #[tokio::test]
-async fn partition_column_predicate_prunes_added_files() -> Result<(), Box<dyn error::Error>> {
+async fn partition_column_predicate_prunes_added_files() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -2101,7 +2101,8 @@ async fn partition_column_predicate_prunes_added_files() -> Result<(), Box<dyn e
 // `add.stats`, the partition conjunct skips on `add.partitionValues`. Only the file satisfying
 // both survives; a file failing either is dropped.
 #[tokio::test]
-async fn mixed_data_and_partition_predicate_prunes_on_both() -> Result<(), Box<dyn error::Error>> {
+async fn mixed_data_and_partition_predicate_prunes_on_both()
+-> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -2151,7 +2152,8 @@ async fn mixed_data_and_partition_predicate_prunes_on_both() -> Result<(), Box<d
 // physical-name stats, so only the in-range file survives -- proving the physical-vs-logical
 // lowering on this path.
 #[tokio::test]
-async fn pushdown_resolves_column_mapping_physical_names() -> Result<(), Box<dyn error::Error>> {
+async fn pushdown_resolves_column_mapping_physical_names() -> Result<(), Box<dyn std::error::Error>>
+{
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -2195,7 +2197,7 @@ async fn pushdown_resolves_column_mapping_physical_names() -> Result<(), Box<dyn
 // its full `(path, dv_unique_id)`, not path alone. Two DV-bearing Adds with disjoint `id` ranges:
 // `id > 25` drops the out-of-range one and keeps the in-range one under its DV key.
 #[tokio::test]
-async fn pushdown_prunes_dv_bearing_adds_keyed_by_dv() -> Result<(), Box<dyn error::Error>> {
+async fn pushdown_prunes_dv_bearing_adds_keyed_by_dv() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -2238,7 +2240,7 @@ async fn pushdown_prunes_dv_bearing_adds_keyed_by_dv() -> Result<(), Box<dyn err
 // `PhysicalPredicate::None`, which folds to keep-all. Distinct from the tautology case (which
 // references `id` and keeps all via the filter), this exercises the `None -> KeepAll` arm.
 #[tokio::test]
-async fn column_free_predicate_keeps_all_added_files() -> Result<(), Box<dyn error::Error>> {
+async fn column_free_predicate_keeps_all_added_files() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test();
     let table_root = table_url.as_str();
 
@@ -2314,7 +2316,7 @@ fn full_scan_surviving_paths(
     engine: &dyn Engine,
     predicate: PredicateRef,
     partition_values_options: PartitionValuesOptions,
-) -> Result<HashSet<String>, Box<dyn error::Error>> {
+) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
     fn insert_path(paths: &mut HashSet<String>, scan_file: ScanFile) {
         paths.insert(scan_file.path);
     }
@@ -2336,7 +2338,7 @@ fn full_scan_surviving_paths(
 // prunes via `add.stats` JSON. Guards the stats-parsing divergence the two paths could exhibit.
 #[tokio::test(flavor = "multi_thread")]
 async fn predicate_pushdown_reconciled_with_base_matches_full_scan_across_checkpoint()
--> Result<(), Box<dyn error::Error>> {
+-> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path).map_err(|_| "invalid table path")?;
     let schema = id_schema();

@@ -3,7 +3,6 @@
 use std::io::{Cursor, Read};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::{fmt, iter, str};
 
 use bytes::Bytes;
 use crc::{CRC_32_ISO_HDLC, Crc};
@@ -12,8 +11,6 @@ use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData, internal_
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use url::Url;
-use uuid::Uuid;
-use z85::{decode, encode};
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::{resolve_table_relative, validate_table_relative};
@@ -73,8 +70,8 @@ impl FromStr for DeletionVectorStorageType {
     }
 }
 
-impl fmt::Display for DeletionVectorStorageType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for DeletionVectorStorageType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DeletionVectorStorageType::PersistedRelative => write!(f, "u"),
             DeletionVectorStorageType::Inline => write!(f, "i"),
@@ -106,7 +103,7 @@ pub struct DeletionVectorPath {
     /// The base URL path to the Delta table
     table_path: Url,
     /// Unique identifier for this deletion vector file
-    uuid: Uuid,
+    uuid: uuid::Uuid,
     /// Optional directory prefix within the table path where the DV file will be located,
     /// this is to allow for randomizing reads/writes to avoid object store throttling.
     prefix: String,
@@ -116,13 +113,13 @@ impl DeletionVectorPath {
     pub(crate) fn new(table_path: Url, prefix: String) -> Self {
         Self {
             table_path,
-            uuid: Uuid::new_v4(),
+            uuid: uuid::Uuid::new_v4(),
             prefix,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn new_with_uuid(table_path: Url, prefix: String, uuid: Uuid) -> Self {
+    pub(crate) fn new_with_uuid(table_path: Url, prefix: String, uuid: uuid::Uuid) -> Self {
         Self {
             table_path,
             uuid,
@@ -132,7 +129,7 @@ impl DeletionVectorPath {
 
     /// Helper method to construct the relative path to a deletion vector file
     /// from the prefix and UUID suffix.
-    fn relative_path(prefix: &str, uuid: &Uuid) -> String {
+    fn relative_path(prefix: &str, uuid: &uuid::Uuid) -> String {
         if !prefix.is_empty() {
             format!("{prefix}/deletion_vector_{uuid}.bin")
         } else {
@@ -150,7 +147,7 @@ impl DeletionVectorPath {
 
     /// Returns the compressed encoded path for use in descriptor (prefix + z85 encoded UUID).
     pub(crate) fn encoded_relative_path(&self) -> String {
-        format!("{}{}", self.prefix, encode(self.uuid.as_bytes()))
+        format!("{}{}", self.prefix, z85::encode(self.uuid.as_bytes()))
     }
 }
 
@@ -305,7 +302,7 @@ impl DeletionVectorDescriptor {
                     ))
                 );
                 let suffix = &bytes[bytes.len() - 20..];
-                decode(suffix).map_err(|_| {
+                z85::decode(suffix).map_err(|_| {
                     KernelError::deletion_vector(
                         "persisted-relative DV path must end with a z85-encoded UUID",
                     )
@@ -508,11 +505,11 @@ impl DeletionVectorDescriptor {
             ))
         );
         let prefix_len = bytes.len() - 20;
-        let decoded = decode(&bytes[prefix_len..])
+        let decoded = z85::decode(&bytes[prefix_len..])
             .map_err(|_| KernelError::deletion_vector("Failed to decode DV uuid"))?;
-        let uuid = Uuid::from_slice(&decoded)
+        let uuid = uuid::Uuid::from_slice(&decoded)
             .map_err(|err| KernelError::DeletionVector(err.to_string()))?;
-        let prefix = str::from_utf8(&bytes[..prefix_len])
+        let prefix = std::str::from_utf8(&bytes[..prefix_len])
             .map_err(|_| KernelError::deletion_vector("DV path prefix is not valid UTF-8"))?;
         Ok(DeletionVectorPath::relative_path(prefix, &uuid))
     }
@@ -551,7 +548,7 @@ impl DeletionVectorDescriptor {
     pub fn read(&self, storage: Arc<dyn StorageHandler>, parent: &Url) -> Result<RoaringTreemap> {
         match self.absolute_path(parent)? {
             None => {
-                let byte_slice = decode(&self.path_or_inline_dv)
+                let byte_slice = z85::decode(&self.path_or_inline_dv)
                     .map_err(|_| KernelError::deletion_vector("Failed to decode DV"))?;
                 require!(
                     byte_slice.len() >= INLINE_DELETION_VECTOR_MAGIC_SIZE,
@@ -821,7 +818,7 @@ pub fn split_vector(
     match vector {
         Some(vector) if split_index < vector.len() => Some(vector.split_off(split_index)),
         Some(vector) if let Some(extend) = extend => {
-            vector.extend(iter::repeat_n(extend, split_index - vector.len()));
+            vector.extend(std::iter::repeat_n(extend, split_index - vector.len()));
             None
         }
         _ => None,
@@ -863,13 +860,8 @@ fn normalized_absolute_marker_and_path(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::{error, fs};
 
-    use bincode::{deserialize, serialize};
     use roaring::RoaringTreemap;
-    use serde_json::{Value, from_str, to_string};
-    use tempfile::tempdir;
-    use uuid::Uuid;
 
     use super::{DeletionVectorDescriptor, *};
     use crate::engine::CancellableEngine;
@@ -928,7 +920,7 @@ mod tests {
             "sizeInBytes":0,
             "cardinality":0
         }"#;
-        let descriptor: DeletionVectorDescriptor = from_str(valid).unwrap();
+        let descriptor: DeletionVectorDescriptor = serde_json::from_str(valid).unwrap();
         assert_eq!(descriptor.storage_type, DeletionVectorStorageType::Inline);
 
         let invalid = r#"{
@@ -938,7 +930,7 @@ mod tests {
             "sizeInBytes":0,
             "cardinality":0
         }"#;
-        let error = from_str::<DeletionVectorDescriptor>(invalid).unwrap_err();
+        let error = serde_json::from_str::<DeletionVectorDescriptor>(invalid).unwrap_err();
         assert!(error.to_string().contains("must not carry an offset"));
     }
 
@@ -950,25 +942,31 @@ mod tests {
             (DeletionVectorStorageType::Inline, "\"i\""),
             (DeletionVectorStorageType::PersistedAbsolute, "\"p\""),
         ] {
-            assert_eq!(to_string(&variant).unwrap(), json);
+            assert_eq!(serde_json::to_string(&variant).unwrap(), json);
             assert_eq!(
-                from_str::<DeletionVectorStorageType>(json).unwrap(),
+                serde_json::from_str::<DeletionVectorStorageType>(json).unwrap(),
                 variant
             );
             // Keep the serde wire string in sync with Display/FromStr, which define the same
             // "u"/"i"/"p"/"r" strings in a second place.
-            assert_eq!(to_string(&variant).unwrap(), format!("\"{variant}\""));
+            assert_eq!(
+                serde_json::to_string(&variant).unwrap(),
+                format!("\"{variant}\"")
+            );
         }
 
         #[cfg(feature = "adaptive-metadata-in-dev")]
         {
             let variant = DeletionVectorStorageType::PersistedUnencodedRelative;
-            assert_eq!(to_string(&variant).unwrap(), "\"r\"");
+            assert_eq!(serde_json::to_string(&variant).unwrap(), "\"r\"");
             assert_eq!(
-                from_str::<DeletionVectorStorageType>("\"r\"").unwrap(),
+                serde_json::from_str::<DeletionVectorStorageType>("\"r\"").unwrap(),
                 variant
             );
-            assert_eq!(to_string(&variant).unwrap(), format!("\"{variant}\""));
+            assert_eq!(
+                serde_json::to_string(&variant).unwrap(),
+                format!("\"{variant}\"")
+            );
         }
     }
 
@@ -980,30 +978,34 @@ mod tests {
     #[case::inline(dv_inline())]
     fn descriptor_and_dv_info_serde_round_trips(#[case] descriptor: DeletionVectorDescriptor) {
         // JSON: storageType is a string; a present offset is a number, an absent one is null.
-        let json = to_string(&descriptor).unwrap();
-        let value: Value = from_str(&json).unwrap();
+        let json = serde_json::to_string(&descriptor).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(
             value["storageType"].is_string(),
             "storageType must serialize as a string: {json}"
         );
         match descriptor.offset {
             Some(offset) => assert_eq!(value["offset"].as_i64(), Some(i64::from(offset))),
-            None => assert_eq!(value.get("offset"), Some(&Value::Null), "{json}"),
+            None => assert_eq!(
+                value.get("offset"),
+                Some(&serde_json::Value::Null),
+                "{json}"
+            ),
         }
         assert_eq!(
-            from_str::<DeletionVectorDescriptor>(&json).unwrap(),
+            serde_json::from_str::<DeletionVectorDescriptor>(&json).unwrap(),
             descriptor
         );
 
         // bincode (positional) must round-trip the descriptor and the DvInfo wrapper.
-        let bytes = serialize(&descriptor).unwrap();
+        let bytes = bincode::serialize(&descriptor).unwrap();
         assert_eq!(
-            deserialize::<DeletionVectorDescriptor>(&bytes).unwrap(),
+            bincode::deserialize::<DeletionVectorDescriptor>(&bytes).unwrap(),
             descriptor
         );
         let dv_info = DvInfo::from(descriptor);
-        let bytes = serialize(&dv_info).unwrap();
-        assert_eq!(deserialize::<DvInfo>(&bytes).unwrap(), dv_info);
+        let bytes = bincode::serialize(&dv_info).unwrap();
+        assert_eq!(bincode::deserialize::<DvInfo>(&bytes).unwrap(), dv_info);
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -1017,11 +1019,11 @@ mod tests {
             2,
         )
         .unwrap();
-        let json = to_string(&descriptor).unwrap();
-        let value: Value = from_str(&json).unwrap();
+        let json = serde_json::to_string(&descriptor).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["storageType"].as_str(), Some("r"), "{json}");
         assert_eq!(
-            from_str::<DeletionVectorDescriptor>(&json).unwrap(),
+            serde_json::from_str::<DeletionVectorDescriptor>(&json).unwrap(),
             descriptor
         );
     }
@@ -1059,8 +1061,9 @@ mod tests {
             assert_eq!(expected, unencoded.absolute_path(&parent).unwrap().unwrap());
         }
 
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let parent = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let parent = url::Url::from_directory_path(path).unwrap();
         let dv_url = parent
             .join("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin")
             .unwrap();
@@ -1220,7 +1223,7 @@ mod tests {
         #[case] bytes: Vec<u8>,
         #[case] expected_error: &str,
     ) {
-        let encoded = encode(&bytes);
+        let encoded = z85::encode(&bytes);
         let inline = DeletionVectorDescriptor::try_new(
             DeletionVectorStorageType::Inline,
             encoded,
@@ -1259,7 +1262,7 @@ mod tests {
         // some trailing bytes (content not important for this test)
         bytes.extend_from_slice(&[1u8, 2, 3, 4]);
 
-        let encoded = encode(&bytes);
+        let encoded = z85::encode(&bytes);
 
         let inline = DeletionVectorDescriptor {
             storage_type: DeletionVectorStorageType::Inline,
@@ -1283,10 +1286,10 @@ mod tests {
         #[case] invalid_magic: bool,
     ) {
         // GIVEN: a DV with a wrong stored size and optionally invalid framing or bitmap magic.
-        let dir = tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let parent = Url::from_directory_path(dir.path()).unwrap();
         let descriptor = dv_example();
-        let mut bytes = fs::read(
+        let mut bytes = std::fs::read(
             "tests/data/table-with-dv-small/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"
         ).unwrap();
         bytes[1..5].copy_from_slice(&99_u32.to_be_bytes());
@@ -1297,7 +1300,7 @@ mod tests {
             bytes[5..9].fill(0);
         }
         let path = descriptor.absolute_path(&parent).unwrap().unwrap();
-        fs::write(path.to_file_path().unwrap(), bytes).unwrap();
+        std::fs::write(path.to_file_path().unwrap(), bytes).unwrap();
         let engine = SyncEngine::new();
         // WHEN: the descriptor reads the corrupted DV bytes.
         let error = descriptor
@@ -1316,7 +1319,7 @@ mod tests {
             assert_eq!(error.name(), "DELTA_DELETION_VECTOR_SIZE_MISMATCH");
             assert_eq!(error.sql_state(), Some("XXKDS"));
             assert!(error.parameters().is_empty());
-            let source = error::Error::source(&error)
+            let source = std::error::Error::source(&error)
                 .unwrap()
                 .downcast_ref::<KernelError>()
                 .unwrap();
@@ -1342,10 +1345,10 @@ mod tests {
         #[case] invalid_magic: bool,
     ) {
         // GIVEN: a DV with a bad checksum and optionally invalid framing or bitmap magic.
-        let dir = tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let parent = Url::from_directory_path(dir.path()).unwrap();
         let descriptor = dv_example();
-        let mut bytes = fs::read(
+        let mut bytes = std::fs::read(
             "tests/data/table-with-dv-small/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"
         ).unwrap();
         let crc_start = 5 + descriptor.size_in_bytes as usize;
@@ -1357,7 +1360,7 @@ mod tests {
             bytes[5..9].fill(0);
         }
         let path = descriptor.absolute_path(&parent).unwrap().unwrap();
-        fs::write(path.to_file_path().unwrap(), bytes).unwrap();
+        std::fs::write(path.to_file_path().unwrap(), bytes).unwrap();
         // WHEN: the descriptor reads the corrupted DV bytes.
         let error = descriptor
             .read(SyncEngine::new().storage_handler(), &parent)
@@ -1375,7 +1378,7 @@ mod tests {
             assert_eq!(error.name(), "DELTA_DELETION_VECTOR_CHECKSUM_MISMATCH");
             assert_eq!(error.sql_state(), Some("XXKDS"));
             assert!(error.parameters().is_empty());
-            let source = error::Error::source(&error)
+            let source = std::error::Error::source(&error)
                 .unwrap()
                 .downcast_ref::<KernelError>()
                 .unwrap();
@@ -1387,8 +1390,9 @@ mod tests {
 
     #[test]
     fn test_deletion_vector_read() {
-        let path = fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let parent = Url::from_directory_path(path).unwrap();
+        let path =
+            std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
+        let parent = url::Url::from_directory_path(path).unwrap();
         let sync_engine = SyncEngine::new();
         let storage = sync_engine.storage_handler();
 
@@ -1404,9 +1408,10 @@ mod tests {
     // `size_in_bytes` is the magic + bitmap size (Iceberg's 44-byte blob minus the 8-byte
     // length-prefix + CRC framing). `parent` is unused for an absolute-path descriptor.
     fn puffin_fixture_dv(offset: Option<i32>) -> (DeletionVectorDescriptor, Url) {
-        let path =
-            fs::canonicalize("./tests/data/deletion-vector-puffin/deletion-vector-61d16c75.puffin")
-                .unwrap();
+        let path = std::fs::canonicalize(
+            "./tests/data/deletion-vector-puffin/deletion-vector-61d16c75.puffin",
+        )
+        .unwrap();
         let parent = Url::from_directory_path(path.parent().unwrap()).unwrap();
         let dv = DeletionVectorDescriptor {
             storage_type: DeletionVectorStorageType::PersistedAbsolute,
@@ -1447,8 +1452,8 @@ mod tests {
     // rejected rather than read at an arbitrary offset.
     #[test]
     fn test_deletion_vector_read_rejects_unknown_framing() {
-        let dir = tempdir().unwrap();
-        fs::write(
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
             dir.path()
                 .join("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"),
             [0x02u8; 48],
@@ -1463,7 +1468,7 @@ mod tests {
 
     #[rstest::rstest]
     fn engine_deletion_vector_reads_inherit_cancellation(#[values(false, true)] cancelled: bool) {
-        let path = fs::canonicalize("tests/data/table-with-dv-small").unwrap();
+        let path = std::fs::canonicalize("tests/data/table-with-dv-small").unwrap();
         let parent = Url::from_directory_path(path).unwrap();
         let token = Arc::new(TestCancellationToken::default());
         if cancelled {
@@ -1501,10 +1506,10 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn unencoded_relative_read_resolves_encoded_characters() {
-        let table_dir = tempdir().unwrap();
+        let table_dir = tempfile::tempdir().unwrap();
         let raw_path = "data/dv a b.bin";
-        fs::create_dir(table_dir.path().join("data")).unwrap();
-        fs::copy(
+        std::fs::create_dir(table_dir.path().join("data")).unwrap();
+        std::fs::copy(
             "./tests/data/table-with-dv-small/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin",
             table_dir.path().join(raw_path),
         )
@@ -1889,7 +1894,7 @@ mod tests {
     fn test_deletion_vector_path_absolute_path_with_prefix() {
         let table_path = Url::parse("file:///tmp/test_table/").unwrap();
         let prefix = String::from("dv");
-        let known_uuid = Uuid::parse_str("abcdef01-2345-6789-abcd-ef0123456789").unwrap();
+        let known_uuid = uuid::Uuid::parse_str("abcdef01-2345-6789-abcd-ef0123456789").unwrap();
 
         let dv_path = DeletionVectorPath::new_with_uuid(table_path.clone(), prefix, known_uuid);
         let abs_path = dv_path.absolute_path().unwrap();
@@ -1905,7 +1910,7 @@ mod tests {
         // Test with a known UUID to verify exact path construction
         let table_path = Url::parse("file:///tmp/test_table/").unwrap();
         let prefix = String::from("dv");
-        let known_uuid = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let known_uuid = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
 
         let dv_path = DeletionVectorPath::new_with_uuid(table_path, prefix, known_uuid);
         let abs_path = dv_path.absolute_path().unwrap();
@@ -1926,7 +1931,7 @@ mod tests {
         // Test with a known UUID and empty prefix
         let table_path = Url::parse("file:///tmp/test_table/").unwrap();
         let prefix = String::from("");
-        let known_uuid = Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let known_uuid = uuid::Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap();
 
         let dv_path = DeletionVectorPath::new_with_uuid(table_path, prefix, known_uuid);
         let abs_path = dv_path.absolute_path().unwrap();

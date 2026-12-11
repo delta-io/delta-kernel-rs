@@ -342,9 +342,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use bytes::Bytes;
     use rstest::rstest;
-    use serde_json::Map;
 
     use super::*;
     use crate::KernelResult;
@@ -381,7 +379,7 @@ mod tests {
         if nested_ids.is_empty() {
             return field;
         }
-        let nested_ids: Map<_, _> = nested_ids
+        let nested_ids: serde_json::Map<_, _> = nested_ids
             .iter()
             .map(|(path, id)| (path.to_string(), (*id).into()))
             .collect();
@@ -491,7 +489,7 @@ mod tests {
         #[case] first_sub_field_id: Option<i32>,
     ) {
         let buffer = write(&physical_schema).unwrap();
-        let reader = SerializedFileReader::new(Bytes::from(buffer)).unwrap();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(buffer)).unwrap();
         let root = reader
             .metadata()
             .file_metadata()
@@ -546,7 +544,7 @@ mod tests {
         let field = ArrowField::new("f", ArrowDataType::Struct(stale.into()), true);
         let buffer = write_arrow(ArrowSchema::new(vec![field]), &physical_schema).unwrap();
 
-        let reader = SerializedFileReader::new(Bytes::from(buffer)).unwrap();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(buffer)).unwrap();
         let root = reader
             .metadata()
             .file_metadata()
@@ -572,7 +570,7 @@ mod tests {
             file_field("f", Some(10)),
         ]);
         let buffer = write_arrow((&reordered).try_into_arrow().unwrap(), &physical_schema).unwrap();
-        let reader = SerializedFileReader::new(Bytes::from(buffer)).unwrap();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(buffer)).unwrap();
         let root = reader
             .metadata()
             .file_metadata()
@@ -655,7 +653,7 @@ mod tests {
             &[],
         )]);
         let buffer = write(&schema).unwrap();
-        let reader = SerializedFileReader::new(Bytes::from(buffer)).unwrap();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(buffer)).unwrap();
         let root = reader
             .metadata()
             .file_metadata()
