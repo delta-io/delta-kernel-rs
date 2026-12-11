@@ -1,5 +1,6 @@
 //! Builder for creating [`Snapshot`] instances.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
@@ -50,6 +51,7 @@ pub struct SnapshotBuilder<Mode = FromTableRoot> {
     max_catalog_version: Option<Version>,
     incremental_replay: IncrementalReplay,
     checkpoint_handling: CheckpointHandling,
+    checkpoint_search_batch_size: NonZeroU64,
     snapshot_hint: Option<Box<SnapshotHint>>,
     /// Kernel-minted id correlating this build's metric events with its child events.
     operation_id: MetricId,
@@ -77,6 +79,10 @@ impl<Mode> std::fmt::Debug for SnapshotBuilder<Mode> {
             .field("max_catalog_version", &self.max_catalog_version)
             .field("incremental_replay", &self.incremental_replay)
             .field("checkpoint_handling", &self.checkpoint_handling)
+            .field(
+                "checkpoint_search_batch_size",
+                &self.checkpoint_search_batch_size,
+            )
             .field("snapshot_hint", &self.snapshot_hint)
             .field("operation_id", &self.operation_id)
             .field("correlation_id", &self.correlation_id)
@@ -147,12 +153,37 @@ impl SnapshotBuilder<FromTableRoot> {
             max_catalog_version: None,
             incremental_replay: IncrementalReplay::default(),
             checkpoint_handling: CheckpointHandling::Adopt,
+            checkpoint_search_batch_size: DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
             snapshot_hint: None,
             operation_id: MetricId::new(),
             correlation_id: None,
             cancellation_token: None,
             mode: PhantomType::default(),
         }
+    }
+
+    /// Sets the number of versions listed per window when searching backward for a checkpoint.
+    ///
+    /// Kernel searches backward in two cases: a target version is set, through
+    /// [`at_version`](Self::at_version) or
+    /// [`with_max_catalog_version`](Self::with_max_catalog_version), and the `_last_checkpoint`
+    /// hint is missing or newer than that target; or the checkpoint the hint names is missing,
+    /// in which case the search starts below the hinted version. Each window lists every log file
+    /// in its version range; if it holds no complete checkpoint, the search continues with the
+    /// preceding window until it reaches version 0 or a gap the log tail cannot fill. When the log
+    /// has every commit after the newest complete checkpoint at or below the target (or from
+    /// version 0 if there is none), the window size changes only how many files and listings the
+    /// search needs, never which checkpoint is selected. When some of those commits are missing,
+    /// the window size can change which error the build returns, and on tables with adaptive
+    /// metadata whether the build succeeds.
+    ///
+    /// A smaller window lists fewer files on tables that checkpoint frequently, especially with
+    /// multi-part checkpoints. A larger window needs fewer listings on tables that checkpoint
+    /// rarely. The default is 1000 versions. Has no effect on builds with a snapshot hint,
+    /// which do not list the log.
+    pub fn with_checkpoint_search_batch_size(mut self, batch_size: NonZeroU64) -> Self {
+        self.checkpoint_search_batch_size = batch_size;
+        self
     }
 
     /// Supply complete snapshot state that Kernel can validate and construct without engine I/O.
@@ -193,6 +224,7 @@ impl SnapshotBuilder<FromSnapshot> {
             max_catalog_version: None,
             incremental_replay: IncrementalReplay::default(),
             checkpoint_handling: CheckpointHandling::Adopt,
+            checkpoint_search_batch_size: DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
             snapshot_hint: None,
             operation_id: MetricId::new(),
             correlation_id: None,
@@ -392,6 +424,7 @@ impl<Mode> SnapshotBuilder<Mode> {
             max_catalog_version,
             incremental_replay,
             checkpoint_handling,
+            checkpoint_search_batch_size,
             snapshot_hint,
             operation_id,
             correlation_id,
@@ -455,7 +488,7 @@ impl<Mode> SnapshotBuilder<Mode> {
                         .map_err(KernelError::from)?,
                     log_tail,
                     effective_version,
-                    DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+                    checkpoint_search_batch_size,
                     metric_context.clone(),
                 )
                 .map_err(|error| {
