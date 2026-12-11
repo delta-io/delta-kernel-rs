@@ -388,11 +388,12 @@ impl StatsOptions {
     /// Kernel's own predicates compare strings by their UTF-8 bytes and never use these bounds.
     /// A connector skips files with them:
     ///
-    /// - From scan metadata. A scan that returns struct stats without JSON stats, such as
+    /// - From scan metadata. A scan that requests struct stats without JSON stats, such as
     ///   [`Self::all_struct`], also returns the bounds, in `stats_parsed` at
     ///   `statsWithCollation.<collation>.{minValues,maxValues}.<column>`. `<collation>` is a single
     ///   field, and `<column>` is the column's physical name. [`ScanBuilder::stats_output_schemas`]
-    ///   includes them. A scan that also returns JSON stats returns the bounds only there.
+    ///   includes them. A scan that also requests JSON stats, such as [`Self::all`], returns the
+    ///   bounds only there.
     /// - Through an opaque predicate. In a scan with a predicate, an [`OpaquePredicateOp`] reaches
     ///   the bounds in its `as_data_skipping_predicate`, through `get_min_stat_with_collation` and
     ///   `get_max_stat_with_collation` of the [`DataSkippingPredicateEvaluator`]. Declarative

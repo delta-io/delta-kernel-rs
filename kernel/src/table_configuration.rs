@@ -293,44 +293,6 @@ fn build_stats_schema_for_columns(
     Ok(strip_metadata(schema))
 }
 
-/// Builds the `statsWithCollation` field holding the min/max bounds of `collation_stats`, whose
-/// columns are named as in `data_schema`. Returns `None` if no requested column records bounds.
-fn collation_stats_field(
-    data_schema: &StructType,
-    collation_stats: &BTreeMap<String, Vec<ColumnName>>,
-) -> KernelResult<Option<StructField>> {
-    let mut collations = Vec::new();
-    for (collation, columns) in collation_stats {
-        let columns: Vec<_> = columns
-            .iter()
-            .filter(|column| {
-                data_schema
-                    .field_at(column)
-                    .is_ok_and(|field| field.data_type() == &DataType::STRING)
-            })
-            .cloned()
-            .collect();
-        let bounds = build_stats_schema_for_columns(
-            data_schema,
-            &columns,
-            false,
-            #[cfg(feature = "geo-type-in-dev")]
-            false,
-        )?;
-        // Some STRING columns, such as a file checksum, record no bounds.
-        let (Some(min), Some(max)) = (bounds.field(MIN_VALUES), bounds.field(MAX_VALUES)) else {
-            continue;
-        };
-        let min_max = StructType::try_new([min.clone(), max.clone()])?;
-        collations.push(StructField::nullable(collation, min_max));
-    }
-    if collations.is_empty() {
-        return Ok(None);
-    }
-    let collations = StructType::try_new(collations)?;
-    Ok(Some(StructField::nullable(COLLATION_STATS, collations)))
-}
-
 fn validate_partition_columns(metadata: &Metadata, logical_schema: &StructType) -> Result<()> {
     let mut seen = HashSet::new();
     for col in metadata.partition_columns() {
@@ -723,7 +685,7 @@ impl TableConfiguration {
             &self.logical_schema_without_partition_columns(),
             collation_stats,
         )?;
-        // The stats read schema reports the columns that cannot be resolved.
+        // Scan construction warns about the columns that cannot be resolved.
         let physical_field = collation_stats_field(
             &self.physical_data_schema_without_partition_columns(),
             &self.physical_collation_stats(collation_stats, false),
@@ -1568,6 +1530,44 @@ impl TableConfiguration {
 struct FilteredDataSchemas {
     logical: SchemaRef,
     physical: SchemaRef,
+}
+
+/// Builds the `statsWithCollation` field holding the min/max bounds of `collation_stats`, whose
+/// columns are named as in `data_schema`. Returns `None` if no requested column records bounds.
+fn collation_stats_field(
+    data_schema: &StructType,
+    collation_stats: &BTreeMap<String, Vec<ColumnName>>,
+) -> KernelResult<Option<StructField>> {
+    let mut collations = Vec::new();
+    for (collation, columns) in collation_stats {
+        let columns: Vec<_> = columns
+            .iter()
+            .filter(|column| {
+                data_schema
+                    .field_at(column)
+                    .is_ok_and(|field| field.data_type() == &DataType::STRING)
+            })
+            .cloned()
+            .collect();
+        let bounds = build_stats_schema_for_columns(
+            data_schema,
+            &columns,
+            false,
+            #[cfg(feature = "geo-type-in-dev")]
+            false,
+        )?;
+        // Some STRING columns, such as a file checksum, record no bounds.
+        let (Some(min), Some(max)) = (bounds.field(MIN_VALUES), bounds.field(MAX_VALUES)) else {
+            continue;
+        };
+        let min_max = StructType::try_new([min.clone(), max.clone()])?;
+        collations.push(StructField::nullable(collation, min_max));
+    }
+    if collations.is_empty() {
+        return Ok(None);
+    }
+    let collations = StructType::try_new(collations)?;
+    Ok(Some(StructField::nullable(COLLATION_STATS, collations)))
 }
 
 #[cfg(test)]

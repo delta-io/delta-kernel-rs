@@ -219,7 +219,7 @@ back to `get_min_stat` or `get_max_stat`, whose bounds follow UTF-8 byte order. 
 records no bounds under that identifier reads them as NULL, so your predicate must evaluate to
 NULL for a NULL bound. Otherwise Kernel skips that file.
 
-When the scan returns structured statistics without JSON statistics, a `with_collation_stats`
+When you request structured statistics without JSON statistics, a `with_collation_stats`
 request also returns the bounds, with or without a predicate. Each file's `stats_parsed` then
 holds them at `statsWithCollation.<identifier>.minValues` and `maxValues`, which lets you skip
 files yourself from scan metadata:

@@ -256,7 +256,7 @@ fn build_data_skipping_schemas(
     // separately requested some other set of columns. Union predicate refs into the stats schema
     // so it serves both. Unresolvable refs (e.g. a predicate typo) are dropped here.
     let predicate_refs_physical =
-        resolve_physical_columns(table_configuration, predicate_column_names_logical);
+        table_configuration.resolve_physical_columns(predicate_column_names_logical, true);
 
     // A stats schema with only `numRecords` and `tightBounds` (the bookkeeping fields the stats
     // schema builder always emits) has nothing to prune by. Return `None` in that case so the
@@ -307,22 +307,6 @@ fn build_data_skipping_schemas(
         (_, _) => None,
     };
     Ok((stats_schema, predicate_partition_schema))
-}
-
-/// Resolves logical column names best-effort, warning and omitting names that cannot be resolved.
-fn resolve_physical_columns(
-    table_configuration: &TableConfiguration,
-    logical: &[ColumnName],
-) -> Vec<ColumnName> {
-    table_configuration.resolve_physical_columns(logical, true)
-}
-
-fn resolve_physical_columns_without_warnings(
-    table_configuration: &TableConfiguration,
-    logical: &[ColumnName],
-) -> Vec<ColumnName> {
-    // The output-schema resolver reports unresolved extra-indexed columns once.
-    table_configuration.resolve_physical_columns(logical, false)
 }
 
 /// Resolves every logical column name to its physical name.
@@ -535,7 +519,8 @@ impl StateInfo {
         // `Columns` is strict; `AllIndexed` treats extra-indexed names as best-effort hints.
         let requested_physical_stats_columns: Vec<ColumnName> = match &stats.struct_stats {
             StructStats::AllIndexed { extra_indexed } => {
-                resolve_physical_columns_without_warnings(table_configuration, extra_indexed)
+                // The output-schema resolver reports unresolved extra-indexed columns once.
+                table_configuration.resolve_physical_columns(extra_indexed, false)
             }
             StructStats::Columns { requested } => {
                 resolve_physical_columns_strict(table_configuration, requested)?

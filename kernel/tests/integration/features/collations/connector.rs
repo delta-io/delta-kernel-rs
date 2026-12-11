@@ -744,7 +744,6 @@ async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
     Ok(())
 }
 
-/// A scan that returns JSON stats returns the bounds there, so its struct stats hold none.
 #[rstest]
 #[case::commits(None, SYNTHETIC_ID)]
 #[case::checkpoint(Some(CheckpointSpec::V1), SYNTHETIC_ID)]
