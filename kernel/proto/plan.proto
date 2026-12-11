@@ -109,6 +109,22 @@ message WriteParquetNode {
   optional ParquetDataPageFormat data_page_format = 8;
 }
 
+message WriteParquetFilesNode {
+  // Schema of every input column, including file metadata.
+  delta.kernel.schema.StructType write_schema = 1;
+  string base_url = 2;
+  reserved 3;
+  reserved "file_name_template";
+  // Whether globally empty input produces one zero-row file and descriptor. Defaults to false.
+  // Applies across all inputs and execution partitions, including absent inputs.
+  bool emit_empty_file = 4;
+  // Same physical option semantics as WriteParquetNode.
+  optional ParquetCompressionCodec compression_codec = 5;
+  optional ParquetDataPageFormat data_page_format = 6;
+  // Required naming strategy for emitted files.
+  FileNamer file_namer = 7;
+}
+
 enum ParquetCompressionCodec {
   PARQUET_COMPRESSION_CODEC_UNSPECIFIED = 0;
   PARQUET_COMPRESSION_CODEC_UNCOMPRESSED = 1;
@@ -269,6 +285,7 @@ message Operator {
     // Sinks (write nodes)
     WriteJsonNode write_json = 11;
     WriteParquetNode write_parquet = 13;
+    WriteParquetFilesNode write_parquet_files = 15;
   }
 }
 
