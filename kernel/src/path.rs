@@ -6,7 +6,8 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use delta_kernel_derive::internal_api;
-use url::Url;
+use percent_encoding::percent_decode_str;
+use url::{Position, Url};
 use uuid::Uuid;
 
 use crate::actions::visitors::InCommitTimestampVisitor;
@@ -580,6 +581,46 @@ impl LogRoot {
         &self.log_root
     }
 
+    /// Validates that a published or staged commit path belongs to this table and version.
+    pub(crate) fn validate_commit_path(
+        &self,
+        commit_path: &ParsedLogPath,
+        version: Version,
+    ) -> KernelResult<()> {
+        let expected_commit_path: ParsedLogPath = crate::LogPath::from_commit_filename(
+            self.table_root.clone(),
+            version,
+            &commit_path.filename,
+            commit_path.location.last_modified,
+            commit_path.location.size,
+        )?
+        .into();
+        let location = &commit_path.location.location;
+        let expected_location = &expected_commit_path.location.location;
+        // Engines decode table directories once; log directories and filenames stay exact.
+        let same_path = location
+            .path()
+            .rsplit_once("/_delta_log/")
+            .zip(expected_location.path().rsplit_once("/_delta_log/"))
+            .is_some_and(
+                |((table_directory, commit_file), (expected_directory, expected_file))| {
+                    commit_file == expected_file
+                        && percent_decode_str(table_directory)
+                            .eq(percent_decode_str(expected_directory))
+                },
+            );
+        require!(
+            location[..Position::BeforePath] == expected_location[..Position::BeforePath]
+                && location.query() == expected_location.query()
+                && location.fragment() == expected_location.fragment()
+                && same_path,
+            KernelError::invalid_log_path(format!(
+                "Commit path {location} does not match expected location {expected_location}"
+            ))
+        );
+        Ok(())
+    }
+
     /// Create a new commit path (absolute path) for the given version.
     pub(crate) fn new_commit_path(&self, version: Version) -> KernelResult<ParsedLogPath<Url>> {
         let filename = published_commit_file_name(version);
@@ -696,6 +737,44 @@ pub(crate) mod tests {
         let url = url::Url::from_directory_path(path).unwrap();
         assert!(url.path().ends_with('/'));
         url
+    }
+
+    #[rstest::rstest]
+    #[case::canonical("s3://bucket/table/", "s3://bucket/table/", true)]
+    #[case::encoded_table_root("s3://bucket/t%61ble/", "s3://bucket/table/", true)]
+    #[case::encoded_commit_root("s3://bucket/table/", "s3://bucket/t%61ble/", true)]
+    #[case::encoded_separator("s3://bucket/table%2Fchild/", "s3://bucket/table/child/", true)]
+    #[case::literal_percent("s3://bucket/t%2561ble/", "s3://bucket/t%2561ble/", true)]
+    #[case::decode_once("s3://bucket/t%2561ble/", "s3://bucket/t%61ble/", false)]
+    #[case::different_bucket("s3://bucket/table/", "s3://other/table/", false)]
+    #[case::different_scheme("s3://bucket/table/", "memory://bucket/table/", false)]
+    #[case::different_table("s3://bucket/table/", "s3://bucket/table-other/", false)]
+    fn validates_commit_table_membership(
+        #[case] table_root: &str,
+        #[case] commit_root: &str,
+        #[case] valid: bool,
+        #[values(false, true)] staged: bool,
+    ) {
+        // GIVEN: table-root and commit-root spellings and a published or staged commit.
+        let log_root = LogRoot::new(Url::parse(table_root).unwrap()).unwrap();
+        let filename = if staged {
+            "00000000000000000001.00000000-0000-4000-8000-000000000001.json"
+        } else {
+            "00000000000000000001.json"
+        };
+        let commit_path = crate::LogPath::from_commit_filename(
+            Url::parse(commit_root).unwrap(),
+            1,
+            filename,
+            0,
+            1,
+        )
+        .unwrap()
+        .into();
+        // WHEN: membership is validated.
+        let result = log_root.validate_commit_path(&commit_path, 1);
+        // THEN: membership requires equal table directories after one decode and an exact filename.
+        assert_eq!(result.is_ok(), valid);
     }
 
     #[rstest::rstest]

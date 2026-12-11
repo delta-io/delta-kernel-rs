@@ -20,7 +20,7 @@ use crate::engine::arrow_data::ArrowEngineData;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::arrow_data::EngineDataArrowExt;
 #[cfg(feature = "declarative-plans")]
-use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
+use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::engine_data::FilteredEngineData;
 use crate::object_store::DynObjectStore;
 #[cfg(feature = "declarative-plans")]
@@ -161,10 +161,10 @@ impl TransactionTestHelper for Imperative {
 
 #[cfg(feature = "declarative-plans")]
 impl TransactionTestHelper for Declarative {
-    type State = ScopedSyncPlanExecutor;
+    type State = SyncPlanExecutor;
 
     fn new_state(&self, store: Option<Arc<DynObjectStore>>) -> Self::State {
-        SyncPlanExecutor::new(store).get_scoped()
+        SyncPlanExecutor::new(store)
     }
 
     fn build_txn<T: TestTransactionType>(
@@ -262,7 +262,7 @@ fn test_all_txn_modes(
 
 #[cfg(feature = "declarative-plans")]
 fn retain_metadata(
-    state: &ScopedSyncPlanExecutor,
+    state: &SyncPlanExecutor,
     name: &str,
     metadata: Box<dyn EngineData>,
 ) -> KernelResult<RelationRef> {
@@ -379,7 +379,7 @@ impl Committer for FailingCommitter {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn crate::plans::ScopedPlanExecutor,
+        executor: &dyn crate::plans::PlanExecutor,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {

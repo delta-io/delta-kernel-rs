@@ -158,7 +158,7 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 ///
 /// ```compile_fail,E0624
 /// use delta_kernel::committer::FileSystemCommitter;
-/// use delta_kernel::plans::{RelationRef, ScopedPlanExecutor};
+/// use delta_kernel::plans::{PlanExecutor, RelationRef};
 /// use delta_kernel::snapshot::SnapshotRef;
 /// use delta_kernel::transaction::{CommitResult, Declarative, UpdateTable, UpdateTableOperation};
 /// use delta_kernel::{Result, Engine};
@@ -166,7 +166,7 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 /// fn commit(
 ///     snapshot: SnapshotRef,
 ///     engine: &dyn Engine,
-///     executor: &dyn ScopedPlanExecutor,
+///     executor: &dyn PlanExecutor,
 ///     adds: RelationRef,
 ///     removes: RelationRef,
 /// ) -> Result<CommitResult<UpdateTable, Declarative>> {
@@ -188,7 +188,7 @@ pub struct DeclarativeCommit;
 ///
 /// ```compile_fail,E0624
 /// use delta_kernel::committer::FileSystemCommitter;
-/// use delta_kernel::plans::{RelationRef, ScopedPlanExecutor};
+/// use delta_kernel::plans::{PlanExecutor, RelationRef};
 /// use delta_kernel::schema::SchemaRef;
 /// use delta_kernel::transaction::create_table::create_table;
 /// use delta_kernel::transaction::{CommitResult, CreateTable, Declarative};
@@ -196,7 +196,7 @@ pub struct DeclarativeCommit;
 ///
 /// fn create(
 ///     engine: &dyn Engine,
-///     executor: &dyn ScopedPlanExecutor,
+///     executor: &dyn PlanExecutor,
 ///     schema: SchemaRef,
 ///     adds: RelationRef,
 /// ) -> Result<CommitResult<CreateTable, Declarative>> {
@@ -356,11 +356,11 @@ pub struct ImperativeCannotUpdateDeletionVectorsRef;
 /// Imperative transactions cannot invoke the declarative commit path.
 ///
 /// ```compile_fail,E0599
-/// use delta_kernel::plans::ScopedPlanExecutor;
+/// use delta_kernel::plans::PlanExecutor;
 /// use delta_kernel::transaction::Transaction;
 /// use delta_kernel::Engine;
 ///
-/// fn commit(txn: Transaction, engine: &dyn Engine, executor: &dyn ScopedPlanExecutor) {
+/// fn commit(txn: Transaction, engine: &dyn Engine, executor: &dyn PlanExecutor) {
 ///     txn.commit_declarative(engine, executor);
 /// }
 /// ```
