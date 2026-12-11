@@ -307,13 +307,13 @@ impl PlanBuilder {
                 present.push(node);
             }
         }
-        if present.is_empty() {
+        let Some((first, rest)) = present.split_first() else {
             return Err(KernelError::generic(
                 "WriteJson requires at least one input row",
             ));
-        }
+        };
         write.write_schema = schema;
-        write.output_schema = write_output_schema(&present, &write.stats_agg)?;
+        write.output_schema = write_output_schema(first, rest, &write.stats_agg)?;
         Ok(Self::present(write.output_schema.clone(), write, present))
     }
 
@@ -352,12 +352,12 @@ impl PlanBuilder {
                 present.push(node);
             }
         }
-        if present.is_empty() {
+        let Some((first, rest)) = present.split_first() else {
             return Err(KernelError::generic(
                 "WriteParquet requires at least one input row",
             ));
-        }
-        write.output_schema = write_output_schema(&present, &write.stats_agg)?;
+        };
+        write.output_schema = write_output_schema(first, rest, &write.stats_agg)?;
         Ok(Self::present(write.output_schema.clone(), write, present))
     }
 
@@ -846,17 +846,13 @@ fn check_columns_resolve<'a>(
 }
 
 /// Resolves a file write's output schema: [`FILE_META_SCHEMA`] followed by `stats_agg` bound
-/// against the nonempty `present` inputs. Errors on missing operands, duplicate output names, or
-/// statistics whose output fields differ between inputs.
+/// against the present inputs `first` and `rest`. Errors on missing operands, duplicate output
+/// names, or statistics whose output fields differ between inputs.
 fn write_output_schema(
-    present: &[BuilderNodeRef],
+    first: &BuilderNodeRef,
+    rest: &[BuilderNodeRef],
     stats_agg: &[StatsAgg],
 ) -> KernelResult<SchemaRef> {
-    let Some((first, rest)) = present.split_first() else {
-        return Err(KernelError::internal_error(
-            "Write statistics require an input",
-        ));
-    };
     let stats_schema = stats_agg
         .iter()
         .fold(
