@@ -26,7 +26,7 @@ use crate::committer::{CommitMetadata, CommitResponse};
 use crate::crc::FileStatsDelta;
 use crate::engine_data::FilteredEngineData;
 use crate::error::KernelError;
-use crate::expressions::{ArrayData, ColumnName, column_name};
+use crate::expressions::{ArrayData, ColumnName, UnaryExpressionOp, column_name};
 use crate::log_replay::HasSelectionVector;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::row_tracking::{RowTrackingDomainMetadata, RowTrackingVisitor};
@@ -275,6 +275,13 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
                 &self.staged_data_changes.add_files_metadata,
             )?;
         }
+        // Millisecond stats JSON can't keep the microsecond bounds a non-null tightStats promises.
+        // TODO(#3491): relax this check.
+        if self.effective_table_config.stats_json_op() == UnaryExpressionOp::TO_JSON {
+            write_validation::validate_no_tight_stats_set(
+                &self.staged_data_changes.add_files_metadata,
+            )?;
+        }
 
         let row_tracking_enablement = if self
             .effective_table_config
@@ -465,6 +472,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
                 add_files_metadata.into_iter().map(Ok),
                 false, // no row tracking
                 self.data_change,
+                self.effective_table_config.stats_json_op(),
             )?;
             Ok((Box::new(add_actions), None))
         }
@@ -513,6 +521,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             extended_add_files,
             true, // row tracking
             self.data_change,
+            self.effective_table_config.stats_json_op(),
         )?;
 
         // Do a dry run to eagerly compute the new high water mark so we can store it. The row
@@ -574,11 +583,13 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             scan_row_schema()
         };
         let adaptive_metadata_enabled = self.is_adaptive_metadata_enabled();
+        let stats_json_op = self.effective_table_config.stats_json_op();
         let make_eval = |has_parsed_stats| {
             let remove = build_remove_action_projection(
                 self.commit_timestamp,
                 self.data_change,
                 has_parsed_stats,
+                stats_json_op,
                 adaptive_metadata_enabled,
             );
             evaluation_handler.new_expression_evaluator(
@@ -619,6 +630,7 @@ fn build_add_actions<I, T>(
     add_files_metadata: I,
     row_tracking: bool,
     data_change: bool,
+    stats_json_op: UnaryExpressionOp,
 ) -> KernelResult<impl KernelResultIterator<Box<dyn EngineData>> + use<I, T>>
 where
     I: KernelResultIterator<T> + 'static,
@@ -643,7 +655,8 @@ where
         } else {
             input_schema.clone()
         };
-        let (output_schema, adds_expr) = build_add_action_projection(&input_schema, data_change)?;
+        let (output_schema, adds_expr) =
+            build_add_action_projection(&input_schema, data_change, stats_json_op)?;
         let adds_evaluator = evaluation_handler.new_expression_evaluator(
             input_schema,
             Arc::new(Expression::struct_from([adds_expr])),
@@ -662,6 +675,7 @@ mod tests {
 
     use ::test_utils::get_column;
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
     use crate::actions::{
@@ -669,9 +683,9 @@ mod tests {
     };
     use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
     use crate::arrow::array::{
-        ArrayRef, BooleanArray, Int64Array, StringArray, StructArray, new_null_array,
+        Array, ArrayRef, BooleanArray, Int64Array, StringArray, StructArray, new_null_array,
     };
-    use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
+    use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
     use crate::arrow::record_batch::RecordBatch;
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_conversion::TryIntoArrow;
@@ -683,14 +697,18 @@ mod tests {
         ExpressionRef, MapData, Predicate, PredicateRef, Scalar, StructData, col, lit, null_lit,
     };
     use crate::scan::log_replay::{
-        FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME, PATH_NAME, SIZE_NAME,
+        FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME, PATH_NAME, SIZE_NAME, STATS_NAME,
     };
-    use crate::schema::{MapType, StructField, column_name};
+    use crate::schema::{MapType, StructField, StructType, column_name, schema};
     use crate::table_configuration::TableConfiguration;
     use crate::table_properties::APPEND_ONLY;
     use crate::transaction::create_table::create_table;
     use crate::transaction::operation::UpdateTableOperation;
-    use crate::unit_test_utils::{copy_test_table, create_valid_add_file_batch, test_schema_flat};
+    use crate::unit_test_utils::{
+        MICROSECOND_TIMESTAMP, MockProtocolBuilder, MockTableConfigurationBuilder,
+        assert_min_ts_in_stats_json, assert_result_error_with_message, copy_test_table,
+        create_valid_add_file_batch, evaluate_on_json_rows, test_schema_flat, tight_stats_struct,
+    };
     use crate::{
         EvaluationHandler, ExpressionEvaluator, KernelError, PredicateEvaluator, Result, Snapshot,
     };
@@ -716,7 +734,8 @@ mod tests {
         } else {
             add_files_schema.clone()
         };
-        let (schema, _) = build_add_action_projection(&input_schema, true)?;
+        let (schema, _) =
+            build_add_action_projection(&input_schema, true, UnaryExpressionOp::TO_JSON)?;
         let field_names: Vec<_> = schema.fields().map(|f| f.name().as_str()).collect();
         let mut expected_field_names = vec![
             "path",
@@ -823,7 +842,13 @@ mod tests {
                 Ok(Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>)
             })
             .collect::<KernelResult<Vec<_>>>()?;
-        let actions = build_add_actions(&engine, batches.into_iter().map(Ok), row_tracking, true)?;
+        let actions = build_add_actions(
+            &engine,
+            batches.into_iter().map(Ok),
+            row_tracking,
+            true,
+            UnaryExpressionOp::TO_JSON,
+        )?;
         assert_eq!(handler.evaluators_created.get(), 0);
         let actions = actions.collect::<KernelResult<Vec<_>>>()?;
         assert_eq!(actions.len(), optional_columns.len());
@@ -847,6 +872,49 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::millisecond(UnaryExpressionOp::TO_JSON, "2026-07-02T15:55:55.298Z")]
+    #[case::full_precision(
+        UnaryExpressionOp::ToJson { full_precision_timestamps: true },
+        MICROSECOND_TIMESTAMP
+    )]
+    fn test_remove_stats_fall_back_to_stats_parsed_with_stats_json_op(
+        #[case] stats_json_op: UnaryExpressionOp,
+        #[case] expected_bound: &str,
+    ) -> KernelResult<()> {
+        let remove = build_remove_action_projection(
+            0,    /* commit_timestamp */
+            true, /* data_change */
+            true, /* has_parsed_stats */
+            stats_json_op,
+            false, /* adaptive_metadata_enabled */
+        );
+        let expr = Arc::new(Expression::struct_from([remove]));
+        let stats_parsed = StructField::nullable(
+            STATS_PARSED_NAME,
+            schema! { nullable MIN_VALUES: { nullable "ts": TIMESTAMP } },
+        );
+        let input_schema = Arc::new(StructType::try_new(
+            scan_row_schema().fields().cloned().chain([stats_parsed]),
+        )?);
+
+        let rows = evaluate_on_json_rows(
+            &SyncEngine::new(),
+            input_schema,
+            expr,
+            Arc::new(schema_with_all_fields_nullable(&LOG_REMOVE_SCHEMA)),
+            &[json!({
+                "path": "a",
+                "size": 1,
+                "stats": null,
+                FILE_CONSTANT_VALUES_NAME: { PARTITION_VALUES_NAME: {} },
+                STATS_PARSED_NAME: { MIN_VALUES: { "ts": MICROSECOND_TIMESTAMP } },
+            })],
+        )?;
+        assert_min_ts_in_stats_json(&rows[0]["remove"]["stats"], expected_bound);
+        Ok(())
+    }
+
     /// Verifies the Remove projection's `deletionTimestamp` and `extendedFileMetadata` fields.
     /// `extendedFileMetadata` is always a presence predicate; `deletionTimestamp` derives from the
     /// input outside adaptiveMetadata and is fixed to null under it per the RFC.
@@ -861,6 +929,7 @@ mod tests {
             commit_timestamp,
             true,  /* data_change */
             false, /* has_parsed_stats */
+            UnaryExpressionOp::TO_JSON,
             adaptive_metadata_enabled,
         );
         let Expression::Struct(fields, _) = remove else {
@@ -1260,5 +1329,53 @@ mod tests {
             result.is_ok(),
             "Stats validation should be skipped without clustering, got: {result:?}"
         );
+    }
+
+    /// A valid add-file row whose `stats` struct is `{numRecords, tightStats}`.
+    fn add_file_with_tight_stats(tight_stats: Option<bool>) -> Box<dyn EngineData> {
+        let batch = create_valid_add_file_batch(true /* all_nullable */);
+        let stats = tight_stats_struct(1, Some(&[tight_stats]));
+        let schema = batch.schema();
+        let stats_index = schema.index_of(STATS_NAME).unwrap();
+        let mut fields = schema.fields().to_vec();
+        fields[stats_index] = Arc::new(Field::new(STATS_NAME, stats.data_type().clone(), true));
+        let mut columns = batch.columns().to_vec();
+        columns[stats_index] = Arc::new(stats);
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        Box::new(ArrowEngineData::new(batch))
+    }
+
+    #[rstest]
+    #[case::unset(None)]
+    #[case::tight(Some(true))]
+    #[case::wide(Some(false))]
+    fn test_validate_file_actions_rejects_tight_stats_without_full_precision_stats(
+        #[case] tight_stats: Option<bool>,
+        #[values(false, true)] adaptive_metadata: bool,
+    ) {
+        let (engine, snapshot) = non_dv_table();
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .build(&engine, Box::new(FileSystemCommitter::new()))
+            .unwrap();
+        if adaptive_metadata {
+            txn.effective_table_config = MockTableConfigurationBuilder::new()
+                .with_protocol(
+                    MockProtocolBuilder::new()
+                        .with_features([TableFeature::AdaptiveMetadataPreview])
+                        .build(),
+                )
+                .build();
+        }
+        txn.add_files(add_file_with_tight_stats(tight_stats));
+
+        let result = txn.validate_file_actions();
+        match tight_stats {
+            Some(value) if !adaptive_metadata => assert_result_error_with_message(
+                result,
+                &format!("sets stats.tightStats to {value}"),
+            ),
+            _ => result.unwrap(),
+        }
     }
 }
