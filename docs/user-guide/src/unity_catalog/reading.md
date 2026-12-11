@@ -43,7 +43,7 @@ the REST client crate does not re-export them.
 rest of the UC integration.
 
 ```rust,ignore
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
+use unity_catalog_delta_rest_client::{ClientConfig, LoadTableClient, UCDeltaTableClient};
 
 let config = ClientConfig::build(&endpoint, &token)
     .with_additional_user_agent([("MyConnector", "1.0")])
@@ -186,7 +186,7 @@ use delta_kernel::object_store;
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use delta_kernel_unity_catalog::snapshot_builder_from_load_table;
 use unity_catalog_delta_client_api::Operation;
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
+use unity_catalog_delta_rest_client::{ClientConfig, LoadTableClient, UCDeltaTableClient};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
