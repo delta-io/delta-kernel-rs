@@ -6,17 +6,22 @@
 use std::sync::Arc;
 
 use rstest::rstest;
+use test_utils::LoggingTest;
 
+use crate::actions::{LOG_ADD_SCHEMA, MAX_VALUES};
 use crate::arrow::array::StringArray;
 use crate::checkpoint::SelectedCheckpointType::{self, V1, V2};
 use crate::engine::CountingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::json::SyncJsonHandler;
+use crate::log_segment::CheckpointReadOptions;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
 use crate::parquet::arrow::ArrowWriter;
+use crate::scan::StatsOptions;
+use crate::schema::schema;
 use crate::snapshot::SnapshotRef;
 use crate::unit_test_utils::string_array_to_engine_data;
 use crate::{JsonHandler as _, KernelError, Snapshot};
@@ -260,6 +265,237 @@ fn valid_checkpoint_is_classified_by_its_contents(
         Some(expected)
     );
     assert_eq!(scanned_files(&snapshot, &engine), 2);
+}
+
+#[rstest]
+#[case::classic_v1(Naming::Classic, Contents::V1, "classic", "v1", "inline")]
+#[case::classic_nullable_metadata(
+    Naming::Classic,
+    Contents::V1WithNullV2Columns,
+    "classic",
+    "unknown",
+    "inline"
+)]
+#[case::classic_inline(Naming::Classic, Contents::V2Inline, "classic", "unknown", "inline")]
+#[case::classic_sidecars(
+    Naming::Classic,
+    Contents::V2Sidecars,
+    "classic",
+    "unknown",
+    "sidecars"
+)]
+#[case::classic_sidecars_without_metadata(
+    Naming::Classic,
+    Contents::SidecarsWithoutMetadata,
+    "classic",
+    "unknown",
+    "sidecars"
+)]
+#[case::multipart(Naming::MultiPart, Contents::V1, "multipart", "v1", "multipart")]
+#[case::uuid_parquet_inline(Naming::UuidParquet, Contents::V2Inline, "uuid", "v2", "inline")]
+#[case::uuid_parquet_sidecars(Naming::UuidParquet, Contents::V2Sidecars, "uuid", "v2", "sidecars")]
+#[case::uuid_json_inline(Naming::UuidJson, Contents::V2Inline, "uuid", "v2", "inline")]
+#[case::uuid_json_sidecars(Naming::UuidJson, Contents::V2Sidecars, "uuid", "v2", "sidecars")]
+fn checkpoint_stats_diagnostic_reports_shape_without_extra_reads(
+    #[case] naming: Naming,
+    #[case] contents: Contents,
+    #[case] expected_naming: &str,
+    #[case] expected_spec: &str,
+    #[case] layout: &str,
+    #[values(false, true)] discover_first: bool,
+) {
+    // GIVEN: a checkpoint with this naming and contents. The run optionally performs discovery
+    // first, and a classic root can carry a stale V1 schema in _last_checkpoint.
+    let store = write_table(
+        naming != Naming::MultiPart,
+        naming,
+        contents,
+        naming == Naming::Classic,
+    );
+    let run = || {
+        let (engine, snapshot) = load(&store);
+        if discover_first {
+            snapshot
+                .reader()
+                .get_checkpoint_info(&engine)
+                .unwrap()
+                .unwrap();
+        }
+        let scan = snapshot
+            .scan_builder()
+            .with_stats(StatsOptions::all_struct())
+            .build()
+            .unwrap();
+        let engine = CountingEngine::new(Arc::new(engine));
+        let files: usize = scan
+            .scan_metadata(&engine)
+            .unwrap()
+            .map(|batch| batch.unwrap().visit_scan_files(0, |n, _| *n += 1).unwrap())
+            .sum();
+        assert_eq!(files, 2);
+        (
+            engine.storage.op_count(),
+            engine.parquet.op_count(),
+            engine.json.op_count(),
+            engine.plan_op_count(),
+        )
+    };
+    // WHEN: the scan runs once without a subscriber and once with DEBUG event capture.
+    let baseline =
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), run);
+    let capture = LoggingTest::new();
+    // THEN: tracing adds no reads, and one event reports the checkpoint and projection shape.
+    assert_eq!(run(), baseline);
+
+    let logs = capture.logs();
+    let mut events = logs
+        .lines()
+        .filter(|line| line.contains("Checkpoint stats projection"));
+    let event = events.next().unwrap();
+    let encoding = if naming == Naming::UuidJson {
+        "json"
+    } else {
+        "parquet"
+    };
+    let expected_source = match (naming, expected_spec) {
+        (Naming::Classic, "v1") => "checkpoint_footer",
+        (Naming::Classic, _) => "unavailable",
+        _ => "filename",
+    };
+    for (key, value) in [
+        ("checkpoint_naming", expected_naming),
+        ("checkpoint_encoding", encoding),
+        ("checkpoint_spec", expected_spec),
+        ("checkpoint_spec_source", expected_source),
+        ("file_action_layout", layout),
+    ] {
+        assert!(event.contains(&format!("{key}={value:?}")), "{event}");
+    }
+    if naming == Naming::UuidJson && layout == "inline" {
+        // An inline JSON checkpoint has no file-action footer to inspect.
+        for field in [
+            "stats_source=\"json\"",
+            "requested_paths=1",
+            "bounds_coverage=\"unknown\"",
+            "bounds=[]",
+            "physical_paths=[]",
+        ] {
+            assert!(event.contains(field), "{event}");
+        }
+        assert!(!event.contains("fully_covered_paths="), "{event}");
+    }
+    assert!(events.next().is_none());
+}
+
+#[test]
+fn checkpoint_stats_diagnostic_is_opt_in_for_projected_reads() {
+    // GIVEN: a generic checkpoint read requests only one side of the typed bounds projection.
+    let store = write_table(false, Naming::Classic, Contents::V1, false);
+    let (engine, snapshot) = load(&store);
+    let max_only = schema! { nullable MAX_VALUES: { nullable "id": LONG } };
+    let read = |trace_stats_projection| {
+        snapshot
+            .log_segment()
+            .read_actions_with_projected_checkpoint_actions(
+                &engine,
+                LOG_ADD_SCHEMA.clone(),
+                LOG_ADD_SCHEMA.clone(),
+                CheckpointReadOptions {
+                    stats_schema: Some(&max_only),
+                    trace_stats_projection,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap()
+    };
+
+    // WHEN: the generic read does not opt into the scan diagnostic.
+    {
+        let capture = LoggingTest::new();
+        let _actions = read(false);
+        // THEN: replay emits no checkpoint stats projection event.
+        assert!(!capture.logs().contains("Checkpoint stats projection"));
+    }
+
+    // WHEN: the same read opts into the diagnostic.
+    let capture = LoggingTest::new();
+    let _actions = read(true);
+    // THEN: the event counts and reports the requested maximum-only path.
+    let logs = capture.logs();
+    let event = logs
+        .lines()
+        .find(|line| line.contains("Checkpoint stats projection"))
+        .unwrap();
+    for field in [
+        "requested_paths=1",
+        "fully_covered_paths=0",
+        "bounds_coverage=\"incomplete\"",
+        "bounds=[(false, false)]",
+        "physical_paths=[[\"id\"]]",
+    ] {
+        assert!(event.contains(field), "{event}");
+    }
+}
+
+#[rstest]
+#[case::footer_rules_out_v2(Contents::V2Inline, false, "v1", "checkpoint_footer")]
+#[case::cached_sidecars_disagree(Contents::V2Sidecars, true, "unknown", "unavailable")]
+#[case::cached_inline_same_layout(Contents::V2Inline, true, "unknown", "unavailable")]
+fn checkpoint_stats_diagnostic_after_classic_root_overwrite(
+    #[case] original: Contents,
+    #[case] nullable_metadata: bool,
+    #[case] expected_spec: &str,
+    #[case] expected_source: &str,
+) {
+    // GIVEN: checkpoint discovery caches the original V2 classic checkpoint.
+    let store = write_table(true, Naming::Classic, original, false);
+    let (engine, snapshot) = load(&store);
+    let cached = snapshot
+        .reader()
+        .get_checkpoint_info(&engine)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.checkpoint_type(), V2);
+
+    // WHEN: the root is overwritten at the same version and the cached snapshot scans it.
+    let mut fields = vec!["protocol", "metaData", "add"];
+    if nullable_metadata {
+        fields.push("checkpointMetadata");
+    }
+    write_parquet(
+        &store,
+        "_delta_log/00000000000000000002.checkpoint.parquet",
+        &[
+            PROTOCOL_V2.into(),
+            METADATA.into(),
+            add("a.parquet"),
+            add("b.parquet"),
+        ],
+        &fields,
+    );
+    let scan = snapshot
+        .scan_builder()
+        .with_stats(StatsOptions::all_struct())
+        .build()
+        .unwrap();
+    let capture = LoggingTest::new();
+    let _metadata = scan.scan_metadata(&engine).unwrap();
+    // THEN: the event reports only the spec that evidence from the current replay establishes.
+    let logs = capture.logs();
+    let event = logs
+        .lines()
+        .find(|line| line.contains("Checkpoint stats projection"))
+        .unwrap();
+    assert!(
+        event.contains(&format!("checkpoint_spec={expected_spec:?}")),
+        "{event}"
+    );
+    assert!(
+        event.contains(&format!("checkpoint_spec_source={expected_source:?}")),
+        "{event}"
+    );
+    assert!(event.contains(r#"file_action_layout="inline""#), "{event}");
 }
 
 #[rstest]
