@@ -155,6 +155,18 @@ message VariadicExpression {
   repeated Expression exprs = 2;
 }
 
+// Producer inputs must match map_type, with unique non-null keys and values respecting
+// value nullability. Executors may assume valid inputs. Empty entries produce a present map.
+message MapExpression {
+  delta.kernel.schema.MapType map_type = 1;
+  repeated MapExpressionEntry entries = 2;
+}
+
+message MapExpressionEntry {
+  Expression key = 1;
+  Expression value = 2;
+}
+
 // Casts an expression to the target type using the requested failure mode.
 // Failure handling has a single scalar setting, so the mode is stored directly.
 message CastExpression {
@@ -280,5 +292,6 @@ message Expression {
     MapToStructExpression map_to_struct = 12;
     string unknown = 13;
     CastExpression cast = 14;
+    MapExpression map = 15;
   }
 }

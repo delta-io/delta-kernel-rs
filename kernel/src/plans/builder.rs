@@ -260,14 +260,14 @@ impl PlanBuilder {
     /// # use std::sync::Arc;
     /// # use delta_kernel::{KernelResult, PlanBuilder};
     /// # use delta_kernel::expressions::col;
-    /// # use delta_kernel::plans::ScopedPlanExecutor;
+    /// # use delta_kernel::plans::PlanExecutor;
     /// # use delta_kernel::schema::{DataType, StructField, StructType};
-    /// # fn build_plan(scoped: &dyn ScopedPlanExecutor) -> KernelResult<()> {
+    /// # fn build_plan(executor: &dyn PlanExecutor) -> KernelResult<()> {
     /// let schema = Arc::new(StructType::try_new([
     ///     StructField::not_null("id", DataType::INTEGER),
     /// ])?);
     /// let source = PlanBuilder::values(schema, vec![vec![1i32.into()]])?.build()?;
-    /// let relation_ref = scoped.execute_and_retain("example", source)?;
+    /// let relation_ref = executor.execute_and_retain("example", source)?;
     /// let plan = PlanBuilder::relation_source(relation_ref)
     ///     .filter(col!("id").is_not_null())?
     ///     .build()?;

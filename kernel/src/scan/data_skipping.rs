@@ -6,7 +6,7 @@ use std::time::Instant;
 use tracing::{debug, error, trace};
 
 use crate::actions::visitors::SelectionVectorVisitor;
-use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
+use crate::actions::{COLLATION_STATS, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
 use crate::expressions::{
     BinaryPredicateOp, ColumnName, Expression as Expr, ExpressionRef, JunctionPredicateOp,
     MapToStructOptions, OpaquePredicateOpRef, Predicate as Pred, PredicateRef, Scalar, col,
@@ -18,7 +18,7 @@ use crate::kernel_predicates::{
 use crate::scan::data_skipping::stats_schema::is_skipping_eligible_datatype;
 use crate::scan::log_replay::PARTITION_VALUES_PARSED_NAME;
 use crate::scan::metrics::ScanMetrics;
-use crate::schema::{DataType, PrimitiveType, SchemaRef, lazy_schema_ref, schema_ref};
+use crate::schema::{DataType, PrimitiveType, SchemaRef, StructType, lazy_schema_ref, schema_ref};
 use crate::table_configuration::TableConfiguration;
 use crate::utils::require;
 use crate::{
@@ -81,6 +81,7 @@ fn as_sql_data_skipping_predicate(
 /// Like [`as_sql_data_skipping_predicate`] but only rewrites references to columns in
 /// `stats_columns`; other columns return `None` from the `get_*_stat` methods and
 /// junction-fold into NULL literals.
+#[cfg(any(test, feature = "declarative-plans"))]
 pub(crate) fn as_sql_data_skipping_predicate_with_stats_columns(
     pred: &Pred,
     partition_columns: &HashSet<ColumnName>,
@@ -113,8 +114,7 @@ impl DataSkippingFilter {
     /// # Parameters
     /// - `engine`: Engine for creating evaluators
     /// - `predicate`: Optional predicate for data skipping
-    /// - `stats_schema`: The data stats schema (numRecords, nullCount, minValues, maxValues). Pass
-    ///   `None` if no data stats are available.
+    /// - `stats_schema`: The data stats schema. Pass `None` if no data stats are available.
     /// - `stats_expr`: Expression to extract data stats from the batch, producing output matching
     ///   `stats_schema`. For example, `col!("stats_parsed")` for pre-parsed stats, or
     ///   `Expression::parse_json(col!("add.stats"), stats_schema)` for JSON parsing.
@@ -194,11 +194,11 @@ impl DataSkippingFilter {
             .evaluation_handler()
             .new_predicate_evaluator(
                 unified_schema.clone(),
-                Arc::new(as_sql_data_skipping_predicate_with_stats_columns(
-                    &predicate,
-                    &partition_columns,
-                    stats_columns,
-                )?),
+                Arc::new(
+                    DataSkippingPredicateCreator::new(&partition_columns, stats_columns)
+                        .with_collation_bounds(stats_schema.map(AsRef::as_ref))
+                        .eval_sql_where(&predicate)?,
+                ),
             )
             .inspect_err(|e| error!("Failed to create skipping evaluator: {e}"))
             .ok()?;
@@ -609,8 +609,11 @@ impl DataSkippingColumns<'_> {
 /// `stats_parsed.nullCount.*`.
 /// For partition columns, rewrites to `partitionValues_parsed.*` since the partition value is
 /// the exact value for every row in the file (serving as both min and max).
+/// An opaque predicate can also reach `stats_parsed.statsWithCollation.<collation>.*`.
 struct DataSkippingPredicateCreator<'a> {
     data_skipping_columns: DataSkippingColumns<'a>,
+    /// Stats schema holding the `statsWithCollation` bounds, if any are read.
+    stats_schema: Option<&'a StructType>,
 }
 
 impl<'a> DataSkippingPredicateCreator<'a> {
@@ -623,7 +626,23 @@ impl<'a> DataSkippingPredicateCreator<'a> {
                 physical_partition_columns,
                 physical_stats_columns,
             },
+            stats_schema: None,
         }
+    }
+
+    /// Resolves collation bounds to the `statsWithCollation` bounds that `stats_schema` holds.
+    fn with_collation_bounds(mut self, stats_schema: Option<&'a StructType>) -> Self {
+        self.stats_schema = stats_schema;
+        self
+    }
+
+    /// The `stat` bound (`minValues` or `maxValues`) of `col` under `collation`, if the stats
+    /// schema records it as a STRING.
+    fn collation_bound(&self, collation: &str, stat: &str, col: &ColumnName) -> Option<Expr> {
+        let path = ColumnName::new([COLLATION_STATS, collation, stat]).join(col);
+        let field = self.stats_schema?.field_at(&path).ok()?;
+        (field.data_type() == &DataType::STRING)
+            .then(|| Expr::from(column_name!("stats_parsed").join(&path)))
     }
 
     /// Wraps a predicate with `OR(NOT is_add, pred)` to protect Remove rows from being
@@ -646,6 +665,14 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
 
     fn get_max_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Expr> {
         self.data_skipping_columns.max_stat(col, data_type)
+    }
+
+    fn get_min_stat_with_collation(&self, col: &ColumnName, collation: &str) -> Option<Expr> {
+        self.collation_bound(collation, MIN_VALUES, col)
+    }
+
+    fn get_max_stat_with_collation(&self, col: &ColumnName, collation: &str) -> Option<Expr> {
+        self.collation_bound(collation, MAX_VALUES, col)
     }
 
     fn partial_cmp_max_stat(

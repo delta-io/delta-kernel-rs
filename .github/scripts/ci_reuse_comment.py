@@ -26,8 +26,10 @@ def summary(jobs):
     total = len(workers)
     if mode == "enforce":
         hits = sum(w.get("Reuse verified PR job") == "success" for w in workers)
-        return (f"⚡ **[Merge Queue CI Result]** · Enforce mode · "
+        emoji = "🚀" if hits else "⚡"
+        body = (f"{emoji} **[Merge Queue CI Result]** · "
                 f"**{hits} of {total} jobs** reused passing PR results.")
+        return body + " Those jobs skipped fresh validation." if hits else body
     hits = sum(w.get("Would reuse verified PR job") == "success" for w in workers)
     body = (f"👀 **[Merge Queue CI Result]** · Observe mode · "
             f"**{hits} of {total} jobs** matched passing PR results.")

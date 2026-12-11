@@ -9,6 +9,21 @@ It has no network dependencies, so any transport can implement it. The REST impl
 [`unity-catalog-delta-rest-client`], and [`delta-kernel-unity-catalog`] depends on this crate rather
 than on a concrete client.
 
+The crates share the API contract as follows:
+
+```text
++---------------------------------+  +---------------------------------+
+| delta-kernel-unity-catalog      |  | unity-catalog-delta-rest-client |
+| UCCommitter<C>                  |  | UCDeltaTableClient              |
++---------------------------------+  +---------------------------------+
+                 | C: UpdateTableClient                 | implements
+                 v                                     v
++----------------------------------------------------------------------+
+| unity-catalog-delta-client-api                                       |
+| UpdateTableClient trait; request and response models                 |
++----------------------------------------------------------------------+
+```
+
 It provides:
 
 - `UpdateTableClient`: the trait for committing a new version to a UC-managed table, which

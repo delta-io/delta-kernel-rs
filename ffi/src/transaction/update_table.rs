@@ -6,6 +6,7 @@ use delta_kernel::engine_data::FilteredEngineData;
 use super::committed::commit_result_to_committed_handle;
 use super::*;
 use crate::delta_types::{FfiStringArray, FfiStringMap};
+use crate::panic::catch_panic;
 
 /// A handle for an update-table transaction (`Transaction<UpdateTable>`).
 ///
@@ -46,11 +47,13 @@ pub unsafe extern "C" fn new_update_table_txn_builder(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
     let engine = unsafe { engine.as_ref() };
-    let engine_info: KernelResult<String> =
-        unsafe { TryFromStringSlice::try_from_slice(&engine_info) };
-    let result = engine_info.map(|engine_info| {
-        let snapshot = unsafe { snapshot.clone_as_arc() };
-        Box::new(snapshot.update_table(operation.into(), engine_info, data_change)).into()
+    let result = catch_panic(|| {
+        let engine_info: KernelResult<String> =
+            unsafe { TryFromStringSlice::try_from_slice(&engine_info) };
+        engine_info.map(|engine_info| {
+            let snapshot = unsafe { snapshot.clone_as_arc() };
+            Box::new(snapshot.update_table(operation.into(), engine_info, data_change)).into()
+        })
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -75,18 +78,21 @@ pub unsafe extern "C" fn new_update_table_txn_builder_with_custom_operation(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
     let engine = unsafe { engine.as_ref() };
-    let operation: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&operation) };
-    let engine_info: KernelResult<String> =
-        unsafe { TryFromStringSlice::try_from_slice(&engine_info) };
-    let result = operation.and_then(|operation| {
-        let engine_info = engine_info?;
-        let snapshot = unsafe { snapshot.clone_as_arc() };
-        Ok(Box::new(snapshot.update_table(
-            UpdateTableOperation::Custom(operation),
-            engine_info,
-            data_change,
-        ))
-        .into())
+    let result = catch_panic(|| {
+        let operation: KernelResult<String> =
+            unsafe { TryFromStringSlice::try_from_slice(&operation) };
+        let engine_info: KernelResult<String> =
+            unsafe { TryFromStringSlice::try_from_slice(&engine_info) };
+        operation.and_then(|operation| {
+            let engine_info = engine_info?;
+            let snapshot = unsafe { snapshot.clone_as_arc() };
+            Ok(Box::new(snapshot.update_table(
+                UpdateTableOperation::Custom(operation),
+                engine_info,
+                data_change,
+            ))
+            .into())
+        })
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -104,13 +110,15 @@ pub unsafe extern "C" fn update_table_txn_builder_build(
     builder: Handle<ExclusiveUpdateTableTransactionBuilder>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let builder = unsafe { *builder.into_inner() };
     let extern_engine = unsafe { engine.as_ref() };
-    let result = update_table_txn_builder_build_with_committer_impl(
-        builder,
-        extern_engine,
-        Box::new(FileSystemCommitter::new()),
-    );
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        update_table_txn_builder_build_with_committer_impl(
+            builder,
+            extern_engine,
+            Box::new(FileSystemCommitter::new()),
+        )
+    });
     unsafe { result.into_extern_result(&extern_engine) }
 }
 
@@ -129,10 +137,12 @@ pub unsafe extern "C" fn update_table_txn_builder_build_with_committer(
     engine: Handle<SharedExternEngine>,
     committer: Handle<MutableCommitter>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let committer = unsafe { committer.into_inner() };
-    let result = update_table_txn_builder_build_with_committer_impl(builder, engine, committer);
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        let committer = unsafe { committer.into_inner() };
+        update_table_txn_builder_build_with_committer_impl(builder, engine, committer)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -172,11 +182,13 @@ pub unsafe extern "C" fn update_table_txn_builder_with_correlation_id(
     correlation_id: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let correlation_id: KernelResult<String> =
-        unsafe { TryFromStringSlice::try_from_slice(&correlation_id) };
-    let result = correlation_id.map(|id| Box::new(builder.with_correlation_id(id)).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        let correlation_id: KernelResult<String> =
+            unsafe { TryFromStringSlice::try_from_slice(&correlation_id) };
+        correlation_id.map(|id| Box::new(builder.with_correlation_id(id)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -196,16 +208,18 @@ pub unsafe extern "C" fn update_table_txn_builder_with_operation_parameters(
     parameters: &FfiNullableStringMap,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = unsafe {
-        apply_nullable_string_map(
-            builder,
-            parameters,
-            UpdateTableTransactionBuilder::with_operation_parameters,
-        )
-    }
-    .map(|builder| Box::new(builder).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        unsafe {
+            apply_nullable_string_map(
+                builder,
+                parameters,
+                UpdateTableTransactionBuilder::with_operation_parameters,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -225,16 +239,18 @@ pub unsafe extern "C" fn update_table_txn_builder_with_operation_metrics(
     metrics: &FfiNullableStringMap,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = unsafe {
-        apply_nullable_string_map(
-            builder,
-            metrics,
-            UpdateTableTransactionBuilder::with_operation_metrics,
-        )
-    }
-    .map(|builder| Box::new(builder).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        unsafe {
+            apply_nullable_string_map(
+                builder,
+                metrics,
+                UpdateTableTransactionBuilder::with_operation_metrics,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -254,18 +270,20 @@ pub unsafe extern "C" fn update_table_txn_builder_with_commit_info(
     schema: &EngineSchema,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
-    let commit_info = unsafe { commit_info.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = unsafe {
-        apply_commit_info(
-            builder,
-            commit_info,
-            schema,
-            UpdateTableTransactionBuilder::with_commit_info,
-        )
-    }
-    .map(|builder| Box::new(builder).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        let commit_info = unsafe { commit_info.into_inner() };
+        unsafe {
+            apply_commit_info(
+                builder,
+                commit_info,
+                schema,
+                UpdateTableTransactionBuilder::with_commit_info,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -284,17 +302,19 @@ pub unsafe extern "C" fn update_table_txn_builder_with_domain_metadata(
     configuration: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = unsafe {
-        apply_domain_metadata(
-            builder,
-            domain,
-            configuration,
-            UpdateTableTransactionBuilder::with_domain_metadata,
-        )
-    }
-    .map(|builder| Box::new(builder).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        unsafe {
+            apply_domain_metadata(
+                builder,
+                domain,
+                configuration,
+                UpdateTableTransactionBuilder::with_domain_metadata,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -310,9 +330,11 @@ pub unsafe extern "C" fn update_table_txn_builder_add_column(
     field: &EngineSchema,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = decode_single_field(field).map(|field| Box::new(builder.add_column(field)).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        decode_single_field(field).map(|field| Box::new(builder.add_column(field)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -329,12 +351,14 @@ pub unsafe extern "C" fn update_table_txn_builder_add_column_at(
     field: &EngineSchema,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let parent = unsafe { parent.try_to_column_name() };
-    let result = parent
-        .and_then(|parent| decode_single_field(field).map(|field| (parent, field)))
-        .map(|(parent, field)| Box::new(builder.add_column_at(parent, field)).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        let parent = unsafe { parent.try_to_column_name() };
+        parent
+            .and_then(|parent| decode_single_field(field).map(|field| (parent, field)))
+            .map(|(parent, field)| Box::new(builder.add_column_at(parent, field)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -350,10 +374,12 @@ pub unsafe extern "C" fn update_table_txn_builder_set_nullable(
     column: &FfiColumnName,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = unsafe { column.try_to_column_name() }
-        .map(|column| Box::new(builder.set_nullable(column)).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        unsafe { column.try_to_column_name() }
+            .map(|column| Box::new(builder.set_nullable(column)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -372,10 +398,12 @@ pub unsafe extern "C" fn update_table_txn_builder_with_table_properties_added(
     properties: &FfiStringMap,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = unsafe { properties.try_to_hash_map() }
-        .map(|properties| Box::new(builder.with_table_properties_added(properties)).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        unsafe { properties.try_to_hash_map() }
+            .map(|properties| Box::new(builder.with_table_properties_added(properties)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -395,10 +423,12 @@ pub unsafe extern "C" fn update_table_txn_builder_with_table_properties_removed(
     keys: FfiStringArray,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = unsafe { keys.try_to_strings() }
-        .map(|keys| Box::new(builder.with_table_properties_removed(keys)).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        unsafe { keys.try_to_strings() }
+            .map(|keys| Box::new(builder.with_table_properties_removed(keys)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -434,10 +464,12 @@ pub unsafe extern "C" fn update_table_txn_with_transaction_id(
     version: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let app_id: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&app_id) };
-    let result = app_id.map(|app_id| Box::new(txn.with_transaction_id(app_id, version)).into());
+    let result = catch_panic(|| {
+        let txn = unsafe { *txn.into_inner() };
+        let app_id: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&app_id) };
+        app_id.map(|app_id| Box::new(txn.with_transaction_id(app_id, version)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -456,11 +488,12 @@ pub unsafe extern "C" fn update_table_txn_with_operation_metrics(
     metrics: &FfiNullableStringMap,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result =
+    let result = catch_panic(|| {
+        let txn = unsafe { *txn.into_inner() };
         unsafe { apply_nullable_string_map(txn, metrics, Transaction::with_operation_metrics) }
-            .map(|txn| Box::new(txn).into());
+            .map(|txn| Box::new(txn).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -480,12 +513,13 @@ pub unsafe extern "C" fn update_table_txn_with_commit_info(
     schema: &EngineSchema,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let txn = unsafe { *txn.into_inner() };
-    let commit_info = unsafe { commit_info.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result =
+    let result = catch_panic(|| {
+        let txn = unsafe { *txn.into_inner() };
+        let commit_info = unsafe { commit_info.into_inner() };
         unsafe { apply_commit_info(txn, commit_info, schema, Transaction::with_commit_info) }
-            .map(|txn| Box::new(txn).into());
+            .map(|txn| Box::new(txn).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -549,17 +583,19 @@ pub unsafe extern "C" fn update_table_txn_with_domain_metadata(
     configuration: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = unsafe {
-        apply_domain_metadata(
-            txn,
-            domain,
-            configuration,
-            Transaction::with_domain_metadata,
-        )
-    }
-    .map(|txn| Box::new(txn).into());
+    let result = catch_panic(|| {
+        let txn = unsafe { *txn.into_inner() };
+        unsafe {
+            apply_domain_metadata(
+                txn,
+                domain,
+                configuration,
+                Transaction::with_domain_metadata,
+            )
+        }
+        .map(|txn| Box::new(txn).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -575,10 +611,12 @@ pub unsafe extern "C" fn update_table_txn_with_domain_metadata_removed(
     domain: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let domain: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&domain) };
-    let result = domain.map(|domain| Box::new(txn.with_domain_metadata_removed(domain)).into());
+    let result = catch_panic(|| {
+        let txn = unsafe { *txn.into_inner() };
+        let domain: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&domain) };
+        domain.map(|domain| Box::new(txn.with_domain_metadata_removed(domain)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -594,10 +632,12 @@ pub unsafe extern "C" fn update_table_txn_builder_with_domain_metadata_removed(
     domain: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let domain: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&domain) };
-    let result = domain.map(|domain| Box::new(builder.with_domain_metadata_removed(domain)).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        let domain: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&domain) };
+        domain.map(|domain| Box::new(builder.with_domain_metadata_removed(domain)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -622,9 +662,11 @@ pub unsafe extern "C" fn update_table_txn_with_row_tracking_high_water_mark(
     high_water_mark: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let txn = unsafe { txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = with_row_tracking_high_water_mark_impl(*txn, high_water_mark);
+    let result = catch_panic(|| {
+        let txn = unsafe { txn.into_inner() };
+        with_row_tracking_high_water_mark_impl(*txn, high_water_mark)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -648,9 +690,11 @@ pub unsafe extern "C" fn update_table_txn_with_root_manifest_file(
     file: &FileMeta,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let txn = unsafe { txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = with_root_manifest_file_impl(*txn, file);
+    let result = catch_panic(|| {
+        let txn = unsafe { txn.into_inner() };
+        with_root_manifest_file_impl(*txn, file)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -713,19 +757,19 @@ pub unsafe extern "C" fn update_table_txn_remove_files(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
     let engine = unsafe { engine.as_ref() };
-    let data = unsafe { data.into_inner() };
-    let txn = unsafe { txn.as_mut() };
-    let selection_vector = if selection_vector.is_null() || selection_vector_len == 0 {
-        vec![]
-    } else {
-        let raw = unsafe { std::slice::from_raw_parts(selection_vector, selection_vector_len) };
-        raw.iter().map(|&value| value != 0).collect()
-    };
-    let result: KernelResult<bool> = (|| {
+    let result = catch_panic(|| -> KernelResult<bool> {
+        let data = unsafe { data.into_inner() };
+        let txn = unsafe { txn.as_mut() };
+        let selection_vector = if selection_vector.is_null() || selection_vector_len == 0 {
+            vec![]
+        } else {
+            let raw = unsafe { std::slice::from_raw_parts(selection_vector, selection_vector_len) };
+            raw.iter().map(|&value| value != 0).collect()
+        };
         let filtered = FilteredEngineData::try_new(data, selection_vector)?;
         txn.remove_files(filtered);
         Ok(true)
-    })();
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -748,6 +792,8 @@ pub unsafe extern "C" fn update_table_txn_builder_with_blind_append(
 ///
 /// Returns an error if the commit fails. The FFI surfaces conflicted and retryable
 /// `CommitResult` variants as errors today (see TODO on `commit_result_to_committed_handle`).
+/// If the call reports a panic, the commit outcome may be unknown. Reconcile the table state
+/// before attempting another commit.
 ///
 /// # Safety
 ///
@@ -758,9 +804,11 @@ pub unsafe extern "C" fn update_table_txn_commit(
     txn: Handle<ExclusiveUpdateTableTransaction>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveCommittedTransaction>> {
-    let txn = unsafe { txn.into_inner() };
     let extern_engine = unsafe { engine.as_ref() };
-    let engine = extern_engine.engine();
-    let result = commit_result_to_committed_handle(txn.commit(engine.as_ref()));
+    let result = catch_panic(|| {
+        let txn = unsafe { txn.into_inner() };
+        let engine = extern_engine.engine();
+        commit_result_to_committed_handle(txn.commit(engine.as_ref()))
+    });
     unsafe { result.into_extern_result(&extern_engine) }
 }

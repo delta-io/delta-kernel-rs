@@ -207,20 +207,20 @@ mod tests {
         } else {
             vec![batch.slice(1, 5)]
         };
-        let scoped = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
         let sources = input
             .into_iter()
             .enumerate()
             .map(|(index, batch)| {
                 let source =
-                    scoped.create_ref(&format!("batch-{index}"), input_schema.clone(), batch)?;
+                    executor.create_ref(&format!("batch-{index}"), input_schema.clone(), batch)?;
                 Ok(PlanBuilder::relation_source(source))
             })
             .collect::<KernelResult<Vec<_>>>()?;
         let plan = PlanBuilder::union_all(sources)?
             .prefix_sum(column_name!("outer.stats.numRecords"), "offset", None)?
             .build()?;
-        let output = scoped
+        let output = executor
             .execute_op(Operation::QueryPlan(plan))?
             .into_data()?
             .map(|data| data.try_into_record_batch())

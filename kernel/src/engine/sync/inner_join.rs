@@ -308,14 +308,14 @@ mod tests {
         let paths = Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef;
         let add_validity = Some(NullBuffer::from(vec![true, true, false]));
         let add = StructArray::try_new(add_fields, vec![paths], add_validity)?;
-        let scoped = SyncPlanExecutor::default().get_scoped();
-        let probe_ref = scoped.create_ref(
+        let executor = SyncPlanExecutor::default();
+        let probe_ref = executor.create_ref(
             "probe",
             probe_schema.clone(),
             batch(&probe_schema, vec![Arc::new(add)]),
         )?;
         let build_batch = build(&[Some("b"), Some("c"), None], &["x", "y", "z"]);
-        let build_ref = scoped.create_ref("build", build_schema(), build_batch)?;
+        let build_ref = executor.create_ref("build", build_schema(), build_batch)?;
         let plan = PlanBuilder::relation_source(probe_ref)
             .inner_join(
                 PlanBuilder::relation_source(build_ref),
@@ -325,7 +325,7 @@ mod tests {
             .build()?;
 
         // WHEN: the executor runs the plan, which applies parent NULLs to nested columns.
-        let output = scoped
+        let output = executor
             .execute_op(Operation::QueryPlan(plan))?
             .into_data()?
             .map(|data| data.try_into_record_batch())
@@ -528,10 +528,10 @@ mod tests {
     #[test]
     fn sync_plan_executor_runs_inner_join_plan() -> KernelResult<()> {
         // GIVEN: two retained relations per side, so each join input spans two batches.
-        let scoped = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
         let source = |name: &str, schema: SchemaRef, batch: RecordBatch| {
             Ok::<_, KernelError>(PlanBuilder::relation_source(
-                scoped.create_ref(name, schema, batch)?,
+                executor.create_ref(name, schema, batch)?,
             ))
         };
         let probe_input = PlanBuilder::union_all([
@@ -547,7 +547,7 @@ mod tests {
             .build()?;
 
         // WHEN: the executor runs the plan.
-        let output = scoped
+        let output = executor
             .execute_op(Operation::QueryPlan(plan))?
             .into_data()?
             .map(|data| data.try_into_record_batch())

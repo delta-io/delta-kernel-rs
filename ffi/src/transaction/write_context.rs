@@ -14,6 +14,7 @@ use crate::delta_types::{FfiColumnName, FfiColumnNameArray, FfiStringArray};
 use crate::error::{ExternResult, IntoExternResult};
 use crate::expressions::SharedExpression;
 use crate::handle::Handle;
+use crate::panic::catch_panic;
 use crate::{
     AllocateBytesFn, AllocateColumnNamesFn, AllocateStringFn, KernelBytesSlice, KernelStringSlice,
     NullableCvoid, OptionalValue, SharedExternEngine, SharedSchema, TryFromStringSlice, Url,
@@ -60,9 +61,11 @@ pub unsafe extern "C" fn update_table_txn_write_state(
     txn: Handle<ExclusiveUpdateTableTransaction>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedWriteState>> {
-    let txn = unsafe { txn.as_ref() };
     let engine = unsafe { engine.as_ref() };
-    let result = txn.write_state().map(Into::into);
+    let result = catch_panic(|| {
+        let txn = unsafe { txn.as_ref() };
+        txn.write_state().map(Into::into)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -79,11 +82,13 @@ pub unsafe extern "C" fn write_state_encode(
     allocate_fn: AllocateBytesFn,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<NullableCvoid> {
-    let state = unsafe { state.as_ref() };
     let engine = unsafe { engine.as_ref() };
-    let result = state
-        .encode()
-        .map(|state| allocate_fn(kernel_bytes_slice!(state)));
+    let result = catch_panic(|| {
+        let state = unsafe { state.as_ref() };
+        state
+            .encode()
+            .map(|state| allocate_fn(kernel_bytes_slice!(state)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -99,8 +104,10 @@ pub unsafe extern "C" fn write_state_decode(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedWriteState>> {
     let engine = unsafe { engine.as_ref() };
-    let encoded = unsafe { encoded.try_as_slice() };
-    let result = encoded.and_then(WriteState::decode).map(Into::into);
+    let result = catch_panic(|| {
+        let encoded = unsafe { encoded.try_as_slice() };
+        encoded.and_then(WriteState::decode).map(Into::into)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -171,23 +178,25 @@ pub unsafe extern "C" fn write_context_builder_with_row_tracking_columns(
     columns: &FfiRowTrackingMetadataColumns,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveWriteContextBuilder>> {
-    let builder = unsafe { builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let row_id_col_name = Option::<&KernelStringSlice>::from(&columns.row_id_col_name)
-        .map(|name| unsafe { TryFromStringSlice::try_from_slice(name) })
-        .transpose();
-    let row_commit_version_col_name =
-        Option::<&KernelStringSlice>::from(&columns.row_commit_version_col_name)
+    let result = catch_panic(|| {
+        let builder = unsafe { builder.into_inner() };
+        let row_id_col_name = Option::<&KernelStringSlice>::from(&columns.row_id_col_name)
             .map(|name| unsafe { TryFromStringSlice::try_from_slice(name) })
             .transpose();
-    let result = row_id_col_name
-        .and_then(|row_id_col_name| {
-            Ok(RowTrackingMetadataColumns {
-                row_id_col_name,
-                row_commit_version_col_name: row_commit_version_col_name?,
+        let row_commit_version_col_name =
+            Option::<&KernelStringSlice>::from(&columns.row_commit_version_col_name)
+                .map(|name| unsafe { TryFromStringSlice::try_from_slice(name) })
+                .transpose();
+        row_id_col_name
+            .and_then(|row_id_col_name| {
+                Ok(RowTrackingMetadataColumns {
+                    row_id_col_name,
+                    row_commit_version_col_name: row_commit_version_col_name?,
+                })
             })
-        })
-        .map(|columns| Box::new(builder.with_row_tracking_columns(columns)).into());
+            .map(|columns| Box::new(builder.with_row_tracking_columns(columns)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -206,9 +215,11 @@ pub unsafe extern "C" fn write_context_builder_build(
     builder: Handle<ExclusiveWriteContextBuilder>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedWriteContext>> {
-    let builder = unsafe { builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = builder.build().map(|context| Arc::new(context).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { builder.into_inner() };
+        builder.build().map(|context| Arc::new(context).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -276,12 +287,13 @@ pub unsafe extern "C" fn update_table_txn_get_unpartitioned_write_context(
     txn: Handle<ExclusiveUpdateTableTransaction>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedWriteContext>> {
-    let txn = unsafe { txn.as_ref() };
     let engine = unsafe { engine.as_ref() };
-    let result = txn
-        .write_state()
-        .and_then(|state| state.write_context_builder().build())
-        .map(|context| Arc::new(context).into());
+    let result = catch_panic(|| {
+        let txn = unsafe { txn.as_ref() };
+        txn.write_state()
+            .and_then(|state| state.write_context_builder().build())
+            .map(|context| Arc::new(context).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -298,12 +310,13 @@ pub unsafe extern "C" fn create_table_txn_get_unpartitioned_write_context(
     txn: Handle<ExclusiveCreateTableTransaction>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedWriteContext>> {
-    let txn = unsafe { txn.as_ref() };
     let engine = unsafe { engine.as_ref() };
-    let result = txn
-        .write_state()
-        .and_then(|state| state.write_context_builder().build())
-        .map(|context| Arc::new(context).into());
+    let result = catch_panic(|| {
+        let txn = unsafe { txn.as_ref() };
+        txn.write_state()
+            .and_then(|state| state.write_context_builder().build())
+            .map(|context| Arc::new(context).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -331,18 +344,20 @@ pub unsafe extern "C" fn update_table_txn_get_partitioned_write_context(
     partition_values: Handle<ExclusivePartitionValueMap>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedWriteContext>> {
-    let txn = unsafe { txn.as_ref() };
-    let partition_values = unsafe { partition_values.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = partitioned_write_context_impl(
-        |pv| {
-            txn.write_state()?
-                .write_context_builder()
-                .with_partition_values(pv)
-                .build()
-        },
-        *partition_values,
-    );
+    let result = catch_panic(|| {
+        let partition_values = unsafe { partition_values.into_inner() };
+        let txn = unsafe { txn.as_ref() };
+        partitioned_write_context_impl(
+            |pv| {
+                txn.write_state()?
+                    .write_context_builder()
+                    .with_partition_values(pv)
+                    .build()
+            },
+            *partition_values,
+        )
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -360,18 +375,20 @@ pub unsafe extern "C" fn create_table_txn_get_partitioned_write_context(
     partition_values: Handle<ExclusivePartitionValueMap>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedWriteContext>> {
-    let txn = unsafe { txn.as_ref() };
-    let partition_values = unsafe { partition_values.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let result = partitioned_write_context_impl(
-        |pv| {
-            txn.write_state()?
-                .write_context_builder()
-                .with_partition_values(pv)
-                .build()
-        },
-        *partition_values,
-    );
+    let result = catch_panic(|| {
+        let partition_values = unsafe { partition_values.into_inner() };
+        let txn = unsafe { txn.as_ref() };
+        partitioned_write_context_impl(
+            |pv| {
+                txn.write_state()?
+                    .write_context_builder()
+                    .with_partition_values(pv)
+                    .build()
+            },
+            *partition_values,
+        )
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -544,11 +561,13 @@ pub unsafe extern "C" fn resolve_file_path(
     allocate_fn: AllocateStringFn,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<NullableCvoid> {
-    let write_context = unsafe { write_context.as_ref() };
     let engine = unsafe { engine.as_ref() };
-    let file_url: KernelResult<&str> = unsafe { TryFromStringSlice::try_from_slice(&file_url) };
-    let result = resolve_file_path_impl(write_context, file_url)
-        .map(|path| allocate_fn(kernel_string_slice!(path)));
+    let result = catch_panic(|| {
+        let write_context = unsafe { write_context.as_ref() };
+        let file_url: KernelResult<&str> = unsafe { TryFromStringSlice::try_from_slice(&file_url) };
+        resolve_file_path_impl(write_context, file_url)
+            .map(|path| allocate_fn(kernel_string_slice!(path)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 

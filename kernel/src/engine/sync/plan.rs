@@ -43,7 +43,7 @@ use crate::plans::ir::nodes::{
     ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
-use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult, ScopedPlanExecutor};
+use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{ArrayType, DataType, SchemaRef, StructType};
 use crate::{
     EvaluationHandler as _, FileMeta, FilteredEngineData, KernelError, KernelResult,
@@ -58,23 +58,19 @@ use crate::{
 /// All I/O is performed synchronously via [`futures::executor::block_on`]; cloud-backed stores are
 /// not supported (see [`super`] module docs).
 ///
+/// Each new executor has its own store for retained relations. Clones share the store, and
+/// dropping its last owner releases the retained relations.
+///
 /// [`JsonHandler`]: crate::JsonHandler
 /// [`ParquetHandler`]: crate::ParquetHandler
 #[derive(Clone)]
 pub struct SyncPlanExecutor {
     storage: Arc<SyncStorageHandler>,
+    relation_store: Arc<Mutex<HashMap<RelationId, RetainedRelation>>>,
 }
 
-// Distinct IDs prevent a ref from another scope from resolving to a local relation.
+// Distinct IDs prevent a ref from another executor from resolving to a local relation.
 static NEXT_RELATION_ID: AtomicU64 = AtomicU64::new(0);
-
-/// A synchronous plan executor that retains relations for its own lifetime.
-pub struct ScopedSyncPlanExecutor {
-    executor: SyncPlanExecutor,
-    relation_store: RelationStore,
-}
-
-type RelationStore = Mutex<HashMap<RelationId, RetainedRelation>>;
 
 struct RetainedRelation {
     schema: SchemaRef,
@@ -88,20 +84,11 @@ impl SyncPlanExecutor {
     pub fn new(store: Option<Arc<DynObjectStore>>) -> Self {
         Self {
             storage: Arc::new(SyncStorageHandler::new(store)),
+            relation_store: Default::default(),
         }
     }
 
-    /// Returns an executor that retains relations until the scope is dropped.
-    pub fn get_scoped(&self) -> ScopedSyncPlanExecutor {
-        ScopedSyncPlanExecutor {
-            executor: self.clone(),
-            relation_store: Mutex::new(HashMap::new()),
-        }
-    }
-}
-
-impl ScopedSyncPlanExecutor {
-    /// Retains an Arrow batch and returns a ref readable until this scope is dropped.
+    /// Retains an Arrow batch and returns a ref readable by this executor and its clones.
     /// `name` is prepended to the relation ID as a debug hint.
     ///
     /// Returns an error if `schema` differs from the batch schema or retention fails.
@@ -111,7 +98,7 @@ impl ScopedSyncPlanExecutor {
         schema: SchemaRef,
         record_batch: RecordBatch,
     ) -> KernelResult<RelationRef> {
-        retain_relation(&self.relation_store, name, schema, vec![record_batch])
+        self.retain_relation(name, schema, vec![record_batch])
     }
 }
 
@@ -124,37 +111,20 @@ impl Default for SyncPlanExecutor {
 
 impl PlanExecutor for SyncPlanExecutor {
     fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
-        self.execute_op_with_relation_store(op, None)
+        match op {
+            Operation::IoOperation(io_op) => self.execute_io(io_op),
+            Operation::QueryPlan(query) => self.execute_query(query),
+        }
     }
-}
 
-impl PlanExecutor for ScopedSyncPlanExecutor {
-    fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
-        self.executor
-            .execute_op_with_relation_store(op, Some(&self.relation_store))
-    }
-}
-
-impl ScopedPlanExecutor for ScopedSyncPlanExecutor {
     fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
         let schema = Arc::clone(&plan.schema);
-        let batches = self.executor.eval_plan(plan, Some(&self.relation_store))?;
-        retain_relation(&self.relation_store, name, schema, batches)
+        let batches = self.eval_plan(plan)?;
+        self.retain_relation(name, schema, batches)
     }
 }
 
 impl SyncPlanExecutor {
-    fn execute_op_with_relation_store(
-        &self,
-        op: Operation,
-        relation_store: Option<&RelationStore>,
-    ) -> KernelResult<PlanResult> {
-        match op {
-            Operation::IoOperation(io_op) => self.execute_io(io_op),
-            Operation::QueryPlan(query) => self.execute_query(query, relation_store),
-        }
-    }
-
     fn execute_io(&self, op: IoOperation) -> KernelResult<PlanResult> {
         match op {
             IoOperation::FileListing { url, end } => {
@@ -200,26 +170,18 @@ impl SyncPlanExecutor {
 
     /// Evaluates `query` by materializing each node's output in slice (topological) order, then
     /// streams the terminal (last) node's batches to the caller.
-    fn execute_query(
-        &self,
-        query: Plan,
-        relation_store: Option<&RelationStore>,
-    ) -> KernelResult<PlanResult> {
-        let terminal = self.eval_plan(query, relation_store)?;
+    fn execute_query(&self, query: Plan) -> KernelResult<PlanResult> {
+        let terminal = self.eval_plan(query)?;
         let batches = terminal
             .into_iter()
             .map(|batch| Ok(Box::new(ArrowEngineData::new(batch)) as _));
         Ok(PlanResult::Data(Box::new(batches)))
     }
 
-    fn eval_plan(
-        &self,
-        plan: Plan,
-        relation_store: Option<&RelationStore>,
-    ) -> KernelResult<Vec<RecordBatch>> {
+    fn eval_plan(&self, plan: Plan) -> KernelResult<Vec<RecordBatch>> {
         let mut outputs: Vec<Vec<RecordBatch>> = Vec::with_capacity(plan.nodes.len());
         for node in plan.nodes {
-            let output = self.eval_node(node, &outputs, relation_store)?;
+            let output = self.eval_node(node, &outputs)?;
             // Every consumer, including the caller of the final node, sees nested children with
             // their ancestors' null masks applied. Project can introduce new nullable structs.
             outputs.push(
@@ -240,7 +202,6 @@ impl SyncPlanExecutor {
         &self,
         node: PlanNode,
         results: &[Vec<RecordBatch>],
-        relation_store: Option<&RelationStore>,
     ) -> KernelResult<Vec<RecordBatch>> {
         let PlanNode { op, inputs } = node;
         match op {
@@ -255,9 +216,7 @@ impl SyncPlanExecutor {
                 schema,
             }) => self.eval_scan(FileType::Parquet, files, file_constant_columns, schema),
             Operator::Values(values) => Ok(vec![values_to_record_batch(values)?]),
-            Operator::RelationSource(relation_ref) => {
-                self.eval_relation_source(&relation_ref, relation_store)
-            }
+            Operator::RelationSource(relation_ref) => self.eval_relation_source(&relation_ref),
             Operator::UnionAll(_) => Ok(Vec::from_iter(
                 inputs.iter().flat_map(|&i| results[i].iter().cloned()),
             )),
@@ -454,15 +413,9 @@ impl SyncPlanExecutor {
         )
     }
 
-    fn eval_relation_source(
-        &self,
-        relation_ref: &RelationRef,
-        relation_store: Option<&RelationStore>,
-    ) -> KernelResult<Vec<RecordBatch>> {
-        let relation_store = relation_store.ok_or_else(|| {
-            KernelError::unsupported("RelationSource requires an executor that can store relations")
-        })?;
-        let retained_relations = relation_store
+    fn eval_relation_source(&self, relation_ref: &RelationRef) -> KernelResult<Vec<RecordBatch>> {
+        let retained_relations = self
+            .relation_store
             .lock()
             .map_err(|_| KernelError::internal_error("retained relations mutex poisoned"))?;
         let retained = retained_relations.get(relation_ref.id()).ok_or_else(|| {
@@ -481,30 +434,30 @@ impl SyncPlanExecutor {
         // RecordBatch clones share their Arrow arrays and is relatively cheap.
         Ok(retained.batches.clone())
     }
-}
 
-fn retain_relation(
-    relation_store: &RelationStore,
-    name: &str,
-    schema: SchemaRef,
-    batches: Vec<RecordBatch>,
-) -> KernelResult<RelationRef> {
-    validate_relation_batches(&schema, &batches)?;
-    let counter = NEXT_RELATION_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| KernelError::internal_error("relation id space exhausted"))?;
-    let id = format!("{name}-{counter}");
-    relation_store
-        .lock()
-        .map_err(|_| KernelError::internal_error("retained relations mutex poisoned"))?
-        .insert(
-            id.clone(),
-            RetainedRelation {
-                schema: schema.clone(),
-                batches,
-            },
-        );
-    Ok(RelationRef::new(id, schema))
+    fn retain_relation(
+        &self,
+        name: &str,
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> KernelResult<RelationRef> {
+        validate_relation_batches(&schema, &batches)?;
+        let counter = NEXT_RELATION_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| KernelError::internal_error("relation id space exhausted"))?;
+        let id = format!("{name}-{counter}");
+        self.relation_store
+            .lock()
+            .map_err(|_| KernelError::internal_error("retained relations mutex poisoned"))?
+            .insert(
+                id.clone(),
+                RetainedRelation {
+                    schema: schema.clone(),
+                    batches,
+                },
+            );
+        Ok(RelationRef::new(id, schema))
+    }
 }
 
 fn validate_relation_batches(schema: &SchemaRef, batches: &[RecordBatch]) -> KernelResult<()> {
@@ -799,6 +752,7 @@ mod tests {
     use crate::plans::ir::nodes::{Agg, StatsAgg};
     use crate::plans::{PlanBuilder, PlanExecutorExt};
     use crate::schema::{MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref};
+    use crate::unit_test_utils::assert_result_error_with_message;
 
     fn write_plan(
         inputs: impl IntoIterator<Item = PlanBuilder>,
@@ -824,7 +778,7 @@ mod tests {
     }
 
     fn write_and_check_output(
-        executor: &ScopedSyncPlanExecutor,
+        executor: &SyncPlanExecutor,
         plan: Plan,
         expected_rows: &[&str],
         expected_stats: &[&str],
@@ -863,7 +817,6 @@ mod tests {
             Ok(Box::new(ArrowEngineData::new(metadata)) as Box<dyn crate::EngineData>)
         });
         let meta = FileMeta::collect_batches(data)?;
-        let executor = &executor.executor;
         assert_eq!(meta, executor.storage.head(&path)?);
         assert_eq!(
             meta.size,
@@ -874,7 +827,7 @@ mod tests {
             FileType::Parquet => PlanBuilder::scan_parquet([meta], &[], schema),
         }?
         .build()?;
-        let batches = executor.eval_plan(scan, None)?;
+        let batches = executor.eval_plan(scan)?;
         for batch in &batches {
             assert_eq!(batch.schema().as_ref(), &read_schema);
         }
@@ -895,7 +848,8 @@ mod tests {
         } else {
             Url::from_file_path(dir.path().join("nested/output")).unwrap()
         };
-        let executor = SyncPlanExecutor::new(in_memory.then(|| Arc::new(InMemory::new()) as _));
+        let store = in_memory.then(|| Arc::new(InMemory::new()) as Arc<DynObjectStore>);
+        let executor = SyncPlanExecutor::new(store.clone());
         let schema = schema_ref! { not_null "id": LONG };
         let first = PlanBuilder::union_all([
             PlanBuilder::values(schema.clone(), vec![vec![0i64.into()]])?,
@@ -923,7 +877,7 @@ mod tests {
             "+----+",
         ];
         let batches = write_and_check_output(
-            &executor.get_scoped(),
+            &executor,
             write_plan(
                 [
                     empty.clone(),
@@ -961,6 +915,7 @@ mod tests {
             ids[5..].sort_unstable();
             assert_eq!(ids, [6, 7, 2, 3, 4, 6, 7]);
         }
+        let executor = SyncPlanExecutor::new(store);
         let replacement = PlanBuilder::values(schema.clone(), vec![vec![9i64.into()]])?;
         let replacement = write_plan([replacement], &path, overwrite, ordered, file_type)?;
         if overwrite {
@@ -972,7 +927,7 @@ mod tests {
                 "| 9  |",
                 "+----+",
             ];
-            write_and_check_output(&executor.get_scoped(), replacement, expected_rows, &[])?;
+            write_and_check_output(&executor, replacement, expected_rows, &[])?;
         } else {
             let result = executor.execute_op(Operation::QueryPlan(replacement));
             assert!(matches!(result, Err(KernelError::FileAlreadyExists(_))));
@@ -1138,14 +1093,13 @@ mod tests {
             r#"{"amount":10,"stats":{"numRecords":2},"items":{"x":[{"number":1},null]},"region":"US"}"#,
             r#"{"region":"FR"}"#,
         ]), input_schema.clone())?;
-        let scoped = executor.get_scoped();
-        let rows = PlanBuilder::relation_source(scoped.create_ref("rows", input_schema, batch)?);
+        let rows = PlanBuilder::relation_source(executor.create_ref("rows", input_schema, batch)?);
         let plan = PlanBuilder::write_parquet(
             [rows.clone(), rows],
             WriteParquet::new(write_schema, path.clone()).with_stats_agg(stats_agg),
         )?
         .build()?;
-        write_and_check_output(&scoped, plan, expected_write, expected_stats)?;
+        write_and_check_output(&executor, plan, expected_write, expected_stats)?;
         let reader =
             ParquetRecordBatchReaderBuilder::try_new(get_bytes(executor.storage.store(), &path)?)?;
         let fields = reader.parquet_schema().root_schema().get_fields();
@@ -1220,7 +1174,7 @@ mod tests {
                 "| 7    |",
                 "+------+",
             ];
-            write_and_check_output(&executor.get_scoped(), write?.build()?, expected_rows, expected_stats)?;
+            write_and_check_output(&executor, write?.build()?, expected_rows, expected_stats)?;
         }
         Ok(())
     }
@@ -1262,13 +1216,12 @@ mod tests {
                 .with_metadata([("parquet.field.id", 10i64)])),
         };
         let batch = parse_json_impl(&StringArray::from(vec![file]), schema.clone())?;
-        let scoped = executor.get_scoped();
         let prefix = parse_json_impl(&StringArray::from(vec!["{}"]), schema.clone())?;
         let inputs = [&prefix, &batch]
             .into_iter()
             .skip(usize::from(!valid_prefix))
             .map(|batch| {
-                scoped
+                executor
                     .create_ref("file", schema.clone(), batch.clone())
                     .map(PlanBuilder::relation_source)
             })
@@ -1279,7 +1232,7 @@ mod tests {
         )?
         .project_file_meta()?
         .build()?;
-        let result = scoped.execute_plan_into::<FileMeta>(write);
+        let result = executor.execute_plan_into::<FileMeta>(write);
         let problem = if cfg!(feature = "arrow-60") {
             problem
         } else {
@@ -1308,7 +1261,7 @@ mod tests {
                 (11..17).map(Some).collect::<Vec<_>>()
             );
             let scan = PlanBuilder::scan_parquet([file], &[], schema)?.build()?;
-            let actual = executor.eval_plan(scan, None)?;
+            let actual = executor.eval_plan(scan)?;
             assert_eq!(actual.len(), 1);
             assert_eq!(actual[0].schema(), batch.schema());
             assert_eq!(actual[0].num_rows(), 1 + usize::from(valid_prefix));
@@ -1319,45 +1272,41 @@ mod tests {
     }
 
     #[test]
-    fn scoped_executor_creates_ref_from_arrow_batch() -> KernelResult<()> {
+    fn create_ref_checks_batch_schema_and_shares_the_relation_with_clones() -> KernelResult<()> {
+        // GIVEN: two handles to an executor and a batch to retain.
         let executor = SyncPlanExecutor::default();
-        let scoped = executor.get_scoped();
+        let reader = executor.clone();
         let schema = schema_ref! { nullable "id": LONG };
         let batch = RecordBatch::try_new(
             Arc::new(schema.as_ref().try_into_arrow()?),
             vec![Arc::new(Int64Array::from(vec![1, 2]))],
         )?;
 
+        // WHEN: the caller supplies a different schema.
         let wrong_schema = schema_ref! { nullable "other": LONG };
-        let error = scoped
+        let error = executor
             .create_ref("arrow-batch", wrong_schema, batch.clone())
             .expect_err("a mismatched schema must be rejected");
+        // THEN: the executor reports the mismatch.
         assert!(
             error
                 .to_string()
                 .contains("record batch schema does not match")
         );
 
-        let relation_ref = scoped.create_ref("arrow-batch", schema, batch.clone())?;
+        // WHEN: the caller retains the batch with its actual schema and drops the writer.
+        let relation_ref = executor.create_ref("arrow-batch", schema, batch.clone())?;
         assert!(relation_ref.id().starts_with("arrow-batch-"));
-        let query = PlanBuilder::relation_source(relation_ref.clone()).build()?;
-        let scoped_batches: Vec<RecordBatch> = scoped
+        drop(executor);
+
+        // THEN: the surviving clone can still read the original batch.
+        let query = PlanBuilder::relation_source(relation_ref).build()?;
+        let batches: Vec<RecordBatch> = reader
             .execute_op(Operation::QueryPlan(query))?
             .into_data()?
             .map(|data| data.try_into_record_batch())
             .collect::<KernelResult<_>>()?;
-        assert_eq!(scoped_batches, vec![batch]);
-
-        let query = PlanBuilder::relation_source(relation_ref).build()?;
-        let error = executor
-            .execute_op(Operation::QueryPlan(query))
-            .err()
-            .expect("the unscoped executor must reject a scope's relation");
-        assert!(
-            error
-                .to_string()
-                .contains("requires an executor that can store relations")
-        );
+        assert_eq!(batches, vec![batch]);
         Ok(())
     }
 
@@ -1373,8 +1322,8 @@ mod tests {
             Arc::new(schema.as_ref().try_into_arrow()?),
             vec![Arc::new(nested)],
         )?;
-        let scoped = SyncPlanExecutor::default().get_scoped();
-        let source = scoped.create_ref("nested", schema, batch)?;
+        let executor = SyncPlanExecutor::default();
+        let source = executor.create_ref("nested", schema, batch)?;
 
         let path = column_name!("nested.value");
         let aggregate = PlanBuilder::relation_source(source)
@@ -1389,9 +1338,7 @@ mod tests {
                     )
             })?
             .build()?;
-        let batches = scoped
-            .executor
-            .eval_plan(aggregate, Some(&scoped.relation_store))?;
+        let batches = executor.eval_plan(aggregate)?;
         let values: Vec<_> = batches[0]
             .columns()
             .iter()
@@ -1428,7 +1375,7 @@ mod tests {
                 .aggregate_as(Agg::first_non_null(column_name!("nested.value")), "first")
         })?
         .build()?;
-        let batches = SyncPlanExecutor::default().eval_plan(plan, None)?;
+        let batches = SyncPlanExecutor::default().eval_plan(plan)?;
         let count = batches[0]
             .column(0)
             .as_any()
@@ -1456,8 +1403,8 @@ mod tests {
             Arc::new(schema.as_ref().try_into_arrow()?),
             vec![Arc::new(nested)],
         )?;
-        let scoped = SyncPlanExecutor::default().get_scoped();
-        let source = scoped.create_ref("nested", schema, batch)?;
+        let executor = SyncPlanExecutor::default();
+        let source = executor.create_ref("nested", schema, batch)?;
         let plan = PlanBuilder::relation_source(source)
             .filter(Predicate::is_not_null(col!("nested.value")))?
             .project(
@@ -1465,15 +1412,244 @@ mod tests {
                 schema_ref! { nullable "value": LONG },
             )?
             .build()?;
-        let output = scoped
-            .executor
-            .eval_plan(plan, Some(&scoped.relation_store))?;
+        let output = executor.eval_plan(plan)?;
         let values = output[0]
             .column(0)
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(values.iter().collect::<Vec<_>>(), [Some(7)]);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_map_projects_aggregate_counts_and_bytes_as_strings() -> KernelResult<()> {
+        // GIVEN: two file sizes whose aggregate values are computed during execution.
+        let source = PlanBuilder::values(
+            schema_ref! { not_null "size": LONG },
+            vec![vec![3_i64.into()], vec![8_i64.into()]],
+        )?
+        .aggregate_ungrouped(|a| {
+            a.aggregate_as(Agg::count_star(), "count")
+                .aggregate_as(Agg::sum(column_name!("size")), "bytes")
+        })?;
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
+        // WHEN: the aggregate columns become string values in a typed map.
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(
+                    map_type.clone(),
+                    [
+                        (
+                            lit("numFiles"),
+                            Expression::cast(col!("count"), DataType::STRING),
+                        ),
+                        (
+                            lit("sizeInBytes"),
+                            Expression::cast(col!("bytes"), DataType::STRING),
+                        ),
+                    ],
+                )]),
+                schema_ref! { not_null "tags": (map_type) },
+            )?
+            .build()?;
+        let batches = SyncPlanExecutor::default()
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        // THEN: one present map holds the actual count and byte total, without type coercion.
+        assert_eq!(batches.len(), 1);
+        let map = batches[0].column(0).as_map();
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.value_offsets(), &[0, 2]);
+        assert_eq!(
+            map.keys().as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("numFiles"), Some("sizeInBytes")]
+        );
+        assert_eq!(
+            map.values().as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("2"), Some("11")]
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    fn typed_map_projects_present_runtime_entries(
+        #[values(false, true)] nullable: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: keys and values vary per row, with a numeric value requiring an explicit cast.
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, nullable);
+        let source = PlanBuilder::values(
+            schema_ref! { not_null "key": STRING, not_null "count": LONG },
+            vec![
+                vec!["first".into(), 3i64.into()],
+                vec!["second".into(), 8i64.into()],
+            ],
+        )?;
+        // WHEN: the sync executor projects a typed MAP without inferring its type from operands.
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(
+                    map_type.clone(),
+                    [(
+                        col!("key"),
+                        Expression::cast(col!("count"), DataType::STRING),
+                    )],
+                )]),
+                schema_ref! { not_null "tags": (map_type.clone()) },
+            )?
+            .build()?;
+        let batches = SyncPlanExecutor::default()
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        // THEN: maps are present, retain declared nullability, and contain the runtime values.
+        let map = batches[0].column(0).as_map();
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.value_offsets(), &[0, 1, 2]);
+        assert_eq!(
+            map.keys().as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("first"), Some("second")]
+        );
+        assert_eq!(
+            map.values().as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("3"), Some("8")]
+        );
+        assert_eq!(map.entries().fields()[1].is_nullable(), nullable);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty_nonnullable(false, true)]
+    #[case::empty_nullable(true, true)]
+    #[case::nullable_values(true, false)]
+    fn typed_map_preserves_empty_and_nullable_values(
+        #[case] nullable: bool,
+        #[case] empty: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: nullable runtime values, including a typed NULL, and an explicit MAP type.
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, nullable);
+        let source = PlanBuilder::values(
+            schema_ref! { not_null "key": STRING, nullable "value": STRING },
+            vec![
+                vec!["first".into(), Scalar::null(DataType::STRING)],
+                vec!["second".into(), "present".into()],
+            ],
+        )?;
+        let entries = if empty {
+            vec![]
+        } else {
+            vec![(col!("key"), col!("value"))]
+        };
+        // WHEN: an empty or nullable MAP is projected for each row.
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(map_type.clone(), entries)]),
+                schema_ref! { not_null "tags": (map_type) },
+            )?
+            .build()?;
+        let batches = SyncPlanExecutor::default()
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        // THEN: empty and nullable maps are present and retain their declared value nullability.
+        let map = batches[0].column(0).as_map();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.entries().fields()[1].is_nullable(), nullable);
+        assert_eq!(
+            map.value_offsets(),
+            if empty { &[0, 0, 0] } else { &[0, 1, 2] }
+        );
+        if !empty {
+            assert_eq!(
+                map.values().as_string::<i32>().iter().collect::<Vec<_>>(),
+                [None, Some("present")]
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::wrong_key_type(lit(1), lit("value"), false, "Incorrect datatype")]
+    #[case::wrong_value_type(lit("key"), col!("number"), false, "Incorrect datatype")]
+    #[case::null_key(col!("null"), lit("value"), false, "declares non-nullable elements")]
+    #[case::null_literal_key(
+        null_lit(DataType::STRING),
+        lit("value"),
+        false,
+        "declares non-nullable elements"
+    )]
+    #[case::literal_duplicate(
+        lit("fixed"),
+        lit("value"),
+        true,
+        "Map expression contains duplicate keys"
+    )]
+    #[case::runtime_duplicate(col!("key"), lit("value"), true, "Map expression contains duplicate keys")]
+    #[case::forbidden_null_value(lit("key"), col!("null"), false, "declares non-nullable elements")]
+    fn typed_map_rejects_invalid_runtime_entries(
+        #[case] key: Expression,
+        #[case] value: Expression,
+        #[case] extra: bool,
+        #[case] expected_error: &str,
+    ) -> KernelResult<()> {
+        // GIVEN: invalid producer input with a strict string-to-string declaration.
+        let source = PlanBuilder::values(
+            schema_ref! { not_null "key": STRING, nullable "null": STRING, not_null "number": LONG },
+            vec![
+                vec!["other".into(), Scalar::null(DataType::STRING), 3i64.into()],
+                vec!["fixed".into(), Scalar::null(DataType::STRING), 8i64.into()],
+            ],
+        )?;
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, false);
+        let mut entries = vec![(key, value)];
+        if extra {
+            entries.push((lit("fixed"), lit("second")));
+        }
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(map_type.clone(), entries)]),
+                schema_ref! { not_null "tags": (map_type) },
+            )?
+            .build()?;
+        // WHEN: the reference executor evaluates the invalid MAP.
+        let result = SyncPlanExecutor::default().execute_op(Operation::QueryPlan(plan));
+        // THEN: invalid construction fails instead of producing corrupt tags or coercing input.
+        assert_result_error_with_message(result, expected_error);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::non_map(DataType::STRING)]
+    #[case::wrong_declared_key(MapType::new(DataType::LONG, DataType::STRING, true).into())]
+    #[case::wrong_declared_value(MapType::new(DataType::STRING, DataType::LONG, true).into())]
+    #[case::wrong_declared_nullability(MapType::new(DataType::STRING, DataType::STRING, false).into())]
+    fn typed_map_rejects_incompatible_projection_type(
+        #[case] output: DataType,
+    ) -> KernelResult<()> {
+        // GIVEN: the requested projection type disagrees with the MAP declaration.
+        let source =
+            PlanBuilder::values(schema_ref! { not_null "id": LONG }, vec![vec![1i64.into()]])?;
+        let plan = source
+            .project(
+                Expression::struct_from([Expression::map_from_entries(
+                    MapType::new(DataType::STRING, DataType::STRING, true),
+                    [(lit("key"), lit("value"))],
+                )]),
+                schema_ref! { not_null "tags": (output) },
+            )?
+            .build()?;
+        // WHEN: the reference executor evaluates the projection.
+        let result = SyncPlanExecutor::default().execute_op(Operation::QueryPlan(plan));
+        // THEN: it rejects the incompatible type rather than silently changing the declaration.
+        assert_result_error_with_message(
+            result,
+            "Map result type does not match its declared map type",
+        );
         Ok(())
     }
 
@@ -1509,7 +1685,7 @@ mod tests {
             },
         )?
         .build()?;
-        let batches = SyncPlanExecutor::default().eval_plan(plan, None)?;
+        let batches = SyncPlanExecutor::default().eval_plan(plan)?;
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
         assert_eq!(batch.num_rows(), 3);
@@ -1628,7 +1804,7 @@ mod tests {
             schema_ref! { nullable "value": LONG },
         )?
         .build()?;
-        let output = SyncPlanExecutor::default().eval_plan(plan, None)?;
+        let output = SyncPlanExecutor::default().eval_plan(plan)?;
         let values = output[0]
             .column(0)
             .as_any()
@@ -1639,13 +1815,13 @@ mod tests {
     }
 
     #[test]
-    fn scoped_executor_rejects_batches_that_differ_from_plan_schema() -> KernelResult<()> {
-        let scoped = SyncPlanExecutor::default().get_scoped();
+    fn executor_rejects_batches_that_differ_from_plan_schema() -> KernelResult<()> {
+        let executor = SyncPlanExecutor::default();
         let batch_schema = schema_ref! { nullable "id": LONG };
         let mut plan = PlanBuilder::values(batch_schema, vec![vec![1i64.into()]])?.build()?;
         plan.schema = schema_ref! { nullable "other": LONG };
 
-        let error = scoped
+        let error = executor
             .execute_and_retain("wrong-schema", plan)
             .expect_err("a mismatched plan schema must be rejected");
         assert!(
@@ -1653,14 +1829,13 @@ mod tests {
                 .to_string()
                 .contains("record batch schema does not match")
         );
-        assert!(scoped.relation_store.lock().unwrap().is_empty());
+        assert!(executor.relation_store.lock().unwrap().is_empty());
         Ok(())
     }
 
     #[test]
-    fn scoped_executor_retains_and_reuses_filtered_relations() -> KernelResult<()> {
+    fn executor_retains_and_reuses_filtered_relations() -> KernelResult<()> {
         let executor = SyncPlanExecutor::default();
-        let scoped = executor.get_scoped();
         let schema = schema_ref! { nullable "id": LONG };
         let source = PlanBuilder::values(
             schema.clone(),
@@ -1668,19 +1843,19 @@ mod tests {
         )?
         .filter(Predicate::from_expr(expr!(col("id") > 1i64)))?
         .build()?;
-        let first = scoped.execute_and_retain("filtered", source)?;
+        let first = executor.execute_and_retain("filtered", source)?;
         assert_eq!(first.schema(), &schema);
         assert!(first.id().starts_with("filtered-"));
 
         let second_source = PlanBuilder::relation_source(first.clone())
             .filter(Predicate::from_expr(expr!(col("id") < 3i64)))?
             .build()?;
-        let second = scoped.execute_and_retain("refiltered", second_source)?;
+        let second = executor.execute_and_retain("refiltered", second_source)?;
         assert_ne!(first.id(), second.id());
         assert_eq!(second.schema(), &schema);
 
         let query = PlanBuilder::relation_source(second).build()?;
-        let batches: Vec<RecordBatch> = scoped
+        let batches: Vec<RecordBatch> = executor
             .execute_op(Operation::QueryPlan(query))?
             .into_data()?
             .map(|data| data.try_into_record_batch())
@@ -1697,49 +1872,43 @@ mod tests {
     }
 
     #[test]
-    fn scoped_executors_isolate_relations_and_release_batches_on_drop() -> KernelResult<()> {
-        let executor = SyncPlanExecutor::default();
-        let first_scope = executor.get_scoped();
-        let second_scope = executor.get_scoped();
+    fn executors_isolate_relations_and_release_batches_on_drop() -> KernelResult<()> {
+        // GIVEN: separate executors retain different rows under the same debug name.
+        let first_executor = SyncPlanExecutor::default();
+        let second_executor = SyncPlanExecutor::default();
         let schema = schema_ref! { nullable "id": LONG };
-        let first = first_scope.execute_and_retain(
+        let first = first_executor.execute_and_retain(
             "shared",
             PlanBuilder::values(schema.clone(), vec![vec![1i64.into()]])?.build()?,
         )?;
-        let second = second_scope.execute_and_retain(
+        let second = second_executor.execute_and_retain(
             "shared",
             PlanBuilder::values(schema.clone(), vec![vec![2i64.into()]])?.build()?,
         )?;
         assert_ne!(first.id(), second.id());
 
+        // WHEN: the second executor tries to read the first executor's relation.
         let foreign = PlanBuilder::relation_source(first.clone()).build()?;
-        let error = second_scope
+        let error = second_executor
             .execute_op(Operation::QueryPlan(foreign))
             .err()
-            .expect("a scope must reject another scope's relation");
+            .expect("an executor must reject another executor's relation");
+        // THEN: the foreign ref cannot resolve to the second executor's rows.
         assert!(error.to_string().contains("unknown relation id"));
 
-        let unscoped = PlanBuilder::relation_source(first.clone()).build()?;
-        let error = executor
-            .execute_op(Operation::QueryPlan(unscoped))
-            .err()
-            .expect("the unscoped executor must reject a scope's relation");
-        assert!(
-            error
-                .to_string()
-                .contains("requires an executor that can store relations")
-        );
-
+        // WHEN: the first executor is dropped while both relation handles still exist.
         let weak_column = {
-            let retained_relations = first_scope.relation_store.lock().unwrap();
+            let retained_relations = first_executor.relation_store.lock().unwrap();
             let batch = &retained_relations.get(first.id()).unwrap().batches[0];
             Arc::downgrade(batch.column(0))
         };
-        drop(first_scope);
+        drop(first_executor);
+
+        // THEN: its batches are released and the second executor can still read its own relation.
         assert!(weak_column.upgrade().is_none());
 
         let query = PlanBuilder::relation_source(second).build()?;
-        let batches: Vec<RecordBatch> = second_scope
+        let batches: Vec<RecordBatch> = second_executor
             .execute_op(Operation::QueryPlan(query))?
             .into_data()?
             .map(|data| data.try_into_record_batch())
@@ -1749,18 +1918,17 @@ mod tests {
     }
 
     #[test]
-    fn scoped_executor_rejects_relation_ref_with_wrong_schema() -> KernelResult<()> {
+    fn executor_rejects_relation_ref_with_wrong_schema() -> KernelResult<()> {
         let executor = SyncPlanExecutor::default();
-        let scoped = executor.get_scoped();
         let schema = schema_ref! { nullable "id": LONG };
-        let retained = scoped.execute_and_retain(
+        let retained = executor.execute_and_retain(
             "wrong-schema",
             PlanBuilder::values(schema, vec![vec![1i64.into()]])?.build()?,
         )?;
         let wrong_schema = schema_ref! { nullable "other": LONG };
         let query =
             PlanBuilder::relation_source(RelationRef::new(retained.id(), wrong_schema)).build()?;
-        let error = scoped
+        let error = executor
             .execute_op(Operation::QueryPlan(query))
             .err()
             .expect("a relation ref with the wrong schema must fail");
@@ -1769,16 +1937,15 @@ mod tests {
     }
 
     #[test]
-    fn scoped_executor_retains_empty_relation_with_schema() -> KernelResult<()> {
+    fn executor_retains_empty_relation_with_schema() -> KernelResult<()> {
         let executor = SyncPlanExecutor::default();
-        let scoped = executor.get_scoped();
         let schema = schema_ref! { nullable "id": LONG };
         let empty = PlanBuilder::values(schema.clone(), vec![])?.build()?;
-        let retained = scoped.execute_and_retain("empty", empty)?;
+        let retained = executor.execute_and_retain("empty", empty)?;
         assert_eq!(retained.schema(), &schema);
 
         let query = PlanBuilder::relation_source(retained).build()?;
-        let batches: Vec<RecordBatch> = scoped
+        let batches: Vec<RecordBatch> = executor
             .execute_op(Operation::QueryPlan(query))?
             .into_data()?
             .map(|data| data.try_into_record_batch())

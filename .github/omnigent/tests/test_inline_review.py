@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -250,6 +251,129 @@ class InlineReviewTest(unittest.TestCase):
         for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues",
                         "Summary"):
             self.assertIn(section, contract)
+
+    def test_error_reviewer_is_registered_with_capacity_for_the_primary_roster(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        config = yaml.safe_load((reviewer_dir / "config.yaml").read_text())
+        agents = set(config["tools"]["agents"])
+        checked_in_agents = {
+            path.parent.name for path in (reviewer_dir / "agents").glob("*/config.yaml")
+        }
+        self.assertEqual(agents, checked_in_agents)
+        self.assertIn("error-validity-reviewer", agents)
+        workflow = (reviewer_dir.parents[1] / "workflows/ai-review.yml").read_text()
+        known_agents = re.search(r"known_agents = \((.*?)\)", workflow, re.DOTALL)
+        self.assertIsNotNone(known_agents)
+        self.assertEqual(set(re.findall(r'"([a-z-]+)"', known_agents.group(1))), agents)
+        dispatch_limit = config["guardrails"]["policies"]["spawn_bounds"]["function"][
+            "arguments"
+        ]["max_dispatches_per_turn"]
+        self.assertGreaterEqual(dispatch_limit, len(agents - {"disprove-reviewer"}))
+        orchestrator = _configured_prompt(reviewer_dir / "config.yaml")
+        self.assertIn("Dispatch `error-validity-reviewer`", orchestrator)
+
+    def test_error_reviewer_preserves_error_rules_and_read_only_output(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = _configured_prompt(
+            reviewer_dir / "agents/error-validity-reviewer/config.yaml"
+        )
+        for requirement in (
+            "kernel/error_catalog/delta-error-classes.json",
+            "kernel/error_catalog/selected-conditions.json",
+            "kernel/error_catalog/source.json",
+            "kernel/error_catalog/README.md",
+            "Prefer an applicable Delta catalog error",
+            "Check caller conversions",
+            "Check catchall errors",
+            "A blocking finding must identify a concrete",
+            "Keep error-type preferences non-blocking",
+            "Prefer `Result<T>` for new public fallible APIs",
+            "Suggest `Result<T>` when modifying an existing public API",
+            "allow a specific `KernelError`",
+            "non-blocking follow-up",
+            "a concrete correctness, diagnostic-loss, or compatibility problem",
+            "preferences are non-blocking",
+            "Return candidate findings to the orchestrator",
+            "Do not list correct error sites",
+            "coverage gaps, not findings",
+            "Return findings\nas text to the orchestrator",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
+        self.assertNotIn("Usage of a catchall error is a blocking change", instructions)
+
+    def test_error_reviewer_prefers_catalog_errors_even_without_rust_support(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = _configured_prompt(
+            reviewer_dir / "agents/error-validity-reviewer/config.yaml"
+        )
+        instructions = " ".join(instructions.split())
+        self.assertIn("Prefer an applicable Delta catalog error", instructions)
+        self.assertIn("kernel/src/error/delta_error.rs", instructions)
+        self.assertIn("kernel/src/error/delta_error_condition/", instructions)
+        self.assertIn(
+            "including conditions not yet exposed in Kernel", instructions
+        )
+        self.assertIn(
+            "selecting it for code generation, adding a corresponding `DeltaError` constructor, "
+            "and using it on the affected path",
+            instructions,
+        )
+        self.assertIn(
+            "Missing Rust support alone is not a reason to retain a specific `KernelError`",
+            instructions,
+        )
+        self.assertIn("Identify the affected signatures and callers", instructions)
+        self.assertNotIn("Prefer `DeltaError` already implemented in Kernel", instructions)
+        self.assertNotIn(
+            "Do not require a catalog or Rust API addition solely to replace a specific error",
+            instructions,
+        )
+        self.assertNotIn("allowed and encouraged", instructions)
+
+    def test_error_reviewer_omits_legacy_audit_format(self) -> None:
+        repository = Path(__file__).parents[3]
+        instructions = (
+            repository / ".agents/skills/delta-kernel-review/references/error-validity-reviewer.md"
+        ).read_text()
+        self.assertNotIn("repository: delta", instructions)
+        self.assertNotIn("spark/src/main/resources/error/delta-error-classes.json", instructions)
+        for legacy_instruction in (
+            "UNCHANGED_READ",
+            "error-validity.md",
+            "**VALID:**",
+            "**INVALID:**",
+            "**UNVERIFIED:**",
+        ):
+            with self.subTest(instruction=legacy_instruction):
+                self.assertNotIn(legacy_instruction, instructions)
+
+    def test_error_reviewer_centralizes_the_migration_caveat(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = _configured_prompt(
+            reviewer_dir / "agents/error-validity-reviewer/config.yaml"
+        )
+        rules, caveat = instructions.split("8. **Keep migrations proportional.**", 1)
+        self.assertNotIn("disproportionate", rules)
+        self.assertEqual(instructions.count("disproportionate"), 1)
+        self.assertIn("adopting a Delta error or `Result<T>`", caveat)
+        self.assertIn("otherwise unaffected public APIs and callers", caveat)
+
+    def test_error_guidance_allows_disproportionate_migrations_without_proving_impossibility(
+        self,
+    ) -> None:
+        repository = Path(__file__).parents[3]
+        paths = (
+            repository / "AGENTS.md",
+            repository / ".agents/skills/delta-kernel-review/references/error-validity-reviewer.md",
+        )
+        for path in paths:
+            with self.subTest(path=path.relative_to(repository)):
+                guidance = path.read_text()
+                self.assertIn("disproportionate migration", " ".join(guidance.split()))
+                self.assertNotIn("cannot be satisfied", guidance)
+                self.assertNotIn("`Result<T>` cannot satisfy", guidance)
 
     def test_every_reviewer_config_sets_reasoning_effort_valid_for_its_harness(
         self,

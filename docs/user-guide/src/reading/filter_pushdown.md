@@ -198,6 +198,28 @@ Kernel combines those results conservatively. Scalar evaluation has a different 
 `eval_pred_scalar` returns `Err` for unsupported evaluation and `Ok(None)` for a SQL NULL result.
 Opaque predicates can't be serialized; reconstruct them on each worker when distributing a scan.
 
+To let an opaque predicate skip files with collation bounds, request the bounds it compares
+with [`StatsOptions::with_collation_stats`], naming the collation by its exact
+`provider.name.version` identifier:
+
+```rust
+# extern crate delta_kernel;
+# use delta_kernel::expressions::column_name;
+# use delta_kernel::scan::StatsOptions;
+let stats = StatsOptions::json_only()
+    .with_collation_stats("icu.UNICODE_CI.75.1", [column_name!("name")]);
+```
+
+Pass these options to `ScanBuilder::with_stats` on the scan that takes the predicate. Your
+`as_data_skipping_predicate` then gets the bounds from the evaluator's
+`get_min_stat_with_collation` and `get_max_stat_with_collation`, and returns a predicate that
+compares them under the collation. If either method returns `None`, return `None`. Don't fall
+back to `get_min_stat` or `get_max_stat`, whose bounds follow UTF-8 byte order. A file that
+records no bounds under that identifier reads them as NULL, so your predicate must evaluate to
+NULL for a NULL bound. Otherwise Kernel skips that file.
+
+[`StatsOptions::with_collation_stats`]: https://docs.rs/delta_kernel/latest/delta_kernel/scan/struct.StatsOptions.html#method.with_collation_stats
+
 If you don't use opaque predicates, derive a conservative binary predicate before calling
 `ScanBuilder::with_predicate`:
 every row that is TRUE under the original filter must also be TRUE under the derived
