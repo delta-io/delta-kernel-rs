@@ -604,9 +604,13 @@ mod tests {
             },
         };
         // WHEN: the read transform is built.
-        let transform = build_collation_stats_read_transform(&requested, Some(&source))
-            .unwrap()
-            .unwrap();
+        let transform = build_collation_stats_read_transform(
+            &requested,
+            Some(&source),
+            UnaryExpressionOp::TO_JSON,
+        )
+        .unwrap()
+        .unwrap();
         // THEN: it reads the checkpoint's full collation stats and outputs the requested ones.
         assert_eq!(
             source_collation_stats(&transform.read_schema),
