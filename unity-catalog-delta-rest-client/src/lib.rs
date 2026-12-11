@@ -6,7 +6,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
+//! use unity_catalog_delta_rest_client::{ClientConfig, LoadTableClient, UCDeltaTableClient};
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {

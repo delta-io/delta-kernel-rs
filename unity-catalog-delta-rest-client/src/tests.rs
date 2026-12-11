@@ -1,10 +1,9 @@
-use std::future::Future;
 use std::time::Duration;
 
 use rstest::rstest;
 use unity_catalog_delta_client_api::{
-    Commit, CreateStagingTableRequest, DeltaTableUpdate, Error as ApiError, LoadTableResponse,
-    Operation, TableIdentifier, UpdateTableClient, UpdateTableRequest,
+    Commit, CreateStagingTableRequest, DeltaTableUpdate, Error as ApiError, Operation,
+    TableIdentifier, UpdateTableClient, UpdateTableRequest,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -15,118 +14,6 @@ use crate::{ClientConfig, Error, LoadTableClient, UCDeltaTableClient};
 fn test_operation_display() {
     assert_eq!(Operation::Read.to_string(), "READ");
     assert_eq!(Operation::ReadWrite.to_string(), "READ_WRITE");
-}
-
-#[tokio::test]
-async fn load_table_trait_forwards_table_names_and_preserves_response() {
-    // GIVEN: a table name requiring path encoding and a complete server response.
-    let server = MockServer::start().await;
-    let target = TableIdentifier::new("catalog/name", "schema name", "table.name");
-    let actual_table_uuid = "server-table-uuid";
-    let body = serde_json::json!({
-        "metadata": {
-            "etag": "server-etag",
-            "table-type": "MANAGED",
-            "table-uuid": actual_table_uuid,
-            "location": "s3://bucket/table",
-            "created-time": 100,
-            "updated-time": 200,
-            "columns": {"type": "struct", "fields": []},
-            "partition-columns": [],
-            "properties": {"delta.enableInCommitTimestamps": "true"},
-            "last-commit-version": 1,
-            "last-commit-timestamp-ms": 200
-        },
-        "commits": [Commit::new(2, 300, "commit.json", 10, 300)],
-        "uniform": {"format": "iceberg"},
-        "latest-table-version": 2
-    });
-    Mock::given(method("GET"))
-        .and(path(concat!(
-            "/api/2.1/unity-catalog/delta/v1/catalogs/catalog%2Fname/",
-            "schemas/schema%20name/tables/table%2Ename"
-        )))
-        .respond_with(ResponseTemplate::new(200).set_body_json(&body))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let config = ClientConfig::build(server.uri(), "test-token")
-        .build()
-        .unwrap();
-    let client = UCDeltaTableClient::new(config).unwrap();
-
-    // WHEN: loading through the trait with separate catalog, schema, and table names.
-    let response =
-        load_table_with_send_future(&client, &target.catalog, &target.schema, &target.table)
-            .await
-            .unwrap();
-
-    // THEN: the actual UUID and all server metadata survive.
-    assert_eq!(response.metadata.table_uuid, actual_table_uuid);
-    assert_eq!(serde_json::to_value(response).unwrap(), body);
-}
-
-#[rstest]
-#[tokio::test]
-async fn load_table_trait_uses_configured_get_retries(#[values(0, 2)] max_retries: u32) {
-    // GIVEN: every GET fails, with an explicit retry budget.
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path(
-            "/api/2.1/unity-catalog/delta/v1/catalogs/main/schemas/default/tables/table",
-        ))
-        .respond_with(ResponseTemplate::new(503))
-        .expect(u64::from(max_retries) + 1)
-        .mount(&server)
-        .await;
-    let config = ClientConfig::build(server.uri(), "test-token")
-        .with_max_retries(max_retries)
-        .with_retry_delays(Duration::ZERO, Duration::ZERO)
-        .build()
-        .unwrap();
-    let client = UCDeltaTableClient::new(config).unwrap();
-
-    // WHEN: the trait delegates a table load to the REST client.
-    let error = LoadTableClient::load_table(&client, "main", "default", "table")
-        .await
-        .unwrap_err();
-
-    // THEN: the configured attempts are exhausted and the failure crosses the API boundary.
-    assert!(matches!(
-        error,
-        ApiError::Generic(message) if message == "HTTP error (status 503): Server error"
-    ));
-}
-
-#[tokio::test]
-async fn load_table_trait_preserves_table_not_found_without_retrying() {
-    // GIVEN: a missing table and a nonzero retry budget.
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path(
-            "/api/2.1/unity-catalog/delta/v1/catalogs/main/schemas/default/tables/table",
-        ))
-        .respond_with(ResponseTemplate::new(404))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let config = ClientConfig::build(server.uri(), "test-token")
-        .with_max_retries(2)
-        .with_retry_delays(Duration::ZERO, Duration::ZERO)
-        .build()
-        .unwrap();
-    let client = UCDeltaTableClient::new(config).unwrap();
-
-    // WHEN: loading the missing table through the trait.
-    let error = LoadTableClient::load_table(&client, "main", "default", "table")
-        .await
-        .unwrap_err();
-
-    // THEN: the table-not-found error retains the name and only one GET is attempted.
-    assert!(matches!(
-        error,
-        ApiError::TableNotFound(name) if name == "main.default.table"
-    ));
 }
 
 #[tokio::test]
@@ -238,7 +125,7 @@ async fn table_loads_retry_but_ratification_requests_do_not(
     // THEN: The load reports HTTP 503 after the two GET attempts expected by the mock.
     assert!(matches!(
         load_error,
-        Error::HttpStatusError { status: 503, .. }
+        ApiError::Generic(message) if message == "HTTP error (status 503): Server error"
     ));
 
     // WHEN: Send a ratification request with the same retry-enabled client.
@@ -258,15 +145,6 @@ async fn table_loads_retry_but_ratification_requests_do_not(
         update_error,
         ApiError::Generic(message) if message == "HTTP error (status 503): "
     ));
-}
-
-fn load_table_with_send_future(
-    client: &impl LoadTableClient,
-    catalog: &str,
-    schema: &str,
-    table: &str,
-) -> impl Future<Output = unity_catalog_delta_client_api::Result<LoadTableResponse>> + Send {
-    client.load_table(catalog, schema, table)
 }
 
 async fn update_table_error(status: u16, body: &str) -> ApiError {

@@ -39,9 +39,8 @@ fn table_path(catalog: &str, schema: &str, table: &str) -> String {
 /// [`UpdateTableClient`] for table loads and ratification requests. Clones share the underlying
 /// HTTP connection pool.
 ///
-/// Use `LoadTableClient::load_table(&client, catalog, schema, table)` to load through the trait
-/// with backend-independent errors. Method-call syntax selects the inherent
-/// [`load_table`](Self::load_table) method, which returns REST-specific errors.
+/// Import [`LoadTableClient`] and [`UpdateTableClient`] to use their methods. Both return
+/// backend-independent API errors.
 #[derive(Debug, Clone)]
 pub struct UCDeltaTableClient {
     http_client: reqwest::Client,
@@ -65,29 +64,6 @@ impl UCDeltaTableClient {
             base_url: config.workspace_url.clone(),
             http_client,
             config,
-        }
-    }
-
-    /// `GET /delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}`:
-    /// fetch the table's metadata plus inline unpublished commits.
-    #[instrument(skip_all, fields(catalog = catalog.as_ref(), schema = schema.as_ref(), table = table.as_ref()))]
-    pub async fn load_table(
-        &self,
-        catalog: impl AsRef<str>,
-        schema: impl AsRef<str>,
-        table: impl AsRef<str>,
-    ) -> Result<LoadTableResponse> {
-        let (catalog, schema, table) = (catalog.as_ref(), schema.as_ref(), table.as_ref());
-        let url = self.base_url.join(&table_path(catalog, schema, table))?;
-
-        let response =
-            execute_with_retry(&self.config, || self.http_client.get(url.clone()).send()).await?;
-        match response.status() {
-            StatusCode::NOT_FOUND => Err(unity_catalog_delta_client_api::Error::TableNotFound(
-                format!("{catalog}.{schema}.{table}"),
-            )
-            .into()),
-            _ => handle_response(response).await,
         }
     }
 
@@ -209,15 +185,29 @@ impl UCDeltaTableClient {
 }
 
 impl LoadTableClient for UCDeltaTableClient {
+    #[instrument(skip(self))]
     async fn load_table(
         &self,
         catalog: &str,
         schema: &str,
         table: &str,
     ) -> unity_catalog_delta_client_api::Result<LoadTableResponse> {
-        UCDeltaTableClient::load_table(self, catalog, schema, table)
-            .await
-            .map_err(Into::into)
+        let result: crate::error::Result<LoadTableResponse> = async {
+            let url = self.base_url.join(&table_path(catalog, schema, table))?;
+
+            let response =
+                execute_with_retry(&self.config, || self.http_client.get(url.clone()).send())
+                    .await?;
+            match response.status() {
+                StatusCode::NOT_FOUND => Err(unity_catalog_delta_client_api::Error::TableNotFound(
+                    format!("{catalog}.{schema}.{table}"),
+                )
+                .into()),
+                _ => handle_response(response).await,
+            }
+        }
+        .await;
+        result.map_err(Into::into)
     }
 }
 
