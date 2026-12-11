@@ -2165,6 +2165,110 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::empty(None, false)]
+    #[case::registered(Some("0123456789abcdef"), false)]
+    #[case::invalid_id(Some("invalid"), false)]
+    #[case::invalid_visitor(None, true)]
+    #[tokio::test]
+    async fn expression_statistics_schema_validates_and_retains_transaction(
+        #[case] registration: Option<&str>,
+        #[case] invalid_visitor: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: registered result types supplied through the existing engine schema visitor.
+        let (table_url, _store, engine) =
+            setup_domain_metadata_table("ffi_expression_statistics", false).await?;
+        let txn = unsafe {
+            build_update_transaction(
+                table_url.as_str(),
+                &engine,
+                true,
+                "test",
+                KernelUpdateTableOperation::Write,
+            )
+        };
+        let fields: Vec<_> = registration
+            .map(|id| StructField::nullable(id, DataType::LONG))
+            .into_iter()
+            .collect();
+        let schema_input = EngineSchema {
+            schema: (&fields as *const Vec<StructField>).cast_mut().cast(),
+            visitor: if invalid_visitor {
+                visit_invalid_schema_not_struct
+            } else {
+                visit_test_schema
+            },
+        };
+
+        // WHEN: result types are decoded and validated without consuming the transaction.
+        let result = unsafe {
+            update_table_txn_stats_schema_with_extensions(
+                &txn,
+                FfiStringArray::empty(),
+                &schema_input,
+                engine.shallow_copy(),
+            )
+        };
+        if invalid_visitor {
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::SchemaError,
+                "Final returned id was not a struct",
+            );
+        } else if registration == Some("invalid") {
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::StatsValidationError,
+                "Invalid expression statistics registration ID",
+            );
+        } else {
+            let schema = ok_or_panic(result);
+            let schema_ref = unsafe { schema.as_ref() };
+            assert_eq!(
+                schema_ref.field("expressionStats").is_some(),
+                registration.is_some(),
+            );
+            unsafe { free_schema(schema) };
+        }
+        for null_transaction in [false, true] {
+            assert_extern_result_error_contains(
+                unsafe {
+                    update_table_txn_stats_schema_with_extensions(
+                        if null_transaction {
+                            std::ptr::null()
+                        } else {
+                            &txn
+                        },
+                        FfiStringArray::empty(),
+                        std::ptr::null(),
+                        engine.shallow_copy(),
+                    )
+                },
+                FFIKernelError::GenericError,
+                if null_transaction {
+                    "transaction must not be null"
+                } else {
+                    "expression result types must not be null"
+                },
+            );
+        }
+
+        // THEN: schema requests after every error still succeed on the original transaction.
+        let schema = ok_or_panic(unsafe {
+            update_table_txn_stats_schema_with_collations(
+                &txn,
+                FfiStringArray::empty(),
+                engine.shallow_copy(),
+            )
+        });
+        unsafe {
+            free_update_table_txn(txn);
+            free_schema(schema);
+            free_engine(engine);
+        }
+        Ok(())
+    }
+
     /// Create a [`CreateTableTransactionBuilder`] handle via the FFI, using the given schema
     /// fields. Returns `(table_path, engine_handle, builder_handle)`. The caller is responsible
     /// for freeing/consuming the engine and builder handles.
