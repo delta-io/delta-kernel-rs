@@ -107,9 +107,9 @@ impl Scan {
             return Ok(None);
         }
 
-        let planner = MetadataPlanner::try_from_scan(self)?.with_tombstones();
+        let mut planner = MetadataPlanner::try_from_scan(self)?.with_tombstones();
         let base = MetadataReplayBase::try_new_checkpoint(&self.snapshot, engine)?;
-        self.build_metadata_scan_plan_builder_with(base, planner)
+        self.build_metadata_scan_plan_builder_with(base, &mut planner)
     }
 
     /// Build the live-add metadata plan from checkpoint and commit actions.
@@ -124,7 +124,7 @@ impl Scan {
     pub(super) fn build_metadata_scan_plan_with(
         &self,
         base: MetadataReplayBase,
-        planner: MetadataPlanner<'_>,
+        planner: &mut MetadataPlanner<'_>,
     ) -> KernelResult<Option<Plan>> {
         let Some(builder) = self.build_metadata_scan_plan_builder_with(base, planner)? else {
             return Ok(None);
@@ -142,7 +142,7 @@ impl Scan {
     pub(super) fn build_metadata_scan_plan_builder_with(
         &self,
         base: MetadataReplayBase,
-        mut planner: MetadataPlanner<'_>,
+        planner: &mut MetadataPlanner<'_>,
     ) -> KernelResult<Option<PlanBuilder>> {
         let state = &self.state_info;
         if state.physical_predicate == PhysicalPredicate::StaticSkipAll {
@@ -176,7 +176,7 @@ impl Scan {
             version: self.snapshot.log_segment().checkpoint_version,
             info: shape.into().cloned().map(Arc::new),
         };
-        self.build_metadata_scan_plan_with(base, planner.clone())
+        self.build_metadata_scan_plan_with(base, &mut planner.clone())
     }
 }
 // === Helpers ===

@@ -458,8 +458,8 @@ fn commit_actions_plan(
     let commit_range = builder.build(engine)?;
     let files = commit_range
         .commit_files()?
+        .iter()
         .map(|path| {
-            let path = path?;
             Ok(ScanFile {
                 meta: path.location.clone(),
                 file_constants: vec![Scalar::Long(path.version_as_i64()?)],

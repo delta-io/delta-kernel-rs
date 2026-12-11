@@ -149,6 +149,16 @@ impl CommitRange {
         &self.table_root
     }
 
+    /// Resolved file metadata for a range built with commit validation enabled.
+    ///
+    /// Declarative plan builders use these paths as lazy scan sources; they do not read the commit
+    /// JSON while constructing the plan.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn commit_files(&self) -> KernelResult<&[ParsedLogPath]> {
+        self.require_commit_actions_supported("Commit file metadata access")?;
+        Ok(&self.commit_files)
+    }
+
     /// Iterator over the commits in the range, yielding one [`CommitAction`] per commit.
     ///
     /// - `engine`: performs the per-commit JSON reads.

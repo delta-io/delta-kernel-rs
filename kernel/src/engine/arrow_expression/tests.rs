@@ -2195,10 +2195,7 @@ fn deletion_vector_path_rejects_malformed_descriptors() {
     });
     let descriptor = Scalar::Struct(
         StructData::try_new(
-            DeletionVectorDescriptor::to_schema()
-                .fields()
-                .cloned()
-                .collect(),
+            Arc::new(DeletionVectorDescriptor::to_schema()),
             vec![
                 "invalid".into(),
                 "path".into(),
