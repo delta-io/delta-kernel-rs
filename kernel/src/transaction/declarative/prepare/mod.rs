@@ -1,5 +1,7 @@
 //! Prepares commit action relations for declarative transactions.
 
+mod dv;
+
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +20,10 @@ use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomai
 use crate::scan::log_replay::STATS_PARSED_NAME;
 use crate::schema::{DataType, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
-use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
+use crate::transaction::{
+    ADD_FILE_CLUSTERING_PROVIDER_FIELD, ADD_FILE_TAGS_FIELD, Declarative, NonfileCommitActions,
+    Transaction, mandatory_add_file_schema,
+};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 
 /// Ordered commit action relations and the domain changes they contain.
@@ -34,10 +39,8 @@ impl<S> Transaction<S, Declarative> {
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         nonfile: &NonfileCommitActions,
+        dvs: Option<&RelationRef>,
     ) -> KernelResult<CommitBatches> {
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported("Declarative DV update actions"));
-        }
         if self.is_adaptive_metadata_enabled() {
             return Err(KernelError::unsupported(
                 "Declarative adaptive metadata actions",
@@ -55,6 +58,17 @@ impl<S> Transaction<S, Declarative> {
 
         // Convert all staged changes into action relations
         let mut action_plans = Vec::new();
+        if let Some(dvs) = dvs {
+            let pairs =
+                PlanBuilder::relation_source(dvs.clone()).filter(col!("add").is_not_null())?;
+            for name in [ADD_NAME, REMOVE_NAME] {
+                action_plans.push(project_to_actions(
+                    pairs.clone(),
+                    name,
+                    Expression::column([name]),
+                )?);
+            }
+        }
         let staged_adds = &self.staged_data_changes.add_files;
         if !staged_adds.is_empty() {
             action_plans.push(prepare_add_files(
@@ -202,18 +216,32 @@ fn prepare_add_files(
     data_change: bool,
     row_tracking_info: Option<&RowTrackingInfo>,
 ) -> KernelResult<PlanBuilder> {
-    // Assumes all staged actions have already been validated by pre-commit checks (e.g.
-    // non-negative num_records, partition values, clusteringProvider, etc.).
-    // TODO: Add additional pre-commit checks to cover all of the above.
+    // Serialize each relation's stats in its own schema order before combining the adds.
+    let schema = schema_ref! {
+        ..(mandatory_add_file_schema().fields()),
+        nullable "stats": STRING,
+        (&ADD_FILE_TAGS_FIELD),
+        (&ADD_FILE_CLUSTERING_PROVIDER_FIELD),
+        nullable NUM_RECORDS: LONG,
+    };
     let inputs = staged_adds
         .iter()
-        .cloned()
-        .map(PlanBuilder::relation_source);
+        .map(|relation| {
+            let columns = schema.fields().map(|field| match field.name().as_str() {
+                "stats" => Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
+                NUM_RECORDS => col!("stats", NUM_RECORDS),
+                name if relation.schema().contains(name) => Expression::column([name]),
+                _ => null_lit(field.data_type().clone()),
+            });
+            PlanBuilder::relation_source(relation.clone())
+                .project(Expression::struct_from(columns), schema.clone())
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
     let mut adds = PlanBuilder::union_all(inputs)?;
     let (base_row_id, commit_version) = match row_tracking_info {
         Some(info) => {
             // TODO(#4390): Preserve row-tracking metadata when recommitting an active file.
-            adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET, None)?;
+            adds = adds.prefix_sum(column_name!(NUM_RECORDS), ROW_OFFSET, None)?;
             (
                 lit(info.first_row_id) + col!(ROW_OFFSET),
                 lit(info.commit_version),
@@ -224,7 +252,6 @@ fn prepare_add_files(
     let add = Expression::struct_from(ADD_SCHEMA.fields().map(
         |field| match field.name().as_str() {
             "dataChange" => lit(data_change),
-            "stats" => Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
             "deletionVector" => null_lit(field.data_type().clone()),
             "baseRowId" => base_row_id.clone(),
             "defaultRowCommitVersion" => commit_version.clone(),

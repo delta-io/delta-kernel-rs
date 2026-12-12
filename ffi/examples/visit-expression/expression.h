@@ -77,7 +77,7 @@ enum VariadicType {
   Coalesce,
   ArrayConstructor,
 };
-enum UnaryType { Not, IsNull, HasUriScheme, UriEncodeFileLocation, MapLen };
+enum UnaryType { Not, IsNull, HasUriScheme, UriEncodeFileLocation, MapLen, IsValidDeletionVector };
 typedef struct {
   void* ref;
   enum ExpressionType type;
@@ -494,6 +494,7 @@ DEFINE_UNARY(visit_expr_is_null, IsNull)
 DEFINE_UNARY(visit_expr_has_uri_scheme, HasUriScheme)
 DEFINE_UNARY(visit_expr_uri_encode_file_location, UriEncodeFileLocation)
 DEFINE_UNARY(visit_expr_map_len, MapLen)
+DEFINE_UNARY(visit_expr_is_valid_deletion_vector, IsValidDeletionVector)
 DEFINE_UNARY(visit_expr_not, Not)
 #undef DEFINE_UNARY
 
@@ -581,6 +582,7 @@ ExpressionItemList construct_expression(SharedExpression* expression) {
     .visit_coalesce = visit_expr_coalesce,
     .visit_array = visit_expr_array,
     .visit_case_when = visit_expr_case_when,
+    .visit_is_valid_deletion_vector = visit_expr_is_valid_deletion_vector,
   };
   uintptr_t top_level_id = visit_expression(&expression, &visitor);
   ExpressionItemList top_level_expr = data.lists[top_level_id];
@@ -637,6 +639,7 @@ ExpressionItemList construct_predicate(SharedPredicate* predicate) {
     .visit_coalesce = visit_expr_coalesce,
     .visit_array = visit_expr_array,
     .visit_case_when = visit_expr_case_when,
+    .visit_is_valid_deletion_vector = visit_expr_is_valid_deletion_vector,
   };
   uintptr_t top_level_id = visit_predicate(&predicate, &visitor);
   ExpressionItemList top_level_expr = data.lists[top_level_id];

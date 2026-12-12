@@ -739,6 +739,9 @@ impl From<UnaryPredicateOp> for proto_expr::UnaryPredicateOp {
     fn from(op: UnaryPredicateOp) -> Self {
         match op {
             UnaryPredicateOp::IsNull => proto_expr::UnaryPredicateOp::IsNull,
+            UnaryPredicateOp::IsValidDeletionVector => {
+                proto_expr::UnaryPredicateOp::IsValidDeletionVector
+            }
             UnaryPredicateOp::HasUriScheme => proto_expr::UnaryPredicateOp::HasUriScheme,
         }
     }
@@ -2566,6 +2569,10 @@ mod tests {
     }
 
     #[rstest]
+    #[case(
+        UnaryPredicateOp::IsValidDeletionVector,
+        proto_expr::UnaryPredicateOp::IsValidDeletionVector
+    )]
     #[case(UnaryPredicateOp::IsNull, proto_expr::UnaryPredicateOp::IsNull)]
     #[case(
         UnaryPredicateOp::HasUriScheme,

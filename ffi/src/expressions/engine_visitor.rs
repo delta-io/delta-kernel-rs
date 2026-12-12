@@ -314,6 +314,8 @@ pub struct EngineExpressionVisitor {
         result_list_id: usize,
         else_list_id: usize,
     ),
+    /// Tests a descriptor against the Delta deletion-vector descriptor schema.
+    pub visit_is_valid_deletion_vector: VisitUnaryFn,
 }
 
 /// Visit the expression of the passed [`SharedExpression`] Handle using the provided `visitor`.
@@ -802,6 +804,7 @@ fn visit_predicate_impl(
             visit_expression_impl(visitor, expr, child_list_id);
             let visit_fn = match op {
                 UnaryPredicateOp::IsNull => visitor.visit_is_null,
+                UnaryPredicateOp::IsValidDeletionVector => visitor.visit_is_valid_deletion_vector,
                 UnaryPredicateOp::HasUriScheme => visitor.visit_has_uri_scheme,
             };
             visit_fn(visitor.data, sibling_list_id, child_list_id);
@@ -1048,6 +1051,7 @@ mod tests {
             visit_to_json: ignore_to_json,
             visit_uri_encode_file_location: ignore_child_list,
             visit_map_len: ignore_child_list,
+            visit_is_valid_deletion_vector: ignore_child_list,
             visit_parse_json: ignore_parse_json,
             visit_map_to_struct,
             visit_lt: ignore_child_list,

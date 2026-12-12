@@ -9,6 +9,7 @@ use itertools::Itertools;
 use tracing::warn;
 
 use super::timestamp_timezone::TimestampTimezone;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::arrow::array::types::*;
 use crate::arrow::array::{
     self as arrow_array, Array, ArrayBuilder, ArrayData, ArrayRef, AsArray, BooleanArray, Datum,
@@ -986,6 +987,16 @@ pub fn evaluate_predicate(
             match (op, inverted) {
                 (UnaryPredicateOp::IsNull, false) => Ok(is_null(&arr)?),
                 (UnaryPredicateOp::IsNull, true) => Ok(is_not_null(&arr)?),
+                (UnaryPredicateOp::IsValidDeletionVector, _) => {
+                    let encoded = to_json(&arr)?;
+                    let valid =
+                        BooleanArray::from_iter(encoded.as_string::<i32>().iter().map(|value| {
+                            Some(value.is_some_and(|json| {
+                                serde_json::from_str::<DeletionVectorDescriptor>(json).is_ok()
+                            }))
+                        }));
+                    Ok(maybe_inverted(Cow::Owned(valid))?)
+                }
                 (UnaryPredicateOp::HasUriScheme, _) => {
                     Ok(maybe_inverted(Cow::Owned(has_uri_scheme(&arr)?))?)
                 }

@@ -323,6 +323,9 @@ void print_tree_helper(ExpressionItem ref, int depth) {
         case UriEncodeFileLocation:
           printf("UriEncodeFileLocation\n");
           break;
+        case IsValidDeletionVector:
+          printf("IsValidDeletionVector\n");
+          break;
         case MapLen:
           printf("MapLen\n");
           break;
