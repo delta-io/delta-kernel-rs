@@ -1761,7 +1761,7 @@ mod tests {
         else {
             panic!("expected QueryPlan");
         };
-        let (path, actual_overwrite, actual_ordered, schema, actual_stats, output_schema, physical) =
+        let (path, actual_overwrite, actual_ordered, schema, stats, output_schema, physical) =
             match proto.nodes.pop().unwrap().op.unwrap().op.unwrap() {
                 PlanOp::WriteJson(n) => (
                     n.file_path,
@@ -1798,7 +1798,7 @@ mod tests {
         assert_eq!(actual_overwrite, overwrite);
         assert_eq!(actual_ordered, ordered);
         assert_eq!(schema, Some(sample_schema().as_ref().into()));
-        assert_eq!(actual_stats, expected_stats);
+        assert_eq!(stats, expected_stats);
         assert_eq!(output_schema, Some((&expected).into()));
         let expected_physical = (
             codec.map(|(_, value)| value),

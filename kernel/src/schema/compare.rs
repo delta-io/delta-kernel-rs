@@ -71,17 +71,6 @@ pub(crate) fn data_types_equal_ignoring_metadata(left: &DataType, right: &DataTy
     }
 }
 
-/// Compares struct fields in order by name, nullability, and type, ignoring field metadata
-/// recursively.
-#[cfg(feature = "declarative-plans")]
-fn structs_equal_ignoring_metadata(left: &StructType, right: &StructType) -> bool {
-    left.num_fields() == right.num_fields()
-        && left
-            .fields()
-            .zip(right.fields())
-            .all(|(left, right)| fields_equal_ignoring_metadata(left, right))
-}
-
 /// The nullability flag of a schema's field. This can be compared with a read schema field's
 /// nullability flag using [`Nullable::can_read_as`].
 #[derive(Clone, Copy)]
@@ -279,6 +268,17 @@ impl SchemaComparison for DataType {
         };
         Ok(())
     }
+}
+
+/// Compares struct fields in order by name, nullability, and type, ignoring field metadata
+/// recursively.
+#[cfg(feature = "declarative-plans")]
+fn structs_equal_ignoring_metadata(left: &StructType, right: &StructType) -> bool {
+    left.num_fields() == right.num_fields()
+        && left
+            .fields()
+            .zip(right.fields())
+            .all(|(left, right)| fields_equal_ignoring_metadata(left, right))
 }
 
 #[cfg(test)]
