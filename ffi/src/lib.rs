@@ -1043,7 +1043,7 @@ pub struct SharedTaskExecutor;
 /// [`free_task_executor`].
 #[cfg(feature = "default-engine-base")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn create_multithreaded_executor(
+pub unsafe extern "C" fn get_multithreaded_task_executor(
     worker_threads: usize,
     max_blocking_threads: usize,
     error_allocators: *const ErrorAllocators,
@@ -3379,7 +3379,7 @@ mod tests {
         Ok(())
     }
 
-    // Miri anchor for create_multithreaded_executor, builder_with_task_executor and
+    // Miri anchor for get_multithreaded_task_executor, builder_with_task_executor and
     // free_task_executor (no other test calls them).
     #[cfg(feature = "default-engine-base")]
     #[test]
@@ -3395,8 +3395,13 @@ mod tests {
         }
 
         // GIVEN: one shared executor and two builders attached to it.
-        let executor =
-            unsafe { ok_or_panic(create_multithreaded_executor(2, 0, &TEST_ERROR_ALLOCATORS)) };
+        let executor = unsafe {
+            ok_or_panic(get_multithreaded_task_executor(
+                2,
+                0,
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
         let executor_refs = || Arc::strong_count(&unsafe { executor.clone_as_arc() }) - 1;
         let new_builder = || unsafe {
             ok_or_panic(get_engine_builder(
@@ -3434,8 +3439,13 @@ mod tests {
         unsafe { free_task_executor(executor) };
 
         // WHEN/THEN: an executor accepts zero worker threads and a non-zero blocking limit.
-        let defaults =
-            unsafe { ok_or_panic(create_multithreaded_executor(0, 4, &TEST_ERROR_ALLOCATORS)) };
+        let defaults = unsafe {
+            ok_or_panic(get_multithreaded_task_executor(
+                0,
+                4,
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
         unsafe { free_task_executor(defaults) };
         Ok(())
     }
