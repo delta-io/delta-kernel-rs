@@ -535,7 +535,8 @@ pub enum KernelError {
     #[error("Checksum write unsupported: {0}")]
     ChecksumWriteUnsupported(String),
 
-    /// A retention interval could not be parsed.
+    /// A stored retention table property could not be parsed. On CREATE and ALTER, the parse
+    /// reason is included in [`Self::Generic`] and [`Self::InvalidTransactionState`], respectively.
     #[error(transparent)]
     ParseIntervalError(#[from] ParseIntervalError),
 

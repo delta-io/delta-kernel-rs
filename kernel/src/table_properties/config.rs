@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 
-use super::deserialize::{parse_bool, parse_column_names, parse_interval, parse_positive_int};
+use super::deserialize::{parse_bool, parse_column_names, parse_positive_int};
+use super::interval::{parse_interval, parse_stored_interval};
 use super::{
     APPEND_ONLY, AUTO_COMPACT, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY,
     CHECKPOINT_WRITE_STATS_AS_JSON, CHECKPOINT_WRITE_STATS_AS_STRUCT, COLUMN_MAPPING_MAX_COLUMN_ID,
@@ -18,7 +19,7 @@ use super::{
     ENABLE_ROW_TRACKING, ENABLE_TYPE_WIDENING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
     IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ISOLATION_LEVEL, LOG_RETENTION_DURATION,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, OPTIMIZE_WRITE,
-    PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec, ParseIntervalError,
+    PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec,
     RANDOM_PREFIX_LENGTH, RANDOMIZE_FILE_PREFIXES, ROW_TRACKING_SUSPENDED,
     SET_TRANSACTION_RETENTION_DURATION, TARGET_FILE_SIZE, TUNE_FILE_SIZES_FOR_REWRITES,
     strip_check_constraint_prefix,
@@ -30,18 +31,16 @@ use crate::{KernelError, KernelResult};
 pub(crate) const DEFAULT_LOG_RETENTION_DURATION: &str = "interval 30 days";
 pub(crate) const DEFAULT_DELETED_FILE_RETENTION_DURATION: &str = "interval 1 week";
 
-#[derive(Clone, Copy)]
-enum ValueValidator {
-    Predicate(fn(&str) -> bool),
-    RetentionInterval,
-}
+/// Checks the supplied value and can provide a reason for rejecting it.
+type ValueValidator = fn(&str) -> Result<(), Option<String>>;
 
-/// Where a recognized property may be set.
+/// Determines which table builders may set a property and how they check the supplied value.
 #[derive(Clone, Copy)]
 enum PropertyAccess {
-    /// Accepted on CREATE and UPDATE with value validation.
+    /// Both the create-table and existing-table builders validate and accept this property.
     Editable(ValueValidator),
-    /// Accepted on CREATE with value validation; rejected on UPDATE until protocol prep exists.
+    /// The create-table builder validates and accepts this property. An existing-table update
+    /// would also need to prepare the protocol for the requested feature.
     CreateOnly(ValueValidator),
     /// Known to kernel but not settable through property APIs. Either kernel owns the value (for
     /// example `delta.columnMapping.maxColumnId`, which kernel advances itself when columns are
@@ -57,24 +56,17 @@ struct TablePropertyDef {
     access: PropertyAccess,
 }
 
-const fn editable(key: &'static str, validate: fn(&str) -> bool) -> TablePropertyDef {
+const fn editable(key: &'static str, validate: ValueValidator) -> TablePropertyDef {
     TablePropertyDef {
         key,
-        access: PropertyAccess::Editable(ValueValidator::Predicate(validate)),
+        access: PropertyAccess::Editable(validate),
     }
 }
 
-const fn editable_retention_interval(key: &'static str) -> TablePropertyDef {
+const fn create_only(key: &'static str, validate: ValueValidator) -> TablePropertyDef {
     TablePropertyDef {
         key,
-        access: PropertyAccess::Editable(ValueValidator::RetentionInterval),
-    }
-}
-
-const fn create_only(key: &'static str, validate: fn(&str) -> bool) -> TablePropertyDef {
-    TablePropertyDef {
-        key,
-        access: PropertyAccess::CreateOnly(ValueValidator::Predicate(validate)),
+        access: PropertyAccess::CreateOnly(validate),
     }
 }
 
@@ -93,12 +85,12 @@ const EDITABLE_CONFIG_PROPERTIES: &[TablePropertyDef] = &[
         validate_data_skipping_num_indexed_cols,
     ),
     editable(DATA_SKIPPING_STATS_COLUMNS, validate_column_names),
-    editable_retention_interval(LOG_RETENTION_DURATION),
-    editable_retention_interval(DELETED_FILE_RETENTION_DURATION),
+    editable(LOG_RETENTION_DURATION, validate_interval),
+    editable(DELETED_FILE_RETENTION_DURATION, validate_interval),
     editable(ENABLE_EXPIRED_LOG_CLEANUP, validate_bool),
     editable(CHECKPOINT_INTERVAL, validate_positive_int),
     editable(PARQUET_COMPRESSION_CODEC, validate_compression_codec),
-    editable_retention_interval(SET_TRANSACTION_RETENTION_DURATION),
+    editable(SET_TRANSACTION_RETENTION_DURATION, validate_interval),
     editable(PARQUET_FORMAT_VERSION, validate_parquet_format_version),
 ];
 
@@ -204,10 +196,8 @@ pub(crate) fn validate_property_values_for_update(
 
 /// Rejects `table_properties` where log retention is shorter than deleted-file retention.
 ///
-/// Absent keys use the protocol defaults (`interval 30 days` and `interval 1 week`). Matches
-/// Spark's `validateTombstoneAndLogRetentionDurationCompatibility`. Present values must be valid
-/// intervals. This is the CREATE check; UPDATE goes through
-/// [`validate_retention_for_property_adds`].
+/// Absent keys use the defaults (`interval 30 days` and `interval 1 week`). Compare whole
+/// milliseconds, as Delta Spark does. Run after [`validate_property_values_for_create`].
 pub(crate) fn validate_log_and_deleted_file_retention(
     table_properties: &HashMap<String, String>,
 ) -> KernelResult<()> {
@@ -217,10 +207,8 @@ pub(crate) fn validate_log_and_deleted_file_retention(
 /// UPDATE variant of [`validate_log_and_deleted_file_retention`] that checks the retention pair
 /// resulting from applying `validated_adds` on top of `existing`.
 ///
-/// Skips the check unless `validated_adds` sets a retention key, so updates to unrelated
-/// properties do not fail on retention values the caller never touched (Spark behaves the same).
-/// When the check runs, it compares the resulting stored-plus-added pair, so a stored value for
-/// the key not being set must also parse as a valid interval.
+/// Runs when the update sets either log or deleted-file retention. Unchanged values in the pair
+/// may use syntax supported for stored intervals.
 pub(crate) fn validate_retention_for_property_adds(
     existing: &HashMap<String, String>,
     validated_adds: &HashMap<String, String>,
@@ -268,19 +256,14 @@ impl PropertySetOperation {
         })
     }
 
-    fn invalid_value(
-        self,
-        key: &str,
-        value: &str,
-        cause: Option<ParseIntervalError>,
-    ) -> KernelError {
-        let message = match self {
-            Self::Create => format!("Invalid value '{value}' for '{key}'"),
-            Self::Update => format!("Invalid value '{value}' for table property '{key}'"),
-        };
-        self.error(match cause {
-            Some(error) => format!("{message}: {error}"),
-            None => message,
+    /// Wraps a value validator's diagnostic in the builder's public error type.
+    fn invalid_value(self, key: &str, value: &str, reason: Option<String>) -> KernelError {
+        self.error(match (self, reason) {
+            (_, Some(reason)) => {
+                format!("Invalid value '{value}' for table property '{key}': {reason}")
+            }
+            (Self::Create, None) => format!("Invalid value '{value}' for '{key}'"),
+            (Self::Update, None) => format!("Invalid value '{value}' for table property '{key}'"),
         })
     }
 }
@@ -359,14 +342,7 @@ fn validate_property_value(
     let validator = find_property_def(key)
         .and_then(|def| value_validator(def, operation))
         .ok_or_else(|| operation.cannot_set(key))?;
-    match validator {
-        ValueValidator::Predicate(validate) => validate(value)
-            .then_some(())
-            .ok_or_else(|| operation.invalid_value(key, value, None)),
-        ValueValidator::RetentionInterval => parse_interval(value)
-            .map(|_| ())
-            .map_err(|error| operation.invalid_value(key, value, Some(error))),
-    }
+    validator(value).map_err(|reason| operation.invalid_value(key, value, reason))
 }
 
 fn validate_property_values(
@@ -455,7 +431,7 @@ fn check_log_and_deleted_file_retention(
         operation,
     )?;
 
-    if log < deleted {
+    if log.as_millis() < deleted.as_millis() {
         let log_present = table_properties.contains_key(LOG_RETENTION_DURATION);
         let message = if log_present {
             format!(
@@ -487,54 +463,75 @@ fn retention_or_default(
         })?;
         return Ok((default.to_string(), duration));
     };
-    let duration =
-        parse_interval(raw).map_err(|error| operation.invalid_value(key, raw, Some(error)))?;
+    // The property registry checks newly supplied values before we compare the resulting pair.
+    // Use the stored-value parser here so an unchanged property can still use the original syntax.
+    let duration = parse_stored_interval(raw)
+        .map_err(|error| operation.invalid_value(key, raw, Some(error.to_string())))?;
     Ok((raw.clone(), duration))
 }
 
-fn validate_bool(value: &str) -> bool {
-    parse_bool(value).is_some()
+fn validate_interval(value: &str) -> Result<(), Option<String>> {
+    parse_interval(value)
+        .map(|_| ())
+        .map_err(|error| Some(error.to_string()))
 }
 
-fn validate_positive_int(value: &str) -> bool {
-    parse_positive_int(value).is_some()
+fn validate_bool(value: &str) -> Result<(), Option<String>> {
+    parse_bool(value).map(|_| ()).ok_or(None)
 }
 
-fn validate_column_names(value: &str) -> bool {
-    parse_column_names(value).is_some()
+fn validate_positive_int(value: &str) -> Result<(), Option<String>> {
+    parse_positive_int(value).map(|_| ()).ok_or(None)
 }
 
-fn validate_data_skipping_num_indexed_cols(value: &str) -> bool {
-    DataSkippingNumIndexedCols::try_from(value).is_ok()
+fn validate_column_names(value: &str) -> Result<(), Option<String>> {
+    parse_column_names(value).map(|_| ()).ok_or(None)
 }
 
-fn validate_compression_codec(value: &str) -> bool {
-    value.parse::<ParquetCompressionCodec>().is_ok()
+fn validate_data_skipping_num_indexed_cols(value: &str) -> Result<(), Option<String>> {
+    DataSkippingNumIndexedCols::try_from(value)
+        .map(|_| ())
+        .map_err(|_| None)
+}
+
+fn validate_compression_codec(value: &str) -> Result<(), Option<String>> {
+    value
+        .parse::<ParquetCompressionCodec>()
+        .map(|_| ())
+        .map_err(|_| None)
 }
 
 /// Accepts protocol values `"1.0.0"` and `"2.MINOR.PATCH"` with numeric MINOR/PATCH.
-fn validate_parquet_format_version(value: &str) -> bool {
+fn validate_parquet_format_version(value: &str) -> Result<(), Option<String>> {
     if value == "1.0.0" {
-        return true;
+        return Ok(());
     }
     let mut parts = value.split('.');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("2"), Some(minor), Some(patch), None) => {
-            !minor.is_empty()
+        (Some("2"), Some(minor), Some(patch), None)
+            if !minor.is_empty()
                 && !patch.is_empty()
                 && minor.chars().all(|c| c.is_ascii_digit())
-                && patch.chars().all(|c| c.is_ascii_digit())
+                && patch.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            Ok(())
         }
-        _ => false,
+        _ => Err(None),
     }
 }
 
-fn validate_column_mapping_mode(value: &str) -> bool {
-    value.parse::<ColumnMappingMode>().is_ok()
+fn validate_column_mapping_mode(value: &str) -> Result<(), Option<String>> {
+    value
+        .parse::<ColumnMappingMode>()
+        .map(|_| ())
+        .map_err(|_| None)
 }
 
-fn validate_checkpoint_policy(value: &str) -> bool {
-    value.parse::<CheckpointPolicy>().is_ok()
+fn validate_checkpoint_policy(value: &str) -> Result<(), Option<String>> {
+    value
+        .parse::<CheckpointPolicy>()
+        .map(|_| ())
+        .map_err(|_| None)
 }
 
 #[cfg(test)]
@@ -704,7 +701,7 @@ mod tests {
     #[case::nonzero_calendar_interval(
         "delta.deletedFileRetentionDuration",
         "interval 7 days 1 month",
-        "Invalid value 'interval 7 days 1 month' for 'delta.deletedFileRetentionDuration'"
+        "Invalid value 'interval 7 days 1 month' for table property 'delta.deletedFileRetentionDuration'"
     )]
     #[case::constraint(
         "delta.constraints.positive_id",
@@ -811,6 +808,48 @@ mod tests {
         .unwrap();
     }
 
+    #[rstest]
+    #[case::same_millisecond("1000 microseconds", "1001 microseconds", true)]
+    #[case::different_millisecond("999 microseconds", "1000 microseconds", false)]
+    fn retention_ordering_uses_whole_milliseconds(
+        #[case] log_retention: &str,
+        #[case] deleted_file_retention: &str,
+        #[case] accepted: bool,
+    ) {
+        let properties = HashMap::from([
+            (LOG_RETENTION_DURATION.to_owned(), log_retention.to_owned()),
+            (
+                DELETED_FILE_RETENTION_DURATION.to_owned(),
+                deleted_file_retention.to_owned(),
+            ),
+        ]);
+        validate_property_values_for_create(&properties).unwrap();
+        assert_eq!(
+            validate_log_and_deleted_file_retention(&properties).is_ok(),
+            accepted
+        );
+        let log = HashMap::from([(LOG_RETENTION_DURATION.to_owned(), log_retention.to_owned())]);
+        let adds = HashMap::from([(
+            DELETED_FILE_RETENTION_DURATION.to_owned(),
+            deleted_file_retention.to_owned(),
+        )]);
+        validate_property_values_for_update(&adds).unwrap();
+        assert_eq!(
+            validate_retention_for_property_adds(&log, &adds).is_ok(),
+            accepted
+        );
+    }
+
+    #[test]
+    fn update_retention_check_accepts_unchanged_stored_nanoseconds() {
+        let existing = HashMap::from([(
+            DELETED_FILE_RETENTION_DURATION.to_owned(),
+            "interval 5 nanoseconds".to_owned(),
+        )]);
+        let adds = HashMap::from([(LOG_RETENTION_DURATION.to_owned(), "0 seconds".to_owned())]);
+        validate_retention_for_property_adds(&existing, &adds).unwrap();
+    }
+
     #[test]
     fn retention_check_rejects_log_shorter_than_deleted_files() {
         let error = validate_log_and_deleted_file_retention(&HashMap::from([
@@ -865,7 +904,7 @@ mod tests {
         "two weeks",
         DELETED_FILE_RETENTION_DURATION,
         "interval 20 days",
-        "Unable to parse 'two' as an integer"
+        "Unable to parse 'two' as a number"
     )]
     #[case::invalid_deleted(
         "interval 60 days 1 month",
@@ -877,7 +916,7 @@ mod tests {
         "interval 7 days foo",
         DELETED_FILE_RETENTION_DURATION,
         "interval 1 day",
-        "Unable to parse 'foo' as an integer"
+        "Unable to parse 'foo' as a number"
     )]
     fn update_retention_check_rejects_unparseable_existing_untouched_side(
         #[case] existing_value: &str,

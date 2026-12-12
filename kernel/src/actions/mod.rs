@@ -526,12 +526,10 @@ impl Metadata {
         &self.partition_columns
     }
 
-    /// Parse the metadata configuration HashMap<String, String> into a TableProperties struct.
-    /// Note that parsing is infallible -- any items that fail to parse are simply propagated
-    /// through to the `TableProperties.unknown_properties` field.
+    /// Parses the metadata configuration, including validation of stored retention values.
     #[internal_api]
-    pub(crate) fn parse_table_properties(&self) -> TableProperties {
-        TableProperties::from(self.configuration.iter())
+    pub(crate) fn parse_table_properties(&self) -> Result<TableProperties> {
+        TableProperties::try_from_iter(self.configuration.iter())
     }
 
     /// Returns a new Metadata with the schema replaced, preserving all other fields.
