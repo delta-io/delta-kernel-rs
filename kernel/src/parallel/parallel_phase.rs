@@ -125,6 +125,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    use rstest::rstest;
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
     use url::Url;
@@ -150,6 +151,7 @@ mod tests {
     use crate::scan::state_info::tests::get_simple_state_info;
     use crate::scan::{ScanBuilder, StatsOptions};
     use crate::schema::{DataType, StructField, StructType, schema_ref};
+    use crate::unit_test_utils::shaped_parquet::{self, ReadShape};
     use crate::unit_test_utils::{
         CapturingReporter, install_thread_local_metrics_reporter, load_test_table, parse_json_batch,
     };
@@ -317,14 +319,18 @@ mod tests {
         .await
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_parallel_phase_multiple_sidecars() -> Result<()> {
-        // This test uses multiple sidecar files, so we need custom logic
+    async fn test_parallel_phase_multiple_sidecars(
+        #[values(ReadShape::AsIs, ReadShape::Reverse, ReadShape::Interleave)] shape: ReadShape,
+    ) -> Result<()> {
+        // GIVEN: two sidecar files where one file path is already in the sequential-phase seen
+        // set, read through a handler shaped as-is, reversed, or interleaved.
         let store = Arc::new(InMemory::new());
         let url = Url::parse("memory:///").map_err(KernelError::from)?;
-        let engine = SyncEngine::new_with_store(store.clone());
+        let engine =
+            shaped_parquet::engine(Arc::new(SyncEngine::new_with_store(store.clone())), shape);
 
-        // Create two sidecars
         let sidecar1_data = parse_json_batch(vec![
             r#"{"add":{"path":"sidecar1_file1.parquet","partitionValues":{},"size":100,"modificationTime":1000,"dataChange":true}}"#,
             r#"{"add":{"path":"sidecar1_file2.parquet","partitionValues":{},"size":200,"modificationTime":2000,"dataChange":true}}"#,
@@ -356,6 +362,7 @@ mod tests {
             },
         ];
 
+        // WHEN: the parallel phase replays both sidecars against the seen set.
         let mut parallel = ParallelPhase::try_new(
             Arc::new(engine),
             processor.clone(),
@@ -371,6 +378,7 @@ mod tests {
                 .map_err(Error::Kernel)
         })?;
 
+        // THEN: the unseen files from both sidecars are returned and the seen file is filtered out.
         all_paths.sort();
         assert_eq!(
             all_paths,

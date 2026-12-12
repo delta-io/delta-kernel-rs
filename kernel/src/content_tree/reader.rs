@@ -1428,6 +1428,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::Error;
     use crate::actions::deletion_vector::{
         DeletionVectorDescriptor, DeletionVectorPath, DeletionVectorStorageType,
     };
@@ -1462,8 +1463,8 @@ mod tests {
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
     use crate::unit_test_utils::adaptive_metadata_fixtures::checkpoint_action_with_root;
+    use crate::unit_test_utils::shaped_parquet::{self, ReadShape};
     use crate::unit_test_utils::{TestCancellationToken, assert_result_error_with_message};
-    use crate::{Error, FileSize, ParquetFooter, ParquetHandler, PredicateRef};
 
     /// The [`ReadContext`] the tests read against; [`expected_add_row`] reads its values back.
     /// Non-default values so a hard-coded `modificationTime` / `dataChange` would fail.
@@ -1783,116 +1784,9 @@ mod tests {
         Url::parse(TABLE_ROOT).unwrap()
     }
 
-    /// How [`ShapedParquetHandler`] reshapes its inner handler's reads.
-    #[derive(Clone, Copy, Debug)]
-    enum ReadShape {
-        /// Forward reads unchanged.
-        AsIs,
-        /// Split each inner batch into one-row batches interspersed with zero-row batches.
-        Split,
-        /// Read files in reverse request order, splitting each into row batches.
-        Reverse,
-        /// Interleave row batches from all files.
-        Interleave,
-    }
-
-    /// A test [`ParquetHandler`] that reshapes `inner`'s reads per [`ReadShape`].
-    struct ShapedParquetHandler {
-        inner: Arc<dyn ParquetHandler>,
-        shape: ReadShape,
-    }
-
-    impl ParquetHandler for ShapedParquetHandler {
-        fn read_parquet_files(
-            &self,
-            files: &[FileMeta],
-            schema: SchemaRef,
-            predicate: Option<PredicateRef>,
-        ) -> KernelResult<FileDataReadResultIterator> {
-            match self.shape {
-                ReadShape::AsIs => self.inner.read_parquet_files(files, schema, predicate),
-                ReadShape::Split => Ok(Box::new(
-                    self.inner
-                        .read_parquet_files(files, schema, predicate)?
-                        .flat_map(split_batch),
-                )),
-                ReadShape::Reverse => {
-                    let reversed: Vec<_> = files.iter().rev().cloned().collect();
-                    Ok(Box::new(
-                        self.inner
-                            .read_parquet_files(&reversed, schema, predicate)?
-                            .flat_map(split_batch),
-                    ))
-                }
-                ReadShape::Interleave => {
-                    let mut streams = files
-                        .iter()
-                        .map(|file| {
-                            Ok(self
-                                .inner
-                                .read_parquet_files(
-                                    slice::from_ref(file),
-                                    schema.clone(),
-                                    predicate.clone(),
-                                )?
-                                .flat_map(split_batch))
-                        })
-                        .collect::<KernelResult<Vec<_>>>()?;
-                    // Round-robin across per-file streams so batches from different files
-                    // interleave while preserving intra-file row order.
-                    let mut batches = Vec::new();
-                    loop {
-                        let mut any = false;
-                        for stream in &mut streams {
-                            if let Some(batch) = stream.next() {
-                                batches.push(batch);
-                                any = true;
-                            }
-                        }
-                        if !any {
-                            break;
-                        }
-                    }
-                    Ok(Box::new(batches.into_iter()))
-                }
-            }
-        }
-
-        fn read_parquet_footer(&self, file: &FileMeta) -> KernelResult<ParquetFooter> {
-            self.inner.read_parquet_footer(file)
-        }
-
-        fn write_parquet_file(
-            &self,
-            location: Url,
-            data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
-        ) -> KernelResult<FileSize> {
-            self.inner.write_parquet_file(location, data)
-        }
-    }
-
-    /// Splits one read batch into one-row batches interspersed with zero-row batches.
-    fn split_batch(
-        batch: KernelResult<Box<dyn EngineData>>,
-    ) -> Vec<KernelResult<Box<dyn EngineData>>> {
-        let batch = match batch.and_then(ArrowEngineData::try_from_engine_data) {
-            Ok(batch) => batch.record_batch().clone(),
-            Err(e) => return vec![Err(e)],
-        };
-        iter::once(batch.slice(0, 0))
-            .chain((0..batch.num_rows()).flat_map(|row| [batch.slice(row, 1), batch.slice(row, 0)]))
-            .map(|slice| Ok(Box::new(ArrowEngineData::new(slice)) as Box<dyn EngineData>))
-            .collect()
-    }
-
     /// An in-memory engine whose parquet reads are reshaped per `shape`.
     fn shaped_engine(shape: ReadShape) -> DelegatingEngine {
-        let sync = Arc::new(SyncEngine::in_memory());
-        let shaped = Arc::new(ShapedParquetHandler {
-            inner: sync.parquet_handler(),
-            shape,
-        });
-        DelegatingEngine::new(sync).with_parquet_handler(shaped)
+        shaped_parquet::engine(Arc::new(SyncEngine::in_memory()), shape)
     }
 
     /// Writes `entries` as the root manifest and returns a checkpoint action referencing it.
