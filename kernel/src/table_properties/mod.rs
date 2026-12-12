@@ -435,6 +435,25 @@ pub enum ParquetDataPageFormat {
     DataPageV2,
 }
 
+impl ParquetDataPageFormat {
+    pub(crate) fn from_version(value: &str) -> Option<Self> {
+        if value == "1.0.0" {
+            return Some(Self::DataPageV1);
+        }
+        let mut parts = value.split('.');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("2"), Some(minor), Some(patch), None)
+                if [minor, patch].iter().all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                }) =>
+            {
+                Some(Self::DataPageV2)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One CHECK constraint: its name and the raw SQL stored under `delta.constraints.<name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckConstraint {

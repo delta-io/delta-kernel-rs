@@ -228,9 +228,17 @@ mod tests {
         );
 
         // When Kernel writes a checkpoint, it already knows its specification.
-        let spec = sidecars.then_some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: Some(1),
-        }));
+        let spec = match (written_type, sidecars) {
+            (SelectedCheckpointType::V1, _) => None,
+            (SelectedCheckpointType::V2, true) => {
+                Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                    file_actions_per_sidecar_hint: Some(1),
+                }))
+            }
+            (SelectedCheckpointType::V2, false) => {
+                Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))
+            }
+        };
         let (_, checkpointed) = snapshot.checkpoint(&engine, spec.as_ref()).unwrap();
         // Then the writer's type is available without checkpoint discovery.
         assert_eq!(

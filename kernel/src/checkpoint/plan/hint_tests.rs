@@ -41,7 +41,7 @@ fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
         "root": {"location": writer.checkpoint_path()?, "size": 17, "lastModified": 19},
         "protocol": writer.snapshot.table_configuration().protocol(),
         "metaData": writer.snapshot.table_configuration().metadata(),
-        "numProtocols": 1, "numMetadata": 1,
+        "numProtocols": 1, "numMetadata": 1, "numRemoves": 0,
     })])
 }
 
@@ -101,7 +101,7 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
             message,
         );
     } else {
-        let stats = validation?;
+        let (_, stats) = validation?;
         assert_eq!(stats.num_actions, counts[0]);
         assert_eq!(stats.num_of_add_files, counts[1]);
         assert_eq!(stats.size_in_bytes, counts[2]);
@@ -208,9 +208,9 @@ fn checkpoint_schema_respects_length_limit(
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     // WHEN: the result becomes a hint at this schema-size boundary.
-    let hint = checkpoint_result(result_rows(&writer)?)?
-        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)?
-        .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
+    let (_, stats) = checkpoint_result(result_rows(&writer)?)?
+        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)?;
+    let hint = stats.to_last_checkpoint_hint(writer.snapshot.version(), Some(schema.clone()))?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
     Ok(())
@@ -337,8 +337,6 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
 #[case::no_executor("no_executor", "planning_error", "not_attempted")]
 #[case::known("known", "file_already_exists", "not_attempted")]
 #[case::known_no_executor("known_no_executor", "planning_error", "not_attempted")]
-#[case::v2("v2", "planning_error", "not_attempted")]
-#[case::v2_known("v2_known", "planning_error", "not_attempted")]
 #[case::v2_no_executor("v2_no_executor", "planning_error", "not_attempted")]
 #[case::lookup("lookup", "planning_error", "not_attempted")]
 #[case::invalid_counts("invalid_counts", "validation_error", "not_attempted")]

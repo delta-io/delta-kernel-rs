@@ -92,12 +92,8 @@
 //! ## Warning
 //! Multi-part (V1) checkpoints are DEPRECATED and UNSAFE.
 //!
-//! ## Note
-//! We currently do not plan to support UUID-named V2 checkpoints, since S3's put-if-absent
-//! semantics remove the need for UUIDs to ensure uniqueness. Supporting only classic-named
-//! checkpoints avoids added complexity, such as coordinating naming decisions between kernel and
-//! engine, and handling coexistence with legacy V1 checkpoints. If a compelling use case arises
-//! in the future, we can revisit this decision.
+//! Declarative V2 writes default to UUID-named JSON roots with Parquet sidecars. The
+//! handler-based API writes classic-named Parquet roots.
 //!
 //! [`CheckpointMetadata`]: crate::actions::CheckpointMetadata
 //! [`FileMeta`]: crate::FileMeta
@@ -310,7 +306,8 @@ pub enum V2CheckpointConfig {
         /// `EngineData` batch contains 100 file actions, all 100 will be written to one sidecar.
         ///
         /// When `None`, kernel uses [`DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT`] (50,000) as the
-        /// default.
+        /// default on the handler-based path. Without a size hint, a full plan executor chooses
+        /// the file boundaries.
         file_actions_per_sidecar_hint: Option<usize>,
     },
 }
@@ -385,17 +382,30 @@ impl RetentionCalculator for CheckpointWriter {
 impl CheckpointWriter {
     /// Creates a new [`CheckpointWriter`] for the given snapshot.
     pub(crate) fn try_new(snapshot: SnapshotRef, engine: &dyn Engine) -> Result<Self> {
+        ensure_standalone_checkpoint_supported(snapshot.table_configuration())?;
+        let is_v2 = snapshot
+            .table_configuration()
+            .is_feature_supported(&TableFeature::V2Checkpoint);
+        Self::try_new_with_layout(snapshot, engine, is_v2, false)
+    }
+
+    /// Prepares a writer for the selected checkpoint format and execution path.
+    pub(crate) fn try_new_with_layout(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+        is_v2: bool,
+        declarative: bool,
+    ) -> Result<Self> {
         snapshot
             .table_configuration()
             .ensure_read_write_supported()?;
-
-        ensure_standalone_checkpoint_supported(snapshot.table_configuration())?;
 
         // We disallow checkpointing if the Snapshot is not published. If we didn't, this could
         // create gaps in the version history, thereby breaking old readers.
         snapshot.log_segment().validate_published()?;
 
-        let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
+        let schema_context =
+            Self::checkpoint_schema_context(&snapshot, engine, is_v2, declarative)?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,
@@ -754,6 +764,19 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         schema: &SchemaRef,
     ) -> KernelResult<ActionReconciliationBatch> {
+        let checkpoint_metadata_batch = engine
+            .evaluation_handler()
+            .create_many(schema.clone(), vec![self.checkpoint_metadata_row(schema)])?;
+        let filtered_data = FilteredEngineData::with_all_rows_selected(checkpoint_metadata_batch);
+        Ok(ActionReconciliationBatch {
+            filtered_data,
+            actions_count: 1,
+            add_actions_count: 0,
+            remove_actions_count: 0,
+        })
+    }
+
+    fn checkpoint_metadata_row(&self, schema: &SchemaRef) -> Vec<Scalar> {
         // Build the checkpointMetadata struct value. `tags` is left unset (null) since kernel
         // does not currently emit checkpoint tags.
         let checkpoint_metadata_value: Scalar = CheckpointMetadata {
@@ -763,7 +786,7 @@ impl CheckpointWriter {
         .into();
 
         // Build an action row with only the checkpointMetadata field set; all others null.
-        let row: Vec<Scalar> = schema
+        schema
             .fields()
             .map(|field| {
                 if field.name() == CHECKPOINT_METADATA_NAME {
@@ -772,31 +795,19 @@ impl CheckpointWriter {
                     Scalar::null(field.data_type().clone())
                 }
             })
-            .collect();
-        let checkpoint_metadata_batch = engine
-            .evaluation_handler()
-            .create_many(schema.clone(), vec![row])?;
-
-        let filtered_data = FilteredEngineData::with_all_rows_selected(checkpoint_metadata_batch);
-
-        Ok(ActionReconciliationBatch {
-            filtered_data,
-            actions_count: 1,
-            add_actions_count: 0,
-            remove_actions_count: 0,
-        })
+            .collect()
     }
 
     /// Helper for computing the checkpoint schema context from the snapshot and engine.
     fn checkpoint_schema_context(
         snapshot: &SnapshotRef,
         engine: &dyn Engine,
+        is_v2: bool,
+        _declarative: bool,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
         let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
 
-        // Select schema based on V2 checkpoint support
-        let is_v2 = tc.is_feature_supported(&TableFeature::V2Checkpoint);
         let base_schema = if is_v2 {
             CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
         } else {
@@ -804,6 +815,13 @@ impl CheckpointWriter {
         };
 
         // Get clustering columns so they are always included in stats per the Delta protocol.
+        #[cfg(feature = "declarative-plans")]
+        let physical_clustering_columns = if _declarative {
+            Self::declarative_clustering_columns(snapshot, engine)?
+        } else {
+            snapshot.reader().get_physical_clustering_columns(engine)?
+        };
+        #[cfg(not(feature = "declarative-plans"))]
         let physical_clustering_columns =
             snapshot.reader().get_physical_clustering_columns(engine)?;
 

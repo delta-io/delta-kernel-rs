@@ -21,7 +21,7 @@ use super::{
     IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ISOLATION_LEVEL, LOG_RETENTION_DURATION,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, OPTIMIZE_WRITE,
     PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec,
-    RANDOM_PREFIX_LENGTH, RANDOMIZE_FILE_PREFIXES, ROW_TRACKING_SUSPENDED,
+    ParquetDataPageFormat, RANDOM_PREFIX_LENGTH, RANDOMIZE_FILE_PREFIXES, ROW_TRACKING_SUSPENDED,
     SET_TRANSACTION_RETENTION_DURATION, TARGET_FILE_SIZE, TUNE_FILE_SIZES_FOR_REWRITES,
     strip_check_constraint_prefix,
 };
@@ -491,19 +491,7 @@ fn validate_compression_codec(value: &str) -> bool {
 
 /// Accepts protocol values `"1.0.0"` and `"2.MINOR.PATCH"` with numeric MINOR/PATCH.
 fn validate_parquet_format_version(value: &str) -> bool {
-    if value == "1.0.0" {
-        return true;
-    }
-    let mut parts = value.split('.');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("2"), Some(minor), Some(patch), None) => {
-            !minor.is_empty()
-                && !patch.is_empty()
-                && minor.chars().all(|c| c.is_ascii_digit())
-                && patch.chars().all(|c| c.is_ascii_digit())
-        }
-        _ => false,
-    }
+    ParquetDataPageFormat::from_version(value).is_some()
 }
 
 fn validate_column_mapping_mode(value: &str) -> bool {

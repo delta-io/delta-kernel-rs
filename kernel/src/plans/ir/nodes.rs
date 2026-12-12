@@ -12,11 +12,14 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
+use crate::file_uri::resolve_file_uri;
+use crate::plans::FileNamer;
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
 };
 use crate::table_properties::ParquetCompressionCodec;
 pub use crate::table_properties::ParquetDataPageFormat;
+use crate::uri_reference::scheme_len;
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -29,7 +32,8 @@ use crate::{FileMeta, KernelError, KernelResult};
 ///
 /// An operator that reshapes its rows (a source, projection, aggregation, inner join, or file
 /// scan) carries a `schema` field holding its output schema. File writes emit
-/// [`FILE_META_SCHEMA`] followed by any configured statistics; see [`WriteParquet`].
+/// [`FILE_META_SCHEMA`] or [`FILES_META_SCHEMA`], followed by any configured statistics;
+/// see [`WriteParquet`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -58,6 +62,7 @@ pub enum Operator {
     UnionAll(UnionAll),
     WriteJson(WriteJson),
     WriteParquet(WriteParquet),
+    WriteParquetFiles(WriteParquetFiles),
 }
 
 /// File metadata returned by [`WriteJson`] and [`WriteParquet`]: the fully qualified `location`,
@@ -66,6 +71,12 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "location": STRING,
     not_null "size": LONG,
     not_null "last_modified": LONG,
+};
+
+/// Per-file output of [`WriteParquetFiles`], with `file_name` the generated relative path.
+pub static FILES_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "file_name": STRING,
+    ..(FILE_META_SCHEMA.fields()),
 };
 
 /// Writes all rows from one or more input relations to a single newline-delimited JSON file at
@@ -88,9 +99,9 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///   checkpoints, should never be empty). It is recommended that implementors reject such inputs
 ///   with an error, however kernel does not rely on such behavior and will perform its own
 ///   pre-write validations to ensure this does not happen.
-/// - Behavior can be undefined if a single plan contains multiple writes to the same destination,
-///   because execution order is unspecified and executors may optimize away common table
-///   expressions.
+/// - Kernel will never emit a plan with distinct write nodes targeting the same destination.
+/// - All consumers of a shared write node must reuse its completed result, including after
+///   optimization. Consuming that node again must not repeat the write.
 ///
 /// # Ordering Example
 ///
@@ -242,6 +253,111 @@ impl StatsAgg {
             name: name.into(),
             agg,
         }
+    }
+}
+
+/// Writes input rows to engine-sized Parquet files and returns [`FILES_META_SCHEMA`] per file.
+///
+/// Every input column is written, with schema and metadata as in [`WriteParquet`]. Globally empty
+/// input produces no files or rows unless [`Self::emit_empty_file`] is enabled.
+/// Each file is atomically created without overwriting. Engines choose file boundaries and generate
+/// a fresh name with [`Self::next_file`] for each emitted file. This writer is unpartitioned.
+/// Shared consumers must observe the same files without repeating writes.
+///
+/// Invalid `FILE` values must be rejected before publishing any file. Execution failures, including
+/// naming and storage errors, may leave completed files, but must not publish a partially
+/// serialized file. A naming error must leave that destination untouched. Input row order is
+/// unspecified.
+#[derive(Debug, Clone)]
+pub struct WriteParquetFiles {
+    /// Physical schema of all input columns, including file metadata.
+    pub write_schema: SchemaRef,
+    /// Hierarchical directory URL ending in `/`, without a query or fragment.
+    pub base_url: Url,
+    /// Configures a fresh relative path for each emitted file; `base_url` owns the directory.
+    pub file_namer: FileNamer,
+    /// Whether globally empty input produces exactly one valid zero-row file and descriptor.
+    /// Defaults to false. The decision covers all inputs and execution partitions, including
+    /// absent inputs. Empty batches or relations do not produce additional files when any input
+    /// contains rows.
+    pub emit_empty_file: bool,
+    /// Compression codec, with the same semantics as [`WriteParquet::compression_codec`].
+    pub compression_codec: Option<ParquetCompressionCodec>,
+    /// Data-page format, with the same semantics as [`WriteParquet::data_page_format`].
+    pub data_page_format: Option<ParquetDataPageFormat>,
+}
+
+impl WriteParquetFiles {
+    /// Configures a multi-file write that produces no files for globally empty input.
+    /// Compression and data-page format default to engine policy.
+    pub fn new(write_schema: SchemaRef, base_url: Url, file_namer: FileNamer) -> Self {
+        Self {
+            write_schema,
+            base_url,
+            file_namer,
+            emit_empty_file: false,
+            compression_codec: None,
+            data_page_format: None,
+        }
+    }
+
+    /// Sets whether globally empty input produces one zero-row file and descriptor.
+    pub fn with_emit_empty_file(mut self, emit_empty_file: bool) -> Self {
+        self.emit_empty_file = emit_empty_file;
+        self
+    }
+
+    /// Sets the compression codec, leaving compression levels to the engine.
+    pub fn with_compression_codec(mut self, codec: ParquetCompressionCodec) -> Self {
+        self.compression_codec = Some(codec);
+        self
+    }
+
+    /// Sets the format of data pages.
+    pub fn with_data_page_format(mut self, format: ParquetDataPageFormat) -> Self {
+        self.data_page_format = Some(format);
+        self
+    }
+
+    /// Generates and checks the next file's relative URI path and absolute URL.
+    ///
+    /// The path must identify a file beneath `base_url`; absolute paths, escapes, queries,
+    /// fragments, and backslashes are rejected before writing that destination. Generate a name
+    /// only for an emitted file.
+    pub fn next_file(&self) -> KernelResult<(String, Url)> {
+        self.validate_destination()?;
+        let path = self.file_namer.next_path()?;
+        let invalid_path = || {
+            KernelError::generic(
+                "WriteParquetFiles requires a nonempty relative file path beneath its base URL, \
+                 without a query or fragment",
+            )
+        };
+        if scheme_len(&path).is_some() || path.contains(['?', '#']) {
+            return Err(invalid_path());
+        }
+        let url = resolve_file_uri(&self.base_url, &path)?;
+        let relative = url
+            .as_str()
+            .strip_prefix(self.base_url.as_str())
+            .filter(|path| !path.is_empty() && !path.ends_with('/'))
+            .ok_or_else(invalid_path)?
+            .to_owned();
+        Ok((relative, url))
+    }
+
+    pub(crate) fn validate_destination(&self) -> KernelResult<()> {
+        if self.base_url.cannot_be_a_base()
+            || !self.base_url.path().ends_with('/')
+            || self.base_url.query().is_some()
+            || self.base_url.fragment().is_some()
+        {
+            return Err(KernelError::generic(
+                "WriteParquetFiles base URL must be hierarchical, end in `/`, \
+                 and have no query or fragment",
+            ));
+        }
+        Ok(())
     }
 }
 
