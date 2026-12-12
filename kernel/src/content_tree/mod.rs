@@ -79,6 +79,7 @@ pub(crate) const FILE_SEQUENCE_NUMBER: &str = "file_sequence_number";
 pub(crate) const FIRST_ROW_ID: &str = "first_row_id";
 pub(crate) const DELETED_POSITIONS: &str = "deleted_positions";
 pub(crate) const REPLACED_POSITIONS: &str = "replaced_positions";
+pub(crate) const SNAPSHOT_TIMESTAMP: &str = "snapshot_timestamp";
 
 /// Field names within the [`DeletionVectorInfo`] sub-struct.
 pub(crate) const DV_INFO_OFFSET: &str = "offset";
@@ -197,6 +198,13 @@ pub struct TrackingInfo {
     // TODO: always `None` until DvCache tracks replaced positions in a later change.
     #[field_id = 7]
     pub(crate) replaced_positions: Option<Bytes>,
+
+    /// When the snapshot that added or last modified the file's data was committed. Inherited when
+    /// `None`: a root entry from the content root's commit timestamp, a leaf entry from its parent
+    /// `DataManifest` entry. Writers leave it `None` on `Added` entries and on entries `Modified`
+    /// by column files, and set it on every other entry they write to a new manifest.
+    #[field_id = 8]
+    pub(crate) snapshot_timestamp: Option<TimestampMicros>,
 }
 
 /// The `tracking.*` leaf columns [`TrackingInfo::try_from_getters`] reads, in getter order.
@@ -234,6 +242,9 @@ impl TrackingInfo {
             first_row_id: getters[5].get_opt(row, FIRST_ROW_ID)?,
             deleted_positions: positions(getters[6], DELETED_POSITIONS)?,
             replaced_positions: positions(getters[7], REPLACED_POSITIONS)?,
+            snapshot_timestamp: getters[8]
+                .get_timestamp(row, SNAPSHOT_TIMESTAMP)?
+                .map(TimestampMicros),
         })
     }
 }
@@ -490,6 +501,23 @@ impl From<TrackingStatus> for Scalar {
     }
 }
 
+/// A UTC timestamp in microseconds since the Unix epoch, stored as a `timestamp` (Iceberg
+/// `timestamptz`) column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimestampMicros(pub(crate) i64);
+
+impl ToDataType for TimestampMicros {
+    fn to_data_type() -> DataType {
+        DataType::TIMESTAMP
+    }
+}
+
+impl From<TimestampMicros> for Scalar {
+    fn from(value: TimestampMicros) -> Self {
+        Scalar::Timestamp(value.0)
+    }
+}
+
 /// Sub-struct of ContentTreeNodeEntry summarizing a referenced manifest.
 #[derive(Debug, Clone, Default, PartialEq, ToSchema)]
 #[schema_snake_case]
@@ -571,11 +599,15 @@ fn struct_expr_from_schema(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
 
     use super::*;
+    use crate::Engine as _;
     use crate::content_tree::test_utils::{
-        added_data_entry, entry_batch, struct_batch, with_field,
+        added_data_entry, entry_batch, struct_batch, with_field, write_manifest,
+        write_manifest_without_column,
     };
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::RowVisitor;
@@ -622,6 +654,7 @@ mod tests {
         first_row_id: Some(5),
         deleted_positions: Some(Bytes::from_static(b"deleted")),
         replaced_positions: Some(Bytes::from_static(b"replaced")),
+        snapshot_timestamp: Some(TimestampMicros(-1_500)),
     })]
     #[case::optional_fields_null(TrackingInfo {
         status: TrackingStatus::Deleted,
@@ -632,6 +665,7 @@ mod tests {
         first_row_id: None,
         deleted_positions: None,
         replaced_positions: None,
+        snapshot_timestamp: None,
     })]
     fn tracking_info_parses_from_getters(#[case] tracking: TrackingInfo) {
         let engine = SyncEngine::new();
@@ -639,6 +673,53 @@ mod tests {
         entry.tracking = tracking.clone();
         let batch = entry_batch(&engine, &[entry]);
         assert_eq!(visit_tracking(batch.as_ref()).unwrap(), vec![tracking]);
+    }
+
+    #[test]
+    fn tracking_snapshot_timestamp_is_a_utc_timestamp() {
+        let schema = TrackingInfo::to_schema();
+        assert_eq!(
+            schema.field("snapshot_timestamp").unwrap().data_type(),
+            &DataType::TIMESTAMP
+        );
+    }
+
+    #[rstest]
+    #[case::column_written(true, Some(TimestampMicros(123)))]
+    #[case::column_missing(false, None)]
+    fn tracking_info_reads_snapshot_timestamp_from_parquet(
+        #[case] column_written: bool,
+        #[case] expected: Option<TimestampMicros>,
+    ) {
+        // GIVEN: a manifest whose entry sets `tracking.snapshot_timestamp`, written with or without
+        // that column, so a `None` read can only come from the missing column.
+        let engine = SyncEngine::in_memory();
+        let mut entry = added_data_entry("a.parquet", 1, 1, 0, 0);
+        entry.tracking.snapshot_timestamp = Some(TimestampMicros(123));
+        let entries = [entry.clone()];
+        let location = Url::parse("memory:///table/metadata/manifest.parquet").unwrap();
+        let file = if column_written {
+            write_manifest(&engine, location, &entries)
+        } else {
+            let path = [TRACKING, SNAPSHOT_TIMESTAMP];
+            write_manifest_without_column(&engine, location, &entries, &path)
+        };
+
+        // WHEN: it is read with the full `ContentTreeNodeEntry` schema.
+        let schema = Arc::new(ContentTreeNodeEntry::to_schema());
+        let trackings: Vec<_> = engine
+            .parquet_handler()
+            .read_parquet_files(&[file], schema, None)
+            .unwrap()
+            .flat_map(|batch| visit_tracking(batch.unwrap().as_ref()).unwrap())
+            .collect();
+
+        // THEN: every tracking field reads back, with `snapshot_timestamp` as expected.
+        let tracking = TrackingInfo {
+            snapshot_timestamp: expected,
+            ..entry.tracking
+        };
+        assert_eq!(trackings, vec![tracking]);
     }
 
     #[test]
@@ -753,6 +834,7 @@ mod tests {
         (FIRST_ROW_ID, Some(142), true),
         (DELETED_POSITIONS, Some(6), true),
         (REPLACED_POSITIONS, Some(7), true),
+        (SNAPSHOT_TIMESTAMP, Some(8), true),
     ])]
     #[case::deletion_vector_info(DeletionVectorInfo::to_schema(), &[
         (LOCATION, Some(155), false),

@@ -41,7 +41,7 @@ use crate::schema::SchemaRef;
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
-    checkpoint_line, commit_info_line, last_manifest_commit_info, pointer,
+    ROOT_COMMIT_TIMESTAMP, checkpoint_line, commit_info_line, last_manifest_commit_info, pointer,
     protocol_and_metadata_lines, txn_line,
 };
 #[cfg(feature = "declarative-plans")]
@@ -84,7 +84,7 @@ fn checkpoint_action_at_path(
     let config = adaptive_metadata_table_configuration(schema, extra_features);
     let checkpoint = CheckpointAction {
         version,
-        content_root: ContentRoot::new(path.to_string(), 1, version),
+        content_root: ContentRoot::new(path.to_string(), 1, version, ROOT_COMMIT_TIMESTAMP),
         protocol: config.protocol().clone(),
         metadata: config.metadata().clone(),
         transactions: vec![],

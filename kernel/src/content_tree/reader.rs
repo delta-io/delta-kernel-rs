@@ -1448,7 +1448,7 @@ mod tests {
         CLUSTERING_FIELD_ID, action_paths, added_data_entry, content_stats_value_with_clustering,
         content_stats_with_clustering, data_manifest_entry, entry_batch, entry_batch_with_stats,
         mumbling_bitmap, struct_batch, test_dv_info, with_clustering_stats, with_field,
-        write_manifest, write_manifest_with_stats, write_manifest_without_tags, x_full_stats,
+        write_manifest, write_manifest_with_stats, write_manifest_without_column, x_full_stats,
         x_full_stats_value, x_stats, x_upper_bound_stats,
     };
     use crate::content_tree::{
@@ -2175,7 +2175,7 @@ mod tests {
         let engine = SyncEngine::in_memory();
         let location = table_root().join(ROOT_PATH).unwrap();
         let entries = [added_data_entry("a.parquet", 100, 10, 0, 5)];
-        let root = write_manifest_without_tags(&engine, location, &entries);
+        let root = write_manifest_without_column(&engine, location, &entries, &[TAGS]);
         let footer = engine.parquet_handler().read_parquet_footer(&root).unwrap();
         assert!(footer.schema.field(TAGS).is_none());
         let checkpoint = checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap();
@@ -3247,6 +3247,7 @@ mod tests {
             first_row_id,
             deleted_positions: None,
             replaced_positions: None,
+            snapshot_timestamp: None,
         }
     }
 
