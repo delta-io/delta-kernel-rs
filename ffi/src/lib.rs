@@ -977,7 +977,8 @@ fn builder_with_option_impl(
 }
 
 /// Configure the builder to use a multi-threaded executor instead of the default
-/// single-threaded background executor.
+/// single-threaded background executor. Replaces any executor set by an earlier executor call on
+/// this builder.
 ///
 /// # Parameters
 /// - `builder`: The engine builder to configure.
@@ -1012,7 +1013,12 @@ pub unsafe extern "C" fn builder_with_multithreaded_executor(
 /// The caller keeps the executor alive until nothing uses it: call [`free_task_executor`] only
 /// after every builder configured with [`builder_with_task_executor`] has been built or released
 /// with [`free_engine_builder`], and every engine built from those builders has been released with
-/// [`free_engine`]. [`free_task_executor`] must not be called on a thread the executor itself runs.
+/// [`free_engine`], along with the handles created from those engines, such as scan iterators.
+/// Reference counting makes an earlier release memory safe; the ordering is meant to keep the
+/// release that shuts the runtime down in a call the connector controls.
+///
+/// Whichever call releases the last reference must not run on a thread the executor itself runs or
+/// inside an async context of any Tokio runtime: Tokio panics when a runtime is dropped there.
 #[cfg(feature = "default-engine-base")]
 #[handle_descriptor(target=TokioMultiThreadExecutor, mutable=false, sized=true)]
 pub struct SharedTaskExecutor;
@@ -1058,7 +1064,7 @@ pub unsafe extern "C" fn create_multithreaded_executor(
 /// The builder takes its own reference to the executor by incrementing its reference count, and
 /// the engine built from it keeps that reference. `executor` stays owned by the caller, who must
 /// call [`free_task_executor`] only after every builder and engine using it has been released; see
-/// [`SharedTaskExecutor`].
+/// [`SharedTaskExecutor`]. Replaces any executor set by an earlier executor call on this builder.
 ///
 /// # Safety
 ///
@@ -1080,8 +1086,9 @@ pub unsafe extern "C" fn builder_with_task_executor(
 /// # Safety
 ///
 /// Caller must pass a valid executor handle and must not use it after this call. Call it only after
-/// every builder and engine using the executor has been released, and not on a thread the executor
-/// itself runs; see [`SharedTaskExecutor`].
+/// every builder and engine using the executor has been released. If it releases the last
+/// reference, it must not run on a thread the executor itself runs or inside an async context of
+/// any Tokio runtime; see [`SharedTaskExecutor`].
 #[cfg(feature = "default-engine-base")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_task_executor(executor: Handle<SharedTaskExecutor>) {
@@ -1287,7 +1294,7 @@ pub(crate) fn build_engine_from_store(
     use delta_kernel_default_engine::DefaultEngineBuilder;
 
     // The builder is generic over the executor type, so apply the shared I/O config via a generic
-    // helper to both branches without naming the concrete builder type.
+    // helper to each executor variant without naming the concrete builder type.
     fn apply_io_config<E>(
         builder: DefaultEngineBuilder<E>,
         io_config: &IoConcurrencyConfig,
@@ -3387,6 +3394,7 @@ mod tests {
             rt.block_on(seed_v1_table(&LocalFileSystem::new(), table_root, 2))?;
         }
 
+        // GIVEN: one shared executor and two builders attached to it.
         let executor =
             unsafe { ok_or_panic(create_multithreaded_executor(2, 0, &TEST_ERROR_ALLOCATORS)) };
         let executor_refs = || Arc::strong_count(&unsafe { executor.clone_as_arc() }) - 1;
@@ -3396,30 +3404,36 @@ mod tests {
                 &TEST_ERROR_ALLOCATORS,
             ))
         };
-
-        // Each builder holds one reference to the same executor.
         let builders = [new_builder(), new_builder()]
             .map(|b| unsafe { builder_with_task_executor(b, executor.shallow_copy()) });
+        // THEN: each builder holds one reference to the same executor.
         assert_eq!(executor_refs(), 3);
 
-        // A later executor call on the same builder replaces the shared executor.
+        // WHEN: a third builder takes the shared executor, then switches to its own runtime.
         let replaced =
             unsafe { builder_with_task_executor(new_builder(), executor.shallow_copy()) };
         let replaced = unsafe { builder_with_multithreaded_executor(replaced, 1, 0) };
+        // THEN: the later call replaced the shared executor and dropped its reference.
         assert_eq!(executor_refs(), 3);
         unsafe { free_engine_builder(replaced) };
 
+        // WHEN: engines are built from the two builders.
         let engines = builders.map(|b| unsafe { ok_or_panic(builder_build(b)) });
+        // THEN: the engines run on the shared executor and hold references to it.
+        assert!(executor_refs() > 3);
+
+        // WHEN: each engine loads a snapshot and is released.
         for engine in engines {
             let snapshot =
                 unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
             unsafe { free_snapshot(snapshot) };
             unsafe { free_engine(engine) };
         }
-        // The executor is released only after every engine using it.
+        // THEN: only the caller's handle is left, so freeing it releases the last reference.
+        assert_eq!(executor_refs(), 1);
         unsafe { free_task_executor(executor) };
 
-        // Zero worker threads selects Tokio's default; a non-zero blocking limit is applied.
+        // WHEN/THEN: an executor accepts zero worker threads and a non-zero blocking limit.
         let defaults =
             unsafe { ok_or_panic(create_multithreaded_executor(0, 4, &TEST_ERROR_ALLOCATORS)) };
         unsafe { free_task_executor(defaults) };
