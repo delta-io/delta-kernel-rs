@@ -88,16 +88,17 @@ message WriteJsonNode {
   bool ordered = 4;
 }
 
+message StatsAgg {
+  string name = 1;
+  Agg agg = 2;
+}
+
 message WriteParquetNode {
   string file_path = 1;
   // All input columns in order, with matching names, types and nullability; supplies file metadata.
   delta.kernel.schema.StructType write_schema = 2;
   bool overwrite = 3;
   bool ordered = 4;
-  message StatsAgg {
-    string name = 1;
-    Agg agg = 2;
-  }
   // Named aggregates over all input rows; output columns follow file metadata.
   repeated StatsAgg stats_agg = 5;
   // Output schema of the relation containing file descriptors (location, size, last_modified)

@@ -75,8 +75,8 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// # Implementation Contract
 ///
 /// - The declared `schema` supplies the JSON field names and types. Every input batch must match
-///   it, including field order, nullability, and metadata. A schema mismatch is an error and must
-///   leave the destination untouched.
+///   its field order, types and nullability; field metadata may differ. A schema mismatch is an
+///   error and must leave the destination untouched.
 /// - When `overwrite` is false, the destination must be created atomically without replacing an
 ///   existing or otherwise return a FileAlreadyExists error. When true, existing files may be
 ///   replaced.
@@ -181,7 +181,7 @@ impl WriteParquet {
         }
     }
 
-    /// Sets the aggregate statistics returned after the file metadata.
+    /// Configures statistics whose output schema is resolved by the plan builder.
     pub fn with_stats_agg(mut self, stats_agg: impl CollectInto<Vec<StatsAgg>>) -> Self {
         self.stats_agg = stats_agg.collect_into();
         self
@@ -209,20 +209,6 @@ impl WriteParquet {
     pub fn with_data_page_format(mut self, format: ParquetDataPageFormat) -> Self {
         self.data_page_format = Some(format);
         self
-    }
-
-    /// Builds an ungrouped aggregate from the statistics and resolved output schema.
-    pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        let (names, aggs): (Vec<_>, Vec<_>) = self
-            .stats_agg
-            .iter()
-            .map(|stats| (stats.name.as_str(), stats.agg.clone()))
-            .unzip();
-        Ok(Aggregate {
-            group_by: vec![],
-            aggs,
-            schema: self.output_schema.project(&names)?,
-        })
     }
 }
 
@@ -1665,6 +1651,42 @@ impl InnerJoin {
 /// ```
 #[derive(Debug, Clone)]
 pub struct UnionAll;
+
+/// Resolves descriptor and statistic fields, requiring consistent statistics across inputs.
+pub(crate) fn resolve_write_output_schema<'a>(
+    input_schema: &SchemaRef,
+    remaining_input_schemas: impl IntoIterator<Item = &'a SchemaRef>,
+    stats_agg: &[StatsAgg],
+    descriptor_schema: &SchemaRef,
+) -> KernelResult<SchemaRef> {
+    if stats_agg.is_empty() {
+        return Ok(descriptor_schema.clone());
+    }
+    let stats_schema = stats_agg
+        .iter()
+        .fold(
+            Aggregate::ungrouped(input_schema.clone()),
+            |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
+        )
+        .build()?
+        .schema;
+    // Input field metadata may differ, but statistics must have identical output metadata.
+    for input_schema in remaining_input_schemas {
+        for (stats, output) in stats_agg.iter().zip(stats_schema.fields()) {
+            let field = stats
+                .agg
+                .output_field(input_schema, Some(stats.name.clone()))?;
+            if &field != output {
+                return Err(KernelError::schema(
+                    "Write statistics must match every input",
+                ));
+            }
+        }
+    }
+    Ok(Arc::new(
+        descriptor_schema.add(stats_schema.fields().cloned())?,
+    ))
+}
 
 #[cfg(test)]
 mod tests {

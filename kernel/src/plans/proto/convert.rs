@@ -291,7 +291,7 @@ impl From<&WriteParquet> for proto_plan::WriteParquetNode {
             stats_agg: node
                 .stats_agg
                 .iter()
-                .map(|stats| proto_plan::write_parquet_node::StatsAgg {
+                .map(|stats| proto_plan::StatsAgg {
                     name: stats.name.clone(),
                     agg: Some((&stats.agg).into()),
                 })
@@ -1774,7 +1774,7 @@ mod tests {
                 assert_eq!(proto.data_page_format, format.map(|(_, value)| value));
                 assert_eq!(proto.output_schema, Some((&expected).into()));
                 let expected_stats = if with_stats {
-                    vec![proto_plan::write_parquet_node::StatsAgg {
+                    vec![proto_plan::StatsAgg {
                         name: "row_count".into(),
                         agg: Some((&Agg::CountStar).into()),
                     }]

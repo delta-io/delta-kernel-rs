@@ -45,13 +45,13 @@ use url::Url;
 use super::ir::nodes::{
     Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin,
     JoinKey, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin,
-    UnionAll, Values, WriteJson, WriteParquet,
+    UnionAll, Values, WriteJson, WriteParquet, resolve_write_output_schema,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{
     ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData, col,
 };
-use crate::schema::compare::fields_equal_ignoring_metadata;
+use crate::schema::compare::schemas_equal_ignoring_metadata;
 use crate::schema::{DataType, SchemaRef, StructField, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::utils::CollectInto;
@@ -281,7 +281,8 @@ impl PlanBuilder {
     }
 
     /// Writes `inputs` to the fully qualified `file_path` as newline-delimited JSON.
-    /// All inputs must share the first input's schema. Absent inputs are dropped.
+    /// Input names, types and nullability must match the first input; field metadata may differ.
+    /// Absent inputs are dropped.
     /// `overwrite` controls whether an existing file may be replaced. When `ordered` is true,
     /// all rows from each input precede all rows from the next input; row order within an input
     /// is unspecified. See [`WriteJson`].
@@ -295,26 +296,13 @@ impl PlanBuilder {
         overwrite: bool,
         ordered: bool,
     ) -> KernelResult<Self> {
-        let inputs = Vec::from_iter(inputs);
-        let Some(schema) = inputs.first().map(|input| input.schema().clone()) else {
+        let mut inputs = inputs.into_iter().peekable();
+        let Some(schema) = inputs.peek().map(|input| input.schema().clone()) else {
             return Err(KernelError::generic(
                 "WriteJson requires at least one input",
             ));
         };
-        for (i, input) in inputs.iter().enumerate() {
-            if !input.schema().fields().eq(schema.fields()) {
-                return Err(KernelError::schema(format!(
-                    "WriteJson input {i} has a schema differing from input 0"
-                )));
-            }
-        }
-        let inputs: Vec<_> = inputs
-            .into_iter()
-            .filter_map(|input| match input.0 {
-                PlanBuilderRoot::Present(node) => Some(node),
-                PlanBuilderRoot::Absent(_) => None,
-            })
-            .collect();
+        let inputs = validate_write_inputs(inputs, &schema)?;
         if inputs.is_empty() {
             return Err(KernelError::generic(
                 "WriteJson requires at least one input row",
@@ -348,53 +336,18 @@ impl PlanBuilder {
                 "WriteParquet requires at least one field",
             ));
         }
-        let mut present = Vec::new();
-        for input in inputs {
-            if input.schema().num_fields() != write.write_schema.num_fields() {
-                return Err(KernelError::schema(
-                    "WriteParquet must write every input column",
-                ));
-            }
-            for (source, field) in input.schema().fields().zip(write.write_schema.fields()) {
-                if !fields_equal_ignoring_metadata(source, field) {
-                    return Err(KernelError::schema(format!(
-                        "WriteParquet field {} must match its input",
-                        field.name()
-                    )));
-                }
-            }
-            if let PlanBuilderRoot::Present(node) = input.0 {
-                present.push(node);
-            }
-        }
-        if present.is_empty() {
+        let present = validate_write_inputs(inputs, &write.write_schema)?;
+        let Some((first, remaining)) = present.split_first() else {
             return Err(KernelError::generic(
                 "WriteParquet requires at least one input row",
             ));
-        }
-        let stats_schema = write
-            .stats_agg
-            .iter()
-            .fold(
-                Aggregate::ungrouped(present[0].schema.clone()),
-                |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
-            )
-            .build()?
-            .schema;
-        // Input field metadata may differ, but statistics must have identical output metadata.
-        for input in &present[1..] {
-            for (stats, output) in write.stats_agg.iter().zip(stats_schema.fields()) {
-                let field = stats
-                    .agg
-                    .output_field(&input.schema, Some(stats.name.clone()))?;
-                if &field != output {
-                    return Err(KernelError::schema(
-                        "WriteParquet statistics must match every input",
-                    ));
-                }
-            }
-        }
-        write.output_schema = Arc::new(FILE_META_SCHEMA.add(stats_schema.fields().cloned())?);
+        };
+        write.output_schema = resolve_write_output_schema(
+            &first.schema,
+            remaining.iter().map(|input| &input.schema),
+            &write.stats_agg,
+            &FILE_META_SCHEMA,
+        )?;
         Ok(Self::present(write.output_schema.clone(), write, present))
     }
 
@@ -878,6 +831,25 @@ fn check_columns_resolve<'a>(
     Ok(())
 }
 
+/// Validates every input schema and collects present inputs in input order.
+fn validate_write_inputs(
+    inputs: impl IntoIterator<Item = PlanBuilder>,
+    write_schema: &SchemaRef,
+) -> KernelResult<Vec<BuilderNodeRef>> {
+    let mut present = Vec::new();
+    for (i, input) in inputs.into_iter().enumerate() {
+        if !schemas_equal_ignoring_metadata(input.schema(), write_schema) {
+            return Err(KernelError::schema(format!(
+                "Write input {i} has a schema differing from the write schema"
+            )));
+        }
+        if let PlanBuilderRoot::Present(node) = input.0 {
+            present.push(node);
+        }
+    }
+    Ok(present)
+}
+
 /// Error unless each of `names` is a top-level, non-metadata field of `schema`. A file-constant is
 /// one scalar broadcast into a top-level field, so nested paths and engine-generated metadata
 /// columns are rejected.
@@ -1244,6 +1216,45 @@ mod tests {
             }
         };
         assert!(matches!(result, Err(KernelError::Schema(_))));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn write_schema_comparison_ignores_metadata(
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+        #[values(false, true)] first_absent: bool,
+        #[values(false, true)] different_metadata: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: matching logical fields, potentially different metadata and an absent first input.
+        let tagged_schema = |tag| {
+            schema_ref! {
+                (StructField::nullable("id", DataType::STRING).with_metadata([("tag", tag)])),
+            }
+        };
+        let first_schema = tagged_schema("first");
+        let first = if first_absent {
+            absent_over(first_schema.clone())
+        } else {
+            vals(first_schema.clone())
+        };
+        let second_schema = if different_metadata {
+            tagged_schema("second")
+        } else {
+            first_schema
+        };
+        let inputs = [first, vals(second_schema)];
+        let path = Url::parse("memory:///output")?;
+
+        // WHEN: either writer validates the supplied input schemas.
+        let result = match file_type {
+            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
+            FileType::Parquet => {
+                PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
+            }
+        };
+
+        // THEN: both writers accept metadata differences and return file descriptors.
+        assert_eq!(result?.schema(), &*FILE_META_SCHEMA);
         Ok(())
     }
 
