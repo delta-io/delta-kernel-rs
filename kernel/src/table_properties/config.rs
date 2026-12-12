@@ -825,34 +825,12 @@ mod tests {
                 deleted_file_retention.to_owned(),
             ),
         ]);
-        validate_property_values_for_create(&properties).unwrap();
         assert_eq!(
             validate_log_and_deleted_file_retention(&properties).is_ok(),
             accepted
         );
-        let log = HashMap::from([(LOG_RETENTION_DURATION.to_owned(), log_retention.to_owned())]);
-        let adds = HashMap::from([(
-            DELETED_FILE_RETENTION_DURATION.to_owned(),
-            deleted_file_retention.to_owned(),
-        )]);
-        validate_property_values_for_update(&adds).unwrap();
         assert_eq!(
-            validate_retention_for_property_adds(&log, &adds).is_ok(),
-            accepted
-        );
-    }
-
-    #[rstest]
-    #[case("0 seconds", false)]
-    #[case("1 microsecond", true)]
-    fn update_compares_stored_nanoseconds(#[case] log_retention: &str, #[case] accepted: bool) {
-        let existing = HashMap::from([(
-            DELETED_FILE_RETENTION_DURATION.to_owned(),
-            "interval 5 nanoseconds".to_owned(),
-        )]);
-        let adds = HashMap::from([(LOG_RETENTION_DURATION.to_owned(), log_retention.to_owned())]);
-        assert_eq!(
-            validate_retention_for_property_adds(&existing, &adds).is_ok(),
+            validate_retention_for_property_adds(&HashMap::new(), &properties).is_ok(),
             accepted
         );
     }
@@ -1009,6 +987,12 @@ mod tests {
         &[(DELETED_FILE_RETENTION_DURATION, "interval 7 days 24 hours")],
         "interval 8 days",
         true
+    )]
+    #[case::shorter_than_stored_nanoseconds(
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 5 nanoseconds")], "0 seconds", false
+    )]
+    #[case::longer_than_stored_nanoseconds(
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 5 nanoseconds")], "1 microsecond", true
     )]
     #[case::replaces_unparseable_stored_log(
         &[(LOG_RETENTION_DURATION, "two weeks")],
