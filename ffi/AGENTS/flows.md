@@ -12,6 +12,8 @@ Key files and call sequences for the exported FFI flows. The boundary rules are 
 - `src/snapshot/hint/` -- typed snapshot-hint input and callback export
 - `src/handle.rs` -- opaque handle system for passing Rust objects across FFI
 - `src/column_default.rs` -- column-default (`allowColumnDefaults`) reads and the write-path ack
+- `src/concurrent_identity_column.rs` -- Concurrent Identity Column (`concurrentIdentityColumns`)
+  report + write-path ack (`concurrent-identity-columns-in-dev`)
 - `src/scan.rs` -- scan FFI interface
 - `src/schema_visitor.rs` -- visitor pattern for schema traversal
 - `src/ffi_tracing.rs` -- log, metrics, and frame callback registration
@@ -245,6 +247,24 @@ new_update_table_txn_builder(snapshot, operation, engine_info, data_change, engi
   -> update_table_txn_add_files(txn, metadata)
   -> update_table_txn_commit(txn, engine)
 ```
+
+Concurrent Identity Columns (`concurrent-identity-columns-in-dev`) live in
+`ffi/src/concurrent_identity_column.rs`. `visit_field_cic(state, name, sequence_id, start, step,
+allow_explicit_insert, error_allocators)` builds a non-nullable `LONG` CIC field for a create-table schema.
+The kernel reports CICs but never generates their values, so the connector fills them itself:
+
+```
+update_table_txn_builder_build()
+  -> update_table_txn_visit_concurrent_identity_columns(txn, engine, ctx, visitor)
+  -> update_table_txn_ack_concurrent_identity_columns(txn)   // REQUIRED for a CIC table, else the
+                                                            // write context and committing
+                                                            // added files error
+  -> update_table_txn_get_unpartitioned_write_context(txn, engine) ... add_files ... commit
+```
+
+A create-table transaction that stages initial data follows the same flow with
+`create_table_txn_visit_concurrent_identity_columns` and
+`create_table_txn_ack_concurrent_identity_columns` before `create_table_txn_get_*_write_context`.
 
 Deletion vector update flow:
 
