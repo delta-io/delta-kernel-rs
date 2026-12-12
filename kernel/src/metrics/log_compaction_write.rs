@@ -23,14 +23,15 @@ pub enum LogCompactionWriteOutcome {
     PlanningError,
     /// Execution or result decoding failed.
     ExecutionError,
-    /// Execution reported an existing destination.
-    AlreadyExists,
+    /// The destination file already exists.
+    FileAlreadyExists,
 }
 
 /// One `Snapshot::compact_log` attempt, including partial state on error.
 ///
+/// Emitted as [`super::MetricEvent::LogCompactionWriteCompleted`] for every outcome.
 /// Selected input size describes the plan, not measured reads. Numeric measurements default to
-/// zero, which can also be an observed value. Commit versions are absent until inputs are selected.
+/// zero, which can also be an observed value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogCompactionWriteReport {
     /// Identity of this attempt and its known table.
@@ -49,10 +50,6 @@ pub struct LogCompactionWriteReport {
     pub execution_duration_ns: u64,
     /// Nodes in the complete write plan, or zero if no plan was produced.
     pub num_plan_nodes: u64,
-    /// First covered commit version, absent until inputs are selected.
-    pub commit_start_version: Option<Version>,
-    /// Last covered commit version, absent until inputs are selected.
-    pub commit_end_version: Option<Version>,
     /// Combined size of selected commit and compaction files.
     pub commit_total_size_bytes: u64,
     /// Number of selected compaction files.
@@ -74,8 +71,6 @@ impl LogCompactionWriteReport {
             planning_duration_ns: 0,
             execution_duration_ns: 0,
             num_plan_nodes: 0,
-            commit_start_version: None,
-            commit_end_version: None,
             commit_total_size_bytes: 0,
             compaction_file_count: 0,
             size_in_bytes: 0,
@@ -105,8 +100,6 @@ pub(crate) fn emit_log_compaction_write_completed(report: &LogCompactionWriteRep
         planning_duration_ns = report.planning_duration_ns,
         execution_duration_ns = report.execution_duration_ns,
         num_plan_nodes = report.num_plan_nodes,
-        commit_start_version = report.commit_start_version,
-        commit_end_version = report.commit_end_version,
         commit_total_size_bytes = report.commit_total_size_bytes,
         compaction_file_count = report.compaction_file_count,
         size_in_bytes = report.size_in_bytes,
@@ -122,8 +115,6 @@ impl Visit for LogCompactionWriteReport {
             "planning_duration_ns" => self.planning_duration_ns = value,
             "execution_duration_ns" => self.execution_duration_ns = value,
             "num_plan_nodes" => self.num_plan_nodes = value,
-            "commit_start_version" => self.commit_start_version = Some(value),
-            "commit_end_version" => self.commit_end_version = Some(value),
             "commit_total_size_bytes" => self.commit_total_size_bytes = value,
             "compaction_file_count" => self.compaction_file_count = value,
             "size_in_bytes" => self.size_in_bytes = value,
@@ -154,7 +145,6 @@ impl fmt::Display for LogCompactionWriteReport {
             "LogCompactionWriteReport(operation_id={}, correlation_id={:?}, table_id={:?}, \
              table_path={:?}, start_version={}, end_version={}, outcome={}, duration_ns={}, \
              planning_duration_ns={}, execution_duration_ns={}, num_plan_nodes={}, \
-             commit_start_version={:?}, commit_end_version={:?}, \
              commit_total_size_bytes={}, compaction_file_count={}, size_in_bytes={})",
             self.ctx.operation_id,
             self.ctx.correlation_id,
@@ -167,8 +157,6 @@ impl fmt::Display for LogCompactionWriteReport {
             self.planning_duration_ns,
             self.execution_duration_ns,
             self.num_plan_nodes,
-            self.commit_start_version,
-            self.commit_end_version,
             self.commit_total_size_bytes,
             self.compaction_file_count,
             self.size_in_bytes,

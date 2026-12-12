@@ -69,13 +69,8 @@ expose those internal processing counters.
 
 ## Declarative log compaction completion
 
-`LogCompactionWriteReport` reports each `Snapshot::compact_log` attempt as
-`LogCompactionWriteCompleted`. Its outcome distinguishes success, planning or execution failure,
-and an existing destination; partial planning metrics survive errors. Input size describes selected
-commit and compaction files, not measured reads. Numeric measurements default to zero, which can
-also be an observed value; commit versions remain optional until selected. Total elapsed time
-excludes report encoding and callback delivery. The FFI reporter does not forward these events, so
-`snapshot_compact_log` callers receive no compaction completion reports.
+`Snapshot::compact_log` emits `LogCompactionWriteCompleted` for each attempt. See the
+[`LogCompactionWriteReport` rustdoc](log_compaction_write.rs) for the report contract.
 
 ## Completion outcomes
 

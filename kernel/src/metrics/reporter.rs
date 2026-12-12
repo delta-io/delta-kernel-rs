@@ -672,18 +672,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn log_compaction_file_already_exists_has_stable_label() {
+        assert_eq!(
+            LogCompactionWriteOutcome::FileAlreadyExists.as_ref(),
+            "file_already_exists"
+        );
+    }
+
     #[rstest::rstest]
     fn log_compaction_write_round_trip_preserves_fields_and_event_kind(
         #[values(
             LogCompactionWriteOutcome::Success,
             LogCompactionWriteOutcome::PlanningError,
             LogCompactionWriteOutcome::ExecutionError,
-            LogCompactionWriteOutcome::AlreadyExists
+            LogCompactionWriteOutcome::FileAlreadyExists
         )]
         outcome: LogCompactionWriteOutcome,
         #[values(false, true)] selected: bool,
     ) {
-        // GIVEN: a report with context, timings, output, and optionally selected commits.
+        // GIVEN: a report with context, timings, output, and optionally selected inputs.
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let ctx = MetricContext {
@@ -697,11 +705,9 @@ mod tests {
             duration_ns: 79,
             planning_duration_ns: 3,
             execution_duration_ns: 5,
-            num_plan_nodes: 13,
-            commit_start_version: selected.then_some(0),
-            commit_end_version: selected.then_some(2),
-            commit_total_size_bytes: 19,
-            compaction_file_count: 1,
+            num_plan_nodes: if selected { 13 } else { 0 },
+            commit_total_size_bytes: if selected { 19 } else { 0 },
+            compaction_file_count: u64::from(selected),
             size_in_bytes: 17,
             ..LogCompactionWriteReport::new(ctx.clone(), 0, 2)
         };
@@ -721,14 +727,8 @@ mod tests {
         assert!(display.contains("correlation_id=Some(\"request\")"));
         assert!(display.contains("table_id=Some(\"table-id\")"));
         assert!(display.contains("table_path=Some(\"memory:///table/\")"));
-        assert!(display.contains(&format!(
-            "commit_start_version={:?}",
-            report.commit_start_version
-        )));
-        assert!(display.contains(&format!(
-            "commit_end_version={:?}",
-            report.commit_end_version
-        )));
+        assert!(display.contains("start_version=0"));
+        assert!(display.contains("end_version=2"));
         assert_eq!(
             format!("{:?}", event.clone().into_failure()),
             format!("{event:?}")

@@ -11,6 +11,8 @@
 
 mod declarative_checkpoint_write;
 pub use declarative_checkpoint_write::*;
+mod log_compaction_write;
+pub use log_compaction_write::*;
 mod scan_plan;
 use delta_kernel::metrics as kernel;
 pub use scan_plan::*;
@@ -892,6 +894,8 @@ pub enum MetricEvent {
     DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
     /// Completion of a publish API invocation, including no-ops and errors.
     PublishCompleted(PublishCompleted),
+    /// Terminal log-compaction report with callback-scoped borrowed fields.
+    LogCompactionWriteCompleted(LogCompactionWriteReport),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -911,8 +915,9 @@ impl MetricEvent {
     pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Option<Self> {
         use kernel::MetricEvent as K;
         Some(match event {
-            K::LogCompactionWriteCompleted(_) => return None,
-            K::ScanPlanGenerationCompleted(_) | K::DeclarativeCheckpointWriteCompleted(_) => {
+            K::ScanPlanGenerationCompleted(_)
+            | K::DeclarativeCheckpointWriteCompleted(_)
+            | K::LogCompactionWriteCompleted(_) => {
                 return None;
             }
             K::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
@@ -1253,7 +1258,7 @@ impl MetricEvent {
 
 /// Invoke `f` with the FFI [`MetricEvent`] built from `event`.
 ///
-/// If a report's checkpoint conversion fails, log a warning without invoking `f`.
+/// If a report conversion fails, log a warning without invoking `f`.
 pub(crate) fn with_ffi_event(event: &kernel::MetricEvent, f: impl FnOnce(MetricEvent)) {
     match event {
         kernel::MetricEvent::ScanPlanGenerationCompleted(report) => {
@@ -1261,6 +1266,9 @@ pub(crate) fn with_ffi_event(event: &kernel::MetricEvent, f: impl FnOnce(MetricE
         }
         kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report) => {
             declarative_checkpoint_write::with_event(report, f)
+        }
+        kernel::MetricEvent::LogCompactionWriteCompleted(report) => {
+            log_compaction_write::with_event(report, f)
         }
         _ => {
             if let Some(event) = MetricEvent::from_kernel(event) {
@@ -1279,38 +1287,6 @@ mod tests {
 
     use super::*;
     use crate::TryFromStringSlice;
-
-    #[rstest]
-    fn log_compaction_events_are_not_forwarded(#[values(false, true)] failed: bool) {
-        // GIVEN: a log compaction report for either a successful or failed attempt.
-        let report = kernel::LogCompactionWriteReport {
-            ctx: kernel::MetricContext::new(kernel::MetricId::new()),
-            start_version: 1,
-            end_version: 2,
-            outcome: if failed {
-                kernel::LogCompactionWriteOutcome::PlanningError
-            } else {
-                kernel::LogCompactionWriteOutcome::Success
-            },
-            duration_ns: 0,
-            planning_duration_ns: 0,
-            execution_duration_ns: 0,
-            num_plan_nodes: 0,
-            commit_start_version: None,
-            commit_end_version: None,
-            commit_total_size_bytes: 0,
-            compaction_file_count: 0,
-            size_in_bytes: 0,
-        };
-        let event = kernel::MetricEvent::LogCompactionWriteCompleted(report);
-        let mut called = false;
-
-        // WHEN: forwarding the event through the FFI reporter.
-        with_ffi_event(&event, |_| called = true);
-
-        // THEN: neither outcome is forwarded to the callback.
-        assert!(!called);
-    }
 
     #[rstest]
     #[case(kernel::CrcReadFailureReason::NotFound, CrcReadFailureReason::NotFound)]

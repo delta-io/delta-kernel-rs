@@ -1744,9 +1744,18 @@ impl Snapshot {
     ///
     /// Errors on existing destinations. Gaps in listed commits return
     /// `DELTA_VERSIONS_NOT_CONTIGUOUS`; missing selected input files return
-    /// `DELTA_TRUNCATED_TRANSACTION_LOG`. AMT and automatic compaction are unsupported.
+    /// `DELTA_TRUNCATED_TRANSACTION_LOG`. A missing destination returns the original error.
+    /// AMT and automatic compaction are unsupported.
     /// Reports one log-compaction write metric on success or error.
     #[cfg(feature = "declarative-plans")]
+    #[instrument(
+        parent = &self.span,
+        name = "snap.compact_log",
+        skip_all,
+        fields(enable_call_frame, metric_context, start_version = start_version,
+            end_version = end_version),
+        err
+    )]
     pub fn compact_log(
         &self,
         engine: &dyn Engine,
@@ -1759,6 +1768,7 @@ impl Snapshot {
             table_path: Some(self.table_root().as_str().into()),
             ..MetricContext::new(MetricId::new())
         };
+        tracing::Span::current().record("metric_context", tracing::field::debug(&ctx));
         let mut report = LogCompactionWriteReport::new(ctx, start_version, end_version);
         let planning_start = Instant::now();
         let planned = (|| {
@@ -1773,13 +1783,28 @@ impl Snapshot {
                 )
                 .into());
             }
+            if let Some(file) = self.log_segment().listed.ascending_compaction_files.iter().find(
+                |file| {
+                    file.version == start_version
+                        && matches!(
+                            file.file_type,
+                            crate::path::LogPathFileType::CompactedCommit { hi }
+                                if hi == end_version
+                        )
+                },
+            ) {
+                report.outcome = LogCompactionWriteOutcome::FileAlreadyExists;
+                return Err(
+                    KernelError::FileAlreadyExists(file.location.location.to_string()).into(),
+                );
+            }
             let segment = self.log_compaction_segment(start_version, end_version)?;
+            let destination =
+                ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
             let mut planner = MetadataPlanner::new(&segment, ActionSet::ALL, true)
                 .with_stats(StatsOptions::json_only());
             let replay = planner.replay();
             let metrics = planner.report();
-            report.commit_start_version = metrics.commit_start_version;
-            report.commit_end_version = metrics.commit_end_version;
             report.commit_total_size_bytes = metrics.commit_total_size_bytes;
             report.compaction_file_count = metrics.compaction_file_count;
             let actions = replay?.project_patch(|patch| {
@@ -1789,16 +1814,15 @@ impl Snapshot {
                     .replace_expr_at([REMOVE_NAME], "dataChange", lit(true))
                     .drop(VERSION)
             })?;
-            let path =
-                ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
-            let plan = PlanBuilder::write_json([actions], path.location, false, false)?
-                .project_file_meta()?
-                .build()?;
+            let plan =
+                PlanBuilder::write_json([actions], destination.location.clone(), false, false)?
+                    .project_file_meta()?
+                    .build()?;
             report.num_plan_nodes = plan.nodes.len() as u64;
-            Ok((executor, plan))
+            Ok((executor, plan, destination))
         })();
         report.planning_duration_ns = elapsed_ns(planning_start);
-        let result = planned.and_then(|(executor, plan)| {
+        let result = planned.and_then(|(executor, plan, destination)| {
             report.outcome = LogCompactionWriteOutcome::ExecutionError;
             let execution_start = Instant::now();
             let result = executor.execute_plan_into::<FileMeta>(plan);
@@ -1811,10 +1835,13 @@ impl Snapshot {
                 }
                 Err(error) => match error.without_backtrace() {
                     KernelError::FileAlreadyExists(_) => {
-                        report.outcome = LogCompactionWriteOutcome::AlreadyExists;
+                        report.outcome = LogCompactionWriteOutcome::FileAlreadyExists;
                         Err(Error::Kernel(error))
                     }
-                    KernelError::FileNotFound(path) => {
+                    // Store errors may name relative paths; the destination filename is unique.
+                    KernelError::FileNotFound(path)
+                        if path.rsplit('/').next() != Some(destination.filename.as_str()) =>
+                    {
                         let config = self.table_configuration().metadata().configuration();
                         Err(Error::Delta(DeltaError::truncated_transaction_log(
                             path.clone(),
