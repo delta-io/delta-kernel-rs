@@ -1,4 +1,5 @@
 use rstest::rstest;
+use serde_json::json;
 
 use super::*;
 use crate::EngineData;
@@ -7,10 +8,11 @@ use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, col, lit};
 use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
+use crate::scan::scan_row_schema;
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,
-    fields_input, make_ref, remove,
+    fields_input, make_ref, remove, stage_rows,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -51,6 +53,65 @@ fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> Kern
         result?;
     }
     Ok(())
+}
+
+#[rstest]
+#[case::empty(&[], None)]
+#[case::distinct(&[add(Some("a"), Some(1), Some(1)), remove(Some("b"), Some(1))], None)]
+#[case::repeat_add(&[add(Some("a"), Some(1), Some(1)), add(Some("a"), Some(2), Some(2))],
+    Some("multiple AddFile actions for path 'a'"))]
+#[case::repeat_remove(&[remove(Some("a"), Some(1)), remove(Some("a"), Some(1))],
+    Some("multiple RemoveFile actions for path 'a'"))]
+#[case::replacement(&[remove(Some("a"), Some(1)), add(Some("a"), Some(2), Some(2))],
+    Some("for path 'a' without a deletion vector"))]
+fn file_action_uniqueness(
+    #[case] actions: &[StagedAction],
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(FileActionUniquenessCheck)], actions),
+        error,
+    )
+}
+
+#[rstest]
+#[case::valid(Some("old"))]
+#[case::missing_path(None)]
+fn add_without_dv_can_replace_remove_with_dv(
+    #[case] old_dv_path: Option<&str>,
+    #[values(false, true)] check_uniqueness: bool,
+) -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default();
+    let add = make_ref(&executor, &[add(Some("part"), Some(1), Some(1))])?;
+    // A connector may return null in a required field; allow Arrow to represent the malformed row.
+    let scan_schema = SchemaStructPatchBuilder::new()
+        .replace_at(
+            ["deletionVector"],
+            "pathOrInlineDv",
+            StructField::nullable("pathOrInlineDv", DataType::STRING),
+        )
+        .build(&scan_row_schema())?;
+    let remove = stage_rows(
+        &executor,
+        Arc::new(scan_schema),
+        [json!({
+            "path": "part", "size": 1, "deletionVector": {
+                "storageType": "i", "pathOrInlineDv": old_dv_path, "sizeInBytes": 3, "cardinality": 1
+            }
+        })],
+    )?;
+    let mut checks: CheckList = vec![Box::new(RemoveFileFieldsCheck)];
+    if check_uniqueness {
+        checks.push(Box::new(FileActionUniquenessCheck));
+    }
+    let plan = build_plan(&[add], &[remove], &checks, &STATS_SCHEMA)?;
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+    if old_dv_path.is_none() && check_uniqueness {
+        assert_result_error_with_message(result, "missing required field 'pathOrInlineDv'");
+        Ok(())
+    } else {
+        result
+    }
 }
 
 #[rstest]
@@ -375,6 +436,10 @@ fn build_plan_rejects_unknown_check_name() {
     impl DynStagedDataCheck for UnknownCheck {
         fn name(&self) -> &'static str {
             "append_only"
+        }
+
+        fn path_aggregates(&self) -> Vec<(&'static str, Agg)> {
+            unreachable!()
         }
 
         fn project_error(&self) -> Expression {
