@@ -5,10 +5,10 @@ use std::ffi::c_void;
 use delta_kernel::expressions::{
     ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp,
     CaseWhenExpression, ColumnName, Expression, ExpressionRef, ExpressionStructPatch,
-    JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME, MapData,
-    MapToStructExpression, OpaqueExpression, OpaqueExpressionOpRef, OpaquePredicate,
-    OpaquePredicateOpRef, ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression,
-    UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
+    JunctionPredicate, JunctionPredicateOp, MapData, MapToStructExpression, OpaqueExpression,
+    OpaqueExpressionOpRef, OpaquePredicate, OpaquePredicateOpRef, ParseJsonExpression, Predicate,
+    Scalar, StructData, UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp,
+    VariadicExpression, VariadicExpressionOp,
 };
 
 use crate::expressions::{
@@ -222,6 +222,12 @@ pub struct EngineExpressionVisitor {
     /// `child_list_id`. See [`BinaryPredicateOp::MapHasKey`] for the result the implementation
     /// must produce.
     pub visit_map_has_key: VisitBinaryFn,
+    /// Visits the `MumblingBitmapContains` predicate belonging to the list identified by
+    /// `sibling_list_id`. The operands will be in a _two_ item list identified by `child_list_id`:
+    /// the bitmap, serialized in the Iceberg Mumbling format, as a binary literal (via
+    /// `visit_literal_binary`), then the value expression. See
+    /// [`Predicate::MumblingBitmapContains`] for the predicate's semantics.
+    pub visit_mumbling_bitmap_contains: VisitBinaryFn,
     /// Visits the `Add` binary operator belonging to the list identified by `sibling_list_id`.
     /// The operands will be in a _two_ item list identified by `child_list_id`
     pub visit_add: VisitBinaryFn,
@@ -596,6 +602,16 @@ fn visit_unknown(visitor: &mut EngineExpressionVisitor, sibling_list_id: usize, 
     );
 }
 
+fn visit_binary_literal(visitor: &mut EngineExpressionVisitor, sibling_list_id: usize, buf: &[u8]) {
+    call!(
+        visitor,
+        visit_literal_binary,
+        sibling_list_id,
+        buf.as_ptr(),
+        buf.len()
+    );
+}
+
 fn visit_expression_scalar(
     visitor: &mut EngineExpressionVisitor,
     scalar: &Scalar,
@@ -622,13 +638,7 @@ fn visit_expression_scalar(
             call!(visitor, visit_literal_timestamp_ntz, sibling_list_id, *val)
         }
         Scalar::Date(val) => call!(visitor, visit_literal_date, sibling_list_id, *val),
-        Scalar::Binary(buf) => call!(
-            visitor,
-            visit_literal_binary,
-            sibling_list_id,
-            buf.as_ptr(),
-            buf.len()
-        ),
+        Scalar::Binary(buf) => visit_binary_literal(visitor, sibling_list_id, buf),
         Scalar::Decimal(v) => {
             call!(
                 visitor,
@@ -826,8 +836,16 @@ fn visit_predicate_impl(
         Predicate::Opaque(OpaquePredicate { op, exprs }) => {
             visit_predicate_opaque(visitor, op, exprs, sibling_list_id)
         }
-        Predicate::MumblingBitmapContains(_) => {
-            visit_unknown(visitor, sibling_list_id, MUMBLING_BITMAP_CONTAINS_NAME)
+        Predicate::MumblingBitmapContains(pred) => {
+            let child_list_id = call!(visitor, make_field_list, 2);
+            visit_binary_literal(visitor, child_list_id, pred.bitmap_bytes());
+            visit_expression_impl(visitor, pred.value(), child_list_id);
+            call!(
+                visitor,
+                visit_mumbling_bitmap_contains,
+                sibling_list_id,
+                child_list_id
+            );
         }
         Predicate::Unknown(name) => visit_unknown(visitor, sibling_list_id, name),
     }
@@ -877,6 +895,14 @@ mod tests {
         Column {
             sibling_list_id: usize,
             parts: Vec<String>,
+        },
+        Binary {
+            sibling_list_id: usize,
+            bytes: Vec<u8>,
+        },
+        MumblingBitmapContains {
+            sibling_list_id: usize,
+            child_list_id: usize,
         },
         Unknown {
             sibling_list_id: usize,
@@ -972,6 +998,32 @@ mod tests {
         });
     }
 
+    extern "C" fn visit_literal_binary(
+        data: *mut c_void,
+        sibling_list_id: usize,
+        buffer: *const u8,
+        len: usize,
+    ) {
+        let builder = unsafe { &mut *(data as *mut TestExpressionBuilder) };
+        let bytes = unsafe { std::slice::from_raw_parts(buffer, len) }.to_vec();
+        builder.events.push(LiteralEvent::Binary {
+            sibling_list_id,
+            bytes,
+        });
+    }
+
+    extern "C" fn visit_mumbling_bitmap_contains(
+        data: *mut c_void,
+        sibling_list_id: usize,
+        child_list_id: usize,
+    ) {
+        let builder = unsafe { &mut *(data as *mut TestExpressionBuilder) };
+        builder.events.push(LiteralEvent::MumblingBitmapContains {
+            sibling_list_id,
+            child_list_id,
+        });
+    }
+
     extern "C" fn visit_unknown_name(
         data: *mut c_void,
         sibling_list_id: usize,
@@ -1004,7 +1056,6 @@ mod tests {
     ignore_fn!(ignore_f64, f64);
     ignore_fn!(ignore_bool, bool);
     ignore_fn!(ignore_string_slice, KernelStringSlice);
-    ignore_fn!(ignore_binary, *const u8, usize);
     ignore_fn!(ignore_decimal, i64, u64, u8, u8);
     ignore_fn!(ignore_struct_literal, usize, usize);
     ignore_fn!(ignore_child_list, usize);
@@ -1034,7 +1085,7 @@ mod tests {
             visit_literal_date: ignore_i32,
             visit_literal_interval_year_month,
             visit_literal_interval_day_time,
-            visit_literal_binary: ignore_binary,
+            visit_literal_binary,
             visit_literal_decimal: ignore_decimal,
             visit_literal_struct: ignore_struct_literal,
             visit_literal_array: ignore_child_list,
@@ -1056,6 +1107,7 @@ mod tests {
             visit_distinct: ignore_child_list,
             visit_in: ignore_child_list,
             visit_map_has_key: ignore_child_list,
+            visit_mumbling_bitmap_contains,
             visit_add: ignore_child_list,
             visit_minus: ignore_child_list,
             visit_multiply: ignore_child_list,
@@ -1092,19 +1144,32 @@ mod tests {
     }
 
     #[test]
-    fn visit_predicate_lowers_mumbling_bitmap_contains_to_unknown() {
+    fn visit_mumbling_bitmap_contains_visits_bitmap_then_value() {
+        // A serialized Mumbling bitmap containing only position 42.
+        let bitmap = vec![1, 1, 0, 0, 1, 0, 8, 0, 0, 1, 42];
+        let pred = Predicate::try_mumbling_bitmap_contains(bitmap.clone(), col!("pos")).unwrap();
         let mut builder = TestExpressionBuilder::default();
         let mut visitor = test_visitor(&mut builder);
-        // A serialized empty bitmap is just its header: version 1, no set bits, no containers.
-        let empty_bitmap = vec![1, 0, 0, 0, 0, 0];
-        let pred = Predicate::try_mumbling_bitmap_contains(empty_bitmap, col!("pos")).unwrap();
-        visit_predicate_internal(&pred, &mut visitor);
+
+        let top_level_id = visit_predicate_internal(&pred, &mut visitor);
+
+        assert_eq!(top_level_id, 0);
         assert_eq!(
             builder.events,
-            vec![LiteralEvent::Unknown {
-                sibling_list_id: 0,
-                name: MUMBLING_BITMAP_CONTAINS_NAME.to_string(),
-            }]
+            vec![
+                LiteralEvent::Binary {
+                    sibling_list_id: 1,
+                    bytes: bitmap,
+                },
+                LiteralEvent::Column {
+                    sibling_list_id: 1,
+                    parts: vec!["pos".into()],
+                },
+                LiteralEvent::MumblingBitmapContains {
+                    sibling_list_id: 0,
+                    child_list_id: 1,
+                },
+            ]
         );
     }
 
