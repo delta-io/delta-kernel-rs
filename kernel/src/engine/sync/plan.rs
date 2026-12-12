@@ -42,11 +42,13 @@ use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
 use crate::parquet::basic::Compression;
 use crate::parquet::file::properties::{WriterProperties, WriterVersion};
 use crate::plans::ir::nodes::{
-    DynamicScan, FILE_META_SCHEMA, FileType, Operator, ParquetDataPageFormat, Project, RelationId,
-    RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Operator, ParquetDataPageFormat, Project,
+    RelationId, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, Values,
+    WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
+use crate::schema::compare::schemas_equal_ignoring_metadata;
 use crate::schema::{ArrayType, DataType, SchemaRef, StructType};
 use crate::table_properties::ParquetCompressionCodec;
 use crate::{
@@ -262,8 +264,10 @@ impl SyncPlanExecutor {
             .as_ref()
             .try_into_arrow()
             .map_err(|err| KernelError::schema(format!("Unsupported write schema: {err}")))?;
+        let expected_schema = StructType::try_from_arrow(&arrow_schema)?;
         for batch in input.clone() {
-            if batch.schema().as_ref() != &arrow_schema {
+            let batch_schema = StructType::try_from_arrow(batch.schema().as_ref())?;
+            if !schemas_equal_ignoring_metadata(&batch_schema, &expected_schema) {
                 return Err(KernelError::schema(
                     "Write input batch schema does not match the declared schema",
                 ));
@@ -300,23 +304,21 @@ impl SyncPlanExecutor {
         let stats = if write.stats_agg.is_empty() {
             vec![]
         } else {
-            eval_aggregate(&write.to_aggregate()?, &input)?
+            eval_aggregate(
+                &parquet_stats_aggregate(&write.stats_agg, &write.output_schema)?,
+                &input,
+            )?
         };
         let output_schema = Arc::new(write.output_schema.as_ref().try_into_arrow()?);
-        let schema: Arc<ArrowSchema> = Arc::new(write.write_schema.as_ref().try_into_arrow()?);
-        let options = Self::parquet_writer_options(
+        let (schema, options) = Self::parquet_schema_and_options(
             &write.write_schema,
-            &schema,
             write.compression_codec,
             write.data_page_format,
         )?;
-        // Input order is preserved even when `ordered` is false.
-        let batches = input.into_iter().map(|batch| {
-            validate_file_values_for_write(&batch, &write.write_schema)?;
-            Ok(batch)
-        });
-        let bytes = to_parquet_bytes(schema, options, batches)?;
-        let meta = self.write_file_result(&write.file_path, bytes.into(), write.overwrite)?;
+        let bytes =
+            Self::generate_parquet_bytes(&write.write_schema, schema, options, input.iter())?
+                .ok_or_else(|| KernelError::generic("Write requires at least one input row"))?;
+        let meta = self.write_file_result(&write.file_path, bytes, write.overwrite)?;
         let columns = meta
             .columns()
             .iter()
@@ -328,15 +330,15 @@ impl SyncPlanExecutor {
 
     /// Applies codec and data-page choices while preserving `FILE` annotations.
     /// Unspecified options and compression levels use parquet-rs defaults.
-    fn parquet_writer_options(
+    fn parquet_schema_and_options(
         write_schema: &StructType,
-        schema: &ArrowSchema,
         compression_codec: Option<ParquetCompressionCodec>,
         data_page_format: Option<ParquetDataPageFormat>,
-    ) -> KernelResult<ArrowWriterOptions> {
-        let options = data_file_writer_options(schema, write_schema)?;
+    ) -> KernelResult<(Arc<ArrowSchema>, ArrowWriterOptions)> {
+        let schema = Arc::new(write_schema.try_into_arrow()?);
+        let options = data_file_writer_options(&schema, write_schema)?;
         if compression_codec.is_none() && data_page_format.is_none() {
-            return Ok(options);
+            return Ok((schema, options));
         }
         let mut properties = WriterProperties::builder();
         if let Some(codec) = compression_codec {
@@ -356,7 +358,24 @@ impl SyncPlanExecutor {
                 ParquetDataPageFormat::DataPageV2 => WriterVersion::PARQUET_2_0,
             });
         }
-        Ok(options.with_properties(properties.build()))
+        Ok((schema, options.with_properties(properties.build())))
+    }
+
+    fn generate_parquet_bytes<'a>(
+        write_schema: &StructType,
+        schema: Arc<ArrowSchema>,
+        options: ArrowWriterOptions,
+        input: impl Iterator<Item = &'a RecordBatch> + Send,
+    ) -> KernelResult<Option<Bytes>> {
+        let mut has_rows = false;
+        // Input order is preserved even when `ordered` is false.
+        let batches = input.cloned().map(|batch| {
+            validate_file_values_for_write(&batch, write_schema)?;
+            has_rows |= batch.num_rows() != 0;
+            Ok(batch)
+        });
+        let bytes = to_parquet_bytes(schema, options, batches)?;
+        Ok(has_rows.then_some(bytes.into()))
     }
 
     fn write_file_result(
@@ -605,6 +624,21 @@ fn dynamic_scan_files(
         }
     }
     Ok(files)
+}
+
+fn parquet_stats_aggregate(
+    stats_agg: &[StatsAgg],
+    output_schema: &SchemaRef,
+) -> KernelResult<Aggregate> {
+    let (names, aggs): (Vec<_>, Vec<_>) = stats_agg
+        .iter()
+        .map(|stats| (stats.name.as_str(), stats.agg.clone()))
+        .unzip();
+    Ok(Aggregate {
+        group_by: vec![],
+        aggs,
+        schema: output_schema.project(&names)?,
+    })
 }
 
 fn eval_project(project: Project, input: &[RecordBatch]) -> KernelResult<Vec<RecordBatch>> {
@@ -1004,14 +1038,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case::wrong_type(schema_ref! { not_null "id": STRING }, "bad".into())]
-    #[case::missing_field(schema_ref! { not_null "other": LONG }, 1i64.into())]
-    #[case::wrong_nullability(schema_ref! { nullable "id": LONG }, 1i64.into())]
-    fn write_json_rejects_mismatched_batch_without_writing(
+    #[case::wrong_type(schema_ref! { not_null "id": STRING }, "bad".into(), false)]
+    #[case::missing_field(schema_ref! { not_null "other": LONG }, 1i64.into(), false)]
+    #[case::wrong_nullability(schema_ref! { nullable "id": LONG }, 1i64.into(), false)]
+    #[case::metadata_only(
+        schema_ref! { (StructField::not_null("id", DataType::LONG).with_metadata([("tag", "other")])) },
+        1i64.into(), true
+    )]
+    fn write_json_checks_batch_schema_before_writing(
         #[case] schema: SchemaRef,
         #[case] value: Scalar,
+        #[case] accepted: bool,
         #[values(false, true)] valid_prefix: bool,
     ) -> KernelResult<()> {
+        // GIVEN: an existing destination and batches declared with a matching schema.
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
         let path = Url::parse("memory:///output")?;
         let original = Bytes::from_static(b"original contents");
@@ -1026,13 +1066,23 @@ mod tests {
         let Operator::Values(values) = &mut plan.nodes[last_input].op else {
             panic!("expected Values");
         };
+        // WHEN: the executor receives the case's schema for the last input batch.
         values.schema = schema;
         values.rows = vec![vec![value]];
-        assert!(matches!(
-            executor.execute_op(Operation::QueryPlan(plan)),
-            Err(KernelError::Schema(_))
-        ));
-        assert_eq!(get_bytes(executor.storage.store(), &path)?, original);
+        let result = executor.execute_op(Operation::QueryPlan(plan));
+
+        // THEN: metadata differences are accepted; structural mismatches preserve the destination.
+        if accepted {
+            result?;
+            let expected = "{\"id\":1}\n".repeat(1 + usize::from(valid_prefix));
+            assert_eq!(
+                get_bytes(executor.storage.store(), &path)?,
+                Bytes::from(expected)
+            );
+        } else {
+            assert!(matches!(result, Err(KernelError::Schema(_))));
+            assert_eq!(get_bytes(executor.storage.store(), &path)?, original);
+        }
         Ok(())
     }
 
