@@ -22,13 +22,14 @@ use crate::{KernelError, Version};
 
 mod config;
 mod deserialize;
+mod interval;
 pub(crate) use config::{
     canonicalize_property_batch_for_create, canonicalize_property_batch_for_update,
     is_delta_property_key, is_table_feature_signal_key, strip_table_feature_signal_prefix,
     validate_log_and_deleted_file_retention, validate_property_values_for_create,
     validate_property_values_for_update, validate_retention_for_property_adds,
 };
-pub use deserialize::ParseIntervalError;
+pub use interval::ParseIntervalError;
 
 /// Prefix for delta table properties (e.g., `delta.enableChangeDataFeed`, `delta.appendOnly`).
 pub const DELTA_PROPERTY_PREFIX: &str = "delta.";
@@ -79,6 +80,23 @@ pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = "delta.fileType.writeLocation"
 
 /// Delta table properties. These are parsed from the 'configuration' map in the most recent
 /// 'Metadata' action of a table.
+///
+/// Retention durations accept one or more number/unit pairs such as `interval 7 days 1 hour`.
+/// CREATE and ALTER accept case-insensitive units and an optional `interval ` prefix. The
+/// fixed-length units are weeks, days, hours, minutes, seconds, milliseconds, and microseconds.
+/// Each fractional seconds component accepts up to nine decimal places and truncates to
+/// microseconds. Years and months must sum to zero, and the total fixed duration must fit in
+/// `0..=i64::MAX` microseconds.
+///
+/// Stored values may also use the original Kernel form `interval <n> <unit>` with a lowercase
+/// keyword and unit, a nonnegative integer, and Unicode whitespace between tokens. This form
+/// includes nanoseconds and wider fixed lengths representable as [`Duration`]. The spelling
+/// must cover the entire value. A malformed or unsupported stored interval fails snapshot
+/// construction with [`KernelError::ParseIntervalError`]. An absent property has a `None` field.
+///
+/// Retention fields expose the parsed [`Duration`], including sub-millisecond precision.
+/// CREATE and ALTER compare log retention and deleted-file retention at their full parsed
+/// precision. Expiration calculations use whole milliseconds.
 ///
 /// Reference: <https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala>
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
@@ -555,11 +573,11 @@ mod tests {
     #[test]
     fn test_parse_type_widening() {
         let properties = HashMap::from([(ENABLE_TYPE_WIDENING.to_string(), "true".to_string())]);
-        let table_properties = TableProperties::from(properties.iter());
+        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(table_properties.enable_type_widening, Some(true));
 
         let properties = HashMap::from([(ENABLE_TYPE_WIDENING.to_string(), "false".to_string())]);
-        let table_properties = TableProperties::from(properties.iter());
+        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(table_properties.enable_type_widening, Some(false));
     }
 
@@ -567,12 +585,12 @@ mod tests {
     fn test_parse_iceberg_compat_v1() {
         let properties =
             HashMap::from([(ENABLE_ICEBERG_COMPAT_V1.to_string(), "true".to_string())]);
-        let table_properties = TableProperties::from(properties.iter());
+        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(table_properties.enable_iceberg_compat_v1, Some(true));
 
         let properties =
             HashMap::from([(ENABLE_ICEBERG_COMPAT_V1.to_string(), "false".to_string())]);
-        let table_properties = TableProperties::from(properties.iter());
+        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(table_properties.enable_iceberg_compat_v1, Some(false));
     }
 
@@ -580,12 +598,12 @@ mod tests {
     fn test_parse_iceberg_compat_v2() {
         let properties =
             HashMap::from([(ENABLE_ICEBERG_COMPAT_V2.to_string(), "true".to_string())]);
-        let table_properties = TableProperties::from(properties.iter());
+        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(table_properties.enable_iceberg_compat_v2, Some(true));
 
         let properties =
             HashMap::from([(ENABLE_ICEBERG_COMPAT_V2.to_string(), "false".to_string())]);
-        let table_properties = TableProperties::from(properties.iter());
+        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(table_properties.enable_iceberg_compat_v2, Some(false));
     }
 
@@ -593,19 +611,19 @@ mod tests {
     fn test_parse_iceberg_compat_v3() {
         let properties =
             HashMap::from([(ENABLE_ICEBERG_COMPAT_V3.to_string(), "true".to_string())]);
-        let table_properties = TableProperties::from(properties.iter());
+        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(table_properties.enable_iceberg_compat_v3, Some(true));
 
         let properties =
             HashMap::from([(ENABLE_ICEBERG_COMPAT_V3.to_string(), "false".to_string())]);
-        let table_properties = TableProperties::from(properties.iter());
+        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(table_properties.enable_iceberg_compat_v3, Some(false));
     }
 
     #[test]
     fn known_key_unknown_val() {
         let properties = HashMap::from([(APPEND_ONLY.to_string(), "wack".to_string())]);
-        let table_properties = TableProperties::from(properties.iter());
+        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
         let unknown_properties = HashMap::from([(APPEND_ONLY.to_string(), "wack".to_string())]);
         let expected = TableProperties {
             unknown_properties,
@@ -623,7 +641,7 @@ mod tests {
                 COLUMN_MAPPING_MAX_COLUMN_ID.to_string(),
                 invalid.to_string(),
             )]);
-            let parsed = TableProperties::from(properties.iter());
+            let parsed = TableProperties::try_from_iter(properties.iter()).unwrap();
             assert_eq!(
                 parsed.column_mapping_max_column_id, None,
                 "input: {invalid}"
@@ -647,7 +665,7 @@ mod tests {
         #[case] expected: ColumnMappingMode,
     ) {
         let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), value.to_string())]);
-        let parsed = TableProperties::from(properties.iter());
+        let parsed = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(parsed.column_mapping_mode, Some(expected));
         assert!(parsed.unknown_properties.is_empty());
     }
@@ -655,7 +673,7 @@ mod tests {
     #[test]
     fn column_mapping_mode_invalid_falls_through_to_unknown() {
         let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), "custom".to_string())]);
-        let parsed = TableProperties::from(properties.iter());
+        let parsed = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(parsed.column_mapping_mode, None);
         assert_eq!(parsed.unknown_properties, properties);
     }
@@ -664,14 +682,14 @@ mod tests {
     fn column_mapping_max_column_id_zero_is_valid() {
         let properties =
             HashMap::from([(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), "0".to_string())]);
-        let parsed = TableProperties::from(properties.iter());
+        let parsed = TableProperties::try_from_iter(properties.iter()).unwrap();
         assert_eq!(parsed.column_mapping_max_column_id, Some(0));
     }
 
     #[test]
     fn allow_unknown_keys() {
         let properties = [("unknown_properties".to_string(), "two words".to_string())];
-        let actual = TableProperties::from(properties.clone().into_iter());
+        let actual = TableProperties::try_from_iter(properties.clone()).unwrap();
         let expected = TableProperties {
             unknown_properties: HashMap::from(properties),
             ..Default::default()
@@ -682,7 +700,7 @@ mod tests {
     #[test]
     fn test_empty_table_properties() {
         let map: HashMap<String, String> = HashMap::new();
-        let actual = TableProperties::from(map.iter());
+        let actual = TableProperties::try_from_iter(map.iter()).unwrap();
         let default_table_properties = TableProperties::default();
         assert_eq!(actual, default_table_properties);
     }
@@ -731,7 +749,7 @@ mod tests {
             (PARQUET_COMPRESSION_CODEC, "zstd"),
             (FILE_TYPE_WRITE_LOCATION, "_files/p1"),
         ];
-        let actual = TableProperties::from(properties.into_iter());
+        let actual = TableProperties::try_from_iter(properties).unwrap();
         let expected = TableProperties {
             append_only: Some(true),
             optimize_write: Some(true),
@@ -791,7 +809,7 @@ mod tests {
             ("DELTA.CONSTRAINTS.positive", "amount > 2"),
         ];
 
-        let props = TableProperties::from(config);
+        let props = TableProperties::try_from_iter(config).unwrap();
 
         let constraints: Vec<_> = props
             .check_constraints

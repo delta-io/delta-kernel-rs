@@ -58,6 +58,7 @@ use crate::schema::{
     StructType, ToSchema as _,
 };
 use crate::table_features::column_mapping_mode;
+use crate::table_properties::COLUMN_MAPPING_MODE;
 use crate::utils::require;
 use crate::{
     Engine, ExpressionEvaluator, FileDataReadResultIterator, FileMeta, KernelError, KernelResult,
@@ -286,7 +287,11 @@ impl StatsRead {
         request: &AmtStatsRequest<'_>,
     ) -> Result<Self> {
         let metadata = checkpoint.metadata();
-        let mode = column_mapping_mode(checkpoint.protocol(), &metadata.parse_table_properties());
+        let configured_mode = metadata
+            .configuration()
+            .get(COLUMN_MAPPING_MODE)
+            .and_then(|value| value.parse().ok());
+        let mode = column_mapping_mode(checkpoint.protocol(), configured_mode);
         let physical_schema = metadata.parse_schema()?.make_physical(mode)?;
         Ok(Self::from_physical_schema(&physical_schema, request)?)
     }

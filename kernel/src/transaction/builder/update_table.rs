@@ -1295,14 +1295,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn with_table_properties_added_rejects_incompatible_retention_durations() -> Result<()> {
+    #[rstest]
+    #[case::single_component("interval 1 days", "interval 7 days")]
+    #[case::compound("interval 7 days", "interval 7 days 24 hours")]
+    fn with_table_properties_added_rejects_incompatible_retention_durations(
+        #[case] log: &str,
+        #[case] deleted: &str,
+    ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let error = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([
-                ("delta.logRetentionDuration", "interval 1 days"),
-                ("delta.deletedFileRetentionDuration", "interval 7 days"),
+                (LOG_RETENTION_DURATION, log),
+                (DELETED_FILE_RETENTION_DURATION, deleted),
             ])
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
             .unwrap_err();

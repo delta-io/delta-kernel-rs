@@ -50,6 +50,8 @@ use crate::schema::{
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::TableFeature;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
 use crate::{Engine, EngineData, KernelError, KernelResult, KernelResultIterator, version_as_i64};
 
 impl LogSegment {
@@ -788,9 +790,9 @@ impl PmCandidate {
         };
         protocol.has_table_feature(&TableFeature::InCommitTimestamp)
             && metadata
-                .parse_table_properties()
-                .enable_in_commit_timestamps
-                == Some(true)
+                .configuration()
+                .get(ENABLE_IN_COMMIT_TIMESTAMPS)
+                .is_some_and(|value| value == "true")
     }
 
     /// Whether both Protocol and Metadata are found at or above `version`.

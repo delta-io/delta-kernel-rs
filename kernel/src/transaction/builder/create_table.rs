@@ -469,14 +469,17 @@ fn maybe_enable_invariants(schema: &SchemaRef, validated: &mut ValidatedTablePro
 
 /// Auto-enables allowed property-driven features from the table properties (see
 /// [`auto_enable_property_driven_features`]).
-fn maybe_auto_enable_property_driven_features(validated: &mut ValidatedTableProperties) {
-    let table_properties = TableProperties::from(validated.properties.iter());
+fn maybe_auto_enable_property_driven_features(
+    validated: &mut ValidatedTableProperties,
+) -> Result<()> {
+    let table_properties = TableProperties::try_from_iter(validated.properties.iter())?;
     auto_enable_property_driven_features(
         ALLOWED_DELTA_FEATURES,
         &table_properties,
         &mut validated.reader_features,
         &mut validated.writer_features,
     );
+    Ok(())
 }
 
 /// Sets materialized column name properties when row tracking is enabled.
@@ -1168,7 +1171,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         maybe_enable_invariants(&effective_schema, &mut validated);
 
         // Property-driven auto-enablement: check enablement properties
-        maybe_auto_enable_property_driven_features(&mut validated);
+        maybe_auto_enable_property_driven_features(&mut validated)?;
 
         // Auto-enable inCommitTimestamp for catalogManaged tables
         maybe_enable_ict_for_catalog_managed(&mut validated)?;
@@ -1834,17 +1837,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::compound_deleted(
+    #[case::nonzero_calendar_interval(
         DELETED_FILE_RETENTION_DURATION,
-        "interval 7 days 24 hours",
-        "Invalid value 'interval 7 days 24 hours' for 'delta.deletedFileRetentionDuration'"
+        "interval 7 days 1 month",
+        "Invalid value 'interval 7 days 1 month' for table property 'delta.deletedFileRetentionDuration'"
     )]
     #[case::trailing_garbage(
         LOG_RETENTION_DURATION,
         "interval 30 days foo",
-        "Invalid value 'interval 30 days foo' for 'delta.logRetentionDuration'"
+        "Invalid value 'interval 30 days foo' for table property 'delta.logRetentionDuration'"
     )]
-    fn test_create_rejects_non_single_component_intervals(
+    fn test_create_rejects_invalid_retention_intervals(
         #[case] key: &str,
         #[case] value: &str,
         #[case] expected: &str,
@@ -1866,16 +1869,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_create_rejects_incompatible_retention_durations() {
+    #[rstest]
+    #[case::single_component("interval 1 days", "interval 7 days")]
+    #[case::compound("interval 7 days", "interval 7 days 24 hours")]
+    fn test_create_rejects_incompatible_retention_durations(
+        #[case] log: &str,
+        #[case] deleted: &str,
+    ) {
         let result = validate_properties(HashMap::from([
-            (
-                LOG_RETENTION_DURATION.to_string(),
-                "interval 1 days".to_string(),
-            ),
+            (LOG_RETENTION_DURATION.to_string(), log.to_string()),
             (
                 DELETED_FILE_RETENTION_DURATION.to_string(),
-                "interval 7 days".to_string(),
+                deleted.to_string(),
             ),
         ]));
         let Err(error) = result else {
@@ -2196,7 +2201,7 @@ mod tests {
             .collect();
         let mut validated = validate_properties(properties).unwrap();
 
-        maybe_auto_enable_property_driven_features(&mut validated);
+        maybe_auto_enable_property_driven_features(&mut validated).unwrap();
 
         assert_eq!(
             validated
@@ -2524,7 +2529,7 @@ mod tests {
             "supported".to_string(),
         )]);
         let mut validated = validate_properties(properties).unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        maybe_auto_enable_property_driven_features(&mut validated).unwrap();
         maybe_enable_ict_for_catalog_managed(&mut validated).unwrap();
 
         assert!(
@@ -2553,7 +2558,7 @@ mod tests {
             ),
         ]);
         let mut validated = validate_properties(properties).unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        maybe_auto_enable_property_driven_features(&mut validated).unwrap();
         maybe_enable_ict_for_catalog_managed(&mut validated).unwrap();
 
         assert!(
@@ -2581,7 +2586,7 @@ mod tests {
         #[case] expect_enablement_property: bool,
     ) {
         let mut validated = validate_properties(properties).unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        maybe_auto_enable_property_driven_features(&mut validated).unwrap();
 
         assert!(
             validated
@@ -2634,7 +2639,7 @@ mod tests {
         let mut validated =
             validate_properties(HashMap::from([(input_key.to_string(), value.to_string())]))
                 .unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        maybe_auto_enable_property_driven_features(&mut validated).unwrap();
 
         assert!(validated.writer_features.contains(&feature));
         assert_eq!(
@@ -2664,7 +2669,7 @@ mod tests {
             ),
         ]);
         let mut validated = validate_properties(properties).unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        maybe_auto_enable_property_driven_features(&mut validated).unwrap();
         let err = maybe_enable_ict_for_catalog_managed(&mut validated).unwrap_err();
         assert!(
             err.to_string().contains("enableInCommitTimestamps"),
@@ -2827,7 +2832,7 @@ mod tests {
 
         // === Property-driven feature enablement + Invariants ===
         maybe_enable_invariants(&effective_schema, &mut validated);
-        maybe_auto_enable_property_driven_features(&mut validated);
+        maybe_auto_enable_property_driven_features(&mut validated).unwrap();
 
         for f in expected_features {
             assert!(
@@ -3010,7 +3015,7 @@ mod tests {
 
         // IcebergCompatV2 + ColumnMapping only
         maybe_enable_invariants(&effective_schema, &mut validated);
-        maybe_auto_enable_property_driven_features(&mut validated);
+        maybe_auto_enable_property_driven_features(&mut validated).unwrap();
         for f in [TableFeature::IcebergCompatV2, TableFeature::ColumnMapping] {
             assert!(
                 validated.writer_features.contains(&f) || validated.reader_features.contains(&f),

@@ -474,8 +474,9 @@ impl TableConfiguration {
         version: Version,
         logical_schema: SchemaRef,
     ) -> Result<Self> {
-        let table_properties = metadata.parse_table_properties();
-        let column_mapping_mode = column_mapping_mode(&protocol, &table_properties);
+        let table_properties = metadata.parse_table_properties()?;
+        let column_mapping_mode =
+            column_mapping_mode(&protocol, table_properties.column_mapping_mode);
 
         MakePhysical::validate_read_column_mapping(column_mapping_mode, &logical_schema)?;
 

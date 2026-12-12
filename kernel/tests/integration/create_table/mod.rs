@@ -16,6 +16,7 @@ mod timestamp_ntz;
 mod variant;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
@@ -25,13 +26,19 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
 };
-use delta_kernel::table_properties::{ParquetCompressionCodec, TableProperties};
+use delta_kernel::table_properties::{
+    ParquetCompressionCodec, ParseIntervalError, TableProperties,
+};
+use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::{CreateTableTransaction, create_table};
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{KernelError, KernelResult};
 use rstest::rstest;
-use serde_json::Value;
-use test_utils::{assert_result_error_with_message, test_table_setup, test_table_setup_mt};
+use serde_json::{Value, json};
+use test_utils::{
+    add_commit, assert_result_error_with_message, create_table_and_load_snapshot,
+    engine_store_setup, test_table_setup, test_table_setup_mt,
+};
 
 /// Helper to create a simple two-column schema for tests.
 /// Shared with sub-modules.
@@ -867,6 +874,195 @@ fn test_create_table_checkpoint_policy_auto_enables_v2_checkpoint(
         expect_v2_checkpoint,
     );
 
+    Ok(())
+}
+
+#[test]
+fn test_compound_retention_round_trips_after_create_and_update() -> delta_kernel::Result<()> {
+    // GIVEN: a location for a new Delta table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+
+    // WHEN: CREATE commits compound values for the log and deleted-file retention properties
+    create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([
+            ("delta.logRetentionDuration", "interval 4 weeks 2 days"),
+            (
+                "delta.deletedFileRetentionDuration",
+                "interval 7 days 1 hour",
+            ),
+        ])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the snapshot reads the sum of all components for each property
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let properties = snapshot.table_properties();
+    assert_eq!(
+        properties.log_retention_duration,
+        Some(Duration::from_secs(30 * 86_400))
+    );
+    assert_eq!(
+        properties.deleted_file_retention_duration,
+        Some(Duration::from_secs(169 * 3_600))
+    );
+
+    // WHEN: ALTER TABLE commits a signed compound duration and a fractional duration
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added([
+            ("delta.deletedFileRetentionDuration", "8 DAYS -1 HOUR"),
+            (
+                "delta.setTransactionRetentionDuration",
+                "1 minute 0.123456789 seconds",
+            ),
+        ])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the snapshot reads the signed sum and the fractional seconds at microsecond precision
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let properties = snapshot.table_properties();
+    assert_eq!(
+        properties.deleted_file_retention_duration,
+        Some(Duration::from_secs(191 * 3_600))
+    );
+    assert_eq!(
+        properties.set_transaction_retention_duration,
+        Some(Duration::new(60, 123_456_000))
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::trailing_garbage("interval 30 days foo", "Unable to parse 'foo' as a number")]
+#[case::invalid_number("interval two days", "Unable to parse 'two' as a number")]
+#[case::unsupported_unit("interval 1 fortnight", "Unknown interval unit 'fortnight'")]
+#[tokio::test]
+async fn test_snapshot_build_rejects_invalid_retention_properties(
+    #[values(
+        "delta.deletedFileRetentionDuration",
+        "delta.logRetentionDuration",
+        "delta.setTransactionRetentionDuration"
+    )]
+    key: &str,
+    #[case] value: &str,
+    #[case] reason: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: valid metadata followed by a commit with an invalid retention property
+    let (store, engine, table_url) = engine_store_setup("invalid_retention", None);
+    let protocol = json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}});
+    let mut metadata = json!({
+        "metaData": {
+            "id": "invalid-retention",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": serde_json::to_string(&simple_schema()?).map_err(KernelError::from)?,
+            "partitionColumns": [],
+            "configuration": {},
+        }
+    });
+    add_commit(
+        table_url.as_str(),
+        store.as_ref(),
+        0,
+        format!("{protocol}\n{metadata}"),
+    )
+    .await?;
+    metadata["metaData"]["configuration"][key] = json!(value);
+    add_commit(table_url.as_str(), store.as_ref(), 1, metadata.to_string()).await?;
+
+    // WHEN: callers time travel to the valid metadata, open the invalid version, or refresh
+    // the valid snapshot to the latest version
+    let base = Snapshot::builder_for(table_url.as_str())
+        .at_version(0)
+        .build(&engine)?;
+    let latest = Snapshot::builder_for(table_url.as_str()).build(&engine);
+    let explicit = Snapshot::builder_for(table_url.as_str())
+        .at_version(1)
+        .build(&engine);
+    let refreshed = Snapshot::builder_from(base).build(&engine);
+
+    // THEN: every attempt to load the invalid version fails during snapshot construction
+    for result in [latest, explicit, refreshed] {
+        let error = result.expect_err("snapshot accepted an invalid retention interval");
+        let delta_kernel::Error::Kernel(kernel_error) = &error else {
+            panic!("unexpected snapshot error: {error}");
+        };
+        let KernelError::ParseIntervalError(
+            parse_error @ ParseIntervalError::InvalidProperty { .. },
+        ) = kernel_error.without_backtrace()
+        else {
+            panic!("unexpected snapshot error: {error}");
+        };
+        assert_eq!(
+            parse_error.to_string(),
+            format!("Invalid value '{value}' for table property '{key}': {reason}")
+        );
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::trailing_garbage("interval 7 days foo", "Unable to parse 'foo' as a number")]
+#[case::combined_overflow(
+    "9223372036854775807 microseconds 1 day",
+    "Unsupported interval '9223372036854775807 microseconds 1 day'"
+)]
+#[case::unknown_unit("interval 2 fortnight", "Unknown interval unit 'fortnight'")]
+#[case::nanoseconds("interval 5 nanoseconds", "Unknown interval unit 'nanoseconds'")]
+#[case::excess_fractional_precision(
+    "0.1234567890 seconds",
+    "Unable to parse '0.1234567890' as a number"
+)]
+#[case::negative_total(" 1 day -25 hours ", "Interval ' 1 day -25 hours ' cannot be negative")]
+#[case::missing_unit("interval 2", "'interval 2' is not an interval")]
+fn test_create_and_alter_reject_invalid_transaction_retention(
+    #[case] value: &str,
+    #[case] reason: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: an invalid transaction retention value and a location for a new table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let key = "delta.setTransactionRetentionDuration";
+
+    // WHEN: CREATE tries to set the property
+    let create = create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([(key, value)])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+    // THEN: the CREATE error identifies the property and reports why parsing failed
+    let error = create.expect_err("CREATE accepted an invalid retention interval");
+    let delta_kernel::Error::Kernel(kernel_error) = &error else {
+        panic!("unexpected CREATE error: {error}");
+    };
+    let KernelError::Generic(message) = kernel_error.without_backtrace() else {
+        panic!("unexpected CREATE error: {error}");
+    };
+    assert_eq!(
+        message,
+        &format!("Invalid value '{value}' for table property '{key}': {reason}")
+    );
+
+    // WHEN: ALTER tries to set the property on a valid table
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema()?, engine.as_ref(), &[])?;
+    let alter = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added([(key, value)])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+    // THEN: the ALTER error preserves the parser reason in the transaction state error
+    let error = alter.expect_err("ALTER accepted an invalid retention interval");
+    let delta_kernel::Error::Kernel(kernel_error) = &error else {
+        panic!("unexpected ALTER error: {error}");
+    };
+    let KernelError::InvalidTransactionState(message) = kernel_error.without_backtrace() else {
+        panic!("unexpected ALTER error: {error}");
+    };
+    assert_eq!(
+        message,
+        &format!("Invalid value '{value}' for table property '{key}': {reason}")
+    );
     Ok(())
 }
 
