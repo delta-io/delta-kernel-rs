@@ -2377,6 +2377,7 @@ async fn commit(
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::num::NonZeroU64;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -4432,5 +4433,36 @@ mod tests {
             .unwrap();
         let updated = Snapshot::builder_from(earlier).build(&engine).unwrap();
         assert_eq!(updated.log_segment_stats().unwrap(), expected);
+    }
+
+    // The `_last_checkpoint` hint names v10, newer than the v5 target, so the build searches
+    // backward for the v2 checkpoint: one window at the default size, one window per version from
+    // v5 down to v2 at size 1.
+    #[test]
+    fn checkpoint_search_batch_size_controls_backward_search_listings() {
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(12).with_checkpoint_at([2, 10]))
+            .build()
+            .unwrap();
+        let build = |batch_size: Option<u64>| {
+            let engine =
+                CountingEngine::new(Arc::new(SyncEngine::new_with_store(table.store().clone())));
+            let mut builder = Snapshot::builder_for(table.table_root()).at_version(5);
+            if let Some(batch_size) = batch_size {
+                builder =
+                    builder.with_checkpoint_search_batch_size(NonZeroU64::new(batch_size).unwrap());
+            }
+            let snapshot = builder.build(&engine).unwrap();
+            (snapshot, engine.storage.op_count())
+        };
+
+        let (default_snapshot, default_storage_ops) = build(None);
+        let (small_snapshot, small_storage_ops) = build(Some(1));
+
+        for snapshot in [&default_snapshot, &small_snapshot] {
+            assert_eq!(snapshot.version(), 5);
+            assert_eq!(snapshot.log_segment().checkpoint_version, Some(2));
+        }
+        assert_eq!(small_storage_ops, default_storage_ops + 3);
     }
 }

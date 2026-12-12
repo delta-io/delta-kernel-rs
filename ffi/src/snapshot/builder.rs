@@ -1,9 +1,10 @@
 //! Builders for constructing and updating snapshots.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use delta_kernel::snapshot::{IncrementalReplay, Snapshot, SnapshotHint, SnapshotRef};
-use delta_kernel::{Engine, KernelResult, LogPath, Version};
+use delta_kernel::{Engine, KernelError, KernelResult, LogPath, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 use url::Url;
 
@@ -22,11 +23,12 @@ use crate::{
 /// (incrementally from an existing snapshot). Configure with [`snapshot_builder_with_version`],
 /// [`snapshot_builder_with_incremental_crc_replay`], [`snapshot_builder_with_log_tail`], and
 /// [`snapshot_builder_with_max_catalog_version`] (for catalog-managed tables). Builders returned
-/// by [`get_snapshot_builder`] may instead receive a complete typed snapshot hint with
-/// [`hint::snapshot_builder_with_snapshot_hint`]. Use [`snapshot_builder_with_correlation_id`] to
-/// associate the build's metrics with a caller-supplied identifier.
-/// Finally, call [`snapshot_builder_build`] to consume the builder and obtain the snapshot. If you
-/// need to discard the builder without building, call [`free_snapshot_builder`].
+/// by [`get_snapshot_builder`] may also set [`snapshot_builder_with_checkpoint_search_batch_size`]
+/// or receive a complete typed snapshot hint with [`hint::snapshot_builder_with_snapshot_hint`].
+/// Use [`snapshot_builder_with_correlation_id`] to associate the build's metrics with a
+/// caller-supplied identifier. Finally, call [`snapshot_builder_build`] to consume the builder and
+/// obtain the snapshot. If you need to discard the builder without building, call
+/// [`free_snapshot_builder`].
 pub struct FfiSnapshotBuilder {
     pub(super) engine: Arc<dyn ExternEngine>,
     pub(super) source: FfiSnapshotBuilderSource,
@@ -35,6 +37,7 @@ pub struct FfiSnapshotBuilder {
     incremental_replay: IncrementalReplay,
     log_tail: Vec<LogPath>,
     max_catalog_version: Option<Version>,
+    checkpoint_search_batch_size: Option<NonZeroU64>,
     pub(super) snapshot_hint: Option<Box<SnapshotHint>>,
 }
 
@@ -256,6 +259,40 @@ pub unsafe extern "C" fn snapshot_builder_with_max_catalog_version(
     builder.into()
 }
 
+/// Set the number of versions listed per window when the build searches backward for a checkpoint.
+///
+/// The search runs when the build has a target version, from [`snapshot_builder_with_version`] or
+/// [`snapshot_builder_with_max_catalog_version`], and the `_last_checkpoint` hint is missing or
+/// newer than that target, or when the checkpoint the hint names is missing. The window size
+/// changes how many files and listings the search needs, never which checkpoint is selected.
+/// Defaults to 1000 versions. Has no effect on builds with a snapshot hint, which do not list the
+/// log. See [`SnapshotBuilder::with_checkpoint_search_batch_size`] for guidance on choosing a size.
+///
+/// # Errors
+///
+/// Returns an error if `batch_size` is zero, or if the builder was created by
+/// [`get_snapshot_builder_from`], whose incremental builds never search for a checkpoint.
+///
+/// [`SnapshotBuilder::with_checkpoint_search_batch_size`]: delta_kernel::snapshot::SnapshotBuilder::with_checkpoint_search_batch_size
+///
+/// # Safety
+///
+/// Caller must pass a valid builder handle. The builder is consumed on both success and error and
+/// must not be used or freed afterward. The caller owns the returned builder on success.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snapshot_builder_with_checkpoint_search_batch_size(
+    builder: Handle<ExclusiveSnapshotBuilder>,
+    batch_size: u64,
+) -> ExternResult<Handle<ExclusiveSnapshotBuilder>> {
+    let engine = unsafe { builder.as_ref() }.engine.clone();
+    let result = catch_panic(|| {
+        let mut builder = unsafe { builder.into_inner() };
+        snapshot_builder_with_checkpoint_search_batch_size_impl(&mut builder, batch_size)
+            .map(|_| builder.into())
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
+}
+
 /// Consume the builder and return a snapshot. After calling, the builder pointer is _no longer
 /// valid_. The builder is always freed by this call, whether or not it succeeds.
 ///
@@ -310,9 +347,25 @@ fn make_snapshot_builder(
         incremental_replay: IncrementalReplay::Disabled,
         log_tail: Vec::new(),
         max_catalog_version: None,
+        checkpoint_search_batch_size: None,
         snapshot_hint: None,
     })
     .into())
+}
+
+fn snapshot_builder_with_checkpoint_search_batch_size_impl(
+    builder: &mut FfiSnapshotBuilder,
+    batch_size: u64,
+) -> KernelResult<()> {
+    if let FfiSnapshotBuilderSource::ExistingSnapshot(_) = builder.source {
+        return Err(KernelError::generic(
+            "A checkpoint search batch size cannot be used with get_snapshot_builder_from",
+        ));
+    }
+    let batch_size = NonZeroU64::new(batch_size)
+        .ok_or_else(|| KernelError::generic("checkpoint search batch size must be > 0"))?;
+    builder.checkpoint_search_batch_size = Some(batch_size);
+    Ok(())
 }
 
 unsafe fn snapshot_builder_with_log_tail_impl(
@@ -334,6 +387,7 @@ fn snapshot_builder_build_impl(
         incremental_replay,
         log_tail,
         max_catalog_version,
+        checkpoint_search_batch_size,
         snapshot_hint,
     } = builder;
     let engine = engine.engine();
@@ -393,12 +447,15 @@ fn snapshot_builder_build_impl(
         snapshot_hint,
     };
     let snapshot = match source {
-        FfiSnapshotBuilderSource::TableRoot(url) => build(
-            Snapshot::builder_for(url),
-            engine.as_ref(),
-            options,
-            |builder, hint| Ok(builder.with_snapshot_hint(hint)),
-        ),
+        FfiSnapshotBuilderSource::TableRoot(url) => {
+            let mut builder = Snapshot::builder_for(url);
+            if let Some(batch_size) = checkpoint_search_batch_size {
+                builder = builder.with_checkpoint_search_batch_size(batch_size);
+            }
+            build(builder, engine.as_ref(), options, |builder, hint| {
+                Ok(builder.with_snapshot_hint(hint))
+            })
+        }
         FfiSnapshotBuilderSource::ExistingSnapshot(snapshot) => build(
             Snapshot::builder_from(snapshot),
             engine.as_ref(),
@@ -419,17 +476,20 @@ fn snapshot_builder_build_impl(
 mod tests {
     use std::ffi::c_char;
 
+    use delta_kernel::engine::CountingEngine;
+    use delta_kernel::engine::sync::SyncEngine;
     use delta_kernel::metrics::MetricEvent;
     use rstest::rstest;
+    use test_utils::table_builder::{LogState, TestTableBuilder};
     use test_utils::{CapturingReporter, TestAction, actions_to_string};
 
     use super::*;
     use crate::error::FFIKernelError;
     use crate::ffi_test_utils::{
-        assert_extern_result_error_with_message, error_only_engine_handle,
+        TEST_ERROR_ALLOCATORS, assert_extern_result_error_with_message, error_only_engine_handle,
         install_thread_local_metrics_reporter, ok_or_panic, recover_error, setup_snapshot,
     };
-    use crate::{free_engine, free_snapshot, kernel_string_slice};
+    use crate::{engine_to_handle, free_engine, free_snapshot, kernel_string_slice};
 
     #[rstest]
     fn correlation_id_setter_copies_input_and_consumes_builder_on_error(
@@ -490,6 +550,125 @@ mod tests {
         }
         assert_eq!(Arc::strong_count(&engine_owner), baseline);
         unsafe { free_engine(engine) };
+    }
+
+    #[rstest]
+    #[case::positive(7, None)]
+    #[case::zero(
+        0,
+        Some("Generic delta kernel error: checkpoint search batch size must be > 0")
+    )]
+    fn checkpoint_search_batch_size_setter_validates_and_consumes_builder(
+        #[case] batch_size: u64,
+        #[case] expected_error: Option<&str>,
+    ) {
+        // GIVEN a builder, which holds one reference to the engine
+        let engine = error_only_engine_handle();
+        let table_root = "memory:///table/";
+        let engine_owner = unsafe { engine.clone_as_arc() };
+        let baseline = Arc::strong_count(&engine_owner);
+        let builder = unsafe {
+            ok_or_panic(get_snapshot_builder(
+                kernel_string_slice!(table_root),
+                engine.shallow_copy(),
+            ))
+        };
+
+        // WHEN the setter consumes it
+        let result =
+            unsafe { snapshot_builder_with_checkpoint_search_batch_size(builder, batch_size) };
+
+        // THEN a valid size is stored and an invalid size drops the builder; either way, once the
+        // builder is gone its engine reference is released
+        match expected_error {
+            Some(message) => assert_extern_result_error_with_message(
+                result,
+                FFIKernelError::GenericError,
+                Some(message),
+            ),
+            None => {
+                let builder = ok_or_panic(result);
+                assert_eq!(
+                    unsafe { builder.as_ref() }.checkpoint_search_batch_size,
+                    NonZeroU64::new(batch_size)
+                );
+                unsafe { free_snapshot_builder(builder) };
+            }
+        }
+        assert_eq!(Arc::strong_count(&engine_owner), baseline);
+        unsafe { free_engine(engine) };
+    }
+
+    // The `_last_checkpoint` hint names v10, newer than the v5 target, so the build searches
+    // backward for the v2 checkpoint: one listing window at the default size, one per version from
+    // v5 down to v2 at size 1.
+    #[test]
+    fn snapshot_builder_build_forwards_checkpoint_search_batch_size() {
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(12).with_checkpoint_at([2, 10]))
+            .build()
+            .unwrap();
+        let table_root = table.table_root().to_string();
+        let build = |batch_size: Option<u64>| {
+            let counting = Arc::new(CountingEngine::new(Arc::new(SyncEngine::new_with_store(
+                table.store().clone(),
+            ))));
+            let engine = engine_to_handle(counting.clone(), TEST_ERROR_ALLOCATORS);
+            let mut builder = unsafe {
+                ok_or_panic(get_snapshot_builder(
+                    kernel_string_slice!(table_root),
+                    engine.shallow_copy(),
+                ))
+            };
+            builder = unsafe { snapshot_builder_with_version(builder, 5) };
+            if let Some(batch_size) = batch_size {
+                builder = ok_or_panic(unsafe {
+                    snapshot_builder_with_checkpoint_search_batch_size(builder, batch_size)
+                });
+            }
+            let snapshot = ok_or_panic(unsafe { snapshot_builder_build(builder) });
+            let checkpoint_version = unsafe { snapshot.as_ref() }
+                .log_segment()
+                .checkpoint_version;
+            unsafe {
+                free_snapshot(snapshot);
+                free_engine(engine);
+            }
+            (checkpoint_version, counting.storage.op_count())
+        };
+
+        let (default_checkpoint, default_storage_ops) = build(None);
+        let (small_checkpoint, small_storage_ops) = build(Some(1));
+
+        assert_eq!(default_checkpoint, Some(2));
+        assert_eq!(small_checkpoint, Some(2));
+        assert_eq!(small_storage_ops, default_storage_ops + 3);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_search_batch_size_rejects_incremental_builder() {
+        let (engine, snapshot) = setup_snapshot(actions_to_string(vec![TestAction::Metadata]))
+            .await
+            .unwrap();
+        let builder = unsafe {
+            ok_or_panic(get_snapshot_builder_from(
+                snapshot.shallow_copy(),
+                engine.shallow_copy(),
+            ))
+        };
+        let result = unsafe { snapshot_builder_with_checkpoint_search_batch_size(builder, 10) };
+        assert_extern_result_error_with_message(
+            result,
+            FFIKernelError::GenericError,
+            Some(
+                "Generic delta kernel error: A checkpoint search batch size cannot be used with \
+                 get_snapshot_builder_from",
+            ),
+        );
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
     }
 
     #[rstest]
