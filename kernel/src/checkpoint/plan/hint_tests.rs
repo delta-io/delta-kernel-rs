@@ -101,7 +101,7 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
             message,
         );
     } else {
-        let stats = validation?;
+        let (stats, _) = validation?;
         assert_eq!(stats.num_actions, counts[0]);
         assert_eq!(stats.num_of_add_files, counts[1]);
         assert_eq!(stats.size_in_bytes, counts[2]);
@@ -210,6 +210,7 @@ fn checkpoint_schema_respects_length_limit(
     // WHEN: the result becomes a hint at this schema-size boundary.
     let hint = checkpoint_result(result_rows(&writer)?)?
         .validate(writer.snapshot.version(), &writer.checkpoint_path()?)?
+        .0
         .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
@@ -303,6 +304,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     let previous = (state == "predecessor")
         .then(|| file_bytes(&inner, &hint_path))
         .transpose()?;
+    let previous_cached = snapshot.last_checkpoint_hint().cloned();
     let executor = Arc::new(FailHintWrite {
         inner: inner.require_plan_executor()?,
     });
@@ -320,7 +322,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
-    // THEN: the old hint is unchanged, or no hint was created.
+    // THEN: both the cached and stored hints are unchanged.
+    assert_eq!(snapshot.last_checkpoint_hint(), previous_cached.as_ref());
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     } else {
@@ -484,7 +487,10 @@ async fn checkpoint_reports_real_write_and_retry(
         let result = writer.write_declarative_checkpoint(&engine);
         // THEN: failures retain their original error, rather than an error inferred from metrics.
         match outcome {
-            "success" => result?,
+            "success" => {
+                let returned = result?;
+                assert_eq!(Arc::ptr_eq(&snapshot, &returned), scenario == "newer_hint");
+            }
             "file_already_exists" => {
                 assert!(matches!(result.unwrap_err(), Error::Kernel(error)
                     if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 #[cfg(feature = "declarative-plans")]
 use std::sync::Mutex;
-#[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
+#[cfg(any(feature = "declarative-plans", feature = "adaptive-metadata-in-dev"))]
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -48,6 +48,8 @@ use crate::expressions::ColumnName;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
+#[cfg(test)]
+use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
@@ -384,6 +386,52 @@ impl Snapshot {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit,
         }
+    }
+
+    /// Returns the retained hint, which may be newer than this snapshot's version.
+    #[cfg(test)]
+    pub(crate) fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
+        self.log_segment.last_checkpoint_metadata.as_ref()
+    }
+
+    /// Returns a snapshot selecting the written checkpoint with its metadata cached.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn with_new_checkpoint_info(
+        self: &Arc<Self>,
+        root: FileMeta,
+        checkpoint_info: CheckpointInfo,
+    ) -> Result<SnapshotRef> {
+        let checkpoint = ParsedLogPath::new(root)
+            .ok_or_else(|| KernelError::invalid_checkpoint("Invalid written checkpoint path"))?;
+        if self
+            .log_segment
+            .checkpoint_version
+            .is_some_and(|version| version >= checkpoint.version)
+        {
+            return Ok(self.clone());
+        }
+        let mut log_segment = self.log_segment.try_new_with_checkpoint(checkpoint)?;
+        log_segment.last_checkpoint_metadata = Some(checkpoint_info.last_checkpoint().clone());
+        let crc = SnapshotCrc::try_new(
+            self.crc_at_version().cloned(),
+            self.version(),
+            log_segment.checkpoint_version,
+        )?;
+        Ok(Arc::new(Self {
+            span: self.span.clone(),
+            log_segment,
+            table_configuration: self.table_configuration.clone(),
+            crc,
+            built_as_latest: self.built_as_latest,
+            skipped_new_checkpoints: self.skipped_new_checkpoints,
+            retained_checkpoint_type: Some(checkpoint_info.checkpoint_type()),
+            checkpoint_info: OnceLock::from(Some(Arc::new(checkpoint_info))),
+            checkpoint_info_init: Default::default(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action: self.checkpoint_action.clone(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit: self.last_manifest_commit.clone(),
+        }))
     }
 
     /// Returns only completed metadata, without waiting for or starting checkpoint discovery.
