@@ -201,10 +201,10 @@ fn compaction_write_reports_selected_inputs_output_and_existing_destination(
     let events = compaction_write_events(&reporter);
     let [
         MetricEvent::LogCompactionWriteCompleted(success),
-        MetricEvent::LogCompactionWriteFailed(existing),
+        MetricEvent::LogCompactionWriteCompleted(existing),
     ] = events.as_slice()
     else {
-        panic!("expected one completed and one failed report: {events:?}");
+        panic!("expected two compaction completion reports: {events:?}");
     };
     for report in [success, existing] {
         assert_eq!((report.start_version, report.end_version), (1, 4));
@@ -237,13 +237,7 @@ fn compaction_write_events(reporter: &CapturingReporter) -> Vec<MetricEvent> {
     reporter
         .events()
         .into_iter()
-        .filter(|event| {
-            matches!(
-                event,
-                MetricEvent::LogCompactionWriteCompleted(_)
-                    | MetricEvent::LogCompactionWriteFailed(_)
-            )
-        })
+        .filter(|event| matches!(event, MetricEvent::LogCompactionWriteCompleted(_)))
         .collect()
 }
 
@@ -303,6 +297,7 @@ async fn compaction_reuses_only_contained_ranges(
     adaptive_metadata_table_configuration(test_schema_flat_with_column_mapping(), &[])
 ))]
 fn compaction_rejects_unsupported_features(#[case] config: TableConfiguration) -> Result<()> {
+    // GIVEN: a snapshot with an unsupported writer feature and a metrics reporter.
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .build()
@@ -316,17 +311,59 @@ fn compaction_rejects_unsupported_features(#[case] config: TableConfiguration) -
         snapshot.version(),
     )?;
     let snapshot = Snapshot::new(snapshot.log_segment().clone(), config)?;
-    assert!(matches!(
-        snapshot.compact_log(&engine, 0, 1),
-        Err(Error::Kernel(KernelError::Unsupported(_)))
-    ));
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+
+    // WHEN: compaction checks the table's feature support.
+    let result = snapshot.compact_log(&engine, 0, 1);
+
+    // THEN: it fails before selecting inputs or writing a destination, and reports the failure.
+    assert!(matches!(result, Err(Error::Kernel(KernelError::Unsupported(_)))));
+    assert_early_compaction_planning_error(&reporter);
     let path = ParsedLogPath::new_log_compaction(snapshot.table_root(), 0, 1)?.location;
     assert!(engine.storage_handler().head(&path).is_err());
     Ok(())
 }
 
+#[test]
+fn compaction_without_plan_executor_reports_planning_error() -> Result<()> {
+    // GIVEN: a valid snapshot and an engine with no plan executor.
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1))
+        .build()
+        .unwrap();
+    let engine = Arc::new(SyncEngine::new_with_store(table.store().clone()));
+    let snapshot = build_snapshot!(VersionTarget::Latest, table.table_root(), engine.as_ref());
+    let engine = DelegatingEngine::new(engine).without_plan_executor();
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+
+    // WHEN: compaction requires the missing executor.
+    let result = snapshot.compact_log(&engine, 0, 1);
+
+    // THEN: it reports a planning failure before selecting inputs or writing a destination.
+    assert!(matches!(result, Err(Error::Kernel(KernelError::Unsupported(_)))));
+    assert_early_compaction_planning_error(&reporter);
+    let path = ParsedLogPath::new_log_compaction(snapshot.table_root(), 0, 1)?.location;
+    assert!(engine.storage_handler().head(&path).is_err());
+    Ok(())
+}
+
+fn assert_early_compaction_planning_error(reporter: &CapturingReporter) {
+    let events = compaction_write_events(reporter);
+    let [MetricEvent::LogCompactionWriteCompleted(report)] = events.as_slice() else {
+        panic!("expected one compaction report: {events:?}");
+    };
+    assert_eq!(report.outcome, LogCompactionWriteOutcome::PlanningError);
+    assert_eq!((report.commit_start_version, report.commit_end_version), (None, None));
+    assert_eq!(report.execution_duration_ns, 0);
+    assert_eq!(report.num_plan_nodes, 0);
+    assert_eq!(report.size_in_bytes, 0);
+}
+
 #[rstest]
 fn compaction_input_failure_does_not_publish(#[values(false, true)] corrupt: bool) -> Result<()> {
+    // GIVEN: a missing or corrupt commit after other inputs have been read.
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(3))
         .build()
@@ -348,7 +385,12 @@ fn compaction_input_failure_does_not_publish(#[values(false, true)] corrupt: boo
     })?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
-    match snapshot.compact_log(&engine, 0, 3).unwrap_err() {
+
+    // WHEN: compaction reads the selected commits.
+    let error = snapshot.compact_log(&engine, 0, 3).unwrap_err();
+
+    // THEN: the error and report describe the failed execution without publishing output.
+    match error {
         Error::Kernel(error) if corrupt => assert!(matches!(
             error.without_backtrace(),
             KernelError::Arrow(ArrowError::JsonError(_))
@@ -360,8 +402,8 @@ fn compaction_input_failure_does_not_publish(#[values(false, true)] corrupt: boo
         error => panic!("{error:?}"),
     }
     let events = compaction_write_events(&reporter);
-    let [MetricEvent::LogCompactionWriteFailed(report)] = events.as_slice() else {
-        panic!("expected one failed compaction report: {events:?}");
+    let [MetricEvent::LogCompactionWriteCompleted(report)] = events.as_slice() else {
+        panic!("expected one compaction report: {events:?}");
     };
     assert_eq!(report.outcome, LogCompactionWriteOutcome::ExecutionError);
     assert_eq!(
@@ -463,8 +505,8 @@ fn compaction_classifies_backtraced_executor_errors(
         );
     }
     let events = compaction_write_events(&reporter);
-    let [MetricEvent::LogCompactionWriteFailed(report)] = events.as_slice() else {
-        panic!("expected one failed compaction report: {events:?}");
+    let [MetricEvent::LogCompactionWriteCompleted(report)] = events.as_slice() else {
+        panic!("expected one compaction report: {events:?}");
     };
     assert_eq!(
         report.outcome,
@@ -565,6 +607,7 @@ async fn compaction_validates_published_interval(
     #[values(false, true)] staged_tail: bool,
     #[values(false, true)] with_compaction_commit: bool,
 ) -> Result<()> {
+    // GIVEN: a table interval with optional staged, compacted, or missing commits.
     let table = TestTableBuilder::new()
         .with_log_state(
             LogState::with_latest_version(4)
@@ -615,30 +658,31 @@ async fn compaction_validates_published_interval(
     }
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
+
+    // WHEN: compaction validates and writes the requested interval.
     let result = snapshot.compact_log(&engine, start, end);
+
+    // THEN: the report and result classify success, planning failure, or execution failure.
     let staged_interval =
         staged_tail && end == 4 && !(with_compaction_commit && missing.contains(&4));
     let events = compaction_write_events(&reporter);
-    let [event] = events.as_slice() else {
+    let [MetricEvent::LogCompactionWriteCompleted(report)] = events.as_slice() else {
         panic!("expected one compaction report: {events:?}");
     };
-    match event {
-        MetricEvent::LogCompactionWriteCompleted(report) => {
-            assert!(valid && !staged_interval);
-            assert_eq!(report.outcome, LogCompactionWriteOutcome::Success);
+    if valid && !staged_interval {
+        assert_eq!(report.outcome, LogCompactionWriteOutcome::Success);
+    } else {
+        let planning_error = staged_interval || missing.is_empty() || with_compaction_commit;
+        if planning_error {
+            assert_eq!(report.outcome, LogCompactionWriteOutcome::PlanningError);
+            // These cases fail interval validation before the planner selects inputs.
+            assert_eq!((report.commit_start_version, report.commit_end_version), (None, None));
+            assert_eq!(report.execution_duration_ns, 0);
+            assert_eq!(report.num_plan_nodes, 0);
+        } else {
+            assert_eq!(report.outcome, LogCompactionWriteOutcome::ExecutionError);
         }
-        MetricEvent::LogCompactionWriteFailed(report) => {
-            let planning_error = staged_interval || missing.is_empty() || with_compaction_commit;
-            if planning_error {
-                assert_eq!(report.outcome, LogCompactionWriteOutcome::PlanningError);
-                assert_eq!(report.execution_duration_ns, 0);
-                assert_eq!(report.num_plan_nodes, 0);
-            } else {
-                assert_eq!(report.outcome, LogCompactionWriteOutcome::ExecutionError);
-            }
-            assert_eq!(report.size_in_bytes, 0);
-        }
-        _ => panic!("unexpected compaction event: {event:?}"),
+        assert_eq!(report.size_in_bytes, 0);
     }
     if valid && !staged_interval {
         let meta = result?;

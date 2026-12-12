@@ -27,7 +27,7 @@ pub enum LogCompactionWriteOutcome {
     AlreadyExists,
 }
 
-/// One [`crate::Snapshot::compact_log`] attempt, including partial state on error.
+/// One `Snapshot::compact_log` attempt, including partial state on error.
 ///
 /// Selected input size describes the plan, not measured reads. Numeric measurements default to
 /// zero, which can also be an observed value. Commit versions are absent until inputs are selected.

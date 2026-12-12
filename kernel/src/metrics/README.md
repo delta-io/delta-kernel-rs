@@ -30,8 +30,6 @@ on it (`#[instrument(err)]` does this on `Err`; an emit helper calls
 `tracing::info!(error = ...)`). The layer sees `error` and flips the event via
 `MetricEvent::into_failure`.
 
-Declarative log-compaction reports instead select their variant from the outcome at span creation.
-
 Snapshot-build failures receive elapsed time when the lifecycle span closes. Log-segment and
 protocol/metadata failures preserve the operation duration passed to their emit helper; timing the
 helper span itself would omit the failed work.
@@ -72,12 +70,12 @@ expose those internal processing counters.
 ## Declarative log compaction completion
 
 `LogCompactionWriteReport` reports each `Snapshot::compact_log` attempt as
-`LogCompactionWriteCompleted` on success or `LogCompactionWriteFailed` on error. Its outcome
-identifies planning, execution, or an existing destination; partial planning metrics survive errors.
-Input size describes selected commit and compaction files, not measured reads. Numeric measurements
-default to zero, which can also be an observed value; commit versions remain optional until
-selected. Total elapsed time excludes report encoding and callback delivery. The FFI reporter does
-not forward these events; the FFI does not expose the compaction write API.
+`LogCompactionWriteCompleted`. Its outcome distinguishes success, planning or execution failure,
+and an existing destination; partial planning metrics survive errors. Input size describes selected
+commit and compaction files, not measured reads. Numeric measurements default to zero, which can
+also be an observed value; commit versions remain optional until selected. Total elapsed time
+excludes report encoding and callback delivery. The FFI reporter does not forward these events, so
+`snapshot_compact_log` callers receive no compaction completion reports.
 
 ## Completion outcomes
 

@@ -210,3 +210,8 @@ where
     for<'lookup> S: LookupSpan<'lookup>,
 {
 }
+
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn elapsed_ns(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}

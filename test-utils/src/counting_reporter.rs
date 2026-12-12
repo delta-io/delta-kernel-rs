@@ -440,7 +440,6 @@ impl MetricsReporter for CountingReporter {
             | MetricEvent::DeclarativeCheckpointWriteCompleted(_)
             | MetricEvent::PublishCompleted(_)
             | MetricEvent::LogCompactionWriteCompleted(_)
-            | MetricEvent::LogCompactionWriteFailed(_)
             | MetricEvent::ScanMetadataCompleted(_) => {}
         }
     }

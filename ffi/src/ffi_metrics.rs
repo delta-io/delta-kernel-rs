@@ -911,7 +911,7 @@ impl MetricEvent {
     pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Option<Self> {
         use kernel::MetricEvent as K;
         Some(match event {
-            K::LogCompactionWriteCompleted(_) | K::LogCompactionWriteFailed(_) => return None,
+            K::LogCompactionWriteCompleted(_) => return None,
             K::ScanPlanGenerationCompleted(_) | K::DeclarativeCheckpointWriteCompleted(_) => {
                 return None;
             }
@@ -1282,6 +1282,7 @@ mod tests {
 
     #[rstest]
     fn log_compaction_events_are_not_forwarded(#[values(false, true)] failed: bool) {
+        // GIVEN: a log compaction report for either a successful or failed attempt.
         let report = kernel::LogCompactionWriteReport {
             ctx: kernel::MetricContext::new(kernel::MetricId::new()),
             start_version: 1,
@@ -1301,13 +1302,13 @@ mod tests {
             compaction_file_count: 0,
             size_in_bytes: 0,
         };
-        let event = if failed {
-            kernel::MetricEvent::LogCompactionWriteFailed(report)
-        } else {
-            kernel::MetricEvent::LogCompactionWriteCompleted(report)
-        };
+        let event = kernel::MetricEvent::LogCompactionWriteCompleted(report);
         let mut called = false;
+
+        // WHEN: forwarding the event through the FFI reporter.
         with_ffi_event(&event, |_| called = true);
+
+        // THEN: neither outcome is forwarded to the callback.
         assert!(!called);
     }
 

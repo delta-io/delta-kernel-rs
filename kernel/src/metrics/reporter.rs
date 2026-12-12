@@ -16,10 +16,7 @@ use super::events::{
     ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
     TransactionCommitSuccess, storage_metric_from_attrs,
 };
-use super::{
-    DeclarativeCheckpointWriteReport, LogCompactionWriteOutcome, LogCompactionWriteReport,
-    ScanPlanReport,
-};
+use super::{DeclarativeCheckpointWriteReport, LogCompactionWriteReport, ScanPlanReport};
 
 // ====================================================================
 // MetricsReporter trait + LoggingMetricsReporter
@@ -125,14 +122,9 @@ where
             return;
         };
         let event = match metadata.name() {
-            LogCompactionWriteReport::SPAN_NAME => {
-                let report = LogCompactionWriteReport::from_attrs(attrs);
-                Some(if report.outcome == LogCompactionWriteOutcome::Success {
-                    MetricEvent::LogCompactionWriteCompleted(report)
-                } else {
-                    MetricEvent::LogCompactionWriteFailed(report)
-                })
-            }
+            LogCompactionWriteReport::SPAN_NAME => Some(MetricEvent::LogCompactionWriteCompleted(
+                LogCompactionWriteReport::from_attrs(attrs),
+            )),
             DeclarativeCheckpointWriteReport::SPAN_NAME => {
                 Some(MetricEvent::DeclarativeCheckpointWriteCompleted(
                     DeclarativeCheckpointWriteReport::from_attrs(attrs),
@@ -719,23 +711,11 @@ mod tests {
 
         // THEN: the event kind and all fields survive, including the displayed context and range.
         let events = reporter.events();
-        let [event] = events.as_slice() else {
+        let [MetricEvent::LogCompactionWriteCompleted(actual)] = events.as_slice() else {
             panic!("expected one compaction report: {events:?}");
         };
-        let actual = match event {
-            MetricEvent::LogCompactionWriteCompleted(actual)
-                if outcome == LogCompactionWriteOutcome::Success =>
-            {
-                actual
-            }
-            MetricEvent::LogCompactionWriteFailed(actual)
-                if outcome != LogCompactionWriteOutcome::Success =>
-            {
-                actual
-            }
-            _ => panic!("unexpected compaction report: {event:?}"),
-        };
         assert_eq!(actual, &report);
+        let event = &events[0];
         let display = event.to_string();
         assert!(display.contains(&ctx.operation_id.to_string()));
         assert!(display.contains("correlation_id=Some(\"request\")"));

@@ -60,7 +60,7 @@ use crate::metrics::events::{
 #[cfg(feature = "declarative-plans")]
 use crate::metrics::{
     CheckpointMetrics, CheckpointSource, LogCompactionWriteOutcome, LogCompactionWriteReport,
-    MetricContext, emit_log_compaction_write_completed,
+    MetricContext, elapsed_ns, emit_log_compaction_write_completed,
 };
 use crate::metrics::{
     CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
@@ -2393,11 +2393,6 @@ fn record_publish_phase<T, E>(
     span.record(duration_field, duration_ns);
     span.record(outcome_field, outcome.as_ref());
     result
-}
-
-#[cfg(feature = "declarative-plans")]
-fn elapsed_ns(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 // TODO: unify this and lots of stuff in LogSegment tests and test_utils.
