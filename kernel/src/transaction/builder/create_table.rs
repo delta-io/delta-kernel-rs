@@ -467,6 +467,32 @@ fn maybe_enable_invariants(schema: &SchemaRef, validated: &mut ValidatedTablePro
     }
 }
 
+/// Enables `concurrentIdentityColumns` (plus `identityColumns`, since a concurrent identity column
+/// is still an identity column) when the schema carries any `sequenceId`, at any depth.
+///
+/// Only detects: the CIC rules and the feature's requirements (e.g. `catalogManaged`) are checked
+/// by [`TableConfiguration::validate_concurrent_identity_columns`] on the configuration being
+/// committed.
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+fn maybe_enable_concurrent_identity_columns(
+    schema: &SchemaRef,
+    validated: &mut ValidatedTableProperties,
+) {
+    if crate::schema::find_concurrent_sequence_id(schema).is_none() {
+        return;
+    }
+    for feature in [
+        TableFeature::IdentityColumns,
+        TableFeature::ConcurrentIdentityColumns,
+    ] {
+        add_feature_to_lists(
+            feature,
+            &mut validated.reader_features,
+            &mut validated.writer_features,
+        );
+    }
+}
+
 /// Auto-enables allowed property-driven features from the table properties (see
 /// [`auto_enable_property_driven_features`]).
 fn maybe_auto_enable_property_driven_features(validated: &mut ValidatedTableProperties) {
@@ -1166,6 +1192,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         #[cfg(feature = "geo-type-in-dev")]
         maybe_enable_geospatial(&effective_schema, &mut validated);
         maybe_enable_invariants(&effective_schema, &mut validated);
+        #[cfg(feature = "concurrent-identity-columns-in-dev")]
+        maybe_enable_concurrent_identity_columns(&effective_schema, &mut validated);
 
         // Property-driven auto-enablement: check enablement properties
         maybe_auto_enable_property_driven_features(&mut validated);
@@ -1283,6 +1311,8 @@ mod tests {
     use crate::expressions::{ColumnName, column_name};
     use crate::metrics::MetricEvent;
     use crate::scan::data_skipping::stats_schema::StripFieldMetadataTransform;
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
+    use crate::schema::concurrent_identity_column::concurrent_identity_column;
     use crate::schema::{
         ColumnMetadataKey, DataType, MetadataValue, StructField, schema, schema_ref, try_schema,
     };
@@ -2306,6 +2336,38 @@ mod tests {
                 .writer_features
                 .contains(&TableFeature::VariantShredding)
         );
+    }
+
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
+    fn cic_schema() -> SchemaRef {
+        Arc::new(StructType::new_unchecked(vec![
+            concurrent_identity_column("id", "seq-abc", 1, 1, false),
+            StructField::new("name", DataType::STRING, true),
+        ]))
+    }
+
+    // Enablement only detects `sequenceId`s, other rules are checked on the built configuration.
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
+    #[rstest::rstest]
+    #[case::auto_enabled(cic_schema(), true)]
+    #[case::no_cic_column(test_schema(), false)]
+    fn maybe_enable_concurrent_identity_columns_cases(
+        #[case] schema: SchemaRef,
+        #[case] enabled: bool,
+    ) {
+        let mut validated = ValidatedTableProperties {
+            properties: HashMap::new(),
+            reader_features: vec![],
+            writer_features: vec![],
+        };
+        maybe_enable_concurrent_identity_columns(&schema, &mut validated);
+        for feature in [
+            TableFeature::IdentityColumns,
+            TableFeature::ConcurrentIdentityColumns,
+        ] {
+            assert_eq!(validated.writer_features.contains(&feature), enabled);
+            assert!(!validated.reader_features.contains(&feature));
+        }
     }
 
     fn multi_column_schema() -> SchemaRef {

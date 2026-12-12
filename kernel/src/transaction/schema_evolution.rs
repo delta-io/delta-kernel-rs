@@ -101,6 +101,13 @@ fn set_field_nullable(parent: &mut StructType, name: &str) -> KernelResult<()> {
         .values_mut()
         .find(|parent| parent.name().to_lowercase() == name.to_lowercase())
         .ok_or_else(|| KernelError::schema(format!("field '{}' does not exist", name)))?;
+    // Guards ALTER only: existing nullable identity columns (which Delta Spark allows) stay valid.
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
+    if crate::schema::concurrent_identity_column::is_identity_column(parent) {
+        return Err(KernelError::schema(
+            "identity columns cannot be made nullable",
+        ));
+    }
     Arc::make_mut(parent).nullable = true;
     Ok(())
 }
@@ -702,6 +709,31 @@ mod tests {
         assert!(
             err.to_string().contains(error_contains),
             "expected error to contain '{error_contains}', got: {err}"
+        );
+    }
+
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
+    #[rstest]
+    fn set_nullable_rejects_identity_column(
+        #[values(
+            crate::schema::classic_identity_column("id", Some(42)),
+            crate::schema::concurrent_identity_column("id", "seq", 1, 1, false)
+        )]
+        field: StructField,
+    ) {
+        let ops = vec![SchemaOperation::SetNullable {
+            column: column_name!("id"),
+        }];
+        let result = apply_schema_operations(
+            StructType::try_new([field]).unwrap(),
+            ops,
+            ColumnMappingMode::None,
+            None,
+            false, /* cdf_enabled */
+        );
+        crate::unit_test_utils::assert_result_error_with_message(
+            result,
+            "identity columns cannot be made nullable",
         );
     }
 

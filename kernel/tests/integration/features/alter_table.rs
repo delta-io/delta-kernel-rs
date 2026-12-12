@@ -10,6 +10,8 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, Scalar, column_name};
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+use delta_kernel::schema::concurrent_identity_column;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
     StructType, schema, schema_ref, try_schema,
@@ -22,6 +24,8 @@ use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Error, KernelError};
 use rstest::rstest;
 use serde_json::json;
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+use test_utils::TestCatalogCommitter;
 use test_utils::{
     add_commit, assert_result_error_with_message, column_mapping_fixtures as fixtures,
     create_table as create_test_table, create_table_and_load_snapshot, engine_store_setup,
@@ -175,6 +179,31 @@ async fn schema_evolution_while_writing_round_trips_new_column(
         );
     }
     Ok(())
+}
+
+/// A nullable `LONG` column carrying full Concurrent Identity Column metadata. Built by hand
+/// because `concurrent_identity_column` only builds the valid, non-nullable form, and it and the
+/// `sequenceId` [`ColumnMetadataKey`] are unavailable without the
+/// `concurrent-identity-columns-in-dev` feature.
+fn nullable_concurrent_identity_column(name: &str, sequence_id: &str) -> StructField {
+    StructField::nullable(name, DataType::LONG).with_metadata([
+        (
+            "delta.identity.concurrent.sequenceId",
+            MetadataValue::from(sequence_id),
+        ),
+        (
+            ColumnMetadataKey::IdentityStart.as_ref(),
+            MetadataValue::Number(1),
+        ),
+        (
+            ColumnMetadataKey::IdentityStep.as_ref(),
+            MetadataValue::Number(1),
+        ),
+        (
+            ColumnMetadataKey::IdentityAllowExplicitInsert.as_ref(),
+            MetadataValue::Boolean(false),
+        ),
+    ])
 }
 
 #[rstest]
@@ -772,6 +801,12 @@ async fn add_complex_type_column(
     "timestampNtz"
 )]
 #[case::non_nullable(&[], StructField::not_null("age", DataType::INTEGER), "non-nullable")]
+#[case::concurrent_identity_column(
+    &[],
+    // Identity metadata cannot be added through ALTER, whatever the column's nullability.
+    nullable_concurrent_identity_column("new_id", "seq-1"),
+    "metadata annotation 'delta.identity."
+)]
 #[tokio::test]
 async fn add_column_failures(
     #[case] properties: &[(&str, &str)],
@@ -787,7 +822,8 @@ async fn add_column_failures(
         .add_column(field)
         .build(engine.as_ref(), committer());
     assert!(err.is_err());
-    assert!(err.unwrap_err().to_string().contains(error_contains));
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains(error_contains), "unexpected error: {msg}");
 
     Ok(())
 }
@@ -1444,6 +1480,155 @@ async fn set_nullable_on_layout_column_with_checkpoint(
         .downcast_ref::<StringArray>()
         .expect("layout column is string");
     assert_eq!(col.value(0), col_value);
+    Ok(())
+}
+
+/// Creates a catalog-managed table whose `id` column is a Concurrent Identity Column and returns
+/// its snapshot.
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+fn create_concurrent_identity_column_table(
+    table_path: &str,
+    engine: &dyn delta_kernel::Engine,
+    properties: &[(&str, &str)],
+) -> delta_kernel::Result<Arc<Snapshot>> {
+    let schema = Arc::new(StructType::try_new([
+        concurrent_identity_column("id", "seq-abc", 1, 1, false),
+        StructField::nullable("v", DataType::STRING),
+    ])?);
+    create_table(table_path, schema, "Test/1.0", true)
+        .with_table_properties(
+            [
+                ("delta.feature.catalogManaged", "supported"),
+                ("io.unitycatalog.tableId", "cic-test"),
+            ]
+            .into_iter()
+            .chain(properties.iter().copied()),
+        )
+        .build(engine, Box::new(TestCatalogCommitter))?
+        .commit(engine)?
+        .unwrap_committed();
+    Snapshot::builder_for(table_path)
+        .with_max_catalog_version(0)
+        .build(engine)
+}
+
+/// A nullable classic identity column: identity keys but no `sequenceId`.
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+fn nullable_classic_identity_column(name: &str) -> StructField {
+    StructField::nullable(name, DataType::LONG).with_metadata([
+        (
+            ColumnMetadataKey::IdentityStart.as_ref(),
+            MetadataValue::Number(1),
+        ),
+        (
+            ColumnMetadataKey::IdentityStep.as_ref(),
+            MetadataValue::Number(1),
+        ),
+        (
+            ColumnMetadataKey::IdentityAllowExplicitInsert.as_ref(),
+            MetadataValue::Boolean(false),
+        ),
+    ])
+}
+
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+enum ConcurrentIdentityColumnAlter {
+    SetNullable,
+    AddConcurrent,
+    AddClassic,
+}
+
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+#[rstest]
+#[case::set_nullable_on_concurrent_identity_column(
+    ConcurrentIdentityColumnAlter::SetNullable,
+    "identity columns cannot be made nullable"
+)]
+#[case::add_concurrent_identity_column(
+    ConcurrentIdentityColumnAlter::AddConcurrent,
+    "metadata annotation 'delta.identity."
+)]
+#[case::add_classic_identity_column(
+    ConcurrentIdentityColumnAlter::AddClassic,
+    "metadata annotation 'delta.identity."
+)]
+#[tokio::test]
+async fn alter_on_concurrent_identity_column_table(
+    #[case] op: ConcurrentIdentityColumnAlter,
+    #[case] expected_error: &str,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let engine = engine.as_ref();
+    let snapshot = create_concurrent_identity_column_table(&table_path, engine, &[])?;
+
+    let alter = snapshot.update_table(UpdateTableOperation::AlterTable, "test-engine", false);
+    let alter = match op {
+        ConcurrentIdentityColumnAlter::SetNullable => alter.set_nullable(column_name!("id")),
+        ConcurrentIdentityColumnAlter::AddConcurrent => {
+            alter.add_column(nullable_concurrent_identity_column("new_id", "seq-new"))
+        }
+        ConcurrentIdentityColumnAlter::AddClassic => {
+            alter.add_column(nullable_classic_identity_column("legacy_id"))
+        }
+    };
+    let err = alter
+        .build(engine, Box::new(TestCatalogCommitter))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(expected_error), "unexpected error: {err}");
+    Ok(())
+}
+
+/// The CIC acknowledgement gate on an existing table: the transaction built from the loaded
+/// snapshot reports the CIC column, and `write_state()` fails until the connector acknowledges it.
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+#[tokio::test]
+async fn write_to_concurrent_identity_column_table_requires_ack() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let engine = engine.as_ref();
+    let snapshot = create_concurrent_identity_column_table(&table_path, engine, &[])?;
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .build(engine, Box::new(TestCatalogCommitter))?;
+
+    let reported: Vec<String> = txn.concurrent_identity_columns()?.into_keys().collect();
+    assert_eq!(reported, ["id"]);
+    let err = txn.write_state().unwrap_err().to_string();
+    assert!(
+        err.contains("ack_concurrent_identity_columns"),
+        "unexpected error: {err}"
+    );
+    txn.ack_concurrent_identity_columns();
+    txn.write_state()?;
+    Ok(())
+}
+
+/// Negative control for the CIC acknowledgement gate: a plain table needs no acknowledgement, and
+/// ALTER cannot introduce a `sequenceId` on it.
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+#[tokio::test]
+async fn plain_table_needs_no_cic_ack_and_rejects_added_cic() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let engine = engine.as_ref();
+    let snapshot = create_table_and_load_snapshot(&table_path, simple_schema(), engine, &[])?;
+
+    let txn = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .build(engine, committer())?;
+    assert!(txn.concurrent_identity_columns()?.is_empty());
+    txn.write_state()?;
+
+    let err = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(nullable_concurrent_identity_column("new_id", "seq-new"))
+        .build(engine, committer())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("metadata annotation 'delta.identity."),
+        "unexpected error: {err}"
+    );
     Ok(())
 }
 
