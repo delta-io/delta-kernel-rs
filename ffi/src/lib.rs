@@ -1835,6 +1835,9 @@ pub unsafe extern "C" fn free_protocol(protocol: Handle<SharedProtocol>) {
 /// - `visit_feature`: called once per feature with `(context, is_reader, feature_name)`.
 ///   `is_reader` is `true` for reader features, `false` for writer features. If the protocol uses
 ///   legacy versioning (no explicit feature lists), the `visit_feature` callback will not fire.
+///   `feature_name` is the canonical protocol name of a recognized feature (for example, the
+///   `timestampWithoutTimezone` alias is reported as `timestampNtz`), or the name as written in the
+///   protocol for a feature this kernel does not recognize.
 ///
 /// # Safety
 /// Caller is responsible for providing a valid protocol handle, a valid `context` pointer, and
@@ -3973,6 +3976,35 @@ mod tests {
         let mut wf = state.writer_features.clone();
         wf.sort();
         assert_eq!(wf, vec!["columnMapping", "domainMetadata", "rowTracking"]);
+
+        unsafe { free_snapshot(snap) };
+        unsafe { free_engine(engine) };
+        Ok(())
+    }
+
+    const METADATA_WITH_UNKNOWN_WRITER_FEATURES: &str = concat!(
+        r#"{"commitInfo":{"timestamp":1587968586154,"operation":"WRITE","operationParameters":{},"isBlindAppend":true}}"#,
+        "\n",
+        r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["icebergWriterCompatV3","appendOnly","icebergWriterCompatV1"]}}"#,
+        "\n",
+        r#"{"metaData":{"id":"5fba94ed-9794-4965-ba6e-6ee3c0d22af9","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{},"createdTime":1587968585495}}"#,
+    );
+
+    #[tokio::test]
+    async fn test_visit_protocol_preserves_unknown_feature_names() -> KernelResult<()> {
+        let (engine, snap) =
+            setup_snapshot(METADATA_WITH_UNKNOWN_WRITER_FEATURES.to_string()).await?;
+        let state = collect_protocol_state(&snap);
+
+        assert!(state.reader_features.is_empty());
+        assert_eq!(
+            state.writer_features,
+            vec![
+                "icebergWriterCompatV3",
+                "appendOnly",
+                "icebergWriterCompatV1"
+            ]
+        );
 
         unsafe { free_snapshot(snap) };
         unsafe { free_engine(engine) };

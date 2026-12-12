@@ -475,4 +475,35 @@ mod tests {
             commit_metadata.protocol_metadata().new_metadata().unwrap()
         ));
     }
+
+    #[test]
+    fn test_has_feature_matches_unrecognized_names() {
+        // GIVEN: a protocol with recognized and unrecognized reader and writer features
+        let reader = ["deletionVectors", "futureReaderFeature"];
+        let writer = [
+            "deletionVectors",
+            "futureReaderFeature",
+            "icebergWriterCompatV3",
+        ];
+        let protocol = Protocol::try_new_modern(reader, writer).unwrap();
+        let metadata =
+            Metadata::try_new(None, None, schema_ref! {}, vec![], 0, HashMap::new()).unwrap();
+        let commit_metadata = CommitMetadata::new(
+            LogRoot::new(Url::parse("s3://my-bucket/path/to/table/").unwrap()).unwrap(),
+            1,
+            CommitType::PathBasedWrite,
+            0,
+            Some(0),
+            CommitProtocolMetadata::try_new(Some(protocol), Some(metadata), None, None).unwrap(),
+            vec![],
+        );
+
+        // WHEN/THEN: lookups match unrecognized features by their real names only
+        assert!(commit_metadata.has_writer_feature("icebergWriterCompatV3"));
+        assert!(commit_metadata.has_reader_feature("futureReaderFeature"));
+        assert!(commit_metadata.has_writer_feature("deletionVectors"));
+        assert!(!commit_metadata.has_writer_feature("unknown"));
+        assert!(!commit_metadata.has_reader_feature("unknown"));
+        assert!(!commit_metadata.has_reader_feature("icebergWriterCompatV3"));
+    }
 }
