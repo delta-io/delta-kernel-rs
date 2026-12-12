@@ -6,14 +6,14 @@ use std::sync::Arc;
 use url::Url;
 
 use crate::actions::MAX_VALUES;
-use crate::arrow::array::{AsArray as _, RecordBatch};
+use crate::arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, StructArray};
 use crate::content_tree::file_metadata::CLUSTERING_PROVIDER_TYPE;
 use crate::content_tree::stats::{
     field_with_id, file_metadata_stats_field, projected_stats_schema, stats_schema,
 };
 use crate::content_tree::{
     AMT_FORMAT_VERSION, CONTENT_STATS_FIELD_NAME, ContentTreeNodeEntry, DataContentType,
-    DataFileFormat, DeletionVectorInfo, ManifestInfo, TAGS, TrackingInfo, TrackingStatus,
+    DataFileFormat, DeletionVectorInfo, ManifestInfo, TrackingInfo, TrackingStatus,
 };
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::expressions::{ArrayData, Scalar, StructData};
@@ -55,6 +55,7 @@ pub(crate) fn added_data_entry(
             first_row_id: Some(base_row_id),
             deleted_positions: None,
             replaced_positions: None,
+            snapshot_timestamp: None,
         },
         deletion_vector: None,
         spec_id: None,
@@ -136,18 +137,18 @@ pub(crate) fn write_manifest(
     write_batch(engine, location, entry_batch(engine, entries))
 }
 
-/// Writes `entries` like [`write_manifest`], but without the `tags` column, which writers may omit.
-pub(crate) fn write_manifest_without_tags(
+/// Writes `entries` like [`write_manifest`], but without the column at `path`, which may be
+/// nested in a struct. Writers may omit nullable columns.
+pub(crate) fn write_manifest_without_column(
     engine: &dyn Engine,
     location: Url,
     entries: &[ContentTreeNodeEntry],
+    path: &[&str],
 ) -> FileMeta {
     let batch = entry_batch(engine, entries)
         .try_into_record_batch()
         .unwrap();
-    let tags = batch.schema().index_of(TAGS).unwrap();
-    let columns: Vec<_> = (0..batch.num_columns()).filter(|&i| i != tags).collect();
-    let batch = batch.project(&columns).unwrap();
+    let batch = RecordBatch::from(without_column(&StructArray::from(batch), path));
     write_batch(engine, location, Box::new(ArrowEngineData::new(batch)))
 }
 
@@ -269,6 +270,29 @@ fn x_table() -> StructType {
     StructType::new_unchecked([field_with_id("x", DataType::LONG, true, 1)])
 }
 
+/// Returns `data` without the column at `path`, rebuilding each struct on the way to it.
+fn without_column(data: &StructArray, path: &[&str]) -> StructArray {
+    let (fields, columns): (Vec<_>, Vec<_>) = data
+        .fields()
+        .iter()
+        .cloned()
+        .zip(data.columns().iter().cloned())
+        .filter(|(field, _)| path.len() > 1 || field.name() != path[0])
+        .map(|(field, column)| match path {
+            [name, rest @ ..] if !rest.is_empty() && field.name() == name => {
+                let child = without_column(column.as_struct(), rest);
+                let field = field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(child.data_type().clone());
+                (Arc::new(field), Arc::new(child) as ArrayRef)
+            }
+            _ => (field, column),
+        })
+        .unzip();
+    StructArray::new(fields.into(), columns, data.nulls().cloned())
+}
+
 /// Writes `data` as a single-batch parquet file at `location` and returns its [`FileMeta`].
 fn write_batch(engine: &dyn Engine, location: Url, data: Box<dyn EngineData>) -> FileMeta {
     let size = engine
@@ -286,7 +310,7 @@ mod tests {
     use std::slice;
 
     use super::*;
-    use crate::arrow::array::{Array as _, RecordBatch};
+    use crate::arrow::array::RecordBatch;
     use crate::arrow::compute::{cast, concat_batches};
     use crate::engine::sync::SyncEngine;
     use crate::schema::{ColumnMetadataKey, MetadataValue};
