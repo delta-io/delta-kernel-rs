@@ -6,3 +6,4 @@ Write context:
   write_path:          file://<TABLE>/
 Committed version: 1
 Post-commit snapshot version: 1
+Checksum: written at version 1
