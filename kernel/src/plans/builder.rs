@@ -51,7 +51,7 @@ use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{
     ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData, col,
 };
-use crate::schema::compare::fields_equal_ignoring_metadata;
+use crate::schema::compare::{fields_equal_ignoring_metadata, schemas_identical};
 use crate::schema::{DataType, SchemaRef, StructField, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::utils::CollectInto;
@@ -744,8 +744,9 @@ impl PlanBuilder {
         }
     }
 
-    /// Unordered bag union of `inputs` into a [`UnionAll`]. All inputs must share the same schema;
-    /// absent inputs are dropped, and a lone present input is forwarded unchanged.
+    /// Unordered bag union of `inputs` into a [`UnionAll`]. All inputs must share the same schema,
+    /// including field metadata and the order of fields at every nesting level. Absent inputs are
+    /// dropped, and a lone present input is forwarded unchanged.
     ///
     /// Produces an error when `inputs` is empty, or two inputs have differing schemas.
     ///
@@ -767,7 +768,10 @@ impl PlanBuilder {
                 "union_all: requires at least one input",
             ));
         };
-        if let Some(i) = inputs.iter().position(|b| b.schema() != &schema) {
+        if let Some(i) = inputs
+            .iter()
+            .position(|b| !schemas_identical(b.schema(), &schema))
+        {
             return Err(KernelError::generic(format!(
                 "union_all: input {i} has a schema differing from input 0: {:?} vs {:?}",
                 inputs[i].schema(),
@@ -1914,6 +1918,14 @@ mod tests {
     // union
     #[case::union_schema_disagrees("differing",
         || PlanBuilder::union_all([vals(id_schema()), vals(x_schema())]))]
+    #[case::union_reordered_fields("differing", || PlanBuilder::union_all([
+        vals(schema_ref! { nullable "a": LONG, nullable "b": LONG }),
+        vals(schema_ref! { nullable "b": LONG, nullable "a": LONG }),
+    ]))]
+    #[case::union_reordered_nested_fields("differing", || PlanBuilder::union_all([
+        vals(schema_ref! { nullable "s": { nullable "a": LONG, nullable "b": LONG } }),
+        vals(schema_ref! { nullable "s": { nullable "b": LONG, nullable "a": LONG } }),
+    ]))]
     #[case::union_empty("at least one input", || PlanBuilder::union_all([]))]
     // semi-join keys
     #[case::join_unknown_probe_key("join probe: column `nope`",
