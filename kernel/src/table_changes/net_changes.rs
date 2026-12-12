@@ -13,6 +13,9 @@
 
 use std::collections::HashMap;
 
+use super::ListingBuffer;
+use super::replay_memory::{ReplayReservation, hash_table_bytes};
+use crate::cancellation::{CancellationTokenRef, check_cancelled};
 use crate::table_changes::scan_file::{TableChangesFileAction, TableChangesScanFile};
 use crate::{KernelError, KernelResult};
 
@@ -51,70 +54,147 @@ struct Side {
 /// a deterministic listing, since the intermediate path map has no defined iteration order.
 pub(super) fn collapse_net_changes(
     actions: Vec<TableChangesFileAction>,
+    cancellation_token: Option<&CancellationTokenRef>,
 ) -> KernelResult<Vec<TableChangesFileAction>> {
+    collapse_net_changes_with_memory(
+        ListingBuffer {
+            actions,
+            reservation: ReplayReservation::default(),
+        },
+        cancellation_token,
+    )
+    .map(|listing| listing.actions)
+}
+
+pub(super) fn collapse_net_changes_with_memory(
+    ListingBuffer {
+        actions,
+        mut reservation,
+    }: ListingBuffer,
+    cancellation_token: Option<&CancellationTokenRef>,
+) -> KernelResult<ListingBuffer> {
+    let input_capacity = actions.capacity();
     let mut by_path: HashMap<String, Vec<Side>> = HashMap::new();
+    let mut record_side = |file: TableChangesScanFile, is_add| -> KernelResult<()> {
+        if !reservation.is_enabled() {
+            by_path
+                .entry(file.path.clone())
+                .or_default()
+                .push(Side { is_add, file });
+            return Ok(());
+        }
+        if let Some(sides) = by_path.get_mut(&file.path) {
+            reservation.ensure_push_capacity(sides)?;
+            sides.push(Side { is_add, file });
+        } else {
+            reservation.ensure_hash_capacity::<(String, Vec<Side>)>(
+                by_path.len(),
+                by_path.capacity(),
+                || by_path.try_reserve(1),
+            )?;
+            reservation.grow(file.path.len())?;
+            let path = file.path.clone();
+            let mut sides = Vec::new();
+            reservation.ensure_push_capacity(&mut sides)?;
+            sides.push(Side { is_add, file });
+            by_path.insert(path, sides);
+        }
+        Ok(())
+    };
     for action in actions {
+        check_cancelled(cancellation_token)?;
         if let Some(add) = action.add {
-            by_path.entry(add.path.clone()).or_default().push(Side {
-                is_add: true,
-                file: add,
-            });
+            record_side(add, true)?;
         }
         if let Some(remove) = action.remove {
-            by_path.entry(remove.path.clone()).or_default().push(Side {
-                is_add: false,
-                file: remove,
-            });
+            record_side(remove, false)?;
         }
     }
+    reservation.shrink(input_capacity.saturating_mul(size_of::<TableChangesFileAction>()))?;
 
-    let mut out: Vec<(String, TableChangesFileAction)> = Vec::with_capacity(by_path.len());
+    let mut out = Vec::new();
+    let map_bytes = hash_table_bytes::<(String, Vec<Side>)>(by_path.capacity());
     for (path, sides) in by_path {
-        let key = |s: &&Side| (s.file.commit_version, s.is_add);
-        let (Some(earliest), Some(latest)) =
-            (sides.iter().min_by_key(key), sides.iter().max_by_key(key))
-        else {
+        check_cancelled(cancellation_token)?;
+        let key = |(_, s): &(usize, &Side)| (s.file.commit_version, s.is_add);
+        let (Some(earliest), Some(latest)) = (
+            sides.iter().enumerate().min_by_key(key),
+            sides.iter().enumerate().max_by_key(key),
+        ) else {
             return Err(KernelError::internal_error(format!(
                 "net-changes collapse produced an empty side slot for path {path}"
             )));
         };
-        // Only a leading remove and/or a trailing add mark a net change; clone the boundary
-        // file(s) that survive.
-        let first_remove = (!earliest.is_add).then(|| earliest.file.clone());
-        let last_add = latest.is_add.then(|| latest.file.clone());
-        let action = match (first_remove, last_add) {
-            (Some(remove), None) => TableChangesFileAction {
-                add: None,
-                remove: Some(remove),
-            },
-            (None, Some(add)) => TableChangesFileAction {
-                add: Some(add),
-                remove: None,
-            },
-            (Some(remove), Some(add)) if remove.deletion_vector != add.deletion_vector => {
-                TableChangesFileAction {
-                    add: Some(add),
-                    remove: Some(remove),
-                }
+        let first_remove = (!earliest.1.is_add).then_some(earliest);
+        let last_add = latest.1.is_add.then_some(latest);
+        let retain = match (first_remove, last_add) {
+            (Some((_, remove)), Some((_, add))) => {
+                remove.file.deletion_vector != add.file.deletion_vector
             }
-            (Some(_), Some(_)) | (None, None) => continue,
+            (None, None) => false,
+            _ => true,
         };
-        out.push((path, action));
+        let mut action = TableChangesFileAction {
+            add: None,
+            remove: None,
+        };
+        let mut freed_bytes = path
+            .capacity()
+            .saturating_add(sides.capacity().saturating_mul(size_of::<Side>()));
+        let keep_remove = first_remove.filter(|_| retain).map(|(index, _)| index);
+        let keep_add = last_add.filter(|_| retain).map(|(index, _)| index);
+        for (index, side) in sides.into_iter().enumerate() {
+            if keep_add == Some(index) {
+                action.add = Some(side.file);
+            } else if keep_remove == Some(index) {
+                action.remove = Some(side.file);
+            } else if reservation.is_enabled() {
+                freed_bytes = freed_bytes.saturating_add(side.file.heap_bytes());
+            }
+        }
+        drop(path);
+        reservation.shrink(freed_bytes)?;
+        if retain {
+            reservation.ensure_push_capacity(&mut out)?;
+            out.push(action);
+        }
     }
+    reservation.shrink(map_bytes)?;
 
-    out.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    Ok(out.into_iter().map(|(_, action)| action).collect())
+    fn path(action: &TableChangesFileAction) -> Option<&str> {
+        action
+            .add
+            .as_ref()
+            .or(action.remove.as_ref())
+            .map(|file| file.path.as_str())
+    }
+    out.sort_unstable_by(|left, right| path(left).cmp(&path(right)));
+    Ok(ListingBuffer {
+        actions: out,
+        reservation,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use rstest::rstest;
 
+    use crate::KernelError;
     use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+    use crate::cancellation::CancellationTokenRef;
     use crate::table_changes::net_changes::collapse_net_changes;
     use crate::table_changes::scan_file::{TableChangesFileAction, TableChangesScanFile};
+    use crate::unit_test_utils::TestCancellationToken;
+
+    #[test]
+    fn net_changes_rejects_cancelled_reduction() {
+        let token: CancellationTokenRef = Arc::new(TestCancellationToken::cancelled());
+        let result = collapse_net_changes(vec![insert("file.parquet", 1, None)], Some(&token));
+        assert!(matches!(result, Err(KernelError::Cancelled)));
+    }
 
     /// Builds a deletion-vector descriptor identified by `id`. Two descriptors with different ids
     /// compare unequal, which is how the collapse tells a real net update from a same-DV carry-over
@@ -230,7 +310,7 @@ mod tests {
             insert("reinsert.parquet", 3, None),
         ];
 
-        let out = collapse_net_changes(actions).unwrap();
+        let out = collapse_net_changes(actions, None).unwrap();
 
         // Only the three net-effect paths survive; the two no-net-change paths are dropped. Sorted
         // by path, each path yields a single grouped action.
@@ -295,7 +375,7 @@ mod tests {
         #[case] actions: Vec<TableChangesFileAction>,
         #[case] expected: Vec<(String, SideSummary, SideSummary)>,
     ) {
-        let out = collapse_net_changes(actions).unwrap();
+        let out = collapse_net_changes(actions, None).unwrap();
         assert_eq!(out.iter().map(summarize).collect::<Vec<_>>(), expected);
     }
 
@@ -328,7 +408,7 @@ mod tests {
             },
         ];
 
-        let out = collapse_net_changes(actions).unwrap();
+        let out = collapse_net_changes(actions, None).unwrap();
 
         assert_eq!(out.len(), 1, "expected one grouped net update: {out:?}");
         let remove = out[0].remove.as_ref().expect("remove side");

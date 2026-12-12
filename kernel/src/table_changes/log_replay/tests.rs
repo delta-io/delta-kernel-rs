@@ -911,7 +911,7 @@ async fn add_remove() {
         .unwrap()
         .flat_map(|scan_metadata| {
             let scan_metadata = scan_metadata.unwrap();
-            assert_eq!(scan_metadata.remove_dvs, HashMap::new().into());
+            assert!(scan_metadata.remove_dvs().is_empty());
             scan_metadata.selection_vector
         })
         .collect_vec();
@@ -963,7 +963,7 @@ async fn filter_data_change() {
         .unwrap()
         .flat_map(|scan_metadata| {
             let scan_metadata = scan_metadata.unwrap();
-            assert_eq!(scan_metadata.remove_dvs, HashMap::new().into());
+            assert!(scan_metadata.remove_dvs().is_empty());
             scan_metadata.selection_vector
         })
         .collect_vec();
@@ -1011,7 +1011,7 @@ async fn cdc_selection() {
         .unwrap()
         .flat_map(|scan_metadata| {
             let scan_metadata = scan_metadata.unwrap();
-            assert_eq!(scan_metadata.remove_dvs, HashMap::new().into());
+            assert!(scan_metadata.remove_dvs().is_empty());
             scan_metadata.selection_vector
         })
         .collect_vec();
@@ -1059,15 +1059,14 @@ async fn dv() {
         DvInfo {
             deletion_vector: Some(deletion_vector1.clone()),
         },
-    )])
-    .into();
+    )]);
     let table_root_url = url::Url::from_directory_path(mock_table.table_root()).unwrap();
     let table_config = get_default_table_config(&table_root_url);
     let sv = table_changes_action_iter(engine, &table_config, commits, get_schema(), None)
         .unwrap()
         .flat_map(|scan_metadata| {
             let scan_metadata = scan_metadata.unwrap();
-            assert_eq!(scan_metadata.remove_dvs, expected_remove_dvs);
+            assert_eq!(scan_metadata.remove_dvs(), &expected_remove_dvs);
             scan_metadata.selection_vector
         })
         .collect_vec();
@@ -1334,10 +1333,10 @@ async fn file_meta_timestamp() {
     let scanner = LogReplayScanner::try_new(
         engine.as_ref(),
         &mut table_config,
-        commit,
+        &commit,
         &get_schema(),
         0..=0,
-        CdfMode::ChangeDataFeed,
+        &CdfMode::ChangeDataFeed.into(),
     )
     .unwrap();
     assert_eq!(scanner.timestamp, file_meta_ts);
@@ -1623,10 +1622,10 @@ async fn test_timestamp_with_ict_enabled() {
     let scanner = LogReplayScanner::try_new(
         engine.as_ref(),
         &mut table_config,
-        commit,
+        &commit,
         &get_schema(),
         0..=0,
-        CdfMode::ChangeDataFeed,
+        &CdfMode::ChangeDataFeed.into(),
     )
     .unwrap();
     assert_eq!(scanner.timestamp, 2000);
@@ -1675,10 +1674,10 @@ async fn test_timestamp_with_ict_disabled() {
     let scanner = LogReplayScanner::try_new(
         engine.as_ref(),
         &mut table_config,
-        commit.clone(),
+        &commit,
         &get_schema(),
         0..=0,
-        CdfMode::ChangeDataFeed,
+        &CdfMode::ChangeDataFeed.into(),
     )
     .unwrap();
     assert_ne!(scanner.timestamp, 2000);
@@ -1734,10 +1733,10 @@ async fn test_timestamp_with_commit_info_not_first() {
     let result = LogReplayScanner::try_new(
         engine.as_ref(),
         &mut table_config,
-        commit,
+        &commit,
         &get_schema(),
         0..=0,
-        CdfMode::ChangeDataFeed,
+        &CdfMode::ChangeDataFeed.into(),
     );
 
     // Should error because ICT is enabled but not found in the first action
