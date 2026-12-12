@@ -81,7 +81,10 @@ mod tests {
     use crate::ffi_metrics::with_ffi_event;
 
     #[rstest]
-    #[case(kernel::LogCompactionWriteOutcome::Success, LogCompactionWriteOutcome::Success)]
+    #[case(
+        kernel::LogCompactionWriteOutcome::Success,
+        LogCompactionWriteOutcome::Success
+    )]
     #[case(
         kernel::LogCompactionWriteOutcome::PlanningError,
         LogCompactionWriteOutcome::PlanningError
@@ -144,7 +147,10 @@ mod tests {
             assert_eq!(record.planning_duration_ns, report.planning_duration_ns);
             assert_eq!(record.execution_duration_ns, report.execution_duration_ns);
             assert_eq!(record.num_plan_nodes, report.num_plan_nodes);
-            assert_eq!(record.commit_total_size_bytes, report.commit_total_size_bytes);
+            assert_eq!(
+                record.commit_total_size_bytes,
+                report.commit_total_size_bytes
+            );
             assert_eq!(record.compaction_file_count, report.compaction_file_count);
             assert_eq!(record.size_in_bytes, report.size_in_bytes);
         });

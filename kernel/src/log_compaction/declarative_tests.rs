@@ -239,7 +239,10 @@ fn compaction_write_reports_selected_inputs_output_and_existing_destination(
     assert!(success.num_plan_nodes > 0);
     assert_eq!(success.size_in_bytes, output.size);
     assert_eq!(engine.storage_handler().head(&output.location)?, output);
-    assert_eq!(existing.outcome, LogCompactionWriteOutcome::FileAlreadyExists);
+    assert_eq!(
+        existing.outcome,
+        LogCompactionWriteOutcome::FileAlreadyExists
+    );
     assert_eq!(existing.commit_total_size_bytes, 0);
     assert_eq!(existing.compaction_file_count, 0);
     assert_eq!(existing.num_plan_nodes, 0);
@@ -325,7 +328,10 @@ fn compaction_rejects_unsupported_features(#[case] config: TableConfiguration) -
     let result = snapshot.compact_log(&engine, 0, 1);
 
     // THEN: it fails before selecting inputs or writing a destination, and reports the failure.
-    assert!(matches!(result, Err(Error::Kernel(KernelError::Unsupported(_)))));
+    assert!(matches!(
+        result,
+        Err(Error::Kernel(KernelError::Unsupported(_)))
+    ));
     assert_early_compaction_planning_error(&reporter);
     let path = ParsedLogPath::new_log_compaction(snapshot.table_root(), 0, 1)?.location;
     assert!(engine.storage_handler().head(&path).is_err());
@@ -349,7 +355,10 @@ fn compaction_without_plan_executor_reports_planning_error() -> Result<()> {
     let result = snapshot.compact_log(&engine, 0, 1);
 
     // THEN: it reports a planning failure before selecting inputs or writing a destination.
-    assert!(matches!(result, Err(Error::Kernel(KernelError::Unsupported(_)))));
+    assert!(matches!(
+        result,
+        Err(Error::Kernel(KernelError::Unsupported(_)))
+    ));
     assert_early_compaction_planning_error(&reporter);
     let path = ParsedLogPath::new_log_compaction(snapshot.table_root(), 0, 1)?.location;
     assert!(engine.storage_handler().head(&path).is_err());

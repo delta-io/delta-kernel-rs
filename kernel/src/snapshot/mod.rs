@@ -1783,16 +1783,20 @@ impl Snapshot {
                 )
                 .into());
             }
-            if let Some(file) = self.log_segment().listed.ascending_compaction_files.iter().find(
-                |file| {
+            if let Some(file) = self
+                .log_segment()
+                .listed
+                .ascending_compaction_files
+                .iter()
+                .find(|file| {
                     file.version == start_version
                         && matches!(
                             file.file_type,
                             crate::path::LogPathFileType::CompactedCommit { hi }
                                 if hi == end_version
                         )
-                },
-            ) {
+                })
+            {
                 report.outcome = LogCompactionWriteOutcome::FileAlreadyExists;
                 return Err(
                     KernelError::FileAlreadyExists(file.location.location.to_string()).into(),
