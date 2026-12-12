@@ -189,6 +189,13 @@ harness = false
 name = "expression_bench"
 harness = false
 
+# Compares query planning on classic vs. AMT fixtures. Fixtures are produced by the ignored
+# amt_planning generator test; see the bench's module docs for usage.
+[[bench]]
+name = "amt_planning"
+harness = false
+required-features = ["adaptive-metadata-in-dev"]
+
 # Single integration test binary. Linking each integration test as a separate
 # binary is expensive (every binary re-links Arrow, Parquet, and the default
 # engine), so all integration tests share one binary whose entry point is

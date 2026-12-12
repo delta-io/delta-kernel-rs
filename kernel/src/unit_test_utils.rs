@@ -1,3 +1,5 @@
+#[cfg(feature = "adaptive-metadata-in-dev")]
+pub(crate) mod amt_planning;
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod plans;
 pub(crate) mod recording_reads;
