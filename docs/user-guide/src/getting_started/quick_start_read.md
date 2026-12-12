@@ -25,9 +25,7 @@ cargo add delta_kernel -F internal-api,prettyprint
 
 ## Write the code
 
-Replace `src/main.rs` with the following. We'll walk through each piece below.
-
-Filename: src/main.rs
+Replace `src/main.rs` with the code below, starting at `use std::sync::Arc;`.
 
 ```rust,no_run
 # extern crate delta_kernel;

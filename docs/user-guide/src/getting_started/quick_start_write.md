@@ -12,19 +12,18 @@ cargo new delta_write_example
 cd delta_write_example
 ```
 
-Writing data requires `tokio` because the default engine's Parquet writer is async:
+The default engine's Parquet writer uses Tokio. Enable `prettyprint` to display the rows
+after reading the new table.
 
 ```sh
-cargo add delta_kernel -F internal-api
+cargo add delta_kernel -F internal-api,prettyprint
 cargo add delta_kernel_default_engine -F rustls
 cargo add tokio -F rt-multi-thread -F macros
 ```
 
 ## Write the code
 
-Replace `src/main.rs` with the following:
-
-Filename: src/main.rs
+Replace `src/main.rs` with the code below, starting at `use std::sync::Arc;`.
 
 ```rust,no_run
 # extern crate delta_kernel;
@@ -60,10 +59,15 @@ async fn main() -> KernelResult<(), Box<dyn std::error::Error>> {
         StructField::nullable("name", DataType::STRING),
     ])?);
 
-    create_table(url.as_str(), schema.clone(), "quick-start/1.0", /* data_change */ true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&engine)?;
-    println!("Created table at {url}");
+    let creation =
+        create_table(url.as_str(), schema.clone(), "quick-start/1.0", /* data_change */ true)
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?;
+    match creation {
+        CommitResult::Committed(_) => println!("Created table at {url}"),
+        CommitResult::Conflicted(_) => return Err("another writer created the table".into()),
+        CommitResult::Retryable(retry) => return Err(retry.error.into()),
+    }
 
     // 2. Write data
     let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
@@ -134,9 +138,15 @@ let schema = Arc::new(StructType::try_new(vec![
     StructField::nullable("name", DataType::STRING),
 ])?);
 
-create_table(url.as_str(), schema.clone(), "quick-start/1.0", /* data_change */ true)
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?;
+let creation =
+    create_table(url.as_str(), schema.clone(), "quick-start/1.0", /* data_change */ true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&engine)?;
+match creation {
+    CommitResult::Committed(_) => println!("Created table at {url}"),
+    CommitResult::Conflicted(_) => return Err("another writer created the table".into()),
+    CommitResult::Retryable(retry) => return Err(retry.error.into()),
+}
 ```
 
 `create_table` returns a builder. You provide:
@@ -204,8 +214,8 @@ match txn.commit(&engine)? {
 }
 ```
 
-`commit()` returns a `CommitResult` with three variants. For blind appends to a table with no
-concurrent writers, you'll always get `CommitResult::Committed`.
+`commit()` returns a `CommitResult` with three variants. A successful write returns
+`CommitResult::Committed`.
 
 ## Run it
 
@@ -217,7 +227,7 @@ cargo run -- /tmp/my_delta_table
 Expected output:
 
 ```text
-Created table at file:///tmp/my_delta_table
+Created table at file:///tmp/my_delta_table/
 Committed version 1
 +----+---------+
 | id | name    |
