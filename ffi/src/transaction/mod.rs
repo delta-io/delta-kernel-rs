@@ -3697,7 +3697,9 @@ mod tests {
     async fn test_with_root_manifest_file_commit(
         #[case] feature_enabled: bool,
     ) -> KernelResult<()> {
-        let (store, _test_engine, table_url) =
+        // GIVEN: a write transaction opened through the FFI, and an In-Commit Timestamp far enough
+        // ahead that kernel would not pick the same value on its own.
+        let (store, test_engine, table_url) =
             test_utils::engine_store_setup("test_root_manifest_file", None);
         let schema = schema_ref! { nullable "id": INTEGER };
         let mut reader_features = vec!["columnMapping", "deletionVectors"];
@@ -3735,17 +3737,38 @@ mod tests {
                 KernelUpdateTableOperation::Write,
             )
         };
-
+        let snapshot = Snapshot::builder_for(table_url.clone())
+            .build(&test_engine)
+            .expect("snapshot loads");
+        let commit_timestamp =
+            test_utils::next_in_commit_timestamp(&snapshot, &test_engine) + 1_000_000;
         let manifest_path = table_url.join("metadata/root-v1.parquet")?.to_string();
         let file = root_manifest_file_meta(&manifest_path);
-        let staged =
-            unsafe { update_table_txn_with_root_manifest_file(txn, &file, engine.shallow_copy()) };
 
+        // WHEN: the transaction stages a root manifest with that timestamp and commits.
+        let staged = unsafe {
+            update_table_txn_with_root_manifest_file(
+                txn,
+                &file,
+                commit_timestamp,
+                engine.shallow_copy(),
+            )
+        };
+
+        // THEN: the commit uses the timestamp as its In-Commit Timestamp, or staging fails when the
+        // table does not support the feature.
         if feature_enabled {
             let txn = ok_or_panic(staged);
             let committed =
                 ok_or_panic(unsafe { update_table_txn_commit(txn, engine.shallow_copy()) });
             assert_eq!(unsafe { version_and_free(committed) }, 1);
+            let snapshot = Snapshot::builder_for(table_url)
+                .build(&test_engine)
+                .expect("snapshot loads");
+            assert_eq!(
+                snapshot.reader().get_in_commit_timestamp(&test_engine)?,
+                Some(commit_timestamp)
+            );
         } else {
             assert_extern_result_error_with_message(
                 staged,

@@ -318,7 +318,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // in the commit method.
     set_transactions: Vec<SetTransaction>,
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
-    // keep all timestamps within the same commit consistent.
+    // keep all timestamps within the same commit consistent. A root manifest file can provide
+    // its own In-Commit Timestamp.
     commit_timestamp: i64,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
@@ -931,14 +932,22 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         &self,
         engine: &dyn Engine,
         commit_version: Version,
+        in_commit_timestamp: Option<i64>,
         dm_changes: &[DomainMetadata],
     ) -> KernelResult<Option<CheckpointAction>> {
         let Some(ManifestWrite::RootFile(root_manifest_file)) = &self.manifest_write else {
             return Ok(None);
         };
+        let in_commit_timestamp = in_commit_timestamp.ok_or_else(|| {
+            KernelError::invalid_transaction_state(format!(
+                "adaptiveMetadata manifest commit at version {commit_version} has no In-Commit \
+                 Timestamp"
+            ))
+        })?;
         let action = root_manifest_file.compute_checkpoint_action(
             engine,
             commit_version,
+            in_commit_timestamp,
             &self.effective_table_config,
             dm_changes,
             &self.set_transactions,
@@ -1167,15 +1176,45 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             return Ok(Some(self.commit_timestamp));
         }
 
+        let Some(prev_ict) = self
+            .read_snapshot()?
+            .reader()
+            .get_in_commit_timestamp(engine)?
+        else {
+            return Ok(None);
+        };
+        if let Some(provided) = self.provided_in_commit_timestamp() {
+            // Not adjusted: the caller may have recorded this value in the root manifest it wrote.
+            require!(
+                provided > prev_ict,
+                KernelError::invalid_transaction_state(format!(
+                    "In-Commit Timestamp {provided} provided with the root manifest is not later \
+                     than the previous In-Commit Timestamp {prev_ict}"
+                ))
+            );
+            return Ok(Some(provided));
+        }
         // Existing table: enforce monotonicity per the Delta protocol. The timestamp
         // must be the larger of:
         // - The time at which the writer attempted the commit
         // - One millisecond later than the previous commit's inCommitTimestamp
-        Ok(self
-            .read_snapshot()?
-            .reader()
-            .get_in_commit_timestamp(engine)?
-            .map(|prev_ict| self.commit_timestamp.max(prev_ict + 1)))
+        let next_ict = prev_ict.checked_add(1).ok_or_else(|| {
+            KernelError::invalid_transaction_state(format!(
+                "cannot pick an In-Commit Timestamp later than the previous In-Commit Timestamp \
+                 {prev_ict}"
+            ))
+        })?;
+        Ok(Some(self.commit_timestamp.max(next_ict)))
+    }
+
+    /// The In-Commit Timestamp provided with
+    /// [`with_root_manifest_file`](Transaction::with_root_manifest_file), if any.
+    fn provided_in_commit_timestamp(&self) -> Option<i64> {
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(ManifestWrite::RootFile(root_manifest_file)) = &self.manifest_write {
+            return Some(root_manifest_file.in_commit_timestamp_ms);
+        }
+        None
     }
 
     /// Returns the commit version for this transaction.

@@ -41,8 +41,8 @@ use crate::schema::SchemaRef;
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
-    checkpoint_line, commit_info_line, last_manifest_commit_info, pointer,
-    protocol_and_metadata_lines, txn_line,
+    ROOT_COMMIT_TIMESTAMP, checkpoint_line, commit_info_line, last_manifest_commit_info,
+    next_in_commit_timestamp, pointer, protocol_and_metadata_lines, txn_line,
 };
 #[cfg(feature = "declarative-plans")]
 use crate::unit_test_utils::plans::IOOnlyPlanExecutor;
@@ -84,7 +84,7 @@ fn checkpoint_action_at_path(
     let config = adaptive_metadata_table_configuration(schema, extra_features);
     let checkpoint = CheckpointAction {
         version,
-        content_root: ContentRoot::new(path.to_string(), 1, version),
+        content_root: ContentRoot::new(path.to_string(), 1, version, ROOT_COMMIT_TIMESTAMP),
         protocol: config.protocol().clone(),
         metadata: config.metadata().clone(),
         transactions: vec![],
@@ -1392,18 +1392,20 @@ async fn post_commit_snapshot_resolves_latest_checkpoint_action(
         .unwrap();
 
     let mut txn = snapshot
+        .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .build(&engine, Box::new(FileSystemCommitter::new()))
         .unwrap();
     // A root manifest commit captures the action it writes; a plain commit carries the read
     // snapshot's action forward.
     if write_root_manifest {
+        let file = FileMeta {
+            location: table_root.join("metadata/root-v1.parquet").unwrap(),
+            last_modified: 0,
+            size: 1024,
+        };
         txn = txn
-            .with_root_manifest_file(FileMeta {
-                location: table_root.join("metadata/root-v1.parquet").unwrap(),
-                last_modified: 0,
-                size: 1024,
-            })
+            .with_root_manifest_file(file, next_in_commit_timestamp(&snapshot, &engine))
             .unwrap();
     }
     let post_commit = txn.commit(&engine).unwrap().unwrap_post_commit_snapshot();

@@ -455,7 +455,11 @@ pub(crate) mod adaptive_metadata_fixtures {
     use crate::expressions::Scalar;
     use crate::path::LogRoot;
     use crate::transaction::UpdateTableOperation;
+    use crate::utils::current_time_ms;
     use crate::{create_row, version_as_i64};
+
+    /// The In-Commit Timestamp that fixture content roots record.
+    pub(crate) const ROOT_COMMIT_TIMESTAMP: i64 = 1_700_000_000_000;
 
     /// The protocol and metadata of a minimal adaptiveMetadata table.
     pub(crate) fn adaptive_metadata_protocol_and_metadata() -> (Protocol, Metadata) {
@@ -542,7 +546,12 @@ pub(crate) mod adaptive_metadata_fixtures {
         let version = version_as_i64(version)?;
         Ok(CheckpointAction::new(
             version,
-            ContentRoot::new(path.to_string(), size_in_bytes, version),
+            ContentRoot::new(
+                path.to_string(),
+                size_in_bytes,
+                version,
+                ROOT_COMMIT_TIMESTAMP,
+            ),
             protocol,
             metadata,
             vec![],
@@ -903,13 +912,26 @@ pub(crate) mod adaptive_metadata_fixtures {
         let snapshot = Snapshot::builder_for(table_root.clone())
             .build(engine)
             .unwrap();
-        write_transaction(engine, snapshot)
-            .with_root_manifest_file(file)
+        let txn = write_transaction(engine, snapshot.clone());
+        let in_commit_timestamp = next_in_commit_timestamp(&snapshot, engine);
+        txn.with_root_manifest_file(file, in_commit_timestamp)
             .unwrap()
             .commit(engine)
             .unwrap()
             .unwrap_committed()
             .commit_version()
+    }
+
+    /// Returns an In-Commit Timestamp that a commit on top of `snapshot` may provide: the later of
+    /// now and one millisecond after the snapshot's In-Commit Timestamp. Call it after building the
+    /// transaction so the value is not earlier than the commit attempt.
+    pub(crate) fn next_in_commit_timestamp(snapshot: &Snapshot, engine: &dyn Engine) -> i64 {
+        let previous = snapshot
+            .reader()
+            .get_in_commit_timestamp(engine)
+            .unwrap()
+            .expect("table has In-Commit Timestamps");
+        current_time_ms().unwrap().max(previous + 1)
     }
 
     /// A `stats` column for `batch` recording one record per file, which row tracking requires.

@@ -12,8 +12,8 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::{TableFeature, find_max_column_id_in_schema};
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
-    minimal_checkpoint_action, setup_table, write_commit_after_manifest_commit,
-    write_manifest_commit,
+    minimal_checkpoint_action, setup_adaptive_metadata_table, setup_table,
+    write_commit_after_manifest_commit, write_manifest_commit,
 };
 use crate::unit_test_utils::{
     MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -30,6 +30,9 @@ fn adaptive_table_config() -> TableConfiguration {
         )
         .build()
 }
+
+// These tests never commit, so any In-Commit Timestamp works.
+const STAGED_IN_COMMIT_TIMESTAMP: i64 = 1;
 
 /// A root manifest `FileMeta` located under the transaction's table root.
 fn dummy_root_manifest_file_meta(txn: &Transaction) -> FileMeta {
@@ -48,8 +51,40 @@ fn with_root_manifest_file_rejects_non_adaptive_table() -> Result<()> {
     let (_engine, txn, _tempdir) = create_existing_table_txn()?;
     let file = dummy_root_manifest_file_meta(&txn);
     assert_result_error_with_message(
-        txn.with_root_manifest_file(file),
+        txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP),
         "adaptiveMetadata-preview",
+    );
+    Ok(())
+}
+
+#[test]
+fn root_manifest_commit_uses_a_provided_in_commit_timestamp_behind_the_kernel_clock() -> Result<()>
+{
+    // GIVEN: a root manifest written for a commit time just after the table's In-Commit
+    // Timestamp, before the transaction was built, so the time is behind the transaction's clock.
+    let (engine, table_root) = setup_adaptive_metadata_table();
+    let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
+    let commit_time = snapshot.reader().get_in_commit_timestamp(&engine)?.unwrap() + 1;
+    let txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    assert!(commit_time < txn.commit_timestamp);
+    let file = FileMeta {
+        location: table_root.join("metadata/root-v1.parquet").unwrap(),
+        last_modified: 0,
+        size: 1024,
+    };
+
+    // WHEN: the root manifest commit provides that time.
+    let post_commit = txn
+        .with_root_manifest_file(file, commit_time)?
+        .commit(&engine)?
+        .unwrap_post_commit_snapshot();
+
+    // THEN: kernel uses it unchanged, not its own clock.
+    assert_eq!(
+        post_commit.reader().get_in_commit_timestamp(&engine)?,
+        Some(commit_time)
     );
     Ok(())
 }
@@ -59,7 +94,7 @@ fn validate_manifest_write_allows_root_manifest_on_adaptive_table() -> Result<()
     let (_engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
     let file = dummy_root_manifest_file_meta(&txn);
-    txn = txn.with_root_manifest_file(file)?;
+    txn = txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP)?;
     txn.validate_manifest_write_semantics()?;
     Ok(())
 }
@@ -69,7 +104,7 @@ fn validate_manifest_write_rejects_root_manifest_with_file_actions() -> Result<(
     let (_engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
     let file = dummy_root_manifest_file_meta(&txn);
-    txn = txn.with_root_manifest_file(file)?;
+    txn = txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP)?;
     add_dummy_file(&mut txn);
     assert_result_error_with_message(
         txn.validate_manifest_write_semantics(),
@@ -120,7 +155,7 @@ fn with_manifest_commit_rejects_when_root_manifest_staged() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
     let file = dummy_root_manifest_file_meta(&txn);
-    txn = txn.with_root_manifest_file(file)?;
+    txn = txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP)?;
     assert_result_error_with_message(
         txn.with_manifest_commit(engine.as_ref()),
         "mutually exclusive",
@@ -134,7 +169,10 @@ fn with_root_manifest_file_rejects_when_manifest_commit_staged() -> Result<()> {
     txn.effective_table_config = adaptive_table_config();
     txn.with_manifest_commit(engine.as_ref())?;
     let file = dummy_root_manifest_file_meta(&txn);
-    assert_result_error_with_message(txn.with_root_manifest_file(file), "mutually exclusive");
+    assert_result_error_with_message(
+        txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP),
+        "mutually exclusive",
+    );
     Ok(())
 }
 

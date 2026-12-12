@@ -88,6 +88,13 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     /// Stages `file` to be committed as the table's root manifest. The root manifest must include
     /// every file change up to the read snapshot's version.
     ///
+    /// `in_commit_timestamp_ms` is the In-Commit Timestamp, in milliseconds since the Unix epoch,
+    /// that the root manifest was written for. The commit uses it unchanged, and its `checkpoint`
+    /// action records it as the content root's commit timestamp. The caller must not pass a value
+    /// earlier than its commit attempt; kernel does not check this. The commit fails if the value
+    /// is not later than the read snapshot's In-Commit Timestamp. `commitInfo.timestamp` and
+    /// set-transaction `lastUpdated` use kernel's clock.
+    ///
     /// Mutually exclusive with [`with_manifest_commit`](Transaction::with_manifest_commit), which
     /// has kernel build the tree instead.
     ///
@@ -96,7 +103,11 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     /// Returns an error if the table does not support the `adaptiveMetadata-preview` feature, or if
     /// a manifest (content-tree) commit was already staged.
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    pub fn with_root_manifest_file(mut self, file: FileMeta) -> KernelResult<Self> {
+    pub fn with_root_manifest_file(
+        mut self,
+        file: FileMeta,
+        in_commit_timestamp_ms: i64,
+    ) -> KernelResult<Self> {
         require!(
             !matches!(self.manifest_write, Some(ManifestWrite::Commit(_))),
             KernelError::invalid_transaction_state(
@@ -116,6 +127,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
         self.manifest_write = Some(ManifestWrite::RootFile(RootManifestFile::new(
             file,
             read_snapshot,
+            in_commit_timestamp_ms,
         )));
         Ok(self)
     }
