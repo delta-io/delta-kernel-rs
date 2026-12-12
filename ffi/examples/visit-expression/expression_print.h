@@ -39,6 +39,51 @@ void print_opaque_op_name(void* op_type, KernelStringSlice name) {
   printf("%s(%.*s)\n", (char*) op_type, len, name.ptr);
 }
 
+static const char* nullable_type_name(
+    struct FfiTypeDescriptor nullable_type, char* name_buffer, size_t name_buffer_size) {
+  switch (nullable_type.tag) {
+    case FfiTypeDescriptorBoolean:
+      return "Boolean";
+    case FfiTypeDescriptorByte:
+      return "Byte";
+    case FfiTypeDescriptorShort:
+      return "Short";
+    case FfiTypeDescriptorInteger:
+      return "Integer";
+    case FfiTypeDescriptorLong:
+      return "Long";
+    case FfiTypeDescriptorFloat:
+      return "Float";
+    case FfiTypeDescriptorDouble:
+      return "Double";
+    case FfiTypeDescriptorString:
+      return "String";
+    case FfiTypeDescriptorBinary:
+      return "Binary";
+    case FfiTypeDescriptorDate:
+      return "Date";
+    case FfiTypeDescriptorTimestamp:
+      return "Timestamp";
+    case FfiTypeDescriptorTimestampNtz:
+      return "TimestampNtz";
+    case FfiTypeDescriptorDecimal:
+      snprintf(
+          name_buffer,
+          name_buffer_size,
+          "Decimal(%u,%u)",
+          (unsigned int)nullable_type.decimal.precision,
+          (unsigned int)nullable_type.decimal.scale);
+      return name_buffer;
+    case FfiTypeDescriptorIntervalYearMonth:
+      return "IntervalYearMonth";
+    case FfiTypeDescriptorIntervalDayTime:
+      return "IntervalDayTime";
+    case FfiTypeDescriptorNonPrimitive:
+      return "NonPrimitive";
+  }
+  return "Unknown";
+}
+
 void print_tree_helper(ExpressionItem ref, int depth) {
   print_n_spaces(depth);
   switch (ref.type) {
@@ -211,20 +256,11 @@ void print_tree_helper(ExpressionItem ref, int depth) {
           break;
         }
         case Null: {
-          static const char* null_type_names[] = {
-            "Boolean", "Byte", "Short", "Integer", "Long", "Float",
-            "Double", "String", "Binary", "Date", "Timestamp", "TimestampNtz",
-            "Decimal", "IntervalYearMonth", "IntervalDayTime",
-          };
-          const size_t null_type_count = sizeof(null_type_names) / sizeof(null_type_names[0]);
           struct NullTypeInfo* nt = &lit->value.null_type;
-          if (nt->type_tag == 12) {
-            printf("Null(Decimal(%d,%d))\n", nt->precision, nt->scale);
-          } else if (nt->type_tag < null_type_count) {
-            printf("Null(%s)\n", null_type_names[nt->type_tag]);
-          } else {
-            printf("Null(tag=%d)\n", nt->type_tag);
-          }
+          const struct FfiTypeDescriptor nullable_type = nt->nullable_type;
+          char name_buffer[32];
+          const char* name = nullable_type_name(nullable_type, name_buffer, sizeof(name_buffer));
+          printf("Null(%s)\n", name);
           break;
         }
         case Struct:
