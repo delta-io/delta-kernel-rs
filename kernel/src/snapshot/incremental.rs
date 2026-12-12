@@ -516,10 +516,23 @@ impl Snapshot {
         {
             return existing.clone();
         }
-        let mut snapshot = existing.copy_state();
-        snapshot.built_as_latest = built_as_latest;
-        snapshot.skipped_new_checkpoints = skipped_new_checkpoints;
-        Arc::new(snapshot)
+        Arc::new(Self {
+            span: existing.span.clone(),
+            log_segment: existing.log_segment.clone(),
+            table_configuration: existing.table_configuration.clone(),
+            crc: existing.crc.clone(),
+            built_as_latest,
+            skipped_new_checkpoints,
+            retained_checkpoint_type: existing.retained_checkpoint_type,
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_info: existing.checkpoint_info.clone(),
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_info_init: Default::default(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action: existing.checkpoint_action.clone(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit: existing.last_manifest_commit.clone(),
+        })
     }
 
     /// Filters `files` to only those with version above `checkpoint_version`, or clones all if

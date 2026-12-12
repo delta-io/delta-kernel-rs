@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use url::Url;
 
-use super::{CheckpointWriter, SelectedCheckpointType};
+use super::{CheckpointInfo, CheckpointWriter, SelectedCheckpointType};
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
@@ -213,9 +213,16 @@ impl CheckpointWriter {
             }
             let hint = statistics
                 .into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema.clone())?;
-            let snapshot =
-                self.snapshot
-                    .with_v1_checkpoint(root, checkpoint_schema, hint.clone())?;
+            let checkpoint_info = CheckpointInfo {
+                checkpoint_type: SelectedCheckpointType::V1,
+                leaf_checkpoint_schema: checkpoint_schema,
+                sidecars: [].into(),
+                size_in_bytes: root.size,
+                last_checkpoint: Box::new(hint.clone()),
+            };
+            let snapshot = self
+                .snapshot
+                .with_new_checkpoint_info(root, checkpoint_info)?;
             let bytes = serde_json::to_vec(&hint).map_err(KernelError::from)?;
             metrics.serialized_size_bytes = bytes.len() as u64;
             executor

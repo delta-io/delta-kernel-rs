@@ -48,7 +48,7 @@ use crate::expressions::ColumnName;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
-#[cfg(any(test, feature = "declarative-plans"))]
+#[cfg(test)]
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -394,15 +394,13 @@ impl Snapshot {
         self.log_segment.last_checkpoint_metadata.as_ref()
     }
 
-    /// Returns a snapshot selecting the written V1 checkpoint with its metadata cached.
+    /// Returns a snapshot selecting the written checkpoint with its metadata cached.
     #[cfg(feature = "declarative-plans")]
-    pub(crate) fn with_v1_checkpoint(
+    pub(crate) fn with_new_checkpoint_info(
         self: &Arc<Self>,
         root: FileMeta,
-        schema: SchemaRef,
-        hint: LastCheckpointHint,
+        checkpoint_info: CheckpointInfo,
     ) -> Result<SnapshotRef> {
-        let size_in_bytes = root.size;
         let checkpoint = ParsedLogPath::new(root)
             .ok_or_else(|| KernelError::invalid_checkpoint("Invalid written checkpoint path"))?;
         if self
@@ -412,23 +410,28 @@ impl Snapshot {
         {
             return Ok(self.clone());
         }
-        let mut snapshot = self.copy_state();
-        snapshot.log_segment = self.log_segment.try_new_with_checkpoint(checkpoint)?;
-        snapshot.log_segment.last_checkpoint_metadata = Some(hint.clone());
-        snapshot.crc = SnapshotCrc::try_new(
+        let mut log_segment = self.log_segment.try_new_with_checkpoint(checkpoint)?;
+        log_segment.last_checkpoint_metadata = Some(checkpoint_info.last_checkpoint().clone());
+        let crc = SnapshotCrc::try_new(
             self.crc_at_version().cloned(),
             self.version(),
-            snapshot.log_segment.checkpoint_version,
+            log_segment.checkpoint_version,
         )?;
-        snapshot.retained_checkpoint_type = Some(SelectedCheckpointType::V1);
-        snapshot.checkpoint_info = OnceLock::from(Some(Arc::new(CheckpointInfo {
-            checkpoint_type: SelectedCheckpointType::V1,
-            leaf_checkpoint_schema: schema,
-            sidecars: Arc::from([]),
-            size_in_bytes,
-            last_checkpoint: Box::new(hint),
-        })));
-        Ok(Arc::new(snapshot))
+        Ok(Arc::new(Self {
+            span: self.span.clone(),
+            log_segment,
+            table_configuration: self.table_configuration.clone(),
+            crc,
+            built_as_latest: self.built_as_latest,
+            skipped_new_checkpoints: self.skipped_new_checkpoints,
+            retained_checkpoint_type: Some(checkpoint_info.checkpoint_type()),
+            checkpoint_info: OnceLock::from(Some(Arc::new(checkpoint_info))),
+            checkpoint_info_init: Default::default(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action: self.checkpoint_action.clone(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit: self.last_manifest_commit.clone(),
+        }))
     }
 
     /// Returns only completed metadata, without waiting for or starting checkpoint discovery.
@@ -2345,27 +2348,6 @@ impl Snapshot {
             self.built_as_latest,
             self.skipped_new_checkpoints,
         )?))
-    }
-
-    /// Copies retained state without I/O; uninitialized caches resolve independently.
-    fn copy_state(&self) -> Self {
-        Self {
-            span: self.span.clone(),
-            log_segment: self.log_segment.clone(),
-            table_configuration: self.table_configuration.clone(),
-            crc: self.crc.clone(),
-            built_as_latest: self.built_as_latest,
-            skipped_new_checkpoints: self.skipped_new_checkpoints,
-            retained_checkpoint_type: self.retained_checkpoint_type,
-            #[cfg(feature = "declarative-plans")]
-            checkpoint_info: self.checkpoint_info.clone(),
-            #[cfg(feature = "declarative-plans")]
-            checkpoint_info_init: Default::default(),
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            checkpoint_action: self.checkpoint_action.clone(),
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            last_manifest_commit: self.last_manifest_commit.clone(),
-        }
     }
 }
 

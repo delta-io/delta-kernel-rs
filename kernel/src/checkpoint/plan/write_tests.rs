@@ -154,36 +154,22 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     let original_cache = snapshot.cached_checkpoint_info().cloned();
     // WHEN: the explicit plan API writes the checkpoint and its hint together.
     let published = writer.write_declarative_checkpoint(&engine)?;
+    let segment = published.log_segment();
     // THEN: the returned snapshot selects the new checkpoint and needs no covered replay files.
     assert!(!Arc::ptr_eq(&snapshot, &published));
     assert_eq!(published.version(), snapshot.version());
+    assert_eq!(segment.checkpoint_version, Some(snapshot.version()));
+    assert!(segment.listed.ascending_commit_files().is_empty());
+    assert!(segment.listed.ascending_compaction_files.is_empty());
     assert_eq!(
-        published.log_segment().checkpoint_version,
-        Some(snapshot.version())
-    );
-    assert!(
-        published
-            .log_segment()
-            .listed
-            .ascending_commit_files()
-            .is_empty()
-    );
-    assert!(
-        published
-            .log_segment()
-            .listed
-            .ascending_compaction_files
-            .is_empty()
-    );
-    assert_eq!(
-        published.log_segment().listed.latest_commit_file,
+        segment.listed.latest_commit_file,
         original_segment.listed.latest_commit_file
     );
     assert_eq!(
-        published.log_segment().listed.max_published_version,
+        segment.listed.max_published_version,
         original_segment.listed.max_published_version
     );
-    let parts = &published.log_segment().listed.checkpoint_parts;
+    let parts = &segment.listed.checkpoint_parts;
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].version, snapshot.version());
     assert_eq!(parts[0].location.location, writer.checkpoint_path()?);
@@ -208,7 +194,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         snapshot.crc_at_version().map(Arc::as_ptr)
     );
     assert_eq!(
-        published.log_segment().listed.latest_crc_file.as_ref(),
+        segment.listed.latest_crc_file.as_ref(),
         original_segment
             .listed
             .latest_crc_file
@@ -312,15 +298,12 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     );
     assert!(hint.applies_to(&[ParsedLogPath::new(stored.clone()).unwrap()]));
     assert_eq!(info.last_checkpoint(), &hint);
-    assert_eq!(published.log_segment().checkpoint_hint(), Some(&hint));
+    assert_eq!(segment.checkpoint_hint(), Some(&hint));
     let exported = published.to_snapshot_hint()?;
     assert_eq!(exported.version(), snapshot.version());
     assert_eq!(exported.checkpoint_type(), Some(SelectedCheckpointType::V1));
     assert_eq!(exported.last_checkpoint_hint(), Some(&hint));
-    assert_eq!(
-        exported.log_segment_files(),
-        &published.log_segment().listed
-    );
+    assert_eq!(exported.log_segment_files(), &segment.listed);
     assert_eq!(exported.crc(), snapshot.crc_at_version().map(Arc::as_ref));
     let copied = Snapshot::builder_from(published.clone())
         .skip_new_checkpoints()
