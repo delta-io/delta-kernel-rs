@@ -10,7 +10,7 @@ use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,
-    fields_input, make_ref, remove,
+    fields_input, make_ref, remove, remove_with_dv,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -224,6 +224,120 @@ fn partition_values_match_partition_columns(
     Ok(())
 }
 
+#[rstest]
+#[case::empty(&[], None)]
+#[case::many_distinct_actions(&[
+    add(Some("a"), Some(1), Some(1)),
+    add(Some("b"), Some(1), Some(1)),
+    add(Some("c"), Some(1), Some(1)),
+    remove(Some("d"), Some(1)),
+    remove(Some("e"), Some(1)),
+], None)]
+#[case::duplicate_adds(&[add(Some("a"), Some(1), Some(1)), add(Some("a"), Some(2), Some(2))],
+    Some("Duplicate AddFile for 'a'"))]
+#[case::duplicate_removes(&[remove(Some("a"), Some(1)), remove(Some("a"), Some(2))],
+    Some("Duplicate RemoveFile for 'a'"))]
+#[case::duplicate_removes_with_dvs(&[
+    remove_with_dv("a", Some(1), (Some("u"), Some("dv-1"), None)),
+    remove_with_dv("a", Some(2), (Some("u"), Some("dv-2"), None)),
+], Some("Duplicate RemoveFile for 'a'"))]
+#[case::duplicate_removes_with_and_without_dv(&[
+    remove(Some("a"), Some(1)),
+    remove_with_dv("a", Some(2), (Some("u"), Some("dv-1"), None)),
+], Some("Duplicate RemoveFile for 'a'"))]
+#[case::unrelated_add_and_remove(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove(Some("b"), Some(1)),
+    add(Some("c"), Some(1), Some(1)),
+], None)]
+fn file_actions_are_unique(
+    #[case] actions: &[StagedAction],
+    #[case] expected_error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(DuplicateFileActionCheck)], actions),
+        expected_error,
+    )
+}
+
+#[rstest]
+#[case::empty(&[], None)]
+#[case::add_and_remove_without_dvs(&[add(Some("a"), Some(1), Some(1)), remove(Some("a"), Some(1))],
+    Some("AddFile and RemoveFile for 'a' have the same path and deletion vector identity"))]
+#[case::add_without_dv_and_remove_with_dv_passes(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), (Some("u"), Some("dv-1"), None)),
+], None)]
+#[case::add_without_dv_and_remove_with_dv_offset_passes(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), (Some("u"), Some("dv-1"), Some(0))),
+], None)]
+#[case::null_storage_type_with_path_counts_as_no_dv(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), (None, Some("dv-1"), None)),
+], Some("AddFile and RemoveFile for 'a' have the same path and deletion vector identity"))]
+#[case::null_storage_type_with_offset_counts_as_no_dv(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove_with_dv("a", Some(1), (None, None, Some(0))),
+], Some("AddFile and RemoveFile for 'a' have the same path and deletion vector identity"))]
+#[case::unrelated_add_and_remove(&[
+    add(Some("a"), Some(1), Some(1)),
+    remove(Some("b"), Some(1)),
+    add(Some("c"), Some(1), Some(1)),
+], None)]
+fn add_and_remove_deletion_vectors(
+    #[case] actions: &[StagedAction],
+    #[case] expected_error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(AddRemoveDeletionVectorCheck)], actions),
+        expected_error,
+    )
+}
+
+#[test]
+fn duplicate_adds_in_one_relation_fail() -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let actions = [
+        add(Some("a"), Some(1), Some(1)),
+        add(Some("a"), Some(2), Some(2)),
+    ];
+    let adds = vec![make_ref(&executor, &actions)?];
+    let checks: CheckList = vec![Box::new(DuplicateFileActionCheck)];
+    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
+    let summary = executor.execute_plan_into(plan)?;
+    assert_result(
+        validate_result(summary, &checks),
+        Some("Duplicate AddFile for 'a'"),
+    )
+}
+
+#[rstest]
+#[case::fields_first(false, "AddFile for 'dup' has negative size -1")]
+#[case::duplicate_first(true, "Duplicate AddFile for 'dup'")]
+fn duplicate_check_priority_follows_check_list(
+    #[case] reverse: bool,
+    #[case] expected_error: &str,
+) -> KernelResult<()> {
+    let mut checks: CheckList = vec![
+        Box::new(AddFileFieldsCheck),
+        Box::new(DuplicateFileActionCheck),
+    ];
+    if reverse {
+        checks.reverse();
+    }
+    assert_result(
+        run_checks(
+            checks,
+            &[
+                add(Some("dup"), Some(-1), Some(1)),
+                add(Some("dup"), Some(2), Some(2)),
+            ],
+        ),
+        Some(expected_error),
+    )
+}
+
 #[test]
 fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
     let executor = SyncPlanExecutor::default();
@@ -377,7 +491,7 @@ fn build_plan_rejects_unknown_check_name() {
             "append_only"
         }
 
-        fn project_error(&self) -> Expression {
+        fn check_plan(&self, _: &PlanBuilder) -> KernelResult<CheckPlan> {
             panic!("unknown checks must be rejected before projection")
         }
 
@@ -446,8 +560,13 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
     "Unexpected input type at stats.numRecords")]
 #[case::remove_missing_path(false, SchemaStructPatchBuilder::new().drop("path"), "path")]
 #[case::remove_missing_size(false, SchemaStructPatchBuilder::new().drop("size"), "size")]
+#[case::remove_missing_deletion_vector(false, SchemaStructPatchBuilder::new()
+    .drop("deletionVector"), "deletionVector")]
 #[case::remove_wrong_size_type(false, SchemaStructPatchBuilder::new()
     .replace("size", StructField::nullable("size", DataType::STRING)), "Unexpected input type at size")]
+#[case::remove_wrong_deletion_vector_offset_type(false, SchemaStructPatchBuilder::new()
+    .replace_at(["deletionVector"], "offset", StructField::nullable("offset", DataType::STRING)),
+    "Unexpected input type at deletionVector.offset")]
 fn rejects_missing_or_mistyped_input_columns(
     #[case] is_add: bool,
     #[case] patch: SchemaStructPatchBuilder,
@@ -458,7 +577,15 @@ fn rejects_missing_or_mistyped_input_columns(
             .build()?
             .schema
     } else {
-        schema_ref! { nullable "path": STRING, nullable "size": LONG }
+        schema_ref! {
+            nullable "path": STRING,
+            nullable "size": LONG,
+            nullable "deletionVector": {
+                nullable "storageType": STRING,
+                nullable "pathOrInlineDv": STRING,
+                nullable "offset": INTEGER,
+            },
+        }
     };
     let source = RelationRef::new("invalid", Arc::new(patch.build(&schema)?));
     let checks: CheckList = vec![

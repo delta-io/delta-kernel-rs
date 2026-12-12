@@ -25,6 +25,10 @@ pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// Partition values of an add, where `None` is a null map.
 pub(super) type PartitionValues = Option<&'static [(&'static str, Option<&'static str>)]>;
 
+/// Deletion vector identity staged on a remove: storageType, pathOrInlineDv, and offset. Each
+/// field is optional so fixtures can stage partial identities.
+pub(super) type DvIdentity = (Option<&'static str>, Option<&'static str>, Option<i32>);
+
 /// Metadata actions accepted by the shared staged-relation fixtures.
 #[derive(Debug, Clone)]
 pub(super) enum StagedAction {
@@ -40,6 +44,7 @@ pub(super) enum StagedAction {
     Remove {
         path: Option<&'static str>,
         size: Option<i64>,
+        deletion_vector: Option<DvIdentity>,
     },
 }
 
@@ -93,7 +98,15 @@ impl StagedAction {
                     schema
                 }
             }
-            Self::Remove { .. } => schema_ref! { nullable "path": STRING, nullable "size": LONG },
+            Self::Remove { .. } => schema_ref! {
+                nullable "path": STRING,
+                nullable "size": LONG,
+                nullable "deletionVector": {
+                    nullable "storageType": STRING,
+                    nullable "pathOrInlineDv": STRING,
+                    nullable "offset": INTEGER,
+                },
+            },
         }
     }
 }
@@ -166,7 +179,24 @@ pub(super) fn add_with_stats(path: &'static str, stats: Stats) -> StagedAction {
 
 /// Constructs a remove with the supplied optional field values.
 pub(super) fn remove(path: Option<&'static str>, size: Option<i64>) -> StagedAction {
-    StagedAction::Remove { path, size }
+    StagedAction::Remove {
+        path,
+        size,
+        deletion_vector: None,
+    }
+}
+
+/// Constructs a remove with a deletion vector identity: storageType, pathOrInlineDv, and offset.
+pub(super) fn remove_with_dv(
+    path: &'static str,
+    size: Option<i64>,
+    deletion_vector: DvIdentity,
+) -> StagedAction {
+    StagedAction::Remove {
+        path: Some(path),
+        size,
+        deletion_vector: Some(deletion_vector),
+    }
 }
 
 /// Materializes a nonempty batch of actions with matching schemas as one retained relation.
@@ -219,8 +249,23 @@ pub(super) fn make_ref(
             rows_input(input_schema.clone(), [row])?
                 .project_patch(|patch| patch.replace_expr("partitionValues", lit(partition_values)))
         }
-        StagedAction::Remove { path, size } => {
-            rows_input(input_schema.clone(), [json!({"path": path, "size": size})])
+        StagedAction::Remove {
+            path,
+            size,
+            deletion_vector,
+        } => {
+            let deletion_vector =
+                deletion_vector.map(|(storage_type, path_or_inline_dv, offset)| {
+                    json!({
+                        "storageType": storage_type,
+                        "pathOrInlineDv": path_or_inline_dv,
+                        "offset": offset,
+                    })
+                });
+            rows_input(
+                input_schema.clone(),
+                [json!({"path": path, "size": size, "deletionVector": deletion_vector})],
+            )
         }
     });
     let mut input = PlanBuilder::union_all(inputs.collect::<KernelResult<Vec<_>>>()?)?;
