@@ -11,6 +11,8 @@
 
 mod declarative_checkpoint_write;
 pub use declarative_checkpoint_write::*;
+mod log_compaction_write;
+pub use log_compaction_write::*;
 mod scan_plan;
 use delta_kernel::metrics as kernel;
 pub use scan_plan::*;
@@ -871,6 +873,8 @@ pub enum MetricEvent {
     DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
     /// Completion of a publish API invocation, including no-ops and errors.
     PublishCompleted(PublishCompleted),
+    /// Terminal log-compaction report with callback-scoped borrowed fields.
+    LogCompactionWriteCompleted(LogCompactionWriteReport),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -890,7 +894,9 @@ impl MetricEvent {
     pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Option<Self> {
         use kernel::MetricEvent as K;
         Some(match event {
-            K::ScanPlanGenerationCompleted(_) | K::DeclarativeCheckpointWriteCompleted(_) => {
+            K::ScanPlanGenerationCompleted(_)
+            | K::DeclarativeCheckpointWriteCompleted(_)
+            | K::LogCompactionWriteCompleted(_) => {
                 return None;
             }
             K::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
@@ -1229,7 +1235,7 @@ impl MetricEvent {
 
 /// Invoke `f` with the FFI [`MetricEvent`] built from `event`.
 ///
-/// If a report's checkpoint conversion fails, log a warning without invoking `f`.
+/// If a report conversion fails, log a warning without invoking `f`.
 pub(crate) fn with_ffi_event(event: &kernel::MetricEvent, f: impl FnOnce(MetricEvent)) {
     match event {
         kernel::MetricEvent::ScanPlanGenerationCompleted(report) => {
@@ -1237,6 +1243,9 @@ pub(crate) fn with_ffi_event(event: &kernel::MetricEvent, f: impl FnOnce(MetricE
         }
         kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report) => {
             declarative_checkpoint_write::with_event(report, f)
+        }
+        kernel::MetricEvent::LogCompactionWriteCompleted(report) => {
+            log_compaction_write::with_event(report, f)
         }
         _ => {
             if let Some(event) = MetricEvent::from_kernel(event) {

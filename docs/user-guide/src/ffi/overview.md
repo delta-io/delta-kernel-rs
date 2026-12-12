@@ -385,7 +385,9 @@ catalog-aware committer without implementing the committer trait from scratch.
 **Log compaction**
 
 Requires the `declarative-plans` feature and an engine from `get_plan_based_engine`. See
-[log compaction](../maintenance/checkpointing.md#log-compaction) for the Rust workflow.
+[log compaction](../maintenance/checkpointing.md#log-compaction) for the Rust workflow. Metrics
+callbacks receive `LogCompactionWriteCompleted` for each attempt; copy its context strings before
+returning from the callback.
 
 | Function | Purpose |
 |----------|---------|

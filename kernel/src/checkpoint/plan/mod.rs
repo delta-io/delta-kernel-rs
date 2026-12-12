@@ -14,7 +14,7 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{
     CheckpointHintWriteMetrics, CheckpointWriteMetrics, DeclarativeCheckpointHintWriteOutcome,
     DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport, MetricContext, MetricId,
-    emit_declarative_checkpoint_write_completed,
+    elapsed_ns, emit_declarative_checkpoint_write_completed,
 };
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanExecutor, PlanExecutorExt};
@@ -431,10 +431,6 @@ impl CheckpointStatistics {
             amt_checkpoint: None,
         })
     }
-}
-
-fn elapsed_ns(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 // Checkpoint removes carry only tombstone metadata; sparse patches preserve null actions.

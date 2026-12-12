@@ -67,6 +67,11 @@ The completion emitter uses one span without a synthetic error event. Imperative
 retain their existing data-completion timing and iterator counters. Declarative execution does not
 expose those internal processing counters.
 
+## Declarative log compaction completion
+
+`Snapshot::compact_log` emits `LogCompactionWriteCompleted` for each attempt. See the
+[`LogCompactionWriteReport` rustdoc](log_compaction_write.rs) for the report contract.
+
 ## Completion outcomes
 
 `LastCheckpointReadCompleted` reports every `_last_checkpoint` read attempt with an outcome and

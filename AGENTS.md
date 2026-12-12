@@ -120,8 +120,9 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
   missing `_last_checkpoint` hint, or post-cleanup logs.
 - Consider how the feature interacts with Delta table features. Cross-check behavior against the
   Delta protocol spec.
-- Consider write paths: normal commits, checkpointing, and CRC files. Log compaction writes are
-  disabled (#2337), but kernel reads tables that contain compaction files.
+- Consider write paths: normal commits, checkpointing, CRC files, and declarative log compaction
+  via `Snapshot::compact_log` with `declarative-plans`. The imperative writer remains disabled
+  (#2337), and `should_compact` always returns false.
 - When adding cloud-storage functionality to an engine, such as writing JSON files, make sure to
   test it against S3, Azure, and GCS.
 - Consider read paths: loading a snapshot from scratch at latest version, at a specific

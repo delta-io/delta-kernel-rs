@@ -16,7 +16,7 @@ use super::events::{
     ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
     TransactionCommitSuccess, storage_metric_from_attrs,
 };
-use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
+use super::{DeclarativeCheckpointWriteReport, LogCompactionWriteReport, ScanPlanReport};
 
 // ====================================================================
 // MetricsReporter trait + LoggingMetricsReporter
@@ -122,6 +122,9 @@ where
             return;
         };
         let event = match metadata.name() {
+            LogCompactionWriteReport::SPAN_NAME => Some(MetricEvent::LogCompactionWriteCompleted(
+                LogCompactionWriteReport::from_attrs(attrs),
+            )),
             DeclarativeCheckpointWriteReport::SPAN_NAME => {
                 Some(MetricEvent::DeclarativeCheckpointWriteCompleted(
                     DeclarativeCheckpointWriteReport::from_attrs(attrs),
@@ -373,10 +376,11 @@ mod tests {
         CheckpointWriteMetrics, CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats,
         CrcReadFailureReason, DeclarativeCheckpointHintWriteOutcome,
         DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport,
-        LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext, MetricEvent, MetricId,
-        PublishOutcome, PublishPhaseOutcome, ReplayBase, ScanPlanOutcome, ScanPlanReport,
+        LastCheckpointReadOutcome, LogCompactionWriteOutcome, LogCompactionWriteReport,
+        MetadataPlanningReport, MetricContext, MetricEvent, MetricId, PublishOutcome,
+        PublishPhaseOutcome, ReplayBase, ScanPlanOutcome, ScanPlanReport,
         WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
-        emit_scan_plan_completed,
+        emit_log_compaction_write_completed, emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -662,6 +666,69 @@ mod tests {
         let mut event = events[0].clone().into_failure();
         event.set_duration_if_applicable(Duration::from_secs(5));
         assert_eq!(format!("{event:?}"), format!("{:?}", events[0]));
+        assert_eq!(
+            format!("{:?}", event.clone().into_failure()),
+            format!("{event:?}")
+        );
+    }
+
+    #[test]
+    fn log_compaction_file_already_exists_has_stable_label() {
+        assert_eq!(
+            LogCompactionWriteOutcome::FileAlreadyExists.as_ref(),
+            "file_already_exists"
+        );
+    }
+
+    #[rstest::rstest]
+    fn log_compaction_write_round_trip_preserves_fields_and_event_kind(
+        #[values(
+            LogCompactionWriteOutcome::Success,
+            LogCompactionWriteOutcome::PlanningError,
+            LogCompactionWriteOutcome::ExecutionError,
+            LogCompactionWriteOutcome::FileAlreadyExists
+        )]
+        outcome: LogCompactionWriteOutcome,
+        #[values(false, true)] selected: bool,
+    ) {
+        // GIVEN: a report with context, timings, output, and optionally selected inputs.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let ctx = MetricContext {
+            table_id: Some("table-id".into()),
+            table_path: Some("memory:///table/".into()),
+            correlation_id: Some("request".into()),
+            ..MetricContext::new(MetricId::new())
+        };
+        let report = LogCompactionWriteReport {
+            outcome,
+            duration_ns: 79,
+            planning_duration_ns: 3,
+            execution_duration_ns: 5,
+            num_plan_nodes: if selected { 13 } else { 0 },
+            commit_total_size_bytes: if selected { 19 } else { 0 },
+            compaction_file_count: u64::from(selected),
+            size_in_bytes: 17,
+            ..LogCompactionWriteReport::new(ctx.clone(), 0, 2)
+        };
+
+        // WHEN: the emit span is decoded and reported.
+        emit_log_compaction_write_completed(&report);
+
+        // THEN: the event kind and all fields survive, including the displayed context and range.
+        let events = reporter.events();
+        let [MetricEvent::LogCompactionWriteCompleted(actual)] = events.as_slice() else {
+            panic!("expected one compaction report: {events:?}");
+        };
+        assert_eq!(actual, &report);
+        let event = &events[0];
+        let display = event.to_string();
+        assert!(display.contains(&ctx.operation_id.to_string()));
+        assert!(display.contains("correlation_id=Some(\"request\")"));
+        assert!(display.contains("table_id=Some(\"table-id\")"));
+        assert!(display.contains("table_path=Some(\"memory:///table/\")"));
+        assert!(display.contains("start_version=0"));
+        assert!(display.contains("end_version=2"));
         assert_eq!(
             format!("{:?}", event.clone().into_failure()),
             format!("{event:?}")
