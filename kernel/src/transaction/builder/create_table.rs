@@ -1166,6 +1166,16 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         #[cfg(feature = "geo-type-in-dev")]
         maybe_enable_geospatial(&effective_schema, &mut validated);
         maybe_enable_invariants(&effective_schema, &mut validated);
+        // TODO(#3586): enable `concurrentIdentityColumns` instead once kernel can create CIC
+        // tables.
+        #[cfg(feature = "concurrent-identity-columns-in-dev")]
+        crate::utils::require!(
+            crate::schema::find_concurrent_sequence_id(&effective_schema).is_none(),
+            KernelError::unsupported(
+                "Creating a table with Concurrent Identity Columns is not yet supported"
+            )
+            .into()
+        );
 
         // Property-driven auto-enablement: check enablement properties
         maybe_auto_enable_property_driven_features(&mut validated);
