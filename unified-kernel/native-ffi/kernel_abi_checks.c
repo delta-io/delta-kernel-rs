@@ -76,6 +76,13 @@ ASSERT_ENUM_VALUE(LastCheckpointReadOutcomeUnknown, 4);
 /* Metric IDs are UUID bytes, independent of native integer byte order. */
 ASSERT_LAYOUT(MetricId, 16, 1);
 ASSERT_OFFSET(MetricId, bytes, 0);
+_Static_assert(_Generic((ScanMetadataCompletedFn)0,
+                       void (*)(int32_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                uint64_t, uint64_t, uint64_t, const MetricId*, const char*,
+                                uintptr_t): 1,
+                       default: 0),
+               "ScanMetadataCompletedFn signature changed");
 
 ASSERT_LAYOUT(FfiLogSegment, 120, 8);
 ASSERT_OFFSET(FfiLogSegment, log_root, 0);

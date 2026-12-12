@@ -49,7 +49,7 @@ use self::log_replay::{get_scan_metadata_transform_expr, scan_action_iter};
 use crate::actions::deletion_vector::{
     DeletionVectorDescriptor, deletion_treemap_to_bools, split_vector,
 };
-use crate::actions::{ADD_FIELD, ADD_NAME, Add, REMOVE_FIELD, SIDECAR_FIELD};
+use crate::actions::{ADD_FIELD, ADD_NAME, Add, REMOVE_FIELD};
 use crate::cancellation::{CancellableIterator, CancellationTokenRef};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::content_tree::AmtStatsRequest;
@@ -66,18 +66,16 @@ use crate::log_segment::{
     ActionsWithCheckpointInfo, CheckpointReadInfo, CheckpointReadOptions, LogSegment,
 };
 use crate::log_segment_files::LogSegmentFiles;
+use crate::metrics::MetricId;
 use crate::metrics::events::emit_scan_metadata_completed;
 #[cfg(feature = "declarative-plans")]
 use crate::metrics::{
     MetadataPlanningReport, ScanPlanOutcome, ScanPlanReport, emit_scan_plan_completed,
 };
-use crate::metrics::{MetricId, ScanType};
-use crate::parallel::sequential_phase::SequentialPhase;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::plan::Plan;
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, CLUSTERING_PROVIDER_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME,
-    ScanLogReplayProcessor,
 };
 use crate::scan::metrics::ScanMetrics;
 use crate::scan::state_info::StateInfo;
@@ -130,26 +128,6 @@ pub(crate) static CHECKPOINT_READ_SCHEMA_NO_JSON_STATS: LazyLock<SchemaRef> = La
         },
     }
 });
-static PARALLEL_CHECKPOINT_READ_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    (&ADD_FIELD),
-    (&REMOVE_FIELD),
-    (&SIDECAR_FIELD),
-};
-static PARALLEL_CHECKPOINT_READ_SCHEMA_NO_JSON_STATS: LazyLock<SchemaRef> = LazyLock::new(|| {
-    let add_schema = Add::to_schema();
-    schema_ref! {
-        nullable ADD_NAME: {
-            ..(add_schema.fields().filter(|f| f.name() != "stats")),
-        },
-        (&REMOVE_FIELD),
-        (&SIDECAR_FIELD),
-    }
-});
-#[allow(unused)]
-pub use crate::parallel::parallel_scan_metadata::{
-    AfterSequentialScanMetadata, ParallelScanMetadata, ParallelState, SequentialScanMetadata,
-};
-
 /// Configures structured-stats output and JSON synthesis in scan metadata.
 /// Imperative scans pass existing JSON through for commits and checkpoints without compatible
 /// structured stats unless stats are disabled.
@@ -680,12 +658,6 @@ impl ScanBuilder {
     /// Attach an opaque, caller-supplied correlation id for joining this scan's metric events to
     /// the caller's own request or operation id. An empty id is treated as unset. When unset,
     /// behavior is unchanged.
-    ///
-    /// Note: like `operation_id`, the correlation id does not currently survive the
-    /// [`Scan::parallel_scan_metadata`] serialization boundary. A [`ParallelState`] reconstructed
-    /// from serialized bytes on a remote worker carries no correlation id (tracked in #2736).
-    ///
-    /// [`ParallelState`]: crate::scan::ParallelState
     pub fn with_correlation_id(mut self, correlation_id: impl Into<Arc<str>>) -> Self {
         self.correlation_id = Some(correlation_id.into()).filter(|id| !id.is_empty());
         self
@@ -1059,7 +1031,7 @@ impl ScanMetadata {
     /// is set, or when the scan predicate references a partition column and stats are not skipped.
     /// A batch never mixes sources: checkpoint batches report `Checkpoint` when the checkpoint has
     /// a compatible native `partitionValues_parsed` column, and `Derived` otherwise; commit
-    /// batches always report `Derived`. `parallel_scan_metadata` always reports `Derived`.
+    /// batches always report `Derived`.
     /// `Scan::scan_metadata_from` reports `Derived` for the cached rows and later commits; when the
     /// checkpoint is newer than `existing_version`, it falls back to a full scan that follows the
     /// rules above.
@@ -1188,7 +1160,7 @@ impl Scan {
         (checkpoint_schema, options)
     }
 
-    /// Build the read-options bundle passed to [`ScanLogReplayProcessor`].
+    /// Build the read-options bundle passed to [`log_replay::ScanLogReplayProcessor`].
     fn stats_options(&self) -> log_replay::ScanStatsOptions {
         log_replay::ScanStatsOptions {
             skip_stats: self.skip_stats(),
@@ -1196,7 +1168,7 @@ impl Scan {
         }
     }
 
-    /// Build the partition-value read options passed to [`ScanLogReplayProcessor`].
+    /// Build the partition-value read options passed to [`log_replay::ScanLogReplayProcessor`].
     fn partition_values_options(&self) -> log_replay::ScanPartitionValuesOptions {
         log_replay::ScanPartitionValuesOptions {
             parsed_struct: self.partition_values_options.parsed_struct,
@@ -1542,7 +1514,6 @@ impl Scan {
                 operation_id,
                 is_catalog_managed,
                 correlation_id,
-                ScanType::Full,
                 start.elapsed(),
             );
             info!(%event);
@@ -1630,7 +1601,13 @@ impl Scan {
             )
         );
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        self.require_no_checkpoint_action(engine, "declarative_metadata_scan_plan")?;
+        if let Some(checkpoint) = self.snapshot.latest_checkpoint_action(engine)? {
+            return Err(KernelError::unsupported(format!(
+                "declarative_metadata_scan_plan does not yet read the adaptiveMetadata \
+                 checkpoint action at version {}",
+                checkpoint.version()
+            )));
+        }
 
         // A statically-unsatisfiable predicate (e.g. `x > 10 AND FALSE`) skips the whole table.
         if self.state_info.physical_predicate == PhysicalPredicate::StaticSkipAll {
@@ -1702,24 +1679,6 @@ impl Scan {
             )
     }
 
-    /// Errors when the snapshot has an AMT `checkpoint` action, which `entry_point` does not yet
-    /// read.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn require_no_checkpoint_action(
-        &self,
-        engine: &dyn Engine,
-        entry_point: &str,
-    ) -> KernelResult<()> {
-        match self.snapshot.latest_checkpoint_action(engine)? {
-            Some(checkpoint) => Err(KernelError::unsupported(format!(
-                "{entry_point} does not yet read the adaptiveMetadata checkpoint action at version \
-                 {}",
-                checkpoint.version()
-            ))),
-            None => Ok(()),
-        }
-    }
-
     /// Builds a predicate for row group skipping in checkpoint and sidecar parquet files.
     ///
     /// The scan predicate is rewritten into a data-skipping form scoped under the `add` action:
@@ -1774,130 +1733,6 @@ impl Scan {
         };
         let prefixed = prefixer.transform_pred(&skipping_pred);
         Some(Arc::new(prefixed.into_owned()))
-    }
-
-    /// Start a parallel scan metadata processing for the table.
-    ///
-    /// This method returns a [`SequentialScanMetadata`] iterator that processes commits and
-    /// checkpoint manifests sequentially. After exhausting this iterator, call `finish()`
-    /// to determine if a distributed phase is needed.
-    ///
-    /// Scan-local cancellation is not supported: a token supplied on the scan builder is rejected.
-    /// I/O can inherit a handler-bound token, but cancellation is not coordinated across
-    /// distributed phases. Use [`scan_metadata`](Self::scan_metadata) for scan-local
-    /// cancellation.
-    ///
-    /// Returns an error if [`PartitionValuesOptions::with_timestamp_timezone`] was set on a table
-    /// with `TIMESTAMP` partition columns, since parallel scan metadata does not yet support
-    /// timestamp timezone.
-    /// Use [`scan_metadata`](Self::scan_metadata) for scans with a timestamp timezone.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # use std::sync::Arc;
-    /// # use delta_kernel::Engine;
-    /// # use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata};
-    /// # use delta_kernel::Snapshot;
-    /// # use url::Url;
-    /// # use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
-    /// # use delta_kernel::object_store::local::LocalFileSystem;
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
-    /// let table_root = Url::parse("file:///path/to/table")?;
-    ///
-    /// // Build a snapshot
-    /// let snapshot = Snapshot::builder_for(table_root.clone())
-    ///     .at_version(5) // Optional: specify a time-travel version (default is latest version)
-    ///     .build(engine.as_ref())?;
-    /// let scan = snapshot.scan_builder().build()?;
-    /// let mut sequential = scan.parallel_scan_metadata(engine.clone())?;
-    ///
-    /// // Process sequential phase
-    /// for result in sequential.by_ref() {
-    ///     let scan_metadata = result?;
-    ///     // Process scan metadata...
-    /// }
-    ///
-    /// // Check if distributed phase is needed
-    /// match sequential.finish()? {
-    ///     AfterSequentialScanMetadata::Done => {
-    ///         // All processing complete
-    ///     }
-    ///     AfterSequentialScanMetadata::Parallel { state, files } => {
-    ///         // Distribute files for parallel processing (e.g., one file per worker)
-    ///         let state = Arc::new(*state);
-    ///         for file in files {
-    ///             let parallel = ParallelScanMetadata::try_new(
-    ///                 engine.clone(),
-    ///                 state.clone(),
-    ///                 vec![file],
-    ///             )?;
-    ///             for result in parallel {
-    ///                 let scan_metadata = result?;
-    ///                 // Process scan metadata...
-    ///             }
-    ///         }
-    ///     }
-    /// }
-    /// # Ok(())
-    /// # }
-    pub fn parallel_scan_metadata(
-        &self,
-        engine: Arc<dyn Engine>,
-    ) -> KernelResult<SequentialScanMetadata> {
-        // The scan token is not carried across distributed phases.
-        if self.cancellation_token.is_some() {
-            return Err(KernelError::unsupported(
-                "cancellation is not supported by parallel_scan_metadata; \
-                 use scan_metadata for a cancellable scan",
-            ));
-        }
-        // TODO(#3609): Support connector-supplied timezone in parallel metadata scans.
-        require!(
-            !table_requires_timestamp_timezone_support(
-                self.snapshot.table_configuration(),
-                &self.partition_values_options,
-            ),
-            KernelError::unsupported(
-                "Kernel does not yet support with_timestamp_timezone in parallel_scan_metadata on \
-                 tables with TIMESTAMP partition columns; use scan_metadata"
-            )
-        );
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        self.require_no_checkpoint_action(engine.as_ref(), "parallel_scan_metadata")?;
-        // For the sequential/parallel phase approach, we use a conservative checkpoint_info
-        // since SequentialPhase reads checkpoints via CheckpointManifestReader which doesn't
-        // currently support stats_parsed optimization.
-        let checkpoint_read_schema = if self.skip_stats() {
-            PARALLEL_CHECKPOINT_READ_SCHEMA_NO_JSON_STATS.clone()
-        } else {
-            PARALLEL_CHECKPOINT_READ_SCHEMA.clone()
-        };
-        let checkpoint_info = CheckpointReadInfo {
-            has_stats_parsed: false,
-            has_partition_values_parsed: false,
-            checkpoint_read_schema: checkpoint_read_schema.clone(),
-        };
-        let processor = ScanLogReplayProcessor::new(
-            engine.as_ref(),
-            self.state_info.clone(),
-            checkpoint_info,
-            self.stats_options(),
-            self.partition_values_options(),
-        )?;
-        let sequential = SequentialPhase::try_new(
-            processor,
-            self.snapshot.log_segment(),
-            engine.clone(),
-            checkpoint_read_schema,
-            !self.snapshot.has_adaptive_metadata(),
-        )?;
-
-        Ok(SequentialScanMetadata::new(
-            sequential,
-            self.correlation_id.clone(),
-        ))
     }
 
     /// Perform an "all in one" scan. This will use the provided `engine` to read and process all
@@ -2127,8 +1962,7 @@ pub(crate) fn map_to_struct_options(timestamp_timezone: Option<&str>) -> MapToSt
 }
 
 /// If a table has `TIMESTAMP` partition columns and the connector supplies a timezone, the read
-/// path must support applying it to offset-less timestamp partition values. Unsupported paths,
-/// such as parallel scans, use this check to return an error.
+/// path must support applying it to offset-less timestamp partition values.
 ///
 /// NOTE: This is a conservative choice. The read paths may not actually use the `TIMESTAMP`
 /// partition columns, for example when they are projected out.

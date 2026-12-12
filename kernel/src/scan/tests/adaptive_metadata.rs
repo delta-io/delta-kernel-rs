@@ -20,7 +20,7 @@ use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Predicate as Pred, Scalar, col, column_name, lit};
-use crate::scan::{Scan, ScanMetadata, StatsOptions};
+use crate::scan::{ScanMetadata, StatsOptions};
 use crate::schema::{SchemaRef, StructType, schema_ref};
 use crate::table_features::ColumnMappingMode;
 use crate::transaction::BASE_ADD_FILES_SCHEMA;
@@ -34,7 +34,7 @@ use crate::unit_test_utils::{
     assert_result_error_with_message, parse_json_batch, string_array_to_engine_data,
     test_schema_flat_with_column_mapping,
 };
-use crate::{Engine, EngineData, FileMeta, KernelResult, Result, Snapshot, Version};
+use crate::{Engine, EngineData, FileMeta, Result, Snapshot, Version};
 
 const TABLE_ROOT: &str = "memory:///";
 
@@ -159,25 +159,9 @@ fn scan_of_partitioned_table_with_checkpoint_action_is_unsupported() {
     );
 }
 
-/// A scan entry point that does not yet read the checkpoint action.
-type EntryPoint = fn(&Scan, Arc<dyn Engine>) -> KernelResult<()>;
-
-#[rstest]
-#[case::parallel(
-    "parallel_scan_metadata",
-    (|scan, engine| scan.parallel_scan_metadata(engine).map(|_| ())) as EntryPoint
-)]
-#[cfg_attr(
-    feature = "declarative-plans",
-    case::declarative(
-        "declarative_metadata_scan_plan",
-        (|scan, engine| scan.declarative_metadata_scan_plan(engine.as_ref()).map(|_| ())) as EntryPoint
-    )
-)]
-fn scan_entry_point_without_checkpoint_action_support_is_unsupported(
-    #[case] name: &str,
-    #[case] entry_point: EntryPoint,
-) {
+#[cfg(feature = "declarative-plans")]
+#[test]
+fn declarative_scan_rejects_checkpoint_action() {
     let (engine, table_root) = setup_adaptive_metadata_table();
     let version = commit_root_manifest(
         &engine,
@@ -190,9 +174,9 @@ fn scan_entry_point_without_checkpoint_action_support_is_unsupported(
         .build()
         .unwrap();
     assert_result_error_with_message(
-        entry_point(&scan, Arc::new(engine)),
+        scan.declarative_metadata_scan_plan(&engine),
         &format!(
-            "{name} does not yet read the adaptiveMetadata checkpoint action at version {version}"
+            "declarative_metadata_scan_plan does not yet read the adaptiveMetadata checkpoint action at version {version}"
         ),
     );
 }

@@ -8,7 +8,6 @@ use bytes::Bytes;
 use delta_kernel_derive::internal_api;
 use derive_more::From;
 use itertools::Itertools;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 #[doc(hidden)]
 pub use self::column_names::{__require_valid_simple_column_segment, column_expr};
@@ -87,7 +86,7 @@ pub type ExpressionStructPatchBuilder = crate::struct_patch::StructPatchBuilder<
 ////////////////////////////////////////////////////////////////////////
 
 /// A unary predicate operator.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UnaryPredicateOp {
     /// SQL `expr IS NULL`: `true` when the input is null and `false` otherwise, never null itself.
     /// A wrapping `NOT` inverts it to `IS NOT NULL`.
@@ -114,7 +113,7 @@ pub enum UnaryPredicateOp {
 /// NULL rather than `false`. [`MapHasKey`](Self::MapHasKey) also yields NULL for a NULL operand.
 /// [`Distinct`](Self::Distinct) and [`In`](Self::In) instead tolerate NULL and always answer
 /// `true` or `false`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryPredicateOp {
     /// `left < right`.
     LessThan,
@@ -152,7 +151,7 @@ pub enum BinaryPredicateOp {
 }
 
 /// A unary expression operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnaryExpressionOp {
     /// SQL `to_json(expr)`: encode a struct as a JSON object string, one string per row. The input
     /// must be a struct and the output is STRING. A NULL input row produces a NULL string rather
@@ -224,7 +223,7 @@ impl UnaryExpressionOp {
 /// Both operands share a numeric type and the result takes that type. Kernel inserts no implicit
 /// casts, so widening a result (decimal precision or scale, for instance) needs an explicit
 /// [`Expression::cast`] to match a declared output type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryExpressionOp {
     /// `left + right`.
     Plus,
@@ -246,7 +245,7 @@ pub enum BinaryExpressionOp {
 }
 
 /// A variadic expression operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VariadicExpressionOp {
     /// SQL `COALESCE(exprs...)`: the first non-null argument value per row, or NULL when every
     /// argument is NULL. Requires at least one argument.
@@ -282,7 +281,7 @@ pub enum VariadicExpressionOp {
 /// decisive child wins over a NULL sibling, so `AND` is `false` and `OR` is `true` despite the
 /// NULL, and only an undecided junction yields NULL. [`Predicate::junction`] folds an empty
 /// junction to its operator's identity, `true` for `AND` and `false` for `OR`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum JunctionPredicateOp {
     /// SQL `a AND b AND ...`: true when every child is true.
     And,
@@ -392,7 +391,7 @@ pub type OpaquePredicateOpRef = Arc<dyn OpaquePredicateOp>;
 // Expressions and predicates
 ////////////////////////////////////////////////////////////////////////
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UnaryPredicate {
     /// The operator.
     pub op: UnaryPredicateOp,
@@ -400,7 +399,7 @@ pub struct UnaryPredicate {
     pub expr: Box<Expression>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinaryPredicate {
     /// The operator.
     pub op: BinaryPredicateOp,
@@ -410,7 +409,7 @@ pub struct BinaryPredicate {
     pub right: Box<Expression>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UnaryExpression {
     /// The operator.
     pub op: UnaryExpressionOp,
@@ -418,7 +417,7 @@ pub struct UnaryExpression {
     pub expr: Box<Expression>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BinaryExpression {
     /// The operator.
     pub op: BinaryExpressionOp,
@@ -428,7 +427,7 @@ pub struct BinaryExpression {
     pub right: Box<Expression>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VariadicExpression {
     /// The operator.
     pub op: VariadicExpressionOp,
@@ -444,7 +443,7 @@ pub struct VariadicExpression {
 /// fails on violations. The Arrow evaluator, also used by sync, supports only
 /// [`DataType::STRING`] keys and values, including for empty maps. Entry order is not meaningful.
 /// Empty entries produce a present empty map.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MapExpression {
     /// The declared key/value types and value nullability, including for empty maps.
     pub map_type: MapType,
@@ -464,7 +463,7 @@ pub struct MapExpression {
 /// results to have identical Arrow types, including string representations and nested fields.
 /// Runtime type validation checks evaluated results; unused branches are not evaluated to check
 /// their types.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CaseWhenExpression {
     /// Ordered condition/result pairs.
     pub branches: Vec<(Predicate, Expression)>,
@@ -505,7 +504,7 @@ pub struct CaseWhenExpression {
 /// NULL for that field alone. Anything the workaround does not cover, namely structurally invalid
 /// JSON and a type mismatch on any other leaf, falls back to nulling the entire batch rather than
 /// the offending row.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParseJsonExpression {
     /// The expression that evaluates to a STRING column containing JSON objects.
     pub json_expr: Box<Expression>,
@@ -514,28 +513,25 @@ pub struct ParseJsonExpression {
 }
 
 /// An expression that casts a child expression to a target type.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CastExpression {
     /// The expression whose value is cast.
     pub expr: Box<Expression>,
     /// The type the value is cast to.
     pub target: DataType,
     /// How the cast behaves; see [`CastOptions`].
-    // Omitted when default so readers without `options` still accept safe casts.
-    #[serde(default, skip_serializing_if = "CastOptions::is_default")]
     pub options: CastOptions,
 }
 
 /// Options that control how a [`CastExpression`] casts its input.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CastOptions {
-    #[serde(default, skip_serializing_if = "CastMode::is_safe")]
     mode: CastMode,
 }
 
 /// How a [`CastExpression`] handles a value that cannot be represented in the target type, such as
 /// an integer that overflows or a string that does not parse.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CastMode {
     /// The value becomes NULL, like SQL `TRY_CAST`.
     #[default]
@@ -552,23 +548,21 @@ pub enum CastMode {
 /// The bitmap (for example an adaptiveMetadata manifest deletion vector) is parsed when the
 /// predicate is built. The predicate is NULL when `value` is NULL, and FALSE for a `value` outside
 /// 0 to 2,097,151, the values a Mumbling bitmap can hold.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MumblingBitmapContainsPredicate {
     bitmap: ParsedMumblingBitmap,
     value: Box<Expression>,
 }
 
-/// A serialized Mumbling bitmap and its parse. Serializes as its bytes and parses them again on
-/// deserialization.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+/// A serialized Mumbling bitmap and its parse.
+#[derive(Clone)]
 struct ParsedMumblingBitmap {
     bytes: Bytes,
     #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
     parsed: Arc<MumblingBitmap>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JunctionPredicate {
     /// The operator.
     pub op: JunctionPredicateOp,
@@ -579,31 +573,10 @@ pub struct JunctionPredicate {
 // NOTE: We have to use `Arc<dyn OpaquePredicateOp>` instead of `Box<dyn OpaquePredicateOp>` because
 // we cannot require `OpaquePredicateOp: Clone` (not a dyn-compatible trait). Instead, we must rely
 // on cheap `Arc` clone, which does not duplicate the inner object.
-//
-// TODO(#1564): OpaquePredicate currently does not support serialization or deserialization. In the
-// future, the [`OpaquePredicateOp`] trait can be extended to support ser/de.
 #[derive(Clone, Debug)]
 pub struct OpaquePredicate {
     pub op: OpaquePredicateOpRef,
     pub exprs: Vec<Expression>,
-}
-fn fail_serialize_opaque_predicate<S>(
-    _value: &OpaquePredicate,
-    _serializer: S,
-) -> KernelResult<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    Err(ser::Error::custom("Cannot serialize an Opaque Predicate"))
-}
-
-fn fail_deserialize_opaque_predicate<'de, D>(
-    _deserializer: D,
-) -> KernelResult<OpaquePredicate, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Err(de::Error::custom("Cannot deserialize an Opaque Predicate"))
 }
 
 impl OpaquePredicate {
@@ -619,9 +592,6 @@ impl OpaquePredicate {
 // NOTE: We have to use `Arc<dyn OpaqueExpressionOp>` instead of `Box<dyn OpaqueExpressionOp>`
 // because we cannot require `OpaqueExpressionOp: Clone` (not a dyn-compatible trait). Instead, we
 // must rely on cheap `Arc` clone, which does not duplicate the inner object.
-//
-// TODO(#1564): OpaqueExpression currently does not support serialization or deserialization. In the
-// future, the [`OpaqueExpressionOp`] trait can be extended to support ser/de.
 #[derive(Clone, Debug)]
 pub struct OpaqueExpression {
     pub op: OpaqueExpressionOpRef,
@@ -638,31 +608,12 @@ impl OpaqueExpression {
     }
 }
 
-fn fail_serialize_opaque_expression<S>(
-    _value: &OpaqueExpression,
-    _serializer: S,
-) -> KernelResult<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    Err(ser::Error::custom("Cannot serialize an Opaque Expression"))
-}
-
-fn fail_deserialize_opaque_expression<'de, D>(
-    _deserializer: D,
-) -> KernelResult<OpaqueExpression, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Err(de::Error::custom("Cannot deserialize an Opaque Expression"))
-}
-
 /// A SQL expression.
 ///
 /// Expression construction does not validate argument types or infer result types. The
 /// expression evaluator validates the expression against a schema and the expected result type,
 /// and applies supported implicit conversions. Conversion support depends on the engine.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, From)]
+#[derive(Debug, Clone, PartialEq, From)]
 pub enum Expression {
     /// A literal value.
     #[from]
@@ -693,7 +644,6 @@ pub enum Expression {
     Struct(Vec<ExpressionRef>, Option<ExpressionRef>),
     /// A sparse patch of a struct. More efficient than `Struct` for wide schemas
     /// where only a few fields change, achieving O(changes) instead of O(schema_width) complexity.
-    #[serde(alias = "Transform")]
     StructPatch(ExpressionStructPatch),
     /// An expression that takes one expression as input.
     Unary(UnaryExpression),
@@ -707,8 +657,6 @@ pub enum Expression {
     CaseWhen(CaseWhenExpression),
     /// An expression that the engine defines and implements. Kernel interacts with the expression
     /// only through methods provided by the [`OpaqueExpressionOp`] trait.
-    #[serde(serialize_with = "fail_serialize_opaque_expression")]
-    #[serde(deserialize_with = "fail_deserialize_opaque_expression")]
     Opaque(OpaqueExpression),
     /// An unknown expression (i.e. one that neither kernel nor engine attempts to evaluate). For
     /// data skipping purposes, kernel treats unknown expressions as if they were literal NULL
@@ -737,7 +685,7 @@ pub enum Expression {
 /// These predicates do not track or validate data types, other than the type
 /// of literals. It is up to the predicate evaluator to validate the
 /// predicate against a schema and add appropriate casts as required.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Predicate {
     /// A boolean-valued expression, useful for e.g. `AND(<boolean_col1>, <boolean_col2>)`.
     BooleanExpression(Expression),
@@ -759,8 +707,6 @@ pub enum Predicate {
     MumblingBitmapContains(MumblingBitmapContainsPredicate),
     /// A predicate that the engine defines and implements. Kernel interacts with the predicate
     /// only through methods provided by the [`OpaquePredicateOp`] trait.
-    #[serde(serialize_with = "fail_serialize_opaque_predicate")]
-    #[serde(deserialize_with = "fail_deserialize_opaque_predicate")]
     Opaque(OpaquePredicate),
     /// An unknown predicate (i.e. one that neither kernel nor engine attempts to evaluate). For
     /// data skipping purposes, kernel treats unknown predicates as if they were literal NULL
@@ -872,9 +818,8 @@ impl ParseJsonExpression {
 /// Kernel does not infer these settings from the host environment or table metadata.
 /// Expression producers must use the same `timestamp_timezone` for all partition-value expressions
 /// in a scan so materialization and pruning cannot interpret the same value differently.
-#[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct MapToStructOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     timestamp_timezone: Option<String>,
 }
 
@@ -975,12 +920,11 @@ impl MapToStructOptions {
 /// [protocol]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization
 /// [`PrimitiveType::parse_scalar`]: crate::schema::PrimitiveType::parse_scalar
 /// [`StructType`]: crate::schema::StructType
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MapToStructExpression {
     /// The expression that evaluates to a `Map<String, String>` column.
     pub map_expr: Box<Expression>,
     /// Options controlling value parsing.
-    #[serde(default, skip_serializing_if = "MapToStructOptions::is_default")]
     pub options: MapToStructOptions,
 }
 
@@ -1026,17 +970,6 @@ impl CastOptions {
     pub fn mode(&self) -> CastMode {
         self.mode
     }
-
-    /// Returns whether no cast options are configured.
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
-impl CastMode {
-    fn is_safe(&self) -> bool {
-        *self == CastMode::Safe
-    }
 }
 
 impl MumblingBitmapContainsPredicate {
@@ -1081,20 +1014,6 @@ impl ParsedMumblingBitmap {
             bytes,
             parsed: Arc::new(parsed),
         })
-    }
-}
-
-impl TryFrom<Vec<u8>> for ParsedMumblingBitmap {
-    type Error = KernelError;
-
-    fn try_from(bytes: Vec<u8>) -> KernelResult<Self> {
-        Self::try_new(bytes.into())
-    }
-}
-
-impl From<ParsedMumblingBitmap> for Vec<u8> {
-    fn from(bitmap: ParsedMumblingBitmap) -> Self {
-        bitmap.bytes.to_vec()
     }
 }
 
@@ -1795,23 +1714,13 @@ impl<'a> ExpressionTransform<'a> for GetColumnReferences<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Debug;
-
-    use serde::Serialize;
-    use serde::de::DeserializeOwned;
-
     use super::{
         DataType, Expression as Expr, MapToStructOptions, Predicate as Pred, UnaryExpressionOp,
         col, column_name, column_pred, expr, lit,
     };
+    use crate::mumbling::tests::encode_positions;
     use crate::schema::MapType;
-
-    /// Helper function to verify roundtrip serialization/deserialization
-    fn assert_roundtrip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
-        let json = serde_json::to_string(value).expect("serialization should succeed");
-        let deserialized: T = serde_json::from_str(&json).expect("deserialization should succeed");
-        assert_eq!(value, &deserialized, "roundtrip should preserve value");
-    }
+    use crate::unit_test_utils::assert_result_error_with_message;
 
     #[test]
     fn typed_map_references_include_both_sides_of_every_entry() {
@@ -1983,544 +1892,25 @@ mod tests {
         }
     }
 
-    // ==================== Serde Roundtrip Tests ====================
-
-    mod serde_tests {
-        use std::sync::Arc;
-
-        use super::assert_roundtrip;
-        use crate::expressions::scalars::{ArrayData, DecimalData, MapData, StructData};
-        use crate::expressions::{
-            BinaryExpressionOp, BinaryPredicateOp, ColumnName, Expression,
-            ExpressionStructPatchBuilder, MapToStructOptions, Predicate, Scalar, UnaryExpressionOp,
-            col, column_name, expr, lit, null_lit,
-        };
-        use crate::mumbling::tests::encode_positions;
-        use crate::schema::{ArrayType, DataType, DecimalType, MapType, schema_ref};
-        use crate::unit_test_utils::assert_result_error_with_message;
-
-        // ==================== Expression::Literal Tests ====================
-
-        #[test]
-        fn test_literal_scalars_roundtrip() {
-            // Test all primitive scalar types that have proper PartialEq
-            let cases: Vec<Expression> = vec![
-                // Numeric types
-                lit(42i32),         // Integer
-                lit(9999999999i64), // Long
-                lit(123i16),        // Short
-                lit(42i8),          // Byte
-                lit(1.12345677_32), // Float
-                lit(1.12345667_64), // Double
-                // String and Boolean
-                lit("hello world"),
-                lit(true),
-                lit(false),
-                // Temporal types
-                Expression::Literal(Scalar::Timestamp(1234567890000000)),
-                Expression::Literal(Scalar::TimestampNtz(1234567890000000)),
-                Expression::Literal(Scalar::Date(19000)),
-                // Binary
-                lit(vec![1u8, 2, 3, 4, 5]),
-                // Decimal
-                Expression::Literal(Scalar::Decimal(
-                    DecimalData::try_new(12345i128, DecimalType::try_new(10, 2).unwrap()).unwrap(),
-                )),
-            ];
-
-            for expr in &cases {
-                assert_roundtrip(expr);
-            }
-        }
-
-        #[test]
-        fn test_literal_complex_scalars_roundtrip() {
-            // Test complex scalar types that need JSON comparison (partial_cmp returns None)
-            let cases: Vec<Expression> = vec![
-                // Null with different types
-                null_lit(DataType::INTEGER),
-                null_lit(DataType::STRING),
-                null_lit(DataType::BOOLEAN),
-                // Array
-                Expression::Literal(Scalar::Array(
-                    ArrayData::try_new(
-                        ArrayType::new(DataType::INTEGER, false),
-                        vec![Scalar::Integer(1), Scalar::Integer(2), Scalar::Integer(3)],
-                    )
-                    .unwrap(),
-                )),
-                // Map
-                Expression::Literal(Scalar::Map(
-                    MapData::try_new(
-                        MapType::new(DataType::STRING, DataType::INTEGER, false),
-                        vec![
-                            (Scalar::String("a".to_string()), Scalar::Integer(1)),
-                            (Scalar::String("b".to_string()), Scalar::Integer(2)),
-                        ],
-                    )
-                    .unwrap(),
-                )),
-                // Struct
-                Expression::Literal(Scalar::Struct(
-                    StructData::try_new(
-                        schema_ref! { nullable "x": INTEGER, nullable "y": STRING },
-                        vec![Scalar::Integer(42), Scalar::String("hello".to_string())],
-                    )
-                    .unwrap(),
-                )),
-            ];
-
-            for expr in &cases {
-                assert_roundtrip(expr);
-            }
-        }
-
-        // ==================== Expression::Column Tests ====================
-
-        #[test]
-        fn test_column_expressions_roundtrip() {
-            let cases: Vec<Expression> =
-                vec![col!("my_column"), col!("parent.child"), col!("a.b.c.d")];
-
-            for expr in &cases {
-                assert_roundtrip(expr);
-            }
-        }
-
-        #[test]
-        fn test_column_names_roundtrip() {
-            let cases: Vec<ColumnName> = vec![
-                column_name!("simple"),
-                column_name!("a.b.c"),
-                ColumnName::default(),
-            ];
-
-            for col in &cases {
-                assert_roundtrip(col);
-            }
-        }
-
-        // ==================== Expression Operations Tests ====================
-
-        #[rstest::rstest]
-        fn test_unary_expression_roundtrip(
-            #[values(
-                UnaryExpressionOp::TO_JSON,
-                UnaryExpressionOp::ToJson { full_precision_timestamps: true },
-                UnaryExpressionOp::UriEncodeFileLocation
-            )]
-            op: UnaryExpressionOp,
-        ) {
-            assert_roundtrip(&Expression::unary(op, col!("data")));
-        }
-
-        #[test]
-        fn test_binary_expressions_roundtrip() {
-            let ops = [
-                BinaryExpressionOp::Plus,
-                BinaryExpressionOp::Minus,
-                BinaryExpressionOp::Multiply,
-                BinaryExpressionOp::Divide,
-            ];
-
-            for op in ops {
-                let expr = Expression::binary(op, col!("a"), lit(10));
-                assert_roundtrip(&expr);
-            }
-        }
-
-        #[test]
-        fn test_mumbling_bitmap_contains_roundtrip_and_display() {
-            let bitmap = encode_positions(&[1]);
-            let pred =
-                Predicate::try_mumbling_bitmap_contains(bitmap.clone(), col!("value")).unwrap();
-            assert_roundtrip(&pred);
-            assert_eq!(
-                pred.to_string(),
-                format!(
-                    "MUMBLING_BITMAP_CONTAINS(<{} bytes>, Column(value))",
-                    bitmap.len()
-                )
-            );
-        }
-
-        #[test]
-        fn test_mumbling_bitmap_contains_rejects_unparseable_bitmap() {
-            assert_result_error_with_message(
-                Predicate::try_mumbling_bitmap_contains(vec![1, 2, 3], col!("value")),
-                "Invalid expression evaluation: MUMBLING_BITMAP_CONTAINS bitmap does not parse",
-            );
-            let pred = Predicate::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("v"));
-            let mut json = serde_json::to_value(pred.unwrap()).unwrap();
-            json["MumblingBitmapContains"]["bitmap"] = serde_json::json!([1, 2, 3]);
-            let err = serde_json::from_value::<Predicate>(json).unwrap_err();
-            assert!(err.to_string().contains("bitmap does not parse"), "{err}");
-        }
-
-        #[rstest::rstest]
-        #[case(expr!(coalesce(col("a"), col("b"), "default")))]
-        #[case(Expression::map_from_entries(
-            MapType::new(DataType::STRING, DataType::STRING, true),
-            [(lit("tag"), Expression::cast(col!("count"), DataType::STRING))]
-        ))]
-        fn test_composite_expression_roundtrip(#[case] expr: Expression) {
-            assert_roundtrip(&expr);
-        }
-
-        #[rstest::rstest]
-        #[case::column(Expression::cast(col!("part"), DataType::DATE))]
-        #[case::literal(Expression::cast(lit("2025-01-01"), DataType::DATE))]
-        #[case::nested(Expression::cast(
-            Expression::cast(col!("part"), DataType::STRING),
-            DataType::INTEGER,
-        ))]
-        #[case::strict(Expression::cast_strict(col!("n"), DataType::INTEGER))]
-        fn test_cast_expression_roundtrip(#[case] expr: Expression) {
-            assert_roundtrip(&expr);
-        }
-
-        #[test]
-        fn test_safe_cast_serializes_without_options() {
-            let json =
-                serde_json::to_value(Expression::cast(col!("n"), DataType::INTEGER)).unwrap();
-            assert_eq!(json["Cast"].get("options"), None);
-        }
-
-        #[rstest::rstest]
-        #[case::array_single(Expression::array([lit(7i32)]))]
-        #[case::array_mixed(Expression::array([
-            col!("a"),
-            col!("b"),
-            lit(42i64),
-        ]))]
-        fn test_array_expression_roundtrip(#[case] expr: Expression) {
-            assert_roundtrip(&expr);
-        }
-
-        #[rstest::rstest]
-        fn test_case_when_expression_roundtrip(
-            #[values(0, 1, 2)] num_branches: i32,
-            #[values(Expression::literal(0), null_lit(DataType::INTEGER))] else_expr: Expression,
-        ) {
-            let branches = (0..num_branches).map(|i| {
-                (
-                    col!("a").gt(Expression::literal(i)),
-                    Expression::case_when(
-                        [(col!("flag").is_null(), Expression::literal(i))],
-                        col!("value"),
-                    ),
-                )
-            });
-            let expr = Expression::case_when(branches, else_expr.clone());
-            if num_branches == 0 {
-                assert_eq!(expr, else_expr);
-            }
-            assert_roundtrip(&expr);
-        }
-
-        #[test]
-        fn test_nested_arithmetic_expression_roundtrip() {
-            // (a + b) * (c - d) / 2
-            let left = Expression::binary(BinaryExpressionOp::Plus, col!("a"), col!("b"));
-            let right = Expression::binary(BinaryExpressionOp::Minus, col!("c"), col!("d"));
-            let mul = Expression::binary(BinaryExpressionOp::Multiply, left, right);
-            let expr = Expression::binary(BinaryExpressionOp::Divide, mul, lit(2));
-            assert_roundtrip(&expr);
-        }
-
-        // ==================== Expression::Struct/StructPatch/Other Tests ====================
-
-        #[test]
-        fn test_struct_expression_roundtrip() {
-            let expr = Expression::struct_from([
-                Arc::new(col!("x")),
-                Arc::new(lit(42)),
-                Arc::new(lit("hello")),
-            ]);
-            assert_roundtrip(&expr);
-        }
-
-        #[test]
-        fn test_transform_expressions_roundtrip() {
-            let cases: Vec<Expression> = vec![
-                // Identity transform
-                Expression::struct_patch(ExpressionStructPatchBuilder::new()).unwrap(),
-                // Drop field
-                Expression::struct_patch(ExpressionStructPatchBuilder::new().drop("old_column"))
-                    .unwrap(),
-                // Replace field
-                Expression::struct_patch(
-                    ExpressionStructPatchBuilder::new().replace("original", lit(0)),
-                )
-                .unwrap(),
-                // Insert fields
-                Expression::struct_patch(
-                    ExpressionStructPatchBuilder::new()
-                        .insert_after("after_col", col!("new_col"))
-                        .prepend(lit("prepended"))
-                        .append(lit("appended")),
-                )
-                .unwrap(),
-                // Nested transform
-                Expression::struct_patch(
-                    ExpressionStructPatchBuilder::new_nested(["parent", "child"]).drop("to_drop"),
-                )
-                .unwrap(),
-            ];
-
-            for expr in &cases {
-                assert_roundtrip(expr);
-            }
-        }
-
-        #[test]
-        fn test_expression_wrapping_predicate_roundtrip() {
-            let pred = Predicate::from_expr(expr!(col("x") == 10));
-            let expr = Expression::from_pred(pred);
-            assert_roundtrip(&expr);
-        }
-
-        #[test]
-        fn test_expression_unknown_roundtrip() {
-            let expr = Expression::unknown("some_unknown_function()");
-            assert_roundtrip(&expr);
-        }
-
-        #[test]
-        fn test_map_to_struct_expression_roundtrip() {
-            let cases: Vec<Expression> = vec![
-                Expression::map_to_struct(col!("pv"), MapToStructOptions::default()),
-                Expression::map_to_struct(lit("ignored"), MapToStructOptions::default()),
-                Expression::map_to_struct(
-                    col!("pv"),
-                    MapToStructOptions::default().with_timestamp_timezone("America/Los_Angeles"),
-                ),
-            ];
-
-            for expr in &cases {
-                assert_roundtrip(expr);
-            }
-        }
-
-        #[test]
-        fn test_map_to_struct_options_wire_defaults() {
-            // Default options stay absent from the serialized shape.
-            let default = Expression::map_to_struct(col!("pv"), MapToStructOptions::default());
-            let default_json = serde_json::to_value(&default).unwrap();
-            assert!(default_json.pointer("/MapToStruct/options").is_none());
-            assert_eq!(
-                serde_json::from_value::<Expression>(default_json).unwrap(),
-                default
-            );
-
-            // Explicit UTC is configured input and remains on the wire.
-            let explicit_utc = Expression::map_to_struct(
-                col!("pv"),
-                MapToStructOptions::default().with_timestamp_timezone("UTC"),
-            );
-            let explicit_utc_json = serde_json::to_value(&explicit_utc).unwrap();
-            assert_eq!(
-                explicit_utc_json.pointer("/MapToStruct/options/timestamp_timezone"),
-                Some(&serde_json::json!("UTC"))
-            );
-        }
-
-        // ==================== Predicate Tests ====================
-
-        #[test]
-        fn test_predicate_basics_roundtrip() {
-            let cases: Vec<Predicate> = vec![
-                // Boolean expression
-                Predicate::from_expr(col!("is_active")),
-                // Literals
-                Predicate::TRUE,
-                Predicate::FALSE,
-                // NOT
-                Predicate::from_expr(expr!(not(col("x")))),
-                // Nested NOT
-                Predicate::from_expr(expr!(not(not(col("x") > 5)))),
-                // Unknown
-                Predicate::unknown("some_unknown_predicate()"),
-                // Unary predicates
-                Predicate::from_expr(expr!(is_null(col("nullable_col")))),
-                Predicate::from_expr(expr!(is_not_null(col("nullable_col")))),
-                Predicate::has_uri_scheme(col!("location")),
-            ];
-
-            for pred in &cases {
-                assert_roundtrip(pred);
-            }
-        }
-
-        #[test]
-        fn test_predicate_null_literal_roundtrip() {
-            assert_roundtrip(&Predicate::NULL);
-        }
-
-        #[test]
-        fn test_predicate_comparisons_roundtrip() {
-            let cases: Vec<Predicate> = vec![
-                Predicate::from_expr(expr!(col("x") == 42)),
-                Predicate::from_expr(expr!(col("status") != "active")),
-                Predicate::from_expr(expr!(col("age") < 18)),
-                Predicate::from_expr(expr!(col("price") <= 100)),
-                Predicate::from_expr(expr!(col("score") > 90)),
-                Predicate::from_expr(expr!(col("quantity") >= 1)),
-                Predicate::from_expr(expr!(distinct(col("a"), col("b")))),
-            ];
-
-            for pred in &cases {
-                assert_roundtrip(pred);
-            }
-        }
-
-        #[test]
-        fn test_predicate_in_roundtrip() {
-            let array_data = ArrayData::try_new(
-                ArrayType::new(DataType::INTEGER, false),
-                vec![Scalar::Integer(1), Scalar::Integer(2), Scalar::Integer(3)],
+    #[test]
+    fn test_mumbling_bitmap_contains_display() {
+        let bitmap = encode_positions(&[1]);
+        let pred = Pred::try_mumbling_bitmap_contains(bitmap.clone(), col!("value")).unwrap();
+        assert_eq!(
+            pred.to_string(),
+            format!(
+                "MUMBLING_BITMAP_CONTAINS(<{} bytes>, Column(value))",
+                bitmap.len()
             )
-            .unwrap();
-            let pred = Predicate::binary(
-                BinaryPredicateOp::In,
-                col!("x"),
-                Expression::Literal(Scalar::Array(array_data)),
-            );
-            assert_roundtrip(&pred);
-        }
+        );
+    }
 
-        #[test]
-        fn test_predicate_junctions_roundtrip() {
-            let cases: Vec<Predicate> = vec![
-                // Simple AND
-                Predicate::from_expr(expr!(and(col("x") > 0, col("x") < 100))),
-                // Simple OR
-                Predicate::from_expr(expr!(or(
-                    col("status") == "active",
-                    col("status") == "pending"
-                ))),
-                // Multiple AND
-                Predicate::from_expr(expr!(and(
-                    col("x") > 0,
-                    col("x") < 100,
-                    is_not_null(col("x"))
-                ))),
-                // Multiple OR
-                Predicate::from_expr(expr!(or(
-                    col("type") == "A",
-                    col("type") == "B",
-                    col("type") == "C"
-                ))),
-                // Nested: (a > 0 AND b < 100) OR (c = 'special')
-                Predicate::from_expr(expr!(or(
-                    and(col("a") > 0, col("b") < 100),
-                    col("c") == "special"
-                ))),
-            ];
-
-            for pred in &cases {
-                assert_roundtrip(pred);
-            }
-        }
-
-        // ==================== Complex Nested Structures ====================
-
-        #[test]
-        fn test_deeply_nested_structures_roundtrip() {
-            // COALESCE(a + b, c * d, 0) > 100
-            let add = Expression::binary(BinaryExpressionOp::Plus, col!("a"), col!("b"));
-            let mul = Expression::binary(BinaryExpressionOp::Multiply, col!("c"), col!("d"));
-            let coalesce = Expression::coalesce([add, mul, lit(0)]);
-            let pred = Predicate::gt(coalesce, lit(100));
-            assert_roundtrip(&pred);
-
-            // Expression wrapping a predicate that references expressions
-            let inner_pred = Predicate::and(
-                Predicate::from_expr(expr!(col("x") == 1)),
-                Predicate::gt(
-                    Expression::binary(BinaryExpressionOp::Plus, col!("y"), col!("z")),
-                    lit(10),
-                ),
-            );
-            let expr = Expression::from_pred(inner_pred);
-            assert_roundtrip(&expr);
-        }
-
-        // ==================== Opaque Variant Failure Tests ====================
-
-        #[test]
-        fn test_opaque_expression_serialize_fails() {
-            use crate::KernelResult;
-            use crate::expressions::{OpaqueExpressionOp, ScalarExpressionEvaluator};
-
-            #[derive(Debug, PartialEq)]
-            struct TestOpaqueExprOp;
-
-            impl OpaqueExpressionOp for TestOpaqueExprOp {
-                fn name(&self) -> &str {
-                    "test_opaque"
-                }
-                fn eval_expr_scalar(
-                    &self,
-                    _eval_expr: &ScalarExpressionEvaluator<'_>,
-                    _exprs: &[Expression],
-                ) -> KernelResult<Scalar> {
-                    Ok(Scalar::Integer(0))
-                }
-            }
-
-            let expr = Expression::opaque(TestOpaqueExprOp, [lit(1)]);
-            let result = serde_json::to_string(&expr);
-            assert_result_error_with_message(result, "Cannot serialize an Opaque Expression");
-        }
-
-        #[test]
-        fn test_opaque_predicate_serialize_fails() {
-            use crate::KernelResult;
-            use crate::expressions::{OpaquePredicateOp, ScalarExpressionEvaluator};
-            use crate::kernel_predicates::{
-                DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
-                IndirectDataSkippingPredicateEvaluator,
-            };
-
-            #[derive(Debug, PartialEq)]
-            struct TestOpaquePredOp;
-
-            impl OpaquePredicateOp for TestOpaquePredOp {
-                fn name(&self) -> &str {
-                    "test_opaque_pred"
-                }
-                fn eval_pred_scalar(
-                    &self,
-                    _eval_expr: &ScalarExpressionEvaluator<'_>,
-                    _eval_pred: &DirectPredicateEvaluator<'_>,
-                    _exprs: &[Expression],
-                    _inverted: bool,
-                ) -> KernelResult<Option<bool>> {
-                    Ok(Some(true))
-                }
-                fn eval_as_data_skipping_predicate(
-                    &self,
-                    _evaluator: &DirectDataSkippingPredicateEvaluator<'_>,
-                    _exprs: &[Expression],
-                    _inverted: bool,
-                ) -> Option<bool> {
-                    Some(true)
-                }
-                fn as_data_skipping_predicate(
-                    &self,
-                    _evaluator: &IndirectDataSkippingPredicateEvaluator<'_>,
-                    _exprs: &[Expression],
-                    _inverted: bool,
-                ) -> Option<Predicate> {
-                    None
-                }
-            }
-
-            let pred = Predicate::opaque(TestOpaquePredOp, [lit(1)]);
-            let result = serde_json::to_string(&pred);
-            assert_result_error_with_message(result, "Cannot serialize an Opaque Predicate");
-        }
+    #[test]
+    fn test_mumbling_bitmap_contains_rejects_unparseable_bitmap() {
+        assert_result_error_with_message(
+            Pred::try_mumbling_bitmap_contains(vec![1, 2, 3], col!("value")),
+            "Invalid expression evaluation: MUMBLING_BITMAP_CONTAINS bitmap does not parse",
+        );
     }
 
     #[test]

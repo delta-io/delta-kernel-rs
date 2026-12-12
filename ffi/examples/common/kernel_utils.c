@@ -673,12 +673,6 @@ void print_metric(MetricEvent event) {
     ScanMetadataCompleted smc = event.scan_metadata_completed;
     print_metric_context(&smc.ctx);
     print_table_type(smc.table_type);
-    printf("  scan_type:");
-    switch (smc.scan_type) {
-    case ScanTypeSequentialPhase: printf(" Sequential Phase,\n"); break;
-    case ScanTypeParallelPhase: printf(" Parallel Phase,\n"); break;
-    case ScanTypeFull: printf(" Full,\n"); break;
-    }
     PM_U64(smc, duration_ns);
     PM_U64(smc, num_add_files_seen);
     PM_U64(smc, num_add_files_seen_from_delta_files);

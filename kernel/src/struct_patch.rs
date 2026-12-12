@@ -62,8 +62,6 @@
 use std::collections::{HashMap, hash_map};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-
 use crate::expressions::{ColumnName, Expression, ExpressionRef};
 use crate::schema::{DataType, SchemaRef, StructField, StructType};
 use crate::utils::{CollectInto, FoldWithOption as _};
@@ -96,7 +94,7 @@ pub(crate) fn project_struct_preserving_nulls(
 ///
 /// A field patch can keep or omit its input field, then insert zero or more expressions after the
 /// input field's output position.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ExpressionFieldPatch {
     /// If true, the original input field is emitted before this patch's insertions. If false, the
     /// input field is omitted and the first insertion, if present, occupies the input field's
@@ -116,7 +114,7 @@ pub struct ExpressionFieldPatch {
 /// not specifically mentioned by the patch is passed through, unmodified and with the same relative
 /// field ordering. This is particularly useful for wide schemas where only a few columns need to be
 /// modified and/or dropped, or where a small number of columns need to be injected.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExpressionStructPatch {
     /// The path to the nested input struct this patch operates on (if any). If no path is given,
     /// the patch operates directly on top-level columns.

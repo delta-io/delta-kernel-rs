@@ -109,7 +109,6 @@ mod file_uri;
 pub mod incremental_scan;
 mod log_compaction;
 mod log_path;
-mod log_reader;
 pub mod metrics;
 pub(crate) mod mumbling;
 pub mod partition;
@@ -191,11 +190,6 @@ pub mod log_segment_files;
 pub(crate) mod log_segment_files;
 
 pub mod history_manager;
-
-#[cfg(feature = "internal-api")]
-pub mod parallel;
-#[cfg(not(feature = "internal-api"))]
-pub(crate) mod parallel;
 
 pub use action_reconciliation::{ActionReconciliationIterator, ActionReconciliationIteratorState};
 use cancellation::{CancellableIterator, check_cancelled};

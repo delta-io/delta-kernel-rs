@@ -584,9 +584,9 @@ async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parallel_scan_metadata()
--> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: a V2 checkpoint with one sidecar per file, which parallel workers read.
+async fn opaque_predicates_prune_checkpoint_sidecar_files() -> Result<(), Box<dyn std::error::Error>>
+{
+    // GIVEN: a V2 checkpoint with one sidecar per data file.
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
     let properties = [("delta.feature.v2Checkpoint", "supported")];
@@ -595,6 +595,8 @@ async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parall
         file_actions_per_sidecar_hint: Some(1),
     });
     snapshot.checkpoint(engine.as_ref(), Some(&sidecars))?;
+
+    // WHEN: a scan requests collation bounds and filters for a case-insensitive match.
     let stats =
         StatsOptions::json_only().with_collation_stats(SYNTHETIC_ID, [column_name!("name")]);
     let scan = Snapshot::builder_for(&path)
@@ -605,14 +607,10 @@ async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parall
             Filter::CaseInsensitiveEqual("alice").kernel_predicate(),
         ))
         .build()?;
-    // WHEN: the same scan runs through sequential and through parallel scan metadata.
-    let mut sequential = collect_scan_paths(&scan, engine.clone(), false)?;
-    let mut parallel = collect_scan_paths(&scan, engine, true)?;
-    // THEN: both keep the same two of the four files.
-    sequential.sort();
-    parallel.sort();
-    assert_eq!(sequential.len(), 2);
-    assert_eq!(parallel, sequential);
+    let paths = collect_scan_paths(&scan, engine.as_ref())?;
+
+    // THEN: the scan keeps only the two files whose bounds do not rule out a match.
+    assert_eq!(paths.len(), 2);
     Ok(())
 }
 
@@ -634,7 +632,7 @@ async fn opaque_predicate_keeps_every_file_in_table_changes_and_incremental_scan
         .with_stats(stats)
         .with_predicate(predicate.clone())
         .build()?;
-    assert!(collect_scan_paths(&scan, engine.clone(), false)?.len() < fixture.files.len());
+    assert!(collect_scan_paths(&scan, engine.as_ref())?.len() < fixture.files.len());
 
     // WHEN: table changes and incremental scans run the same predicate.
     // THEN: they read no bounds, so they keep every file.

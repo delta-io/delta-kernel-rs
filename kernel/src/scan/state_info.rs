@@ -28,7 +28,7 @@ use crate::{Error, KernelError, KernelResult, PredicateRef, Result, StructField}
 /// predicate. `output` excludes predicate-only fields. For example, when the consumer requests
 /// `name` stats and the predicate is `id > 400`, `read` contains `id` and `name`, while `output`
 /// contains only `name`.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedPhysicalStatsSchemas {
     /// Schema Kernel reads and parses before data skipping.
     read: SchemaRef,
@@ -123,17 +123,10 @@ pub(crate) struct StateInfo {
     /// Physical leaf paths eligible for data skipping.
     ///
     /// This combines the table's indexed columns with caller-requested columns and gates which
-    /// predicate references may use stats. It can be broader than
-    /// [`Self::requested_physical_stats_columns`], which preserves the caller's selection for
+    /// predicate references may use stats. It can be broader than the caller's selection for
     /// `stats_parsed` output. Empty when neither a physical predicate nor struct statistics
     /// require it.
     pub(crate) eligible_physical_stats_columns: HashSet<ColumnName>,
-    /// Caller-requested physical stats columns used for data skipping and `stats_parsed` output.
-    /// `Columns` resolves names strictly; `All` resolves them best-effort.
-    pub(crate) requested_physical_stats_columns: Vec<ColumnName>,
-    /// Whether the table is catalog-managed, used to label scan metric events. Converted to a
-    /// [`TableType`](crate::metrics::TableType) at event construction.
-    pub(crate) is_catalog_managed: bool,
     /// When set, log replay does not build per-file transform expressions:
     /// `parse_partition_values` and `get_transform_expr` are skipped and every
     /// `ScanMetadata::scan_file_transforms` entry is left `None`. `transform_spec` is retained
@@ -689,8 +682,6 @@ impl StateInfo {
             physical_stats_schemas,
             physical_partition_schema,
             eligible_physical_stats_columns,
-            requested_physical_stats_columns,
-            is_catalog_managed: table_configuration.is_catalog_managed(),
             skip_row_transforms: false,
             dv_normalization_root: table_configuration.dv_normalization_root(),
         })

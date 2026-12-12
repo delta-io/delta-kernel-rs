@@ -1802,7 +1802,7 @@ static void kernel_metrics_trampoline(struct MetricEvent event) {
     case MetricEventScanMetadataCompleted: {
       const ScanMetadataCompleted* metric = &event.scan_metadata_completed;
       callbacks.scan_metadata_completed(
-          metric->table_type, metric->scan_type, metric->duration_ns, metric->num_add_files_seen,
+          metric->table_type, metric->duration_ns, metric->num_add_files_seen,
           metric->num_add_files_seen_from_delta_files, metric->num_selected_add_files,
           metric->selected_add_files_bytes, metric->num_remove_files_seen_from_delta_files,
           metric->num_non_file_actions, metric->num_predicate_filtered, metric->peak_hash_set_size,

@@ -11,7 +11,7 @@ use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Int64Type, Schema as ArrowSchema,
 };
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::{FileGroup, file_groups};
@@ -20,7 +20,6 @@ use delta_kernel::expressions::{
 };
 use delta_kernel::object_store::DynObjectStore;
 use delta_kernel::object_store::local::LocalFileSystem;
-use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata};
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, StructType,
 };
@@ -728,25 +727,15 @@ async fn write_file_skipping_table(
     Ok((tmp_dir, engine, snapshot))
 }
 
-/// A predicate on a `file` sub-field also skips data files in an incremental scan, a parallel
-/// scan, and a Change Data Feed scan. Only the second data file has a file larger than 100.
+/// A predicate on a `file` sub-field also skips data files in incremental and Change Data Feed
+/// scans. Only the second data file contains a `file` value with size greater than 100.
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_predicate_on_file_sub_field_skips_files_in_other_scans(
-    #[values("incremental", "parallel", "change_data_feed")] scan: &str,
+    #[values("incremental", "change_data_feed")] scan: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // An incremental scan and a Change Data Feed scan read commits. A parallel scan reads file
-    // actions in its parallel phase only from a checkpoint's sidecars.
-    let (properties, checkpoint) = match scan {
-        "parallel" => (
-            &[("delta.feature.v2Checkpoint", "supported")][..],
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint: Some(1),
-            })),
-        ),
-        _ => (&[("delta.enableChangeDataFeed", "true")][..], None),
-    };
-    let (_tmp_dir, engine, snapshot) = write_file_skipping_table(properties, checkpoint).await?;
+    let (_tmp_dir, engine, snapshot) =
+        write_file_skipping_table(&[("delta.enableChangeDataFeed", "true")], None).await?;
     let predicate = || Arc::new(Pred::from_expr(expr!(col("c.size") > 100i64)));
     let kept = match scan {
         "incremental" => {
@@ -761,32 +750,6 @@ async fn test_predicate_on_file_sub_field_skips_files_in_other_scans(
                 .iter()
                 .map(|f| f.selection_vector().iter().filter(|s| **s).count())
                 .sum()
-        }
-        "parallel" => {
-            let scan = snapshot
-                .scan_builder()
-                .with_predicate(predicate())
-                .build()?;
-            let count = |count: &mut usize, _| *count += 1;
-            let engine: Arc<dyn Engine> = engine.clone();
-            let mut sequential = scan.parallel_scan_metadata(engine.clone())?;
-            let mut kept = 0usize;
-            for scan_metadata in sequential.by_ref() {
-                kept = scan_metadata?.visit_scan_files(kept, count)?;
-            }
-            let AfterSequentialScanMetadata::Parallel { state, files } = sequential.finish()?
-            else {
-                panic!("the checkpoint sidecars should be read in the parallel phase");
-            };
-            let state = Arc::from(state);
-            for file in files {
-                let parallel =
-                    ParallelScanMetadata::try_new(engine.clone(), Arc::clone(&state), vec![file])?;
-                for scan_metadata in parallel {
-                    kept = scan_metadata?.visit_scan_files(kept, count)?;
-                }
-            }
-            kept
         }
         _ => {
             // Change Data Feed scans return the rows of the data files they keep.

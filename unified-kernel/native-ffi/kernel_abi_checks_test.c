@@ -198,14 +198,14 @@ static void unexpected_crc_read_success(uint64_t bytes_read, uint64_t duration_n
 }
 
 static void receive_scan_metadata_completed(
-    int32_t table_type, int32_t scan_type, uint64_t duration_ns, uint64_t num_add_files_seen,
+    int32_t table_type, uint64_t duration_ns, uint64_t num_add_files_seen,
     uint64_t num_add_files_seen_from_delta_files, uint64_t num_selected_add_files,
     uint64_t selected_add_files_bytes, uint64_t num_remove_files_seen_from_delta_files,
     uint64_t num_non_file_actions, uint64_t num_predicate_filtered, uint64_t peak_hash_set_size,
     uint64_t dedup_visitor_time_ns, uint64_t action_transform_time_ns,
     uint64_t predicate_eval_time_ns, const MetricId* operation_id, const char* correlation_id,
     uintptr_t correlation_id_len) {
-  assert(table_type == 0 && scan_type == 0 && duration_ns == 1);
+  assert(table_type == 0 && duration_ns == 1);
   assert(num_add_files_seen == 2 && num_add_files_seen_from_delta_files == 3);
   assert(num_selected_add_files == 4 && selected_add_files_bytes == 5);
   assert(num_remove_files_seen_from_delta_files == 6 && num_non_file_actions == 7);
@@ -368,7 +368,6 @@ static void test_metric_payloads(void) {
        .scan_metadata_completed = {.operation_id = expected_metric_id,
                                    .correlation_id = {"request", 7},
                                    .table_type = 0,
-                                   .scan_type = 0,
                                    .duration_ns = 1,
                                    .num_add_files_seen = 2,
                                    .num_add_files_seen_from_delta_files = 3,

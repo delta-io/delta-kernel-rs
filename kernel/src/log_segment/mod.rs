@@ -15,11 +15,13 @@ use url::Url;
 use crate::EngineData;
 #[cfg(feature = "declarative-plans")]
 use crate::Scalar;
+#[cfg(test)]
+use crate::actions::LOG_ADD_SCHEMA;
 use crate::actions::visitors::SidecarVisitor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LOG_CHECKPOINT_SCHEMA, LastManifestCommit};
 use crate::actions::{
-    LOG_ADD_SCHEMA, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar, action_presence_leaf,
+    SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar, action_presence_leaf,
     schema_contains_file_actions,
 };
 use crate::checkpoint::collation_stats::{
@@ -86,7 +88,7 @@ pub struct LogSegmentStats {
 /// Information about checkpoint reading for data skipping optimization.
 ///
 /// Returned alongside the actions iterator from checkpoint reading functions.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 #[internal_api]
 pub(crate) struct CheckpointReadInfo {
     /// Whether the checkpoint has compatible pre-parsed stats for data skipping.
@@ -96,7 +98,6 @@ pub(crate) struct CheckpointReadInfo {
     /// Whether the checkpoint has compatible pre-parsed partition values.
     /// When `true`, checkpoint batches can read typed partition values directly from
     /// `partitionValues_parsed` instead of parsing strings from `partitionValues`.
-    #[serde(default)]
     #[allow(unused)]
     pub has_partition_values_parsed: bool,
     /// The schema of normalized checkpoint batches, potentially including stats_parsed.
@@ -104,10 +105,10 @@ pub(crate) struct CheckpointReadInfo {
     pub checkpoint_read_schema: SchemaRef,
 }
 
+#[cfg(test)]
 impl CheckpointReadInfo {
     /// Create a CheckpointReadInfo configured to read checkpoints without using stats_parsed.
     /// This is the standard configuration when stats_parsed optimization is not available.
-    #[allow(unused)]
     pub(crate) fn without_stats_parsed() -> Self {
         Self {
             has_stats_parsed: false,

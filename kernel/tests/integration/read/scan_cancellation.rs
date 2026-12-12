@@ -272,29 +272,6 @@ async fn engine_receives_the_callers_token_by_identity_parquet() -> delta_kernel
     Ok(())
 }
 
-// `parallel_scan_metadata` does not support cancellation; setting a token makes it error rather
-// than silently run to completion.
-#[tokio::test]
-async fn parallel_scan_metadata_errors_when_token_set() -> delta_kernel::Result<()> {
-    let (storage, table_root) = json_only_table().await?;
-    let engine: Arc<dyn delta_kernel::Engine> =
-        Arc::new(DefaultEngineBuilder::new(storage).build());
-    let snapshot = Snapshot::builder_for(table_root).build(engine.as_ref())?;
-
-    let token: CancellationTokenRef = Arc::new(TestCancellationToken::default());
-    let scan = snapshot
-        .scan_builder()
-        .with_cancellation_token(token)
-        .build()?;
-
-    let result = scan.parallel_scan_metadata(engine);
-    assert!(
-        matches!(result, Err(KernelError::Unsupported(_))),
-        "parallel_scan_metadata must reject a cancellation token"
-    );
-    Ok(())
-}
-
 // Building a snapshot with an already-cancelled token fails rather than returning a snapshot built
 // from a partial log listing.
 #[tokio::test]

@@ -50,7 +50,7 @@ class KernelMetricsImplTest {
         callbacks.jsonReadCompleted.call(1, 2);
         callbacks.parquetReadCompleted.call(1, 2);
         callbacks.scanMetadataCompleted.call(
-                0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 11, OPERATION_ID, null, 0);
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 11, OPERATION_ID, null, 0);
         callbacks.storageListCompleted.call(1, 2);
         callbacks.storageReadCompleted.call(1, 2, 3);
         callbacks.storageCopyCompleted.call(1);
@@ -175,7 +175,7 @@ class KernelMetricsImplTest {
 
         callbacks.logSegmentLoadSuccess.call(1, 1, 10, 20, 30, 40, 1, 50, OPERATION_ID, null, 0);
         callbacks.scanMetadataCompleted.call(
-                0, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 11, OPERATION_ID, null, 0);
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 11, OPERATION_ID, null, 0);
 
         MetricEvent.LogSegmentLoadSuccess logSegment =
                 assertInstanceOf(MetricEvent.LogSegmentLoadSuccess.class, events.get(0));
@@ -190,7 +190,8 @@ class KernelMetricsImplTest {
 
         MetricEvent.ScanMetadataCompleted scan =
                 assertInstanceOf(MetricEvent.ScanMetadataCompleted.class, events.get(1));
-        assertEquals(MetricEvent.ScanType.FULL, scan.scanType());
+        assertEquals(MetricEvent.TableType.PATH_BASED, scan.tableType());
+        assertEquals(1, scan.durationNs());
         assertEquals(4, scan.numSelectedAddFiles());
         assertEquals(5, scan.selectedAddFilesBytes());
         assertEquals(10, scan.dedupVisitorTimeNs());
@@ -213,7 +214,6 @@ class KernelMetricsImplTest {
                 () -> KernelMetricsImpl.protocolMetadataSource(5));
         assertThrows(
                 IllegalArgumentException.class, () -> KernelMetricsImpl.commitFailureReason(3));
-        assertThrows(IllegalArgumentException.class, () -> KernelMetricsImpl.scanType(3));
 
         KernelMetricsImpl.Callbacks callbacks = KernelMetricsImpl.createCallbacks(event -> {});
         assertDoesNotThrow(
@@ -254,7 +254,7 @@ class KernelMetricsImplTest {
         callbacks.protocolMetadataLoadFailure.call(0, 0, 1, id, correlation, request.length);
         callbacks.snapshotBuildSuccess.call(0, 0, 123, 42, id, correlation, request.length);
         callbacks.snapshotBuildFailure.call(0, 0, 1, id, correlation, request.length);
-        callbacks.scanMetadataCompleted.call(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 11, id,
+        callbacks.scanMetadataCompleted.call(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 11, id,
             correlation, request.length);
         callbacks.domainMetadataLoadSuccess.call(1, 0, 1, id, correlation, request.length);
         callbacks.domainMetadataLoadFailure.call(
