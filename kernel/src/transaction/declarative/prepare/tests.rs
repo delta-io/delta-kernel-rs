@@ -213,7 +213,7 @@ fn assembles_create_actions_with_commit_info_first(
 }
 
 #[rstest]
-fn rejects_add_relations_with_different_optional_columns(
+fn assembles_add_relations_with_different_optional_columns(
     #[values(false, true)] row_tracking: bool,
 ) -> Result<()> {
     // GIVEN: Staged adds differ in their optional columns.
@@ -238,10 +238,18 @@ fn rejects_add_relations_with_different_optional_columns(
         &[add_with_stats("b", Stats::with_num_records(2)).with_tags(json!({"key": "value"}))],
     )?)?;
 
-    // WHEN/THEN: The raw union rejects incompatible input schemas during action preparation.
-    assert_result_error_with_message(
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?),
-        "schema differing from input 0",
+    let batches =
+        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
+    assert_batches_sorted_eq!(
+        vec![
+            "+------+--------------+",
+            "| path | tags         |",
+            "+------+--------------+",
+            "| a    |              |",
+            "| b    | {key: value} |",
+            "+------+--------------+",
+        ],
+        &action_batches(&executor, &batches.actions, ADD_NAME, &["path", "tags"])?
     );
     Ok(())
 }

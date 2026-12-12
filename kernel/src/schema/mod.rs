@@ -2144,6 +2144,25 @@ impl PrimitiveType {
         Self::IntervalDayTime(ty)
     }
 
+    /// Whether file statistics include scalar `minValues` and `maxValues` for this type.
+    #[internal_api]
+    pub(crate) fn has_scalar_min_max_stats(&self) -> bool {
+        matches!(
+            self,
+            Self::Byte
+                | Self::Short
+                | Self::Integer
+                | Self::Long
+                | Self::Float
+                | Self::Double
+                | Self::Date
+                | Self::Timestamp
+                | Self::TimestampNtz
+                | Self::String
+                | Self::Decimal(_)
+        )
+    }
+
     /// Returns whether this is one of the ANSI interval primitive types.
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[internal_api]

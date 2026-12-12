@@ -1012,7 +1012,7 @@ fn test_eval_opaque_predicate() {
     assert_eq!(filter.eval(&pred), None, "AND(x, TRUE)");
 
     // Indirect data skipping: `x` is Boolean and Boolean columns carry no min/max stats
-    // per the Delta protocol (see `is_skipping_eligible_datatype`). The rewrite therefore
+    // per the Delta protocol (see `PrimitiveType::has_scalar_min_max_stats`). The rewrite therefore
     // drops the `x` arm, leaving `AND(NULL, TRUE)` which evaluates to NULL for every filter.
     // The rewrite's `OR(NOT is_add, ...)` guard is transparent for Add rows (`is_add = true`).
     for value in [

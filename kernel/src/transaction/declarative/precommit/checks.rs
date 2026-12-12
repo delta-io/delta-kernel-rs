@@ -2,7 +2,8 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{CheckResults, StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
-use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
+use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit};
+use crate::plans::ir::nodes::Agg;
 use crate::schema::DataType;
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
@@ -148,6 +149,81 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
     }
 }
 
+/// Rejects duplicate adds, duplicate removes, and an add/remove pair with the same file identity.
+pub(in crate::transaction::declarative) struct FileActionUniquenessCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct FileActionUniquenessError {
+    path: String,
+    adds: i64,
+    removes: i64,
+    remove_dv_has_path: Option<bool>,
+}
+
+impl StagedDataCheck for FileActionUniquenessCheck {
+    type ErrorInfo = FileActionUniquenessError;
+
+    const NAME: &'static str = "fileActionUniqueness";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.file_action_uniqueness.as_ref()
+    }
+
+    fn path_aggregates(&self) -> Vec<(&'static str, Agg)> {
+        vec![
+            ("adds", Agg::count(column_name!("add.path"))),
+            ("removes", Agg::count(column_name!("remove.path"))),
+            (
+                "removeDvHasPath",
+                Agg::first_non_null(column_name!("removeDvHasPath")),
+            ),
+        ]
+    }
+
+    fn project_error(&self) -> Expression {
+        // Plain staged adds have no deletion vector. They can replace a remove with a DV.
+        let same_identity = Predicate::and_from([
+            col!("adds").gt(lit(0i64)),
+            col!("removes").gt(lit(0i64)),
+            col!("removeDvHasPath").is_null(),
+        ]);
+        let failed = Predicate::or_from([
+            col!("adds").gt(lit(1i64)),
+            col!("removes").gt(lit(1i64)),
+            same_identity,
+            col!("removeDvHasPath").eq(lit(false)),
+        ]);
+        Expression::struct_with_nullability_from(
+            [
+                col!("path"),
+                col!("adds"),
+                col!("removes"),
+                col!("removeDvHasPath"),
+            ],
+            Expression::from(failed),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        if sample.remove_dv_has_path == Some(false) {
+            return Ok(KernelError::missing_data(
+                "DeletionVector is missing required field 'pathOrInlineDv'",
+            ));
+        }
+        let path = &sample.path;
+        let message = if sample.adds > 1 {
+            format!("Transaction contains multiple AddFile actions for path '{path}'")
+        } else if sample.removes > 1 {
+            format!("Transaction contains multiple RemoveFile actions for path '{path}'")
+        } else {
+            format!(
+                "Transaction contains AddFile and RemoveFile actions for path '{path}' without a deletion vector"
+            )
+        };
+        Ok(KernelError::invalid_transaction_state(message))
+    }
+}
+
 /// Rejects every staged remove when selected for an append-only, data-changing transaction.
 /// The materialized error contains the remove `path`, which may be null.
 pub(in crate::transaction::declarative) struct AppendOnlyCheck;
@@ -228,6 +304,38 @@ impl StagedDataCheck for NumRecordsCheck {
             ))),
             Some(_) => Err(invalid_summary("Record count is non-negative")),
         }
+    }
+}
+
+/// Rejects a non-null clustering provider when the clustering writer feature is absent.
+pub(in crate::transaction::declarative) struct ClusteringProviderCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct ClusteringProviderError {
+    provider: String,
+}
+
+impl StagedDataCheck for ClusteringProviderCheck {
+    type ErrorInfo = ClusteringProviderError;
+
+    const NAME: &'static str = "clusteringProviderError";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.clustering_provider_error.as_ref()
+    }
+
+    fn project_error(&self) -> Expression {
+        Expression::struct_with_nullability_from(
+            [col!("clusteringProvider")],
+            Expression::from(col!("clusteringProvider").is_not_null()),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "clusteringProvider requires the 'clustering' writer feature; got '{}'",
+            sample.provider
+        )))
     }
 }
 
