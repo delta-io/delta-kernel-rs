@@ -88,16 +88,17 @@ message WriteJsonNode {
   bool ordered = 4;
 }
 
+message StatsAgg {
+  string name = 1;
+  Agg agg = 2;
+}
+
 message WriteParquetNode {
   string file_path = 1;
   // All input columns in order, with matching names, types and nullability; supplies file metadata.
   delta.kernel.schema.StructType write_schema = 2;
   bool overwrite = 3;
   bool ordered = 4;
-  message StatsAgg {
-    string name = 1;
-    Agg agg = 2;
-  }
   // Named aggregates over all input rows; output columns follow file metadata.
   repeated StatsAgg stats_agg = 5;
   // Output schema of the relation containing file descriptors (location, size, last_modified)
@@ -107,6 +108,25 @@ message WriteParquetNode {
   // Consumers MUST reject present *_UNSPECIFIED and unrecognized values.
   optional ParquetCompressionCodec compression_codec = 7;
   optional ParquetDataPageFormat data_page_format = 8;
+}
+
+// Inputs that execute no rows produce no files or descriptors.
+message WriteMultiParquetFilesNode {
+  // Schema of every input column, including file metadata.
+  delta.kernel.schema.StructType write_schema = 1;
+  string base_url = 2;
+  // Positive soft row-count target; files may exceed it at batch boundaries.
+  // Absent uses engine policy.
+  optional uint64 target_rows_per_file = 3;
+  // Same physical option semantics as WriteParquetNode.
+  optional ParquetCompressionCodec compression_codec = 5;
+  optional ParquetDataPageFormat data_page_format = 6;
+  // Required naming strategy for emitted files.
+  FileNamer file_namer = 7;
+  // Named aggregates evaluated separately for each output file.
+  repeated StatsAgg stats_agg = 8;
+  // File descriptors followed by configured statistics, resolved by the plan builder.
+  delta.kernel.schema.StructType output_schema = 9;
 }
 
 enum ParquetCompressionCodec {
@@ -269,6 +289,7 @@ message Operator {
     // Sinks (write nodes)
     WriteJsonNode write_json = 11;
     WriteParquetNode write_parquet = 13;
+    WriteMultiParquetFilesNode write_multi_parquet_files = 15;
   }
 }
 
