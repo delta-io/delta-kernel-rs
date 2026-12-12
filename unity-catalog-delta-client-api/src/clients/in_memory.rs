@@ -133,7 +133,7 @@ impl InMemoryUpdateTableClient {
     /// Maps a table name to an existing UUID. Register a different UUID to model table replacement.
     pub fn register_table_name(
         &self,
-        target: TableIdentifier,
+        table_identifier: TableIdentifier,
         table_id: impl Into<String>,
     ) -> Result<()> {
         let table_id = table_id.into();
@@ -143,7 +143,7 @@ impl InMemoryUpdateTableClient {
         self.table_ids_by_name
             .write()
             .unwrap()
-            .insert(target, table_id);
+            .insert(table_identifier, table_id);
         Ok(())
     }
 
@@ -193,14 +193,14 @@ impl LoadTableClient for InMemoryUpdateTableClient {
         schema: &str,
         table: &str,
     ) -> Result<LoadTableResponse> {
-        let target = TableIdentifier::new(catalog, schema, table);
+        let table_identifier = TableIdentifier::new(catalog, schema, table);
         let table_id = self
             .table_ids_by_name
             .read()
             .unwrap()
-            .get(&target)
+            .get(&table_identifier)
             .cloned()
-            .ok_or_else(|| Error::TableNotFound(target.to_string()))?;
+            .ok_or_else(|| Error::TableNotFound(table_identifier.to_string()))?;
         self.load_table_response(&table_id, "memory:///")
     }
 }

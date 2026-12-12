@@ -1,14 +1,20 @@
 //! Error classification and diagnostics for UC operations.
 
-use delta_kernel::{Error, KernelError as DeltaError};
+use delta_kernel::{Error, KernelError as DeltaError, Result, Version};
 use unity_catalog_delta_client_api::Error as ClientError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CatalogReadError {
     #[error("UC commit-history read failed: {0}")]
     Request(#[from] ClientError),
-    #[error("Catalog commit-history response identifies a different table")]
-    TableIdMismatch,
+    #[error(
+        "Catalog commit-history response identifies a different table: expected \
+         '{expected_table_id}' but found '{actual_table_id}'"
+    )]
+    TableIdMismatch {
+        expected_table_id: String,
+        actual_table_id: String,
+    },
     #[error("Catalog table-load response omitted latest-table-version")]
     MissingLatestVersion,
 }
@@ -24,6 +30,17 @@ impl From<CatalogReadError> for Error {
             }
             .into(),
         }
+    }
+}
+
+pub(crate) fn first_missing_version(error: Error, start_version: Version) -> Result<Version> {
+    match &error {
+        Error::Kernel(source) => match source.without_backtrace() {
+            DeltaError::MissingVersion(version) => Ok(*version),
+            DeltaError::EmptyLog | DeltaError::StartVersionNotFound { .. } => Ok(start_version),
+            _ => Err(error),
+        },
+        _ => Err(error),
     }
 }
 

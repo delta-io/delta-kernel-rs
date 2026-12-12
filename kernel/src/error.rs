@@ -308,6 +308,20 @@ pub enum KernelError {
         source: BoxedError,
     },
 
+    /// A committer requires an async runtime, but none is available to the caller.
+    #[error("Committer async runtime unavailable: {source}")]
+    CommitterRuntimeUnavailable {
+        /// The runtime lookup failure.
+        source: BoxedError,
+    },
+
+    /// A committer caught a panic while executing an operation.
+    #[error("Committer operation panicked: {message}")]
+    CommitterPanicked {
+        /// The panic message, or an indication that the payload was not a string.
+        message: String,
+    },
+
     /// An error involving the maximum catalog-ratified version when building a snapshot.
     #[error("Max catalog version error: {0}")]
     MaxCatalogVersion(String),
