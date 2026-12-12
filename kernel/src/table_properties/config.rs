@@ -196,8 +196,8 @@ pub(crate) fn validate_property_values_for_update(
 
 /// Rejects `table_properties` where log retention is shorter than deleted-file retention.
 ///
-/// Absent keys use the defaults (`interval 30 days` and `interval 1 week`). Compare whole
-/// milliseconds, as Delta Spark does. Run after [`validate_property_values_for_create`].
+/// Absent keys use the defaults (`interval 30 days` and `interval 1 week`).
+/// Run after [`validate_property_values_for_create`].
 pub(crate) fn validate_log_and_deleted_file_retention(
     table_properties: &HashMap<String, String>,
 ) -> KernelResult<()> {
@@ -431,7 +431,7 @@ fn check_log_and_deleted_file_retention(
         operation,
     )?;
 
-    if log.as_millis() < deleted.as_millis() {
+    if log < deleted {
         let log_present = table_properties.contains_key(LOG_RETENTION_DURATION);
         let message = if log_present {
             format!(
@@ -809,9 +809,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::same_millisecond("1000 microseconds", "1001 microseconds", true)]
+    #[case::shorter("interval 1000 microseconds", "interval 1001 microseconds", false)]
+    #[case::equal("interval 1001 microseconds", "interval 1001 microseconds", true)]
+    #[case::longer("interval 1001 microseconds", "interval 1000 microseconds", true)]
     #[case::different_millisecond("999 microseconds", "1000 microseconds", false)]
-    fn retention_ordering_uses_whole_milliseconds(
+    fn retention_ordering_compares_full_durations(
         #[case] log_retention: &str,
         #[case] deleted_file_retention: &str,
         #[case] accepted: bool,
@@ -840,14 +842,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn update_retention_check_accepts_unchanged_stored_nanoseconds() {
+    #[rstest]
+    #[case("0 seconds", false)]
+    #[case("1 microsecond", true)]
+    fn update_compares_stored_nanoseconds(#[case] log_retention: &str, #[case] accepted: bool) {
         let existing = HashMap::from([(
             DELETED_FILE_RETENTION_DURATION.to_owned(),
             "interval 5 nanoseconds".to_owned(),
         )]);
-        let adds = HashMap::from([(LOG_RETENTION_DURATION.to_owned(), "0 seconds".to_owned())]);
-        validate_retention_for_property_adds(&existing, &adds).unwrap();
+        let adds = HashMap::from([(LOG_RETENTION_DURATION.to_owned(), log_retention.to_owned())]);
+        assert_eq!(
+            validate_retention_for_property_adds(&existing, &adds).is_ok(),
+            accepted
+        );
     }
 
     #[test]

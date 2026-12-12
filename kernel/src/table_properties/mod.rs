@@ -95,9 +95,8 @@ pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = "delta.fileType.writeLocation"
 /// construction with [`KernelError::ParseIntervalError`]. An absent property has a `None` field.
 ///
 /// Retention fields expose the parsed [`Duration`], including sub-millisecond precision.
-/// Expiration and the write-time comparison of log and deleted-file retention truncate each
-/// duration to whole milliseconds. For example, `1001 microseconds` counts as one millisecond
-/// in those comparisons.
+/// CREATE and ALTER compare log retention and deleted-file retention at their full parsed
+/// precision. Expiration calculations use whole milliseconds.
 ///
 /// Reference: <https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala>
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
