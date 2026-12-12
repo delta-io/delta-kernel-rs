@@ -308,7 +308,7 @@ public final class KernelMetricsImpl {
     }
 
     private static Optional<String> copyCorrelationId(Pointer pointer, long length) {
-        // Native None is (dangling, 0); Some("") also has length 0 and is treated as absent.
+        // Native None arrives as (null, 0); Some("") also has length 0 and is treated as absent.
         if (length == 0) return Optional.empty();
         Objects.requireNonNull(pointer, "correlationId");
         return Optional.of(FfiStrings.readUtf8(pointer, length));
