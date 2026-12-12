@@ -93,13 +93,24 @@ bool enable_metrics_reporting(MetricsEventFn callback) {
   return true;
 }
 
-static const MetricId expected_metric_id = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}};
+#define EXPECTED_METRIC_ID_BYTES {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+static const MetricId expected_metric_id = {EXPECTED_METRIC_ID_BYTES};
+static const MetricContext expected_metric_context = {
+    .operation_id = {EXPECTED_METRIC_ID_BYTES},
+    .correlation_id = {.tag = SomeKernelStringSlice, .some = {"request", 7}},
+    .table_id = {.tag = NoneKernelStringSlice},
+    .table_path = {.tag = NoneKernelStringSlice}};
+static bool expected_correlation_absent;
 
 static void check_metric_context(const MetricId* operation_id, const char* correlation_id,
                                  uintptr_t correlation_id_len) {
   assert(operation_id != NULL);
   assert(memcmp(operation_id, &expected_metric_id, sizeof(expected_metric_id)) == 0);
-  assert(correlation_id_len == 7 && memcmp(correlation_id, "request", 7) == 0);
+  if (expected_correlation_absent) {
+    assert(correlation_id == NULL && correlation_id_len == 0);
+  } else {
+    assert(correlation_id_len == 7 && memcmp(correlation_id, "request", 7) == 0);
+  }
   metric_events_received++;
 }
 
@@ -309,8 +320,7 @@ static void test_metric_payloads(void) {
       receive_scan_plan_generation));
   MetricEvent reads[] = {
       {.tag = MetricEventLogSegmentLoadSuccess,
-       .log_segment_load_success = {.operation_id = expected_metric_id,
-                                    .correlation_id = {"request", 7},
+       .log_segment_load_success = {.ctx = expected_metric_context,
                                     .table_type = 0,
                                     .load_type = 0,
                                     .duration_ns = 1,
@@ -320,53 +330,41 @@ static void test_metric_payloads(void) {
                                     .has_crc = true,
                                     .crc_versions_behind = 5}},
       {.tag = MetricEventLogSegmentLoadFailure,
-       .log_segment_load_failure = {.operation_id = expected_metric_id,
-                                    .correlation_id = {"request", 7},
+       .log_segment_load_failure = {.ctx = expected_metric_context,
                                     .table_type = TableTypePathBased,
                                     .load_type = LogSegmentLoadTypeUnknown}},
       {.tag = MetricEventProtocolMetadataLoadSuccess,
-       .protocol_metadata_load_success = {.operation_id = expected_metric_id,
-                                          .correlation_id = {"request", 7},
+       .protocol_metadata_load_success = {.ctx = expected_metric_context,
                                           .table_type = 0,
                                           .load_type = 0,
                                           .source = 3,
                                           .duration_ns = 1}},
       {.tag = MetricEventProtocolMetadataLoadFailure,
-       .protocol_metadata_load_failure = {.operation_id = expected_metric_id,
-                                          .correlation_id = {"request", 7},
+       .protocol_metadata_load_failure = {.ctx = expected_metric_context,
                                           .table_type = TableTypeCatalogManaged,
                                           .load_type = LogSegmentLoadTypeUnknown}},
       {.tag = MetricEventSnapshotBuildSuccess,
-       .snapshot_build_success = {.operation_id = expected_metric_id,
-                                  .correlation_id = {"request", 7},
+       .snapshot_build_success = {.ctx = expected_metric_context,
                                   .version = 42,
                                   .table_type = 0,
                                   .load_type = 0,
                                   .duration_ns = 1}},
       {.tag = MetricEventSnapshotBuildFailure,
-       .snapshot_build_failure = {.operation_id = expected_metric_id,
-                                  .correlation_id = {"request", 7},
+       .snapshot_build_failure = {.ctx = expected_metric_context,
                                   .table_type = TableTypeCatalogManaged,
                                   .load_type = SnapshotLoadTypeUnknown}},
       {.tag = MetricEventDomainMetadataLoadSuccess,
-       .domain_metadata_load_success = {.operation_id = expected_metric_id,
-                                        .correlation_id = {"request", 7},
+       .domain_metadata_load_success = {.ctx = expected_metric_context,
                                         .from_cache = true,
                                         .num_domains_returned = 17,
                                         .duration_ns = 19}},
       {.tag = MetricEventDomainMetadataLoadFailure,
-       .domain_metadata_load_failure = {.operation_id = expected_metric_id,
-                                        .correlation_id = {"request", 7}}},
+       .domain_metadata_load_failure = {.ctx = expected_metric_context}},
       {.tag = MetricEventCrcReadSuccess,
-       .crc_read_success = {.operation_id = expected_metric_id,
-                            .correlation_id = {"request", 7},
-                            .bytes_read = 11,
-                            .duration_ns = 13}},
-      {.tag = MetricEventCrcReadFailure,
-       .crc_read_failure = {.operation_id = expected_metric_id, .correlation_id = {"request", 7}}},
+       .crc_read_success = {.ctx = expected_metric_context, .bytes_read = 11, .duration_ns = 13}},
+      {.tag = MetricEventCrcReadFailure, .crc_read_failure = {.ctx = expected_metric_context}},
       {.tag = MetricEventScanMetadataCompleted,
-       .scan_metadata_completed = {.operation_id = expected_metric_id,
-                                   .correlation_id = {"request", 7},
+       .scan_metadata_completed = {.ctx = expected_metric_context,
                                    .table_type = 0,
                                    .duration_ns = 1,
                                    .num_add_files_seen = 2,
@@ -386,15 +384,13 @@ static void test_metric_payloads(void) {
   for (expected_outcome = ScanPlanOutcomePlan; expected_outcome <= ScanPlanOutcomeError;
        expected_outcome++) {
     int before = metric_events_received;
-    metric_callback(
-        (MetricEvent){.tag = MetricEventScanPlanGenerationCompleted,
-                      .scan_plan_generation_completed = {.operation_id = expected_metric_id,
-                                                         .correlation_id = {"request", 7},
-                                                         .outcome = expected_outcome,
-                                                         .duration_ns = UINT64_MAX,
-                                                         .num_plan_nodes = 3,
-                                                         .total_json_bytes = 5,
-                                                         .total_parquet_bytes = 7}});
+    metric_callback((MetricEvent){.tag = MetricEventScanPlanGenerationCompleted,
+                                  .scan_plan_generation_completed = {.ctx = expected_metric_context,
+                                                                     .outcome = expected_outcome,
+                                                                     .duration_ns = UINT64_MAX,
+                                                                     .num_plan_nodes = 3,
+                                                                     .total_json_bytes = 5,
+                                                                     .total_parquet_bytes = 7}});
     assert(metric_events_received == before + 1);
   }
   for (expected_outcome = 0; expected_outcome < 2; expected_outcome++) {
@@ -432,8 +428,7 @@ static void test_metric_payloads(void) {
   for (expected_outcome = LastCheckpointReadOutcomeSuccess;
        expected_outcome <= LastCheckpointReadOutcomeUnknown; expected_outcome++) {
     MetricEvent read = {.tag = MetricEventLastCheckpointReadCompleted,
-                        .last_checkpoint_read_completed = {.operation_id = expected_metric_id,
-                                                           .correlation_id = {"request", 7},
+                        .last_checkpoint_read_completed = {.ctx = expected_metric_context,
                                                            .outcome = expected_outcome,
                                                            .duration_ns = UINT64_MAX}};
     metric_callback(read);
@@ -448,7 +443,15 @@ static void test_metric_payloads(void) {
     reads[5].snapshot_build_failure.duration_ns = expected_failure_duration;
     metric_callback(reads[5]);
   }
-  assert(metric_events_received == 34);
+  /* An absent correlation ID reaches the callback as (NULL, 0) without reading its payload. */
+  MetricEvent anonymous = {.tag = MetricEventCrcReadFailure,
+                           .crc_read_failure = {.ctx = expected_metric_context}};
+  anonymous.crc_read_failure.ctx.correlation_id = (OptionalValueKernelStringSlice){
+      .tag = NoneKernelStringSlice, .some = {(const char*)UINTPTR_MAX, UINTPTR_MAX}};
+  expected_correlation_absent = true;
+  metric_callback(anonymous);
+  expected_correlation_absent = false;
+  assert(metric_events_received == 35);
 }
 
 static int checkpoint_type_case;
