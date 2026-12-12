@@ -9,13 +9,52 @@ Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
 
 Post `/review` on a PR, on its own line. It posts findings on changed lines where possible.
 Eligible small follow-up updates use incremental review. Use `/review full` to force a full
-code review after a redesign.
+code review after a redesign. When the final review App is configured, every run is a full review.
 
 Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.
-Pushes do not request another review. Comment commands require write-or-higher permission or an
-`AI_REVIEW_ALLOWLIST` entry. In the Actions "AI PR Review" workflow, users with write-or-higher
-permission can also dispatch a run with `pr` and `full_review` (default `false`). Unknown comment
-options fail the run.
+With the optional final review App enabled, pushes also request a full review. Comment commands
+require write-or-higher permission or an `AI_REVIEW_ALLOWLIST` entry. In the Actions
+"AI PR Review" workflow, users with write-or-higher permission can also dispatch a run with `pr`
+and `full_review` (default `false`). Unknown comment options fail the run.
+
+## Final review App
+
+A maintainer can register a dedicated GitHub App (for example, `delta-kernel-final-review`).
+Disable webhooks, grant **Pull requests: Read and write**, and install the App on this repository.
+Set the Actions repository variable `FINAL_REVIEW_APP_ID` to the App's **client ID**. Create a
+GitHub Environment named `final-review`, restrict its deployment branches to the default branch,
+and store the App's generated PEM private key there as the secret `FINAL_REVIEW_APP_KEY`. Only the
+`approve` job runs in that Environment, so no other job or ref can read the key. The workflow uses
+the existing AI gateway configuration. Enable stale approval dismissal in branch protection if a
+new push should invalidate approvals for merge purposes. The project still requires code-owner
+review.
+
+If `OMNIGENT_BOT_APP_ID` is also set, set `OMNIGENT_BOT_LOGIN` to that App's login. Besides
+history deduplication, it identifies the trusted waiting checks that the retry workflow follows.
+Verification and the retry workflow fail when it is missing instead of ignoring those checks.
+
+With the App configured, each eligible push or review request runs a full AI review. The App can
+approve an open, non-draft PR after the run publishes a complete review, as defined by the
+orchestrator's quorum rule, with zero remaining findings. It reads all public conversation
+comments, review bodies and inline comments, including outdated threads. Every thread must be
+resolved. A separate tool-free model checks requested fixes against the reviewed patch and pinned
+source around inline comments, including reverted files. Only a requested title or description
+change can be satisfied by the PR title or description. The workflow sends this evidence to the
+configured gateway, validates quoted fixes line by line against the evidence each decision names,
+and rechecks the title, description, discussion and commit before the
+`approve` job submits an approval pinned to that SHA.
+
+The App never approves a stacked child PR whose review boundary is an unmerged parent, because
+that review did not cover the full diff against the PR base. It also approves only from runs on
+the default branch ref. Automatic runs for a PR that targets another branch execute from that
+branch's ref, so they do not approve; a `/review full` comment runs from the default branch and
+can.
+
+A scheduled workflow checks twice an hour for clean AI reviews waiting on unresolved threads.
+Once the last thread closes, it reruns the original authorized workflow. To retry immediately,
+or after GitHub's 30-day rerun window, post `/review full`. The Actions log records why the
+stamp was withheld. An unavailable review, missing evidence or changed discussion requires a fresh
+successful verification.
 
 ## Components
 
@@ -374,7 +413,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/pr_diff.txt` | Selected-range fetch | Task builder reads the PR change patch; publication code also checks inline locations against it. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
 | `/tmp/review_diff.txt` | Task builder | Selected full or incremental patch used for code review. |
-| `/tmp/review_scope.json` | Task builder | Validation reads the incremental flag before preparing findings. |
+| `/tmp/review_scope.json` | Task builder | Validation reads the incremental flag, and final review reads the review base SHA. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds trusted root guidance for the two maintainer roles. |

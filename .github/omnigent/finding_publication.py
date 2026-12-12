@@ -44,11 +44,15 @@ _SUMMARY_HEADING = re.compile(
 
 
 class PublicationError(RuntimeError):
-    """A GitHub API operation failed; a timed-out comment write may still have succeeded."""
+    """A GitHub API operation failed; a timed-out comment write may still have succeeded.
 
-    def __init__(self, message: str, *, ambiguous: bool = True):
+    `status` is the HTTP status that `gh` reported, or None if none was observed.
+    """
+
+    def __init__(self, message: str, *, ambiguous: bool = True, status: int | None = None):
         super().__init__(message)
         self.ambiguous = ambiguous
+        self.status = status
 
 
 class GitHub:
@@ -56,33 +60,55 @@ class GitHub:
 
     def read(self, path: str) -> Any:
         """Read one GitHub API page, raising if the request fails or its JSON is unreadable."""
-        return self._call("GET", path)
+        return self._json(self._run(["gh", "api", "--method", "GET", path]))
 
     def write(self, method: str, path: str, payload: dict[str, Any]) -> Any:
         """Send a GitHub API write and return its JSON response.
 
         A transport failure does not establish whether GitHub accepted the write.
         """
-        return self._call(method, path, payload)
+        return self._json(self._run(["gh", "api", "--method", method, path, "--input", "-"],
+                                    json.dumps(payload)))
 
-    def _call(self, method: str, path: str, payload: Any = None) -> Any:
-        command = ["gh", "api", "--method", method, path]
-        if payload is not None:
-            command += ["--input", "-"]
+    def post_empty(self, path: str) -> None:
+        """POST without a body to an endpoint that returns an empty successful response."""
+        self._run(["gh", "api", "--method", "POST", path])
+
+    def pages(self, path: str, *arguments: str) -> list[Any]:
+        """Read every page of a REST path or GraphQL query as a list of page documents.
+
+        Pass `gh api` field arguments (for example `-f query=...`) after `path`. Any failed
+        page raises, so a caller never certifies a partial result.
+        """
+        return self._json(self._run(["gh", "api", "--paginate", "--slurp", path, *arguments],
+                                    timeout=300))
+
+    def _run(self, command: list[str], payload: str | None = None, timeout: int = 60) -> str:
         try:
             result = subprocess.run(
-                command, input=json.dumps(payload) if payload is not None else None,
-                capture_output=True, text=True, timeout=60, check=False,
+                command, input=payload, capture_output=True, text=True, timeout=timeout,
+                check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PublicationError("GitHub response was not observed") from error
         if result.returncode:
-            rejected = re.search(r"HTTP (?:400|401|403|404|409|410|422|429)\b", result.stderr)
-            raise PublicationError("GitHub request failed", ambiguous=not bool(rejected))
+            found = re.search(r"HTTP ([0-9]{3})\b", result.stderr)
+            status = int(found[1]) if found else None
+            rejected = status in {400, 401, 403, 404, 409, 410, 422, 429}
+            raise PublicationError("GitHub request failed", ambiguous=not rejected, status=status)
+        return result.stdout
+
+    @staticmethod
+    def _json(text: str) -> Any:
         try:
-            return json.loads(result.stdout)
+            return json.loads(text)
         except ValueError as error:
             raise PublicationError("GitHub returned an unreadable response") from error
+
+
+def normalize_login(login: Any) -> str:
+    """Return a GitHub login or App slug in comparison form: case-folded, without `[bot]`."""
+    return login.casefold().removesuffix("[bot]") if isinstance(login, str) else ""
 
 
 def collect_findings(review: str, structured: Any) -> tuple[list[dict[str, Any]], list[str]]:
@@ -413,10 +439,8 @@ def _pages(github: Any, path: str) -> list[dict[str, Any]]:
 
 def _trusted(item: dict[str, Any], logins: list[str]) -> bool:
     user = item.get("user") or {}
-    def normalize(login: Any) -> str:
-        return login.casefold().removesuffix("[bot]") if isinstance(login, str) else ""
-    return user.get("type") == "Bot" and normalize(user.get("login")) in {
-        normalize(login) for login in logins
+    return user.get("type") == "Bot" and normalize_login(user.get("login")) in {
+        normalize_login(login) for login in logins
     }
 
 
