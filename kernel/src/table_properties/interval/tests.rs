@@ -2,89 +2,6 @@ use rstest::rstest;
 
 use super::*;
 
-#[test]
-fn test_parse_interval() {
-    assert_eq!(
-        parse_stored_interval("interval 123 nanosecond").unwrap(),
-        Duration::from_nanos(123)
-    );
-
-    assert_eq!(
-        parse_stored_interval("interval 123 nanoseconds").unwrap(),
-        Duration::from_nanos(123)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 microsecond").unwrap(),
-        Duration::from_micros(123)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 microseconds").unwrap(),
-        Duration::from_micros(123)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 millisecond").unwrap(),
-        Duration::from_millis(123)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 milliseconds").unwrap(),
-        Duration::from_millis(123)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 second").unwrap(),
-        Duration::from_secs(123)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 seconds").unwrap(),
-        Duration::from_secs(123)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 minute").unwrap(),
-        Duration::from_secs(123 * 60)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 minutes").unwrap(),
-        Duration::from_secs(123 * 60)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 hour").unwrap(),
-        Duration::from_secs(123 * 3600)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 hours").unwrap(),
-        Duration::from_secs(123 * 3600)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 day").unwrap(),
-        Duration::from_secs(123 * 86400)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 days").unwrap(),
-        Duration::from_secs(123 * 86400)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 week").unwrap(),
-        Duration::from_secs(123 * 604800)
-    );
-
-    assert_eq!(
-        parse_interval("interval 123 week").unwrap(),
-        Duration::from_secs(123 * 604800)
-    );
-}
-
 #[rstest]
 #[case::week("wEeK", Duration::from_secs(604_800))]
 #[case::day("dAy", Duration::from_secs(86_400))]
@@ -362,6 +279,7 @@ fn rejects_out_of_range_field_totals(#[case] input: &str) {
 }
 
 #[rstest]
+#[case::legacy_nanosecond("interval 5 nanosecond", Duration::from_nanos(5))]
 #[case::legacy_nanoseconds("interval 5 nanoseconds", Duration::from_nanos(5))]
 #[case::legacy_tab_after_prefix("interval\t7 days", Duration::from_secs(7 * 86_400))]
 #[case::legacy_wide_seconds("interval 9223372036854775807 seconds", Duration::from_secs(i64::MAX as u64))]
