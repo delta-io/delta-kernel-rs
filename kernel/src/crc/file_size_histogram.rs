@@ -203,8 +203,16 @@ impl FileSizeHistogram {
             ))
         );
         let idx = self.get_bin_index(file_size);
-        self.file_counts[idx] += 1;
-        self.total_bytes[idx] += file_size;
+        let (Some(count), Some(bytes)) = (
+            self.file_counts[idx].checked_add(1),
+            self.total_bytes[idx].checked_add(file_size),
+        ) else {
+            return Err(KernelError::internal_error(format!(
+                "Insert would overflow the counts or bytes at bin {idx}"
+            )));
+        };
+        self.file_counts[idx] = count;
+        self.total_bytes[idx] = bytes;
         Ok(())
     }
 
@@ -222,21 +230,37 @@ impl FileSizeHistogram {
             ))
         );
         let idx = self.get_bin_index(file_size);
-        self.file_counts[idx] -= 1;
-        self.total_bytes[idx] -= file_size;
+        let (Some(count), Some(bytes)) = (
+            self.file_counts[idx].checked_sub(1),
+            self.total_bytes[idx].checked_sub(file_size),
+        ) else {
+            return Err(KernelError::internal_error(format!(
+                "Remove would overflow the counts or bytes at bin {idx}"
+            )));
+        };
+        self.file_counts[idx] = count;
+        self.total_bytes[idx] = bytes;
         Ok(())
     }
 
     /// Adds each source bin, allowing negative results while building a delta.
     /// Both histograms must have the same bin boundaries.
-    pub(crate) fn accumulate(&mut self, source: &Self) {
+    ///
+    /// Returns an error if any bin would overflow. `self` may then be partially updated and
+    /// should be discarded.
+    pub(crate) fn try_accumulate(&mut self, source: &Self) -> KernelResult<()> {
         debug_assert_eq!(self.sorted_bin_boundaries, source.sorted_bin_boundaries);
-        for (target, source) in self.file_counts.iter_mut().zip(&source.file_counts) {
-            *target += source;
+        let targets = self
+            .file_counts
+            .iter_mut()
+            .chain(self.total_bytes.iter_mut());
+        let sources = source.file_counts.iter().chain(&source.total_bytes);
+        for (target, source) in targets.zip(sources) {
+            *target = target.checked_add(*source).ok_or_else(|| {
+                KernelError::internal_error("Accumulate would overflow the counts or bytes")
+            })?;
         }
-        for (target, source) in self.total_bytes.iter_mut().zip(&source.total_bytes) {
-            *target += source;
-        }
+        Ok(())
     }
 
     /// Applies a delta histogram element-wise to this histogram. Both must have the same bin
@@ -427,6 +451,52 @@ mod tests {
     }
 
     // ===== try_apply_delta =====
+
+    #[rstest]
+    #[case::count_overflow(i64::MAX, 0, 0)]
+    #[case::bytes_overflow(0, i64::MAX, 1)]
+    fn insert_rejects_overflow(#[case] count: i64, #[case] bytes: i64, #[case] file_size: i64) {
+        let mut hist =
+            FileSizeHistogram::try_new(vec![0, 100], vec![count, 0], vec![bytes, 0]).unwrap();
+        assert_result_error_with_message(hist.insert(file_size), "would overflow");
+    }
+
+    #[rstest]
+    #[case::count_overflow(i64::MIN, 0, 0)]
+    #[case::bytes_overflow(0, i64::MIN, 1)]
+    fn remove_rejects_overflow(#[case] count: i64, #[case] bytes: i64, #[case] file_size: i64) {
+        let mut hist =
+            FileSizeHistogram::try_new(vec![0, 100], vec![count, 0], vec![bytes, 0]).unwrap();
+        assert_result_error_with_message(hist.remove(file_size), "would overflow");
+    }
+
+    #[test]
+    fn try_accumulate_allows_negative_bins() {
+        let mut target =
+            FileSizeHistogram::try_new(vec![0, 100], vec![1, 2], vec![10, 200]).unwrap();
+        let source = FileSizeHistogram::try_new(vec![0, 100], vec![-3, 1], vec![-30, 100]).unwrap();
+        target.try_accumulate(&source).unwrap();
+        assert_eq!(target.file_counts, vec![-2, 3]);
+        assert_eq!(target.total_bytes, vec![-20, 300]);
+    }
+
+    #[rstest]
+    #[case::count_overflow((i64::MAX, 0), (1, 0))]
+    #[case::count_underflow((i64::MIN, 0), (-1, 0))]
+    #[case::bytes_overflow((0, i64::MAX), (0, 1))]
+    #[case::bytes_underflow((0, i64::MIN), (0, -1))]
+    fn try_accumulate_rejects_overflow(
+        #[case] (target_count, target_bytes): (i64, i64),
+        #[case] (source_count, source_bytes): (i64, i64),
+    ) {
+        let mut target =
+            FileSizeHistogram::try_new(vec![0, 100], vec![0, target_count], vec![0, target_bytes])
+                .unwrap();
+        let source =
+            FileSizeHistogram::try_new(vec![0, 100], vec![0, source_count], vec![0, source_bytes])
+                .unwrap();
+        assert_result_error_with_message(target.try_accumulate(&source), "would overflow");
+    }
 
     #[test]
     fn try_apply_delta_combines_counts_and_bytes() {

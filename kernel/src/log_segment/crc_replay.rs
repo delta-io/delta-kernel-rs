@@ -489,8 +489,11 @@ impl CrcReplayAccumulator {
         };
         fs.gross_add_files += 1;
         fs.gross_add_bytes += size_to_u64(size)?;
-        if let Some(hist) = fs.net_histogram.as_mut() {
-            hist.insert(size)?;
+        if let Some(hist) = fs.net_histogram.as_mut()
+            && let Err(e) = hist.insert(size)
+        {
+            warn!("CRC reverse-replay: dropping file size histogram: {e}");
+            fs.net_histogram = None;
         }
         Ok(())
     }
@@ -515,8 +518,11 @@ impl CrcReplayAccumulator {
                 };
                 fs.gross_remove_files += 1;
                 fs.gross_remove_bytes += size_to_u64(s)?;
-                if let Some(hist) = fs.net_histogram.as_mut() {
-                    hist.remove(s)?;
+                if let Some(hist) = fs.net_histogram.as_mut()
+                    && let Err(e) = hist.remove(s)
+                {
+                    warn!("CRC reverse-replay: dropping file size histogram: {e}");
+                    fs.net_histogram = None;
                 }
             }
             None => {
@@ -943,8 +949,8 @@ mod tests {
         acc.process_commit_file_end();
         let delta = acc.into_crc_delta();
         assert_eq!(delta.is_incremental_safe, is_safe);
-        assert_eq!(delta.file_stats.net_files(), expected_files);
-        assert_eq!(delta.file_stats.net_bytes(), expected_bytes);
+        assert_eq!(delta.file_stats.net_files(), Some(expected_files));
+        assert_eq!(delta.file_stats.net_bytes(), Some(expected_bytes));
         let logs = logging.logs();
         assert_eq!(logs.matches("duplicate commitInfo").count(), 1, "{logs}");
         assert!(logs.contains("commit at v2.json"), "{logs}");
@@ -1020,8 +1026,8 @@ mod tests {
         acc.on_add(100).unwrap();
         acc.on_add(200).unwrap();
         acc.process_commit_file_end();
-        assert_eq!(acc.delta.file_stats.net_files(), 2);
-        assert_eq!(acc.delta.file_stats.net_bytes(), 300);
+        assert_eq!(acc.delta.file_stats.net_files(), Some(2));
+        assert_eq!(acc.delta.file_stats.net_bytes(), Some(300));
         assert!(acc.delta.is_incremental_safe);
     }
 
@@ -1041,8 +1047,8 @@ mod tests {
         let mut acc = CrcReplayAccumulator::new(None);
         acc.on_remove("p", Some(50)).unwrap();
         acc.process_commit_file_end();
-        assert_eq!(acc.delta.file_stats.net_files(), -1);
-        assert_eq!(acc.delta.file_stats.net_bytes(), -50);
+        assert_eq!(acc.delta.file_stats.net_files(), Some(-1));
+        assert_eq!(acc.delta.file_stats.net_bytes(), Some(-50));
         assert!(acc.delta.is_incremental_safe);
     }
 
@@ -1121,8 +1127,8 @@ mod tests {
         acc.on_add(42).unwrap();
         acc.process_commit_file_end();
         let delta = acc.into_crc_delta();
-        assert_eq!(delta.file_stats.net_files(), 1);
-        assert_eq!(delta.file_stats.net_bytes(), 42);
+        assert_eq!(delta.file_stats.net_files(), Some(1));
+        assert_eq!(delta.file_stats.net_bytes(), Some(42));
     }
 
     #[test]
@@ -1152,6 +1158,29 @@ mod tests {
     //
     // `SyncEngine` emits one batch per file, so multi-batch-per-file scenarios are only
     // reachable by driving the accumulator directly.
+
+    #[rstest::rstest]
+    fn histogram_bin_overflow_drops_histogram(#[values(false, true)] is_remove: bool) {
+        let histogram = FileSizeHistogram::create_empty_with_boundaries(vec![0, 150]).unwrap();
+        let mut acc = CrcReplayAccumulator::new(Some(histogram));
+        acc.process_batch_start("v1.json");
+        acc.on_commit_info_without_lmc(Some("WRITE"), None);
+        for _ in 0..2 {
+            if is_remove {
+                acc.on_remove("a", Some(i64::MAX)).unwrap();
+            } else {
+                acc.on_add(i64::MAX).unwrap();
+            }
+        }
+        acc.process_commit_file_end();
+        let delta = acc.into_crc_delta();
+        assert!(delta.is_incremental_safe);
+        assert_eq!(delta.file_stats.net_histogram, None);
+        assert_eq!(
+            delta.file_stats.net_files(),
+            Some(if is_remove { -2 } else { 2 })
+        );
+    }
 
     #[rstest::rstest]
     #[case::ignore_adds("LIQUID TAGGING", &[1000])]
@@ -1193,10 +1222,13 @@ mod tests {
         acc.process_commit_file_end();
         let delta = acc.into_crc_delta();
         assert!(delta.is_incremental_safe);
-        assert_eq!(delta.file_stats.net_files(), expected_sizes.len() as i64);
+        assert_eq!(
+            delta.file_stats.net_files(),
+            Some(expected_sizes.len() as i64)
+        );
         assert_eq!(
             delta.file_stats.net_bytes(),
-            expected_sizes.iter().sum::<i64>()
+            Some(expected_sizes.iter().sum::<i64>())
         );
         for &size in expected_sizes {
             expected_histogram.insert(size).unwrap();
@@ -1224,8 +1256,8 @@ mod tests {
         acc.process_commit_file_end();
         let delta = acc.into_crc_delta();
         assert!(delta.is_incremental_safe);
-        assert_eq!(delta.file_stats.net_files(), 0);
-        assert_eq!(delta.file_stats.net_bytes(), 0);
+        assert_eq!(delta.file_stats.net_files(), Some(0));
+        assert_eq!(delta.file_stats.net_bytes(), Some(0));
         assert_eq!(
             delta.file_stats.net_histogram,
             Some(FileSizeHistogram::create_default())
