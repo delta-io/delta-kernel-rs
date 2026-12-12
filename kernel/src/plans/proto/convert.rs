@@ -15,10 +15,10 @@ use super::{
 use crate::expressions::{
     ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CastMode,
     ColumnName, DecimalData, Expression, ExpressionFieldPatch, ExpressionStructPatch,
-    JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME, MapData,
-    MapToStructExpression, MapToStructOptions, OpaqueExpression, OpaquePredicate,
-    ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression, UnaryExpressionOp,
-    UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
+    JunctionPredicate, JunctionPredicateOp, MapData, MapToStructExpression, MapToStructOptions,
+    OpaqueExpression, OpaquePredicate, ParseJsonExpression, Predicate, Scalar, StructData,
+    UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression,
+    VariadicExpressionOp,
 };
 use crate::file_namer::FileNamer;
 use crate::plans::ir::nodes::{
@@ -545,10 +545,12 @@ impl From<&Predicate> for proto_expr::Predicate {
             Predicate::Binary(binary) => Kind::Binary(Box::new(binary.into())),
             Predicate::Junction(junction) => Kind::Junction(junction.into()),
             Predicate::Opaque(opaque) => Kind::Opaque(opaque.into()),
-            // No proto node for Mumbling bitmap lookups; serialize as an opaque unknown.
-            Predicate::MumblingBitmapContains(_) => {
-                Kind::Unknown(MUMBLING_BITMAP_CONTAINS_NAME.to_string())
-            }
+            Predicate::MumblingBitmapContains(contains) => Kind::MumblingBitmapContains(Box::new(
+                proto_expr::MumblingBitmapContainsPredicate {
+                    bitmap: contains.bitmap_bytes().to_vec(),
+                    value: Some(Box::new(contains.value().into())),
+                },
+            )),
             Predicate::Unknown(name) => Kind::Unknown(name.clone()),
         };
         proto_expr::Predicate { kind: Some(kind) }
@@ -2245,6 +2247,7 @@ mod tests {
     #[case(Predicate::from_expr(expr!(is_null(1))), "unary")]
     #[case(Predicate::from_expr(expr!(1 > 2)), "binary")]
     #[case(Predicate::from_expr(expr!(and(true, false))), "junction")]
+    #[case(Predicate::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("value")).unwrap(), "mumbling_bitmap_contains")]
     #[case(Predicate::opaque(TestOpaquePredOp, [lit(1)]), "opaque")]
     #[case(Predicate::Unknown("x".to_string()), "unknown")]
     fn from_predicate(#[case] pred: Predicate, #[case] expected: &str) {
@@ -2257,17 +2260,22 @@ mod tests {
             Kind::Junction(_) => "junction",
             Kind::Opaque(_) => "opaque",
             Kind::Unknown(_) => "unknown",
+            Kind::MumblingBitmapContains(_) => "mumbling_bitmap_contains",
         };
         assert_eq!(kind, expected);
     }
 
     #[test]
-    fn from_mumbling_bitmap_contains_lowers_to_unknown() {
-        let pred =
-            Predicate::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("value")).unwrap();
+    fn mumbling_bitmap_contains_preserves_bitmap_and_value_in_proto() {
+        let bitmap = encode_positions(&[1, 42, 1024]);
+        let pred = Predicate::try_mumbling_bitmap_contains(bitmap.clone(), col!("value")).unwrap();
+        let PredKind::MumblingBitmapContains(contains) = pred_kind_of(pred) else {
+            panic!("expected a Mumbling bitmap contains predicate");
+        };
+        assert_eq!(contains.bitmap, bitmap.as_ref());
         assert_eq!(
-            proto_expr::Predicate::from(&pred).kind,
-            Some(PredKind::Unknown("mumbling_bitmap_contains".to_string()))
+            *contains.value.unwrap(),
+            proto_expr::Expression::from(&col!("value"))
         );
     }
 
