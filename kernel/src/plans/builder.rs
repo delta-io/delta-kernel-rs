@@ -43,9 +43,10 @@ use delta_kernel_derive::internal_api;
 use url::Url;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin,
-    JoinKey, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin,
-    UnionAll, Values, WriteJson, WriteParquet, resolve_write_output_schema,
+    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FILES_META_SCHEMA, FileType,
+    Filter, InnerJoin, JoinKey, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
+    ScanParquet, SemiJoin, UnionAll, Values, WriteJson, WriteMultiParquetFiles, WriteParquet,
+    resolve_write_output_schema,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{
@@ -349,6 +350,36 @@ impl PlanBuilder {
             &FILE_META_SCHEMA,
         )?;
         Ok(Self::present(write.output_schema.clone(), write, present))
+    }
+
+    /// Writes engine-sized Parquet files with file metadata and per-file statistics.
+    /// Requires at least one present input. Inputs that execute zero rows produce no files or
+    /// output rows, while [`Self::write_parquet`] requires input rows.
+    /// The write schema must match every input column, with metadata as in
+    /// [`Self::write_parquet`]. See [`WriteMultiParquetFiles`] for naming and execution
+    /// requirements.
+    pub fn write_multi_parquet_files(
+        inputs: impl IntoIterator<Item = PlanBuilder>,
+        mut write: WriteMultiParquetFiles,
+    ) -> KernelResult<Self> {
+        if write.write_schema.num_fields() == 0 {
+            return Err(KernelError::schema(
+                "WriteParquet requires at least one field",
+            ));
+        }
+        let inputs = validate_write_inputs(inputs, &write.write_schema)?;
+        let Some((first, remaining)) = inputs.split_first() else {
+            return Err(KernelError::generic(
+                "WriteMultiParquetFiles requires at least one present input",
+            ));
+        };
+        write.output_schema = resolve_write_output_schema(
+            &first.schema,
+            remaining.iter().map(|input| &input.schema),
+            &write.stats_agg,
+            &FILES_META_SCHEMA,
+        )?;
+        Ok(Self::present(write.output_schema.clone(), write, inputs))
     }
 
     /// Keep rows where `predicate` holds. Output schema is unchanged. See [`Filter`].
@@ -1180,17 +1211,24 @@ mod tests {
     #[case::absent_inputs(vec![absent_src(), absent_src()])]
     fn write_rejects_empty_inputs(
         #[case] inputs: Vec<PlanBuilder>,
-        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+        #[values("json", "parquet", "multi_parquet_files")] writer: &str,
     ) -> KernelResult<()> {
         let path = Url::parse("memory:///output")?;
-        let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
-            FileType::Parquet => {
-                PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
-            }
+        let result = match writer {
+            "json" => PlanBuilder::write_json(inputs, path, false, false),
+            "parquet" => PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path)),
+            "multi_parquet_files" => PlanBuilder::write_multi_parquet_files(
+                inputs,
+                WriteMultiParquetFiles::try_new(
+                    id_schema(),
+                    Url::parse("memory:///files/")?,
+                    crate::plans::FileNamer::UuidParquet { prefix: None },
+                    [],
+                )?,
+            ),
+            _ => panic!("unexpected writer {writer}"),
         };
-        assert!(matches!(result, Err(KernelError::Generic(message))
-            if message.contains("at least one input")));
+        assert_result_error_with_message(result, "at least one");
         Ok(())
     }
 
@@ -1205,15 +1243,23 @@ mod tests {
     #[case::absent_unwritten_field(absent_over(schema_ref! { nullable "id": STRING, nullable "extra": LONG }))]
     fn write_rejects_mismatched_input_schema(
         #[case] other: PlanBuilder,
-        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+        #[values("json", "parquet", "multi_parquet_files")] writer: &str,
     ) -> KernelResult<()> {
         let path = Url::parse("memory:///output")?;
         let inputs = [vals(id_schema()), other];
-        let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
-            FileType::Parquet => {
-                PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
-            }
+        let result = match writer {
+            "json" => PlanBuilder::write_json(inputs, path, false, false),
+            "parquet" => PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path)),
+            "multi_parquet_files" => PlanBuilder::write_multi_parquet_files(
+                inputs,
+                WriteMultiParquetFiles::try_new(
+                    id_schema(),
+                    Url::parse("memory:///files/")?,
+                    crate::plans::FileNamer::UuidParquet { prefix: None },
+                    [],
+                )?,
+            ),
+            _ => panic!("unexpected writer {writer}"),
         };
         assert!(matches!(result, Err(KernelError::Schema(_))));
         Ok(())
@@ -1268,15 +1314,37 @@ mod tests {
     fn write_parquet_rejects_invalid_statistics(
         #[case] input_schema: SchemaRef,
         #[case] stats: Vec<StatsAgg>,
+        #[values(false, true)] multiple_files: bool,
     ) -> KernelResult<()> {
-        assert!(
+        let result = if multiple_files {
+            WriteMultiParquetFiles::try_new(
+                id_schema(),
+                Url::parse("memory:///files/")?,
+                crate::plans::FileNamer::UuidParquet { prefix: None },
+                stats,
+            )
+            .and_then(|write| PlanBuilder::write_multi_parquet_files([vals(input_schema)], write))
+        } else {
             PlanBuilder::write_parquet(
                 [vals(input_schema)],
                 WriteParquet::new(id_schema(), Url::parse("memory:///output")?)
                     .with_stats_agg(stats),
             )
-            .is_err()
-        );
+        };
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn write_multi_parquet_files_rejects_filename_statistic() -> KernelResult<()> {
+        let result = WriteMultiParquetFiles::try_new(
+            id_schema(),
+            Url::parse("memory:///files/")?,
+            crate::plans::FileNamer::UuidParquet { prefix: None },
+            [StatsAgg::new("file_name", Agg::CountStar)],
+        )
+        .and_then(|write| PlanBuilder::write_multi_parquet_files([vals(id_schema())], write));
+        assert!(result.is_err());
         Ok(())
     }
 
@@ -1295,16 +1363,50 @@ mod tests {
             schema! { not_null "a": LONG, nullable "b": LONG }
         )]
         target: StructType,
+        #[values(false, true)] multiple_files: bool,
     ) -> KernelResult<()> {
         let source = Arc::new(wrap(schema! { nullable "a": LONG, nullable "b": LONG }));
-        let result = PlanBuilder::write_parquet(
-            [vals(source)],
-            WriteParquet::new(
-                Arc::new(wrap(target)),
-                Url::parse("memory:///output.parquet")?,
-            ),
-        );
+        let target = Arc::new(wrap(target));
+        let result = if multiple_files {
+            PlanBuilder::write_multi_parquet_files(
+                [vals(source)],
+                WriteMultiParquetFiles::try_new(
+                    target,
+                    Url::parse("memory:///")?,
+                    crate::plans::FileNamer::UuidParquet { prefix: None },
+                    [],
+                )?,
+            )
+        } else {
+            PlanBuilder::write_parquet(
+                [vals(source)],
+                WriteParquet::new(target, Url::parse("memory:///output.parquet")?),
+            )
+        };
         assert!(matches!(result, Err(KernelError::Schema(_))));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::valid("memory:///files/", true)]
+    #[case::base_file("memory:///files", false)]
+    #[case::base_query("memory:///files/?x", false)]
+    #[case::base_fragment("memory:///files/#x", false)]
+    #[case::opaque_base("data:files/", false)]
+    fn write_multi_parquet_files_constructor_validates_base(
+        #[case] base_url: &str,
+        #[case] valid: bool,
+    ) -> KernelResult<()> {
+        let result = WriteMultiParquetFiles::try_new(
+            id_schema(),
+            Url::parse(base_url)?,
+            crate::plans::FileNamer::UuidParquet { prefix: None },
+            [],
+        );
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            assert_eq!(result?.base_url().as_str(), base_url);
+        }
         Ok(())
     }
 
