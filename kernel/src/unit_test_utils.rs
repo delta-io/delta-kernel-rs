@@ -457,6 +457,9 @@ pub(crate) mod adaptive_metadata_fixtures {
     use crate::transaction::UpdateTableOperation;
     use crate::{create_row, version_as_i64};
 
+    /// The In-Commit Timestamp that fixture content roots record.
+    pub(crate) const ROOT_COMMIT_TIMESTAMP: i64 = 1_700_000_000_000;
+
     /// The protocol and metadata of a minimal adaptiveMetadata table.
     pub(crate) fn adaptive_metadata_protocol_and_metadata() -> (Protocol, Metadata) {
         adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &[])
@@ -542,7 +545,12 @@ pub(crate) mod adaptive_metadata_fixtures {
         let version = version_as_i64(version)?;
         Ok(CheckpointAction::new(
             version,
-            ContentRoot::new(path.to_string(), size_in_bytes, version),
+            ContentRoot::new(
+                path.to_string(),
+                size_in_bytes,
+                version,
+                ROOT_COMMIT_TIMESTAMP,
+            ),
             protocol,
             metadata,
             vec![],
