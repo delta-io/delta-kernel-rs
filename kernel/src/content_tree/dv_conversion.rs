@@ -10,7 +10,7 @@ use crate::content_tree::{
     DeletionVectorInfo, KEY_METADATA, LOCATION,
 };
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
-use crate::expressions::{ArrayData, Expression, Scalar, lit, null_lit};
+use crate::expressions::{ArrayData, Expression, Predicate, Scalar, col, lit, null_lit};
 use crate::schema::{
     ArrayType, ColumnName, DataType, SchemaRef, ToSchema as _, column_name, lazy_schema_ref,
 };
@@ -70,9 +70,6 @@ pub(crate) fn extract_deletion_vector_content(
     })
 }
 
-/// Helper column holding each kept entry's `Add.deletionVector.storageType`, null for any other
-/// entry. See [`add_deletion_vector_expression`].
-const DV_STORAGE_TYPE_HELPER: &str = "_dvStorageType";
 /// Helper column holding the percent-encoded URI of each kept entry's absolute deletion vector
 /// location, null for any other entry. See [`add_deletion_vector_expression`].
 const DV_ABSOLUTE_PATH_HELPER: &str = "_dvAbsolutePath";
@@ -80,7 +77,6 @@ const DV_ABSOLUTE_PATH_HELPER: &str = "_dvAbsolutePath";
 /// Schema of the helper columns [`add_deletion_vector_expression`] reads, in
 /// [`AddDeletionVectorColumns::into_columns`] order.
 pub(crate) static ADD_DV_HELPER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    nullable DV_STORAGE_TYPE_HELPER: STRING,
     nullable DV_ABSOLUTE_PATH_HELPER: STRING,
 };
 
@@ -88,40 +84,46 @@ pub(crate) static ADD_DV_HELPER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// entry's `deletion_vector` column plus the [`ADD_DV_HELPER_SCHEMA`] columns: the inverse of
 /// [`extract_deletion_vector_content`].
 ///
-/// The descriptor is null for every entry [`AddDeletionVectorColumns`] pushed as null, and is
-/// otherwise built from the entry validated by [`AddDeletionVectorColumns::try_push`]. Evaluation
-/// fails if any entry with a deletion vector, including one the caller drops, has an offset or
-/// Delta size that does not fit the descriptor's i32 fields. A relative location becomes a
-/// `PersistedUnencodedRelative` (`'r'`) descriptor; an absolute one becomes `PersistedAbsolute`
-/// (`'p'`).
+/// The descriptor is null where the entry has no deletion vector, and is otherwise built from the
+/// entry validated by [`AddDeletionVectorColumns::try_push`]. Entries pushed with
+/// [`AddDeletionVectorColumns::push_null`] that still have a deletion vector must be filtered out
+/// before evaluation: their offsets, sizes, and locations are not validated. Evaluation fails if an
+/// entry with a deletion vector has an offset or Delta size that does not fit the descriptor's
+/// i32 fields. A
+/// relative location becomes a `PersistedUnencodedRelative` (`'r'`) descriptor; an absolute one
+/// becomes `PersistedAbsolute` (`'p'`).
 pub(crate) fn add_deletion_vector_expression() -> Expression {
     let dv_field = |field: &str| Expression::column([DV_INFO, field]);
-    // Only the storage type and an absolute location's percent-encoding need per-row work, so only
-    // they come from helper columns; every other field passes through.
-    let descriptor = Expression::struct_with_nullability_from(
-        [
-            Expression::column([DV_STORAGE_TYPE_HELPER]),
-            Expression::coalesce([
-                Expression::column([DV_ABSOLUTE_PATH_HELPER]),
-                dv_field(LOCATION),
-            ]),
-            Expression::cast_strict(dv_field(DV_INFO_OFFSET), DataType::INTEGER),
-            // Undo the +8 framing of `extract_deletion_vector_content`.
-            Expression::cast_strict(
-                dv_field(DV_INFO_SIZE_IN_BYTES) - lit(8i64),
-                DataType::INTEGER,
-            ),
-            dv_field(DV_INFO_CARDINALITY),
-        ],
-        // Keyed off the storage type helper, not `deletion_vector`: row visitors read leaves
-        // without the parent's null mask, so the descriptor must be null exactly where its
-        // `storageType` leaf is, including for entries the caller drops.
-        Expression::from(Expression::column([DV_STORAGE_TYPE_HELPER]).is_not_null()),
+    let is_absolute = || Predicate::has_uri_scheme(dv_field(LOCATION));
+    let storage_type = Expression::case_when(
+        [(
+            is_absolute(),
+            lit(DeletionVectorStorageType::PersistedAbsolute),
+        )],
+        // `'r'` stores the raw table-relative path verbatim. Log replay normalizes DV identities,
+        // so it still matches the `'u'`, `'r'`, or `'p'` descriptor the writer started from.
+        lit(DeletionVectorStorageType::PersistedUnencodedRelative),
     );
+    // Percent-encoding an absolute location needs per-row work, so it comes from a helper column.
+    let path = Expression::case_when(
+        [(is_absolute(), col!(DV_ABSOLUTE_PATH_HELPER))],
+        dv_field(LOCATION),
+    );
+    let descriptor = Expression::struct_from([
+        storage_type,
+        path,
+        Expression::cast_strict(dv_field(DV_INFO_OFFSET), DataType::INTEGER),
+        // Undo the +8 framing of `extract_deletion_vector_content`.
+        Expression::cast_strict(
+            dv_field(DV_INFO_SIZE_IN_BYTES) - lit(8i64),
+            DataType::INTEGER,
+        ),
+        dv_field(DV_INFO_CARDINALITY),
+    ]);
     // Engines need not null out the leaves of a null `deletion_vector` struct, and CASE evaluates a
     // branch only on the rows it selects, so the strict casts see only real deletion vectors.
     Expression::case_when(
-        [(Expression::column([DV_INFO]).is_not_null(), descriptor)],
+        [(Predicate::is_not_null(col!(DV_INFO)), descriptor)],
         null_lit(DeletionVectorDescriptor::to_schema()),
     )
 }
@@ -130,7 +132,6 @@ pub(crate) fn add_deletion_vector_expression() -> Expression {
 /// per-row values [`add_deletion_vector_expression`] cannot compute.
 #[derive(Default)]
 pub(crate) struct AddDeletionVectorColumns {
-    storage_types: Vec<Scalar>,
     absolute_paths: Vec<Scalar>,
 }
 
@@ -150,9 +151,15 @@ impl AddDeletionVectorColumns {
                 getters.len()
             )));
         }
-        // `location` is a required field of the struct, so it reads null iff the whole
-        // `deletion_vector` struct is null.
+        // A null `location` with a null `offset` means the entry has no deletion vector; with an
+        // `offset` it is a malformed deletion vector the expression would still build.
         let Some(location) = getters[0].get_opt(row, LOCATION)? else {
+            let offset: Option<i64> = getters[1].get_opt(row, DV_INFO_OFFSET)?;
+            if let Some(offset) = offset {
+                return Err(KernelError::DeletionVector(format!(
+                    "AMT deletion vector at row {row} has offset {offset} but no location"
+                )));
+            }
             self.push_null();
             return Ok(false);
         };
@@ -167,20 +174,18 @@ impl AddDeletionVectorColumns {
         Ok(true)
     }
 
-    /// Appends a null row, for an entry that is dropped or has no deletion vector.
+    /// Appends a null row, for an entry that is dropped or has no deletion vector. See
+    /// [`add_deletion_vector_expression`] for filtering out dropped entries.
     pub(crate) fn push_null(&mut self) {
-        self.storage_types.push(Scalar::Null(DataType::STRING));
         self.absolute_paths.push(Scalar::Null(DataType::STRING));
     }
 
     /// The helper columns, matching [`ADD_DV_HELPER_SCHEMA`].
     pub(crate) fn into_columns(self) -> KernelResult<Vec<ArrayData>> {
-        let string_column =
-            |values| ArrayData::try_new(ArrayType::new(DataType::STRING, true), values);
-        Ok(vec![
-            string_column(self.storage_types)?,
-            string_column(self.absolute_paths)?,
-        ])
+        Ok(vec![ArrayData::try_new(
+            ArrayType::new(DataType::STRING, true),
+            self.absolute_paths,
+        )?])
     }
 
     /// Validates an AMT deletion vector from its parts (see [`DeletionVectorInfo`]) and appends
@@ -215,24 +220,14 @@ impl AddDeletionVectorColumns {
         if cardinality < 0 {
             return Err(invalid(format!("cardinality {cardinality} is negative")));
         }
-        let (storage_type, absolute_path) = match parse_absolute_amt_location(location)? {
-            Some(url) => (
-                DeletionVectorStorageType::PersistedAbsolute,
-                Scalar::String(url.into()),
-            ),
-            // Kept verbatim: `'r'` stores the same raw table-relative path. Log replay normalizes
-            // DV identities, so it still matches the `'u'`, `'r'`, or `'p'` descriptor the writer
-            // started from.
+        let absolute_path = match parse_absolute_amt_location(location)? {
+            Some(url) => Scalar::String(url.into()),
             None => {
                 validate_table_relative(location)?;
                 reject_dot_segments(location)?;
-                (
-                    DeletionVectorStorageType::PersistedUnencodedRelative,
-                    Scalar::Null(DataType::STRING),
-                )
+                Scalar::Null(DataType::STRING)
             }
         };
-        self.storage_types.push(storage_type.into());
         self.absolute_paths.push(absolute_path);
         Ok(())
     }
@@ -418,7 +413,10 @@ mod tests {
     use super::*;
     use crate::Engine;
     use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+    use crate::arrow::array::{ArrayRef, AsArray as _, RecordBatch, StringArray, StructArray};
+    use crate::arrow::datatypes::Fields;
     use crate::content_tree::test_utils::test_dv_info;
+    use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::expressions::StructData;
     use crate::schema::{
@@ -848,8 +846,8 @@ mod tests {
 
     /// Converts `info` back to the descriptor its `Add` carries, through
     /// [`add_deletion_vector_expression`] over a batch of the entry's `deletion_vector` column and
-    /// the helper columns. A trailing DV-less row checks that the descriptor (and so each of its
-    /// leaves) is null there.
+    /// the helper columns. A trailing row with a null `deletion_vector` over populated leaves
+    /// checks that its `storageType` reads null.
     fn descriptor_from_info(info: &DeletionVectorInfo) -> KernelResult<DeletionVectorDescriptor> {
         let mut columns = AddDeletionVectorColumns::default();
         columns.try_push_parts(
@@ -861,15 +859,19 @@ mod tests {
         )?;
         columns.push_null();
         let entry_schema = schema_ref! { nullable DV_INFO: (DeletionVectorInfo::to_schema()) };
-        let rows = vec![
-            vec![info.clone().into()],
-            vec![Scalar::Null(DeletionVectorInfo::to_schema().into())],
-        ];
         let engine = SyncEngine::new();
         let handler = engine.evaluation_handler();
-        let entries = handler
-            .create_many(entry_schema.clone(), rows)?
-            .append_columns(ADD_DV_HELPER_SCHEMA.clone(), columns.into_columns()?)?;
+        // Engines need not null out the children of a null struct, so the second row keeps the
+        // first's leaves under a null `deletion_vector`; the outer CASE gives it a null descriptor.
+        let both = handler.create_many(entry_schema.clone(), vec![vec![info.clone().into()]; 2])?;
+        let both = RecordBatch::from(ArrowEngineData::try_from_engine_data(both)?);
+        let (fields, children, _) = both.column(0).as_struct().clone().into_parts();
+        let null_second = StructArray::try_new(fields, children, Some(vec![true, false].into()))?;
+        let entries = ArrowEngineData::new(RecordBatch::try_new(
+            both.schema(),
+            vec![Arc::new(null_second)],
+        )?)
+        .append_columns(ADD_DV_HELPER_SCHEMA.clone(), columns.into_columns()?)?;
         let input_schema = StructType::new_unchecked(
             entry_schema
                 .fields()
@@ -973,6 +975,16 @@ mod tests {
         DeletionVectorStorageType::PersistedUnencodedRelative,
         "data/dv file.puffin"
     )]
+    #[case::colon_after_first_segment(
+        "data/a:b.puffin",
+        DeletionVectorStorageType::PersistedUnencodedRelative,
+        "data/a:b.puffin"
+    )]
+    #[case::drive_letter_is_a_scheme(
+        "C:/dv.puffin",
+        DeletionVectorStorageType::PersistedAbsolute,
+        "c:/dv.puffin"
+    )]
     #[case::absolute_in_root(
         "s3://bucket/table/data/dv file.puffin",
         DeletionVectorStorageType::PersistedAbsolute,
@@ -1040,6 +1052,55 @@ mod tests {
         #[case] expected_error: &str,
     ) {
         assert_result_error_with_message(descriptor_from_info(&info), expected_error);
+    }
+
+    /// Calls [`AddDeletionVectorColumns::try_push`] on every row.
+    struct TryPushVisitor(AddDeletionVectorColumns);
+
+    impl RowVisitor for TryPushVisitor {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            DV_INFO_COLUMNS.as_ref()
+        }
+
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> KernelResult<()> {
+            for row in 0..row_count {
+                self.0.try_push(row, getters)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_try_push_rejects_deletion_vector_without_location() -> KernelResult<()> {
+        let entry_schema = schema_ref! { nullable DV_INFO: (DeletionVectorInfo::to_schema()) };
+        let engine = SyncEngine::new();
+        let entries = engine
+            .evaluation_handler()
+            .create_many(entry_schema, vec![vec![test_dv_info().into()]])?;
+        let entries = RecordBatch::from(ArrowEngineData::try_from_engine_data(entries)?);
+        // Kernel does not rely on engines to enforce that `location` is required.
+        let (fields, mut children, nulls) = entries.column(0).as_struct().clone().into_parts();
+        let fields: Fields = fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| match i {
+                0 => Arc::new(field.as_ref().clone().with_nullable(true)),
+                _ => field.clone(),
+            })
+            .collect();
+        children[0] = Arc::new(StringArray::new_null(1));
+        let dv = StructArray::try_new(fields, children, nulls)?;
+        let entries = RecordBatch::try_from_iter([(DV_INFO, Arc::new(dv) as ArrayRef)])?;
+        let mut visitor = TryPushVisitor(AddDeletionVectorColumns::default());
+        assert_result_error_with_message(
+            visitor.visit_rows_of(&ArrowEngineData::new(entries)),
+            "has offset 1 but no location",
+        );
+        Ok(())
     }
 
     /// Reads `dv.*` descriptor rows back, `None` for a null struct.
