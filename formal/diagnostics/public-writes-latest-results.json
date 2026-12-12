@@ -1,0 +1,40 @@
+{
+  "depth": 2,
+  "profiles": [
+    "plain",
+    "ict",
+    "append-only",
+    "append-only-ict"
+  ],
+  "alphabet": [
+    "append-a",
+    "append-b",
+    "empty",
+    "replace",
+    "delete",
+    "rearrange"
+  ],
+  "batchSizes": [
+    1,
+    1024
+  ],
+  "differencesByReason": {},
+  "examples": {},
+  "readModes": [
+    "postCommit",
+    "cold",
+    "latest",
+    "incremental",
+    "originalBase"
+  ],
+  "snapshotComparisons": 5752,
+  "rowComparisons": 5752,
+  "legalHistories": 456,
+  "ictCommits": 628,
+  "matchingPrograms": 456,
+  "programs": 456,
+  "commits": 800,
+  "checksums": 396,
+  "checkpoints": 216,
+  "rejections": 8
+}

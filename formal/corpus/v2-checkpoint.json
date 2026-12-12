@@ -1,0 +1,138 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 3,
+          "minWriterVersion": 7,
+          "readerFeatures": [
+            "deletionVectors",
+            "v2Checkpoint"
+          ],
+          "writerFeatures": [
+            "deletionVectors",
+            "domainMetadata",
+            "v2Checkpoint"
+          ]
+        }
+      },
+      {
+        "metaData": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [],
+          "configuration": {
+            "delta.checkpointPolicy": "v2",
+            "delta.enableDeletionVectors": "true"
+          },
+          "createdTime": 0
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "part.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ],
+    [
+      {
+        "remove": {
+          "path": "part.parquet",
+          "deletionTimestamp": 4102444800000,
+          "dataChange": true
+        }
+      },
+      {
+        "add": {
+          "path": "part.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}",
+          "deletionVector": {
+            "storageType": "u",
+            "pathOrInlineDv": "00000000000000000000",
+            "offset": 16,
+            "sizeInBytes": 16,
+            "cardinality": 1
+          }
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "part.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}",
+          "deletionVector": {
+            "storageType": "u",
+            "pathOrInlineDv": "00000000000000000000",
+            "offset": 32,
+            "sizeInBytes": 16,
+            "cardinality": 1
+          }
+        }
+      },
+      {
+        "remove": {
+          "path": "part.parquet",
+          "deletionTimestamp": 4102444800000,
+          "dataChange": true,
+          "deletionVector": {
+            "storageType": "u",
+            "pathOrInlineDv": "00000000000000000000",
+            "offset": 16,
+            "sizeInBytes": 16,
+            "cardinality": 1
+          }
+        }
+      }
+    ],
+    [
+      {
+        "remove": {
+          "path": "part.parquet",
+          "deletionTimestamp": 4102444800000,
+          "dataChange": true,
+          "deletionVector": {
+            "storageType": "u",
+            "pathOrInlineDv": "00000000000000000000",
+            "offset": 32,
+            "sizeInBytes": 16,
+            "cardinality": 1
+          }
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "part.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ]
+  ]
+}

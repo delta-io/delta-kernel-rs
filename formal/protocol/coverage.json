@@ -1,0 +1,3017 @@
+{
+  "blocks": {
+    "L0145": {
+      "status": "partial",
+      "sourceSha256": "d144abbd75b1bf21b249eadb750defa4e341808a7878a9d8f6b734f55696d4ad",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "publication_is_atomic",
+            "concurrent_version_has_one_winner"
+          ]
+        }
+      ],
+      "remaining": "Atomic publication/no-overwrite and abstract durability are modeled. Full serializable validation of stale/predicate reads and concrete concurrent writers remain unmodeled."
+    },
+    "L0146": {
+      "status": "abstract",
+      "sourceSha256": "579fe452749c28898142228712fbef98c9d7e43238fca9754617898293d85b46",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "historical_read_isolation",
+            "transactions_preserve_reads"
+          ]
+        }
+      ],
+      "remaining": "Fixed-version observations under a supplied immutable history. Storage discovery, row decoding and a general predicate-read footprint need refinement."
+    },
+    "L0154": {
+      "status": "abstract",
+      "sourceSha256": "7f5c945b158f62f5732bfb4513c35b932ce41c326ae63acdad078cd2a1b34659",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "historical_read_isolation",
+            "transactions_preserve_reads"
+          ]
+        }
+      ],
+      "remaining": "Fixed-version observations under a supplied immutable history. Storage discovery, row decoding and a general predicate-read footprint need refinement."
+    },
+    "L0156": {
+      "status": "abstract",
+      "sourceSha256": "af0341fce2c12a2dc28eba1ab42e76f710efec4fe66501f700ccf1cf408cb8bc",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "publish",
+            "publication_requires_persisted_data",
+            "acknowledged_publication_survives",
+            "committed_data_survives"
+          ]
+        }
+      ],
+      "remaining": "Staging/persistence/publication/acknowledgment/recovery are abstract storage contracts. No concrete service or Rust crash trace is proved."
+    },
+    "L0164": {
+      "status": "abstract",
+      "sourceSha256": "cc402286ecb6d8d740fa5d5310688e19ed65f12ed7e2a322bda6dbcac996fe25",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "applyCommit"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "replayFrom_nextVersion",
+            "applyCommit_permutation"
+          ]
+        }
+      ],
+      "remaining": "Contiguous atomic histories over selected opaque actions; physical naming, clocks, and publication services need separate refinement."
+    },
+    "L0167": {
+      "status": "partial",
+      "sourceSha256": "29b5b3d85c65a3cc14f8290e0792705f388cbab8d39709f4a11c58072cb8bc29",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "Protocol.validFeatureDeclarations",
+            "ClientCapabilities.canRead",
+            "ClientCapabilities.canWrite"
+          ]
+        }
+      ],
+      "remaining": "Version/feature-list placement and reader-feature inclusion are checked. Full per-feature dependencies, historical feature use and all feature contracts remain open."
+    },
+    "L0168": {
+      "status": "partial",
+      "sourceSha256": "1ccf975ad625f0b4f5387032f67f6162d025ccc88d4832a02b1d6bd2f0733023",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "Protocol.validFeatureDeclarations",
+            "ClientCapabilities.canRead",
+            "ClientCapabilities.canWrite"
+          ]
+        }
+      ],
+      "remaining": "Version/feature-list placement and reader-feature inclusion are checked. Full per-feature dependencies, historical feature use and all feature contracts remain open."
+    },
+    "L0341": {
+      "status": "abstract",
+      "sourceSha256": "d6a80dd5ab0c999ce76b16fc34e1b28a5f4d95ab4da95b387026494607051830",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "CompactedRange.validForHistory",
+            "CompactedRange.preserves_reconcile"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "reconcile_compacted_range"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ReplayPlans.lean",
+          "symbols": [
+            "replayPlans_iff",
+            "PlanWitness.preserves_reconcile"
+          ]
+        },
+        {
+          "path": "diagnostics/replay-partitions-results.json",
+          "symbols": []
+        }
+      ],
+      "remaining": "All exact whole-range partitions over available decoded segments are enumerated, with content refinement against authoritative commits. A 4,096-inventory independent interval-graph search checks overlap and root/target boundaries. Physical discovery races and supported-client consumption remain open; optional ranges cannot validate a producer that deletes required raw history."
+    },
+    "L0383": {
+      "status": "partial",
+      "sourceSha256": "826cbf28bcaf4913658b30d952840152d6484a3d90b7043f2dff2973e18b5e22",
+      "evidence": [
+        {
+          "path": "diagnostics/log-compaction.md",
+          "symbols": []
+        }
+      ],
+      "remaining": "Production and consumption remain optional; tests do not require clients to choose compactions. Discovery/availability and full action schemas remain open."
+    },
+    "L0386": {
+      "status": "partial",
+      "sourceSha256": "a17d1a801181b1435763c3762a13dcefa2c1e4821be553852e2dd5ae67f66b8d",
+      "evidence": [
+        {
+          "path": "diagnostics/log-compaction.md",
+          "symbols": []
+        },
+        {
+          "path": "DeltaProtocol/ReplayPlans.lean",
+          "symbols": [
+            "replayPlans_iff",
+            "PlanWitness.preserves_reconcile"
+          ]
+        },
+        {
+          "path": "diagnostics/replay-partitions-results.json",
+          "symbols": []
+        }
+      ],
+      "remaining": "All exact whole-range partitions over available decoded segments are enumerated, with content refinement against authoritative commits. A 4,096-inventory independent interval-graph search checks overlap and root/target boundaries. Physical discovery races and supported-client consumption remain open; optional ranges cannot validate a producer that deletes required raw history."
+    },
+    "L0387": {
+      "status": "abstract",
+      "sourceSha256": "7ba1f7e3cf27e52174342febcf59ccc84ef5d4aba06112142cb7b1eb9dd0e5ae",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "CompactedRange.validForHistory",
+            "CompactedRange.preserves_reconcile"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "reconcile_compacted_range"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ReplayPlans.lean",
+          "symbols": [
+            "replayPlans_iff",
+            "PlanWitness.preserves_reconcile"
+          ]
+        },
+        {
+          "path": "diagnostics/replay-partitions-results.json",
+          "symbols": []
+        }
+      ],
+      "remaining": "All exact whole-range partitions over available decoded segments are enumerated, with content refinement against authoritative commits. A 4,096-inventory independent interval-graph search checks overlap and root/target boundaries. Physical discovery races and supported-client consumption remain open; optional ranges cannot validate a producer that deletes required raw history."
+    },
+    "L0411": {
+      "status": "partial",
+      "sourceSha256": "c4799f60933a97a43e6b05074b08cce05d056b5be1feb0842c4b23aecc10af64",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotOutput.Correct",
+            "SnapshotOutput.totals_unique"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Required count and bytes are sums over exactly the retained live Adds. Representation uniqueness proves full/incremental totals agree, and actual Rust outputs are checked. Decoded size interpretation and signed-long wire bounds remain separate obligations."
+    },
+    "L0412": {
+      "status": "partial",
+      "sourceSha256": "b32fcf638ccd9c0eff7c5b9e9d95f0071c4a15cc1b50afaf6b6ce3162874b055",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotOutput.Correct",
+            "SnapshotOutput.totals_unique"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Required count and bytes are sums over exactly the retained live Adds. Representation uniqueness proves full/incremental totals agree, and actual Rust outputs are checked. Decoded size interpretation and signed-long wire bounds remain separate obligations."
+    },
+    "L0413": {
+      "status": "partial",
+      "sourceSha256": "570d9b39dcb7659ede65fb0c3de543f41a9efa29053657e08745992a2b0cabe1",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        }
+      ],
+      "remaining": "Decoded selected fields/metrics are checked against an independent authoritative history. Wire long bounds, histograms, DV metrics, timestamp activation and publication lifecycle are separate unmodeled obligations; no aggregate full-CRC claim is made."
+    },
+    "L0414": {
+      "status": "partial",
+      "sourceSha256": "b57e8506b534fef1a23ee5e105799e4e7fc8ecd944ced53b6c6f4c5d9fe7c058",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        }
+      ],
+      "remaining": "Decoded selected fields/metrics are checked against an independent authoritative history. Wire long bounds, histograms, DV metrics, timestamp activation and publication lifecycle are separate unmodeled obligations; no aggregate full-CRC claim is made."
+    },
+    "L0416": {
+      "status": "partial",
+      "sourceSha256": "2ea96f09f6748c241fb9221d20eee1b83a9ae3001a8f462e13e507dcb72d5d68",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        }
+      ],
+      "remaining": "Decoded selected fields/metrics are checked against an independent authoritative history. Wire long bounds, histograms, DV metrics, timestamp activation and publication lifecycle are separate unmodeled obligations; no aggregate full-CRC claim is made."
+    },
+    "L0417": {
+      "status": "partial",
+      "sourceSha256": "2d349c792454700a065b3092f1f41b6a06fef40fd61c0ccf86f20fd917ed3c11",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        }
+      ],
+      "remaining": "Decoded selected fields/metrics are checked against an independent authoritative history. Wire long bounds, histograms, DV metrics, timestamp activation and publication lifecycle are separate unmodeled obligations; no aggregate full-CRC claim is made."
+    },
+    "L0418": {
+      "status": "partial",
+      "sourceSha256": "69260909fde1a0f4b29ff4d42f851d9871f70ba68aa8b72e24f1b6bbb3e7057b",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        }
+      ],
+      "remaining": "Decoded selected fields/metrics are checked against an independent authoritative history. Wire long bounds, histograms, DV metrics, timestamp activation and publication lifecycle are separate unmodeled obligations; no aggregate full-CRC claim is made."
+    },
+    "L0419": {
+      "status": "partial",
+      "sourceSha256": "7c5aac2a47fb511bd81bfd115e9b6215015bea84d8e5f1ab579c4664a41fb28e",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        }
+      ],
+      "remaining": "Decoded selected fields/metrics are checked against an independent authoritative history. Wire long bounds, histograms, DV metrics, timestamp activation and publication lifecycle are separate unmodeled obligations; no aggregate full-CRC claim is made."
+    },
+    "L0420": {
+      "status": "partial",
+      "sourceSha256": "fb1e9e96c663c86055c87ec689f5f64dbb7b159edfd0c2fa0821b3785a234b86",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0421": {
+      "status": "partial",
+      "sourceSha256": "52ff26482cdf4c4152909dc77a1b55d1d14049a2e0839ea9be3de4580d808f22",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        }
+      ],
+      "remaining": "Decoded selected fields/metrics are checked against an independent authoritative history. Wire long bounds, histograms, DV metrics, timestamp activation and publication lifecycle are separate unmodeled obligations; no aggregate full-CRC claim is made."
+    },
+    "L0422": {
+      "status": "partial",
+      "sourceSha256": "af21010cde9e6bc75666b91a0fa80c972a8b9690d240db81b2ff2abd7241f2a5",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0423": {
+      "status": "partial",
+      "sourceSha256": "3b7e1838013281b2e959a7fff7124a448ca5a70e145e02c057712f16e3a6d487",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0424": {
+      "status": "partial",
+      "sourceSha256": "65f5a72389e855d90348644098fbe29a9ccde3ffa4c82637babcf9926cd84a75",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0432": {
+      "status": "partial",
+      "sourceSha256": "a26d365990c45631046297ddf21920d01162ebd44f912b63129fb78e4f51739d",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0433": {
+      "status": "partial",
+      "sourceSha256": "cf393fd70cf15e4a104fd0f2efea0b865a1b8c3c4bbacbb2f340885b35ba595e",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0434": {
+      "status": "partial",
+      "sourceSha256": "3972c42b9ebfc3285779b56a44d4db838302dfaa4bd50bf1104a7ac25783e7bb",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0436": {
+      "status": "partial",
+      "sourceSha256": "aaf51707e9bad3b8b51db547d5403f389aee7d5555a7133c73aea727f8a3b9f0",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0437": {
+      "status": "partial",
+      "sourceSha256": "824c1dfdce5c7ad5df1730668cc092fcf8cbc926887354b3b98eb121d244cb3e",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0438": {
+      "status": "partial",
+      "sourceSha256": "b642bec31266fee30611e2307d17a5671a8e81656b14573028b9d21352ff9133",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0439": {
+      "status": "partial",
+      "sourceSha256": "df7ad0348a4436639a17f489902f69b1766710489b72f2f7a2e613a8f7a220d8",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0449": {
+      "status": "partial",
+      "sourceSha256": "e10d681e93621f155a3e4755e1057b7f8bf14f2e7dad6690bf610d0248590cd7",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0452": {
+      "status": "partial",
+      "sourceSha256": "450a7db369b04ade1b327efc173b431991f3ad6b996097cacfcc59651dd3df93",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0453": {
+      "status": "partial",
+      "sourceSha256": "60d7375a57aa5b6dcfd97789845301a9e1658fb60b5a3ed60e25883b6f099913",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0454": {
+      "status": "partial",
+      "sourceSha256": "992b8b051f80ae1eb647e2bf0afd2c458fa507fc0733e335f3b48a0ba9385e54",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0455": {
+      "status": "partial",
+      "sourceSha256": "ca1de696895317eb2868cd5a30866398f2e6472809dfe256f425f23d7cd2d9b8",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0456": {
+      "status": "partial",
+      "sourceSha256": "6f3be29a5e58be6630cd9a1d698648be9310e4bacf9e76f5b2c49c34cae0240e",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0457": {
+      "status": "partial",
+      "sourceSha256": "891e8065f4bed2f82345f5ae209f2fa1b3d4f7e50d463b539c3ceaaad9be26f1",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0458": {
+      "status": "partial",
+      "sourceSha256": "5681b63075bb131af8c1fccc07461088c0b7032ade912c5ccb055be0c36e324a",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0459": {
+      "status": "partial",
+      "sourceSha256": "ff8ac93fc595af954b4007890bb71af2989bd9cbd473810dcf39c8ab95953565",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0460": {
+      "status": "partial",
+      "sourceSha256": "cf29ed439e7934d6881a1509156da38dfa2cb1cf1f6b260a5bedb0b76c1e59a8",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0461": {
+      "status": "partial",
+      "sourceSha256": "234da5c705a7faa47137f04fce72f70b39f516e465fccbacf764668c077910c1",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Histograms.lean",
+          "symbols": [
+            "histogramBins_append",
+            "histogramBins_conserve",
+            "FileSizeHistogram.validForSizes",
+            "deletedRecordCounts"
+          ]
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded live-file sizes and DV cardinalities determine supplied metrics. Induction proves bin conservation and disjoint-batch equivalence. An independent binary-search oracle checks boundaries, zero-cardinality DVs, omitted fields and corruptions. Signed-long codec bounds, actual DV byte decoding and publication ordering remain separate obligations."
+    },
+    "L0477": {
+      "status": "partial",
+      "sourceSha256": "185e94e1cb37cbf8e77379c54b8c97f9db1162b85d3a3555d0173753c6bfb262",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Artifacts.lean",
+          "symbols": [
+            "VersionChecksum.validForHistory",
+            "VersionChecksum.field_sound"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Reconstruction.lean",
+          "symbols": [
+            "fileSizeTotals_append"
+          ]
+        }
+      ],
+      "remaining": "Decoded selected fields/metrics are checked against an independent authoritative history. Wire long bounds, histograms, DV metrics, timestamp activation and publication lifecycle are separate unmodeled obligations; no aggregate full-CRC claim is made."
+    },
+    "L0486": {
+      "status": "partial",
+      "sourceSha256": "3e3bcf932c090d265a6a5fea805fdc48105b4d7bdbe640c2ecd94f5f422a5c1d",
+      "evidence": [
+        {
+          "path": "harness.py",
+          "symbols": []
+        },
+        {
+          "path": "diagnostics/README.md",
+          "symbols": []
+        }
+      ],
+      "remaining": "Finite missing-CRC storage/load fixtures pass; no universal concrete reader refinement."
+    },
+    "L0914": {
+      "status": "partial",
+      "sourceSha256": "df42f386de168b8a1b2448b0c4b5bd7d16bb765d92294a0cd6a0f557bb2ba2af",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0916": {
+      "status": "partial",
+      "sourceSha256": "f15eaabb2bf69f86a32916face589c2f7503fb505fac79813cb3d473c99a2b39",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0917": {
+      "status": "partial",
+      "sourceSha256": "61aaaff59d0d76ed99d30f1f9dcf54ccb15520cdce450da24537be2deb80e398",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0918": {
+      "status": "partial",
+      "sourceSha256": "aecb141520943070fa674ee428f2afb7e5171bd9350a9d8520d03c6a75002418",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0919": {
+      "status": "partial",
+      "sourceSha256": "68fbfdb9790f20c21c2da962016b6e3df24ec151d3a2c8addced674408e18484",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0920": {
+      "status": "partial",
+      "sourceSha256": "91bb3aa161ee1e6ce279bbd26121ed5984417114c1e9c8c4793dc5ad730c4a37",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0921": {
+      "status": "partial",
+      "sourceSha256": "52d0e4fe09349e748eb9239804c40f8888b52ab7afb86b2a4e0ca8b8acb035ce",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0925": {
+      "status": "partial",
+      "sourceSha256": "58fb6517b1785ede8622c513a2a1d8334895773a34339280e3e737db4ec40f1a",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0926": {
+      "status": "partial",
+      "sourceSha256": "6e7d70b6b0522cad0bcef613e36424bb9647d160833cf4a76c36bf246b6e9d63",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0927": {
+      "status": "partial",
+      "sourceSha256": "aa5349569871be968f392373492b65884d1fb3c8b7ab7420c8172871417cb62a",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0928": {
+      "status": "partial",
+      "sourceSha256": "29880b7a3f2e6254a7dc10194f432a57e703cff195bcaa1022b54affd26a86ba",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0929": {
+      "status": "partial",
+      "sourceSha256": "10ffc449776a29d377ab7428668053ea82c1a0fab88216b2400573d1b30a8330",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        }
+      ],
+      "remaining": "Latest-reference laws cover protocol/metadata, txn, domain, Add/Remove and target commitInfo over selected opaque fields. Physical codecs, full schema semantics and provenance discovery are separate; expiry requires its explicit projection."
+    },
+    "L0930": {
+      "status": "partial",
+      "sourceSha256": "5a535f30476b916d68c65c67b89666ab78ac467e4abe8a94c4a84f70d1893e28",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0931": {
+      "status": "partial",
+      "sourceSha256": "046dad408937df511d24968d6155b7a27bd277ea157a40e3b5451bad8cf947ac",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0932": {
+      "status": "partial",
+      "sourceSha256": "0f6addd7547c99bf56efa245399102f3a6de4f310398362464fd0cfba37c6c5a",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "reconcile",
+            "TableState.snapshotActions"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "reconcile_lookup_latest",
+            "reconcile_lookup_origin",
+            "activeFile_tombstone_disjoint"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult",
+            "SnapshotResult.unique",
+            "SnapshotResult.of_reconstruction",
+            "SnapshotResult.reads_sound"
+          ]
+        },
+        {
+          "path": "Conformance/SnapshotCertificate.lean",
+          "symbols": [
+            "checkSnapshotRecords_iff",
+            "checkSnapshot_iff"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The declarative latest-reference contract and finite checker cover selected decoded output fields, with uniqueness, root/tail transfer, and history-to-read composition. Observation projection, retention, complete action codecs, per-path legality and untested Rust executions remain separate obligations; provenance is checked separately."
+    },
+    "L0936": {
+      "status": "partial",
+      "sourceSha256": "69a2a362381f5ee37ce831ef75ac9e0493075f7e5cf007de9dbeb56f41889d94",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "Protocol.validFeatureDeclarations",
+            "ClientCapabilities.canRead",
+            "ClientCapabilities.canWrite"
+          ]
+        }
+      ],
+      "remaining": "Version/feature-list placement and reader-feature inclusion are checked. Full per-feature dependencies, historical feature use and all feature contracts remain open."
+    },
+    "L0939": {
+      "status": "abstract",
+      "sourceSha256": "9f14f1d6f6e3c2e269ccbd890b95709473797e641dd6fa39b2c7cb1104f4bd2d",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "ClientCapabilities.canRead",
+            "ClientCapabilities.canWrite"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit"
+          ]
+        }
+      ],
+      "remaining": "Capabilities are explicit supplied meanings. Listing a feature does not prove a concrete client faithfully implements its semantics."
+    },
+    "L0940": {
+      "status": "abstract",
+      "sourceSha256": "6f45b7f1b7f5da76f97271bc883c91b8c6b6ebe6672b096bd92b619ca7203d41",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "ClientCapabilities.canRead",
+            "ClientCapabilities.canWrite"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit"
+          ]
+        }
+      ],
+      "remaining": "Capabilities are explicit supplied meanings. Listing a feature does not prove a concrete client faithfully implements its semantics."
+    },
+    "L0943": {
+      "status": "partial",
+      "sourceSha256": "a9650b7e748393844433fce2e5bbbb3e6828e610c398fbb03729730aa2002be0",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "Protocol.validFeatureDeclarations",
+            "ClientCapabilities.canRead",
+            "ClientCapabilities.canWrite"
+          ]
+        }
+      ],
+      "remaining": "Version/feature-list placement and reader-feature inclusion are checked. Full per-feature dependencies, historical feature use and all feature contracts remain open."
+    },
+    "L0945": {
+      "status": "partial",
+      "sourceSha256": "957a972a6d7f3eda9d5c6c0a9fafb870097f5add94cb84f0e02e772f33c991b5",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "Protocol.validFeatureDeclarations",
+            "ClientCapabilities.canRead",
+            "ClientCapabilities.canWrite"
+          ]
+        }
+      ],
+      "remaining": "Version/feature-list placement and reader-feature inclusion are checked. Full per-feature dependencies, historical feature use and all feature contracts remain open."
+    },
+    "L0958": {
+      "status": "partial",
+      "sourceSha256": "379dccc0368e707490a62e38584bba3b30c8f49e4ce5e8ae520487d0a92296b2",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "protocolTransitionAllowed"
+          ]
+        }
+      ],
+      "remaining": "Explicit feature preservation and one Type Widening removal exception are modeled. All other removal exceptions and historical legacy feature-use analysis remain open."
+    },
+    "L0962": {
+      "status": "partial",
+      "sourceSha256": "b4d1eb021c521572d582886735f528de8255461200d232e199e2ccf7db15d04e",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/WriteRequirements.lean",
+          "symbols": [
+            "Protocol.appendOnlyActive"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit"
+          ]
+        }
+      ],
+      "remaining": "Support versus activation is connected for append-only and selected writer metadata. Other features retain independent open activation contracts."
+    },
+    "L0965": {
+      "status": "partial",
+      "sourceSha256": "5e716cd7f5dfb89a785b0830c7c8f135e7a892b1ebda7ada190b494929ab5d65",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/WriteRequirements.lean",
+          "symbols": [
+            "Protocol.appendOnlyActive"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit"
+          ]
+        }
+      ],
+      "remaining": "Support versus activation is connected for append-only and selected writer metadata. Other features retain independent open activation contracts."
+    },
+    "L1031": {
+      "status": "partial",
+      "sourceSha256": "6df6fddac5e1e6f6e360d6ceca33394e86e524d98b02d8495474bce9e2126f38",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ReadRows.lean",
+          "symbols": [
+            "TableState.rowVisible",
+            "TableState.deleted_not_visible"
+          ]
+        },
+        {
+          "path": "Conformance/Physical.lean",
+          "symbols": [
+            "visibleOccurrences_exact",
+            "physical_certificate_sound"
+          ]
+        },
+        {
+          "path": "physical_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_physical.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Decoded existing DVs govern read visibility independently of the creation property. Independent physical fixtures cover property false/unset; feature enablement, codecs and arbitrary Rust executions remain separate."
+    },
+    "L1041": {
+      "status": "partial",
+      "sourceSha256": "a1de46795e2417788f397f45fc1457d0ee740973e2c77746719c726297372f82",
+      "evidence": [
+        {
+          "path": "physical_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_physical.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Independent inline and relative-UUID DV fixtures, Z85 padding and multiple nonzero offsets. Absolute-path storage and general descriptor decoding remain open; no codec proof is claimed."
+    },
+    "L1093": {
+      "status": "partial",
+      "sourceSha256": "14a1fd213df920f944e7ed1bba7d644f1ca94b6b52774f538ceb6cb36f474141",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ReadRows.lean",
+          "symbols": [
+            "ReadResult",
+            "ReadResult.unique",
+            "ReadResult.countP_eq",
+            "ReadPartition.correct",
+            "TableState.deleted_not_visible"
+          ]
+        },
+        {
+          "path": "Conformance/ReadCertificate.lean",
+          "symbols": [
+            "distinct_cover",
+            "checkReadCertificate_sound",
+            "checkReadCertificate_complete"
+          ]
+        },
+        {
+          "path": "Conformance/Physical.lean",
+          "symbols": [
+            "visibleOccurrences_exact",
+            "physical_certificate_sound",
+            "physical_certificate_complete"
+          ]
+        },
+        {
+          "path": "physical_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_physical.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Sound and complete certificate checking for interpreted full-table row outputs, conditional on faithful JSON and physical meanings. Actual Parquet and portable DV fixtures exercise NULLs, duplicates and incremental roots. Arbitrary types, absolute-path storage, corruption and universal Rust refinement remain open."
+    },
+    "L2155": {
+      "status": "abstract",
+      "sourceSha256": "fa6e465445e0feee0d39b1687953b058c07ee2774610e7b597a053299ceea9bd",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Transactions.lean",
+          "symbols": [
+            "publish",
+            "concurrent_version_has_one_winner"
+          ]
+        }
+      ],
+      "remaining": "Atomic publication/no-overwrite is an explicit storage-service contract; physical filesystem/object-store correctness is not proved."
+    },
+    "L2163": {
+      "status": "abstract",
+      "sourceSha256": "36fb15714c272fdbbf82467ea0d8fc2541ba2ab08287cc1f3f476fca7b9a6f2f",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "Commit.Unique"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "applyCommit_preserves_invariants"
+          ]
+        }
+      ],
+      "remaining": "Selected action keys are unique in each atomic commit; complete action types/codecs and extension-specific conflict rules remain separate."
+    },
+    "L2164": {
+      "status": "abstract",
+      "sourceSha256": "a7f6900a9bb0a38a1aae94343874aa0e8f4fb4b35d4387da8b31b375ddc9a508",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "Commit.Unique"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "applyCommit_preserves_invariants"
+          ]
+        }
+      ],
+      "remaining": "Selected action keys are unique in each atomic commit; complete action types/codecs and extension-specific conflict rules remain separate."
+    },
+    "L2165": {
+      "status": "abstract",
+      "sourceSha256": "0fe3056ab39413a38feba5ab409e36e126400d130a1aa7103624f04f16ea82e3",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "Commit.Unique"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "applyCommit_preserves_invariants"
+          ]
+        }
+      ],
+      "remaining": "Selected action keys are unique in each atomic commit; complete action types/codecs and extension-specific conflict rules remain separate."
+    },
+    "L2166": {
+      "status": "abstract",
+      "sourceSha256": "a3b067b966be08ad95c30e0b17e3013bb25dd5ed08f2cd1a799576ff9ff543cd",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "Commit.Unique"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "applyCommit_preserves_invariants"
+          ]
+        }
+      ],
+      "remaining": "Selected action keys are unique in each atomic commit; complete action types/codecs and extension-specific conflict rules remain separate."
+    },
+    "L2167": {
+      "status": "abstract",
+      "sourceSha256": "c3cf9f96a55220c106fc9bc8bcd5f88a4500ec208ddcf0d67883e04c155381a8",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Model.lean",
+          "symbols": [
+            "Commit.Unique"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/Proofs.lean",
+          "symbols": [
+            "applyCommit_preserves_invariants"
+          ]
+        }
+      ],
+      "remaining": "Selected action keys are unique in each atomic commit; complete action types/codecs and extension-specific conflict rules remain separate."
+    },
+    "L2198": {
+      "status": "partial",
+      "sourceSha256": "13ce67901f4a648649c3be4b179319931531fb01cadbe7590157b89b9f06e823",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/CheckpointProjection.lean",
+          "symbols": [
+            "ActionProjection.latest",
+            "StoredCheckpoint.projected_with_tail"
+          ]
+        },
+        {
+          "path": "Conformance/Wire.lean",
+          "symbols": []
+        },
+        {
+          "path": "test_artifacts.py",
+          "symbols": []
+        },
+        {
+          "path": "diagnostics/checkpoint-remove-statistics.json",
+          "symbols": []
+        }
+      ],
+      "remaining": "A key-preserving payload projection validates omission of Remove stats/tags and composes with arbitrary replay tails. The codec rejects non-null checkpoint copies. A physical public-API producer counterexample is preserved. Other checkpoint projections and retention-aware executable witnesses remain open."
+    },
+    "L2384": {
+      "status": "abstract",
+      "sourceSha256": "821e4f391c891474edf28a43480e843362cc0efe92ace47ba43b1cea11981f9d",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit",
+            "ProtocolLegalCommit.append_only_forbids_remove",
+            "ProtocolLegalHistory.preserves_rows"
+          ]
+        }
+      ],
+      "remaining": "Connected append-only checks use interpreted flags and row multisets. Physical rows, metadata decoding, and concrete writer behavior need refinement."
+    },
+    "L2385": {
+      "status": "abstract",
+      "sourceSha256": "934b40c1fa44571e7c418b761f328858d80a4ea16f9198a6119964106ecf3c9f",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit",
+            "ProtocolLegalCommit.append_only_forbids_remove",
+            "ProtocolLegalHistory.preserves_rows"
+          ]
+        }
+      ],
+      "remaining": "Connected append-only checks use interpreted flags and row multisets. Physical rows, metadata decoding, and concrete writer behavior need refinement."
+    },
+    "L2388": {
+      "status": "abstract",
+      "sourceSha256": "0b3660caf26f776ceb9a4442bbd453f65c5636ea6dd30f2c2c838ca91d02396e",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit",
+            "ProtocolLegalCommit.append_only_forbids_remove",
+            "ProtocolLegalHistory.preserves_rows"
+          ]
+        }
+      ],
+      "remaining": "Connected append-only checks use interpreted flags and row multisets. Physical rows, metadata decoding, and concrete writer behavior need refinement."
+    },
+    "L2389": {
+      "status": "abstract",
+      "sourceSha256": "4725e68ed9e9a57c126b10960a720bba447eea214952356efe086f3e0d7cd0fd",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit",
+            "ProtocolLegalCommit.append_only_forbids_remove",
+            "ProtocolLegalHistory.preserves_rows"
+          ]
+        }
+      ],
+      "remaining": "Connected append-only checks use interpreted flags and row multisets. Physical rows, metadata decoding, and concrete writer behavior need refinement."
+    },
+    "L2391": {
+      "status": "abstract",
+      "sourceSha256": "b040038e83c581792953a1ade425b9ee83df474095fb7f0f07b5d2139f9e3406",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit",
+            "ProtocolLegalCommit.append_only_forbids_remove",
+            "ProtocolLegalHistory.preserves_rows"
+          ]
+        }
+      ],
+      "remaining": "Connected append-only checks use interpreted flags and row multisets. Physical rows, metadata decoding, and concrete writer behavior need refinement."
+    },
+    "L2395": {
+      "status": "abstract",
+      "sourceSha256": "b5af5d43e805b49466217994cf7c57f5be1942c6559aaf88c6a4b647664f04bd",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit"
+          ]
+        },
+        {
+          "path": "Conformance/Legality.lean",
+          "symbols": [
+            "runLegality"
+          ]
+        },
+        {
+          "path": "test_legality.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "TRUE-only invariant evaluation is required on semantically inserted rows. Faithful SQL evaluation, metadata decoding and insertion provenance are supplied, not proved."
+    },
+    "L2396": {
+      "status": "abstract",
+      "sourceSha256": "f97e8845b883c28e4413f6f5ed6c8f35fab4a731aa4f51ac0c20a88d0de72d7a",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit"
+          ]
+        },
+        {
+          "path": "Conformance/Legality.lean",
+          "symbols": [
+            "runLegality"
+          ]
+        },
+        {
+          "path": "test_legality.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "TRUE-only invariant evaluation is required on semantically inserted rows. Faithful SQL evaluation, metadata decoding and insertion provenance are supplied, not proved."
+    },
+    "L2401": {
+      "status": "abstract",
+      "sourceSha256": "ab2d19ea6556f4927ae96a725163bc58ce222d507383b6475f726cf3602fc914",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit"
+          ]
+        },
+        {
+          "path": "Conformance/Legality.lean",
+          "symbols": [
+            "runLegality"
+          ]
+        },
+        {
+          "path": "test_legality.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "TRUE-only invariant evaluation is required on semantically inserted rows. Faithful SQL evaluation, metadata decoding and insertion provenance are supplied, not proved."
+    },
+    "L2426": {
+      "status": "partial",
+      "sourceSha256": "6281812d39c95194f27a054f2d955c486e3474adeb45bab519c074671c7059e8",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit.checks_hold",
+            "ProtocolLegalHistory.preserves_checks"
+          ]
+        },
+        {
+          "path": "test_legality.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "CHECK consistency is derived inductively from old/new Add origins and supplied SQL meanings. Boolean expression typing, schema references, full SQL and Rust write outcomes remain open."
+    },
+    "L2427": {
+      "status": "partial",
+      "sourceSha256": "18e3c6d938d86d8c36fa91a6cb49c1e7b41d37698438830a961efe75358caa7b",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit.checks_hold",
+            "ProtocolLegalHistory.preserves_checks"
+          ]
+        },
+        {
+          "path": "test_legality.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "CHECK consistency is derived inductively from old/new Add origins and supplied SQL meanings. Boolean expression typing, schema references, full SQL and Rust write outcomes remain open."
+    },
+    "L2431": {
+      "status": "partial",
+      "sourceSha256": "366d18235022455d8c165de573e9e38289518461044a41e73b5837cfa7df8c96",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit.checks_hold",
+            "ProtocolLegalHistory.preserves_checks"
+          ]
+        },
+        {
+          "path": "test_legality.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "CHECK consistency is derived inductively from old/new Add origins and supplied SQL meanings. Boolean expression typing, schema references, full SQL and Rust write outcomes remain open."
+    },
+    "L2436": {
+      "status": "partial",
+      "sourceSha256": "1e8f607cf49724905f5a8e115feca6926b337e6e76c84d2518668963fccb88e7",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit.checks_hold",
+            "ProtocolLegalHistory.preserves_checks"
+          ]
+        },
+        {
+          "path": "test_legality.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "CHECK consistency is derived inductively from old/new Add origins and supplied SQL meanings. Boolean expression typing, schema references, full SQL and Rust write outcomes remain open."
+    },
+    "L2437": {
+      "status": "partial",
+      "sourceSha256": "73fa2f7060ba14956fcdc5d5fa8094e2957ea1975170273aa2842b6593e83563",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit.checks_hold",
+            "ProtocolLegalHistory.preserves_checks"
+          ]
+        },
+        {
+          "path": "test_legality.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "CHECK consistency is derived inductively from old/new Add origins and supplied SQL meanings. Boolean expression typing, schema references, full SQL and Rust write outcomes remain open."
+    },
+    "L2438": {
+      "status": "partial",
+      "sourceSha256": "0eb4cd540dbf605d3865f5a5951d02a0070333c8e38c9cf6167b3250180b12ef",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Legality.lean",
+          "symbols": [
+            "ProtocolLegalCommit.checks_hold",
+            "ProtocolLegalHistory.preserves_checks"
+          ]
+        },
+        {
+          "path": "test_legality.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "CHECK consistency is derived inductively from old/new Add origins and supplied SQL meanings. Boolean expression typing, schema references, full SQL and Rust write outcomes remain open."
+    },
+    "L2443": {
+      "status": "abstract",
+      "sourceSha256": "444869100314d094ac6050b86b03d09c88f4041cad813a980bc01466165186d0",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "ColumnRequirements.supported",
+            "ColumnLegalCommit.generated_matches",
+            "generated_null_safe"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnValidation.lean",
+          "symbols": [
+            "Commit.columnChecks_iff_legal"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Generated rules check all semantically written rows, including rearrangements, with NULL-safe equality. Complete SQL/schema decoding and faithful write-row provenance remain explicit refinement obligations; no Rust writer comparison."
+    },
+    "L2444": {
+      "status": "abstract",
+      "sourceSha256": "1c66aceadf94d0b7fa1ed53c0cf3c6e97917b95a03f7fc78d9547b9cfa526442",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "ColumnRequirements.supported",
+            "ColumnLegalCommit.generated_matches",
+            "generated_null_safe"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnValidation.lean",
+          "symbols": [
+            "Commit.columnChecks_iff_legal"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Generated rules check all semantically written rows, including rearrangements, with NULL-safe equality. Complete SQL/schema decoding and faithful write-row provenance remain explicit refinement obligations; no Rust writer comparison."
+    },
+    "L2449": {
+      "status": "abstract",
+      "sourceSha256": "33299b13d167926d2d9e0c0f34b156b4ec2affd8814962f3fcffb771ce868899",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "ColumnRequirements.supported",
+            "ColumnLegalCommit.generated_matches",
+            "generated_null_safe"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnValidation.lean",
+          "symbols": [
+            "Commit.columnChecks_iff_legal"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Generated rules check all semantically written rows, including rearrangements, with NULL-safe equality. Complete SQL/schema decoding and faithful write-row provenance remain explicit refinement obligations; no Rust writer comparison."
+    },
+    "L2458": {
+      "status": "partial",
+      "sourceSha256": "d0aaa7bd56941b8a3e35464efe2a0b60825339fd78aee66b3d49220a601881c5",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "resolveDefault",
+            "resolveDefault_explicit_null",
+            "ColumnLegalCommit"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnValidation.lean",
+          "symbols": [
+            "Commit.columnChecks"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Default request/evaluation/assignment, add-column command intent and variant-default metadata are explicit meanings. Read semantics remain unchanged. Arbitrary SQL, complete affected-cell coverage, schema/type decoding and Rust writes are unproved."
+    },
+    "L2459": {
+      "status": "partial",
+      "sourceSha256": "7c4f64e1fd902a100ab3199ddcfdae35473c2dcc95c07a26f613344cce3a0860",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "resolveDefault",
+            "resolveDefault_explicit_null",
+            "ColumnLegalCommit"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnValidation.lean",
+          "symbols": [
+            "Commit.columnChecks"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Default request/evaluation/assignment, add-column command intent and variant-default metadata are explicit meanings. Read semantics remain unchanged. Arbitrary SQL, complete affected-cell coverage, schema/type decoding and Rust writes are unproved."
+    },
+    "L2462": {
+      "status": "partial",
+      "sourceSha256": "a1acbeed782813cc3b3d1f5f4f193daa13337125380847847657ab01922b8e53",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "resolveDefault",
+            "resolveDefault_explicit_null",
+            "ColumnLegalCommit"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnValidation.lean",
+          "symbols": [
+            "Commit.columnChecks"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Default request/evaluation/assignment, add-column command intent and variant-default metadata are explicit meanings. Read semantics remain unchanged. Arbitrary SQL, complete affected-cell coverage, schema/type decoding and Rust writes are unproved."
+    },
+    "L2467": {
+      "status": "partial",
+      "sourceSha256": "878198bd362f895aaeda4b48ab8b90080fe9d5e36ee6fecee642df4bcb5af744",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "resolveDefault",
+            "resolveDefault_explicit_null",
+            "ColumnLegalCommit"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnValidation.lean",
+          "symbols": [
+            "Commit.columnChecks"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Default request/evaluation/assignment, add-column command intent and variant-default metadata are explicit meanings. Read semantics remain unchanged. Arbitrary SQL, complete affected-cell coverage, schema/type decoding and Rust writes are unproved."
+    },
+    "L2468": {
+      "status": "partial",
+      "sourceSha256": "afb7fa0887adde9423dc20b553ae418d4e54b7db44f953271deb1e8ab59ac2e2",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "resolveDefault",
+            "resolveDefault_explicit_null",
+            "ColumnLegalCommit"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnValidation.lean",
+          "symbols": [
+            "Commit.columnChecks"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Default request/evaluation/assignment, add-column command intent and variant-default metadata are explicit meanings. Read semantics remain unchanged. Arbitrary SQL, complete affected-cell coverage, schema/type decoding and Rust writes are unproved."
+    },
+    "L2473": {
+      "status": "partial",
+      "sourceSha256": "ca8ae7742eec7c5aff9651596e00cc0e9a3d929e7f61c4b416278b4e0e5fab95",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2474": {
+      "status": "partial",
+      "sourceSha256": "93e04196b483a40e265312b8704bb3e128ff5c836b98dee907109aea5e51e487",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2477": {
+      "status": "partial",
+      "sourceSha256": "cdaeeca417139321d73a8397d7ec9d9282a710c6bd3971622a098dca69215d21",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2478": {
+      "status": "partial",
+      "sourceSha256": "55f5ab444f9b71725b1de71f715beae3def1eb14abe38bf8ecc43fdc4618de7d",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2479": {
+      "status": "partial",
+      "sourceSha256": "fd238add5dad1ea84462adf00845c29008fb978a5b6df09095d16905b2ba626b",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2480": {
+      "status": "partial",
+      "sourceSha256": "6534a09f270f36a49781be82811aefd0edeb37d95785c5f900b25e7ff78661d7",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2483": {
+      "status": "partial",
+      "sourceSha256": "e7a95c26ae8ecd4a9d73823d20d38f33688f357a21216dc18b044521608193e6",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2486": {
+      "status": "partial",
+      "sourceSha256": "dfb855283a7b37dad1e8d31f29ad3cb1fd20a16bc27b99a2833556d3e1591a32",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2488": {
+      "status": "partial",
+      "sourceSha256": "c765c069523e455e1a2dabcd355d8904c1026cd15ec324dadd670224dfea549d",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2489": {
+      "status": "partial",
+      "sourceSha256": "91feec599fe073c95605900af703d2212d1d3fdedefdfa5af55218bbc6ae672c",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2490": {
+      "status": "partial",
+      "sourceSha256": "c6cc1c792a904f3d85081213d4163c76232289f61c484afbec02506d0fd5d8d1",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2491": {
+      "status": "partial",
+      "sourceSha256": "afee20f3bd3c0fac20616d5b90aafce90c352beaa5332525ada8b7a1e9cb89d0",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2492": {
+      "status": "partial",
+      "sourceSha256": "df3d918b453c1007d5e98163e5222e8032fda6277876d644aa2aaf9bc1bf6e54",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Identity.lean",
+          "symbols": [
+            "generated_values_unique",
+            "generated_values_fresh",
+            "generated_values_bounded",
+            "generated_threshold_bounded",
+            "generated_watermark_origin"
+          ]
+        },
+        {
+          "path": "DeltaProtocol/ColumnWrites.lean",
+          "symbols": [
+            "identityWriteAllowed",
+            "ColumnLegalCommit.identity_values_unique",
+            "ColumnLegalCommit.identity_values_fresh"
+          ]
+        },
+        {
+          "path": "column_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_columns.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Disabled-explicit batches validate signed-long range, alignment, uniqueness, old-threshold progress and final directional watermark, in arbitrary order. Freshness is checked against interpreted live column values; a separate inductive watermark argument proves freshness when the old watermark bounds prior values. Immutable attributes are checked. Explicit-enabled mode checks attribute stability and long bounds; its generation semantics are partial. Column identity/schema decoding and concrete write refinement remain open."
+    },
+    "L2558": {
+      "status": "partial",
+      "sourceSha256": "b7b74d34769814de2a2bc11c2a4e486d4e14c5473e993fa2b1b4a2562e18ac51",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/ReadRows.lean",
+          "symbols": [
+            "RowOccurrence",
+            "PhysicalRows",
+            "TableState.rowVisible"
+          ]
+        },
+        {
+          "path": "physical_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_physical.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "The core uses zero-based decoded physical positions. Independent array, bitset and run codecs have golden/fault tests and bounded Rust runs; byte codecs, 64-bit wire bounds, and all container combinations are not proved."
+    },
+    "L2607": {
+      "status": "partial",
+      "sourceSha256": "5ddc175424107cc01836cabc166ecb16e6cf6ab7036c5593912bef4f1b96977e",
+      "evidence": [
+        {
+          "path": "physical_space.py",
+          "symbols": []
+        },
+        {
+          "path": "test_physical.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Independent BE length/bitmap/CRC records at nonzero offsets, golden assertions and bounded Rust reads. Arbitrary corruption/fallback behavior and codec proofs remain open."
+    },
+    "L2173": {
+      "status": "partial",
+      "sourceSha256": "fb5a36e8f1c3e929456ff444ef26fa36edc65e377ea119181bb3314a11756227",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult.of_projected_checkpoint",
+            "SnapshotResult.of_reconstruction"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Certified retained records transfer through arbitrary represented tails to the declarative snapshot contract. Checkpoint codecs, retention/expiry interpretation, complete field schemas and producer publication obligations remain separate."
+    },
+    "L2174": {
+      "status": "partial",
+      "sourceSha256": "f24156acab0da93683a692bf0ad347a4ab89b523b658480eb106adbb0dad506b",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult.of_projected_checkpoint",
+            "SnapshotResult.of_reconstruction"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Certified retained records transfer through arbitrary represented tails to the declarative snapshot contract. Checkpoint codecs, retention/expiry interpretation, complete field schemas and producer publication obligations remain separate."
+    },
+    "L2175": {
+      "status": "partial",
+      "sourceSha256": "57c6d039a86821e1b97421cdb87bb47876e52ead1496b4fd574f7345fb8c80eb",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult.of_projected_checkpoint",
+            "SnapshotResult.of_reconstruction"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Certified retained records transfer through arbitrary represented tails to the declarative snapshot contract. Checkpoint codecs, retention/expiry interpretation, complete field schemas and producer publication obligations remain separate."
+    },
+    "L2176": {
+      "status": "partial",
+      "sourceSha256": "21dc8dfd44d028f34ef21d585c2223cec5e47c5d629aab2ed04c4605bced3639",
+      "evidence": [
+        {
+          "path": "DeltaProtocol/Snapshot.lean",
+          "symbols": [
+            "SnapshotResult.of_projected_checkpoint",
+            "SnapshotResult.of_reconstruction"
+          ]
+        },
+        {
+          "path": "test_snapshots.py",
+          "symbols": []
+        }
+      ],
+      "remaining": "Certified retained records transfer through arbitrary represented tails to the declarative snapshot contract. Checkpoint codecs, retention/expiry interpretation, complete field schemas and producer publication obligations remain separate."
+    }
+  }
+}

@@ -1,0 +1,101 @@
+{
+  "kernelRevision": "074aebc7599eb98bd326c2c265e48984912701ad",
+  "protocolRevision": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+  "kernelBuildFeatures": [
+    "delta_kernel/check-constraints-in-dev"
+  ],
+  "modelSearch": {
+    "depth": 3,
+    "alphabetSize": 14,
+    "rowProfiles": [
+      "same",
+      "multiplicity",
+      "values",
+      "nullable"
+    ],
+    "histories": 11887,
+    "accepted": 4390,
+    "rejected": 7497,
+    "rejectionsByObligation": {
+      "dataUnchanged": 6526,
+      "structural": 401,
+      "appendOnly": 360,
+      "existingChecks": 91,
+      "addedRows": 169,
+      "insertedRows": 14,
+      "domainAuthority": 3,
+      "writesAfter": 2,
+      "metadataSupported": 2,
+      "domainFeature": 1,
+      "transition": 5
+    },
+    "rustLayouts": [],
+    "rustBatchSizes": []
+  },
+  "rustReads": {
+    "depth": 2,
+    "alphabetSize": 14,
+    "rowProfiles": [
+      "same",
+      "multiplicity",
+      "values",
+      "nullable"
+    ],
+    "histories": 911,
+    "accepted": 465,
+    "rustReadComparisons": 3528,
+    "rustReadPaths": 19404,
+    "rustSnapshotComparisons": 41562,
+    "rejected": 446,
+    "rejectionsByObligation": {
+      "dataUnchanged": 373,
+      "structural": 14,
+      "appendOnly": 12,
+      "existingChecks": 4,
+      "addedRows": 19,
+      "insertedRows": 14,
+      "domainAuthority": 3,
+      "writesAfter": 2,
+      "metadataSupported": 2,
+      "domainFeature": 1,
+      "transition": 5
+    },
+    "rustLayouts": [
+      "json",
+      "checkpoint",
+      "crc",
+      "checkpoint-crc"
+    ],
+    "rustBatchSizes": [
+      1,
+      1024
+    ]
+  },
+  "newDistinctKernelBugs": 0,
+  "limits": [
+    "Finite nullable-integer meanings; no SQL or physical data/DV decoder.",
+    "Inserted-row meanings are explicit semantic inputs, not inferred from Add actions.",
+    "Rejected semantic histories do not execute Rust write transactions.",
+    "Rust reads compare file/metadata observations, not actual logical row contents.",
+    "CRC path comparisons permit fallback; no claim that each tail used CRC advancement.",
+    "This legality layout matrix uses V1 checkpoints; independent storage tests cover V2."
+  ],
+  "fixedSpecificationDefects": [
+    "All Add contents were treated as newly inserted rows under invariants; refreshes, rearrangements and DV-only deletion require distinct insertion meanings."
+  ],
+  "fixedFixtureDefects": [
+    "DV row meanings and descriptor cardinalities must match the immutable physical file."
+  ],
+  "coreLeanSha256": "47f18d6456b2decd3afa8e233697ec965aff1ec41ce07bcc3bd9765c6a8b3382",
+  "validation": {
+    "leanBuildAndAxiomAudit": "passed",
+    "pythonTests": 80,
+    "rustObserverTests": 4,
+    "workspaceFormattingClippyDocumentation": "passed",
+    "defaultComparisons": 300,
+    "storageLoadQueries": 9864,
+    "incrementalLoadQueries": 26056,
+    "readerSmokeQueries": 720,
+    "readerSmokePartitionChecks": 3600
+  }
+}

@@ -1,0 +1,280 @@
+{
+  "kernelCommit": "90400e1d283977758f7015826d799677861b7c61",
+  "protocolCommit": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+  "activationPatch": "../experiments/enable-log-compaction.patch",
+  "runs": {
+    "compaction-reader-complete": {
+      "counts": {
+        "cases": 720,
+        "loads": 10944,
+        "partitionChecks": 34128,
+        "compactionReadLoads": 5208,
+        "compactedFilesRead": 6144,
+        "mismatches": 240,
+        "rawControlFailures": 240,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 240,
+        "controlPartitionFailures": 240,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 0,
+        "controlLoads": 1824
+      },
+      "seconds": 201.93,
+      "bounds": {
+        "writer": false,
+        "probesOnly": false,
+        "parallel": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      }
+    },
+    "compaction-writer": {
+      "counts": {
+        "cases": 120,
+        "loads": 1824,
+        "partitionChecks": 7296,
+        "compactionReadLoads": 676,
+        "compactedFilesRead": 760,
+        "mismatches": 16,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 200
+      },
+      "seconds": 55.73,
+      "bounds": {
+        "writer": true,
+        "probesOnly": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": 120
+      }
+    },
+    "compaction-probes": {
+      "counts": {
+        "cases": 16,
+        "loads": 32,
+        "partitionChecks": 24,
+        "compactionReadLoads": 32,
+        "compactedFilesRead": 32,
+        "mismatches": 12,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 12,
+        "stateMismatches": 12,
+        "partitionMismatches": 2,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 2,
+        "workerGroups": 0,
+        "controlLoads": 20
+      },
+      "seconds": 0.28,
+      "bounds": {
+        "writer": true,
+        "probesOnly": true,
+        "parallel": false,
+        "cleanup": false,
+        "intervalSweep": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      }
+    },
+    "compaction-parallel": {
+      "counts": {
+        "cases": 60,
+        "loads": 912,
+        "partitionChecks": 7296,
+        "compactionReadLoads": 434,
+        "compactedFilesRead": 512,
+        "mismatches": 0,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 0,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 1344,
+        "controlLoads": 152
+      },
+      "seconds": 30.32,
+      "bounds": {
+        "writer": false,
+        "probesOnly": false,
+        "parallel": true,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": 60
+      }
+    },
+    "compaction-parallel-cleanup": {
+      "counts": {
+        "cases": 120,
+        "loads": 1824,
+        "partitionChecks": 14592,
+        "compactionReadLoads": 868,
+        "compactedFilesRead": 1024,
+        "mismatches": 0,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 0,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 3024,
+        "controlLoads": 304
+      },
+      "seconds": 61.19,
+      "bounds": {
+        "writer": false,
+        "probesOnly": false,
+        "parallel": true,
+        "cleanup": true,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": 120
+      }
+    },
+    "compaction-disabled-control": {
+      "counts": {
+        "cases": 30,
+        "loads": 456,
+        "partitionChecks": 1824,
+        "compactionReadLoads": 0,
+        "compactedFilesRead": 0,
+        "mismatches": 0,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 0,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 0,
+        "controlLoads": 76
+      },
+      "seconds": 11.95,
+      "bounds": {
+        "writer": false,
+        "probesOnly": false,
+        "parallel": false,
+        "cleanup": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": 30
+      }
+    },
+    "compaction-all-interval-pairs": {
+      "counts": {
+        "cases": 240,
+        "loads": 3840,
+        "partitionChecks": 15360,
+        "compactionReadLoads": 2526,
+        "compactedFilesRead": 2700,
+        "mismatches": 0,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 0,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 0,
+        "controlLoads": 32
+      },
+      "seconds": 44.13,
+      "bounds": {
+        "writer": false,
+        "probesOnly": false,
+        "parallel": false,
+        "cleanup": false,
+        "intervalSweep": true,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      }
+    },
+    "empty-partition-baseline": {
+      "counts": {
+        "cases": 1,
+        "loads": 1,
+        "partitionChecks": 0,
+        "compactionReadLoads": 0,
+        "compactedFilesRead": 0,
+        "mismatches": 1,
+        "rawControlFailures": 1,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 1,
+        "controlPartitionFailures": 1,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 0,
+        "controlLoads": 1
+      },
+      "seconds": 0.9,
+      "bounds": {
+        "writer": false,
+        "probesOnly": false,
+        "parallel": false,
+        "cleanup": false,
+        "intervalSweep": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      }
+    },
+    "compaction-expired-remove-replay": {
+      "counts": {
+        "cases": 1,
+        "loads": 2,
+        "partitionChecks": 0,
+        "compactionReadLoads": 2,
+        "compactedFilesRead": 2,
+        "mismatches": 1,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 1,
+        "stateMismatches": 1,
+        "partitionMismatches": 1,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 1,
+        "workerGroups": 0,
+        "controlLoads": 2
+      },
+      "seconds": 0.05,
+      "bounds": {
+        "writer": true,
+        "probesOnly": false,
+        "parallel": false,
+        "cleanup": false,
+        "intervalSweep": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      }
+    }
+  }
+}
