@@ -731,6 +731,23 @@ void print_metric(MetricEvent event) {
     PM_END;
     return;
 
+  case MetricEventLogCompactionWriteCompleted:
+    PM_START(LogCompactionWriteCompleted);
+    LogCompactionWriteReport compaction = event.log_compaction_write_completed;
+    print_metric_context(&compaction.ctx);
+    PM_U64(compaction, start_version);
+    PM_U64(compaction, end_version);
+    printf("  outcome: %d,\n", (int)compaction.outcome);
+    PM_U64(compaction, duration_ns);
+    PM_U64(compaction, planning_duration_ns);
+    PM_U64(compaction, execution_duration_ns);
+    PM_U64(compaction, num_plan_nodes);
+    PM_U64(compaction, commit_total_size_bytes);
+    PM_U64(compaction, compaction_file_count);
+    PM_U64(compaction, size_in_bytes);
+    PM_END;
+    return;
+
   default: printf("\n\n WARNING: Got an unknown metric \n\n"); return;
   }
 }

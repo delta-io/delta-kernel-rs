@@ -58,7 +58,10 @@ use crate::metrics::events::{
     CHECKSUM_WRITE_SPAN, DOMAIN_METADATA_LOADED_SPAN, SET_TRANSACTION_LOADED_SPAN,
 };
 #[cfg(feature = "declarative-plans")]
-use crate::metrics::{CheckpointMetrics, CheckpointSource};
+use crate::metrics::{
+    CheckpointMetrics, CheckpointSource, LogCompactionWriteOutcome, LogCompactionWriteReport,
+    MetricContext, elapsed_ns, emit_log_compaction_write_completed,
+};
 use crate::metrics::{
     CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
     MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
@@ -1741,59 +1744,126 @@ impl Snapshot {
     ///
     /// Errors on existing destinations. Gaps in listed commits return
     /// `DELTA_VERSIONS_NOT_CONTIGUOUS`; missing selected input files return
-    /// `DELTA_TRUNCATED_TRANSACTION_LOG`. AMT and automatic compaction are unsupported.
+    /// `DELTA_TRUNCATED_TRANSACTION_LOG`. A missing destination returns the original error.
+    /// AMT and automatic compaction are unsupported.
+    /// Reports one log-compaction write metric on success or error.
     #[cfg(feature = "declarative-plans")]
+    #[instrument(
+        parent = &self.span,
+        name = "snap.compact_log",
+        skip_all,
+        fields(enable_call_frame, metric_context, start_version = start_version,
+            end_version = end_version),
+        err
+    )]
     pub fn compact_log(
         &self,
         engine: &dyn Engine,
         start_version: Version,
         end_version: Version,
     ) -> Result<FileMeta> {
-        let executor = engine.require_plan_executor()?;
-        self.table_configuration().ensure_read_write_supported()?;
-        if self
-            .table_configuration()
-            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
-        {
-            return Err(KernelError::unsupported(
-                "Declarative log compaction does not support adaptiveMetadata",
-            )
-            .into());
-        }
-        let segment = self.log_compaction_segment(start_version, end_version)?;
-        let actions = MetadataPlanner::new(&segment, ActionSet::ALL, true)
-            .with_stats(StatsOptions::json_only())
-            .replay()?
-            .project_patch(|patch| {
+        let start = Instant::now();
+        let ctx = MetricContext {
+            table_id: Some(self.table_configuration().metadata().id().into()),
+            table_path: Some(self.table_root().as_str().into()),
+            ..MetricContext::new(MetricId::new())
+        };
+        tracing::Span::current().record("metric_context", tracing::field::debug(&ctx));
+        let mut report = LogCompactionWriteReport::new(ctx, start_version, end_version);
+        let planning_start = Instant::now();
+        let planned = (|| {
+            let executor = engine.require_plan_executor()?;
+            self.table_configuration().ensure_read_write_supported()?;
+            if self
+                .table_configuration()
+                .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            {
+                return Err(KernelError::unsupported(
+                    "Declarative log compaction does not support adaptiveMetadata",
+                )
+                .into());
+            }
+            if let Some(file) = self
+                .log_segment()
+                .listed
+                .ascending_compaction_files
+                .iter()
+                .find(|file| {
+                    file.version == start_version
+                        && matches!(
+                            file.file_type,
+                            crate::path::LogPathFileType::CompactedCommit { hi }
+                                if hi == end_version
+                        )
+                })
+            {
+                report.outcome = LogCompactionWriteOutcome::FileAlreadyExists;
+                return Err(
+                    KernelError::FileAlreadyExists(file.location.location.to_string()).into(),
+                );
+            }
+            let segment = self.log_compaction_segment(start_version, end_version)?;
+            let destination =
+                ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
+            let mut planner = MetadataPlanner::new(&segment, ActionSet::ALL, true)
+                .with_stats(StatsOptions::json_only());
+            let replay = planner.replay();
+            let metrics = planner.report();
+            report.commit_total_size_bytes = metrics.commit_total_size_bytes;
+            report.compaction_file_count = metrics.compaction_file_count;
+            let actions = replay?.project_patch(|patch| {
                 // Replay ignores dataChange in compacted state; use true for both file actions.
                 patch
                     .replace_expr_at([ADD_NAME], "dataChange", lit(true))
                     .replace_expr_at([REMOVE_NAME], "dataChange", lit(true))
                     .drop(VERSION)
             })?;
-        let path =
-            ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
-        let plan = PlanBuilder::write_json([actions], path.location, false, false)?
-            .project_file_meta()?
-            .build()?;
-        match executor.execute_plan_into::<FileMeta>(plan) {
-            Ok(file_meta) => Ok(file_meta),
-            Err(error) => match error.without_backtrace() {
-                KernelError::FileNotFound(path) => {
-                    let config = self.table_configuration().metadata().configuration();
-                    Err(Error::Delta(DeltaError::truncated_transaction_log(
-                        path.clone(),
-                        end_version,
-                        config.get("delta.logRetentionDuration").map(String::as_str),
-                        config
-                            .get("delta.checkpointRetentionDuration")
-                            .map(String::as_str),
-                        Some(Box::new(error)),
-                    )))
+            let plan =
+                PlanBuilder::write_json([actions], destination.location.clone(), false, false)?
+                    .project_file_meta()?
+                    .build()?;
+            report.num_plan_nodes = plan.nodes.len() as u64;
+            Ok((executor, plan, destination))
+        })();
+        report.planning_duration_ns = elapsed_ns(planning_start);
+        let result = planned.and_then(|(executor, plan, destination)| {
+            report.outcome = LogCompactionWriteOutcome::ExecutionError;
+            let execution_start = Instant::now();
+            let result = executor.execute_plan_into::<FileMeta>(plan);
+            report.execution_duration_ns = elapsed_ns(execution_start);
+            match result {
+                Ok(file_meta) => {
+                    report.size_in_bytes = file_meta.size;
+                    report.outcome = LogCompactionWriteOutcome::Success;
+                    Ok(file_meta)
                 }
-                _ => Err(Error::Kernel(error)),
-            },
-        }
+                Err(error) => match error.without_backtrace() {
+                    KernelError::FileAlreadyExists(_) => {
+                        report.outcome = LogCompactionWriteOutcome::FileAlreadyExists;
+                        Err(Error::Kernel(error))
+                    }
+                    // Store errors may name relative paths; the destination filename is unique.
+                    KernelError::FileNotFound(path)
+                        if path.rsplit('/').next() != Some(destination.filename.as_str()) =>
+                    {
+                        let config = self.table_configuration().metadata().configuration();
+                        Err(Error::Delta(DeltaError::truncated_transaction_log(
+                            path.clone(),
+                            end_version,
+                            config.get("delta.logRetentionDuration").map(String::as_str),
+                            config
+                                .get("delta.checkpointRetentionDuration")
+                                .map(String::as_str),
+                            Some(Box::new(error)),
+                        )))
+                    }
+                    _ => Err(Error::Kernel(error)),
+                },
+            }
+        });
+        report.duration_ns = elapsed_ns(start);
+        emit_log_compaction_write_completed(&report);
+        result
     }
 
     // ============================================================================

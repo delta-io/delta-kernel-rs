@@ -127,7 +127,8 @@ categories: snapshot lifecycle, scan metadata, and storage/file I/O.
 Every metric event exposes its owned `MetricContext` through `MetricEvent::context()`. Event payloads
 store it in `ctx`, with an operation ID and optional correlation ID, table metadata ID, and
 table-root URL. The optional fields remain unset when the emitting operation lacks that context.
-Table identity is available on scan-plan reports; other events leave it unset.
+Table identity is available on scan-plan, declarative checkpoint, and log-compaction reports.
+Other events carry it when the emitting operation has that context.
 
 ### Snapshot lifecycle events
 
@@ -203,6 +204,14 @@ to count `_last_checkpoint` read attempts and record their duration by outcome. 
 hint normally leads to log listing. A missing hint reports `NotFound`. Use snapshot events to
 measure snapshot failures separately from hint availability. The hint event shares the snapshot
 build's `ctx.operation_id` and optional `ctx.correlation_id`.
+
+### Log compaction write events
+
+`LogCompactionWriteCompleted` reports each `Snapshot::compact_log` attempt, including failures.
+See the [LogCompactionWriteReport rustdoc][compaction-report] for the report fields and outcomes.
+
+[compaction-report]:
+    https://docs.rs/delta_kernel/latest/delta_kernel/metrics/struct.LogCompactionWriteReport.html
 
 ### Checksum write events
 
