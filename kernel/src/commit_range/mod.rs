@@ -17,7 +17,7 @@
 //!
 //! [`CommitRange::commits`] takes a list of [`DeltaAction`]
 //! and an optional `start_snapshot`. When the snapshot is supplied, the iterator seeds its
-//! `latest_protocol` / `latest_metadata` from it and the snapshot's version must match the
+//! tracked `Protocol` / `Metadata` from it and the snapshot's version must match the
 //! range's `start_version` (in ascending order) or `end_version` (in descending order). When
 //! the snapshot is `None`, validation is purely commit-driven. See [`CommitRange::commits`]
 //! for protocol-validation details.
@@ -76,9 +76,10 @@ mod schema_changes;
 mod summary;
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub use actions::{CommitAction, DeltaAction};
+use actions::{TrackedState, lock_tracked};
 pub use builder::{CommitOrdering, CommitRangeBuilder};
 #[cfg(feature = "declarative-cdf-in-dev")]
 pub use schema_changes::SchemaChange;
@@ -88,8 +89,7 @@ use url::Url;
 
 use crate::actions::{
     ADD_FIELD, CDC_FIELD, CHECKPOINT_METADATA_FIELD, COMMIT_INFO_FIELD, DOMAIN_METADATA_FIELD,
-    METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol, REMOVE_FIELD, SET_TRANSACTION_FIELD,
-    SIDECAR_FIELD,
+    METADATA_FIELD, PROTOCOL_FIELD, REMOVE_FIELD, SET_TRANSACTION_FIELD, SIDECAR_FIELD,
 };
 use crate::path::ParsedLogPath;
 use crate::schema::{ArrayType, MapType, SchemaRef, StructField, StructType};
@@ -185,7 +185,7 @@ impl CommitRange {
             )));
         }
 
-        let (latest_protocol, latest_metadata) = match &start_snapshot {
+        let tracked = match &start_snapshot {
             Some(snapshot) => {
                 let (anchor_version, anchor_name) = match self.commit_ordering {
                     CommitOrdering::AscendingOrder => (self.start_version, "start_version"),
@@ -199,12 +199,12 @@ impl CommitRange {
                     anchor_version,
                     anchor_name,
                 )?;
-                (
-                    Some(table_config.protocol().clone()),
-                    Some(table_config.metadata().clone()),
-                )
+                TrackedState {
+                    protocol: Some(table_config.protocol().clone()),
+                    metadata: Some(table_config.metadata().clone()),
+                }
             }
-            None => (None, None),
+            None => TrackedState::default(),
         };
 
         let read_schema = Arc::new(StructType::try_new(actions.iter().map(action_to_field))?);
@@ -215,8 +215,8 @@ impl CommitRange {
             log_path_iter: self.commit_files.clone().into_iter(),
             commit_ordering: self.commit_ordering,
             read_schema,
-            latest_protocol,
-            latest_metadata,
+            tracked: Arc::new(Mutex::new(tracked)),
+            reset_tracked_before_next: false,
         })
     }
 
@@ -257,51 +257,43 @@ impl CommitRange {
     }
 }
 
-/// Iterator yielded by [`CommitRange::commits`]. Holds the iterator's accumulated
-/// `latest_protocol` / `latest_metadata` and
-/// constructs a fresh [`CommitAction`] for each commit, running per-commit protocol
-/// validation before yielding.
+/// Iterator yielded by [`CommitRange::commits`]. Holds the tracked `(Protocol, Metadata)`
+/// state shared with the commits it yields and constructs a fresh [`CommitAction`] for each
+/// commit, running per-commit protocol validation before yielding.
 pub(crate) struct CommitActionsIterator {
     engine: Arc<dyn Engine>,
     table_root: Url,
     log_path_iter: std::vec::IntoIter<ParsedLogPath>,
     commit_ordering: CommitOrdering,
     read_schema: SchemaRef,
-    latest_protocol: Option<Protocol>,
-    latest_metadata: Option<Metadata>,
+    tracked: Arc<Mutex<TrackedState>>,
+    /// Set after a descending commit: the next commit must not inherit its state.
+    reset_tracked_before_next: bool,
 }
 
 impl CommitActionsIterator {
-    /// Build and validate a `CommitAction` for `log_path` (seeded with the iterator's accumulated
-    /// state), then advance that state for the next commit.
+    /// Build and validate a `CommitAction` for `log_path` against the tracked state, which the
+    /// commit overlays with the protocol and metadata it carries.
     ///
-    /// Accumulated `(Protocol, Metadata)` only flows forward in ascending order. Walking backward
-    /// can't reconstruct an earlier version's effective state, so descending resets it to `None`.
-    /// Commits below the anchor are validated/timestamped best-effort against only their own
-    /// actions. Another solution is to walk the commit in ascending then reversing in the
-    /// [`CommitOrdering::DescendingOrder`] scenario.
+    /// Tracked `(Protocol, Metadata)` only flows forward in ascending order. Walking backward
+    /// can't reconstruct an earlier version's effective state, so descending resets it to `None`
+    /// before the next commit. Commits below the anchor are validated/timestamped best-effort
+    /// against only their own actions. Another solution is to walk the commit in ascending then
+    /// reversing in the [`CommitOrdering::DescendingOrder`] scenario.
     fn try_advance(&mut self, log_path: ParsedLogPath) -> Result<CommitAction> {
         let version = log_path.version;
+        if self.reset_tracked_before_next {
+            *lock_tracked(&self.tracked)? = TrackedState::default();
+        }
         let commit_action = CommitAction::try_new(
             self.engine.as_ref(),
             self.table_root.clone(),
             log_path,
             self.read_schema.clone(),
-            self.latest_protocol.clone(),
-            self.latest_metadata.clone(),
+            &self.tracked,
         )
         .map_err(|error| add_version_context(version, error))?;
-
-        match self.commit_ordering {
-            CommitOrdering::AscendingOrder => {
-                self.latest_protocol = commit_action.protocol().cloned();
-                self.latest_metadata = commit_action.metadata().cloned();
-            }
-            CommitOrdering::DescendingOrder => {
-                self.latest_protocol = None;
-                self.latest_metadata = None;
-            }
-        }
+        self.reset_tracked_before_next = self.commit_ordering == CommitOrdering::DescendingOrder;
         Ok(commit_action)
     }
 }

@@ -1,5 +1,5 @@
 use std::slice;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use url::Url;
 
@@ -31,6 +31,69 @@ pub enum DeltaAction {
     Sidecar,
 }
 
+/// The effective `(Protocol, Metadata)` a commit range has observed so far.
+///
+/// [`super::CommitRange::commits`] seeds it from the start snapshot, or leaves both halves `None`
+/// when validation is purely commit-driven. The range iterator and the commits it yields share
+/// one instance: each commit overlays the protocol and metadata it carries, and the next commit
+/// is validated against the result. A `None` half means "not observed yet", never "cleared".
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TrackedState {
+    pub(crate) protocol: Option<Protocol>,
+    pub(crate) metadata: Option<Metadata>,
+}
+
+impl TrackedState {
+    /// Overlays the protocol and metadata a commit carries; a `None` half keeps the inherited
+    /// value.
+    fn overlay(&mut self, protocol: Option<Protocol>, metadata: Option<Metadata>) {
+        if protocol.is_some() {
+            self.protocol = protocol;
+        }
+        if metadata.is_some() {
+            self.metadata = metadata;
+        }
+    }
+
+    /// The effective table configuration at `version`, or `None` while either half is unknown.
+    fn table_configuration(
+        &self,
+        table_root: &Url,
+        version: Version,
+    ) -> Result<Option<TableConfiguration>> {
+        match (&self.protocol, &self.metadata) {
+            (Some(protocol), Some(metadata)) => Ok(Some(TableConfiguration::try_new(
+                metadata.clone(),
+                protocol.clone(),
+                table_root.clone(),
+                version,
+            )?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Validates the overlaid state and, when it is readable, returns the effective table
+    /// configuration at `version`.
+    fn validate_at(
+        &self,
+        table_root: &Url,
+        version: Version,
+    ) -> Result<Option<TableConfiguration>> {
+        let table_config = self.table_configuration(table_root, version)?;
+        ensure_commit_readable(table_config.as_ref(), self.protocol.as_ref())?;
+        Ok(table_config)
+    }
+}
+
+/// Locks the tracked state shared by a commit range iterator and its commits.
+pub(crate) fn lock_tracked(
+    tracked: &Mutex<TrackedState>,
+) -> KernelResult<MutexGuard<'_, TrackedState>> {
+    tracked
+        .lock()
+        .map_err(|_| KernelError::internal_error("commit range tracked state mutex poisoned"))
+}
+
 /// Read schema for the per-commit header: protocol + metadata (for validation and the effective
 /// table configuration) plus commitInfo (for the in-commit timestamp).
 static HEADER_READ_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -41,16 +104,13 @@ static HEADER_READ_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 
 /// Per-commit handle returned by [`super::CommitRange::commits`].
 ///
-/// Carries the commit's version, timestamp, and the effective (extracted from this
-/// commit overlaid onto the iterator's accumulated state) `Protocol` / `Metadata`.
-/// Reading the commit's action batches is lazy and re-buildable via
+/// Carries the commit's version and timestamp. Building it validates the commit against the
+/// iterator's tracked `Protocol` / `Metadata` and overlays what the commit carries onto that
+/// state. Reading the commit's action batches is lazy and re-buildable via
 /// [`Self::get_actions`], which issues a fresh JSON read on every call.
 pub struct CommitAction {
-    table_root: Url,
     log_path: ParsedLogPath,
     read_schema: SchemaRef,
-    protocol: Option<Protocol>,
-    metadata: Option<Metadata>,
     /// Resolved commit timestamp (in-commit timestamp or file `last_modified`).
     timestamp: i64,
 }
@@ -58,43 +118,38 @@ pub struct CommitAction {
 impl CommitAction {
     /// Construct and fully initialize a [`CommitAction`] for one commit JSON file.
     ///
-    /// `seed_protocol` / `seed_metadata` carry the effective `(Protocol, Metadata)` inherited
-    /// from prior commits (or from a start snapshot). This reads the commit's header
-    /// (`[protocol, metadata, commitInfo]`), overlays any `Protocol` / `Metadata` the commit
-    /// carries onto the seed, validates that the kernel can read the resulting configuration,
-    /// and resolves the commit timestamp.
+    /// `tracked` carries the effective `(Protocol, Metadata)` inherited from prior commits (or
+    /// from a start snapshot). This reads the commit's header (`[protocol, metadata,
+    /// commitInfo]`), overlays any `Protocol` / `Metadata` the commit carries onto a copy of the
+    /// tracked state, validates that the kernel can read the resulting configuration, resolves
+    /// the commit timestamp, and only then publishes the overlaid state back into `tracked`, so
+    /// a rejected commit leaves the tracked state untouched.
     pub(crate) fn try_new(
         engine: &dyn Engine,
         table_root: Url,
         log_path: ParsedLogPath,
         read_schema: SchemaRef,
-        seed_protocol: Option<Protocol>,
-        seed_metadata: Option<Metadata>,
+        tracked: &Mutex<TrackedState>,
     ) -> Result<Self> {
-        let timestamp = log_path.location.last_modified;
-        let mut this = Self {
-            table_root,
-            log_path,
-            read_schema,
-            protocol: seed_protocol,
-            metadata: seed_metadata,
-            timestamp,
-        };
-        let extracted_ict = this.read_commit_header(engine)?;
+        let header = read_commit_header(engine, &log_path)?;
+        let mut guard = lock_tracked(tracked)?;
+        let mut effective = guard.clone();
+        effective.overlay(header.protocol, header.metadata);
         // Build the effective table configuration once (when both protocol and metadata are
         // known) and reuse it for both validation and timestamp resolution.
-        let table_config = match (&this.protocol, &this.metadata) {
-            (Some(protocol), Some(metadata)) => Some(TableConfiguration::try_new(
-                metadata.clone(),
-                protocol.clone(),
-                this.table_root.clone(),
-                this.version(),
-            )?),
-            _ => None,
-        };
-        this.protocol_validation(&table_config)?;
-        this.resolve_timestamp(&table_config, extracted_ict)?;
-        Ok(this)
+        let table_config = effective.validate_at(&table_root, log_path.version)?;
+        let timestamp = resolve_commit_timestamp(
+            log_path.version,
+            log_path.location.last_modified,
+            table_config.as_ref(),
+            header.in_commit_timestamp,
+        )?;
+        *guard = effective;
+        Ok(Self {
+            log_path,
+            read_schema,
+            timestamp,
+        })
     }
 
     /// Commit version of this commit.
@@ -115,75 +170,6 @@ impl CommitAction {
         self.timestamp
     }
 
-    pub(crate) fn protocol(&self) -> Option<&Protocol> {
-        self.protocol.as_ref()
-    }
-
-    pub(crate) fn metadata(&self) -> Option<&Metadata> {
-        self.metadata.as_ref()
-    }
-
-    /// Read the commit header projected to `[protocol, metadata, commitInfo]`, overlay any
-    /// `Protocol` / `Metadata` the commit carries onto `self` (a `None` extraction does NOT clear
-    /// the inherited value), and return the commit's `inCommitTimestamp` if present.
-    fn read_commit_header(&mut self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
-        let json_iter = engine.json_handler().read_json_files(
-            slice::from_ref(&self.log_path.location),
-            HEADER_READ_SCHEMA.clone(),
-            None,
-        )?;
-
-        let mut extracted_protocol: Option<Protocol> = None;
-        let mut extracted_metadata: Option<Metadata> = None;
-        let mut ict_visitor = InCommitTimestampVisitor::default();
-        for (batch_index, batch_res) in json_iter.enumerate() {
-            let batch = batch_res?;
-            // The protocol requires commitInfo to be the first action when in-commit timestamps
-            // are enabled, so it lives in the first batch (the visitor inspects only its first
-            // row). Visiting only that batch matches the `table_changes` reference behavior.
-            if batch_index == 0 {
-                ict_visitor.visit_rows_of(batch.as_ref())?;
-            }
-            if extracted_protocol.is_none() {
-                extracted_protocol = Protocol::try_new_from_data(batch.as_ref())?;
-            }
-            if extracted_metadata.is_none() {
-                extracted_metadata = Metadata::try_new_from_data(batch.as_ref())?;
-            }
-            if extracted_protocol.is_some() && extracted_metadata.is_some() {
-                break;
-            }
-        }
-
-        if extracted_protocol.is_some() {
-            self.protocol = extracted_protocol;
-        }
-        if extracted_metadata.is_some() {
-            self.metadata = extracted_metadata;
-        }
-        Ok(ict_visitor.in_commit_timestamp)
-    }
-
-    /// Resolve and store the effective commit timestamp. See [`resolve_commit_timestamp`].
-    fn resolve_timestamp(
-        &mut self,
-        table_config: &Option<TableConfiguration>,
-        extracted_ict: Option<i64>,
-    ) -> KernelResult<()> {
-        self.timestamp = resolve_commit_timestamp(
-            self.version(),
-            self.log_path.location.last_modified,
-            table_config.as_ref(),
-            extracted_ict,
-        )?;
-        Ok(())
-    }
-
-    /// Validate that the kernel can read this commit. See [`ensure_commit_readable`].
-    fn protocol_validation(&self, table_config: &Option<TableConfiguration>) -> Result<()> {
-        ensure_commit_readable(table_config.as_ref(), self.protocol.as_ref())
-    }
-
     /// Return an iterator over the commit's action batches projected to the
     /// caller-requested `read_schema`.
     ///
@@ -196,6 +182,51 @@ impl CommitAction {
             None,
         )
     }
+}
+
+/// What a commit's header read extracted: the `Protocol` / `Metadata` the commit carries, if
+/// any, and its `inCommitTimestamp`, if present.
+struct CommitHeader {
+    protocol: Option<Protocol>,
+    metadata: Option<Metadata>,
+    in_commit_timestamp: Option<i64>,
+}
+
+/// Reads the commit at `log_path` projected to `[protocol, metadata, commitInfo]`, stopping once
+/// both a protocol and a metadata action have been found.
+fn read_commit_header(engine: &dyn Engine, log_path: &ParsedLogPath) -> KernelResult<CommitHeader> {
+    let json_iter = engine.json_handler().read_json_files(
+        slice::from_ref(&log_path.location),
+        HEADER_READ_SCHEMA.clone(),
+        None,
+    )?;
+
+    let mut header = CommitHeader {
+        protocol: None,
+        metadata: None,
+        in_commit_timestamp: None,
+    };
+    for (batch_index, batch_res) in json_iter.enumerate() {
+        let batch = batch_res?;
+        // The protocol requires commitInfo to be the first action when in-commit timestamps
+        // are enabled, so it lives in the first batch (the visitor inspects only its first
+        // row). Visiting only that batch matches the `table_changes` reference behavior.
+        if batch_index == 0 {
+            let mut ict_visitor = InCommitTimestampVisitor::default();
+            ict_visitor.visit_rows_of(batch.as_ref())?;
+            header.in_commit_timestamp = ict_visitor.in_commit_timestamp;
+        }
+        if header.protocol.is_none() {
+            header.protocol = Protocol::try_new_from_data(batch.as_ref())?;
+        }
+        if header.metadata.is_none() {
+            header.metadata = Metadata::try_new_from_data(batch.as_ref())?;
+        }
+        if header.protocol.is_some() && header.metadata.is_some() {
+            break;
+        }
+    }
+    Ok(header)
 }
 
 /// Resolves a commit's timestamp from the effective table configuration and the commit's
