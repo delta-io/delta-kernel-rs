@@ -422,8 +422,9 @@ mod tests {
     #[cfg(feature = "declarative-cdf-in-dev")]
     use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
     use crate::unit_test_utils::TestCancellationToken;
+    use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
     use crate::utils::FoldWithOption as _;
-    use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot};
+    use crate::{DeltaError, DeltaErrorCondition, EngineData, Error, LogPath, Snapshot};
 
     /// Open a `CommitRange` over `table-with-dv-small` with a matching anchor snapshot.
     /// `start_version` drives both the range's start version and the snapshot's version.
@@ -1115,6 +1116,170 @@ mod tests {
             first, second,
             "get_actions must yield identical content across calls",
         );
+    }
+
+    const ADD_LINE: &str = r#"{"add":{"path":"part-00000.parquet","partitionValues":{},"size":1,"modificationTime":1000,"dataChange":true}}"#;
+
+    /// Like [`engine_with_commits`], but the engine records every read and, when
+    /// `one_row_batches` is set, splits each JSON batch into one-row batches so that a commit's
+    /// protocol or metadata action can land in a batch after the first.
+    async fn recording_engine_with_commits(
+        commits: &[(u64, &str)],
+        one_row_batches: bool,
+    ) -> (Arc<RecordingReads>, Arc<dyn Engine>, &'static str) {
+        let store = Arc::new(InMemory::new());
+        let table_root = "memory:///";
+        for (version, body) in commits {
+            add_commit(table_root, store.as_ref(), *version, body.to_string())
+                .await
+                .unwrap();
+        }
+        let mut reads = RecordingReads::new(None);
+        let config = Arc::get_mut(&mut reads).unwrap();
+        config.inner = Arc::new(SyncEngine::new_with_store(store));
+        config.expected_token = None;
+        if one_row_batches {
+            config.transform_json_batches = Some(Box::new(|_schema, batches| {
+                let mut rows: Vec<KernelResult<Box<dyn EngineData>>> = Vec::new();
+                for batch in batches {
+                    match batch.and_then(|batch| batch.try_into_record_batch()) {
+                        Ok(batch) => rows.extend((0..batch.num_rows()).map(|row| {
+                            let row: Box<dyn EngineData> =
+                                Box::new(ArrowEngineData::new(batch.slice(row, 1)));
+                            Ok(row)
+                        })),
+                        Err(error) => rows.push(Err(error)),
+                    }
+                }
+                Ok(Box::new(rows.into_iter()))
+            }));
+        }
+        let engine: Arc<dyn Engine> = Arc::new(reads.engine());
+        (reads, engine, table_root)
+    }
+
+    fn json_reads(reads: &RecordingReads) -> usize {
+        reads
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|read| **read == Read::Json)
+            .count()
+    }
+
+    #[rstest::rstest]
+    #[case::seeded(true)]
+    #[case::unseeded(false)]
+    #[tokio::test]
+    async fn test_commits_read_each_commit_once(#[case] seeded: bool) {
+        // GIVEN: a three-commit range whose later commits carry only data actions.
+        let v0 = format!("{VALID_PROTOCOL_LINE}\n{VALID_METADATA_LINE}");
+        let (reads, engine, table_root) =
+            recording_engine_with_commits(&[(0, &v0), (1, ADD_LINE), (2, ADD_LINE)], false).await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(2)
+            .build(engine.as_ref())
+            .unwrap();
+        let snapshot = seeded.then(|| {
+            Snapshot::builder_for(table_root)
+                .at_version(0)
+                .build(engine.as_ref())
+                .unwrap()
+        });
+        reads.events.lock().unwrap().clear();
+
+        // WHEN: every commit's actions are drained.
+        drain_commits(&range, engine, snapshot, &[DeltaAction::Add]).unwrap();
+
+        // THEN: each commit file was read exactly once; no separate header read happened.
+        assert_eq!(json_reads(&reads), 3);
+    }
+
+    #[tokio::test]
+    async fn test_get_actions_reread_does_not_move_tracked_state_backwards() {
+        // GIVEN: v1 enables in-commit timestamps, so v2's timestamp depends on the range having
+        // tracked v1's protocol and metadata.
+        let v0 = format!("{VALID_PROTOCOL_LINE}\n{VALID_METADATA_LINE}");
+        let v1 = format!(
+            "{}\n{}\n{}",
+            commit_info_with_ict(700_000),
+            ICT_PROTOCOL_LINE,
+            ict_metadata_enabled_at(1, 700_000)
+        );
+        let v2 = commit_info_with_ict(800_000);
+        let (reads, engine, table_root) =
+            recording_engine_with_commits(&[(0, &v0), (1, &v1), (2, &v2)], false).await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(2)
+            .build(engine.as_ref())
+            .unwrap();
+        let snapshot = Snapshot::builder_for(table_root)
+            .at_version(0)
+            .build(engine.as_ref())
+            .unwrap();
+        reads.events.lock().unwrap().clear();
+        let actions = [DeltaAction::Add, DeltaAction::Remove];
+        let mut iter = range
+            .commits(engine.clone(), Some(snapshot), &actions)
+            .unwrap();
+        let v0_commit = iter.next().expect("v=0").unwrap();
+        let first = collect_adds_and_removes(&v0_commit, engine.as_ref()).unwrap();
+        let v1_commit = iter.next().expect("v=1").unwrap();
+        collect_adds_and_removes(&v1_commit, engine.as_ref()).unwrap();
+
+        // WHEN: v0's actions are read again after the range has moved past v1.
+        let second = collect_adds_and_removes(&v0_commit, engine.as_ref()).unwrap();
+
+        // THEN: the re-read yields the same content from one more file read, and v2 still
+        // resolves its timestamp from v1's configuration rather than v0's.
+        assert_eq!(first, second);
+        let v2_commit = iter.next().expect("v=2").unwrap();
+        assert_eq!(v2_commit.timestamp(), 800_000);
+        assert_eq!(json_reads(&reads), 4, "three commits plus one re-read");
+    }
+
+    #[tokio::test]
+    async fn test_protocol_action_in_a_later_batch_fails_that_batch() {
+        // GIVEN: v1's unsupported protocol action is its second row, and the engine yields one
+        // row per batch, so building the commit sees only the add action.
+        let v0 = format!("{VALID_PROTOCOL_LINE}\n{VALID_METADATA_LINE}");
+        let v1 = format!("{ADD_LINE}\n{UNSUPPORTED_PROTOCOL_LINE}");
+        let (_reads, engine, table_root) =
+            recording_engine_with_commits(&[(0, &v0), (1, &v1)], true).await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(1)
+            .build(engine.as_ref())
+            .unwrap();
+        let snapshot = Snapshot::builder_for(table_root)
+            .at_version(0)
+            .build(engine.as_ref())
+            .unwrap();
+        let actions = [DeltaAction::Add, DeltaAction::Remove];
+        let mut iter = range
+            .commits(engine.clone(), Some(snapshot), &actions)
+            .unwrap();
+        collect_adds_and_removes(&iter.next().expect("v=0").unwrap(), engine.as_ref()).unwrap();
+
+        // WHEN: v1 is built and its batches are streamed.
+        let v1_commit = iter
+            .next()
+            .expect("v=1")
+            .expect("the first batch carries nothing to reject");
+        let mut batches = v1_commit.get_actions(engine.as_ref()).unwrap();
+
+        // THEN: the add batch is yielded, and the batch carrying the protocol action is rejected
+        // with the commit version in the error.
+        assert_eq!(batches.next().expect("add batch").unwrap().len(), 1);
+        let msg = match batches.next().expect("protocol batch") {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("unsupported protocol must be rejected"),
+        };
+        assert!(
+            msg.contains("futureFeature") && msg.contains("commit v=1"),
+            "got: {msg}"
+        );
+        assert!(batches.next().is_none());
     }
 
     #[tokio::test]
