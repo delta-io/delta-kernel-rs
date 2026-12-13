@@ -56,6 +56,7 @@ use crate::{
     Predicate, PredicateRef, Result, RowVisitor, StorageHandler, Version,
 };
 
+mod checkpoint_stats_diagnostics;
 mod crc_replay;
 mod domain_metadata_replay;
 mod protocol_metadata_replay;
@@ -133,6 +134,8 @@ pub(crate) struct CheckpointReadOptions<'a> {
     /// Partition schema the caller can consume. When the checkpoint has compatible
     /// `partitionValues_parsed`, batches carry it so callers need not parse partition strings.
     pub partition_schema: Option<&'a StructType>,
+    /// Enables the checkpoint stats projection event for this read.
+    pub trace_stats_projection: bool,
 }
 
 /// Result of reading actions from a log segment, containing both the actions iterator
@@ -1108,7 +1111,8 @@ impl LogSegment {
     /// physical stats schema the caller replays with. `amt_stats_request` reads it from the
     /// content tree's `content_stats` as `add.stats_parsed` (see
     /// [`AmtStatsRequest::for_checkpoint`]); without it, the tree's adds carry no stats.
-    /// `options.meta_predicate` and `options.partition_schema` are not used.
+    /// `options.meta_predicate`, `options.partition_schema`, and `options.trace_stats_projection`
+    /// are not used.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_actions_with_checkpoint_action(
@@ -1127,6 +1131,7 @@ impl LogSegment {
             meta_predicate: _,
             stats_schema,
             partition_schema: _,
+            trace_stats_projection: _,
         } = options;
         let version = Version::try_from(checkpoint.version())
             .ok()
@@ -1636,8 +1641,7 @@ impl LogSegment {
                 self.read_sidecar_schema_and_files(engine, checkpoint, None)
             }
             ClassicCheckpoint | UuidCheckpoint if checkpoint.extension.as_str() == "parquet" => {
-                // Parquet checkpoint (classic-named or UUID-named): either can be V1 or V2.
-                // Check for sidecar column to distinguish.
+                // Both filename shapes can store file actions inline or in sidecars.
                 let checkpoint_schema =
                     Self::read_checkpoint_schema(engine, checkpoint, hint_schema.as_ref())?;
                 if checkpoint_schema.field(SIDECAR_NAME).is_some() {
@@ -1704,6 +1708,7 @@ impl LogSegment {
             meta_predicate,
             stats_schema,
             partition_schema,
+            trace_stats_projection,
         } = options;
         let need_file_actions = schema_contains_file_actions(&action_schema);
 
@@ -1727,6 +1732,19 @@ impl LogSegment {
         let needs_json_stats_fallback =
             needs_json_stats_fallback(&action_schema, stats_schema, has_stats_parsed);
         let needs_sidecar = need_file_actions && !sidecar_files.is_empty();
+        if trace_stats_projection
+            && let (Some(root), Some(requested)) =
+                (self.listed.checkpoint_parts.first(), stats_schema)
+            && tracing::event_enabled!(target: "delta_kernel::checkpoint_stats", tracing::Level::DEBUG)
+        {
+            self.trace_checkpoint_stats(
+                root,
+                requested,
+                file_actions_schema.as_deref(),
+                need_file_actions.then_some(needs_sidecar),
+                has_stats_parsed,
+            );
+        }
         let mut add_fields = Vec::new();
         if needs_json_stats_fallback {
             add_fields.push(StructField::nullable("stats", DataType::STRING));
