@@ -78,8 +78,8 @@ mod summary;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
+use actions::{ActionSchemas, TrackedState, lock_shared};
 pub use actions::{CommitAction, DeltaAction};
-use actions::{TrackedState, lock_tracked};
 pub use builder::{CommitOrdering, CommitRangeBuilder};
 #[cfg(feature = "declarative-cdf-in-dev")]
 pub use schema_changes::SchemaChange;
@@ -92,7 +92,7 @@ use crate::actions::{
     METADATA_FIELD, PROTOCOL_FIELD, REMOVE_FIELD, SET_TRANSACTION_FIELD, SIDECAR_FIELD,
 };
 use crate::path::ParsedLogPath;
-use crate::schema::{ArrayType, MapType, SchemaRef, StructField, StructType};
+use crate::schema::{ArrayType, MapType, StructField, StructType};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::Operation;
@@ -168,6 +168,13 @@ impl CommitRange {
     /// [`CommitRangeBuilder::build`]. Ranges built with commit range validation disabled may
     /// contain gaps; enumerate raw files with `CommitRangeBuilder::into_commit_files` instead.
     ///
+    /// Each commit file is read once: building a [`CommitAction`] opens the read and validates
+    /// the first batch, and the first [`CommitAction::get_actions`] call continues it. A
+    /// protocol or metadata action that a later batch carries is validated when that batch is
+    /// read and, in ascending order, is carried forward from then on. So drain each commit's
+    /// actions before advancing to the next commit; otherwise the next commit is validated
+    /// against the state as of the batches read so far.
+    ///
     /// Returns [`KernelError::CommitRange`] if the range was built with commit range validation
     /// disabled, if `actions` is empty, or if `start_snapshot` belongs to a different table or its
     /// version does not match the range anchor. Returns `Err` if `actions` contains duplicate kinds
@@ -208,13 +215,14 @@ impl CommitRange {
         };
 
         let read_schema = Arc::new(StructType::try_new(actions.iter().map(action_to_field))?);
+        let schemas = ActionSchemas::new(read_schema)?;
 
         Ok(CommitActionsIterator {
             engine,
             table_root: self.table_root.clone(),
             log_path_iter: self.commit_files.clone().into_iter(),
             commit_ordering: self.commit_ordering,
-            read_schema,
+            schemas,
             tracked: Arc::new(Mutex::new(tracked)),
             reset_tracked_before_next: false,
         })
@@ -265,7 +273,7 @@ pub(crate) struct CommitActionsIterator {
     table_root: Url,
     log_path_iter: std::vec::IntoIter<ParsedLogPath>,
     commit_ordering: CommitOrdering,
-    read_schema: SchemaRef,
+    schemas: ActionSchemas,
     tracked: Arc<Mutex<TrackedState>>,
     /// Set after a descending commit: the next commit must not inherit its state.
     reset_tracked_before_next: bool,
@@ -283,14 +291,15 @@ impl CommitActionsIterator {
     fn try_advance(&mut self, log_path: ParsedLogPath) -> Result<CommitAction> {
         let version = log_path.version;
         if self.reset_tracked_before_next {
-            *lock_tracked(&self.tracked)? = TrackedState::default();
+            *lock_shared(&self.tracked)? = TrackedState::default();
         }
         let commit_action = CommitAction::try_new(
             self.engine.as_ref(),
             self.table_root.clone(),
             log_path,
-            self.read_schema.clone(),
+            self.schemas.clone(),
             &self.tracked,
+            self.commit_ordering == CommitOrdering::AscendingOrder,
         )
         .map_err(|error| add_version_context(version, error))?;
         self.reset_tracked_before_next = self.commit_ordering == CommitOrdering::DescendingOrder;
