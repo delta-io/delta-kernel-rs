@@ -222,13 +222,13 @@ pub fn merge_published_and_ratified_commits(
         max_catalog_version,
     )?;
     let published_commit_paths = published_commits.iter().map(|published_commit| {
-        let commit_path: ParsedLogPath =
-            LogPath::try_new(published_commit.file_meta().clone())?.into();
+        let commit_path: ParsedLogPath = published_commit.path.clone().into();
         log_root.validate_commit_path(&commit_path, published_commit.version())?;
         if commit_path.file_type != LogPathFileType::Commit {
-            return Err(KernelError::invalid_log_path(
-                "Published observations must contain only published commit files",
-            ));
+            return Err(KernelError::invalid_log_path(format!(
+                "Published observations must contain only published commit files, found {:?}: {}",
+                commit_path.file_type, commit_path.location.location,
+            )));
         }
         Ok(commit_path)
     });
@@ -500,9 +500,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::staged("00000000-0000-4000-8000-000000000001.json")]
-    #[case::checkpoint("checkpoint.parquet")]
-    fn rejects_invalid_published_observations(#[case] suffix: &str) {
+    #[case::staged(
+        "00000000-0000-4000-8000-000000000001.json",
+        concat!(
+            "found StagedCommit: memory:///table/_delta_log/_staged_commits/",
+            "00000000000000000011.00000000-0000-4000-8000-000000000001.json"
+        )
+    )]
+    #[case::checkpoint(
+        "checkpoint.parquet",
+        "checkpoint.parquet is not a published or staged commit filename"
+    )]
+    fn rejects_invalid_published_observations(
+        #[case] suffix: &str,
+        #[case] expected_message: &str,
+    ) {
         // GIVEN: an observation names a staged proposal or a checkpoint.
         let root = Url::parse("memory:///table/").unwrap();
         let directory = if suffix.starts_with("00000000-") {
@@ -519,18 +531,19 @@ mod tests {
             LogPath::try_new(FileMeta::new(path, 0, 1)).unwrap(),
         )];
         // WHEN: the observation is supplied as published history.
-        let error =
-            merge_published_and_ratified_commits(&root, 11, &published, &[], 11).unwrap_err();
+        let result = merge_published_and_ratified_commits(&root, 11, &published, &[], 11);
         // THEN: path validation rejects it before reporting missing coverage.
         assert!(matches!(
-            error,
-            crate::Error::Kernel(inner)
+            &result,
+            Err(crate::Error::Kernel(inner))
                 if matches!(inner.without_backtrace(), KernelError::InvalidLogPath(_))
         ));
+        assert_result_error_with_message(result, expected_message);
     }
 
     #[test]
     fn catalog_winner_borrows_exact_staged_file_metadata_for_json_read() {
+        // GIVEN: a ratified staged commit and a published decoy for the same version.
         let directory = tempfile::tempdir().unwrap();
         let log = directory.path().join("_delta_log");
         let staged = log.join("_staged_commits");
@@ -547,6 +560,7 @@ mod tests {
             contents.len() as u64,
         );
         let engine = SyncEngine::new();
+        // WHEN: catalog history is merged with the published observations.
         let winners = merge_published_and_ratified_commits(
             &root,
             1,
@@ -555,6 +569,7 @@ mod tests {
             1,
         )
         .unwrap();
+        // THEN: the winner retains the catalog metadata and reads the staged file's two rows.
         let winner = &winners.commits()[0];
         assert_eq!(winner.file_meta(), &expected);
         let batches = engine
@@ -567,6 +582,112 @@ mod tests {
             .unwrap();
         let row_count = batches.map(|batch| batch.unwrap().len()).sum::<usize>();
         assert_eq!(row_count, 2);
+    }
+
+    #[rstest]
+    #[case::prefix_gap(&[0], &[2], 0, 2, KernelError::MissingVersion(1))]
+    #[case::missing_start(
+        &[], &[2], 1, 2,
+        KernelError::StartVersionNotFound { requested: 1, earliest: 2 }
+    )]
+    #[case::empty_tail_short(&[0, 1], &[], 0, 2, KernelError::MissingVersion(2))]
+    fn merge_reports_missing_coverage(
+        #[case] published_versions: &[Version],
+        #[case] catalog_versions: &[Version],
+        #[case] start_version: Version,
+        #[case] max_catalog_version: Version,
+        #[case] expected_error: KernelError,
+    ) {
+        // GIVEN: valid published descriptors and a valid catalog tail leave a coverage gap.
+        let root = Url::parse("memory:///table/").unwrap();
+        let published_commits: Vec<_> = published_versions
+            .iter()
+            .map(|version| {
+                WinningCommit::new(
+                    LogPath::from_commit_filename(
+                        root.clone(),
+                        *version,
+                        &format!("{version:020}.json"),
+                        0,
+                        1,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let ratified_tail: Vec<_> = catalog_versions
+            .iter()
+            .map(|version| {
+                LogPath::from_commit_filename(
+                    root.clone(),
+                    *version,
+                    &format!("{version:020}.json"),
+                    0,
+                    1,
+                )
+                .unwrap()
+            })
+            .collect();
+        // WHEN: those observations are merged for the requested inclusive range.
+        let result = merge_published_and_ratified_commits(
+            &root,
+            start_version,
+            &published_commits,
+            &ratified_tail,
+            max_catalog_version,
+        );
+        // THEN: the merge preserves the constructor's missing-coverage error classification.
+        assert!(matches!(
+            &result,
+            Err(crate::Error::Kernel(error))
+                if discriminant(error.without_backtrace()) == discriminant(&expected_error)
+        ));
+        assert_result_error_with_message(result, &expected_error.to_string());
+    }
+
+    #[test]
+    fn merge_filters_unbounded_published_observations_to_requested_range() {
+        // GIVEN: unfiltered published observations surround a ratified staged commit.
+        let root = Url::parse("memory:///table/").unwrap();
+        let published_commits: Vec<_> = (0..=3)
+            .map(|version| {
+                WinningCommit::new(
+                    LogPath::from_commit_filename(
+                        root.clone(),
+                        version,
+                        &format!("{version:020}.json"),
+                        0,
+                        1,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let ratified_commit = LogPath::from_commit_filename(
+            root.clone(),
+            2,
+            "00000000000000000002.00000000-0000-4000-8000-000000000002.json",
+            42,
+            123,
+        )
+        .unwrap();
+        // WHEN: the requested range excludes observations before and after the catalog bound.
+        let winners = merge_published_and_ratified_commits(
+            &root,
+            1,
+            &published_commits,
+            slice::from_ref(&ratified_commit),
+            2,
+        )
+        .unwrap();
+        // THEN: only the requested published prefix and the exact catalog winner remain.
+        let expected = vec![
+            published_commits[1].clone(),
+            WinningCommit::new(ratified_commit),
+        ];
+        assert_eq!(winners.commits(), expected);
+        assert_eq!(winners.start_version(), 1);
+        assert_eq!(winners.end_version(), 2);
     }
 
     #[rstest]
