@@ -1,4 +1,8 @@
+#[cfg(feature = "declarative-plans")]
+use std::collections::HashSet;
 use std::sync::Arc;
+#[cfg(feature = "declarative-plans")]
+use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use derive_more::Constructor;
@@ -9,10 +13,19 @@ use url::Url;
 use super::{put_bytes, resolve_scope};
 use crate::object_store::path::Path;
 use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
+#[cfg(feature = "declarative-plans")]
+use crate::path_encoding::uri_encode_path;
 use crate::{
     FileMeta, FileSlice, KernelError, KernelResult, KernelResultIterator, StorageHandler,
     keep_listing,
 };
+
+#[cfg(feature = "declarative-plans")]
+#[derive(Debug, Clone)]
+pub(crate) struct SyncListEntry {
+    pub(crate) meta: FileMeta,
+    pub(crate) is_dir: bool,
+}
 
 #[derive(Constructor)]
 pub(crate) struct SyncStorageHandler {
@@ -20,6 +33,83 @@ pub(crate) struct SyncStorageHandler {
 }
 
 impl SyncStorageHandler {
+    #[cfg(feature = "declarative-plans")]
+    /// Recursively lists files and backend-reported directory entries beneath a directory URL.
+    ///
+    /// Directories have zero size. Local directory entries carry their filesystem mtime; common
+    /// prefixes from stores without directory metadata use `i64::MAX`, making them ineligible for
+    /// mtime-based deletion. Zero-byte objects are kept as files.
+    pub(crate) fn list_entries_recursive(&self, path: &Url) -> KernelResult<Vec<SyncListEntry>> {
+        if !path.path().ends_with('/') {
+            return Err(KernelError::generic(
+                "directory-aware listing requires a directory URL ending in `/`",
+            ));
+        }
+        let (store, base_url, offset) = resolve_scope(self.store.as_ref(), path)?;
+        let mut pending = vec![offset];
+        let mut seen_directories = HashSet::new();
+        let mut entries = Vec::new();
+
+        while let Some(prefix) = pending.pop() {
+            let listed = futures::executor::block_on(store.list_with_delimiter(Some(&prefix)))?;
+            for common_prefix in listed.common_prefixes {
+                let location = directory_url(&base_url, &common_prefix)?;
+                let last_modified = if self.store.is_none() {
+                    let local_path = location.to_file_path().map_err(|()| {
+                        KernelError::generic(format!("Invalid local directory URL: {location}"))
+                    })?;
+                    let name = local_path.file_name().ok_or_else(|| {
+                        KernelError::generic(format!("Invalid local directory URL: {location}"))
+                    })?;
+                    let parent = local_path.parent().ok_or_else(|| {
+                        KernelError::generic(format!("Invalid local directory URL: {location}"))
+                    })?;
+                    let local_path = parent.join(name);
+                    let metadata = match std::fs::symlink_metadata(&local_path) {
+                        Ok(metadata) => metadata,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                        continue;
+                    }
+                    let modified = metadata
+                        .modified()?
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| KernelError::generic("Directory mtime predates Unix epoch"))?;
+                    i64::try_from(modified.as_millis())
+                        .map_err(|_| KernelError::generic("Directory mtime exceeds LONG range"))?
+                } else {
+                    i64::MAX
+                };
+                if seen_directories.insert(location.clone()) {
+                    entries.push(SyncListEntry {
+                        meta: FileMeta::new(location, last_modified, 0),
+                        is_dir: true,
+                    });
+                }
+                pending.push(common_prefix);
+            }
+            for object in listed.objects {
+                let encoded_location = uri_encode_path(object.location.as_ref());
+                let location = base_url
+                    .join(encoded_location.as_ref())
+                    .map_err(|error| KernelError::generic(error.to_string()))?;
+                entries.push(SyncListEntry {
+                    meta: FileMeta::new(
+                        location,
+                        object.last_modified.timestamp_millis(),
+                        object.size,
+                    ),
+                    is_dir: false,
+                });
+            }
+        }
+
+        entries.sort_unstable_by(|left, right| left.meta.location.cmp(&right.meta.location));
+        Ok(entries)
+    }
+
     /// The backing store, or `None` for the per-URL [`LocalFileSystem`] fallback.
     ///
     /// [`LocalFileSystem`]: crate::object_store::local::LocalFileSystem
@@ -27,6 +117,21 @@ impl SyncStorageHandler {
     pub(super) fn store(&self) -> Option<&Arc<DynObjectStore>> {
         self.store.as_ref()
     }
+}
+
+#[cfg(feature = "declarative-plans")]
+fn directory_url(base_url: &Url, path: &Path) -> KernelResult<Url> {
+    let path = path.as_ref().trim_end_matches('/');
+    if path.is_empty() {
+        return Err(KernelError::generic(
+            "directory listing returned the base directory",
+        ));
+    }
+    let relative_path = format!("{path}/");
+    let encoded_path = uri_encode_path(&relative_path);
+    base_url
+        .join(encoded_path.as_ref())
+        .map_err(|error| KernelError::generic(error.to_string()))
 }
 
 // This handler collects eagerly under `block_on`, so it cannot interrupt that I/O after it starts.

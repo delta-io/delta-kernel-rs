@@ -103,6 +103,30 @@ In-Commit Timestamp is unavailable from retained CRC state. Domain-metadata and 
 FFI reads also use an unscoped reader, preserving the engine's cancellation and timeout behavior.
 The C API signatures do not expose reader state or a cancellation token.
 
+`snapshot_reachable_data_files_plan(snapshot, engine, now_ms, retention_ms)` returns owned
+serialized plan bytes for one snapshot's reachable paths, with `absolute_path` and nullable
+`relative_path` columns. Relative paths use Kernel URI encoding, including percent-encoded non-ASCII
+bytes. Connectors can join this relation with candidates such as inventory. Kernel computes the
+cutoff from `now_ms` and the effective `retention_ms` in milliseconds. Live Adds and their DVs are
+protected. Remove paths and DVs are protected when `deletionTimestamp >= cutoff` (a missing
+timestamp counts as 0). CDC paths are not included. LITE candidates come from commit JSON and keep
+Removes whose `deletionTimestamp < cutoff`. The plan does not list candidates, classify
+clones, or delete files.
+Free the returned bytes with `free_kernel_bytes`.
+
+`snapshot_data_files_to_delete_plan(snapshot, engine, mode, now_ms, retention_ms, anchor_version)`
+returns `OptionalValue<KernelOwnedBytes>` containing a serialized `Operation::QueryPlan`, or `None`
+when the LITE range is statically empty; a present plan can still yield zero rows. FULL returns old
+files and listed directories whose `last_modified` is before the cutoff (directory URLs end in `/`,
+order unspecified). Callers must
+use non-recursive deletion and tolerate non-empty directories. `Full` requires
+`anchor_version=None`; `Lite` accepts an exclusive anchor and includes `V_cut` in its file candidates.
+An anchor at or after V_cut produces an empty range.
+The caller must supply a fresh latest snapshot and, for catalog-managed tables, its latest
+catalog-ratified tail. Kernel rejects explicitly pinned snapshots but cannot observe later commits.
+The caller frees returned bytes with `free_kernel_bytes`, executes the plan, applies connector
+filtering and protection, and owns deletion. The FFI does not delete files.
+
 Domain-metadata reads live in `ffi/src/domain_metadata.rs`: `get_domain_metadata` /
 `visit_domain_metadata` for user domains, and `visit_clustering_columns`, which reports one
 descriptor per clustering column -- logical name, physical name (what per-file stats are keyed on),

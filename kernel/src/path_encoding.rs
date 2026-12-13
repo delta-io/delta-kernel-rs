@@ -1,7 +1,8 @@
 //! URI percent-encoding of raw path components, matching Hadoop's `Path.toUri().toString()`.
 //!
 //! Used both when encoding a filesystem path into `add.path` (Hive-style partition paths) and
-//! when resolving a raw, table-relative AMT path against the table root.
+//! when resolving a raw, table-relative AMT path against the table root. Also detects whether a
+//! location has a URI scheme, which decides whether it is absolute or relative.
 
 use std::borrow::Cow;
 
@@ -65,9 +66,6 @@ mod tests {
 
     use super::*;
 
-    /// Every ASCII byte: chars in `HADOOP_URI_PATH_ENCODE_SET` (space, `"`, `#`, `%`, `<`,
-    /// `>`, `?`, `[`, `\`, `]`, `^`, backtick, `{`, `|`, `}`) plus all controls encode to
-    /// `%XX`; everything else passes through unchanged.
     #[test]
     fn test_uri_encode_path_every_ascii_byte() {
         let must_encode: &[u8] = b" \"#%<>?[\\]^`{|}";

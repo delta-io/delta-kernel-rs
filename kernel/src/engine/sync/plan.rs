@@ -41,9 +41,11 @@ use crate::object_store::DynObjectStore;
 use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
 use crate::parquet::basic::Compression;
 use crate::parquet::file::properties::{WriterProperties, WriterVersion};
+use crate::path_encoding::{uri_decode_path, uri_encode_path};
 use crate::plans::ir::nodes::{
-    DynamicScan, FILE_META_SCHEMA, FileType, Operator, ParquetDataPageFormat, Project, RelationId,
-    RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    DynamicScan, FILE_META_SCHEMA, FileType, LIST_FILES_SCHEMA, ListFiles, Operator,
+    ParquetDataPageFormat, Project, RelationId, RelationRef, ScanFile, ScanJson, ScanParquet,
+    SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
@@ -214,6 +216,7 @@ impl SyncPlanExecutor {
                 file_constant_columns,
                 schema,
             }) => self.eval_scan(FileType::Json, files, file_constant_columns, schema),
+            Operator::ListFiles(list_files) => self.eval_list_files(list_files),
             Operator::ScanParquet(ScanParquet {
                 files,
                 file_constant_columns,
@@ -438,6 +441,61 @@ impl SyncPlanExecutor {
             }
         }
         Ok(batches)
+    }
+
+    /// Recursively lists files and directory entries beneath `base_url` through the sync handler.
+    fn eval_list_files(&self, list_files: ListFiles) -> KernelResult<Vec<RecordBatch>> {
+        let entries = self.storage.list_entries_recursive(&list_files.base_url)?;
+        let rows = entries
+            .into_iter()
+            .map(|entry| {
+                let meta = entry.meta;
+                let is_dir = entry.is_dir;
+                let relative_url_path = list_files
+                    .base_url
+                    .make_relative(&meta.location)
+                    .ok_or_else(|| {
+                        KernelError::generic(format!(
+                            "Listed entry {} is outside base URL {}",
+                            meta.location, list_files.base_url
+                        ))
+                    })?;
+                let raw_relative_path = uri_decode_path(&relative_url_path).ok_or_else(|| {
+                    KernelError::generic(format!(
+                        "Listed entry {} has a non-UTF-8 URL path",
+                        meta.location
+                    ))
+                })?;
+                if raw_relative_path.is_empty()
+                    || raw_relative_path.starts_with('/')
+                    || raw_relative_path
+                        .split('/')
+                        .any(|segment| segment == "." || segment == "..")
+                {
+                    return Err(KernelError::generic(format!(
+                        "Listed entry {} is not a valid child of base URL {}",
+                        meta.location, list_files.base_url
+                    )));
+                }
+                // Match Delta action-path encoding so listing and log paths join consistently.
+                let relative_path = uri_encode_path(&raw_relative_path).into_owned();
+                let absolute_path = list_files
+                    .base_url
+                    .join(&relative_path)
+                    .map_err(|error| KernelError::generic(error.to_string()))?;
+                let size = i64::try_from(meta.size)
+                    .map_err(|_| KernelError::generic("Listed file size exceeds LONG range"))?;
+                Ok(vec![
+                    absolute_path.to_string().into(),
+                    relative_path.into(),
+                    size.into(),
+                    is_dir.into(),
+                    meta.last_modified.into(),
+                ])
+            })
+            .collect::<KernelResult<_>>()?;
+        let values = Values::new(Arc::clone(&LIST_FILES_SCHEMA), rows);
+        Ok(vec![values_to_record_batch(values)?])
     }
 
     /// Reads files named by `input` rows.
@@ -879,6 +937,210 @@ mod tests {
         }
         assert_batches_sorted_eq!(expected_rows, &batches);
         Ok(batches)
+    }
+
+    #[test]
+    fn list_files_recursively_emits_encoded_relative_paths() -> KernelResult<()> {
+        let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
+        let root = Url::parse("memory:///table/")?;
+        let file = Url::parse("memory:///table/part=one/a%20b%25.parquet")?;
+        let unicode_file = Url::parse("memory:///table/M%C3%BCnchen/file.parquet")?;
+        let reserved_file =
+            Url::parse("memory:///table/hash%23question%3F/file%23question%3F.parquet")?;
+        let log_file = Url::parse("memory:///table/_delta_log/00000000000000000000.json")?;
+        executor
+            .storage
+            .put(&file, Bytes::from_static(b"data"), false)?;
+        executor
+            .storage
+            .put(&unicode_file, Bytes::from_static(b"unicode"), false)?;
+        executor
+            .storage
+            .put(&reserved_file, Bytes::from_static(b"reserved"), false)?;
+        executor
+            .storage
+            .put(&log_file, Bytes::from_static(b"{}"), false)?;
+
+        let plan = PlanBuilder::list_files(root)?.build()?;
+        let batches = executor
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.schema().field(0).name() == "absolute_path")
+        );
+        let mut actual_absolute_paths: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let paths = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("absolute_path is STRING");
+                (0..paths.len())
+                    .map(|row| paths.value(row).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        actual_absolute_paths.sort();
+        assert_eq!(
+            actual_absolute_paths,
+            [
+                "memory:///table/M%C3%BCnchen/",
+                "memory:///table/M%C3%BCnchen/file.parquet",
+                "memory:///table/_delta_log/",
+                "memory:///table/_delta_log/00000000000000000000.json",
+                "memory:///table/hash%23question%3F/",
+                "memory:///table/hash%23question%3F/file%23question%3F.parquet",
+                "memory:///table/part=one/",
+                "memory:///table/part=one/a%20b%25.parquet",
+            ]
+        );
+        let mut actual: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let paths = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("relative_path is STRING");
+                (0..paths.len())
+                    .map(|row| paths.value(row).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        actual.sort();
+        assert_eq!(
+            actual,
+            [
+                "M%C3%BCnchen/",
+                "M%C3%BCnchen/file.parquet",
+                "_delta_log/",
+                "_delta_log/00000000000000000000.json",
+                "hash%23question%3F/",
+                "hash%23question%3F/file%23question%3F.parquet",
+                "part=one/",
+                "part=one/a%20b%25.parquet",
+            ]
+        );
+        let actual_is_dir: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let is_dir = batch
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .expect("is_dir is BOOLEAN");
+                (0..is_dir.len())
+                    .map(|row| is_dir.value(row))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            actual_is_dir,
+            vec![true, false, true, false, true, false, true, false]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn list_files_marks_local_directories() -> KernelResult<()> {
+        let temp = tempfile::tempdir()?;
+        let root_path = temp.path();
+        std::fs::create_dir(root_path.join("empty dir"))?;
+        std::fs::create_dir_all(root_path.join("partition=one/nested"))?;
+        std::fs::write(root_path.join("partition=one/nested/data.parquet"), b"data")?;
+        let root = Url::from_directory_path(root_path)
+            .expect("temporary directory should convert to a file URL");
+        let executor = SyncPlanExecutor::new(None);
+        let plan = PlanBuilder::list_files(root)?.build()?;
+        let batches = executor
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        let mut actual = Vec::new();
+        for batch in batches {
+            let paths = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("relative_path is STRING");
+            let is_dir = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .expect("is_dir is BOOLEAN");
+            for row in 0..paths.len() {
+                actual.push((paths.value(row).to_owned(), is_dir.value(row)));
+            }
+        }
+        actual.sort();
+        assert_eq!(
+            actual,
+            vec![
+                ("empty%20dir/".to_owned(), true),
+                ("partition=one/".to_owned(), true),
+                ("partition=one/nested/".to_owned(), true),
+                ("partition=one/nested/data.parquet".to_owned(), false),
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_files_does_not_recurse_through_local_directory_symlinks() -> KernelResult<()> {
+        let temp = tempfile::tempdir()?;
+        let external = tempfile::tempdir()?;
+        let root_path = temp.path();
+        std::fs::write(root_path.join("file.parquet"), b"data")?;
+        std::fs::write(external.path().join("outside.parquet"), b"outside")?;
+        std::os::unix::fs::symlink(external.path(), root_path.join("external-dir"))?;
+        let root = Url::from_directory_path(root_path)
+            .expect("temporary directory should convert to a file URL");
+        let executor = SyncPlanExecutor::new(None);
+        let plan = PlanBuilder::list_files(root)?.build()?;
+        let batches = executor
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        let relative_paths: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let paths = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("relative_path is STRING");
+                (0..paths.len())
+                    .map(|row| paths.value(row).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            !relative_paths
+                .iter()
+                .any(|path| { path == "external-dir/" || path == "external-dir/outside.parquet" })
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_files_fails_closed_on_local_symlink_cycles() -> KernelResult<()> {
+        let temp = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(temp.path(), temp.path().join("loop"))?;
+        let root = Url::from_directory_path(temp.path())
+            .expect("temporary directory should convert to a file URL");
+        let executor = SyncPlanExecutor::new(None);
+        let plan = PlanBuilder::list_files(root)?.build()?;
+        assert!(executor.execute_op(Operation::QueryPlan(plan)).is_err());
+        Ok(())
     }
 
     #[rstest]
