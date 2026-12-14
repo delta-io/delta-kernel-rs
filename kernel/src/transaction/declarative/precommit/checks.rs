@@ -370,6 +370,15 @@ impl StagedDataCheck for ClusteringProviderCheck {
         results.clustering_provider.as_ref()
     }
 
+    /// Fails an add when it sets a `clusteringProvider`. The check runs only on tables without
+    /// the `clustering` feature, where the provider must be NULL. So the failure condition is:
+    ///
+    /// ```text
+    /// add IS NOT NULL AND add.clusteringProvider IS NOT NULL
+    /// ```
+    ///
+    /// `add IS NOT NULL` selects add rows, because remove rows have a NULL `add`. A NULL or absent
+    /// provider passes.
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("add")),
