@@ -69,11 +69,10 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
         }
     }
 
-    /// Fetches this table's ratified commit paths and latest version from UC.
+    /// Fetches this table's ratified catalog tail and latest version from UC.
     ///
-    /// Both come from one validated [`LoadTableClient::load_table`] response. This does not list
-    /// storage or read commit contents.
-    async fn get_commits(
+    /// Both come from one validated [`LoadTableClient::load_table`] response.
+    async fn get_catalog_commits(
         &self,
         table_root: &url::Url,
     ) -> delta_kernel::Result<(Vec<delta_kernel::LogPath>, delta_kernel::Version)> {
@@ -81,10 +80,10 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
             .table_client
             .load_table(&self.table.catalog, &self.table.schema, &self.table.table)
             .await
-            .map_err(errors::CatalogReadError::from)?;
+            .map_err(errors::CatalogError::from)?;
         require!(
             loaded_table.metadata.table_uuid == self.table_id,
-            errors::CatalogReadError::TableIdMismatch {
+            errors::CatalogError::TableIdMismatch {
                 expected_table_id: self.table_id.clone(),
                 actual_table_id: loaded_table.metadata.table_uuid.clone(),
             }
@@ -92,7 +91,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
         );
         let latest_table_version = loaded_table
             .latest_table_version
-            .ok_or(errors::CatalogReadError::MissingLatestVersion)?;
+            .ok_or(errors::CatalogError::MissingLatestVersion)?;
         let max_catalog_version = u64::try_from(latest_table_version).map_err(|error| {
             delta_kernel::DeltaError::invalid_version(latest_table_version, Some(Box::new(error)))
         })?;
@@ -317,16 +316,19 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
     }
 
     /// Loads winning history from published files and catalog-ratified staged commits.
-    /// Requires [`LoadTableClient::load_table`] support; otherwise returns Unsupported. The load
-    /// response must include a nonnegative `latest_table_version`, even when its commit list is
-    /// empty. Call this method from within a multi-threaded Tokio runtime.
+    ///
+    /// The load response must include a nonnegative `latest_table_version`, even when its commit
+    /// list is empty. Call this method from within a multi-threaded Tokio runtime.
+    ///
+    /// Returns [`delta_kernel::KernelError::Unsupported`] if the client's
+    /// [`LoadTableClient::load_table`] returns [`ClientError::UnsupportedOperation`].
     ///
     /// Fetches and validates catalog history first, without listing storage when the catalog
     /// covers the requested range. Otherwise, lists published commits once through the catalog's
     /// latest version and merges them with the catalog tail.
     ///
-    /// Discovery for a version 0 conflict is unsupported because it would load another table's
-    /// history after a failed create.
+    /// Returns [`delta_kernel::KernelError::InvalidTransactionState`] for a version 0 conflict:
+    /// a failed create cannot be rebased onto another table.
     fn get_winning_commits(
         &self,
         engine: &dyn Engine,
@@ -335,11 +337,14 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
     ) -> delta_kernel::Result<WinningCommits> {
         require!(
             conflict_version != 0,
-            DeltaError::unsupported("A create-table conflict cannot be rebased onto another table")
-                .into()
+            DeltaError::invalid_transaction_state(
+                "A create-table conflict cannot be rebased onto another table"
+            )
+            .into()
         );
-        let (ratified_commit_tail, max_catalog_version) =
-            with_tokio_blocking_context(|handle| handle.block_on(self.get_commits(table_root)))??;
+        let (ratified_commit_tail, max_catalog_version) = with_tokio_blocking_context(|handle| {
+            handle.block_on(self.get_catalog_commits(table_root))
+        })??;
         require!(
             conflict_version <= max_catalog_version,
             DeltaError::MaxCatalogVersion(format!(
@@ -586,13 +591,9 @@ mod tests {
     }
 
     fn staged_commit(version: Version) -> Commit {
-        Commit::new(
-            version as i64,
-            0,
-            format!("{version:020}.00000000-0000-4000-8000-{version:012}.json"),
-            1,
-            42,
-        )
+        let path = test_utils::staged_commit_path_for_version(version);
+        let file_name = path.filename().unwrap().to_owned();
+        Commit::new(version as i64, 0, file_name, 1, 42)
     }
 
     fn test_committer() -> UCCommitter<MockCatalogClient> {
@@ -979,7 +980,7 @@ mod tests {
             assert!(matches!(
                 &result,
                 Err(delta_kernel::Error::Kernel(error))
-                    if matches!(error.without_backtrace(), DeltaError::CatalogReadError { .. })
+                    if matches!(error.without_backtrace(), DeltaError::CatalogError { .. })
             ));
             if actual_table_uuid != "test-table-id" {
                 let message = result.as_ref().unwrap_err().to_string();
@@ -1054,14 +1055,14 @@ mod tests {
     }
 
     #[test]
-    fn create_conflict_does_not_fetch_another_tables_history() {
+    fn create_conflict_returns_invalid_state_without_reading_history() {
         let committer = test_committer();
         let root = url::Url::parse("file:///table/").unwrap();
         let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
         assert!(matches!(
             committer.get_winning_commits(&engine, &root, 0),
             Err(delta_kernel::Error::Kernel(error))
-                if matches!(error.without_backtrace(), DeltaError::Unsupported(_))
+                if matches!(error.without_backtrace(), DeltaError::InvalidTransactionState(_))
         ));
         assert_eq!(
             committer.table_client.history_calls.load(Ordering::SeqCst),
@@ -1070,7 +1071,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn unsupported_history_is_not_wrapped_as_catalog_read_error() {
+    async fn unsupported_history_is_not_wrapped_as_catalog_error() {
         let committer = test_committer();
         let root = Url::parse("memory:///table/").unwrap();
         let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
@@ -1138,7 +1139,7 @@ mod tests {
         assert!(matches!(
             error,
             delta_kernel::Error::Kernel(inner)
-                if matches!(inner.without_backtrace(), DeltaError::CatalogReadError { .. })
+                if matches!(inner.without_backtrace(), DeltaError::CatalogError { .. })
         ));
         test_utils::assert_result_error_with_message(result, "UC commit-history read failed");
 

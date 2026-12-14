@@ -4,7 +4,7 @@ use delta_kernel::{Error, KernelError as DeltaError};
 use unity_catalog_delta_client_api::Error as ClientError;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CatalogReadError {
+pub(crate) enum CatalogError {
     #[error("UC commit-history read failed: {0}")]
     Request(#[from] ClientError),
     #[error(
@@ -19,13 +19,13 @@ pub(crate) enum CatalogReadError {
     MissingLatestVersion,
 }
 
-impl From<CatalogReadError> for Error {
-    fn from(error: CatalogReadError) -> Self {
+impl From<CatalogError> for Error {
+    fn from(error: CatalogError) -> Self {
         match error {
-            CatalogReadError::Request(ClientError::UnsupportedOperation(message)) => {
+            CatalogError::Request(ClientError::UnsupportedOperation(message)) => {
                 DeltaError::unsupported(message).into()
             }
-            error => DeltaError::CatalogReadError {
+            error => DeltaError::CatalogError {
                 source: Box::new(error),
             }
             .into(),

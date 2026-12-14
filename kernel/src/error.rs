@@ -300,10 +300,11 @@ pub enum KernelError {
         source: BoxedError,
     },
 
-    /// A catalog read failed or returned an invalid response. The source identifies the cause;
-    /// not every catalog read failure is retryable.
-    #[error("Catalog read error: {source}")]
-    CatalogReadError {
+    /// A catalog operation failed or returned an invalid response.
+    ///
+    /// Use the source to decide whether retrying is appropriate.
+    #[error("Catalog error: {source}")]
+    CatalogError {
         /// The original catalog request or response validation error.
         source: BoxedError,
     },
