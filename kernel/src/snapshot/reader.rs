@@ -110,9 +110,9 @@ impl<'a> SnapshotReader<'a> {
     /// establish complete metadata when deserialized.
     /// Adaptive-metadata tables are unsupported.
     ///
-    /// During initialization, the plan executor must not request checkpoint metadata recursively
-    /// on the same snapshot, including through scan planning: the recursive call would wait for
-    /// the initialization already in progress.
+    /// While the plan executor resolves checkpoint metadata for this snapshot, it must not request
+    /// checkpoint metadata recursively on the same snapshot, including through scan planning: the
+    /// recursive call would wait for the resolution already in progress.
     ///
     /// # Performance
     ///
