@@ -492,7 +492,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
 | `${review_rules}` | Finding scope, known issues and review history | All roles |
-| `${applying_rules}` | Rule interpretation and citations | Protocol |
+| `${applying_rules}` | Rule interpretation and citations | Protocol and both maintainer reviewers |
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -601,6 +601,10 @@ that configured linters enforce. The orchestrator merges these findings by rule 
 most three, as non-blocking notes.
 
 ## Running a reviewer locally
+
+Running the CI bundle locally keeps its read-only restrictions. In a separate local session
+with permission to run tools or edit files, use the [lint triage rule](../../../.agents/rules/rule_14.md)
+directly.
 
 Run `prepare_reviewer.py` with a destination directory that does not exist yet. Install source
 tools in the expanded copy as the workflow's "Materialize read-only source tools" step does,
