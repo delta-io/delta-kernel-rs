@@ -175,8 +175,9 @@ impl<'a> StatsSchemaBuilder<'a> {
     }
 
     /// Sets the columns whose min/max bounds appear in `statsWithCollation`, by collation
-    /// identifier. Only non-partition STRING columns that record bounds appear, whatever the
-    /// table's stats-column properties select. `None`, the default, adds no bounds.
+    /// identifier. Only non-partition STRING columns outside File columns that record bounds
+    /// appear, whatever the table's stats-column properties select. `None`, the default, adds no
+    /// bounds.
     pub(crate) fn with_collation_stats(
         mut self,
         physical_columns: Option<&'a BTreeMap<String, Vec<ColumnName>>>,
@@ -251,8 +252,15 @@ impl<'a> StatsSchemaBuilder<'a> {
                 .iter()
                 .filter(|column| {
                     physical_data_schema
-                        .field_at(column)
-                        .is_ok_and(|field| field.data_type() == &DataType::STRING)
+                        .fields_of_path(column)
+                        .is_ok_and(|fields| {
+                            !fields
+                                .iter()
+                                .any(|field| matches!(field.data_type(), DataType::File(_)))
+                                && fields
+                                    .last()
+                                    .is_some_and(|field| field.data_type() == &DataType::STRING)
+                        })
                 })
                 .cloned()
                 .collect();
@@ -267,7 +275,6 @@ impl<'a> StatsSchemaBuilder<'a> {
                 Some(&columns),
                 Some(&columns),
             )?;
-            // Some STRING columns, such as a file checksum, record no bounds.
             let (Some(min), Some(max)) = (bounds.field(MIN_VALUES), bounds.field(MAX_VALUES))
             else {
                 continue;

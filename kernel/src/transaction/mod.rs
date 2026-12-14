@@ -616,18 +616,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         if collation_identifiers.is_empty() {
             return self.stats_schema();
         }
-        let physical_schema = self
-            .effective_table_config
-            .physical_data_schema_without_partition_columns();
-        let mut columns = self.stats_columns();
-        // File subfields consume indexed slots but are not collatable table columns.
-        columns.retain(|column| {
-            let mut inside_file = false;
-            let resolved = physical_schema.visit_fields_of_path(column, |field| {
-                inside_file |= matches!(field.data_type(), DataType::File(_));
-            });
-            resolved.is_ok() && !inside_file
-        });
+        let columns = self.stats_columns();
         let collations: BTreeMap<_, _> = collation_identifiers
             .iter()
             .map(|identifier| (identifier.clone(), columns.clone()))
@@ -2291,14 +2280,21 @@ mod tests {
     #[rstest]
     fn collation_stats_exclude_file_fields_before_applying_the_indexed_projection(
         #[values(6, 7, 8)] indexed_columns: i32,
+        #[values(false, true)] nested_file: bool,
+        #[values(false, true)] use_shared_builder: bool,
     ) -> Result<()> {
         // GIVEN: a file's six subfields followed by ordinary strings with the same names.
         let engine = SyncEngine::in_memory();
         let limit = indexed_columns.to_string();
+        let file_type = if nested_file {
+            DataType::from(schema! { nullable "file": (DataType::file_type()) })
+        } else {
+            DataType::file_type()
+        };
         let txn = create_table(
             "memory:///t",
             schema_ref! {
-                nullable "asset": (DataType::file_type()),
+                nullable "asset": (file_type),
                 nullable "ordinary": { nullable "uri": STRING, nullable "content_type": STRING },
             },
             "test",
@@ -2307,8 +2303,16 @@ mod tests {
         .with_table_properties([("delta.dataSkippingNumIndexedCols", limit.as_str())])
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
 
-        // WHEN: requesting a schema with collation bounds at each indexed-column boundary.
-        let actual = txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?;
+        // WHEN: either entry point builds collation bounds at each indexed-column boundary.
+        let actual = if use_shared_builder {
+            let collations = BTreeMap::from([("ICU.en_US.72".to_owned(), txn.stats_columns())]);
+            txn.effective_table_config
+                .stats_schema_builder()
+                .with_collation_stats(Some(&collations))
+                .build()?
+        } else {
+            txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?
+        };
 
         // THEN: file fields consume their slots but never become collation bounds.
         if indexed_columns == 6 {
