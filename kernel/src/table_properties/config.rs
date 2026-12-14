@@ -6,9 +6,8 @@
 
 use std::collections::HashMap;
 
-use super::deserialize::{
-    parse_bool, parse_column_names, parse_interval_strict, parse_positive_int,
-};
+use super::deserialize::{parse_bool, parse_column_names, parse_positive_int};
+use super::interval::parse_interval_strict;
 use super::{
     APPEND_ONLY, AUTO_COMPACT, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY,
     CHECKPOINT_WRITE_STATS_AS_JSON, CHECKPOINT_WRITE_STATS_AS_STRUCT, COLUMN_MAPPING_MAX_COLUMN_ID,
