@@ -16,6 +16,7 @@ ${pr_description}
 Route the review to these Reviewer subagents, each with `args.purpose: "review"` and a
 `title` naming the aspect it reviews (e.g. `protocol-review`, `rust-review`):
 - `delta-protocol-reviewer` -- Delta protocol compliance and correctness.
+- `error-validity-reviewer` -- error types, propagation, diagnostics, and caller compatibility.
 - `maintainer-claude-reviewer` -- Claude deep Rust + protocol pass and general project conventions.
 - `maintainer-codex-reviewer` -- Codex deep Rust + protocol pass and general project conventions.
 - `architecture-reviewer` -- abstraction cuts, API surface, bloat, bad layering.
@@ -35,6 +36,9 @@ commands, read environment variables, or make network calls. Always dispatch `do
 to check the PR title, the PR description, and any documentation this change affects, including
 rustdoc the diff does not touch. Dispatch the other relevant reviewers concurrently in the same
 batch, respecting the reviewer roster cap; supervise via the inbox, never busy-poll.
+Dispatch `error-validity-reviewer` when the diff introduces or affects error construction,
+propagation, conversion, matching, variants, or public fallible APIs. Include its error-path
+coverage gaps in the final Summary and send its candidate findings through the same disprove gate.
 
 ## Act in the same turn you announce
 Never end a turn after only saying what you will do. Emit the

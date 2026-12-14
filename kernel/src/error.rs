@@ -111,8 +111,16 @@ pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// A result whose error is the top-level [`Error`].
 ///
-/// APIs that can fail with a [`DeltaError`] return this type. Other kernel APIs return
-/// [`KernelResult`]; `?` converts their errors into [`Error::Kernel`].
+/// Prefer this type for public fallible Kernel APIs, including those that return only
+/// [`KernelError`]. It supports both Kernel and Delta errors without requiring callers to
+/// handle different result types. Use [`KernelResult`] when the API contract requires
+/// [`KernelError`] rather than the top-level [`Error`].
+///
+/// Functions that produce or propagate a [`DeltaError`] return this type. `?` converts
+/// [`KernelError`] into [`Error::Kernel`]. Preserve the top-level error rather than converting
+/// it back into a [`KernelError`]. Foreign errors that convert to [`KernelError`] but not
+/// directly to [`Error`] need `.map_err(KernelError::from)?` because `?` applies only one
+/// conversion.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A `Send` iterator of [`Result<T>`] items.
@@ -136,6 +144,11 @@ pub trait ResultIterator<T>: Iterator<Item = Result<T>> + Send {}
 impl<T, I> ResultIterator<T> for I where I: Iterator<Item = Result<T>> + Send {}
 
 /// A result whose error defaults to [`KernelError`].
+///
+/// Internal helpers that do not produce or propagate [`DeltaError`] can use this type, including
+/// helpers whose callers add context to construct a Delta error. New public fallible APIs use
+/// [`Result`] by default. Contract or caller requirements, or a disproportionate migration, can
+/// justify retaining this type. See [`Result`] for return-type selection.
 pub type KernelResult<T, E = KernelError> = std::result::Result<T, E>;
 
 /// A `Send` iterator of [`KernelResult<T>`] items.

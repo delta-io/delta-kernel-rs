@@ -197,9 +197,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
         GatedOp::MetadataOnlyCommit | GatedOp::WriteState => {}
     }
     let result = if op == GatedOp::WriteState {
-        txn.write_state()
-            .map(|_write_state| ())
-            .map_err(delta_kernel::Error::from)
+        txn.write_state().map(|_write_state| ())
     } else {
         txn.commit(engine.as_ref()).map(|committed| {
             let _committed = committed.unwrap_committed();

@@ -11,6 +11,7 @@ Follow the [orchestrator prompt](references/orchestrator.md), using the matching
 when dispatching reviewers:
 
 - [Delta protocol reviewer](references/delta-protocol-reviewer.md)
+- [Error validity reviewer](references/error-validity-reviewer.md)
 - [Maintainer Claude reviewer](references/maintainer-claude-reviewer.md)
 - [Maintainer Codex reviewer](references/maintainer-codex-reviewer.md)
 - [Architecture reviewer](references/architecture-reviewer.md)

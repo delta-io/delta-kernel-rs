@@ -2048,7 +2048,7 @@ impl Display for GeographyType {
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct DecimalType {
     precision: u8,
     scale: u8,

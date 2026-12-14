@@ -18,7 +18,7 @@ use crate::table_properties::{
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
 };
 use crate::utils::require;
-use crate::{DataType, Expression, KernelError, KernelResult};
+use crate::{DataType, Expression, KernelError, KernelResult, Result};
 
 const WRITE_STATE_FORMAT_VERSION: u32 = 1;
 
@@ -158,19 +158,25 @@ impl BoundWriteContextBuilder {
     ///   is not in the table properties.
     /// - The connector specifies a row-tracking metadata column that conflicts with another logical
     ///   field.
-    pub fn build(self) -> KernelResult<BoundWriteContext> {
+    ///
+    /// Duplicate partition keys, missing schema columns, unsupported partition types, and NOT NULL
+    /// violations return catalog-defined Delta errors. Other validation failures retain their
+    /// Kernel classification.
+    pub fn build(self) -> Result<BoundWriteContext> {
         let is_partitioned = !self.write_state.logical_partition_columns.is_empty();
         require!(
             is_partitioned || self.partition_values.is_none(),
             KernelError::invalid_partition_values(
                 "table is not partitioned; partition values are not allowed"
             )
+            .into()
         );
         require!(
             !is_partitioned || self.partition_values.is_some(),
             KernelError::invalid_partition_values(
                 "table is partitioned; partition values are required"
             )
+            .into()
         );
         let has_row_tracking_columns = self.logical_row_id_col_name.is_some()
             || self.logical_row_commit_version_col_name.is_some();
@@ -180,6 +186,7 @@ impl BoundWriteContextBuilder {
                 "Kernel does not allow writing materialized Row IDs or Row Commit Versions when \
                  Row Tracking is not enabled"
             )
+            .into()
         );
         require!(
             !has_row_tracking_columns || !self.write_state.iceberg_compat_v3_enabled,
@@ -187,6 +194,7 @@ impl BoundWriteContextBuilder {
                 "Kernel does not support writing materialized Row IDs or Row Commit Versions to \
                  IcebergCompatV3 tables"
             )
+            .into()
         );
         let logical_data_schema = self.build_logical_data_schema()?;
         let physical_data_schema = self.build_physical_data_schema()?;
@@ -694,13 +702,23 @@ mod tests {
             )]))
             .contains("value of type")
         );
-        assert!(
-            error_for(HashMap::from([(
+        // WHEN: a physical partition value serializes to null.
+        let error = state
+            .write_context_builder()
+            .with_physical_partition_values(HashMap::from([(
                 physical_name.clone(),
                 Scalar::Null(DataType::INTEGER),
             )]))
-            .contains("is not nullable")
-        );
+            .build()
+            .unwrap_err();
+        // THEN: the NOT NULL diagnostic names the logical column in every mapping mode.
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");
+        assert_eq!(error.parameters()[0].name(), "columnName");
+        assert_eq!(error.parameters()[0].value(), "year");
+        assert!(error.to_string().contains("NOT NULL constraint violated"));
         if column_mapping_mode != ColumnMappingMode::None {
             assert_ne!(physical_name, "year");
             assert!(
@@ -790,7 +808,7 @@ mod tests {
             ColumnMappingMode::Id
         )]
         column_mapping_mode: ColumnMappingMode,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         let mut write_state = partitioned_write_state(
             column_mapping_mode,
             false, /* materialize_partition_columns */

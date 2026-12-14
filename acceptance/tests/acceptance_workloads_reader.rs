@@ -132,17 +132,6 @@ const EXPECTED_KERNEL_FAILURES: &[ExpectedFailure] = &[
             "log_replay_log_err_missing_protocol/specs/log_replay_log_err_missing_protocol_read_all",
         ],
     },
-    // The version-zero JSON commit is absent.
-    ExpectedFailure {
-        reason: "Kernel lets a version checksum mask a missing version-zero JSON commit",
-        expected_error: "Expected error 'DELTA_TRUNCATED_TRANSACTION_LOG' but succeeded",
-        patterns: &[
-            "time_travel_deleted_version_retention_error/specs/time_travel_deleted_version_retention_error_snapshot",
-            "corruption_err_missing_version_0/specs/corruption_err_missing_version_0_snapshot",
-            "corruption_err_missing_version_0/specs/corruption_err_missing_version_0_read_all",
-            "time_travel_deleted_version/specs/time_travel_deleted_version_snapshot",
-        ],
-    },
     // The JSON protocol has an unknown or case-mismatched reader feature.
     ExpectedFailure {
         reason: "Kernel lets a version checksum mask unsupported reader features in the JSON log",
@@ -492,19 +481,12 @@ const EXPECTED_KERNEL_FAILURES: &[ExpectedFailure] = &[
             "evolvability_fc_empty_json_line/specs/evolvability_fc_empty_json_line_read_all",
         ],
     },
-    // `_last_checkpoint` is only a hint. Spark falls back to an earlier checkpoint or replays the
-    // JSON log when the referenced checkpoint is missing, incomplete, or nonexistent. Kernel
-    // treats the unusable hint as fatal instead. See delta-kernel-rs#582.
     ExpectedFailure {
-        reason: "Kernel cannot fall back to log replay when a checkpoint hint is unusable",
+        reason: "Kernel cannot determine the latest version when the hint is ahead of every commit",
         expected_error: "Had a _last_checkpoint hint but didn't find any checkpoints",
         patterns: &[
-            "checkpoints_missing_checkpoint_file/specs/checkpoints_missing_checkpoint_file_snapshot",
-            "checkpoints_incomplete_multipart/specs/checkpoints_incomplete_multipart_read_all",
-            "checkpoints_missing_checkpoint_file/specs/checkpoints_missing_checkpoint_file_read_all",
             "corruption_wrong_last_checkpoint/specs/corruption_wrong_last_checkpoint_read_id_lt_5",
             "corruption_wrong_last_checkpoint/specs/corruption_wrong_last_checkpoint_read_all",
-            "checkpoints_incomplete_multipart/specs/checkpoints_incomplete_multipart_snapshot",
         ],
     },
 ];

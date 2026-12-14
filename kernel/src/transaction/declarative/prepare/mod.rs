@@ -13,7 +13,7 @@ use crate::actions::{
 };
 use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::Agg;
-use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::STATS_PARSED_NAME;
 use crate::schema::{DataType, schema_ref};
@@ -22,7 +22,6 @@ use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 
 /// Ordered commit action relations and the domain changes they contain.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct CommitBatches {
     pub(super) actions: Vec<RelationRef>,
     pub(super) domain_metadata_changes: Vec<DomainMetadata>,
@@ -30,11 +29,10 @@ pub(super) struct CommitBatches {
 
 impl<S> Transaction<S, Declarative> {
     /// Retains the ordered action relations and returns their domain metadata changes.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn assemble_commit_batches(
         &self,
         engine: &dyn Engine,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         nonfile: &NonfileCommitActions,
     ) -> KernelResult<CommitBatches> {
         if !self.staged_data_changes.dv_updates.is_empty() {
@@ -113,7 +111,7 @@ impl<S> Transaction<S, Declarative> {
     fn prepare_row_tracking(
         &self,
         engine: &dyn Engine,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         commit_version: Version,
     ) -> KernelResult<Option<RowTrackingInfo>> {
         if !self
@@ -214,6 +212,7 @@ fn prepare_add_files(
     let mut adds = PlanBuilder::union_all(inputs)?;
     let (base_row_id, commit_version) = match row_tracking_info {
         Some(info) => {
+            // TODO(#4390): Preserve row-tracking metadata when recommitting an active file.
             adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET, None)?;
             (
                 lit(info.first_row_id) + col!(ROW_OFFSET),
@@ -238,7 +237,7 @@ fn prepare_add_files(
 
 /// Returns the total physical rows across all staged adds, or None when there are no adds.
 fn count_add_records(
-    executor: &dyn ScopedPlanExecutor,
+    executor: &dyn PlanExecutor,
     staged_adds: &[RelationRef],
 ) -> KernelResult<Option<i64>> {
     if staged_adds.is_empty() {

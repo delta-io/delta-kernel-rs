@@ -12,9 +12,13 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
+use crate::schema::compare::fields_equal_ignoring_metadata;
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
+    schema_ref,
 };
+use crate::table_properties::ParquetCompressionCodec;
+pub use crate::table_properties::ParquetDataPageFormat;
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -25,9 +29,9 @@ use crate::{FileMeta, KernelError, KernelResult};
 /// Plan node operators, grouped below by input arity. Each variant wraps a payload struct
 /// documenting that operator's semantics, invariants, and output shape.
 ///
-/// An operator that reshapes its rows (a source, projection, aggregation, or file scan) carries a
-/// caller-declared `schema` field holding its output schema. File writes emit [`FILE_META_SCHEMA`]
-/// followed by any configured statistics; see [`WriteParquet`].
+/// An operator that reshapes its rows (a source, projection, aggregation, inner join, or file
+/// scan) carries a `schema` field holding its output schema. File writes emit
+/// [`FILE_META_SCHEMA`] followed by any configured statistics; see [`StatsAgg`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -50,6 +54,7 @@ pub enum Operator {
 
     // === Binary operators (2 inputs) =========================================
     SemiJoin(SemiJoin),
+    InnerJoin(InnerJoin),
 
     // === N-ary operators (variable inputs) ===================================
     UnionAll(UnionAll),
@@ -65,14 +70,18 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "last_modified": LONG,
 };
 
-/// Writes all rows from its inputs to one newline-delimited JSON file at `file_path`.
-/// Outputs exactly one row matching [`FILE_META_SCHEMA`] after the write succeeds.
+/// Writes all rows from one or more input relations to a single newline-delimited JSON file at
+/// `file_path`.
+/// Outputs exactly one row after the write succeeds: [`FILE_META_SCHEMA`] followed by the named
+/// `stats_agg` results in list order (see [`StatsAgg`]).
+/// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json) validates input schemas and resolves
+/// the write and output schemas.
 ///
 /// # Implementation Contract
 ///
-/// - The declared `schema` supplies the JSON field names and types. Every input batch must match
-///   it, including field order, nullability, and metadata. A schema mismatch is an error and must
-///   leave the destination untouched.
+/// - `write_schema` supplies the JSON field names and types. Every input batch must match it,
+///   including field order, nullability, and metadata. A schema mismatch is an error and must leave
+///   the destination untouched.
 /// - When `overwrite` is false, the destination must be created atomically without replacing an
 ///   existing or otherwise return a FileAlreadyExists error. When true, existing files may be
 ///   replaced.
@@ -84,6 +93,9 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///   checkpoints, should never be empty). It is recommended that implementors reject such inputs
 ///   with an error, however kernel does not rely on such behavior and will perform its own
 ///   pre-write validations to ensure this does not happen.
+/// - Statistics must be computed before the destination is created or replaced, so that a
+///   statistics error leaves the destination untouched. Otherwise a failed write could leave an
+///   atomically created file, such as a commit, in place.
 /// - Behavior can be undefined if a single plan contains multiple writes to the same destination,
 ///   because execution order is unspecified and executors may optimize away common table
 ///   expressions.
@@ -103,13 +115,19 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///
 /// # Errors
 ///
-/// - [`KernelError::Schema`] if the declared schema is unsupported or an input batch does not match
+/// - [`KernelError::Schema`] if the write schema is unsupported or an input batch does not match
 ///   it.
 /// - [`KernelError::FileAlreadyExists`] if the destination exists and `overwrite` is false.
 #[derive(Debug, Clone)]
 pub struct WriteJson {
-    /// Declared schema for the output rows.
-    pub schema: SchemaRef,
+    /// [`FILE_META_SCHEMA`] followed by the `stats_agg` output fields, resolved by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub output_schema: SchemaRef,
+    /// Named aggregate statistics over all input rows, in output-column order.
+    pub stats_agg: Vec<StatsAgg>,
+    /// Schema of the written rows: the common schema of the inputs, resolved by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub write_schema: SchemaRef,
     /// Fully qualified URL of the destination file.
     pub file_path: Url,
     /// Whether an existing destination may be replaced.
@@ -120,45 +138,15 @@ pub struct WriteJson {
     pub ordered: bool,
 }
 
-/// Writes all input rows to one Parquet file and returns file metadata and aggregate statistics.
-///
-/// `write_schema` covers every input column and supplies file metadata, including Parquet field
-/// IDs. Field order, names, types (including nested fields), and nullability must match. The
-/// engine chooses compression and row-group sizing.
-/// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order.
-/// Statistics cover all input rows using the usual [`Agg`] null semantics. Inputs must bind
-/// identical statistics schemas, including metadata.
-///
-/// The atomic-create, overwrite, input ordering, nonempty input, and duplicate-destination
-/// contracts of [`WriteJson`] also apply.
-/// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet) validates input schemas and
-/// resolves the output schema. Executors must reject invalid `FILE` values before creating or
-/// replacing the destination.
-#[derive(Debug, Clone)]
-pub struct WriteParquet {
-    /// Output schema of the relation containing file descriptors (`location`, `size`,
-    /// `last_modified`) and configured aggregate statistics, resolved by
-    /// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet).
-    pub output_schema: SchemaRef,
-    /// Named aggregate statistics over all input rows, in output-column order.
-    pub stats_agg: Vec<StatsAgg>,
-    /// Schema of the rows written to Parquet, including Parquet field metadata.
-    pub write_schema: SchemaRef,
-    /// Fully qualified URL of the destination file.
-    pub file_path: Url,
-    /// Whether an existing destination may be replaced.
-    pub overwrite: bool,
-    /// Whether all rows from each input must precede rows from the next input.
-    pub ordered: bool,
-}
-
-impl WriteParquet {
-    /// Configures a single-file write with no statistics, overwrite, or input ordering.
-    pub fn new(write_schema: SchemaRef, file_path: Url) -> Self {
+impl WriteJson {
+    /// Configures a single-file write with no statistics, overwrite, or input ordering. The write
+    /// and output schemas are resolved from the inputs by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub fn new(file_path: Url) -> Self {
         Self {
             output_schema: FILE_META_SCHEMA.clone(),
             stats_agg: Vec::new(),
-            write_schema,
+            write_schema: schema_ref! {},
             file_path,
             overwrite: false,
             ordered: false,
@@ -183,22 +171,113 @@ impl WriteParquet {
         self
     }
 
-    /// Builds an ungrouped aggregate from the statistics and resolved output schema.
+    /// Builds an ungrouped aggregate from the statistics and resolved output schema. Errors if the
+    /// output schema does not match the statistics, for example when `stats_agg` was set without
+    /// resolving the node through [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
     pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        let (names, aggs): (Vec<_>, Vec<_>) = self
-            .stats_agg
-            .iter()
-            .map(|stats| (stats.name.as_str(), stats.agg.clone()))
-            .unzip();
-        Ok(Aggregate {
-            group_by: vec![],
-            aggs,
-            schema: self.output_schema.project(&names)?,
-        })
+        stats_aggregate(&self.stats_agg, &self.write_schema, &self.output_schema)
     }
 }
 
-/// A named aggregate statistic produced by [`WriteParquet`].
+/// Writes all input rows to one Parquet file and returns file metadata and aggregate statistics.
+///
+/// `write_schema` covers every input column and supplies file metadata, including Parquet field
+/// IDs. Field order, names, types (including nested fields), and nullability must match. The
+/// engine must use explicit codec and data-page choices. It chooses unspecified options and
+/// row-group sizes.
+/// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order
+/// (see [`StatsAgg`]). Inputs must bind identical statistics schemas, including metadata.
+///
+/// The atomic-create, overwrite, input ordering, nonempty input, statistics, and
+/// duplicate-destination contracts of [`WriteJson`] also apply.
+/// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet) validates input schemas and
+/// resolves the output schema. Executors must reject invalid `FILE` values before creating or
+/// replacing the destination.
+#[derive(Debug, Clone)]
+pub struct WriteParquet {
+    /// Output schema of the relation containing file descriptors (`location`, `size`,
+    /// `last_modified`) and configured aggregate statistics, resolved by
+    /// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet).
+    pub output_schema: SchemaRef,
+    /// Named aggregate statistics over all input rows, in output-column order.
+    pub stats_agg: Vec<StatsAgg>,
+    /// Schema of the rows written to Parquet, including Parquet field metadata.
+    pub write_schema: SchemaRef,
+    /// Fully qualified URL of the destination file.
+    pub file_path: Url,
+    /// Whether an existing destination may be replaced.
+    pub overwrite: bool,
+    /// Whether all rows from each input must precede rows from the next input.
+    pub ordered: bool,
+    /// Compression codec, or `None` to let the engine choose. `Uncompressed` disables compression.
+    /// The engine chooses the compression level.
+    ///
+    /// To apply `delta.parquet.compression.codec`, set this field from
+    /// `TableProperties::compression_codec_or_default()`. Executors do not read table properties.
+    pub compression_codec: Option<ParquetCompressionCodec>,
+    /// Data-page format, or `None` to let the engine choose.
+    pub data_page_format: Option<ParquetDataPageFormat>,
+}
+
+impl WriteParquet {
+    /// Configures a single-file write with no statistics, overwrite, or input ordering.
+    /// The engine chooses compression and data-page format unless explicitly set.
+    pub fn new(write_schema: SchemaRef, file_path: Url) -> Self {
+        Self {
+            output_schema: FILE_META_SCHEMA.clone(),
+            stats_agg: Vec::new(),
+            write_schema,
+            file_path,
+            overwrite: false,
+            ordered: false,
+            compression_codec: None,
+            data_page_format: None,
+        }
+    }
+
+    /// Sets the aggregate statistics returned after the file metadata.
+    pub fn with_stats_agg(mut self, stats_agg: impl CollectInto<Vec<StatsAgg>>) -> Self {
+        self.stats_agg = stats_agg.collect_into();
+        self
+    }
+
+    /// Sets whether an existing destination may be replaced.
+    pub fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.overwrite = overwrite;
+        self
+    }
+
+    /// Sets whether inputs must be written in their declared order.
+    pub fn with_ordered(mut self, ordered: bool) -> Self {
+        self.ordered = ordered;
+        self
+    }
+
+    /// Sets the compression codec.
+    pub fn with_compression_codec(mut self, codec: ParquetCompressionCodec) -> Self {
+        self.compression_codec = Some(codec);
+        self
+    }
+
+    /// Sets the format of data pages.
+    pub fn with_data_page_format(mut self, format: ParquetDataPageFormat) -> Self {
+        self.data_page_format = Some(format);
+        self
+    }
+
+    /// Builds an ungrouped aggregate from the statistics and resolved output schema. Errors if the
+    /// output schema does not match the statistics, for example when `stats_agg` was set without
+    /// resolving the node through
+    /// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet).
+    pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
+        stats_aggregate(&self.stats_agg, &self.write_schema, &self.output_schema)
+    }
+}
+
+/// A named aggregate statistic produced by [`WriteJson`] or [`WriteParquet`].
+///
+/// A write returns its statistics after the file metadata, one column per statistic in list order.
+/// Each statistic covers all rows of every write input, using the usual [`Agg`] null semantics.
 #[derive(Debug, Clone)]
 pub struct StatsAgg {
     /// Output column name.
@@ -224,11 +303,11 @@ pub type RelationId = String;
 /// An opaque handle to a relation retained by the engine's
 /// [`PlanExecutor`](crate::plans::PlanExecutor). See [`Operator::RelationSource`].
 ///
-/// Kernel holds only the [`RelationId`] and the relation's output schema; the rows themselves are
-/// never materialized into kernel. An executor can produce a handle when it retains a relation,
-/// including through
-/// [`ScopedPlanExecutor::execute_and_retain`](crate::plans::ScopedPlanExecutor::execute_and_retain).
-/// An [`Operator::RelationSource`] node reads it while the executor retains it.
+/// Kernel holds only the [`RelationId`] and the output schema. The connector is responsible for
+/// ensuring that a retained relation stays valid for as long as a consuming API may need it.
+/// If a plan reads a handle that the executor cannot resolve to the original retained relation,
+/// the executor should return an error. See
+/// [`PlanExecutor::execute_and_retain`](crate::plans::PlanExecutor::execute_and_retain).
 #[derive(Debug, Clone)]
 pub struct RelationRef {
     id: RelationId,
@@ -1362,7 +1441,8 @@ impl PrefixSum {
 ///
 /// The output schema is the same as the probe input's schema.
 ///
-/// A probe row matches a build row when the two columns of every [`JoinKey`] are equal.
+/// A probe row matches a build row when the two columns of every [`JoinKey`] are equal. Keys
+/// compare with null-safe equality: a NULL key matches a NULL key, like SQL `IS NOT DISTINCT FROM`.
 ///
 /// # Example
 ///
@@ -1393,8 +1473,8 @@ pub struct SemiJoin {
     pub keys: Vec<JoinKey>,
 }
 
-/// A probe column and a build column of a [`SemiJoin`] that are compared for equality. Both
-/// columns have the same [`JoinKeyType`], which [`JoinKey::try_new`] checks.
+/// A probe column and a build column of a [`SemiJoin`] or [`InnerJoin`] that are compared for
+/// equality. Both columns have the same [`JoinKeyType`], which [`JoinKey::try_new`] checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinKey {
     probe: ColumnName,
@@ -1451,6 +1531,30 @@ impl JoinKey {
     pub fn key_type(&self) -> &JoinKeyType {
         &self.key_type
     }
+
+    /// Pairs `probe_keys[i]` with `build_keys[i]` into one [`JoinKey`] each.
+    ///
+    /// Produces an error when the key counts differ or a pair does not form a [`JoinKey`].
+    pub(crate) fn try_new_from_pairs(
+        probe_keys: Vec<ColumnName>,
+        build_keys: Vec<ColumnName>,
+        probe_schema: &StructType,
+        build_schema: &StructType,
+    ) -> KernelResult<Vec<Self>> {
+        if probe_keys.len() != build_keys.len() {
+            return Err(KernelError::schema(format!(
+                "join: {} probe key(s) {probe_keys:?} but {} build key(s) {build_keys:?}, they \
+                 must match in length",
+                probe_keys.len(),
+                build_keys.len(),
+            )));
+        }
+        probe_keys
+            .into_iter()
+            .zip(build_keys)
+            .map(|(probe, build)| Self::try_new(probe, build, probe_schema, build_schema))
+            .collect()
+    }
 }
 
 /// The type of a [`JoinKey`]: a boolean, integer, or string, or a struct of join key types. Every
@@ -1504,7 +1608,80 @@ impl JoinKeyType {
     }
 }
 
-/// The unordered bag union of N input relations. All rows of all inputs appear in the
+/// Joins two inputs one to one on equal keys.
+///
+/// The child nodes are `[probe, build]` in this order, so `inputs.len() == 2`. The join emits one
+/// row for each key present on both sides, built from the probe row followed by the build row.
+/// This is analogous to a SQL `INNER JOIN` on unique keys.
+///
+/// The output `schema` lists all probe fields followed by all build fields.
+/// [`InnerJoin::try_new`] derives it and rejects inputs that share a top-level field name
+/// (case-insensitive), so callers project away or rename clashing columns first.
+///
+/// # Key semantics
+///
+/// - A probe row matches a build row when the two columns of every [`JoinKey`] are equal.
+/// - Keys compare with null-safe equality, as in [`SemiJoin`]: a NULL key matches a NULL key, like
+///   SQL `IS NOT DISTINCT FROM`. Struct keys compare field by field with the same rule, and a
+///   nested key under a NULL struct is NULL. To drop NULL keys as SQL `=` does, filter them out
+///   before the join.
+///
+/// # Implementation Contract
+///
+/// Each input has at most one row per key, so the output never has more rows than either input.
+/// The plan producer guarantees this. NULL is a key value, so each side has at most one row with a
+/// NULL key. The result for a duplicate key on either side is unspecified. Executors may handle it
+/// in any way, such as returning an error or emitting any one of the matching rows.
+///
+/// # Example
+///
+/// ```text
+/// InnerJoin { keys: [JoinKey { probe: "path", build: "file", key_type: String }] }
+///
+/// probe               build
+/// path | size         file | dv
+/// -----+-----         -----+----
+///  a   |  10           b   | x
+///  b   |  20           c   | y
+/// NULL |  30          NULL | z
+///
+/// output (keys present on both sides, NULL matches NULL):
+/// path | size | file | dv
+/// -----+------+------+----
+///  b   |  20  |  b   | x
+/// NULL |  30  | NULL | z
+/// ```
+#[derive(Debug, Clone)]
+pub struct InnerJoin {
+    pub keys: Vec<JoinKey>,
+    pub schema: SchemaRef,
+}
+
+impl InnerJoin {
+    /// Builds an [`InnerJoin`] of `probe_schema` and `build_schema` on the paired keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no keys are given, the key counts differ, a key does not form a
+    /// [`JoinKey`], or both inputs have a top-level field with the same name (case-insensitive).
+    pub fn try_new(
+        probe_schema: &StructType,
+        build_schema: &StructType,
+        probe_keys: impl IntoIterator<Item = ColumnName>,
+        build_keys: impl IntoIterator<Item = ColumnName>,
+    ) -> KernelResult<Self> {
+        let probe_keys = Vec::from_iter(probe_keys);
+        if probe_keys.is_empty() {
+            return Err(KernelError::schema("inner join: requires at least one key"));
+        }
+        let build_keys = Vec::from_iter(build_keys);
+        let keys = JoinKey::try_new_from_pairs(probe_keys, build_keys, probe_schema, build_schema)?;
+        let schema = Arc::new(probe_schema.add(build_schema.fields().cloned())?);
+        Ok(Self { keys, schema })
+    }
+}
+
+/// The unordered bag union of one or more input relations. All rows of all inputs appear in the
 /// output, in arbitrary order. All input schemas must agree, and the output schema
 /// is the common schema of the inputs.
 ///
@@ -1539,6 +1716,46 @@ impl JoinKeyType {
 /// ```
 #[derive(Debug, Clone)]
 pub struct UnionAll;
+
+/// Builds the ungrouped aggregate computing a write's `stats_agg` from its resolved
+/// `output_schema`. Errors unless `output_schema` is [`FILE_META_SCHEMA`] followed by each
+/// statistic's output field over `write_schema`, in `stats_agg` order and ignoring field metadata,
+/// so executors can reject an inconsistent node before writing.
+fn stats_aggregate(
+    stats_agg: &[StatsAgg],
+    write_schema: &StructType,
+    output_schema: &SchemaRef,
+) -> KernelResult<Aggregate> {
+    let file_fields = FILE_META_SCHEMA.num_fields();
+    let resolves = |(field, stats): (&StructField, &StatsAgg)| {
+        stats
+            .agg
+            .output_field(write_schema, Some(stats.name.clone()))
+            .is_ok_and(|expected| fields_equal_ignoring_metadata(field, &expected))
+    };
+    let consistent = output_schema.num_fields() == file_fields + stats_agg.len()
+        && output_schema
+            .fields()
+            .take(file_fields)
+            .eq(FILE_META_SCHEMA.fields())
+        && output_schema
+            .fields()
+            .skip(file_fields)
+            .zip(stats_agg)
+            .all(resolves);
+    if !consistent {
+        return Err(KernelError::schema(
+            "Write output schema must be file metadata followed by its statistics",
+        ));
+    }
+    Ok(Aggregate {
+        group_by: vec![],
+        aggs: stats_agg.iter().map(|stats| stats.agg.clone()).collect(),
+        schema: Arc::new(StructType::try_new(
+            output_schema.fields().skip(file_fields).cloned(),
+        )?),
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -1834,6 +2051,42 @@ mod tests {
     fn prefix_sum_rejects_duplicate_output_name() {
         let input = schema(&[("n", true)]);
         let result = PrefixSum::try_new(input.as_ref(), column_name!("n"), "n");
+        assert_result_error_with_message(result, "Duplicate field name");
+    }
+
+    #[test]
+    fn inner_join_schema_keeps_probe_then_build_fields() {
+        let probe = schema! {
+            not_null "add": (schema! { not_null "path": STRING, nullable "size": LONG }),
+        };
+        let build = schema! { nullable "file": STRING, nullable "dv": STRING };
+
+        let join = InnerJoin::try_new(
+            &probe,
+            &build,
+            [column_name!("add.path")],
+            [column_name!("file")],
+        )
+        .unwrap();
+
+        let expected = schema! {
+            not_null "add": (schema! { not_null "path": STRING, nullable "size": LONG }),
+            nullable "file": STRING,
+            nullable "dv": STRING,
+        };
+        assert_eq!(*join.schema, expected);
+    }
+
+    #[test]
+    fn inner_join_rejects_field_names_that_differ_only_in_case() {
+        let probe = schema! { not_null "path": STRING };
+        let build = schema! { not_null "PATH": STRING };
+        let result = InnerJoin::try_new(
+            &probe,
+            &build,
+            [column_name!("path")],
+            [column_name!("PATH")],
+        );
         assert_result_error_with_message(result, "Duplicate field name");
     }
 }

@@ -1314,6 +1314,7 @@ jobs:
                       "delta-protocol-reviewer",
                       "disprove-reviewer",
                       "docs-reviewer",
+                      "error-validity-reviewer",
                       "maintainer-claude-reviewer",
                       "maintainer-codex-reviewer",
                       "test-coverage-reviewer",

@@ -3,6 +3,7 @@ package delta.io.unified;
 import static org.junit.jupiter.api.Assertions.*;
 
 import delta.io.unified.engine.Engine;
+import delta.io.unified.exceptions.DeltaException;
 import delta.io.unified.exceptions.KernelError;
 import delta.io.unified.exceptions.RustKernelException;
 import delta.io.unified.expressions.Expression;
@@ -153,7 +154,17 @@ class StatsOptionsTest {
                 try (ScanBuilder builder = snapshot.scanBuilder()) {
                     assertDoesNotThrow(() -> builder.withStats(
                         StatsOptions.structColumns(List.of(path))));
-                    assertThrows(RustKernelException.class, builder::build);
+                    if (path.isEmpty()) {
+                        RustKernelException error =
+                            assertThrows(RustKernelException.class, builder::build);
+                        assertEquals(KernelError.GenericError, error.kind());
+                        assertTrue(error.getMessage().contains("Column path cannot be empty"));
+                    } else {
+                        DeltaException error = assertThrows(DeltaException.class, builder::build);
+                        assertEquals("DELTA_COLUMN_NOT_FOUND_IN_SCHEMA", error.condition());
+                        assertEquals("42703", error.sqlState().orElseThrow());
+                        assertEquals("missing", error.parameters().get("columnName"));
+                    }
                     assertThrows(IllegalStateException.class,
                         () -> builder.withStats(StatsOptions.allStruct()));
                 }

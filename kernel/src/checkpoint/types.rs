@@ -4,11 +4,11 @@ use crate::actions::Protocol;
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::table_features::TableFeature;
 
-/// The specification followed by a snapshot's selected checkpoint.
+/// The V1/V2 specification of a selected checkpoint or requested checkpoint write.
 ///
-/// This describes the selected checkpoint, independently of the table's configured checkpoint
-/// policy. With `declarative-plans`, [`crate::snapshot::SnapshotReader`] resolves it through
-/// `get_checkpoint_type` or returns it as part of complete checkpoint information.
+/// This is independent of the table's configured checkpoint policy. With `declarative-plans`,
+/// [`crate::snapshot::SnapshotReader`] resolves the selected type through `get_checkpoint_type`
+/// or returns it as part of complete checkpoint information.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectedCheckpointType {
     /// The checkpoint follows the V1 specification.
@@ -18,6 +18,15 @@ pub enum SelectedCheckpointType {
 }
 
 impl SelectedCheckpointType {
+    /// Returns the checkpoint type fixed by its filename, or `None` when other evidence is needed.
+    pub(crate) fn from_filename(path: &ParsedLogPath) -> Option<Self> {
+        match path.file_type {
+            LogPathFileType::UuidCheckpoint => Some(Self::V2),
+            LogPathFileType::MultiPartCheckpoint { .. } => Some(Self::V1),
+            _ => None,
+        }
+    }
+
     /// The type the Delta protocol fixes without reading the checkpoint, or `None` when its
     /// contents decide.
     ///
@@ -27,13 +36,12 @@ impl SelectedCheckpointType {
         path: &ParsedLogPath,
         protocol: &Protocol,
     ) -> Option<Self> {
-        match path.file_type {
-            LogPathFileType::UuidCheckpoint => Some(Self::V2),
-            LogPathFileType::MultiPartCheckpoint { .. } => Some(Self::V1),
+        match Self::from_filename(path) {
+            Some(checkpoint_type) => Some(checkpoint_type),
             // TODO(#4057): this is the snapshot's protocol, not the one the checkpoint was written
             // under, so a V2 checkpoint selected after the table drops v2Checkpoint reports V1.
-            _ if !protocol.has_table_feature(&TableFeature::V2Checkpoint) => Some(Self::V1),
-            _ => None,
+            None if !protocol.has_table_feature(&TableFeature::V2Checkpoint) => Some(Self::V1),
+            None => None,
         }
     }
 
@@ -42,12 +50,11 @@ impl SelectedCheckpointType {
     /// `checkpointMetadata` action.
     #[cfg(feature = "declarative-plans")]
     pub(crate) fn from_contents(path: &ParsedLogPath, has_checkpoint_metadata: bool) -> Self {
-        match path.file_type {
-            LogPathFileType::UuidCheckpoint => Self::V2,
-            LogPathFileType::MultiPartCheckpoint { .. } => Self::V1,
-            _ if has_checkpoint_metadata => Self::V2,
-            _ => Self::V1,
-        }
+        Self::from_filename(path).unwrap_or(if has_checkpoint_metadata {
+            Self::V2
+        } else {
+            Self::V1
+        })
     }
 }
 
