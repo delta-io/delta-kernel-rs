@@ -731,7 +731,7 @@ pub(crate) enum ManifestLevel {
     /// The root manifest, whose entries may be data files or references to leaf manifests.
     Root,
     /// A leaf manifest, which holds only data file entries, so the expression reads no
-    /// `contentType` or `manifestInfo`.
+    /// `content_type` or `manifest_info`.
     Leaf,
 }
 
@@ -739,8 +739,8 @@ pub(crate) enum ManifestLevel {
 /// struct of type `delta_stats_schema`:
 ///
 /// ```text
-/// numRecords:  long               <- recordCount (data file entry)
-///                                    manifestInfo.*RowsCount summed (root data manifest entry)
+/// numRecords:  long               <- record_count (data file entry)
+///                                    manifest_info.*_rows_count summed (root data manifest entry)
 /// nullCount:   {<table nesting>}  <- content_stats.<leaf>.null_value_count
 /// minValues:   {<table nesting>}  <- content_stats.<leaf>.lower_bound
 /// maxValues:   {<table nesting>}  <- content_stats.<leaf>.upper_bound
@@ -858,8 +858,8 @@ fn assemble_parsed_stats_expr(
         let name = field.name().as_str();
         let expr = match name {
             NUM_RECORDS => match level {
-                // A manifest entry's `recordCount` counts the entries of the manifest it
-                // references, not rows, so its rows come from `manifestInfo` instead.
+                // A manifest entry's `record_count` counts the entries of the manifest it
+                // references, not rows, so its rows come from `manifest_info` instead.
                 ManifestLevel::Root => Expression::case_when(
                     [
                         (
@@ -2352,7 +2352,7 @@ mod tests {
             .clone()
     }
 
-    /// The `manifestInfo` row counts the conversion reads.
+    /// The `manifest_info` row counts the conversion reads.
     #[derive(Clone, Copy, Default)]
     struct ManifestRowCounts {
         added: i64,
@@ -2363,7 +2363,7 @@ mod tests {
     }
 
     impl ManifestRowCounts {
-        /// Each count paired with its `manifestInfo` field name, in schema order.
+        /// Each count paired with its `manifest_info` field name, in schema order.
         fn named(self) -> [(&'static str, i64); 5] {
             [
                 (ADDED_ROWS_COUNT, self.added),
@@ -2392,9 +2392,9 @@ mod tests {
     enum TestEntry {
         /// A data file entry of the root manifest.
         RootData,
-        /// A data manifest entry of the root manifest, with these `manifestInfo` row counts.
+        /// A data manifest entry of the root manifest, with these `manifest_info` row counts.
         RootDataManifest(ManifestRowCounts),
-        /// A data file entry of a leaf manifest, read without `contentType` or `manifestInfo`.
+        /// A data file entry of a leaf manifest, read without `content_type` or `manifest_info`.
         LeafData,
     }
 
@@ -2522,7 +2522,7 @@ mod tests {
         ])
     }
 
-    /// A data file entry's `recordCount` is its `numRecords`, whichever manifest holds it.
+    /// A data file entry's `record_count` is its `numRecords`, whichever manifest holds it.
     #[rstest]
     fn parsed_stats_maps_categories_and_record_count(
         #[values(TestEntry::RootData, TestEntry::LeafData)] entry: TestEntry,
@@ -2564,7 +2564,7 @@ mod tests {
         let expected = struct_scalar(
             &delta,
             vec![
-                Scalar::Long(100), // numRecords <- recordCount
+                Scalar::Long(100), // numRecords <- record_count
                 struct_scalar(
                     &stat_cols(["id", "score"]),
                     vec![Scalar::Long(5), Scalar::Long(4)],
@@ -2584,8 +2584,8 @@ mod tests {
         assert_parsed_stats_of(entry, &table, &delta, content_stats, 100, expected);
     }
 
-    /// A manifest entry's `recordCount` counts entries, not rows, so its `numRecords` sums the
-    /// `manifestInfo` row counts of every status, live or not.
+    /// A manifest entry's `record_count` counts entries, not rows, so its `numRecords` sums the
+    /// `manifest_info` row counts of every status, live or not.
     #[test]
     fn parsed_stats_of_manifest_entry_sums_manifest_row_counts() {
         let table = StructType::new_unchecked([field_with_id("id", DataType::LONG, true, 0)]);

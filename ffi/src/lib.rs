@@ -56,6 +56,7 @@ extern crate self as delta_kernel_ffi;
 
 mod alloc_stats;
 mod panic;
+mod type_descriptor;
 
 pub mod checkpoint;
 pub mod column_default;
@@ -80,11 +81,14 @@ use error::{AllocateError, ErrorAllocators, ExternResult, IntoExternResult};
 #[cfg(feature = "delta-kernel-unity-catalog")]
 pub mod delta_kernel_unity_catalog;
 pub mod expressions;
+pub use type_descriptor::FfiTypeDescriptor;
 #[cfg(feature = "tracing")]
 pub mod ffi_metrics;
 #[cfg(feature = "tracing")]
 pub mod ffi_tracing;
 pub mod incremental_scan;
+#[cfg(feature = "declarative-plans")]
+pub mod log_compaction;
 pub mod log_path;
 pub mod log_segment;
 #[cfg(feature = "declarative-plans")]
@@ -995,8 +999,9 @@ pub unsafe extern "C" fn builder_with_multithreaded_executor(
 
 /// Configure read-path I/O concurrency for the engine's JSON and Parquet handlers.
 ///
-/// These control the `read_*_files` paths used during log replay and scans. Returned data ordering
-/// is preserved regardless of these values.
+/// These control the `read_*_files` paths used during log replay and scans. JSON reads preserve
+/// input file order regardless of these values; Parquet reads may emit files in any order while
+/// preserving row order within each file.
 ///
 /// # Parameters
 /// - `builder`: The engine builder to configure.

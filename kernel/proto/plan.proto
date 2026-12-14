@@ -21,6 +21,15 @@ message FileMeta {
   int64 last_modified = 3;  // milliseconds since epoch
 }
 
+message FileNamer {
+  message UuidParquet {
+    optional string prefix = 1;
+  }
+  oneof strategy {
+    UuidParquet uuid_parquet = 1;
+  }
+}
+
 // ============================================================================
 // Source payloads (0 inputs)
 // ============================================================================

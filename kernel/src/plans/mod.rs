@@ -124,6 +124,7 @@ pub use ir::{IoOperation, Operation};
 
 use crate::expressions::TryFromStructRows;
 use crate::expressions::struct_rows::engine_rows;
+pub use crate::file_namer::FileNamer;
 use crate::schema::ToSchema;
 use crate::{
     AsAny, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, ParquetFooter,

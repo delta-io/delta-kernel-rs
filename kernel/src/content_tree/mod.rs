@@ -31,62 +31,62 @@ use crate::schema::{ColumnNamesAndTypes, DataType, StructType, ToSchema as _};
 use crate::{KernelError, KernelResult, Version};
 
 /// Field names in the [`ContentTreeNodeEntry`] schema.
-pub(crate) const CONTENT_TYPE: &str = "contentType";
+pub(crate) const CONTENT_TYPE: &str = "content_type";
 pub(crate) const LOCATION: &str = "location";
-pub(crate) const FILE_FORMAT: &str = "fileFormat";
+pub(crate) const FILE_FORMAT: &str = "file_format";
 pub(crate) const TRACKING: &str = "tracking";
-pub(crate) const DV_INFO: &str = "deletionVector";
-pub(crate) const PARTITION_SPEC_ID: &str = "specId";
+pub(crate) const DV_INFO: &str = "deletion_vector";
+pub(crate) const PARTITION_SPEC_ID: &str = "spec_id";
 pub(crate) const PARTITION: &str = "partition";
-pub(crate) const SORT_ORDER_ID: &str = "sortOrderId";
-pub(crate) const RECORD_COUNT: &str = "recordCount";
-pub(crate) const FILE_SIZE_IN_BYTES: &str = "fileSizeInBytes";
+pub(crate) const SORT_ORDER_ID: &str = "sort_order_id";
+pub(crate) const RECORD_COUNT: &str = "record_count";
+pub(crate) const FILE_SIZE_IN_BYTES: &str = "file_size_in_bytes";
 pub(crate) const CONTENT_STATS_FIELD_NAME: &str = "content_stats";
 /// Parquet field ID of [`ContentTreeNodeEntry::content_stats`], matching its `#[field_id]`.
 const CONTENT_STATS_FIELD_ID: i32 = 146;
-pub(crate) const TIGHT_STATS: &str = "tightStats";
-pub(crate) const MANIFEST_INFO: &str = "manifestInfo";
-pub(crate) const KEY_METADATA: &str = "keyMetadata";
-pub(crate) const SPLIT_OFFSETS: &str = "splitOffsets";
-pub(crate) const COLUMN_FILES: &str = "columnFiles";
+pub(crate) const TIGHT_STATS: &str = "tight_stats";
+pub(crate) const MANIFEST_INFO: &str = "manifest_info";
+pub(crate) const KEY_METADATA: &str = "key_metadata";
+pub(crate) const SPLIT_OFFSETS: &str = "split_offsets";
+pub(crate) const COLUMN_FILES: &str = "column_files";
 pub(crate) const TAGS: &str = "tags";
 
 /// Field names within the [`ManifestInfo`] sub-struct.
-pub(crate) const FORMAT_VERSION: &str = "formatVersion";
+pub(crate) const FORMAT_VERSION: &str = "format_version";
 pub(crate) const MANIFEST_DV: &str = "dv";
-pub(crate) const ADDED_FILES_COUNT: &str = "addedFilesCount";
-pub(crate) const EXISTING_FILES_COUNT: &str = "existingFilesCount";
-pub(crate) const DELETED_FILES_COUNT: &str = "deletedFilesCount";
-pub(crate) const REPLACED_FILES_COUNT: &str = "replacedFilesCount";
-pub(crate) const MODIFIED_FILES_COUNT: &str = "modifiedFilesCount";
-pub(crate) const ADDED_ROWS_COUNT: &str = "addedRowsCount";
-pub(crate) const EXISTING_ROWS_COUNT: &str = "existingRowsCount";
-pub(crate) const DELETED_ROWS_COUNT: &str = "deletedRowsCount";
-pub(crate) const REPLACED_ROWS_COUNT: &str = "replacedRowsCount";
-pub(crate) const MODIFIED_ROWS_COUNT: &str = "modifiedRowsCount";
-pub(crate) const MIN_SEQUENCE_NUMBER: &str = "minSequenceNumber";
+pub(crate) const ADDED_FILES_COUNT: &str = "added_files_count";
+pub(crate) const EXISTING_FILES_COUNT: &str = "existing_files_count";
+pub(crate) const DELETED_FILES_COUNT: &str = "deleted_files_count";
+pub(crate) const REPLACED_FILES_COUNT: &str = "replaced_files_count";
+pub(crate) const MODIFIED_FILES_COUNT: &str = "modified_files_count";
+pub(crate) const ADDED_ROWS_COUNT: &str = "added_rows_count";
+pub(crate) const EXISTING_ROWS_COUNT: &str = "existing_rows_count";
+pub(crate) const DELETED_ROWS_COUNT: &str = "deleted_rows_count";
+pub(crate) const REPLACED_ROWS_COUNT: &str = "replaced_rows_count";
+pub(crate) const MODIFIED_ROWS_COUNT: &str = "modified_rows_count";
+pub(crate) const MIN_SEQUENCE_NUMBER: &str = "min_sequence_number";
 
-/// The `manifestInfo.formatVersion` of a manifest written in Iceberg v4. Manifests written by
+/// The `manifest_info.format_version` of a manifest written in Iceberg v4. Manifests written by
 /// earlier versions record 0.
 pub(crate) const AMT_FORMAT_VERSION: i32 = 4;
 
 /// Field names within the [`TrackingInfo`] sub-struct, shared by the AMT write and read paths.
 pub(crate) const TRACKING_STATUS: &str = "status";
-pub(crate) const TRACKING_SNAPSHOT_ID: &str = "snapshotId";
-pub(crate) const MODIFIED_SNAPSHOT_ID: &str = "modifiedSnapshotId";
-pub(crate) const SEQUENCE_NUMBER: &str = "sequenceNumber";
-pub(crate) const FILE_SEQUENCE_NUMBER: &str = "fileSequenceNumber";
-pub(crate) const FIRST_ROW_ID: &str = "firstRowId";
-pub(crate) const DELETED_POSITIONS: &str = "deletedPositions";
-pub(crate) const REPLACED_POSITIONS: &str = "replacedPositions";
+pub(crate) const TRACKING_SNAPSHOT_ID: &str = "snapshot_id";
+pub(crate) const MODIFIED_SNAPSHOT_ID: &str = "modified_snapshot_id";
+pub(crate) const SEQUENCE_NUMBER: &str = "sequence_number";
+pub(crate) const FILE_SEQUENCE_NUMBER: &str = "file_sequence_number";
+pub(crate) const FIRST_ROW_ID: &str = "first_row_id";
+pub(crate) const DELETED_POSITIONS: &str = "deleted_positions";
+pub(crate) const REPLACED_POSITIONS: &str = "replaced_positions";
 
 /// Field names within the [`DeletionVectorInfo`] sub-struct.
 pub(crate) const DV_INFO_OFFSET: &str = "offset";
-pub(crate) const DV_INFO_SIZE_IN_BYTES: &str = "sizeInBytes";
+pub(crate) const DV_INFO_SIZE_IN_BYTES: &str = "size_in_bytes";
 pub(crate) const DV_INFO_CARDINALITY: &str = "cardinality";
 
 /// Field names within the [`ColumnFile`] sub-struct.
-pub(crate) const FIELD_IDS: &str = "fieldIds";
+pub(crate) const FIELD_IDS: &str = "field_ids";
 
 /// Field names for the different fields within content_stats.
 pub(crate) const LOWER_BOUND: &str = "lower_bound";
@@ -117,6 +117,7 @@ pub(super) struct ContentTreeNode {
 /// Sub-struct of ContentTreeNodeEntry that hold information about
 /// deletion vector applied to data files.
 #[derive(Debug, Clone, ToSchema)]
+#[schema_snake_case]
 #[cfg_attr(test, derive(delta_kernel_derive::IntoStructData))]
 pub(crate) struct DeletionVectorInfo {
     /// Path to location that DV is stored in.
@@ -141,7 +142,7 @@ pub(crate) struct DeletionVectorInfo {
     pub(crate) key_metadata: Option<Bytes>,
 }
 
-/// The `deletionVector.*` leaf columns of a content entry, in [`DeletionVectorInfo`] field order.
+/// The `deletion_vector.*` leaf columns of a content entry, in [`DeletionVectorInfo`] field order.
 pub(crate) static DV_INFO_COLUMNS: LazyLock<ColumnNamesAndTypes> =
     LazyLock::new(|| DeletionVectorInfo::to_schema().leaves(DV_INFO));
 
@@ -149,6 +150,7 @@ pub(crate) static DV_INFO_COLUMNS: LazyLock<ColumnNamesAndTypes> =
 /// of the history of a file in the AMT (its current state,
 /// a sequence number for when it was added, etc).
 #[derive(Debug, Clone, ToSchema)]
+#[schema_snake_case]
 #[cfg_attr(test, derive(PartialEq, delta_kernel_derive::IntoStructData))]
 pub struct TrackingInfo {
     /// Whether this entry is added, existing, or deleted.
@@ -238,6 +240,7 @@ impl TrackingInfo {
 
 /// Represents an entry/row in a ContentTree node.
 #[derive(Debug, Clone, ToSchema)]
+#[schema_snake_case]
 #[cfg_attr(test, derive(delta_kernel_derive::IntoStructData))]
 pub(super) struct ContentTreeNodeEntry {
     /// Type of content stored by the entry.
@@ -356,6 +359,7 @@ impl ContentTreeNodeEntry {
 
 /// A file storing the values of some fields for each row of another file, used by column updates.
 #[derive(Debug, Clone, ToSchema)]
+#[schema_snake_case]
 #[cfg_attr(test, derive(delta_kernel_derive::IntoStructData))]
 pub(crate) struct ColumnFile {
     /// Location of the column file.
@@ -488,6 +492,7 @@ impl From<TrackingStatus> for Scalar {
 
 /// Sub-struct of ContentTreeNodeEntry summarizing a referenced manifest.
 #[derive(Debug, Clone, Default, PartialEq, ToSchema)]
+#[schema_snake_case]
 #[cfg_attr(test, derive(delta_kernel_derive::IntoStructData))]
 pub(crate) struct ManifestInfo {
     /// Format version the manifest was written with: [`AMT_FORMAT_VERSION`] for v4 manifests, 0

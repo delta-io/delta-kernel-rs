@@ -499,7 +499,10 @@ fn check_commit_files(
         Ok(file)
     };
     files
-        .map_while(move |entry| entry.and_then(&mut check_entry).transpose())
+        .map_while(move |entry| match entry {
+            Ok(entry) => check_entry(entry).transpose(),
+            Err(error) => Some(Err(error)),
+        })
         .take_while_inclusive(KernelResult::is_ok)
         .fuse()
 }
