@@ -350,6 +350,7 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
         );
         if let Some(first_catalog_commit) = ratified_commit_tail.first() {
             let catalog_start_version = WinningCommit::new(first_catalog_commit.clone()).version();
+            // Validate the tail before any LIST, even when it starts after the conflict.
             let catalog_winning_commits = merge_published_and_ratified_commits(
                 table_root,
                 conflict_version.max(catalog_start_version),
@@ -419,7 +420,7 @@ fn with_tokio_blocking_context<T>(
             .or_else(|| panic.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown panic".to_string());
         DeltaError::generic(format!(
-            "UCCommitter commit panicked (requires a multi-threaded tokio runtime): {msg}"
+            "UCCommitter catalog call panicked (requires a multi-threaded tokio runtime): {msg}"
         ))
     })
 }
@@ -749,6 +750,7 @@ mod tests {
     async fn catalog_conflict_discovers_published_and_staged_winners(
         #[case] style: CommitStyle,
         #[values(0, 1, 2, 3)] published_through: Version,
+        #[values(1, 2, 3)] conflict_version: Version,
     ) {
         // GIVEN: a catalog-managed table with accepted staged winners.
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -781,11 +783,14 @@ mod tests {
             &committer,
             &engine,
             style,
-            catalog_managed_commit_metadata(table_root.clone(), 1),
+            catalog_managed_commit_metadata(table_root.clone(), conflict_version),
         )
         .unwrap();
-        // THEN: the catalog confirms a conflicting proposal at version 1.
-        assert!(matches!(result, CommitResponse::Conflict { version: 1 }));
+        // THEN: the catalog confirms a conflicting proposal at the requested version.
+        assert!(matches!(
+            result,
+            CommitResponse::Conflict { version } if version == conflict_version
+        ));
 
         // WHEN: a prefix is published and those descriptors leave the catalog tail.
         let commits = ratified_paths
@@ -831,14 +836,14 @@ mod tests {
         // WHEN: the caller explicitly requests history after the confirmed conflict.
         let discovery_engine = CountingEngine::new_only_storage_io(Arc::new(engine));
         let winners = committer
-            .get_winning_commits(&discovery_engine, &table_root, 1)
+            .get_winning_commits(&discovery_engine, &table_root, conflict_version)
             .unwrap();
         // THEN: only missing published history requires a LIST, bounded by the catalog version.
         assert_eq!(
             discovery_engine.storage.op_count(),
-            u64::from(published_through > 0),
+            u64::from(published_through >= conflict_version),
         );
-        assert_eq!(winners.start_version(), 1);
+        assert_eq!(winners.start_version(), conflict_version);
         assert_eq!(winners.end_version(), 3);
         assert_eq!(
             winners
@@ -846,9 +851,13 @@ mod tests {
                 .iter()
                 .map(|winner| winner.version())
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3],
+            (conflict_version..=3).collect::<Vec<_>>(),
         );
-        for (winner, ratified) in winners.commits().iter().zip(ratified_paths) {
+        for (winner, ratified) in winners.commits().iter().zip(
+            ratified_paths
+                .into_iter()
+                .skip(conflict_version as usize - 1),
+        ) {
             let expected_path = if winner.version() <= published_through {
                 published_commit_url(&table_root, winner.version())
             } else {
@@ -1037,7 +1046,10 @@ mod tests {
         ));
         test_utils::assert_result_error_with_message(
             result,
-            "Catalog future construction panicked",
+            concat!(
+                "UCCommitter catalog call panicked (requires a multi-threaded tokio runtime): ",
+                "Catalog future construction panicked"
+            ),
         );
     }
 
@@ -1110,8 +1122,10 @@ mod tests {
         };
         let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
 
-        // WHEN: the caller retries fetching, then explicitly refreshes the history again.
+        // WHEN: the first catalog read fails.
         let result = committer.get_winning_commits(&engine, &root, 1);
+
+        // THEN: the catalog error preserves the original client error as its source.
         let error = result.as_ref().unwrap_err();
         let source = error
             .source()
@@ -1127,7 +1141,12 @@ mod tests {
                 if matches!(inner.without_backtrace(), DeltaError::CatalogReadError { .. })
         ));
         test_utils::assert_result_error_with_message(result, "UC commit-history read failed");
+
+        // WHEN: the caller retries fetching the history.
         let first = committer.get_winning_commits(&engine, &root, 1).unwrap();
+
+        // THEN: the retry returns the original winning history.
+        assert_eq!(first.end_version(), 1);
 
         // GIVEN: the catalog advances after the first successful fetch.
         committer.table_client.history.lock().unwrap().response = Some(catalog_table_response(
@@ -1140,7 +1159,6 @@ mod tests {
         let refreshed = committer.get_winning_commits(&engine, &root, 1).unwrap();
 
         // THEN: each fetch reaches the catalog and none submits transaction actions.
-        assert_eq!(first.end_version(), 1);
         assert_eq!(refreshed.end_version(), 2);
         assert_eq!(
             committer.table_client.history_calls.load(Ordering::SeqCst),
