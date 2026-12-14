@@ -120,6 +120,10 @@ impl Crc {
     ///   upsert by domain. Set transactions: upsert by app_id. The `Complete`/`Partial` variant is
     ///   preserved in both cases.
     /// - File stats: governed by the [`FileStatsState`] state machine.
+    /// - A known counter that the delta would make negative (file count, table size, or a bin of
+    ///   the file-size histogram) leaves the file statistics indeterminate, so the CRC is neither
+    ///   written nor advanced further: the base and the commits disagree, for example on a remove
+    ///   of a file that isn't in the table.
     pub(crate) fn apply(mut self, delta: CrcDelta, new_version: Version) -> Self {
         debug_assert!(
             new_version > self.version,
@@ -127,6 +131,7 @@ impl Crc {
             self.version,
             new_version
         );
+        let negative_counter = negative_counter(&self, &delta);
         // Protocol and metadata: replace if present.
         if let Some(p) = delta.protocol {
             self.protocol = p;
@@ -166,6 +171,15 @@ impl Crc {
             delta.unsupported_operation,
             delta.invalid_file_stats,
         );
+        if let Some(counter) = negative_counter {
+            warn!("Discarding the incremental CRC at version {new_version}: {counter} is negative");
+            self.file_stats_state = FileStatsState::Indeterminate {
+                unsupported_operation: None,
+                invalid_file_stats: Some(format!(
+                    "{counter} is negative; a remove may name a file that isn't in the table"
+                )),
+            };
+        }
 
         // These fields describe one exact table version and are not maintained by incremental
         // replay. Keeping them would make the advanced CRC expose stale state.
@@ -195,6 +209,43 @@ pub(crate) fn merge_domain_metadata(
     }
 }
 
+/// The first known counter of `base` that `delta` makes negative. Counters the delta doesn't
+/// advance (an indeterminate base or an unsafe delta) and histograms over different bin
+/// boundaries are skipped; overflow is handled where each counter advances.
+fn negative_counter(base: &Crc, delta: &CrcDelta) -> Option<&'static str> {
+    fn goes_negative(total: i64, net: i64) -> bool {
+        total.checked_add(net).is_some_and(|total| total < 0)
+    }
+    fn any_bin_goes_negative(bins: &[i64], net: &[i64]) -> bool {
+        bins.iter()
+            .zip(net)
+            .any(|(bin, net)| goes_negative(*bin, *net))
+    }
+    if !delta.is_incremental_safe {
+        return None;
+    }
+    let FileStatsState::Complete(stats) = &base.file_stats_state else {
+        return None;
+    };
+    let file_stats = &delta.file_stats;
+    if goes_negative(stats.num_files, file_stats.net_files()) {
+        return Some("numFiles");
+    }
+    if goes_negative(stats.table_size_bytes, file_stats.net_bytes()) {
+        return Some("tableSizeBytes");
+    }
+    match (&stats.file_size_histogram, &file_stats.net_histogram) {
+        (Some(histogram), Some(net))
+            if histogram.sorted_bin_boundaries == net.sorted_bin_boundaries
+                && (any_bin_goes_negative(&histogram.file_counts, &net.file_counts)
+                    || any_bin_goes_negative(&histogram.total_bytes, &net.total_bytes)) =>
+        {
+            Some("fileSizeHistogram")
+        }
+        _ => None,
+    }
+}
+
 /// Compute the next [`FileStatsState`] given the current state and an incoming delta.
 ///
 /// See [`FileStatsState`] for the full transition table.
@@ -216,15 +267,14 @@ fn transition_file_stats(
             invalid_file_stats,
         },
         FileStatsState::Complete(stats) => {
-            // Counts and bytes have no non-negative check.
+            // Negative results are caught by `negative_counter` in `Crc::apply`.
             let (Some(num_files), Some(table_size_bytes)) = (
                 stats.num_files.checked_add(delta.net_files()),
                 stats.table_size_bytes.checked_add(delta.net_bytes()),
             ) else {
-                warn!("File count or size overflows, file stats are indeterminate");
                 return FileStatsState::Indeterminate {
                     unsupported_operation: None,
-                    invalid_file_stats: None,
+                    invalid_file_stats: Some("the table's file statistics overflow".to_owned()),
                 };
             };
             FileStatsState::Complete(FileStats {
@@ -426,6 +476,70 @@ mod tests {
         assert_eq!(stats.table_size_bytes(), 1200); // 1000 + 600 - 400
         assert!(crc.file_stats_state.is_complete());
         assert_eq!(crc.version, 2);
+    }
+
+    /// A total that overflows leaves the file statistics indeterminate instead of wrapping.
+    #[test]
+    fn apply_with_overflowing_totals_makes_file_stats_indeterminate() {
+        let mut crc = base_crc();
+        crc.file_stats_state = FileStatsState::Complete(FileStats {
+            num_files: 1,
+            table_size_bytes: i64::MAX,
+            file_size_histogram: None,
+        });
+        let crc = crc.apply(add_files_delta(1, 1), 1);
+        assert_eq!(
+            crc.file_stats_state,
+            FileStatsState::Indeterminate {
+                unsupported_operation: None,
+                invalid_file_stats: Some("the table's file statistics overflow".to_owned()),
+            }
+        );
+    }
+
+    fn negative_counter_stats(counter: &str) -> FileStatsState {
+        FileStatsState::Indeterminate {
+            unsupported_operation: None,
+            invalid_file_stats: Some(format!(
+                "{counter} is negative; a remove may name a file that isn't in the table"
+            )),
+        }
+    }
+
+    /// A counter that a delta would make negative leaves the file statistics indeterminate instead
+    /// of writing a negative total.
+    #[rstest]
+    #[case::num_files(base_crc(), remove_files_delta(11, 100), "numFiles")]
+    #[case::table_size_bytes(base_crc(), remove_files_delta(1, 1001), "tableSizeBytes")]
+    #[case::file_size_histogram_bin(
+        base_crc_with_histogram(&[100, 10_000]),
+        write_delta_with_histograms(&[], &[200, 200]),
+        "fileSizeHistogram"
+    )]
+    fn apply_with_negative_counter_makes_file_stats_indeterminate(
+        #[case] base: Crc,
+        #[case] delta: CrcDelta,
+        #[case] counter: &str,
+    ) {
+        let crc = base.apply(delta, 1);
+        assert_eq!(crc.file_stats_state, negative_counter_stats(counter));
+    }
+
+    /// An unsafe delta is already indeterminate for its own reason.
+    #[test]
+    fn apply_keeps_the_reason_of_an_unsafe_delta() {
+        let unsafe_change = CrcDelta {
+            is_incremental_safe: false,
+            invalid_file_stats: Some("a remove has no size".to_owned()),
+            ..remove_files_delta(11, 100)
+        };
+        assert_eq!(
+            base_crc().apply(unsafe_change, 1).file_stats_state,
+            FileStatsState::Indeterminate {
+                unsupported_operation: None,
+                invalid_file_stats: Some("a remove has no size".to_owned()),
+            }
+        );
     }
 
     #[test]

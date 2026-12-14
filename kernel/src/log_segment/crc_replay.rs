@@ -771,16 +771,22 @@ impl RowVisitor for CommitCrcVisitor<'_> {
 // ============================================================================
 
 impl CrcReplayAccumulator {
-    // Checkpoint adds are live, so no commit policy can exclude an invalid value.
+    // Checkpoint adds are live, so no commit policy can exclude an invalid value or offset
+    // an overflow. Check the byte total before inserting a size into a signed histogram bin.
     fn on_checkpoint_add(&mut self, size: i64) -> KernelResult<()> {
-        if self.current_commit_adds.is_none() {
+        let Some(stats) = &self.current_commit_adds else {
             return Ok(());
-        }
+        };
         if size < 0 {
             self.current_commit_invalid_file_stats =
                 Some("a live file has a missing or negative size");
             self.current_commit_adds = None;
             return Ok(());
+        }
+        if stats.gross_add_bytes > (i64::MAX - size) as u64 {
+            return Err(KernelError::ChecksumWriteUnsupported(
+                "Cannot resolve a CRC to write: the table's file statistics overflow".to_owned(),
+            ));
         }
         self.on_add(size)
     }
