@@ -13,11 +13,11 @@ use super::{
     Crc, DeletedRecordCountsHistogram, DomainMetadataState, FileSizeHistogram, FileStats,
     FileStatsState, SetTransactionState,
 };
-use crate::Version;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{DomainMetadata, Metadata, Protocol, SetTransaction};
 use crate::table_features::TableFeature;
+use crate::{KernelError, KernelResult, Version};
 
 /// CRC-relevant changes aggregated over commits `(X, Y]`.
 #[derive(Debug, Clone, Default)]
@@ -66,8 +66,28 @@ impl CrcDelta {
         let deletion_vector_stats = self.deletion_vector_stats();
         let protocol = self.protocol?;
         let metadata = self.metadata?;
-        let deletion_vector_stats =
-            deletion_vector_stats.filter(|_| tracks_dv_stats(&protocol, &metadata));
+        // Delta records deletion-vector stats only for tables it can write deletion vectors to.
+        let table_has_dvs = protocol.has_table_feature(&TableFeature::DeletionVectors)
+            && metadata.parse_table_properties().enable_deletion_vectors == Some(true);
+        let deletion_vector_stats = deletion_vector_stats.filter(|_| table_has_dvs);
+        let num_deleted_records_opt = apply_stat_delta(
+            "numDeletedRecordsOpt",
+            Some(0),
+            deletion_vector_stats.map(|stats| stats.net_deleted_records),
+            add_to_total,
+        );
+        let num_deletion_vectors_opt = apply_stat_delta(
+            "numDeletionVectorsOpt",
+            Some(0),
+            deletion_vector_stats.map(|stats| stats.net_deletion_vectors),
+            add_to_total,
+        );
+        let deleted_record_counts_histogram_opt = apply_stat_delta(
+            "deletedRecordCountsHistogramOpt",
+            Some(&DeletedRecordCountsHistogram::create_default()),
+            deletion_vector_stats.map(|stats| stats.net_histogram),
+            |base, delta| base.try_apply_delta(&delta),
+        );
         // Drop tombstones (a from-scratch state has no prior domains to remove).
         let domain_metadata_state = DomainMetadataState::Complete(
             self.domain_metadata
@@ -111,20 +131,9 @@ impl CrcDelta {
             domain_metadata_state,
             set_transaction_state,
             in_commit_timestamp_opt: self.in_commit_timestamp,
-            num_deleted_records_opt: advance_total(
-                "numDeletedRecordsOpt",
-                Some(0),
-                deletion_vector_stats.map(|stats| stats.net_deleted_records),
-            ),
-            num_deletion_vectors_opt: advance_total(
-                "numDeletionVectorsOpt",
-                Some(0),
-                deletion_vector_stats.map(|stats| stats.net_deletion_vectors),
-            ),
-            deleted_record_counts_histogram_opt: advance_histogram(
-                Some(&DeletedRecordCountsHistogram::empty()),
-                deletion_vector_stats.as_ref(),
-            ),
+            num_deleted_records_opt,
+            num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit_opt: self.last_manifest_commit,
             ..Default::default()
@@ -195,19 +204,23 @@ impl Crc {
             self.last_manifest_commit_opt = delta.last_manifest_commit;
         }
 
-        self.num_deleted_records_opt = advance_total(
+        self.num_deleted_records_opt = apply_stat_delta(
             "numDeletedRecordsOpt",
             self.num_deleted_records_opt,
             deletion_vector_stats.map(|stats| stats.net_deleted_records),
+            add_to_total,
         );
-        self.num_deletion_vectors_opt = advance_total(
+        self.num_deletion_vectors_opt = apply_stat_delta(
             "numDeletionVectorsOpt",
             self.num_deletion_vectors_opt,
             deletion_vector_stats.map(|stats| stats.net_deletion_vectors),
+            add_to_total,
         );
-        self.deleted_record_counts_histogram_opt = advance_histogram(
+        self.deleted_record_counts_histogram_opt = apply_stat_delta(
+            "deletedRecordCountsHistogramOpt",
             self.deleted_record_counts_histogram_opt.as_ref(),
-            deletion_vector_stats.as_ref(),
+            deletion_vector_stats.map(|stats| stats.net_histogram),
+            |base, delta| base.try_apply_delta(&delta),
         );
 
         self.file_stats_state = transition_file_stats(
@@ -242,44 +255,30 @@ pub(crate) fn merge_domain_metadata(
     }
 }
 
-/// Whether a CRC records deletion vector statistics: when the table supports deletion vectors and
-/// enables them, as Delta computes them only for tables it can write deletion vectors to.
-fn tracks_dv_stats(protocol: &Protocol, metadata: &Metadata) -> bool {
-    protocol.has_table_feature(&TableFeature::DeletionVectors)
-        && metadata.parse_table_properties().enable_deletion_vectors == Some(true)
+/// Applies `delta` to a known CRC stat with `apply`. Returns `None`, which drops the stat, when the
+/// base or delta is unknown or `apply` fails.
+fn apply_stat_delta<B, D, T>(
+    name: &str,
+    base: Option<B>,
+    delta: Option<D>,
+    apply: impl FnOnce(B, D) -> KernelResult<T>,
+) -> Option<T> {
+    apply(base?, delta?)
+        .inspect_err(|e| warn!("Dropping {name}: {e}"))
+        .ok()
 }
 
-/// Advance a known non-negative CRC total by `net`. Returns `None` when either input is unknown,
-/// or when the result overflows or is negative, which means the base and delta disagree.
-fn advance_total(name: &str, base: Option<i64>, net: Option<i64>) -> Option<i64> {
-    let total = base?.checked_add(net?);
-    if total.is_none_or(|total| total < 0) {
-        warn!("Dropping {name}: base {base:?} plus net change {net:?} is not a valid total");
-        return None;
-    }
+/// Adds a net change to a non-negative CRC total. A negative result means the base and delta
+/// disagree.
+fn add_to_total(total: i64, net: i64) -> KernelResult<i64> {
     total
-}
-
-/// Advance a known deleted-record histogram by the delta's per-bin net change. Returns `None` when
-/// either input is unknown, or when a bin overflows or becomes negative.
-fn advance_histogram(
-    base: Option<&DeletedRecordCountsHistogram>,
-    delta: Option<&DeletionVectorStatsDelta>,
-) -> Option<DeletedRecordCountsHistogram> {
-    let (base, delta) = (base?, delta?);
-    let counts = base
-        .deleted_record_counts
-        .iter()
-        .zip(delta.net_histogram)
-        .map(|(count, change)| count.checked_add(change).filter(|count| *count >= 0))
-        .collect::<Option<Vec<_>>>();
-    match counts.map(DeletedRecordCountsHistogram::try_new) {
-        Some(Ok(histogram)) => Some(histogram),
-        _ => {
-            warn!("Dropping deletedRecordCountsHistogramOpt: the net change makes it invalid");
-            None
-        }
-    }
+        .checked_add(net)
+        .filter(|total| *total >= 0)
+        .ok_or_else(|| {
+            KernelError::internal_error(format!(
+                "total {total} plus net change {net} is not a valid total"
+            ))
+        })
 }
 
 /// Compute the next [`FileStatsState`] given the current state and an incoming delta.
@@ -317,32 +316,16 @@ fn transition_file_stats(
             FileStatsState::Complete(FileStats {
                 num_files,
                 table_size_bytes,
-                // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
-                file_size_histogram: merge_histogram(
+                // Histogram: per-bin merge; drop on boundary mismatch, overflow, or a negative
+                // bin.
+                file_size_histogram: apply_stat_delta(
+                    "file size histogram",
                     stats.file_size_histogram.as_ref(),
                     delta.net_histogram.as_ref(),
+                    FileSizeHistogram::try_apply_delta,
                 ),
             })
         }
-    }
-}
-
-/// Merge a base histogram with a delta histogram. Returns `Some(merged)` only when both are
-/// present and [`FileSizeHistogram::try_apply_delta`] succeeds; otherwise returns `None`.
-/// `try_apply_delta` fails on boundary mismatch, per-bin overflow, or negative per-bin sums.
-fn merge_histogram(
-    base: Option<&FileSizeHistogram>,
-    delta: Option<&FileSizeHistogram>,
-) -> Option<FileSizeHistogram> {
-    match (base, delta) {
-        (Some(base_hist), Some(delta_hist)) => match base_hist.try_apply_delta(delta_hist) {
-            Ok(merged) => Some(merged),
-            Err(e) => {
-                warn!("Histogram merge failed, dropping file size histogram: {e}");
-                None
-            }
-        },
-        _ => None,
     }
 }
 

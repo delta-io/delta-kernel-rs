@@ -694,7 +694,7 @@ impl DeletedRecordCountsHistogram {
     ];
 
     /// A histogram with no files.
-    pub(crate) fn empty() -> Self {
+    pub(crate) fn create_default() -> Self {
         Self {
             deleted_record_counts: vec![0; Self::BIN_BOUNDARIES.len()],
         }
@@ -703,9 +703,26 @@ impl DeletedRecordCountsHistogram {
     /// The bin of a file whose deletion vector marks `cardinality` rows as deleted; a file without
     /// a deletion vector falls in bin 0.
     pub(crate) fn bin_index(cardinality: i64) -> usize {
-        Self::BIN_BOUNDARIES
-            .partition_point(|lower| *lower <= cardinality)
-            .saturating_sub(1)
+        file_size_histogram::bin_index(&Self::BIN_BOUNDARIES, cardinality)
+    }
+
+    /// Applies a per-bin delta, which may be negative. Returns an error if a bin overflows or
+    /// becomes negative.
+    pub(crate) fn try_apply_delta(&self, delta: &[i64]) -> KernelResult<Self> {
+        let counts = self
+            .deleted_record_counts
+            .iter()
+            .zip(delta)
+            .enumerate()
+            .map(|(bin, (count, change))| {
+                count.checked_add(*change).ok_or_else(|| {
+                    KernelError::internal_error(format!(
+                        "deleted-record-count histogram overflows at bin {bin}"
+                    ))
+                })
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        Self::try_new(counts)
     }
 
     /// Returns the file counts in the deletion-count bins.
@@ -741,9 +758,10 @@ impl DeletedRecordCountsHistogram {
     }
 
     fn validate(deleted_record_counts: &[i64]) -> KernelResult<()> {
-        if deleted_record_counts.len() != 10 {
+        if deleted_record_counts.len() != Self::BIN_BOUNDARIES.len() {
             return Err(KernelError::generic(format!(
-                "deleted-record-count histogram must contain exactly 10 bins, got {}",
+                "deleted-record-count histogram must contain exactly {} bins, got {}",
+                Self::BIN_BOUNDARIES.len(),
                 deleted_record_counts.len()
             )));
         }
@@ -1629,6 +1647,39 @@ mod tests {
                 "unexpected field {field}: {json}"
             );
         }
+    }
+
+    #[rstest]
+    #[case::zero(0, 0)]
+    #[case::one(1, 1)]
+    #[case::below_ten(9, 1)]
+    #[case::ten(10, 2)]
+    #[case::below_i32_max(i32::MAX as i64 - 1, 8)]
+    #[case::i32_max(i32::MAX as i64, 9)]
+    #[case::i64_max(i64::MAX, 9)]
+    fn deleted_record_bin_index(#[case] cardinality: i64, #[case] expected: usize) {
+        assert_eq!(
+            DeletedRecordCountsHistogram::bin_index(cardinality),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::moves_files(vec![-1, 1, 0, 0, 0, 0, 0, 0, 0, 0], Some(vec![1, 2, 0, 0, 0, 0, 0, 0, 0, 0]))]
+    #[case::negative_bin(vec![-3, 0, 0, 0, 0, 0, 0, 0, 0, 0], None)]
+    #[case::overflow(vec![0, i64::MAX, 0, 0, 0, 0, 0, 0, 0, 0], None)]
+    #[case::wrong_length(vec![0; 9], None)]
+    fn deleted_record_histogram_try_apply_delta(
+        #[case] delta: Vec<i64>,
+        #[case] expected: Option<Vec<i64>>,
+    ) {
+        let base =
+            DeletedRecordCountsHistogram::try_new(vec![2, 1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let result = base.try_apply_delta(&delta).ok();
+        assert_eq!(
+            result.map(|histogram| histogram.deleted_record_counts),
+            expected
+        );
     }
 
     #[rstest]
