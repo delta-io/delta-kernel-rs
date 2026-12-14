@@ -1,5 +1,6 @@
 //! Represents a segment of a delta log. [`LogSegment`] wraps a set of checkpoint and commit
 //! files.
+use std::collections::BTreeMap;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use std::fmt::Display;
 use std::num::NonZero;
@@ -14,11 +15,13 @@ use url::Url;
 use crate::EngineData;
 #[cfg(feature = "declarative-plans")]
 use crate::Scalar;
+#[cfg(test)]
+use crate::actions::LOG_ADD_SCHEMA;
 use crate::actions::visitors::SidecarVisitor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LOG_CHECKPOINT_SCHEMA, LastManifestCommit};
 use crate::actions::{
-    LOG_ADD_SCHEMA, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar, action_presence_leaf,
+    SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar, action_presence_leaf,
     schema_contains_file_actions,
 };
 use crate::checkpoint::collation_stats::{
@@ -27,7 +30,7 @@ use crate::checkpoint::collation_stats::{
 use crate::checkpoint::metrics::{CheckpointMetrics, CheckpointPhase};
 use crate::committer::CatalogCommit;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::content_tree::read_checkpoint_action;
+use crate::content_tree::{AmtStatsRequest, read_checkpoint_action};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint};
 use crate::log_replay::ActionsBatch;
@@ -53,6 +56,7 @@ use crate::{
     Predicate, PredicateRef, Result, RowVisitor, StorageHandler, Version,
 };
 
+mod checkpoint_stats_diagnostics;
 mod crc_replay;
 mod domain_metadata_replay;
 mod protocol_metadata_replay;
@@ -85,7 +89,7 @@ pub struct LogSegmentStats {
 /// Information about checkpoint reading for data skipping optimization.
 ///
 /// Returned alongside the actions iterator from checkpoint reading functions.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 #[internal_api]
 pub(crate) struct CheckpointReadInfo {
     /// Whether the checkpoint has compatible pre-parsed stats for data skipping.
@@ -95,7 +99,6 @@ pub(crate) struct CheckpointReadInfo {
     /// Whether the checkpoint has compatible pre-parsed partition values.
     /// When `true`, checkpoint batches can read typed partition values directly from
     /// `partitionValues_parsed` instead of parsing strings from `partitionValues`.
-    #[serde(default)]
     #[allow(unused)]
     pub has_partition_values_parsed: bool,
     /// The schema of normalized checkpoint batches, potentially including stats_parsed.
@@ -103,10 +106,10 @@ pub(crate) struct CheckpointReadInfo {
     pub checkpoint_read_schema: SchemaRef,
 }
 
+#[cfg(test)]
 impl CheckpointReadInfo {
     /// Create a CheckpointReadInfo configured to read checkpoints without using stats_parsed.
     /// This is the standard configuration when stats_parsed optimization is not available.
-    #[allow(unused)]
     pub(crate) fn without_stats_parsed() -> Self {
         Self {
             has_stats_parsed: false,
@@ -114,6 +117,25 @@ impl CheckpointReadInfo {
             checkpoint_read_schema: LOG_ADD_SCHEMA.clone(),
         }
     }
+}
+
+/// Options for reading the checkpoint part of a log segment.
+#[derive(Debug, Clone, Default)]
+#[internal_api]
+pub(crate) struct CheckpointReadOptions<'a> {
+    /// Conservative predicate that readers may use to skip checkpoint data. It is not the
+    /// query's final data filter, and readers may ignore it.
+    pub meta_predicate: Option<PredicateRef>,
+    /// Stats schema the caller can consume. When the checkpoint's `stats_parsed` is compatible,
+    /// batches carry it as `add.stats_parsed`; otherwise they carry JSON `add.stats`.
+    /// [`CheckpointReadInfo::has_stats_parsed`] reports structured stats availability, not whether
+    /// JSON stats were projected.
+    pub stats_schema: Option<&'a StructType>,
+    /// Partition schema the caller can consume. When the checkpoint has compatible
+    /// `partitionValues_parsed`, batches carry it so callers need not parse partition strings.
+    pub partition_schema: Option<&'a StructType>,
+    /// Enables the checkpoint stats projection event for this read.
+    pub trace_stats_projection: bool,
 }
 
 /// Result of reading actions from a log segment, containing both the actions iterator
@@ -131,10 +153,10 @@ pub(crate) struct ActionsWithCheckpointInfo<A: KernelResultIterator<ActionsBatch
 
 /// A [`LogSegment`] represents a contiguous section of the log and is made of checkpoint files,
 /// commit files, and log compaction files. It guarantees the following:
-///     1. Commit file versions will not have any gaps between them.
+///     1. Original and compaction commits together cover every version in the replay range.
 ///     2. If checkpoint(s) is/are present in the range, only commits with versions greater than the
 ///        most recent checkpoint version are retained. There will not be a gap between the
-///        checkpoint version and the first commit version.
+///        checkpoint version and the first replay file.
 ///     3. All checkpoint_parts must belong to the same checkpoint version, and must form a complete
 ///        version. Multi-part checkpoints must have all their parts.
 ///     4. Each retained log compaction starts after the checkpoint version, if any, and ends at or
@@ -338,19 +360,29 @@ fn augment_checkpoint_read_schema(
     Ok(Arc::new(StructType::new_unchecked(new_fields)))
 }
 
+/// Files that can establish the version range of a log segment.
+enum CommitCoverage {
+    /// A listed snapshot needs every original commit after its checkpoint.
+    Original,
+    /// An explicitly bounded segment can cover commits with compaction files.
+    AllowCompactions,
+}
+
 impl LogSegment {
-    /// Returns original replay commit file statistics, failing if the byte sum overflows.
+    /// Returns replay file statistics for original commits, failing if original commits are
+    /// unavailable or the byte sum overflows.
     pub(crate) fn stats(&self) -> KernelResult<LogSegmentStats> {
-        self.original_commit_paths(None, self.end_version)
-            .iter()
-            .try_fold(LogSegmentStats::default(), |mut stats, path| {
+        self.original_commit_paths(None)?.iter().try_fold(
+            LogSegmentStats::default(),
+            |mut stats, path| {
                 stats.total_commit_file_bytes = stats
                     .total_commit_file_bytes
                     .checked_add(path.location.size)
                     .ok_or_else(|| KernelError::generic("Log segment commit file size overflow"))?;
                 stats.num_commit_files += 1;
                 Ok(stats)
-            })
+            },
+        )
     }
 
     /// Creates a LogSegment for a newly created table at version 0 from a single commit file.
@@ -395,6 +427,10 @@ impl LogSegment {
     }
 
     /// Validates the supplied files and constructs their replay segment.
+    /// Original and compaction commits must provide a complete replay cover. Overlapping candidates
+    /// are retained; replay selects a non-overlapping cover. Operations requiring original commits
+    /// must check their availability separately.
+    /// Without an explicit end version, the latest original commit or checkpoint sets the target.
     #[internal_api]
     pub(crate) fn try_new(
         mut listed_files: LogSegmentFiles,
@@ -407,7 +443,18 @@ impl LogSegment {
             log_root,
             end_version,
             last_checkpoint_metadata,
+            CommitCoverage::AllowCompactions,
         )
+    }
+
+    /// Returns the first commit above zero when a fresh snapshot needs a manifest checkpoint
+    /// to cover the missing prefix.
+    pub(crate) fn first_commit_without_replay_base(&self) -> Option<Version> {
+        self.listed
+            .ascending_commit_files
+            .first()
+            .filter(|file| self.checkpoint_version.is_none() && file.version > 0)
+            .map(|file| file.version)
     }
 
     /// Returns the checkpoint version from the `_last_checkpoint` hint
@@ -415,8 +462,8 @@ impl LogSegment {
         self.last_checkpoint_metadata.as_ref().map(|m| m.version)
     }
 
-    /// The retained `_last_checkpoint` hint, but only when it describes the checkpoint this segment
-    /// selected (see `LastCheckpointHint::applies_to`), so the caller may trust its fields.
+    /// Returns the retained `_last_checkpoint` hint when its version and naming match the selected
+    /// checkpoint. For a classic filename, the hint can describe a file another writer replaced.
     #[internal_api]
     pub(crate) fn checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
         self.checkpoint_version?;
@@ -425,10 +472,17 @@ impl LogSegment {
             .filter(|hint| hint.applies_to(&self.listed.checkpoint_parts))
     }
 
-    /// The checkpoint schema from the `_last_checkpoint` hint, when the hint describes the selected
-    /// checkpoint (see [`Self::checkpoint_hint`]) and carried a `checkpointSchema`. `None`
-    /// otherwise -- the caller then reads the checkpoint footer instead.
+    /// Returns the matching hint's schema when available, or `None` for classic-named checkpoints
+    /// so callers read the selected file's Parquet footer.
+    ///
+    /// A V1 and a V2 writer can use the same classic filename at the same version. If the V1
+    /// schema survives in `_last_checkpoint`, it hides the V2 file's `sidecar` column and a scan
+    /// can silently skip every file in its sidecars. See
+    /// [#4048](https://github.com/delta-io/delta-kernel-rs/issues/4048).
     pub(crate) fn checkpoint_hint_schema(&self) -> Option<SchemaRef> {
+        if self.listed.checkpoint_parts.first()?.file_type == ClassicCheckpoint {
+            return None;
+        }
         self.checkpoint_hint()?.checkpoint_schema.clone()
     }
 
@@ -492,20 +546,15 @@ impl LogSegment {
         )
     }
 
-    /// Constructs a [`LogSegment`] to be used for [`Snapshot`]. For a `Snapshot` at version `n`:
-    /// Its LogSegment is made of zero or one checkpoint, and all commits between the checkpoint up
-    /// to and including the end version `n`. Note that a checkpoint may be made of multiple
-    /// parts. All these parts will have the same checkpoint version.
-    ///
-    /// The options for constructing a LogSegment for Snapshot are as follows:
-    /// - `checkpoint_hint`: a `LastCheckpointHint` to start the log segment from (e.g. from reading
-    ///   the `last_checkpoint` file).
-    /// - `time_travel_version`: The version of the log that the Snapshot will be at.
+    /// Lists the files needed for a fresh [`Snapshot`] through the supplied version bound,
+    /// or the latest version when unbounded. Reads `_last_checkpoint` to start listing and
+    /// searches older history if the hinted checkpoint is missing or incomplete.
     ///
     /// [`Snapshot`]: crate::snapshot::Snapshot
     ///
     /// Reports metrics: `LogSegmentLoadSuccess` or `LogSegmentLoadFailure`.
     #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[tracing::instrument(
         name = "log_segment.for_snapshot",
         skip_all,
@@ -519,16 +568,17 @@ impl LogSegment {
         time_travel_version: impl Into<Option<Version>>,
         metric_context: SnapshotLoadMetricContext,
     ) -> Result<Self> {
-        let time_travel_version = time_travel_version.into();
         let start = std::time::Instant::now();
         let build = || {
-            let checkpoint_hint = LastCheckpointHint::try_read(storage, &log_root)?;
-            Self::for_snapshot_impl(
+            let checkpoint_hint =
+                LastCheckpointHint::try_read(storage, &log_root, &metric_context)?;
+            Self::discover_for_snapshot(
                 storage,
                 log_root,
                 log_tail,
                 checkpoint_hint,
-                time_travel_version,
+                time_travel_version.into(),
+                &metric_context,
             )
         };
         let log_segment = build()
@@ -549,62 +599,59 @@ impl LogSegment {
             .map(|crc| self.end_version - crc.version)
     }
 
-    // factored out for testing
-    pub(crate) fn for_snapshot_impl(
+    /// Selects the files for a fresh snapshot and validates that they reach the target chosen
+    /// before any recovery listing.
+    fn discover_for_snapshot(
         storage: &dyn StorageHandler,
         log_root: Url,
         log_tail: Vec<ParsedLogPath>,
         checkpoint_hint: Option<LastCheckpointHint>,
-        time_travel_version: Option<Version>,
+        end_version: Option<Version>,
+        metric_context: &SnapshotLoadMetricContext,
     ) -> Result<Self> {
-        // The end_version is the time_travel_version, if present
-        // TODO: When max catalog version is implemented, we would use that as end_version if
-        // time_travel_version is not present
-        let end_version = time_travel_version;
-
-        // Keep the hint only if it points at or before end_version, or if there is no end_version
-        // bound
-        let usable_hint = checkpoint_hint
-            .as_ref()
-            .filter(|cp| end_version.is_none_or(|v| cp.version <= v));
-
-        // Cases:
-        //
-        // 1. usable_hint present, end_version is Some  --> list_with_checkpoint_hint from
-        //    hint.version TO end_version
-        // 2. usable_hint present, end_version is None  --> list_with_checkpoint_hint from
-        //    hint.version unbounded
-        // 3. no usable_hint,      end_version is Some  --> backward-scan for checkpoint before
-        //    end_version, list from that checkpoint TO end_version (falls back to v0 if no
-        //    checkpoint found)
-        // 4. no usable_hint,      end_version is None  --> list from v0 unbounded
-
-        let listed_files = match (usable_hint, end_version) {
-            // Cases 1 and 2
-            (Some(cp), end_version) => LogSegmentFiles::list_with_checkpoint_hint(
-                cp,
-                storage,
-                &log_root,
-                log_tail,
-                end_version,
-            )?,
-            // Case 3
-            (None, Some(end)) => LogSegmentFiles::list_with_backward_checkpoint_scan(
-                storage, &log_root, log_tail, end,
-            )?,
-            // Case 4
-            (None, None) => LogSegmentFiles::list(storage, &log_root, log_tail, None, None)?,
+        let (listed_files, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
+            // Cases 1 and 2: list from the hint through the requested version, or to the tip.
+            (Some(hint), bound) if bound.is_none_or(|v| hint.version <= v) => {
+                let listing = LogSegmentFiles::list_with_checkpoint_hint(
+                    hint,
+                    storage,
+                    &log_root,
+                    log_tail,
+                    bound,
+                    metric_context,
+                )?;
+                (
+                    listing.files,
+                    Some(listing.target_version),
+                    listing.retained_hint,
+                )
+            }
+            // Case 3: no usable hint and a requested version. Search backward for a checkpoint.
+            (hint, Some(end)) => (
+                LogSegmentFiles::list_with_backward_checkpoint_scan(
+                    storage, &log_root, log_tail, end,
+                )?,
+                Some(end),
+                hint,
+            ),
+            // Case 4: no hint and no version bound. List the log from version zero.
+            (hint, None) => (
+                LogSegmentFiles::list(storage, &log_root, log_tail, None, None)?,
+                None,
+                hint,
+            ),
         };
 
-        Self::try_new_for_snapshot(listed_files, log_root, time_travel_version, checkpoint_hint)
+        Self::try_new_for_snapshot(listed_files, log_root, target_version, checkpoint_hint)
     }
 
     /// Validates a snapshot's replay files with its selected checkpoint and target version.
+    /// Requires original commits for listed snapshots and classifies missing-history errors.
     /// Shared log consumers use `try_new` to retain their Kernel error contracts.
     pub(crate) fn try_new_for_snapshot(
         mut listed_files: LogSegmentFiles,
         log_root: Url,
-        time_travel_version: Option<Version>,
+        target_version: Option<Version>,
         checkpoint_hint: Option<LastCheckpointHint>,
     ) -> Result<Self> {
         // TODO(#3421): Move Delta error classification into the shared constructor when the
@@ -612,8 +659,9 @@ impl LogSegment {
         Self::try_new_impl(
             &mut listed_files,
             log_root.clone(),
-            time_travel_version,
+            target_version,
             checkpoint_hint,
+            CommitCoverage::Original,
         )
         .map_err(|error| {
             let KernelError::MissingVersion(missing) = error.without_backtrace() else {
@@ -644,7 +692,7 @@ impl LogSegment {
                     commits.iter().map(|file| file.version),
                     first.version,
                     last.version,
-                    time_travel_version.unwrap_or(last.version),
+                    target_version.unwrap_or(last.version),
                     Some(Box::new(error)),
                 ))
             } else {
@@ -664,7 +712,7 @@ impl LogSegment {
         log_root: Url,
         start_version: Version,
         end_version: impl Into<Option<Version>>,
-    ) -> KernelResult<Self> {
+    ) -> Result<Self> {
         Self::for_table_changes_with_log_tail(storage, log_root, start_version, end_version, vec![])
     }
 
@@ -675,14 +723,20 @@ impl LogSegment {
         start_version: Version,
         end_version: impl Into<Option<Version>>,
         log_tail: Vec<ParsedLogPath>,
-    ) -> KernelResult<Self> {
+    ) -> Result<Self> {
         let end_version = end_version.into();
         if let Some(end_version) = end_version
             && start_version > end_version
         {
-            return Err(KernelError::generic(
+            // TODO(3421): Remove the KernelError generic source following the error migration
+            let source = KernelError::generic(
                 "Failed to build LogSegment: start_version cannot be greater than end_version",
-            ));
+            );
+            return Err(Error::Delta(DeltaError::invalid_cdc_range(
+                start_version,
+                end_version,
+                Some(Box::new(source)),
+            )));
         }
 
         // TODO: compactions?
@@ -702,7 +756,12 @@ impl LogSegment {
             start_version,
             listed_files.ascending_commit_files().first(),
         )?;
-        LogSegment::try_new(listed_files, log_root, end_version, None)
+        Ok(LogSegment::try_new(
+            listed_files,
+            log_root,
+            end_version,
+            None,
+        )?)
     }
 
     #[allow(unused)]
@@ -892,6 +951,7 @@ impl LogSegment {
     ///
     /// The caller establishes which commits have been published. This method reads each replacement
     /// file's metadata with HEAD because publication can change its modification time.
+    /// `num_metadata_lookups` accumulates HEAD attempts, including an attempt returning an error.
     /// `max_published_version` cannot exceed `self.end_version` or be less than
     /// `self.listed.max_published_version`.
     ///
@@ -905,6 +965,7 @@ impl LogSegment {
         &self,
         engine: &dyn Engine,
         max_published_version: Option<Version>,
+        num_metadata_lookups: &mut u64,
     ) -> KernelResult<Option<Self>> {
         require!(
             max_published_version <= Some(self.end_version),
@@ -936,13 +997,14 @@ impl LogSegment {
             return Ok(None);
         }
 
-        let replace_staged = |file: &mut ParsedLogPath| -> KernelResult<()> {
+        let mut replace_staged = |file: &mut ParsedLogPath| -> KernelResult<()> {
             if needs_published_path(file) {
                 let location = self
                     .log_root
                     .join(&published_commit_file_name(file.version))?;
                 // We expect publication to need one file, so prefer HEAD for the common case.
                 // Use publication counts and timings (#3929) to evaluate HEAD versus LIST.
+                *num_metadata_lookups += 1;
                 let metadata = engine.storage_handler().head(&location)?;
                 *file = ParsedLogPath::new(metadata)
                     .ok_or_else(|| KernelError::invalid_log_path(location))?;
@@ -1002,28 +1064,23 @@ impl LogSegment {
     /// The returned engine data might have extra non-log actions (e.g. sidecar actions) outside
     /// the schema; callers must not rely on their presence.
     ///
-    /// `meta_predicate` is an optional conservative predicate for checkpoint reads, not the query's
-    /// final data filter. When every projected action has a reliable presence witness, their
-    /// `IS NOT NULL` predicates are combined (OR), then combined (AND) with `meta_predicate`.
-    /// Otherwise projection-based pruning is disabled. Readers may ignore the resulting predicate,
-    /// and downstream log replay must tolerate rows that do not satisfy it.
+    /// The checkpoint read asks the reader to skip checkpoint data that contains none of the
+    /// actions in `checkpoint_read_schema`, in addition to `options.meta_predicate`. An action is
+    /// present in a row when a column it always sets, such as `add.path`, is non-null; if any
+    /// action has no such column, only `options.meta_predicate` is passed. Readers may ignore the
+    /// predicate, so log replay must handle rows that don't match it.
     #[internal_api]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_actions_with_projected_checkpoint_actions(
         &self,
         engine: &dyn Engine,
         commit_read_schema: SchemaRef,
         checkpoint_read_schema: SchemaRef,
-        meta_predicate: Option<PredicateRef>,
-        stats_schema: Option<&StructType>,
-        partition_schema: Option<&StructType>,
+        options: CheckpointReadOptions<'_>,
         use_compactions: bool,
     ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
-        // Combine the action-presence predicate with the caller's skipping predicate so readers
-        // can omit checkpoint data that cannot contain a relevant action.
         let projection_predicate = checkpoint_action_projection_predicate(&checkpoint_read_schema);
         let checkpoint_predicate =
-            combine_checkpoint_predicates(projection_predicate, meta_predicate);
+            combine_checkpoint_predicates(projection_predicate, options.meta_predicate);
 
         // `replay` expects commit files to be sorted in descending order, so the return value here
         // is correct
@@ -1033,9 +1090,10 @@ impl LogSegment {
         let checkpoint_result = self.create_checkpoint_stream(
             engine,
             checkpoint_read_schema,
-            checkpoint_predicate,
-            stats_schema,
-            partition_schema,
+            CheckpointReadOptions {
+                meta_predicate: checkpoint_predicate,
+                ..options
+            },
         )?;
 
         Ok(ActionsWithCheckpointInfo {
@@ -1049,10 +1107,12 @@ impl LogSegment {
     /// by the actions it carries, and the commits and checkpoint files at or below that version are
     /// not read.
     ///
-    /// `table_root` resolves the action's manifest locations. When `stats_parsed` is set, the
-    /// checkpoint's adds carry `stats_schema` as `add.stats_parsed`, read from the content tree's
-    /// `content_stats`. Those are keyed by the checkpoint's schema, so the caller sets it only when
-    /// `stats_schema` is derived from that same schema; otherwise the tree's adds carry no stats.
+    /// `table_root` resolves the action's manifest locations. `options.stats_schema` is the
+    /// physical stats schema the caller replays with. `amt_stats_request` reads it from the
+    /// content tree's `content_stats` as `add.stats_parsed` (see
+    /// [`AmtStatsRequest::for_checkpoint`]); without it, the tree's adds carry no stats.
+    /// `options.meta_predicate`, `options.partition_schema`, and `options.trace_stats_projection`
+    /// are not used.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_actions_with_checkpoint_action(
@@ -1062,9 +1122,17 @@ impl LogSegment {
         table_root: &Url,
         commit_read_schema: SchemaRef,
         checkpoint_read_schema: SchemaRef,
-        stats_schema: Option<&StructType>,
-        stats_parsed: bool,
+        options: CheckpointReadOptions<'_>,
+        amt_stats_request: Option<AmtStatsRequest<'_>>,
     ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
+        // The content tree reader takes no skipping predicate and does not produce
+        // `partitionValues_parsed` (TODO(#3320)).
+        let CheckpointReadOptions {
+            meta_predicate: _,
+            stats_schema,
+            partition_schema: _,
+            trace_stats_projection: _,
+        } = options;
         let version = Version::try_from(checkpoint.version())
             .ok()
             .filter(|v| *v <= self.end_version)
@@ -1097,20 +1165,22 @@ impl LogSegment {
         let commits = Self::read_commit_files(
             engine,
             &self
-                .original_commit_paths(Some(version), self.end_version)
+                .original_commit_paths(Some(version))?
                 .into_iter()
                 .map(|path| path.location.clone())
                 .collect::<Vec<_>>(),
             commit_read_schema,
         )?;
-        let stats_parsed_schema = stats_schema.filter(|_| stats_parsed);
-        let has_stats_parsed = stats_parsed_schema.is_some();
+        let has_stats_parsed = amt_stats_request.is_some();
         let mut add_fields = Vec::new();
         if needs_json_stats_fallback(&checkpoint_read_schema, stats_schema, has_stats_parsed) {
             add_fields.push(StructField::nullable("stats", DataType::STRING));
         }
-        if let Some(schema) = stats_parsed_schema {
-            add_fields.push(StructField::nullable("stats_parsed", schema.clone()));
+        if let Some(amt_stats_request) = &amt_stats_request {
+            add_fields.push(StructField::nullable(
+                "stats_parsed",
+                amt_stats_request.schema().clone(),
+            ));
         }
         let checkpoint_read_schema =
             augment_checkpoint_read_schema(&checkpoint_read_schema, add_fields, false)?;
@@ -1120,7 +1190,7 @@ impl LogSegment {
             checkpoint,
             &LogRoot::new(table_root.clone())?,
             checkpoint_read_schema.clone(),
-            stats_parsed_schema,
+            amt_stats_request.as_ref(),
         )
         .map_err(KernelError::generic_err)?;
         Ok(ActionsWithCheckpointInfo {
@@ -1132,6 +1202,58 @@ impl LogSegment {
                 checkpoint_read_schema,
             },
         })
+    }
+
+    /// Whether every original commit in `(after, through]` is retained.
+    /// `None` starts at version zero. Equal bounds form an empty, covered range; reversed bounds
+    /// are not covered.
+    pub(crate) fn has_original_commits(&self, after: Option<Version>, through: Version) -> bool {
+        let mut next = match after {
+            Some(v) if v >= through => return v == through,
+            Some(v) => v + 1,
+            None => 0,
+        };
+        for file in self
+            .listed
+            .ascending_commit_files
+            .iter()
+            .filter(|p| after.is_none_or(|v| p.version > v) && p.version <= through)
+        {
+            if next != file.version {
+                return false;
+            }
+            if file.version == through {
+                return true;
+            }
+            next = file.version + 1;
+        }
+        false
+    }
+
+    /// Whether the segment's entire replay range has original commit metadata.
+    pub(crate) fn has_complete_original_commits(&self) -> bool {
+        self.listed.ascending_compaction_files.is_empty() || {
+            let after = self
+                .checkpoint_version
+                .or_else(|| self.first_replay_version()?.checked_sub(1));
+            self.has_original_commits(after, self.end_version)
+        }
+    }
+
+    /// Requires original commits for the segment's entire replay range.
+    pub(crate) fn require_original_commits(&self) -> KernelResult<()> {
+        self.require_original_commits_in_range(None)
+    }
+
+    /// Requires original commits for every version above `after` through the segment's end.
+    pub(crate) fn require_original_commits_after(&self, after: Version) -> KernelResult<()> {
+        self.require_original_commits_in_range(Some(after))
+    }
+
+    /// Whether the tail can be replayed without slicing a compaction across `after`.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn has_replay_after(&self, after: Version) -> bool {
+        self.validate_replay_cover(Some(after)).is_ok()
     }
 
     /// Reads original commits and checkpoint files with the same action schema, newest first.
@@ -1210,7 +1332,7 @@ impl LogSegment {
         schema: SchemaRef,
     ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
         let files = self
-            .original_commit_paths(None, self.end_version)
+            .original_commit_paths(None)?
             .into_iter()
             .map(|path| path.location.clone())
             .collect::<Vec<_>>();
@@ -1225,7 +1347,7 @@ impl LogSegment {
         use_compactions: bool,
     ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
         let files = if !use_compactions {
-            self.original_commit_paths(None, self.end_version)
+            self.original_commit_paths(None)?
                 .into_iter()
                 .map(|path| path.location.clone())
                 .collect()
@@ -1235,9 +1357,10 @@ impl LogSegment {
         Self::read_commit_files(engine, &files, schema)
     }
 
-    /// Returns commits and log compactions covering the segment's commits, newest first.
-    /// The greedy selection may not be minimal when compactions overlap. It relies on the file
-    /// range guarantees of [`LogSegment`].
+    /// Returns original and compaction commits covering the segment's commits, newest first.
+    /// Selection prefers wider compaction commits, but avoids choices that leave gaps when original
+    /// commits are missing. The cover may not be minimal when compaction commits overlap.
+    /// It relies on the file range guarantees of [`LogSegment`].
     pub(crate) fn find_commit_cover(&self) -> Vec<FileMeta> {
         self.find_commit_cover_after(None)
     }
@@ -1292,10 +1415,15 @@ impl LogSegment {
         })
         .filter(|path| oldest_exclusive.is_none_or(|oldest| path.version > oldest));
 
+        // Cloning all_files is cheap: it copies iterator state and references, not file metadata.
+        let start_version = oldest_exclusive
+            .and_then(|version| version.checked_add(1))
+            .or_else(|| all_files.clone().next().map(|file| file.version));
+        let mut has_gap = false;
         let mut last_pushed: Option<&ParsedLogPath> = None;
 
         let mut selected_files = vec![];
-        for next in all_files {
+        for next in all_files.clone() {
             match last_pushed {
                 // Resolve version number ties in favor of the later file (it covers a wider range)
                 Some(prev) if prev.version == next.version => {
@@ -1310,11 +1438,21 @@ impl LogSegment {
                     trace!("Skipping log file {next:?}, it's already covered.");
                     continue;
                 }
-                _ => {} // just fall through
+                Some(prev) => {
+                    has_gap |= prev.last_version().checked_add(1) != Some(next.version);
+                }
+                None => has_gap = Some(next.version) != start_version,
             }
             trace!("Provisionally selecting {next:?}");
             last_pushed = Some(next);
             selected_files.push(next);
+        }
+        let complete =
+            !has_gap && last_pushed.is_some_and(|file| file.last_version() == newest_inclusive);
+        if !complete
+            && let Some(cover) = Self::complete_commit_cover(all_files.collect(), newest_inclusive)
+        {
+            return cover;
         }
         selected_files.reverse();
         selected_files
@@ -1349,7 +1487,14 @@ impl LogSegment {
         let predicate = checkpoint_action_projection_predicate(&checkpoint_schema);
         let checkpoint = {
             let _timer = metrics.start(CheckpointPhase::CheckpointInput);
-            self.create_checkpoint_stream(engine, checkpoint_schema, predicate, None, None)?
+            self.create_checkpoint_stream(
+                engine,
+                checkpoint_schema,
+                CheckpointReadOptions {
+                    meta_predicate: predicate,
+                    ..Default::default()
+                },
+            )?
         };
         let commits = metrics.input_iterator(CheckpointPhase::LogTailInput, commits);
         let checkpoint =
@@ -1357,27 +1502,30 @@ impl LogSegment {
         Ok(commits.chain(checkpoint))
     }
 
-    /// Original published and staged commits in `(after, through]`, newest first.
-    fn original_commit_paths(
-        &self,
-        after: Option<Version>,
-        through: Version,
-    ) -> Vec<&ParsedLogPath> {
-        self.listed
+    /// Published and staged original commits through the segment's end, newest first.
+    /// `after` restricts the range to versions above that bound; `None` requests the whole
+    /// replay range. Returns an error if any required original commits are unavailable.
+    fn original_commit_paths(&self, after: Option<Version>) -> KernelResult<Vec<&ParsedLogPath>> {
+        match after {
+            Some(version) => self.require_original_commits_after(version)?,
+            None => self.require_original_commits()?,
+        }
+        Ok(self
+            .listed
             .ascending_commit_files
             .iter()
             .rev()
-            .filter(|file| file.version <= through && after.is_none_or(|v| file.version > v))
-            .collect()
+            .filter(|file| after.is_none_or(|v| file.version > v))
+            .collect())
     }
 
     /// Selects scan commits, using log compactions when `use_compactions` is true.
     #[cfg(feature = "declarative-plans")]
-    fn scan_commit_paths(&self, use_compactions: bool) -> Vec<&ParsedLogPath> {
+    fn scan_commit_paths(&self, use_compactions: bool) -> KernelResult<Vec<&ParsedLogPath>> {
         if !use_compactions {
-            self.original_commit_paths(None, self.end_version)
+            self.original_commit_paths(None)
         } else {
-            self.find_commit_cover_paths(None)
+            Ok(self.find_commit_cover_paths(None))
         }
     }
 
@@ -1394,16 +1542,18 @@ impl LogSegment {
         Ok(actions)
     }
 
+    /// Scan files for `paths`, each tagged with file-constant `version` set to `version_of(path)`.
     #[cfg(feature = "declarative-plans")]
     fn version_tagged_scan_files<'a>(
         paths: impl IntoIterator<Item = &'a ParsedLogPath>,
+        version_of: impl Fn(&ParsedLogPath) -> KernelResult<i64>,
     ) -> KernelResult<Vec<ScanFile>> {
         paths
             .into_iter()
             .map(|path| {
                 Ok(ScanFile {
                     meta: path.location.clone(),
-                    file_constants: vec![Scalar::Long(path.version_as_i64()?)],
+                    file_constants: vec![Scalar::Long(version_of(path)?)],
                 })
             })
             .collect()
@@ -1419,7 +1569,10 @@ impl LogSegment {
         &self,
         use_compactions: bool,
     ) -> KernelResult<Vec<ScanFile>> {
-        Self::version_tagged_scan_files(self.scan_commit_paths(use_compactions))
+        Self::version_tagged_scan_files(
+            self.scan_commit_paths(use_compactions)?,
+            ParsedLogPath::version_as_i64,
+        )
     }
 
     /// Returns the checkpoint parts tagged with file-constant `version`, paired with the single
@@ -1444,7 +1597,10 @@ impl LogSegment {
         } else {
             FileType::Parquet
         };
-        Ok(Some((file_type, Self::version_tagged_scan_files(parts)?)))
+        Ok(Some((
+            file_type,
+            Self::version_tagged_scan_files(parts, ParsedLogPath::version_as_i64)?,
+        )))
     }
 
     /// Determines the file actions schema and extracts sidecar file references for checkpoints.
@@ -1457,15 +1613,13 @@ impl LogSegment {
     /// - No checkpoint parts: return (None, [])
     /// - Multi-part (always V1, no sidecars): return checkpoint schema directly
     /// - UUID-named JSON (always V2): extract sidecars, read first sidecar's schema
-    /// - Classic-named or UUID-named parquet (V1 or V2): read checkpoint schema from hint or
-    ///   footer, then check for sidecar column to distinguish
-    ///   - Has sidecar column (V2): extract sidecars, read first sidecar's schema
-    ///   - No sidecar column (V1): use checkpoint schema directly
+    /// - Single-file Parquet: read the root schema, then look for sidecar references if it has a
+    ///   sidecar column. Use the first sidecar's schema if any sidecars are present, or the root
+    ///   schema for inline file actions.
     fn get_file_actions_schema_and_sidecars(
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<(Option<SchemaRef>, Vec<FileMeta>)> {
-        // Hint schema from `_last_checkpoint` avoids footer reads when available.
         let hint_schema = self.checkpoint_hint_schema();
 
         // All parts of a multi-part checkpoint belong to the same table version and follow
@@ -1487,8 +1641,7 @@ impl LogSegment {
                 self.read_sidecar_schema_and_files(engine, checkpoint, None)
             }
             ClassicCheckpoint | UuidCheckpoint if checkpoint.extension.as_str() == "parquet" => {
-                // Parquet checkpoint (classic-named or UUID-named): either can be V1 or V2.
-                // Check for sidecar column to distinguish.
+                // Both filename shapes can store file actions inline or in sidecars.
                 let checkpoint_schema =
                     Self::read_checkpoint_schema(engine, checkpoint, hint_schema.as_ref())?;
                 if checkpoint_schema.field(SIDECAR_NAME).is_some() {
@@ -1543,16 +1696,20 @@ impl LogSegment {
     /// 2. Extracts sidecar file references if present (V2 checkpoints)
     /// 3. Reads checkpoint and sidecar data using cached sidecar refs
     ///
-    /// Returns a tuple of the actions iterator and [`CheckpointReadInfo`].
+    /// Returns the actions iterator and [`CheckpointReadInfo`].
     fn create_checkpoint_stream(
         &self,
         engine: &dyn Engine,
         action_schema: SchemaRef,
-        meta_predicate: Option<PredicateRef>,
-        stats_schema: Option<&StructType>,
-        partition_schema: Option<&StructType>,
+        options: CheckpointReadOptions<'_>,
     ) -> KernelResult<ActionsWithCheckpointInfo<impl KernelResultIterator<ActionsBatch> + use<>>>
     {
+        let CheckpointReadOptions {
+            meta_predicate,
+            stats_schema,
+            partition_schema,
+            trace_stats_projection,
+        } = options;
         let need_file_actions = schema_contains_file_actions(&action_schema);
 
         let (file_actions_schema, sidecar_files) = if need_file_actions {
@@ -1575,6 +1732,19 @@ impl LogSegment {
         let needs_json_stats_fallback =
             needs_json_stats_fallback(&action_schema, stats_schema, has_stats_parsed);
         let needs_sidecar = need_file_actions && !sidecar_files.is_empty();
+        if trace_stats_projection
+            && let (Some(root), Some(requested)) =
+                (self.listed.checkpoint_parts.first(), stats_schema)
+            && tracing::event_enabled!(target: "delta_kernel::checkpoint_stats", tracing::Level::DEBUG)
+        {
+            self.trace_checkpoint_stats(
+                root,
+                requested,
+                file_actions_schema.as_deref(),
+                need_file_actions.then_some(needs_sidecar),
+                has_stats_parsed,
+            );
+        }
         let mut add_fields = Vec::new();
         if needs_json_stats_fallback {
             add_fields.push(StructField::nullable("stats", DataType::STRING));
@@ -1726,7 +1896,8 @@ impl LogSegment {
     /// Creates a pruned LogSegment of only the commits and compactions in
     /// `(start_v_exclusive, end_version]`, dropping checkpoint files, CRC files, and
     /// last-checkpoint metadata.
-    pub(crate) fn segment_after_version(&self, start_v_exclusive: Version) -> Self {
+    /// Returns an error if the tail cannot be covered without slicing a compaction.
+    pub(crate) fn segment_after_version(&self, start_v_exclusive: Version) -> KernelResult<Self> {
         // A checkpoint above start_v_exclusive would drop the commits between them, since the
         // returned segment keeps only (start_v_exclusive, end] and no checkpoint.
         debug_assert!(
@@ -1735,9 +1906,10 @@ impl LogSegment {
             "segment_after_version: start_v_exclusive ({start_v_exclusive}) is below checkpoint {:?}",
             self.checkpoint_version,
         );
+        self.validate_replay_cover(Some(start_v_exclusive))?;
         let (commits, compactions) =
             self.filtered_commits_and_compactions(Some(start_v_exclusive), self.end_version);
-        LogSegment {
+        Ok(LogSegment {
             end_version: self.end_version,
             checkpoint_version: None,
             log_root: self.log_root.clone(),
@@ -1750,7 +1922,7 @@ impl LogSegment {
                 latest_commit_file: None,
                 max_published_version: None,
             },
-        }
+        })
     }
 
     /// Filters commits and compactions to those within `(lo_exclusive, hi_inclusive]`.
@@ -2016,6 +2188,95 @@ impl LogSegment {
         true
     }
 
+    /// The earliest retained original or compaction commit's start version, or `None` for an
+    /// empty replay tail.
+    fn first_replay_version(&self) -> Option<Version> {
+        self.listed
+            .ascending_commit_files
+            .first()
+            .map(|p| p.version)
+            .into_iter()
+            .chain(
+                self.listed
+                    .ascending_compaction_files
+                    .first()
+                    .map(|p| p.version),
+            )
+            .min()
+    }
+
+    /// Requires a complete cover from the requested lower bound through the segment's end.
+    fn validate_replay_cover(&self, after: Option<Version>) -> KernelResult<()> {
+        if after == Some(self.end_version) {
+            return Ok(());
+        }
+        let start = match after {
+            Some(v) => v.checked_add(1),
+            None => self.first_replay_version(),
+        }
+        .ok_or(KernelError::EmptyLog)?;
+        let mut next = start;
+        for path in self.find_commit_cover_paths(after).into_iter().rev() {
+            require!(next == path.version, KernelError::MissingVersion(next));
+            let end = path.last_version();
+            if end == self.end_version {
+                return Ok(());
+            }
+            next = end + 1;
+        }
+        Err(KernelError::MissingVersion(next))
+    }
+
+    /// Finds a complete cover after greedy selection fails. Choosing the widest compaction commit
+    /// can leave a gap when original commits are missing, even though a shorter candidate
+    /// permits a complete suffix.
+    fn complete_commit_cover(
+        files: Vec<&ParsedLogPath>,
+        end_version: Version,
+    ) -> Option<Vec<&ParsedLogPath>> {
+        let mut next = files.first()?.version;
+        // Work backwards so each retained choice has a complete suffix. Reverse ordering visits
+        // wider same-start compaction commits first; keep that preference only for a viable suffix.
+        let mut choices = BTreeMap::new();
+        for path in files.into_iter().rev() {
+            let end = path.last_version();
+            if end == end_version || choices.contains_key(&(end + 1)) {
+                choices.entry(path.version).or_insert(path);
+            }
+        }
+
+        let mut selected = Vec::new();
+        loop {
+            let path = *choices.get(&next)?;
+            selected.push(path);
+            let end = path.last_version();
+            if end == end_version {
+                selected.reverse();
+                return Some(selected);
+            }
+            next = end + 1;
+        }
+    }
+
+    fn require_original_commits_in_range(&self, after: Option<Version>) -> KernelResult<()> {
+        let covered = match after {
+            Some(version) => self.has_original_commits(Some(version), self.end_version),
+            None => self.has_complete_original_commits(),
+        };
+        require!(
+            covered,
+            KernelError::OriginalCommitsUnavailable {
+                start_version: after
+                    .or(self.checkpoint_version)
+                    .map(|version| version.saturating_add(1))
+                    .or_else(|| self.first_replay_version())
+                    .unwrap_or(0),
+                end_version: self.end_version,
+            }
+        );
+        Ok(())
+    }
+
     /// Retains the files on failure so callers can classify errors using the validated state.
     /// Commits at or before the checkpoint are filtered out before replay continuity checks.
     /// Log compactions outside the range guaranteed by [`LogSegment`] are dropped.
@@ -2024,7 +2285,9 @@ impl LogSegment {
         log_root: Url,
         end_version: Option<Version>,
         last_checkpoint_metadata: Option<LastCheckpointHint>,
+        coverage: CommitCoverage,
     ) -> KernelResult<Self> {
+        let has_compactions = !listed_files.ascending_compaction_files.is_empty();
         validate_log_path_fields(listed_files)?;
         validate_compaction_files(&listed_files.ascending_compaction_files)?;
         validate_checkpoint_parts(&listed_files.checkpoint_parts)?;
@@ -2043,13 +2306,19 @@ impl LogSegment {
                 None
             };
 
-        validate_checkpoint_commit_gap(checkpoint_version, &listed_files.ascending_commit_files)?;
-        validate_commit_files_contiguous(&listed_files.ascending_commit_files)?;
-        let effective_version = validate_end_version(
-            &listed_files.ascending_commit_files,
-            &listed_files.checkpoint_parts,
-            end_version,
-        )?;
+        let effective_version = if matches!(coverage, CommitCoverage::AllowCompactions)
+            && has_compactions
+            && let Some(end_version) = end_version
+        {
+            validate_end_version_with_compactions(listed_files, checkpoint_version, end_version)?
+        } else {
+            validate_checkpoint_commit_gap(
+                checkpoint_version,
+                &listed_files.ascending_commit_files,
+            )?;
+            validate_commit_files_contiguous(&listed_files.ascending_commit_files)?;
+            validate_end_version(listed_files, end_version)?
+        };
         // Like commits, compactions must start after the checkpoint: replay should only read
         // compactions ahead of the checkpoint.
         listed_files.ascending_compaction_files.retain(|file| {
@@ -2060,7 +2329,15 @@ impl LogSegment {
                         && hi <= effective_version
             )
         });
-        validate_latest_commit_file(listed_files, effective_version)?;
+        if has_compactions {
+            validate_latest_commit_file_with_compactions(
+                listed_files,
+                checkpoint_version,
+                effective_version,
+            )?;
+        } else {
+            validate_latest_commit_file(listed_files, effective_version)?;
+        }
         validate_crc(
             listed_files.latest_crc_file.as_ref(),
             checkpoint_version,
@@ -2075,6 +2352,12 @@ impl LogSegment {
             listed: std::mem::take(listed_files),
         };
 
+        if has_compactions
+            && let Err(error) = log_segment.validate_replay_cover(log_segment.checkpoint_version)
+        {
+            *listed_files = log_segment.listed;
+            return Err(error);
+        }
         info!(segment = %log_segment.summary());
 
         Ok(log_segment)
@@ -2331,27 +2614,60 @@ fn validate_checkpoint_commit_gap(
 ///
 /// Returns an error if the segment is empty (no commits and no checkpoint parts), or if the
 /// effective version does not match the requested `end_version`.
-fn validate_end_version(
-    commits: &[ParsedLogPath],
-    checkpoint_parts: &[ParsedLogPath],
+pub(crate) fn validate_end_version(
+    files: &LogSegmentFiles,
     end_version: Option<Version>,
 ) -> KernelResult<Version> {
-    let effective_version = commits
-        .last()
-        .or(checkpoint_parts.first())
-        .ok_or(KernelError::EmptyLog)?
-        .version;
+    let effective_version = files
+        .latest_snapshot_version()
+        .ok_or(KernelError::EmptyLog)?;
     if let Some(end_version) = end_version {
-        if effective_version < end_version {
-            return Err(KernelError::MissingVersion(effective_version + 1));
-        }
-        if effective_version > end_version {
-            return Err(KernelError::invalid_log_segment(format!(
-                "effective version {effective_version} is newer than requested end version {end_version}"
-            )));
-        }
+        check_end_version(effective_version, end_version)?;
     }
     Ok(effective_version)
+}
+
+/// Validates an explicit target against original commits, compaction commits, and checkpoints.
+fn validate_end_version_with_compactions(
+    listed_files: &LogSegmentFiles,
+    checkpoint_version: Option<Version>,
+    end_version: Version,
+) -> KernelResult<Version> {
+    let latest =
+        listed_files
+            .ascending_commit_files
+            .last()
+            .map(|p| p.version)
+            .into_iter()
+            .chain(checkpoint_version)
+            .chain(listed_files.ascending_compaction_files.iter().filter_map(
+                |p| match p.file_type {
+                    LogPathFileType::CompactedCommit { hi }
+                        if checkpoint_version.is_none_or(|cp| p.version > cp)
+                            && hi <= end_version =>
+                    {
+                        Some(hi)
+                    }
+                    _ => None,
+                },
+            ))
+            .max()
+            .ok_or(KernelError::EmptyLog)?;
+    check_end_version(latest, end_version)?;
+    Ok(latest)
+}
+
+/// Requires the effective version to match the requested target.
+fn check_end_version(effective_version: Version, end_version: Version) -> KernelResult<()> {
+    if effective_version < end_version {
+        return Err(KernelError::MissingVersion(effective_version + 1));
+    }
+    if effective_version > end_version {
+        return Err(KernelError::invalid_log_segment(format!(
+            "effective version {effective_version} is newer than requested end version {end_version}"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates the `latest_commit_file` field of a [`LogSegmentFiles`]. Enforces:
@@ -2378,6 +2694,37 @@ fn validate_latest_commit_file(
                 commit.version,
             ))
         );
+    }
+    Ok(())
+}
+
+/// Drops a superseded latest-original pointer before validating the hinted target's original
+/// commit.
+fn validate_latest_commit_file_with_compactions(
+    listed_files: &mut LogSegmentFiles,
+    checkpoint_version: Option<Version>,
+    effective_version: Version,
+) -> KernelResult<()> {
+    if listed_files
+        .latest_commit_file
+        .as_ref()
+        .is_some_and(|latest| {
+            latest.version < effective_version
+                && (Some(latest) == listed_files.ascending_commit_files.last()
+                    || Some(latest.version) == checkpoint_version)
+        })
+    {
+        // Grouping may retain the checkpoint-version original commit only for timestamp lookup.
+        // Neither it nor an older replay commit supplies the compacted target's timestamp.
+        listed_files.latest_commit_file = None;
+    }
+    if listed_files.latest_commit_file.is_some()
+        || listed_files
+            .ascending_commit_files
+            .last()
+            .is_some_and(|p| p.version == effective_version)
+    {
+        validate_latest_commit_file(listed_files, effective_version)?;
     }
     Ok(())
 }

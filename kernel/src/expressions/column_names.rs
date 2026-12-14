@@ -106,6 +106,11 @@ impl ColumnName {
         &self.path
     }
 
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn path_mut(&mut self) -> &mut Vec<String> {
+        &mut self.path
+    }
+
     /// Consumes this column name and returns the path of field names.
     pub fn into_inner(self) -> Vec<String> {
         self.path
@@ -528,6 +533,20 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn column_names_serde_round_trip() {
+        let cases = [
+            column_name!("simple"),
+            column_name!("a.b.c"),
+            ColumnName::default(),
+        ];
+
+        for column in cases {
+            let json = serde_json::to_string(&column).unwrap();
+            assert_eq!(serde_json::from_str::<ColumnName>(&json).unwrap(), column);
+        }
+    }
 
     impl ColumnName {
         fn empty() -> Self {

@@ -5,13 +5,30 @@
 
 A Rust client for the Unity Catalog Delta APIs.
 
-It provides two REST structs:
+It provides `UCDeltaTableClient` for the Delta-Tables endpoints:
 
-- `UCDeltaTableClient`: concrete HTTP methods for the connector-driven endpoints:
-  `load_table`, credential vending, `/config`, table and staging-table creation, and
-  metrics reporting.
-- `UCUpdateTableRestClient`: an implementation of the `UpdateTableClient` trait (from
-  `unity-catalog-delta-client-api`) against the `update_table` commit endpoint.
+- Concrete HTTP methods for `load_table`, credential vending, `/config`, table and staging-table
+  creation, and metrics reporting.
+- An implementation of the `UpdateTableClient` trait (from `unity-catalog-delta-client-api`) for
+  ratification requests through `update_table`.
+
+`delta-kernel-unity-catalog::UCCommitter<C>` calls `update_table` through that trait.
+
+```text
++------------------------------------------------------------+
+| unity-catalog-delta-rest-client                            |
+| UCDeltaTableClient                                         |
+| load_table                     update_table (trait impl)   |
++--------------+------------------------------+--------------+
+               |                              |
+               | GET table                    | POST ratification request
+               v                              v
++------------------------------------------------------------+
+| Unity Catalog Delta Tables API                             |
+| load_table response:                                       |
+| table metadata + ratified catalog-managed commits          |
++------------------------------------------------------------+
+```
 
 ## Example
 
@@ -28,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = UCDeltaTableClient::new(config)?;
 
     // Load a table by its three-part name. The response carries the table
-    // metadata and any inline (unpublished) commits.
+    // metadata and ratified catalog-managed commits.
     let table = client.load_table("catalog", "schema", "table").await?;
     println!("table id: {}", table.metadata.table_uuid);
     println!("location: {}", table.metadata.location);
@@ -43,5 +60,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-To coordinate commits (version >= 1), construct a `UCUpdateTableRestClient` and use it as the
-`UpdateTableClient` trait object; see the crate-level documentation for details.
+Use the same `UCDeltaTableClient` for table loads and ratification requests through
+`UpdateTableClient::update_table`. Table loads retain their configured retries; ratification
+requests are sent once.

@@ -1,0 +1,3 @@
+/target/
+/hs_err_pid*.log
+/__pycache__/

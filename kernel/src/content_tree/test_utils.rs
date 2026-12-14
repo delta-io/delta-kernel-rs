@@ -7,15 +7,20 @@ use url::Url;
 
 use crate::actions::MAX_VALUES;
 use crate::arrow::array::{AsArray as _, RecordBatch};
-/// Encodes manifest deletion vector positions as a Mumbling bitmap.
-pub(crate) use crate::content_tree::mumbling::tests::encode_positions as mumbling_bitmap;
-use crate::content_tree::stats::{field_with_id, projected_stats_schema, stats_schema};
+use crate::content_tree::file_metadata::CLUSTERING_PROVIDER_TYPE;
+use crate::content_tree::stats::{
+    field_with_id, file_metadata_stats_field, projected_stats_schema, stats_schema,
+};
 use crate::content_tree::{
     AMT_FORMAT_VERSION, CONTENT_STATS_FIELD_NAME, ContentTreeNodeEntry, DataContentType,
-    DataFileFormat, DeletionVectorInfo, ManifestInfo, TrackingInfo, TrackingStatus,
+    DataFileFormat, DeletionVectorInfo, ManifestInfo, TAGS, TrackingInfo, TrackingStatus,
 };
+use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::expressions::{ArrayData, Scalar, StructData};
-use crate::schema::{ArrayType, DataType, StructField, StructType, ToSchema as _};
+/// Encodes manifest deletion vector positions as a Mumbling bitmap.
+pub(crate) use crate::mumbling::tests::encode_positions as mumbling_bitmap;
+use crate::scan::log_replay::CLUSTERING_PROVIDER_NAME;
+use crate::schema::{ArrayType, DataType, StructField, StructType, ToSchema as _, schema_ref};
 use crate::{Engine, EngineData, FileMeta};
 
 /// A valid relative AMT deletion vector, convertible to a `DeletionVectorDescriptor`.
@@ -52,7 +57,7 @@ pub(crate) fn added_data_entry(
             replaced_positions: None,
         },
         deletion_vector: None,
-        spec_id: Some(0),
+        spec_id: None,
         partition: None,
         sort_order_id: None,
         record_count: num_records,
@@ -68,7 +73,8 @@ pub(crate) fn added_data_entry(
 }
 
 /// A `DataManifest` entry referencing the leaf manifest at `location` with the given size and
-/// tracking status.
+/// tracking status. Its leaf holds one ADDED entry of 10 rows, the rows [`x_full_stats_value`]
+/// counts.
 pub(crate) fn data_manifest_entry(
     location: &str,
     size: i64,
@@ -79,6 +85,8 @@ pub(crate) fn data_manifest_entry(
     entry.tracking.status = status;
     entry.manifest_info = Some(ManifestInfo {
         format_version: AMT_FORMAT_VERSION,
+        added_files_count: 1,
+        added_rows_count: 10,
         ..Default::default()
     });
     entry
@@ -106,11 +114,7 @@ pub(crate) fn struct_batch(engine: &dyn Engine, entries: &[StructData]) -> Box<d
 
 /// Returns `data` with the (possibly nested) field at `path` replaced by `value`.
 pub(crate) fn with_field(data: &StructData, path: &[&str], value: Scalar) -> StructData {
-    let idx = data
-        .fields()
-        .iter()
-        .position(|f| f.name() == path[0])
-        .unwrap();
+    let idx = data.fields().position(|f| f.name() == path[0]).unwrap();
     let mut values = data.values().to_vec();
     values[idx] = match &path[1..] {
         [] => value,
@@ -119,7 +123,7 @@ pub(crate) fn with_field(data: &StructData, path: &[&str], value: Scalar) -> Str
             other => panic!("field '{}' is not a struct: {other:?}", path[0]),
         },
     };
-    StructData::try_new(data.fields().to_vec(), values).unwrap()
+    StructData::try_new(data.schema().clone(), values).unwrap()
 }
 
 /// Writes `entries` as a single-batch manifest parquet file at `location` and returns its
@@ -132,6 +136,21 @@ pub(crate) fn write_manifest(
     write_batch(engine, location, entry_batch(engine, entries))
 }
 
+/// Writes `entries` like [`write_manifest`], but without the `tags` column, which writers may omit.
+pub(crate) fn write_manifest_without_tags(
+    engine: &dyn Engine,
+    location: Url,
+    entries: &[ContentTreeNodeEntry],
+) -> FileMeta {
+    let batch = entry_batch(engine, entries)
+        .try_into_record_batch()
+        .unwrap();
+    let tags = batch.schema().index_of(TAGS).unwrap();
+    let columns: Vec<_> = (0..batch.num_columns()).filter(|&i| i != tags).collect();
+    let batch = batch.project(&columns).unwrap();
+    write_batch(engine, location, Box::new(ArrowEngineData::new(batch)))
+}
+
 /// Writes `entries` like [`write_manifest`], followed by a `content_stats` column of type
 /// `content_stats` holding `stats[i]` for entry `i`.
 pub(crate) fn write_manifest_with_stats(
@@ -141,14 +160,25 @@ pub(crate) fn write_manifest_with_stats(
     content_stats: &StructType,
     stats: Vec<Scalar>,
 ) -> FileMeta {
+    let data = entry_batch_with_stats(engine, entries, content_stats, stats);
+    write_batch(engine, location, data)
+}
+
+/// Builds an [`entry_batch`] followed by a `content_stats` column of type `content_stats` holding
+/// `stats[i]` for entry `i`.
+pub(crate) fn entry_batch_with_stats(
+    engine: &dyn Engine,
+    entries: &[ContentTreeNodeEntry],
+    content_stats: &StructType,
+    stats: Vec<Scalar>,
+) -> Box<dyn EngineData> {
     let column_type = ArrayType::new(content_stats.clone(), true);
     let column = ArrayData::try_new(column_type, stats).unwrap();
     let schema = ContentTreeNodeEntry::to_schema_with_content_stats(Some(content_stats.clone()));
     let field = schema.field(CONTENT_STATS_FIELD_NAME).unwrap().clone();
-    let data = entry_batch(engine, entries)
+    entry_batch(engine, entries)
         .append_columns(Arc::new(StructType::new_unchecked([field])), vec![column])
-        .unwrap();
-    write_batch(engine, location, data)
+        .unwrap()
 }
 
 /// Every `content_stats` stat of [`x_table`].
@@ -176,9 +206,62 @@ pub(crate) fn x_stats(stats: &StructType, values: &[i64]) -> Scalar {
         panic!("leaf stats must be a struct");
     };
     let leaf_values = values.iter().copied().map(Scalar::Long).collect();
-    let leaf_stats = StructData::try_new(leaf.fields().cloned().collect(), leaf_values).unwrap();
-    let fields = vec![leaf_field.clone()];
-    Scalar::Struct(StructData::try_new(fields, vec![Scalar::Struct(leaf_stats)]).unwrap())
+    let leaf_stats = StructData::try_new(schema_ref! { ..(leaf.fields()) }, leaf_values).unwrap();
+    Scalar::Struct(
+        StructData::try_new(
+            schema_ref! { (leaf_field) },
+            vec![Scalar::Struct(leaf_stats)],
+        )
+        .unwrap(),
+    )
+}
+
+/// Field ID the clusteringProvider tests map. Its stats struct is keyed at 30_000, so it cannot
+/// collide with the `x` leaf of [`x_full_stats`].
+pub(crate) const CLUSTERING_FIELD_ID: i32 = 100;
+
+/// The `#clusteringProvider` `content_stats` field of [`CLUSTERING_FIELD_ID`].
+fn clustering_field() -> StructField {
+    file_metadata_stats_field(
+        CLUSTERING_PROVIDER_NAME,
+        CLUSTERING_FIELD_ID,
+        &CLUSTERING_PROVIDER_TYPE,
+    )
+    .unwrap()
+}
+
+/// The `content_stats` of [`x_full_stats`] followed by the mapped `clusteringProvider` field.
+pub(crate) fn content_stats_with_clustering() -> StructType {
+    StructType::new_unchecked(x_full_stats().fields().cloned().chain([clustering_field()]))
+}
+
+/// The `#clusteringProvider` struct value whose `lower_bound` is `lower_bound`.
+fn clustering_stats_value(lower_bound: Scalar) -> Scalar {
+    let DataType::Struct(stats) = clustering_field().data_type().clone() else {
+        panic!("file metadata stats must be a struct");
+    };
+    Scalar::Struct(StructData::try_new(Arc::new(*stats), vec![lower_bound]).unwrap())
+}
+
+/// [`x_full_stats_value`] plus the mapped `clusteringProvider` stats struct, whose `lower_bound`
+/// is `lower_bound`.
+pub(crate) fn content_stats_value_with_clustering(lower_bound: Scalar) -> Scalar {
+    with_clustering_stats(x_full_stats_value(), lower_bound)
+}
+
+/// The [`x_full_stats`] value `x` plus the mapped `clusteringProvider` stats struct, whose
+/// `lower_bound` is `lower_bound`.
+pub(crate) fn with_clustering_stats(x: Scalar, lower_bound: Scalar) -> Scalar {
+    let Scalar::Struct(x) = x else {
+        panic!("content_stats must be a struct");
+    };
+    let values = x
+        .values()
+        .iter()
+        .cloned()
+        .chain([clustering_stats_value(lower_bound)])
+        .collect();
+    Scalar::Struct(StructData::try_new(content_stats_with_clustering().into(), values).unwrap())
 }
 
 /// A physical table schema whose only column `x` (field ID 1) is a LONG.
@@ -205,7 +288,6 @@ mod tests {
     use super::*;
     use crate::arrow::array::{Array as _, RecordBatch};
     use crate::arrow::compute::{cast, concat_batches};
-    use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::SyncEngine;
     use crate::schema::{ColumnMetadataKey, MetadataValue};
 

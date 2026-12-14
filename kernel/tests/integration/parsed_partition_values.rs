@@ -13,20 +13,21 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, Expression, Predicate, Scalar, expr};
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::metrics::{MetricEvent, ReplayBase, ScanPlanOutcome};
 use delta_kernel::object_store::DynObjectStore;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::parquet::arrow::ArrowWriter;
 use delta_kernel::scan::state::ScanFile;
-use delta_kernel::scan::{
-    AfterSequentialScanMetadata, ParallelScanMetadata, ParsedColumnSource, PartitionValuesOptions,
-    ScanMetadata, StatsOptions,
-};
+use delta_kernel::scan::{ParsedColumnSource, PartitionValuesOptions, ScanMetadata, StatsOptions};
 use delta_kernel::schema::{DataType, StructField, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, Snapshot, SnapshotRef};
 use rstest::rstest;
+#[cfg(feature = "declarative-plans")]
+use test_utils::CapturingReporter;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::table_builder::{
     DataLayoutConfig, FeatureSet, LogState, TableConfig, TestTableBuilder, partitioned,
@@ -276,47 +277,6 @@ fn scan_metadata_partition_values_source_follows_emitted_column(
     assert_batch_sources(
         batch_partition_values_sources(scan.scan_metadata(&engine).unwrap()),
         &[expected],
-    );
-}
-
-/// Parallel scan metadata derives `partitionValues_parsed` from the string map even when the
-/// checkpoint has a native column, in both the sequential and the parallel phase.
-#[test]
-fn parallel_scan_metadata_reports_derived_partition_values_source() {
-    let (engine, snapshot, _table) = test_context!(
-        LogState::with_latest_version(2)
-            .with_checkpoint_at([1])
-            .with_sidecars_if_enabled(Some(1)),
-        FeatureSet::new().v2_checkpoint(),
-        partitioned(),
-        TableConfig::new().write_stats_as_struct(true),
-        version_latest(),
-    );
-    let scan = snapshot
-        .scan_builder()
-        .with_partition_values(PartitionValuesOptions::with_struct())
-        .build()
-        .unwrap();
-    let engine = Arc::new(engine);
-    let mut sequential = scan.parallel_scan_metadata(engine.clone()).unwrap();
-
-    assert_batch_sources(
-        batch_partition_values_sources(sequential.by_ref()),
-        &[Some(ParsedColumnSource::Derived)],
-    );
-
-    let AfterSequentialScanMetadata::Parallel { state, files } = sequential.finish().unwrap()
-    else {
-        panic!("expected a parallel checkpoint phase");
-    };
-    assert!(!files.is_empty());
-    let parallel = ParallelScanMetadata::try_new(engine, Arc::from(state), files).unwrap();
-
-    // Checked separately so that a `Derived` commit batch from the sequential phase cannot
-    // satisfy the assertion for the sidecar batches.
-    assert_batch_sources(
-        batch_partition_values_sources(parallel),
-        &[Some(ParsedColumnSource::Derived)],
     );
 }
 
@@ -936,7 +896,7 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
     );
 }
 
-// Parallel scan, declarative scan, and scan.execute() require timezone support when the table is
+// Declarative scan and scan.execute() require timezone support when the table is
 // timestamp partitioned.
 #[rstest]
 #[case::unpartitioned(vec![])]
@@ -982,24 +942,50 @@ fn different_scans_require_timezone_support_only_for_timestamp_partitions(
         .unwrap();
 
     #[cfg(feature = "declarative-plans")]
-    assert_result_error_with_message(
-        scan.declarative_metadata_scan_plan(engine.as_ref()),
-        if timestamp_partitioned {
-            "with_timestamp_timezone in declarative_metadata_scan_plan"
-        } else {
-            "this engine does not provide a PlanExecutor"
-        },
-    );
-    let parallel_result = scan.parallel_scan_metadata(engine.clone());
+    {
+        let reporter = Arc::new(CapturingReporter::default());
+        let guard = install_thread_local_metrics_reporter(reporter.clone());
+        let result = scan.declarative_metadata_scan_plan(engine.as_ref());
+        drop(guard);
+        assert_result_error_with_message(
+            result,
+            if timestamp_partitioned {
+                "with_timestamp_timezone in declarative_metadata_scan_plan"
+            } else {
+                "this engine does not provide a PlanExecutor"
+            },
+        );
+        let events: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, MetricEvent::ScanPlanGenerationCompleted(_)))
+            .collect();
+        let [MetricEvent::ScanPlanGenerationCompleted(event)] = events.as_slice() else {
+            panic!("expected one scan-plan failure: {events:?}");
+        };
+        assert_eq!(event.outcome, ScanPlanOutcome::Error);
+        let report = &event.metadata_planning;
+        assert_eq!(report.stats, StatsOptions::default());
+        assert_eq!(report.partition_values.parsed_struct(), parsed_struct);
+        assert_eq!(report.partition_values.timestamp_timezone(), Some(tz));
+        assert!(!report.has_filter);
+        assert_eq!(
+            report.replay_base,
+            (!timestamp_partitioned).then_some(ReplayBase::Checkpoint)
+        );
+        assert_eq!(report.base_version, (!timestamp_partitioned).then_some(1));
+        assert_eq!(event.checkpoint.is_some(), !timestamp_partitioned);
+        if let Some(checkpoint) = &event.checkpoint {
+            assert!(checkpoint.duration_ns <= event.duration_ns);
+            assert_eq!(checkpoint.version, 1);
+            assert!(checkpoint.info.is_none());
+            assert!(checkpoint.source.is_none());
+        }
+    }
     let execute_result = scan.execute(engine);
     if timestamp_partitioned {
-        assert_result_error_with_message(
-            parallel_result,
-            "with_timestamp_timezone in parallel_scan_metadata",
-        );
         assert_result_error_with_message(execute_result, "row transforms are disabled");
     } else {
-        parallel_result.unwrap();
         let batches = execute_result
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
@@ -1119,7 +1105,7 @@ async fn timezone_aware_parsed_partition_values_report_invalid_input(
         .build();
     let error = match scan {
         Err(error) => error,
-        Ok(scan) => delta_kernel::Error::Kernel(match scan.scan_metadata(engine.as_ref()) {
+        Ok(scan) => match scan.scan_metadata(engine.as_ref()) {
             Err(error) => error,
             Ok(mut metadata) => {
                 let result = metadata.next().expect("one metadata result");
@@ -1128,7 +1114,7 @@ async fn timezone_aware_parsed_partition_values_report_invalid_input(
                 };
                 error
             }
-        }),
+        },
     };
     assert!(error.to_string().contains(expected_error), "{error}");
 }

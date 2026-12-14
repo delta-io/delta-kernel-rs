@@ -22,7 +22,12 @@ use crate::{KernelError, Version};
 
 mod config;
 mod deserialize;
-pub(crate) use config::{is_delta_property_key, validate_and_normalize_property_for_update};
+pub(crate) use config::{
+    canonicalize_property_batch_for_create, canonicalize_property_batch_for_update,
+    is_delta_property_key, is_table_feature_signal_key, strip_table_feature_signal_prefix,
+    validate_log_and_deleted_file_retention, validate_property_values_for_create,
+    validate_property_values_for_update, validate_retention_for_property_adds,
+};
 pub use deserialize::ParseIntervalError;
 
 /// Prefix for delta table properties (e.g., `delta.enableChangeDataFeed`, `delta.appendOnly`).
@@ -70,6 +75,7 @@ pub(crate) const IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION: &str =
 pub(crate) const IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP: &str =
     "delta.inCommitTimestampEnablementTimestamp";
 pub(crate) const CHECK_CONSTRAINT_PREFIX: &str = "delta.constraints.";
+pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = "delta.fileType.writeLocation";
 
 /// Delta table properties. These are parsed from the 'configuration' map in the most recent
 /// 'Metadata' action of a table.
@@ -248,6 +254,17 @@ pub struct TableProperties {
     /// same as the inCommitTimestamp of the commit when this feature was enabled.
     pub in_commit_timestamp_enablement_timestamp: Option<i64>,
 
+    /// Where writers write the files of new `file` references: a table-root-relative path under
+    /// `_files`, or an absolute URI outside the table root. When absent, the write location is
+    /// `_files`. An internal property that users cannot set, change or remove; only the system
+    /// that allocates the write location, such as a catalog, sets it. Kernel never consults it to
+    /// resolve a `uri`. Use [`BoundWriteContext::new_referenced_file_path`] to get a location
+    /// under it, which also validates the value.
+    ///
+    /// [`BoundWriteContext::new_referenced_file_path`]:
+    ///     crate::transaction::BoundWriteContext::new_referenced_file_path
+    pub file_type_write_location: Option<String>,
+
     /// The table's [CHECK constraints], one per `delta.constraints.<name>` property, sorted by
     /// name and then SQL.
     ///
@@ -260,7 +277,8 @@ pub struct TableProperties {
     /// [CHECK constraints]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#check-constraints
     pub check_constraints: Vec<CheckConstraint>,
 
-    /// any unrecognized properties are passed through and ignored by the parser
+    /// Properties with unrecognized keys, or recognized keys whose values fail to parse, are
+    /// passed through unparsed.
     pub unknown_properties: HashMap<String, String>,
 }
 
@@ -342,8 +360,10 @@ impl TryFrom<&str> for DataSkippingNumIndexedCols {
 }
 
 /// The isolation level applied during transaction
+///
+/// Parsing ignores ASCII letter case.
 #[derive(Debug, EnumString, Default, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "camelCase")]
+#[strum(serialize_all = "camelCase", ascii_case_insensitive)]
 pub enum IsolationLevel {
     /// The strongest isolation level. It ensures that committed write operations
     /// and all reads are Serializable. Operations are allowed as long as there
@@ -355,8 +375,7 @@ pub enum IsolationLevel {
 
     /// A weaker isolation level than Serializable. It ensures only that the write
     /// operations (that is, not reads) are serializable. However, this is still stronger
-    /// than Snapshot isolation. WriteSerializable is the default isolation level because
-    /// it provides great balance of data consistency and availability for most common operations.
+    /// than Snapshot isolation.
     WriteSerializable,
 
     /// SnapshotIsolation is a guarantee that all reads made in a transaction will see a consistent
@@ -402,6 +421,18 @@ pub enum ParquetCompressionCodec {
     Lz4,
     /// `lz4_raw`. LZ4 block format.
     Lz4Raw,
+}
+
+/// Format of Parquet data pages selected by `delta.parquet.format.version`.
+///
+/// Depending on the engine, selecting a format may also change the Parquet footer version and
+/// default encodings.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ParquetDataPageFormat {
+    /// DataPageV1 pages, compatible with Parquet format `1.0.0`.
+    DataPageV1,
+    /// DataPageV2 pages, compatible with Parquet format `2.MINOR.PATCH`.
+    DataPageV2,
 }
 
 /// One CHECK constraint: its name and the raw SQL stored under `delta.constraints.<name>`.
@@ -518,6 +549,7 @@ mod tests {
             IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
             "delta.inCommitTimestampEnablementTimestamp"
         );
+        assert_eq!(FILE_TYPE_WRITE_LOCATION, "delta.fileType.writeLocation");
     }
 
     #[test]
@@ -604,6 +636,30 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::name_lower("name", ColumnMappingMode::Name)]
+    #[case::name_capitalized("Name", ColumnMappingMode::Name)]
+    #[case::name_upper("NAME", ColumnMappingMode::Name)]
+    #[case::id_capitalized("Id", ColumnMappingMode::Id)]
+    #[case::none_upper("NONE", ColumnMappingMode::None)]
+    fn column_mapping_mode_parses_case_insensitively(
+        #[case] value: &str,
+        #[case] expected: ColumnMappingMode,
+    ) {
+        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), value.to_string())]);
+        let parsed = TableProperties::from(properties.iter());
+        assert_eq!(parsed.column_mapping_mode, Some(expected));
+        assert!(parsed.unknown_properties.is_empty());
+    }
+
+    #[test]
+    fn column_mapping_mode_invalid_falls_through_to_unknown() {
+        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), "custom".to_string())]);
+        let parsed = TableProperties::from(properties.iter());
+        assert_eq!(parsed.column_mapping_mode, None);
+        assert_eq!(parsed.unknown_properties, properties);
+    }
+
     #[test]
     fn column_mapping_max_column_id_zero_is_valid() {
         let properties =
@@ -673,6 +729,7 @@ mod tests {
             (IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, "1612345678"),
             (PARQUET_FORMAT_VERSION, "2.12.0"),
             (PARQUET_COMPRESSION_CODEC, "zstd"),
+            (FILE_TYPE_WRITE_LOCATION, "_files/p1"),
         ];
         let actual = TableProperties::from(properties.into_iter());
         let expected = TableProperties {
@@ -714,6 +771,7 @@ mod tests {
             parquet_format_version: Some("2.12.0".to_string()),
             parquet_compression_codec: Some(ParquetCompressionCodec::Zstd),
             in_commit_timestamp_enablement_timestamp: Some(1_612_345_678),
+            file_type_write_location: Some("_files/p1".to_string()),
             check_constraints: vec![],
             unknown_properties: HashMap::new(),
         };

@@ -19,8 +19,8 @@ use crate::content_tree::test_utils::{
 use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
-use crate::expressions::{Predicate as Pred, Scalar, col, lit};
-use crate::scan::{Scan, ScanMetadata};
+use crate::expressions::{Predicate as Pred, Scalar, col, column_name, lit};
+use crate::scan::{ScanMetadata, StatsOptions};
 use crate::schema::{SchemaRef, StructType, schema_ref};
 use crate::table_features::ColumnMappingMode;
 use crate::transaction::BASE_ADD_FILES_SCHEMA;
@@ -34,7 +34,7 @@ use crate::unit_test_utils::{
     assert_result_error_with_message, parse_json_batch, string_array_to_engine_data,
     test_schema_flat_with_column_mapping,
 };
-use crate::{Engine, EngineData, FileMeta, KernelResult, Snapshot, Version};
+use crate::{Engine, EngineData, FileMeta, Result, Snapshot, Version};
 
 const TABLE_ROOT: &str = "memory:///";
 
@@ -159,25 +159,9 @@ fn scan_of_partitioned_table_with_checkpoint_action_is_unsupported() {
     );
 }
 
-/// A scan entry point that does not yet read the checkpoint action.
-type EntryPoint = fn(&Scan, Arc<dyn Engine>) -> KernelResult<()>;
-
-#[rstest]
-#[case::parallel(
-    "parallel_scan_metadata",
-    (|scan, engine| scan.parallel_scan_metadata(engine).map(|_| ())) as EntryPoint
-)]
-#[cfg_attr(
-    feature = "declarative-plans",
-    case::declarative(
-        "declarative_metadata_scan_plan",
-        (|scan, engine| scan.declarative_metadata_scan_plan(engine.as_ref()).map(|_| ())) as EntryPoint
-    )
-)]
-fn scan_entry_point_without_checkpoint_action_support_is_unsupported(
-    #[case] name: &str,
-    #[case] entry_point: EntryPoint,
-) {
+#[cfg(feature = "declarative-plans")]
+#[test]
+fn declarative_scan_rejects_checkpoint_action() {
     let (engine, table_root) = setup_adaptive_metadata_table();
     let version = commit_root_manifest(
         &engine,
@@ -190,9 +174,9 @@ fn scan_entry_point_without_checkpoint_action_support_is_unsupported(
         .build()
         .unwrap();
     assert_result_error_with_message(
-        entry_point(&scan, Arc::new(engine)),
+        scan.declarative_metadata_scan_plan(&engine),
         &format!(
-            "{name} does not yet read the adaptiveMetadata checkpoint action at version {version}"
+            "declarative_metadata_scan_plan does not yet read the adaptiveMetadata checkpoint action at version {version}"
         ),
     );
 }
@@ -320,14 +304,19 @@ fn data_skipping_prunes_commit_files_but_keeps_tree_files_without_stats() {
     assert_eq!(paths, strings(&["high.parquet", "tree.parquet"]));
 }
 
-/// Tree files are pruned by their `content_stats`, which are keyed by the checkpoint action's
-/// schema, so a schema change after it leaves them unread.
+/// Tree files are pruned by their `content_stats`, which are matched to the table's columns by
+/// field ID, so a schema change after the checkpoint action still prunes them. Content stats
+/// record no collation bounds, so requesting them changes nothing.
 #[rstest]
-#[case::checkpoint_schema(false, &["high.parquet"])]
-#[case::schema_changed_after_checkpoint(true, &["high.parquet", "low.parquet"])]
+#[case::checkpoint_schema(false, StatsOptions::json_only())]
+#[case::schema_changed_after_checkpoint(true, StatsOptions::json_only())]
+#[case::collation_stats_requested(
+    false,
+    StatsOptions::json_only().with_collation_stats("test.ASCII_CI.1", [column_name!("name")])
+)]
 fn data_skipping_prunes_tree_files_by_content_stats(
     #[case] change_schema: bool,
-    #[case] expected: &[&str],
+    #[case] stats_options: StatsOptions,
 ) {
     let (engine, _) = setup_adaptive_metadata_table();
     let entries = [
@@ -359,6 +348,7 @@ fn data_skipping_prunes_tree_files_by_content_stats(
     let scan = snapshot_at(&engine, version)
         .scan_builder()
         .with_predicate(predicate)
+        .with_stats(stats_options)
         .build()
         .unwrap();
     let paths: Vec<_> = get_files_for_scan(scan, &engine)
@@ -366,7 +356,64 @@ fn data_skipping_prunes_tree_files_by_content_stats(
         .into_iter()
         .sorted()
         .collect();
-    assert_eq!(paths, strings(expected));
+    assert_eq!(paths, strings(&["high.parquet"]));
+}
+
+/// What scanning the table of `data_skipping_skips_leaf_manifests_by_root_content_stats` yields.
+#[derive(Debug)]
+enum LeafScan {
+    /// The missing leaf is skipped, and the scan returns these paths.
+    Paths(&'static [&'static str]),
+    /// The missing leaf is read, which fails the scan.
+    ReadsMissingLeaf,
+}
+
+/// Leaf manifests are skipped by their root entries' `content_stats`. The leaf ruled out by the
+/// predicate does not exist, so reading it fails the scan: without a predicate, no leaf is skipped.
+#[rstest]
+#[case::predicate(
+    Some(Pred::gt(col!("id"), lit(100i64))),
+    LeafScan::Paths(&["high.parquet"])
+)]
+#[case::no_predicate(None, LeafScan::ReadsMissingLeaf)]
+fn data_skipping_skips_leaf_manifests_by_root_content_stats(
+    #[case] predicate: Option<Pred>,
+    #[case] expected: LeafScan,
+) {
+    let (engine, _) = setup_adaptive_metadata_table();
+    let mut low = data_manifest_entry("metadata/missing.parquet", 1, TrackingStatus::Added);
+    low.tracking.first_row_id = Some(0);
+    let high_path = "metadata/high.parquet";
+    let high_leaf = write_manifest(
+        &engine,
+        table_root().join(high_path).unwrap(),
+        &[added_data_entry("high.parquet", 1, 1, 0, 0)],
+    );
+    let mut high = data_manifest_entry(high_path, high_leaf.size as i64, TrackingStatus::Added);
+    high.tracking.first_row_id = Some(10);
+    // `id` (field ID 1) is in `[1, 9]` under `low` and `[200, 300]` under `high`, never null.
+    let stats = vec![
+        x_stats(&x_full_stats(), &[1, 9, 1, 0]),
+        x_stats(&x_full_stats(), &[200, 300, 1, 0]),
+    ];
+    let location = table_root().join("metadata/root.parquet").unwrap();
+    let root = write_manifest_with_stats(&engine, location, &[low, high], &x_full_stats(), stats);
+    let version = commit_root_manifest_file(&engine, &table_root(), root);
+
+    let scan = snapshot_at(&engine, version)
+        .scan_builder()
+        .with_predicate(predicate.map(Arc::new))
+        .build()
+        .unwrap();
+    let paths: Result<Vec<String>> =
+        get_files_for_scan(scan, &engine).map(|paths| paths.into_iter().sorted().collect());
+    match expected {
+        LeafScan::Paths(expected) => assert_eq!(paths.unwrap(), strings(expected)),
+        LeafScan::ReadsMissingLeaf => assert!(
+            paths.is_err(),
+            "reading the missing leaf should fail: {paths:?}"
+        ),
+    }
 }
 
 /// The scan metadata of `snapshot`, with selection vectors applied, as cached by a caller of

@@ -17,9 +17,8 @@ use self::deletion_vector::DeletionVectorDescriptor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::Scalar;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::{ArrayData, StructData};
+use crate::expressions::ArrayData;
+use crate::expressions::{Scalar, StructData};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -126,17 +125,22 @@ pub(crate) const MAX_VALUES: &str = "maxValues";
 /// Whether the min/max/nullCount stats are tight or wide. Defaults to `true` when absent.
 #[internal_api]
 pub(crate) const TIGHT_BOUNDS: &str = "tightBounds";
+/// Per-column bounds under collations other than UTF-8 binary, keyed by versioned collation
+/// identifier.
+#[internal_api]
+pub(crate) const COLLATION_STATS: &str = "statsWithCollation";
 
 /// Struct-encoded per-file statistics column (checkpoints with `writeStatsAsStruct=true`).
 #[internal_api]
 pub(crate) const STATS_PARSED: &str = "stats_parsed";
 
 pub(crate) static ADD_SCHEMA: LazyLock<StructType> = LazyLock::new(Add::to_schema);
+pub(crate) static REMOVE_SCHEMA: LazyLock<StructType> = LazyLock::new(Remove::to_schema);
 
 pub(crate) static ADD_FIELD: LazyLock<StructField> =
     LazyLock::new(|| StructField::nullable(ADD_NAME, ADD_SCHEMA.clone()));
 pub(crate) static REMOVE_FIELD: LazyLock<StructField> =
-    LazyLock::new(|| StructField::nullable(REMOVE_NAME, Remove::to_schema()));
+    LazyLock::new(|| StructField::nullable(REMOVE_NAME, REMOVE_SCHEMA.clone()));
 pub(crate) static METADATA_FIELD: LazyLock<StructField> =
     LazyLock::new(|| StructField::nullable(METADATA_NAME, Metadata::to_schema()));
 pub(crate) static PROTOCOL_FIELD: LazyLock<StructField> =
@@ -340,7 +344,16 @@ impl Default for Format {
 // downstream in `TableConfiguration::try_new` via `parse_schema()`. Caching the parsed schema
 // on `Metadata` would eliminate the round-trip.
 #[derive(
-    Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData,
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ToSchema,
+    IntoStructData,
+    TryFromStructData,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
@@ -546,6 +559,21 @@ impl Metadata {
         self
     }
 
+    /// Returns a new Metadata with the given configuration keys removed.
+    ///
+    /// Missing keys are ignored. All other configuration entries and metadata fields are
+    /// preserved.
+    #[internal_api]
+    pub(crate) fn with_configuration_keys_unset(
+        mut self,
+        keys: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        for key in keys {
+            self.configuration.remove(key.as_ref());
+        }
+        self
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_unchecked(
@@ -597,16 +625,31 @@ pub struct Protocol {
     writer_features: Option<Vec<TableFeature>>,
 }
 
-/// Raw, unvalidated form of [`Protocol`] that serde reads before validation. Deserialize-only
-/// (never serialized): `Protocol`'s `#[serde(try_from)]` converts it via [`Protocol::try_new`],
-/// so every deserialization is validated.
-#[derive(Deserialize)]
+/// Raw protocol fields decoded by serde and typed plan results before [`Protocol::try_new`]
+/// validates the feature and version requirements.
+#[derive(Deserialize, ToSchema, TryFromStructData)]
 #[serde(rename_all = "camelCase")]
 struct ProtocolRaw {
     min_reader_version: i32,
     min_writer_version: i32,
     reader_features: Option<Vec<TableFeature>>,
     writer_features: Option<Vec<TableFeature>>,
+}
+
+impl TryFrom<StructData> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        ProtocolRaw::try_from(data)?.try_into()
+    }
+}
+
+impl TryFrom<Scalar> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
 }
 
 impl TryFrom<ProtocolRaw> for Protocol {
@@ -1007,7 +1050,7 @@ impl CommitInfo {
 ///
 /// [Iceberg V4 metadata RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/iceberg-v4-metadata.md#backreferences
 #[cfg(feature = "adaptive-metadata-in-dev")]
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
@@ -1020,7 +1063,7 @@ pub(crate) struct BackReference {
     pub(crate) pos: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData, Deserialize)]
 #[cfg_attr(test, derive(Serialize, Default))]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
@@ -1229,7 +1272,7 @@ impl Add {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData)]
 #[internal_api]
 #[cfg_attr(test, derive(Serialize, Default), serde(rename_all = "camelCase"))]
 pub(crate) struct Remove {
@@ -1682,27 +1725,28 @@ impl<'de> Deserialize<'de> for CheckpointAction {
 fn content_sidecar_element(type_str: &str, sidecar: Sidecar) -> KernelResult<Scalar> {
     let sidecar: StructData = sidecar.into();
     let fields = std::iter::once(StructField::not_null("type", DataType::STRING))
-        .chain(sidecar.fields().iter().cloned());
+        .chain(sidecar.fields().cloned());
     let values = std::iter::once(Scalar::from(type_str))
         .chain(sidecar.values().iter().cloned())
         .collect();
-    let fields = StructType::try_new(fields)?.into_fields().collect();
-    Ok(Scalar::Struct(StructData::try_new(fields, values)?))
+    let schema = Arc::new(StructType::try_new(fields)?);
+    Ok(Scalar::Struct(StructData::try_new(schema, values)?))
 }
 
 /// Wrap a single element `value` into a full union struct matching the checkpoint array's element
 /// type: the field named `field_name` holds `value`, every other field is a typed null.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn checkpoint_action_union_element(field_name: &str, value: Scalar) -> KernelResult<Scalar> {
-    let fields: Vec<StructField> = CHECKPOINT_ACTION_ELEMENT_SCHEMA.fields().cloned().collect();
     require!(
-        fields.iter().any(|f| f.name() == field_name),
+        CHECKPOINT_ACTION_ELEMENT_SCHEMA
+            .fields()
+            .any(|f| f.name() == field_name),
         KernelError::generic(format!(
             "checkpoint union element field {field_name:?} not found in element schema"
         ))
     );
-    let values = fields
-        .iter()
+    let values = CHECKPOINT_ACTION_ELEMENT_SCHEMA
+        .fields()
         .map(|field| {
             if field.name() == field_name {
                 value.clone()
@@ -1711,7 +1755,10 @@ fn checkpoint_action_union_element(field_name: &str, value: Scalar) -> KernelRes
             }
         })
         .collect();
-    Ok(Scalar::Struct(StructData::try_new(fields, values)?))
+    Ok(Scalar::Struct(StructData::try_new(
+        CHECKPOINT_ACTION_ELEMENT_SCHEMA.clone(),
+        values,
+    )?))
 }
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -1957,7 +2004,9 @@ impl CheckpointAction {
 /// file actions. This action is only allowed in checkpoints following the V2 spec.
 ///
 /// [More info]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-file-information
-#[derive(ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TryFromStructData,
+)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
 pub(crate) struct Sidecar {
@@ -2019,7 +2068,7 @@ impl Sidecar {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
-#[derive(Constructor, IntoStructData, ToSchema)]
+#[derive(Constructor, IntoStructData, ToSchema, TryFromStructData)]
 pub(crate) struct CheckpointMetadata {
     /// The version of the V2 spec checkpoint.
     ///
@@ -2186,6 +2235,9 @@ mod tests {
     use crate::schema::{DataType, MapType, StructField, schema, schema_ref};
     use crate::unit_test_utils::assert_result_error_with_message;
     use crate::{DeltaErrorCondition, Error, create_row};
+
+    #[cfg(all(feature = "declarative-plans", feature = "arrow-expression"))]
+    mod plan_results;
 
     #[rstest]
     #[case::add(ADD_NAME, Some("path"))]
@@ -2962,6 +3014,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn raw_protocol_has_the_schema_of_protocol() {
+        // The summary plan scans with the schema of `Protocol`, and its rows decode through
+        // `ProtocolRaw`.
+        assert_eq!(ProtocolRaw::to_schema(), Protocol::to_schema());
+    }
+
+    #[test]
+    fn struct_row_with_unknown_feature_names_decodes_them_as_unknown_features() {
+        let protocol = Protocol::try_new_modern(["futureFeature"], ["futureFeature"]).unwrap();
+        let row: StructData = protocol.clone().into();
+
+        let decoded = Protocol::try_from(row).unwrap();
+
+        let unknown = vec![TableFeature::unknown("futureFeature")];
+        assert_eq!(decoded.reader_features(), Some(unknown.as_slice()));
+        assert_eq!(decoded, protocol);
+    }
+
     #[rstest]
     #[case(0, 1)]
     #[case(1, 0)]
@@ -3257,7 +3328,7 @@ mod tests {
         let Scalar::Struct(struct_data) = &scalar else {
             panic!("Expected struct scalar, got {scalar}");
         };
-        let field_names: Vec<_> = struct_data.fields().iter().map(|f| f.name()).collect();
+        let field_names: Vec<_> = struct_data.fields().map(|f| f.name()).collect();
         assert_eq!(field_names, ["provider", "options"]);
         assert_eq!(struct_data.values()[0], Scalar::from("parquet"));
 
@@ -3517,7 +3588,7 @@ mod tests {
 
         let add: Add = serde_json::from_str(json).unwrap();
         let data: StructData = add.clone().into();
-        StructData::try_new(data.fields().to_vec(), data.values().to_vec())
+        StructData::try_new(data.schema().clone(), data.values().to_vec())
             .expect("complete add must match its derived schema");
         assert_eq!(
             add.partition_values,

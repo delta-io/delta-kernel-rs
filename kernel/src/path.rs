@@ -6,7 +6,8 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use delta_kernel_derive::internal_api;
-use url::Url;
+use percent_encoding::percent_decode_str;
+use url::{Position, Url};
 use uuid::Uuid;
 
 use crate::actions::visitors::InCommitTimestampVisitor;
@@ -15,6 +16,7 @@ use crate::actions::visitors::LastManifestCommitVisitor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{COMMIT_INFO_NAME, LAST_MANIFEST_COMMIT_FIELD, LastManifestCommit};
 use crate::engine_data::RowVisitor;
+use crate::file_namer::FileNamer;
 use crate::schema::SchemaRef;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::lazy_schema_ref;
@@ -187,23 +189,6 @@ fn path_contains_delta_log_dir(mut path_segments: std::str::Split<'_, char>) -> 
     path_segments.any(|p| p == DELTA_LOG_DIR)
 }
 
-/// Returns whether `rel_path`, a path relative to the `_delta_log/` directory, could still be
-/// within the version-named region of a lexicographically sorted log listing.
-///
-/// Every listable log file begins with a 20-digit version, so its first byte is an ASCII digit.
-/// Paths like `_staged_commits/`, `_sidecars/`, and `_last_checkpoint` sort after every
-/// version-named file because `'_'` (0x5F) > `'9'` (0x39), so a sorted listing can stop at the
-/// first relative path whose first byte sorts past `'9'`.
-///
-/// This is a scan bound, not a log-file filter, so it must not require a digit first byte: a
-/// path sorting before `'0'` (e.g. a dot-prefixed `.{version}.json.crc` written by some engines)
-/// can still be followed by version-named files, and stopping there would silently drop them.
-/// Such paths are kept here and discarded by [`ParsedLogPath`] parsing instead. An empty
-/// `rel_path` is conservatively kept.
-pub(crate) fn may_begin_listable_log_path(rel_path: &str) -> bool {
-    rel_path.as_bytes().first().is_none_or(|b| *b <= b'9')
-}
-
 impl<Location: AsUrl> ParsedLogPath<Location> {
     /// Estimated heap size in bytes, best-effort estimate.
     ///
@@ -341,6 +326,15 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
     #[cfg(feature = "declarative-plans")]
     pub(crate) fn version_as_i64(&self) -> KernelResult<i64> {
         crate::version_as_i64(self.version)
+    }
+
+    /// The newest version this file covers: the end of a log compaction's range, else
+    /// [`Self::version`].
+    pub(crate) fn last_version(&self) -> Version {
+        match self.file_type {
+            LogPathFileType::CompactedCommit { hi } => hi,
+            _ => self.version,
+        }
     }
 
     #[internal_api]
@@ -541,13 +535,12 @@ pub(crate) fn published_commit_file_name(version: Version) -> String {
     format!("{version:020}.json")
 }
 
-/// A checkpoint sidecar is a uniquely-named parquet file: `{unique}.parquet` where `unique` is
-/// some unique string such as a UUID. We use `<version>.checkpoint.<uuid>.parquet` here.
+/// Returns a `<version:020>.checkpoint.<uuid>.parquet` basename and its sidecar URL.
 ///
 /// Sidecar paths should be URI-encoded. All characters in the filename here are Unreserved
 /// Characters, so we can just retain them. Ref: <https://www.ietf.org/rfc/rfc2396.txt>
 pub(crate) fn new_sidecar(table_root: &Url, version: Version) -> KernelResult<(String, Url)> {
-    let filename = format!("{version:020}.checkpoint.{}.parquet", Uuid::new_v4());
+    let filename = FileNamer::for_sidecar(version).next_path()?;
     let url = table_root
         .join(DELTA_LOG_DIR_WITH_SLASH)?
         .join(SIDECAR_DIR_WITH_SLASH)?
@@ -586,6 +579,46 @@ impl LogRoot {
 
     pub(crate) fn log_root(&self) -> &Url {
         &self.log_root
+    }
+
+    /// Validates that a published or staged commit path belongs to this table and version.
+    pub(crate) fn validate_commit_path(
+        &self,
+        commit_path: &ParsedLogPath,
+        version: Version,
+    ) -> KernelResult<()> {
+        let expected_commit_path: ParsedLogPath = crate::LogPath::from_commit_filename(
+            self.table_root.clone(),
+            version,
+            &commit_path.filename,
+            commit_path.location.last_modified,
+            commit_path.location.size,
+        )?
+        .into();
+        let location = &commit_path.location.location;
+        let expected_location = &expected_commit_path.location.location;
+        // Engines decode table directories once; log directories and filenames stay exact.
+        let same_path = location
+            .path()
+            .rsplit_once("/_delta_log/")
+            .zip(expected_location.path().rsplit_once("/_delta_log/"))
+            .is_some_and(
+                |((table_directory, commit_file), (expected_directory, expected_file))| {
+                    commit_file == expected_file
+                        && percent_decode_str(table_directory)
+                            .eq(percent_decode_str(expected_directory))
+                },
+            );
+        require!(
+            location[..Position::BeforePath] == expected_location[..Position::BeforePath]
+                && location.query() == expected_location.query()
+                && location.fragment() == expected_location.fragment()
+                && same_path,
+            KernelError::invalid_log_path(format!(
+                "Commit path {location} does not match expected location {expected_location}"
+            ))
+        );
+        Ok(())
     }
 
     /// Create a new commit path (absolute path) for the given version.
@@ -706,21 +739,42 @@ pub(crate) mod tests {
         url
     }
 
-    #[test]
-    fn test_may_begin_listable_log_path() {
-        // version-named files, and anything sorting before them, keep the scan going
-        assert!(may_begin_listable_log_path("00000000000000000010.json"));
-        assert!(may_begin_listable_log_path(
-            ".00000000000000000010.json.crc"
-        ));
-        assert!(may_begin_listable_log_path(""));
-        // paths sorting past '9' end the version-named region
-        assert!(!may_begin_listable_log_path("_last_checkpoint"));
-        assert!(!may_begin_listable_log_path("_sidecars/3a0d65cd.parquet"));
-        assert!(!may_begin_listable_log_path(
-            "_staged_commits/00000000000000000010.3a0d65cd.json"
-        ));
-        assert!(!may_begin_listable_log_path("Zsentinel"));
+    #[rstest::rstest]
+    #[case::canonical("s3://bucket/table/", "s3://bucket/table/", true)]
+    #[case::encoded_table_root("s3://bucket/t%61ble/", "s3://bucket/table/", true)]
+    #[case::encoded_commit_root("s3://bucket/table/", "s3://bucket/t%61ble/", true)]
+    #[case::encoded_separator("s3://bucket/table%2Fchild/", "s3://bucket/table/child/", true)]
+    #[case::literal_percent("s3://bucket/t%2561ble/", "s3://bucket/t%2561ble/", true)]
+    #[case::decode_once("s3://bucket/t%2561ble/", "s3://bucket/t%61ble/", false)]
+    #[case::different_bucket("s3://bucket/table/", "s3://other/table/", false)]
+    #[case::different_scheme("s3://bucket/table/", "memory://bucket/table/", false)]
+    #[case::different_table("s3://bucket/table/", "s3://bucket/table-other/", false)]
+    fn validates_commit_table_membership(
+        #[case] table_root: &str,
+        #[case] commit_root: &str,
+        #[case] valid: bool,
+        #[values(false, true)] staged: bool,
+    ) {
+        // GIVEN: table-root and commit-root spellings and a published or staged commit.
+        let log_root = LogRoot::new(Url::parse(table_root).unwrap()).unwrap();
+        let filename = if staged {
+            "00000000000000000001.00000000-0000-4000-8000-000000000001.json"
+        } else {
+            "00000000000000000001.json"
+        };
+        let commit_path = crate::LogPath::from_commit_filename(
+            Url::parse(commit_root).unwrap(),
+            1,
+            filename,
+            0,
+            1,
+        )
+        .unwrap()
+        .into();
+        // WHEN: membership is validated.
+        let result = log_root.validate_commit_path(&commit_path, 1);
+        // THEN: membership requires equal table directories after one decode and an exact filename.
+        assert_eq!(result.is_ok(), valid);
     }
 
     #[rstest::rstest]
@@ -1055,8 +1109,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Verifies `new_sidecar` builds a `<version:020>.checkpoint.<uuid>.parquet` filename
-    /// under `<table_root>/_delta_log/_sidecars/`.
     #[rstest::rstest]
     #[case::version_zero(0)]
     #[case::small_version(7)]
@@ -1064,21 +1116,13 @@ pub(crate) mod tests {
     fn test_new_sidecar_path(#[case] version: Version) {
         let table_root = Url::parse("memory:///table/").unwrap();
         let (filename, url) = new_sidecar(&table_root, version).unwrap();
-
-        // Filename: `<version:020>.checkpoint.<uuid>.parquet`
         let prefix = format!("{version:020}.checkpoint.");
-        assert!(
-            filename.starts_with(&prefix) && filename.ends_with(".parquet"),
-            "unexpected filename: {filename}"
-        );
-        // The middle segment must be a valid UUID.
-        let uuid_part = filename
+        let id = filename
             .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".parquet"))
+            .unwrap()
+            .strip_suffix(".parquet")
             .unwrap();
-        Uuid::parse_str(uuid_part).expect("middle segment must be a valid UUID");
-
-        // URL: `<table_root>/_delta_log/_sidecars/<filename>`
+        assert_eq!(Uuid::parse_str(id).unwrap().get_version_num(), 4);
         let expected = table_root
             .join("_delta_log/_sidecars/")
             .unwrap()

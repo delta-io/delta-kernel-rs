@@ -168,12 +168,12 @@ fn only_cancelled_crc_read_blocks_incremental_snapshot_build(
     else {
         panic!("expected one protocol/metadata and snapshot failure: {events:?}");
     };
-    assert_eq!(pm.operation_id, build.operation_id);
+    assert_eq!(pm.ctx.operation_id, build.ctx.operation_id);
     assert_eq!(
-        pm.correlation_id.as_deref(),
+        pm.ctx.correlation_id.as_deref(),
         Some("incremental-crc-failure")
     );
-    assert_eq!(pm.correlation_id, build.correlation_id);
+    assert_eq!(pm.ctx.correlation_id, build.ctx.correlation_id);
     assert_eq!(pm.load_type, LogSegmentLoadType::Incremental);
     assert_eq!(build.load_type, SnapshotLoadType::Incremental);
     assert!(pm.duration >= delay);

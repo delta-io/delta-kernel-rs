@@ -37,9 +37,11 @@ Snapshot builder API (`ffi/src/snapshot/builder.rs` and `ffi/src/snapshot/hint/m
 - `snapshot_builder_with_max_catalog_version(builder, version)` -- optional: set max catalog version (for catalog-managed tables)
 - `snapshot_builder_with_snapshot_hint(builder, hint)` -- optional: validate and copy a complete
   typed snapshot hint into the builder. Log paths may name published or staged commits, checkpoint
-  files, or CRC files; log compaction paths are rejected. Kernel validates every supplied path beneath
-  the builder's `_delta_log` root before grouping and checkpoint selection, preserving supplied
-  locations. The connector must canonicalize paths into the same URL form as the table root.
+  files, CRC files, or compaction commits. See the `snapshot_builder_with_snapshot_hint` rustdoc for
+  replay coverage requirements and the limits of hints missing original commits. Kernel validates
+  every supplied path beneath the builder's `_delta_log` root before grouping and checkpoint
+  selection, preserving supplied locations. The connector must canonicalize paths into the same URL
+  form as the table root.
   A failed call consumes and drops the builder
 - `snapshot_builder_build(builder)` -- consume the builder and produce a `SharedSnapshot`
 - `free_snapshot_builder(builder)` -- discard without building (e.g. on error paths)
@@ -57,7 +59,13 @@ borrowed. The callback runs once on success and is not invoked on error. All nes
 when the callback returns; copy retained values during the callback. No hint handle is returned.
 Supply the copied values through `snapshot_builder_with_snapshot_hint` when rebuilding a snapshot.
 The hint preserves build-time freshness, not current freshness, and includes only a matching
-checkpoint hint and an at-version CRC. Compaction files are unsupported.
+checkpoint hint, an at-version CRC, the selected checkpoint's type when known, and retained compaction
+commits.
+
+`FfiSnapshotHint.checkpoint_type` is an `OptionalValue<FfiSelectedCheckpointType>` for the
+checkpoint selected from the hint's log paths. `None` means unknown, not that no checkpoint was
+selected. C callers must set its tag explicitly, using `NoneFfiSelectedCheckpointType` when absent;
+a zero-initialized field is an invalid `Some` payload.
 
 Export includes an explicit publication watermark,
 preserving absence even when published commits are not represented by the retained paths.
@@ -76,6 +84,12 @@ checkpoint files, optional latest commit/CRC metadata, checkpoint version, and t
 watermark. It preserves staged paths independently of that watermark. The snapshot is borrowed;
 copy all retained values before the callback returns. It does not implement snapshot equivalence
 or establish freshness.
+
+`snapshot_checkpoint_type(snapshot, engine)` returns the selected checkpoint's V1/V2 specification,
+or absent when no checkpoint was selected, under `declarative-plans`. It returns without I/O when
+the type is known from the checkpoint's naming, the table protocol, the snapshot hint, or completed
+discovery. Otherwise it resolves the type through the same snapshot cache as
+`snapshot_checkpoint_info` and declarative scan planning.
 
 Snapshot accessors (`ffi/src/lib.rs`) include no-I/O reads such as `version` and
 `snapshot_file_stats`, which returns `OptionalValue<FfiFileStats>` (scalar
@@ -99,8 +113,7 @@ don't fit a compact tag (struct, array, map, variant, void, and geometry/geograp
 
 ## Commit Range Flow
 
-A `CommitRange` describes a contiguous range of a table's commits. Build one via the commit range
-builder (`ffi/src/commit_range.rs`):
+Use a commit range builder (`ffi/src/commit_range.rs`) to read commit actions or list commit files:
 
 ```
 commit_range_builder_for(path, start_version, engine)
@@ -114,13 +127,31 @@ commit_range_builder_for(path, start_version, engine)
        // in the visitor: commit_action_version / commit_action_timestamp
        //                  commit_action_get_actions(action, engine) -> ExclusiveFileReadResultIterator
        //                    -> read_result_next(...) -> free_read_result_iter(...)
+
+// Alternative: create a separate builder and list files once without materializing a range.
+commit_range_builder_for(path, start_version, engine)
+  -> builder = commit_range_builder_with_end_version(builder, end_version) // optional
+  -> builder = commit_range_builder_with_commit_range_validation(builder, false) // required
+  -> commit_range_builder_into_commit_files(builder)             // consumes builder on success or error
+  -> commit_range_commit_files_next(iter, ctx, visitor)          // repeat until false or error
+  -> free_commit_files_iter(iter)
 ```
 
 Each `commit_range_builder_with_*` call consumes its input handle and returns the updated handle on
-success; on error, it drops the builder. The caller must pass the final returned handle to either
-`commit_range_builder_build` or `free_commit_range_builder`. Release the range with
-`free_commit_range` and the commits iterator with `free_commit_actions_iter`. Each
+success; on error, it drops the builder. The caller must pass the final returned handle to
+`commit_range_builder_build`, `commit_range_builder_into_commit_files`, or
+`free_commit_range_builder`. Release the range with `free_commit_range` and the commits iterator with `free_commit_actions_iter`. Each
 `SharedCommitAction` handed to the visitor must be released with `free_commit_action`.
+
+With the `declarative-cdf-in-dev` feature, a range can also summarize its commits with
+`commit_range_visit_commit_summaries`, or with its `_from_version_zero` variant for a range that
+starts at version 0. Kernel reads the commits through a declarative plan, which the engine's plan
+executor runs, validates the whole range, and then calls the visitor once with every summary.
+`commit_range_visit_commit_summaries` takes the table state before the range, which comes from
+`snapshot_table_state` or from the call for the range before; the `_from_version_zero` variant takes
+none. Both return the state at the range's end version. Release every table state with
+`free_table_state`. The module-level docs in `ffi/src/commit_range/summary.rs` are the source of
+truth for the call sequence, the callback and error contract, and the ownership of table states.
 
 ## Incremental Scan Flow
 

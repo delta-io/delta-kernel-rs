@@ -33,6 +33,7 @@ enum OpType {
   Equal,
   Distinct,
   In,
+  MapHasKey,
 };
 enum LitType {
   Integer,
@@ -76,7 +77,7 @@ enum VariadicType {
   Coalesce,
   ArrayConstructor,
 };
-enum UnaryType { Not, IsNull };
+enum UnaryType { Not, IsNull, HasUriScheme, UriEncodeFileLocation, MapLen };
 typedef struct {
   void* ref;
   enum ExpressionType type;
@@ -165,9 +166,7 @@ struct MapData {
   ExpressionItemList vals;
 };
 struct NullTypeInfo {
-  uint8_t type_tag;
-  uint8_t precision;
-  uint8_t scale;
+  struct FfiTypeDescriptor nullable_type;
 };
 struct Literal {
   enum LitType type;
@@ -230,6 +229,7 @@ DEFINE_BINOP(visit_expr_gt, GreaterThan)
 DEFINE_BINOP(visit_expr_eq, Equal)
 DEFINE_BINOP(visit_expr_distinct, Distinct)
 DEFINE_BINOP(visit_expr_in, In)
+DEFINE_BINOP(visit_expr_map_has_key, MapHasKey)
 #undef DEFINE_BINOP
 
 /*************************************************************
@@ -313,14 +313,10 @@ void visit_expr_struct_literal(void* data,
 void visit_expr_null_literal(
     void* data,
     uintptr_t sibling_id_list,
-    uint8_t type_tag,
-    uint8_t precision,
-    uint8_t scale) {
+    struct FfiTypeDescriptor nullable_type) {
   struct Literal* literal = malloc(sizeof(struct Literal));
   literal->type = Null;
-  literal->value.null_type.type_tag = type_tag;
-  literal->value.null_type.precision = precision;
-  literal->value.null_type.scale = scale;
+  literal->value.null_type.nullable_type = nullable_type;
   put_expr_item(data, sibling_id_list, literal, Literal);
 }
 
@@ -495,6 +491,9 @@ void visit_expr_unary(void* data,
   put_expr_item(data, sibling_list_id, unary, Unary);
 }
 DEFINE_UNARY(visit_expr_is_null, IsNull)
+DEFINE_UNARY(visit_expr_has_uri_scheme, HasUriScheme)
+DEFINE_UNARY(visit_expr_uri_encode_file_location, UriEncodeFileLocation)
+DEFINE_UNARY(visit_expr_map_len, MapLen)
 DEFINE_UNARY(visit_expr_not, Not)
 #undef DEFINE_UNARY
 
@@ -558,11 +557,15 @@ ExpressionItemList construct_expression(SharedExpression* expression) {
     .visit_or = visit_expr_or,
     .visit_not = visit_expr_not,
     .visit_is_null = visit_expr_is_null,
+    .visit_has_uri_scheme = visit_expr_has_uri_scheme,
+    .visit_uri_encode_file_location = visit_expr_uri_encode_file_location,
+    .visit_map_len = visit_expr_map_len,
     .visit_lt = visit_expr_lt,
     .visit_gt = visit_expr_gt,
     .visit_eq = visit_expr_eq,
     .visit_distinct = visit_expr_distinct,
     .visit_in = visit_expr_in,
+    .visit_map_has_key = visit_expr_map_has_key,
     .visit_add = visit_expr_add,
     .visit_minus = visit_expr_minus,
     .visit_multiply = visit_expr_multiply,
@@ -612,11 +615,15 @@ ExpressionItemList construct_predicate(SharedPredicate* predicate) {
     .visit_or = visit_expr_or,
     .visit_not = visit_expr_not,
     .visit_is_null = visit_expr_is_null,
+    .visit_has_uri_scheme = visit_expr_has_uri_scheme,
+    .visit_uri_encode_file_location = visit_expr_uri_encode_file_location,
+    .visit_map_len = visit_expr_map_len,
     .visit_lt = visit_expr_lt,
     .visit_gt = visit_expr_gt,
     .visit_eq = visit_expr_eq,
     .visit_distinct = visit_expr_distinct,
     .visit_in = visit_expr_in,
+    .visit_map_has_key = visit_expr_map_has_key,
     .visit_add = visit_expr_add,
     .visit_minus = visit_expr_minus,
     .visit_multiply = visit_expr_multiply,

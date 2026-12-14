@@ -13,44 +13,64 @@ use delta_kernel_derive::internal_api;
 use tracing::{debug, error, info, instrument, trace, warn};
 use url::Url;
 
+#[cfg(feature = "declarative-plans")]
+use crate::FileMeta;
 use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
+#[cfg(feature = "declarative-plans")]
+use crate::action_reconciliation::checkpoint_info::CheckpointResolveResult;
+#[cfg(feature = "declarative-plans")]
+use crate::action_reconciliation::plan::action_set::ActionSet;
+#[cfg(feature = "declarative-plans")]
+use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
 use crate::actions::set_transaction::SetTransactionScanner;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::visitors::SetTransactionMap;
+#[cfg(feature = "declarative-plans")]
+use crate::actions::{ADD_NAME, REMOVE_NAME};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
 #[cfg(feature = "declarative-plans")]
-use crate::checkpoint::CheckpointShape;
+use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
-    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, V2CheckpointConfig,
-    ensure_standalone_checkpoint_supported,
+    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
+    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
+#[cfg(feature = "declarative-cdf-in-dev")]
+use crate::commit_range::TableState;
 use crate::committer::{Committer, PublishMetadata};
 use crate::crc::{
     Crc, CrcDelta, DomainMetadataState, FileSizeHistogram, FileStats, SetTransactionState,
     try_write_crc_file,
 };
 use crate::expressions::ColumnName;
+#[cfg(feature = "declarative-plans")]
+use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::log_segment::LastManifestCommitResolution;
+use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
 use crate::log_segment::{
     DomainMetadataMap, LogSegment, PmResolution, scan_domain_metadata_actions,
 };
 use crate::metrics::events::{
     CHECKSUM_WRITE_SPAN, DOMAIN_METADATA_LOADED_SPAN, SET_TRANSACTION_LOADED_SPAN,
 };
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::metrics::{
     CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
-    MetricId, SnapshotLoadMetricContext, emit_protocol_metadata_load,
-    emit_protocol_metadata_load_failure,
+    MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
+    emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
 };
 use crate::path::ParsedLogPath;
+#[cfg(feature = "declarative-plans")]
+use crate::plans::{PlanBuilder, PlanExecutorExt};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::ScanBuilder;
+#[cfg(feature = "declarative-plans")]
+use crate::scan::StatsOptions;
 use crate::schema::{GeneratedColumn, SchemaRef};
 use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration};
 use crate::table_features::{Operation, TableFeature, physical_to_logical_column_name_and_type};
@@ -132,9 +152,13 @@ pub struct Snapshot {
     built_as_latest: bool,
     /// Whether the last applicable incremental build requested ignoring new checkpoints.
     skipped_new_checkpoints: bool,
+    /// The selected checkpoint's type from a snapshot hint, the checkpoint writer, or the snapshot
+    /// an incremental update advanced. Used only when naming and protocol do not decide it, and
+    /// replaced by discovery once the checkpoint is read.
+    retained_checkpoint_type: Option<SelectedCheckpointType>,
     /// Complete state for the frozen segment. Shared with scan plans; failed reads are not cached.
     #[cfg(feature = "declarative-plans")]
-    checkpoint_info: OnceLock<Option<Arc<CheckpointShape>>>,
+    checkpoint_info: OnceLock<Option<Arc<CheckpointInfo>>>,
     #[cfg(feature = "declarative-plans")]
     checkpoint_info_init: Mutex<()>,
     /// This snapshot's latest AMT `checkpoint` action (see
@@ -214,6 +238,12 @@ impl Snapshot {
 
     /// Create a new [`IncrementalSnapshotBuilder`] to incrementally update an existing [`Snapshot`]
     /// to a more recent version.
+    ///
+    /// If a snapshot hint omitted original commits in favor of compaction commits, building from
+    /// that snapshot returns [`KernelError::OriginalCommitsUnavailable`] unless the same
+    /// version is explicitly requested. This also applies to a refresh without a target
+    /// version, even if the table has not changed. Load a fresh snapshot with
+    /// [`Self::builder_for`] to refresh it.
     pub fn builder_from(existing_snapshot: SnapshotRef) -> IncrementalSnapshotBuilder {
         SnapshotBuilder::new_from(existing_snapshot)
     }
@@ -281,11 +311,26 @@ impl Snapshot {
         crc: Option<Arc<Crc>>,
     ) -> Result<SnapshotCrc> {
         table_configuration.ensure_operation_supported(Operation::SnapshotLoad)?;
-        Ok(SnapshotCrc::try_new(
+        require!(
+            !table_configuration.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                || log_segment.has_complete_original_commits(),
+            KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
+        );
+        let validated = SnapshotCrc::try_new(
             crc,
             table_configuration.version(),
             log_segment.checkpoint_version,
-        )?)
+        )?;
+        // CRC replay cannot see file changes that a commit records only in the adaptive metadata
+        // tree, so a load-only table never keeps a CRC.
+        if table_configuration.ensure_no_load_only_features().is_err() {
+            return Ok(SnapshotCrc::try_new(
+                None,
+                table_configuration.version(),
+                log_segment.checkpoint_version,
+            )?);
+        }
+        Ok(validated)
     }
 
     /// `captured_checkpoint_action` is the latest checkpoint action when the build already has it
@@ -326,6 +371,7 @@ impl Snapshot {
             crc,
             built_as_latest,
             skipped_new_checkpoints,
+            retained_checkpoint_type: None,
             #[cfg(feature = "declarative-plans")]
             checkpoint_info: OnceLock::new(),
             #[cfg(feature = "declarative-plans")]
@@ -342,7 +388,7 @@ impl Snapshot {
 
     /// Returns only completed metadata, without waiting for or starting checkpoint discovery.
     #[cfg(feature = "declarative-plans")]
-    pub(crate) fn cached_checkpoint_info(&self) -> Option<&Option<Arc<CheckpointShape>>> {
+    pub(crate) fn cached_checkpoint_info(&self) -> Option<&Option<Arc<CheckpointInfo>>> {
         self.checkpoint_info.get()
     }
 
@@ -351,9 +397,42 @@ impl Snapshot {
     pub(crate) fn checkpoint_info(
         &self,
         engine: &dyn Engine,
-    ) -> KernelResult<Option<Arc<CheckpointShape>>> {
-        if let Some(resolved) = self.checkpoint_info.get() {
-            return Ok(resolved.clone());
+    ) -> KernelResult<Option<Arc<CheckpointInfo>>> {
+        self.checkpoint_info_with_metrics(engine)
+            .map(|resolved| resolved.result)
+            .transpose()
+    }
+
+    /// Resolve checkpoint state and retain metrics, including work performed before an error.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn checkpoint_info_with_metrics(
+        &self,
+        engine: &dyn Engine,
+    ) -> Option<CheckpointResolveResult> {
+        let start = Instant::now();
+        let mut resolved = self.checkpoint_info_inner(engine)?;
+        resolved.metrics.info = resolved.result.as_ref().ok().cloned();
+        resolved.metrics.duration_ns =
+            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        Some(resolved)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn checkpoint_info_inner(&self, engine: &dyn Engine) -> Option<CheckpointResolveResult> {
+        let Some(version) = self.log_segment.checkpoint_version else {
+            let _ = self.checkpoint_info.set(None);
+            return None;
+        };
+        let mut metrics = CheckpointMetrics {
+            version,
+            ..Default::default()
+        };
+        if let Some(Some(cached)) = self.checkpoint_info.get() {
+            metrics.source = Some(CheckpointSource::SnapshotCache);
+            return Some(CheckpointResolveResult {
+                result: Ok(cached.clone()),
+                metrics,
+            });
         }
         // Fallible OnceLock initialization is unstable on our MSRV. Serialize discovery so
         // concurrent callers share one result while errors leave initialization retryable.
@@ -362,18 +441,25 @@ impl Snapshot {
             .lock()
             // A panicking initializer cannot publish partial state, so retry after poisoning.
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(resolved) = self.checkpoint_info.get() {
-            return Ok(resolved.clone());
+        if let Some(Some(cached)) = self.checkpoint_info.get() {
+            metrics.source = Some(CheckpointSource::SnapshotCache);
+            return Some(CheckpointResolveResult {
+                result: Ok(cached.clone()),
+                metrics,
+            });
         }
-        let resolved = if self.log_segment.listed.checkpoint_parts.is_empty() {
-            None
-        } else {
-            let executor = engine.require_plan_executor()?;
-            CheckpointShape::resolve(executor.as_ref(), self.log_segment())?.map(Arc::new)
+        let resolved = match engine.require_plan_executor() {
+            Ok(executor) => CheckpointInfo::resolve(executor.as_ref(), self.log_segment())?,
+            Err(error) => CheckpointResolveResult {
+                result: Err(error),
+                metrics,
+            },
         };
-        // All initializers hold the mutex; publish only after every fallible operation succeeds.
-        let _ = self.checkpoint_info.set(resolved.clone());
-        Ok(resolved)
+        // Publish selected-checkpoint metadata only after every fallible operation succeeds.
+        if let Ok(info) = &resolved.result {
+            let _ = self.checkpoint_info.set(Some(info.clone()));
+        }
+        Some(resolved)
     }
 
     /// The latest AMT `checkpoint` action this snapshot covers, or `None` when the table has no
@@ -425,8 +511,8 @@ impl Snapshot {
                 self.table_root(),
                 schema.clone(),
                 schema,
+                CheckpointReadOptions::default(),
                 None,
-                false,
             )?;
             return Ok(result.actions);
         }
@@ -445,6 +531,11 @@ impl Snapshot {
         incremental_replay: IncrementalReplay,
         built_as_latest: bool,
     ) -> Result<Self> {
+        let first_without_base = log_segment.first_commit_without_replay_base();
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        if first_without_base.is_some() {
+            return Err(KernelError::MissingVersion(0).into());
+        }
         let PreparedSnapshot {
             table_configuration,
             crc,
@@ -461,7 +552,7 @@ impl Snapshot {
             built_as_latest,
         )?;
 
-        Ok(Self::new_with_validated_crc(
+        let snapshot = Self::new_with_validated_crc(
             log_segment,
             table_configuration,
             crc,
@@ -471,7 +562,20 @@ impl Snapshot {
             captured_checkpoint_action,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit,
-        ))
+        );
+        // A manifest commit can contain the checkpoint even when there is no checkpoint file.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(first) = first_without_base
+            && !snapshot
+                .latest_checkpoint_action(engine)?
+                .is_some_and(|action| {
+                    Version::try_from(action.version())
+                        .is_ok_and(|v| (first - 1..=snapshot.version()).contains(&v))
+                })
+        {
+            return Err(KernelError::MissingVersion(0).into());
+        }
+        Ok(snapshot)
     }
 
     #[instrument(name = "try_new_from_log_segment", skip_all, fields(path = %location, enable_call_frame, version = log_segment.end_version, operation_id = %metric_context.operation_id, correlation_id = metric_context.correlation_id.as_deref().unwrap_or(""), incremental_replay = ?incremental_replay, built_as_latest = built_as_latest))]
@@ -514,9 +618,11 @@ impl Snapshot {
 
         // Step 1: read the latest on-disk CRC and, if usable, advance it to the end version
         //         (or use it as-is when already there) per `incremental_replay`.
-        let base_crc = log_segment.read_latest_crc(engine).inspect_err(|_| {
-            emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
-        })?;
+        let base_crc = log_segment
+            .read_latest_crc(engine, metric_context)
+            .inspect_err(|_| {
+                emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
+            })?;
         let crc_at_version = log_segment
             .try_build_crc_within_budget(engine, base_crc.as_ref(), incremental_replay)
             .inspect_err(|_| {
@@ -563,6 +669,9 @@ impl Snapshot {
         };
         let (metadata, protocol) = match (metadata, protocol) {
             (Some(metadata), Some(protocol)) => (metadata, protocol),
+            _ if log_segment.first_commit_without_replay_base().is_some() => {
+                return fail(KernelError::MissingVersion(0));
+            }
             (None, Some(_)) => return fail(KernelError::MissingMetadata),
             (Some(_), None) => return fail(KernelError::MissingProtocol),
             (None, None) => return fail(KernelError::MissingMetadataAndProtocol),
@@ -695,8 +804,37 @@ impl Snapshot {
     /// # Errors
     ///
     /// Returns an error if the total commit file size exceeds [`u64::MAX`].
+    /// Returns [`KernelError::OriginalCommitsUnavailable`] if the hint omits original commits
+    /// covered by compaction commits.
     pub fn log_segment_stats(&self) -> KernelResult<LogSegmentStats> {
         self.log_segment.stats()
+    }
+
+    /// Returns the selected checkpoint's type when it is known without I/O: from completed
+    /// discovery, the Delta protocol's naming and feature rules, or the retained type.
+    pub(crate) fn known_checkpoint_type(&self) -> Option<SelectedCheckpointType> {
+        let root = self.log_segment.listed.checkpoint_parts.first()?;
+        #[cfg(feature = "declarative-plans")]
+        if let Some(Some(info)) = self.cached_checkpoint_info() {
+            return Some(info.checkpoint_type());
+        }
+        // TODO(#4057): the retained type is not checked against the checkpoint until it is read.
+        SelectedCheckpointType::from_naming_and_protocol(root, self.table_configuration.protocol())
+            .or(self.retained_checkpoint_type)
+    }
+
+    /// The selected checkpoint's type if `checkpoint_parts` selects this snapshot's checkpoint
+    /// files, so a snapshot derived from this one can keep it.
+    pub(crate) fn checkpoint_type_for_parts(
+        &self,
+        checkpoint_parts: &[ParsedLogPath],
+    ) -> Option<SelectedCheckpointType> {
+        let ours = &self.log_segment.listed.checkpoint_parts;
+        let same_files = checkpoint_parts
+            .iter()
+            .map(|part| &part.location)
+            .eq(ours.iter().map(|part| &part.location));
+        same_files.then(|| self.known_checkpoint_type()).flatten()
     }
 
     /// Captures retained snapshot state as an owned hint without engine I/O.
@@ -870,6 +1008,14 @@ impl Snapshot {
         self.table_configuration().generated_columns()
     }
 
+    /// The state of this snapshot's table as of the snapshot's version, which
+    /// [`CommitRange::commit_summaries`](crate::commit_range::CommitRange::commit_summaries)
+    /// takes as the state before a range.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub fn table_state(&self) -> TableState {
+        TableState::new(self.version(), Arc::new(self.table_configuration().clone()))
+    }
+
     /// Returns the protocol-derived table properties as a map of key-value pairs.
     ///
     /// This includes:
@@ -937,7 +1083,7 @@ impl Snapshot {
         name = SET_TRANSACTION_LOADED_SPAN,
         skip_all,
         err,
-        fields(report, from_cache, found)
+        fields(report, operation_id = %MetricId::new(), from_cache, found)
     )]
     fn get_app_id_version(
         &self,
@@ -980,6 +1126,9 @@ impl Snapshot {
         // `setTransactions` field) has no authoritative transaction set, so it cannot root the
         // scan and falls through to the full replay below.
         if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
             && let SetTransactionState::Complete(base_active) = &base.set_transaction_state
         {
             debug!(
@@ -1033,6 +1182,7 @@ impl Snapshot {
         &self,
         domain: &str,
         engine: &dyn Engine,
+        correlation_id: Option<&str>,
     ) -> KernelResult<Option<String>> {
         if domain.starts_with(INTERNAL_DOMAIN_PREFIX) {
             return Err(KernelError::generic(
@@ -1040,7 +1190,7 @@ impl Snapshot {
             ));
         }
 
-        self.get_domain_metadata_internal(domain, engine)
+        self.get_domain_metadata_internal(domain, engine, correlation_id)
     }
 
     /// Get the row-tracking high-water mark for this snapshot.
@@ -1051,8 +1201,12 @@ impl Snapshot {
     ///
     /// Reads domain metadata, potentially replaying the log, and returns an error if the metadata
     /// cannot be read or its JSON configuration is malformed.
-    fn get_row_tracking_high_water_mark(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
-        self.get_domain_metadata_internal(ROW_TRACKING_DOMAIN_NAME, engine)?
+    fn get_row_tracking_high_water_mark(
+        &self,
+        engine: &dyn Engine,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<i64>> {
+        self.get_domain_metadata_internal(ROW_TRACKING_DOMAIN_NAME, engine, correlation_id)?
             .map(|config| parse_row_tracking_high_water_mark(&config))
             .transpose()
     }
@@ -1078,8 +1232,11 @@ impl Snapshot {
     fn get_clustering_column_infos(
         &self,
         engine: &dyn Engine,
+        correlation_id: Option<&str>,
     ) -> KernelResult<Option<Vec<ClusteringColumnInfo>>> {
-        let Some(physical_columns) = self.get_physical_clustering_columns(engine)? else {
+        let Some(physical_columns) =
+            self.get_physical_clustering_columns(engine, correlation_id)?
+        else {
             return Ok(None);
         };
         let column_mapping_mode = self.table_configuration.column_mapping_mode();
@@ -1114,8 +1271,9 @@ impl Snapshot {
     fn get_physical_clustering_columns(
         &self,
         engine: &dyn Engine,
+        correlation_id: Option<&str>,
     ) -> KernelResult<Option<Vec<ColumnName>>> {
-        match self.get_clustering_domain_metadata(engine)? {
+        match self.get_clustering_domain_metadata(engine, correlation_id)? {
             Some(config) => Ok(Some(parse_clustering_columns(&config)?)),
             None => Ok(None),
         }
@@ -1126,7 +1284,11 @@ impl Snapshot {
     /// Returns `Ok(None)` when the `ClusteredTable` feature is absent on the protocol, or when
     /// the domain has no current entry. The JSON has the shape
     /// `{"clusteringColumns":[["col1"],["addr","city"], ...]}` with physical column names.
-    fn get_clustering_domain_metadata(&self, engine: &dyn Engine) -> KernelResult<Option<String>> {
+    fn get_clustering_domain_metadata(
+        &self,
+        engine: &dyn Engine,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<String>> {
         if !self
             .table_configuration
             .protocol()
@@ -1134,7 +1296,7 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        self.get_domain_metadata_internal(CLUSTERING_DOMAIN_NAME, engine)
+        self.get_domain_metadata_internal(CLUSTERING_DOMAIN_NAME, engine, correlation_id)
     }
 
     /// Load domain metadata: if Complete in the CRC, answer from the cache; else if every
@@ -1148,12 +1310,13 @@ impl Snapshot {
         name = DOMAIN_METADATA_LOADED_SPAN,
         skip_all,
         err,
-        fields(report, from_cache, num_domains_returned)
+        fields(report, operation_id = %MetricId::new(), correlation_id = correlation_id.unwrap_or(""), from_cache, num_domains_returned)
     )]
     fn get_domain_metadatas_internal(
         &self,
         engine: &dyn Engine,
         domains: Option<&HashSet<&str>>,
+        correlation_id: Option<&str>,
     ) -> KernelResult<DomainMetadataMap> {
         fn record_metric(from_cache: bool, num_domains_returned: usize) {
             let span = tracing::Span::current();
@@ -1203,6 +1366,9 @@ impl Snapshot {
         // `domainMetadata` field) has no authoritative active-domain set, so it cannot root the
         // scan and falls through to the full replay below.
         if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
             && let DomainMetadataState::Complete(base_active) = &base.domain_metadata_state
         {
             debug!(
@@ -1248,8 +1414,13 @@ impl Snapshot {
         &self,
         domain: &str,
         engine: &dyn Engine,
+        correlation_id: Option<&str>,
     ) -> KernelResult<Option<String>> {
-        let mut map = self.get_domain_metadatas_internal(engine, Some(&HashSet::from([domain])))?;
+        let mut map = self.get_domain_metadatas_internal(
+            engine,
+            Some(&HashSet::from([domain])),
+            correlation_id,
+        )?;
         Ok(map.remove(domain).map(|dm| dm.configuration().to_owned()))
     }
 
@@ -1257,8 +1428,12 @@ impl Snapshot {
     ///
     /// Internal (`delta.*`) domains are filtered out.
     #[allow(unused)]
-    fn get_all_domain_metadata(&self, engine: &dyn Engine) -> KernelResult<Vec<DomainMetadata>> {
-        let all_metadata = self.get_domain_metadatas_internal(engine, None)?;
+    fn get_all_domain_metadata(
+        &self,
+        engine: &dyn Engine,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Vec<DomainMetadata>> {
+        let all_metadata = self.get_domain_metadatas_internal(engine, None, correlation_id)?;
         Ok(all_metadata
             .into_values()
             .filter(|domain| !domain.is_internal())
@@ -1267,7 +1442,8 @@ impl Snapshot {
 
     /// Returns file-level statistics, or `None` if this snapshot has no CRC at its version (none
     /// resolved, or the resolved CRC is stale), or its CRC does not have `Complete` file stats.
-    /// Performs no I/O.
+    /// Also returns `None` for adaptive metadata and Iceberg-native V4 tables, whose CRC can miss
+    /// file changes. Performs no I/O.
     pub fn get_file_stats_if_present(&self) -> Option<FileStats> {
         self.crc_at_version()
             .and_then(|crc| crc.file_stats().cloned())
@@ -1321,14 +1497,10 @@ impl Snapshot {
             }
         }
 
-        // Fallback: read the ICT from latest_commit_file
-        match &self.log_segment.listed.latest_commit_file {
-            Some(commit_file_meta) => {
-                let ict = commit_file_meta.read_in_commit_timestamp(engine)?;
-                Ok(Some(ict))
-            }
-            None => Err(KernelError::MissingVersion(self.version())),
-        }
+        // Fallback: read the ICT from the latest original commit.
+        self.latest_commit_file()?
+            .read_in_commit_timestamp(engine)
+            .map(Some)
     }
 
     /// The `lastManifestCommit` (adaptiveMetadata) as of this snapshot's version: the latest
@@ -1399,13 +1571,7 @@ impl Snapshot {
             .in_commit_timestamp_enablement()?
         {
             InCommitTimestampEnablement::NotEnabled => {
-                match &self.log_segment.listed.latest_commit_file {
-                    Some(commit_file_meta) => {
-                        let ts = commit_file_meta.location.last_modified;
-                        Ok(ts)
-                    }
-                    None => Err(KernelError::MissingVersion(self.version())),
-                }
+                Ok(self.latest_commit_file()?.location.last_modified)
             }
             InCommitTimestampEnablement::Enabled { .. } => {
                 self.get_in_commit_timestamp(engine)?.ok_or_else(|| {
@@ -1417,6 +1583,23 @@ impl Snapshot {
                 })
             }
         }
+    }
+
+    fn latest_commit_file(&self) -> KernelResult<&ParsedLogPath> {
+        self.log_segment
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .ok_or_else(|| {
+                if !self.log_segment.has_complete_original_commits() {
+                    KernelError::OriginalCommitsUnavailable {
+                        start_version: self.version(),
+                        end_version: self.version(),
+                    }
+                } else {
+                    KernelError::MissingVersion(self.version())
+                }
+            })
     }
 
     // ============================================================================
@@ -1542,7 +1725,75 @@ impl Snapshot {
         start_version: Version,
         end_version: Version,
     ) -> KernelResult<LogCompactionWriter> {
+        self.table_configuration().ensure_no_load_only_features()?;
         LogCompactionWriter::try_new(self, start_version, end_version)
+    }
+
+    /// Atomically writes a minor log compaction and returns its file metadata.
+    ///
+    /// Requires a plan executor and a fresh latest snapshot built with checkpoint discovery.
+    /// Compacts published commits with `start_version < end_version <= self.version()`,
+    /// after the snapshot's checkpoint. Staged commit paths are unsupported.
+    /// Reuses compactions fully contained in the interval. Retains winning removes, transactions,
+    /// and domain deletions from its inputs regardless of age; includes protocol and metadata only
+    /// when present.
+    /// File actions have `dataChange=true`.
+    ///
+    /// Errors on existing destinations. Gaps in listed commits return
+    /// `DELTA_VERSIONS_NOT_CONTIGUOUS`; missing selected input files return
+    /// `DELTA_TRUNCATED_TRANSACTION_LOG`. AMT and automatic compaction are unsupported.
+    #[cfg(feature = "declarative-plans")]
+    pub fn compact_log(
+        &self,
+        engine: &dyn Engine,
+        start_version: Version,
+        end_version: Version,
+    ) -> Result<FileMeta> {
+        let executor = engine.require_plan_executor()?;
+        self.table_configuration().ensure_read_write_supported()?;
+        if self
+            .table_configuration()
+            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+        {
+            return Err(KernelError::unsupported(
+                "Declarative log compaction does not support adaptiveMetadata",
+            )
+            .into());
+        }
+        let segment = self.log_compaction_segment(start_version, end_version)?;
+        let actions = MetadataPlanner::new(&segment, ActionSet::ALL, true)
+            .with_stats(StatsOptions::json_only())
+            .replay()?
+            .project_patch(|patch| {
+                // Replay ignores dataChange in compacted state; use true for both file actions.
+                patch
+                    .replace_expr_at([ADD_NAME], "dataChange", lit(true))
+                    .replace_expr_at([REMOVE_NAME], "dataChange", lit(true))
+                    .drop(VERSION)
+            })?;
+        let path =
+            ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
+        let plan = PlanBuilder::write_json([actions], path.location, false, false)?
+            .project_file_meta()?
+            .build()?;
+        match executor.execute_plan_into::<FileMeta>(plan) {
+            Ok(file_meta) => Ok(file_meta),
+            Err(error) => match error.without_backtrace() {
+                KernelError::FileNotFound(path) => {
+                    let config = self.table_configuration().metadata().configuration();
+                    Err(Error::Delta(DeltaError::truncated_transaction_log(
+                        path.clone(),
+                        end_version,
+                        config.get("delta.logRetentionDuration").map(String::as_str),
+                        config
+                            .get("delta.checkpointRetentionDuration")
+                            .map(String::as_str),
+                        Some(Box::new(error)),
+                    )))
+                }
+                _ => Err(Error::Kernel(error)),
+            },
+        }
     }
 
     // ============================================================================
@@ -1576,7 +1827,7 @@ impl Snapshot {
     ///   read from the commit file.
     /// - I/O errors from the engine's storage handler if the write fails.
     #[instrument(parent = &self.span, name = CHECKSUM_WRITE_SPAN, skip_all, err,
-        fields(report, outcome, resolution_mode, bytes_written))]
+        fields(report, operation_id = %MetricId::new(), outcome, resolution_mode, bytes_written))]
     pub fn write_checksum(
         self: &SnapshotRef,
         engine: &dyn Engine,
@@ -1643,7 +1894,8 @@ impl Snapshot {
     ///
     /// Returns [`KernelError::ChecksumWriteUnsupported`] when a root is reached but cannot yield a
     /// writable CRC (missing protocol or metadata, or a non-incremental tail that dooms file
-    /// stats).
+    /// stats), or when an adaptiveMetadata log with no checkpoint starts above version 0, so its
+    /// file stats live in a content tree.
     ///
     /// The `root` span field records the selected root. `write_span` records its resolution mode.
     #[instrument(parent = &self.span, name = "snap.resolve_crc_for_write", skip_all, err, fields(root))]
@@ -1726,6 +1978,30 @@ impl Snapshot {
                 .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
             // The tail delta carries v_end's ICT, which `apply` sets on the result.
             return Ok(Arc::new(base.apply(delta, end)));
+        }
+
+        // An adaptiveMetadata log may be cleaned up below its content root, so a log with no
+        // checkpoint that starts above version 0 is rooted at a content tree rather than
+        // truncated. Its file stats live in that tree, which kernel does not read yet.
+        // TODO(#2866): remove once the base CRC can be built from the AMT checkpoint action and its
+        // content tree.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(first) = log_segment
+            .listed
+            .ascending_commit_files
+            .first()
+            .filter(|first| first.version > 0)
+            .filter(|_| {
+                self.table_configuration()
+                    .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            })
+        {
+            span.record("root", "content_tree");
+            return Err(unresolved_crc(&format!(
+                "Compacted logs are not yet supported with AdaptiveMetadataPreview enabled. The log \
+                 starts at version {}.",
+                first.version
+            )));
         }
 
         // Case 4: neither CRC nor checkpoint, so reverse-replay the full commit history.
@@ -1895,18 +2171,32 @@ impl Snapshot {
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
         })?;
+        let checkpoint_type = match mode {
+            CheckpointWriteMode::NotAttempted => {
+                return Err(KernelError::internal_error(
+                    "a successful checkpoint write must select a checkpoint mode",
+                )
+                .into());
+            }
+            CheckpointWriteMode::V1 => SelectedCheckpointType::V1,
+            CheckpointWriteMode::V2WithoutSidecars | CheckpointWriteMode::V2WithSidecars => {
+                SelectedCheckpointType::V2
+            }
+        };
         let new_log_segment = self
             .log_segment
             .try_new_with_checkpoint(checkpoint_log_path)?;
         // Carry only an at-version CRC forward: the checkpoint drops the commits below it, so a
         // stale base could no longer be advanced over them.
-        let new_snapshot = Arc::new(Snapshot::new_with_crc(
+        let mut new_snapshot = Snapshot::new_with_crc(
             new_log_segment,
             self.table_configuration().clone(),
             self.crc_at_version().cloned(),
             self.built_as_latest,
             false, /* skipped_new_checkpoints */
-        )?);
+        )?;
+        new_snapshot.retained_checkpoint_type = Some(checkpoint_type);
+        let new_snapshot = Arc::new(new_snapshot);
         span.record(
             "size_in_bytes",
             info.last_checkpoint_stats.size_in_bytes as u64,
@@ -1949,17 +2239,26 @@ impl Snapshot {
     /// # See Also
     ///
     /// - [`Committer::publish`]
-    #[instrument(parent = &self.span, name = "snap.publish", skip_all, err)]
+    #[instrument(parent = &self.span, name = "snap.publish", skip_all, err,
+        fields(report, operation_id = %MetricId::new(),
+            is_catalog_managed = self.table_configuration().is_catalog_managed(),
+            table_id = self.table_configuration().metadata().id(),
+            table_path = self.table_root().as_str(),
+            outcome, num_commits_submitted = 0u64, num_metadata_lookups = 0u64,
+            committer_duration_ns, committer_outcome,
+            snapshot_reference_update_duration_ns, snapshot_reference_update_outcome))]
     pub fn publish(
         self: &SnapshotRef,
         engine: &dyn Engine,
         committer: &dyn Committer,
     ) -> Result<SnapshotRef> {
-        // TODO(#3929): Emit metrics for commits submitted, metadata lookups, duration, and outcome.
+        self.table_configuration().ensure_no_load_only_features()?;
+        let span = tracing::Span::current();
         let unpublished_catalog_commits = self.log_segment().get_unpublished_catalog_commits()?;
 
         let max_published_version = if unpublished_catalog_commits.is_empty() {
             if !self.table_configuration().is_catalog_managed() {
+                span.record("outcome", PublishOutcome::NoOp.as_ref());
                 return Ok(Arc::clone(self));
             }
             self.log_segment().listed.max_published_version
@@ -1991,25 +2290,70 @@ impl Snapshot {
             let publish_metadata =
                 PublishMetadata::try_new(self.version(), unpublished_catalog_commits)?;
 
-            committer.publish(engine, publish_metadata)?;
+            span.record(
+                "num_commits_submitted",
+                publish_metadata.commits_to_publish().len() as u64,
+            );
+            record_publish_phase(&span, "committer_duration_ns", "committer_outcome", || {
+                committer.publish(engine, publish_metadata)
+            })?;
             Some(self.version())
         };
 
-        let Some(log_segment) = self
-            .log_segment()
-            .new_as_published(engine, max_published_version)?
-        else {
-            return Ok(Arc::clone(self));
-        };
-
-        Ok(Arc::new(Snapshot::new_with_crc(
-            log_segment,
-            self.table_configuration().clone(),
-            self.base_crc().cloned(),
-            self.built_as_latest,
-            self.skipped_new_checkpoints,
-        )?))
+        let mut num_metadata_lookups = 0;
+        let result: Result<_> = record_publish_phase(
+            &span,
+            "snapshot_reference_update_duration_ns",
+            "snapshot_reference_update_outcome",
+            || {
+                let Some(log_segment) = self.log_segment().new_as_published(
+                    engine,
+                    max_published_version,
+                    &mut num_metadata_lookups,
+                )?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(Arc::new(Snapshot::new_with_crc(
+                    log_segment,
+                    self.table_configuration().clone(),
+                    self.base_crc().cloned(),
+                    self.built_as_latest,
+                    self.skipped_new_checkpoints,
+                )?)))
+            },
+        );
+        span.record("num_metadata_lookups", num_metadata_lookups);
+        match result? {
+            Some(snapshot) => {
+                span.record("outcome", PublishOutcome::Success.as_ref());
+                Ok(snapshot)
+            }
+            None => {
+                span.record("outcome", PublishOutcome::NoOp.as_ref());
+                Ok(Arc::clone(self))
+            }
+        }
     }
+}
+
+fn record_publish_phase<T, E>(
+    span: &tracing::Span,
+    duration_field: &'static str,
+    outcome_field: &'static str,
+    run: impl FnOnce() -> KernelResult<T, E>,
+) -> KernelResult<T, E> {
+    let start = Instant::now();
+    let result = run();
+    let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let outcome = if result.is_ok() {
+        PublishPhaseOutcome::Success
+    } else {
+        PublishPhaseOutcome::Fail
+    };
+    span.record(duration_field, duration_ns);
+    span.record(outcome_field, outcome.as_ref());
+    result
 }
 
 // TODO: unify this and lots of stuff in LogSegment tests and test_utils.
@@ -2049,12 +2393,16 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
     use crate::committer::{CommitMetadata, CommitResponse, FileSystemCommitter};
-    use crate::engine::PanicEngine;
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::log_segment::LogSegment;
     use crate::log_segment_files::LogSegmentFiles;
+    use crate::metrics::PublishPhaseOutcome::{Fail, Success};
+    use crate::metrics::{
+        MetricEvent, PublishCompleted, PublishOutcome, PublishPhaseOutcome, TableType,
+    };
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
@@ -2067,18 +2415,19 @@ mod tests {
     use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
     use crate::transaction::create_table::create_table;
     use crate::unit_test_utils::{
-        Action, MockProtocolBuilder, MockTableConfigurationBuilder,
-        assert_result_error_with_message, create_log_path, metadata_action, serialize_actions,
-        string_array_to_engine_data,
+        Action, CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
+        assert_result_error_with_message, create_log_path, install_thread_local_metrics_reporter,
+        metadata_action, serialize_actions, string_array_to_engine_data,
     };
     use crate::utils::FoldWithOption as _;
     use crate::{FilteredEngineData, KernelError, Result};
 
-    /// Records publication requests and optionally fails once. Tests supply destination files.
+    /// Records publication requests and can fail before or after writing the first destination.
     #[derive(Default)]
     struct RecordingPublishCommitter {
         calls: RefCell<Vec<Vec<Version>>>,
         fail_once: Cell<bool>,
+        publish_first_before_failure: bool,
     }
 
     impl Committer for RecordingPublishCommitter {
@@ -2095,7 +2444,7 @@ mod tests {
             true
         }
 
-        fn publish(&self, _: &dyn Engine, metadata: PublishMetadata) -> KernelResult<()> {
+        fn publish(&self, engine: &dyn Engine, metadata: PublishMetadata) -> KernelResult<()> {
             self.calls.borrow_mut().push(
                 metadata
                     .commits_to_publish()
@@ -2105,6 +2454,13 @@ mod tests {
             );
             assert_eq!(metadata.publish_version(), 2);
             if self.fail_once.replace(false) {
+                if self.publish_first_before_failure {
+                    engine.storage_handler().put(
+                        metadata.commits_to_publish()[0].published_location(),
+                        Bytes::from_static(b"partially published"),
+                        false,
+                    )?;
+                }
                 return Err(KernelError::generic("injected publication failure"));
             }
             Ok(())
@@ -2204,6 +2560,50 @@ mod tests {
         }
     }
 
+    fn latest_publish_report(
+        reporter: &CapturingReporter,
+        expected_count: usize,
+    ) -> PublishCompleted {
+        let reports: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                MetricEvent::PublishCompleted(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), expected_count);
+        let report = reports.last().unwrap().clone();
+        assert_ne!(report.ctx.operation_id, MetricId::nil());
+        for phase in [
+            report.committer_phase_metrics,
+            report.snapshot_reference_update_phase_metrics,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(phase.duration <= report.duration);
+        }
+        report
+    }
+
+    fn assert_phase_outcomes(
+        report: &PublishCompleted,
+        committer: Option<PublishPhaseOutcome>,
+        reference_update: Option<PublishPhaseOutcome>,
+    ) {
+        assert_eq!(
+            report.committer_phase_metrics.map(|phase| phase.outcome),
+            committer
+        );
+        assert_eq!(
+            report
+                .snapshot_reference_update_phase_metrics
+                .map(|phase| phase.outcome),
+            reference_update
+        );
+    }
+
     #[rstest]
     #[case::both_commits_need_publishing(None, vec![vec![1, 2]])]
     #[case::commit_2_needs_publishing(Some(1), vec![vec![2]])]
@@ -2216,6 +2616,8 @@ mod tests {
     ) {
         // GIVEN: staged paths for commits 1 and 2, with publication recorded for neither,
         // one, or both commits.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(max_published_version, crc_version, observed_crc);
         let engine = engine_with_published_commits();
         let original_segment = source.log_segment().clone();
@@ -2225,6 +2627,19 @@ mod tests {
         let published = source.publish(&engine, &committer).unwrap();
 
         // THEN: request publication only for unpublished commits; keep version, metadata, and CRC.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Success);
+        assert_eq!(report.table_type, TableType::CatalogManaged);
+        assert_eq!(
+            report.num_commits_submitted,
+            expected_calls.iter().map(Vec::len).sum::<usize>() as u64
+        );
+        assert_eq!(report.num_metadata_lookups, 2);
+        assert_phase_outcomes(
+            &report,
+            (!expected_calls.is_empty()).then_some(Success),
+            Some(Success),
+        );
         assert_eq!(*committer.calls.borrow(), expected_calls);
         assert_eq!(published.version(), source.version());
         assert_eq!(
@@ -2277,7 +2692,8 @@ mod tests {
         assert_eq!(source.log_segment(), &original_segment);
 
         // Publishing the returned snapshot again must neither copy files nor create a new snapshot.
-        let repeated = published.publish(&PanicEngine, &committer).unwrap();
+        let counting = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+        let repeated = published.publish(&counting, &committer).unwrap();
         assert!(Arc::ptr_eq(&published, &repeated));
         assert_eq!(*committer.calls.borrow(), expected_calls);
     }
@@ -2291,6 +2707,8 @@ mod tests {
         #[values(None, Some(0), Some(1), Some(2))] published_through: Option<Version>,
     ) {
         // GIVEN: checkpoint 2 and a staged latest_commit_file, with no at-version CRC.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(published_through, None, false);
         let engine = engine_with_published_commits();
         let segment = source
@@ -2310,18 +2728,32 @@ mod tests {
             .unwrap(),
         );
         let original_segment = source.log_segment().clone();
+        let engine = CountingEngine::new(Arc::new(engine));
 
         // WHEN: publish with nothing left in ascending_commit_files to copy.
-        let publish_engine: &dyn Engine = if published_through == Some(2) {
-            &engine
-        } else {
-            &PanicEngine
-        };
         let result = source
-            .publish(publish_engine, &FileSystemCommitter::new())
+            .publish(&engine, &FileSystemCommitter::new())
             .unwrap();
+        if published_through != Some(2) {
+            engine.assert_no_io();
+        }
 
         // THEN: replace latest_commit_file only if version 2 is known to be published.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(
+            report.outcome,
+            if published_through == Some(2) {
+                PublishOutcome::Success
+            } else {
+                PublishOutcome::NoOp
+            }
+        );
+        assert_eq!(report.num_commits_submitted, 0);
+        assert_eq!(
+            report.num_metadata_lookups,
+            u64::from(published_through == Some(2))
+        );
+        assert_phase_outcomes(&report, None, Some(Success));
         assert!(
             result
                 .log_segment()
@@ -2353,8 +2785,10 @@ mod tests {
     #[test]
     fn test_publish_retry_after_committer_failure() {
         // GIVEN: commit 1 is published, and the committer fails its first attempt to publish 2.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(Some(1), Some(0), true);
-        let engine = engine_with_published_commits();
+        let engine = CountingEngine::new(Arc::new(engine_with_published_commits()));
         let original_segment = source.log_segment().clone();
         let committer = RecordingPublishCommitter {
             fail_once: Cell::new(true),
@@ -2362,20 +2796,99 @@ mod tests {
         };
 
         // WHEN: publication fails.
-        let result = source.publish(&PanicEngine, &committer);
+        let result = source.publish(&engine, &committer);
 
         // THEN: report the failure and leave the input snapshot unchanged.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 1);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, Some(Fail), None);
         assert_result_error_with_message(result, "injected publication failure");
         assert_eq!(source.log_segment(), &original_segment);
+        engine.assert_no_io();
 
         // WHEN: retry publication from the same input snapshot.
         let result = source.publish(&engine, &committer).unwrap();
 
         // THEN: retry commit 2 and return published paths for both commits.
+        let retry_report = latest_publish_report(&reporter, 2);
+        assert_eq!(retry_report.outcome, PublishOutcome::Success);
+        assert_eq!(retry_report.num_commits_submitted, 1);
+        assert_eq!(retry_report.num_metadata_lookups, 2);
+        assert_phase_outcomes(&retry_report, Some(Success), Some(Success));
+        assert_ne!(report.ctx.operation_id, retry_report.ctx.operation_id);
         assert_eq!(*committer.calls.borrow(), vec![vec![2], vec![2]]);
         assert_eq!(result.log_segment().listed.max_published_version, Some(2));
         assert_published_references_match_storage(&result, &engine);
         assert_eq!(source.log_segment(), &original_segment);
+    }
+
+    #[test]
+    fn test_publish_committer_error_retains_full_batch_after_partial_publication() {
+        // GIVEN: two unpublished commits and a committer that writes one destination then fails.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let source = snapshot_with_staged_commits(None, None, false);
+        let engine = SyncEngine::in_memory();
+        let committer = RecordingPublishCommitter {
+            fail_once: Cell::new(true),
+            publish_first_before_failure: true,
+            ..Default::default()
+        };
+
+        // WHEN: the committer returns an error after publishing only commit 1.
+        let result = source.publish(&engine, &committer);
+
+        // THEN: the report retains the full request and excludes the skipped reference update.
+        assert_result_error_with_message(result, "injected publication failure");
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 2);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, Some(Fail), None);
+        let storage = engine.storage_handler();
+        let log_root = &source.log_segment().log_root;
+        assert!(
+            storage
+                .head(&log_root.join("00000000000000000001.json").unwrap())
+                .is_ok()
+        );
+        assert!(
+            storage
+                .head(&log_root.join("00000000000000000002.json").unwrap())
+                .is_err()
+        );
+        assert_eq!(source.log_segment().listed.max_published_version, None);
+    }
+
+    #[test]
+    fn test_publish_snapshot_construction_failure_retains_completed_lookups() {
+        // GIVEN: an inconsistent retained CRC that fails returned-snapshot validation.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let mut source = snapshot_with_staged_commits(None, None, false);
+        Arc::get_mut(&mut source).unwrap().crc = SnapshotCrc::try_new(
+            Some(Arc::new(Crc {
+                version: 3,
+                ..Default::default()
+            })),
+            3,
+            Some(0),
+        )
+        .unwrap();
+        let engine = engine_with_published_commits();
+
+        // WHEN: the committer and both HEAD requests succeed, then snapshot construction fails.
+        let result = source.publish(&engine, &RecordingPublishCommitter::default());
+
+        // THEN: the reference-update phase includes snapshot construction and retains its work.
+        assert_result_error_with_message(result, "CRC version 3 is ahead of snapshot version 2");
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 2);
+        assert_eq!(report.num_metadata_lookups, 2);
+        assert_phase_outcomes(&report, Some(Success), Some(Fail));
     }
 
     #[rstest]
@@ -2386,6 +2899,8 @@ mod tests {
         #[case] calls_per_attempt: usize,
     ) {
         // GIVEN: commit 1 exists, but commit 2 is missing from storage.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let source = snapshot_with_staged_commits(max_published_version, None, false);
         let engine = engine_with_published_commits();
         let original_segment = source.log_segment().clone();
@@ -2401,6 +2916,15 @@ mod tests {
         let result = source.publish(&engine, &committer);
 
         // THEN: report the missing file and leave the original segment unchanged.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, calls_per_attempt as u64);
+        assert_eq!(report.num_metadata_lookups, 2);
+        assert_phase_outcomes(
+            &report,
+            (calls_per_attempt > 0).then_some(Success),
+            Some(Fail),
+        );
         assert!(matches!(
             result,
             Err(Error::Kernel(KernelError::FileNotFound(_)))
@@ -2415,6 +2939,10 @@ mod tests {
         let published = source.publish(&engine, &committer).unwrap();
 
         // THEN: return destination metadata, repeating publication if it was needed.
+        let retry_report = latest_publish_report(&reporter, 2);
+        assert_eq!(retry_report.outcome, PublishOutcome::Success);
+        assert_eq!(retry_report.num_metadata_lookups, 2);
+        assert_ne!(report.ctx.operation_id, retry_report.ctx.operation_id);
         assert_published_references_match_storage(&published, &engine);
         assert_eq!(
             *committer.calls.borrow(),
@@ -2431,6 +2959,8 @@ mod tests {
         #[case] error: &str,
     ) {
         // GIVEN: commit 2 needs publishing, with a non-catalog table or FileSystemCommitter.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(Some(1), None, false);
         if !catalog_managed {
             Arc::get_mut(&mut source).unwrap().table_configuration =
@@ -2446,11 +2976,21 @@ mod tests {
         } else {
             &filesystem
         };
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: attempt to publish the snapshot.
-        let result = source.publish(&PanicEngine, committer);
+        let result = source.publish(&engine, committer);
 
         // THEN: reject the unsupported table or committer before copying any files.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(
+            report.table_type,
+            TableType::from_catalog_managed(catalog_managed)
+        );
+        assert_eq!(report.num_commits_submitted, 0);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, None, None);
         assert_result_error_with_message(result, error);
         assert!(recording.calls.borrow().is_empty());
     }
@@ -2460,6 +3000,8 @@ mod tests {
     #[case::missing_snapshot_version(false, "must end with snapshot version")]
     fn test_publish_rejects_missing_commit_versions(#[case] gap: bool, #[case] error: &str) {
         // GIVEN: a version 2 snapshot whose unpublished commit versions are [0, 2] or [1].
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(None, None, false);
         let files = &mut Arc::get_mut(&mut source)
             .unwrap()
@@ -2475,11 +3017,17 @@ mod tests {
             files.pop();
         }
         let committer = RecordingPublishCommitter::default();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: attempt to publish with a missing version or missing final commit.
-        let result = source.publish(&PanicEngine, &committer);
+        let result = source.publish(&engine, &committer);
 
         // THEN: reject the incomplete commit list before calling the committer.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::Fail);
+        assert_eq!(report.num_commits_submitted, 0);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, None, None);
         assert_result_error_with_message(result, error);
         assert!(committer.calls.borrow().is_empty());
     }
@@ -2487,6 +3035,8 @@ mod tests {
     #[test]
     fn test_publish_returns_original_filesystem_snapshot() {
         // GIVEN: a filesystem-managed snapshot containing only published commit paths.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut source = snapshot_with_staged_commits(Some(2), None, false);
         let engine = engine_with_published_commits();
         let snapshot = Arc::get_mut(&mut source).unwrap();
@@ -2496,16 +3046,23 @@ mod tests {
             .build();
         snapshot.log_segment = snapshot
             .log_segment
-            .new_as_published(&engine, Some(2))
+            .new_as_published(&engine, Some(2), &mut 0)
             .unwrap()
             .unwrap();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: call publish without any catalog commits to copy.
         let result = source
-            .publish(&PanicEngine, &FileSystemCommitter::new())
+            .publish(&engine, &FileSystemCommitter::new())
             .unwrap();
 
         // THEN: return the original snapshot.
+        let report = latest_publish_report(&reporter, 1);
+        assert_eq!(report.outcome, PublishOutcome::NoOp);
+        assert_eq!(report.table_type, TableType::PathBased);
+        assert_eq!(report.num_commits_submitted, 0);
+        assert_eq!(report.num_metadata_lookups, 0);
+        assert_phase_outcomes(&report, None, None);
         assert!(Arc::ptr_eq(&source, &result));
     }
 
@@ -2679,7 +3236,12 @@ mod tests {
 
         let engine = SyncEngine::new();
         let storage = engine.storage_handler();
-        let cp = LastCheckpointHint::try_read(storage.as_ref(), &url).unwrap();
+        let cp = LastCheckpointHint::try_read(
+            storage.as_ref(),
+            &url,
+            &SnapshotLoadMetricContext::for_test(),
+        )
+        .unwrap();
         assert!(cp.is_none());
     }
 
@@ -2733,8 +3295,12 @@ mod tests {
         let engine = SyncEngine::new_with_store(store);
         let storage = engine.storage_handler();
         let url = Url::parse("memory:///invalid/").expect("valid url");
-        let invalid =
-            LastCheckpointHint::try_read(storage.as_ref(), &url).expect("read last checkpoint");
+        let invalid = LastCheckpointHint::try_read(
+            storage.as_ref(),
+            &url,
+            &SnapshotLoadMetricContext::for_test(),
+        )
+        .expect("read last checkpoint");
         assert!(invalid.is_none())
     }
 
@@ -2768,8 +3334,12 @@ mod tests {
         // valid, invalid and valid with tags.
         for (path_prefix, _, expected_result) in test_cases {
             let url = Url::parse(&format!("memory:///{path_prefix}/")).expect("valid url");
-            let result =
-                LastCheckpointHint::try_read(storage.as_ref(), &url).expect("read last checkpoint");
+            let result = LastCheckpointHint::try_read(
+                storage.as_ref(),
+                &url,
+                &SnapshotLoadMetricContext::for_test(),
+            )
+            .expect("read last checkpoint");
             assert_eq!(result, expected_result);
         }
     }
@@ -2860,27 +3430,30 @@ mod tests {
 
         let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
 
-        assert_eq!(snapshot.get_domain_metadata("domain1", &engine)?, None);
         assert_eq!(
-            snapshot.get_domain_metadata("domain2", &engine)?,
+            snapshot.get_domain_metadata("domain1", &engine, None)?,
+            None
+        );
+        assert_eq!(
+            snapshot.get_domain_metadata("domain2", &engine, None)?,
             Some("domain2_commit1".to_string())
         );
         assert_eq!(
-            snapshot.get_domain_metadata("domain3", &engine)?,
+            snapshot.get_domain_metadata("domain3", &engine, None)?,
             Some("domain3_commit0".to_string())
         );
         let err = snapshot
-            .get_domain_metadata("delta.domain3", &engine)
+            .get_domain_metadata("delta.domain3", &engine, None)
             .unwrap_err();
         assert!(matches!(err, KernelError::Generic(msg) if
                 msg == "User DomainMetadata are not allowed to use system-controlled 'delta.*' domain"));
 
         assert_eq!(
-            snapshot.get_domain_metadata_internal("delta.domain3", &engine)?,
+            snapshot.get_domain_metadata_internal("delta.domain3", &engine, None)?,
             Some("domain3_commit1".to_string())
         );
 
-        let mut metadata = snapshot.get_all_domain_metadata(&engine)?;
+        let mut metadata = snapshot.get_all_domain_metadata(&engine, None)?;
         metadata.sort_by(|a, b| a.domain().cmp(b.domain()));
 
         let mut expected = vec![
@@ -2950,7 +3523,7 @@ mod tests {
         .await;
 
         let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-        let result = snapshot.get_row_tracking_high_water_mark(&engine);
+        let result = snapshot.get_row_tracking_high_water_mark(&engine, None);
         if let Some(expected_error) = expected_error {
             assert_result_error_with_message(result, expected_error);
         } else {
@@ -3637,7 +4210,7 @@ mod tests {
             .commit(&engine)
             .unwrap();
         let snapshot = Snapshot::builder_for("memory:///").build(&engine).unwrap();
-        let result = snapshot.get_clustering_column_infos(&engine).unwrap();
+        let result = snapshot.get_clustering_column_infos(&engine, None).unwrap();
 
         match expected_logical {
             None => assert_eq!(result, None),

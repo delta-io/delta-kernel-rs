@@ -1,7 +1,7 @@
 //! Metrics tests for snapshot loading and on-demand snapshot APIs.
 //!
-//! Each test builds a table in a known state, attaches a `CountingReporter`, and asserts the
-//! exact metric counters a real connector would observe.
+//! These tests build tables in known states and check the metric events and counters a connector
+//! observes.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,8 +13,12 @@ use delta_kernel::arrow::array::Int32Array;
 use delta_kernel::committer::FileSystemCommitter;
 #[cfg(feature = "internal-api")]
 use delta_kernel::crc::Crc;
-use delta_kernel::metrics::SnapshotLoadType;
+use delta_kernel::metrics::{
+    CheckpointHintOutcome, LastCheckpointReadOutcome, MetricEvent, SnapshotLoadType,
+};
+use delta_kernel::object_store::ObjectStoreExt;
 use delta_kernel::object_store::local::LocalFileSystem;
+use delta_kernel::object_store::path::Path;
 use delta_kernel::snapshot::IncrementalReplay;
 #[cfg(feature = "internal-api")]
 use delta_kernel::snapshot::{PublicationWatermark, SnapshotHint, SnapshotHintFreshness};
@@ -23,15 +27,135 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{KernelError, KernelResult, Snapshot};
 use rstest::rstest;
+use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 #[cfg(feature = "internal-api")]
 use test_utils::table_builder::{FeatureSet, LastCheckpointHintState};
 use test_utils::{
-    CountingReporter, SnapshotCompletionStatus, insert_data, test_table_setup, test_table_setup_mt,
+    CapturingReporter, CountingReporter, SnapshotCompletionStatus, delta_path_for_version,
+    insert_data, install_thread_local_metrics_reporter, test_table_setup, test_table_setup_mt,
 };
 use url::Url;
 
 use super::{LogState, TestTableBuilder, insert_rows, measuring_engine, simple_schema};
+
+/// A hint can parse successfully even when the build uses another checkpoint or recovery fails.
+#[rstest]
+#[case::matching(3, None, &[3], None, Some(4), CheckpointHintOutcome::UsedHint)]
+#[case::newer(1, None, &[1, 3], None, Some(4), CheckpointHintOutcome::UsedNewerCheckpoint)]
+#[case::different_instance(3, Some(2), &[3], None, Some(4), CheckpointHintOutcome::UsedDifferentCheckpoint)]
+#[case::older_checkpoint(3, None, &[1], None, Some(4), CheckpointHintOutcome::Recovered)]
+#[case::missing_commit(3, None, &[1], Some(2), Some(4), CheckpointHintOutcome::RecoveryFailed)]
+#[case::hint_ahead_of_latest(7, None, &[], None, None, CheckpointHintOutcome::RecoveryFailed)]
+#[case::target_before_hint(3, None, &[3], None, Some(2), CheckpointHintOutcome::NotEvaluated)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_reports_how_it_used_a_readable_checkpoint_hint(
+    #[case] hinted_version: u64,
+    #[case] hinted_parts: Option<u32>,
+    #[case] checkpoints: &[u64],
+    #[case] missing_commit: Option<u64>,
+    #[case] target: Option<u64>,
+    #[case] expected: CheckpointHintOutcome,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: The hint parses even when its checkpoint differs from the files in storage.
+    let table = TestTableBuilder::new()
+        .with_log_state(
+            LogState::with_latest_version(5).with_checkpoint_at(checkpoints.iter().copied()),
+        )
+        .build()?;
+    let mut hint = json!({"version": hinted_version, "size": 1});
+    if let Some(parts) = hinted_parts {
+        hint["parts"] = parts.into();
+    }
+    table
+        .store()
+        .put(
+            &Path::from("_delta_log/_last_checkpoint"),
+            hint.to_string().into(),
+        )
+        .await?;
+    if let Some(missing) = missing_commit {
+        table
+            .store()
+            .delete(&delta_path_for_version(missing, "json"))
+            .await?;
+    }
+
+    // WHEN: A snapshot build reads the hint and tries to reach its target.
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let builder = Snapshot::builder_for(table.table_root());
+    let snapshot = match target {
+        Some(version) => builder.at_version(version),
+        None => builder,
+    }
+    .build(&table.engine());
+
+    // THEN: The file read succeeds in every case. Only the build event reports the selection or
+    // recovery.
+    let success = expected != CheckpointHintOutcome::RecoveryFailed;
+    assert_eq!(snapshot.is_ok(), success, "{snapshot:?}");
+    let events = reporter.events();
+    let reads: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MetricEvent::LastCheckpointReadCompleted(e) => Some(e.outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads, [LastCheckpointReadOutcome::Success]);
+    let builds: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MetricEvent::SnapshotBuildSuccess(e) => Some((true, e.checkpoint_hint_outcome)),
+            MetricEvent::SnapshotBuildFailure(e) => Some((false, e.checkpoint_hint_outcome)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(builds, [(success, expected)]);
+    Ok(())
+}
+
+/// A reader without manifest support reports the hint as invalid and can still build the snapshot.
+#[cfg(not(feature = "adaptive-metadata-in-dev"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_ignores_unsupported_manifest_hint() -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: The manifest and a classic checkpoint have the same version.
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(4).with_checkpoint_at([3]))
+        .build()?;
+    let hint = json!({"version": 3, "size": 1, "checkpointType": "AdaptiveMetadataTree",
+                      "amtCheckpoint": {"manifestCommitVersion": 3}});
+    table
+        .store()
+        .put(
+            &Path::from("_delta_log/_last_checkpoint"),
+            hint.to_string().into(),
+        )
+        .await?;
+
+    // WHEN: A reader without manifest support builds the latest snapshot.
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&table.engine())?;
+
+    // THEN: Ordinary discovery succeeds independently of the unsupported hint.
+    assert_eq!(snapshot.version(), 4);
+    let events = reporter.events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, MetricEvent::LastCheckpointReadCompleted(e)
+        if e.outcome == LastCheckpointReadOutcome::Invalid))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, MetricEvent::SnapshotBuildSuccess(e)
+        if e.checkpoint_hint_outcome == CheckpointHintOutcome::NotEvaluated))
+    );
+    Ok(())
+}
 
 fn assert_full_snapshot_completed(reporter: &CountingReporter) {
     assert_eq!(
@@ -67,6 +191,7 @@ fn external_snapshot_hint_api_builds_without_storage_io() -> delta_kernel::Resul
         snapshot.log_segment().checkpoint_hint().cloned(),
         snapshot.crc_at_version().cloned(),
         SnapshotHintFreshness::Latest,
+        None,
     )?;
     reporter.reset();
 
@@ -195,6 +320,7 @@ fn external_snapshot_hint_accepts_parsed_advanced_crc() -> delta_kernel::Result<
         snapshot.log_segment().checkpoint_hint().cloned(),
         Some(parsed_crc),
         SnapshotHintFreshness::Latest,
+        None,
     )?;
     reporter.reset();
 
@@ -342,8 +468,7 @@ fn snapshot_at_checkpoint_tip_emits_expected_metrics() -> delta_kernel::Result<(
 // Scenario 4: log compaction covering early commits + one tail commit
 // ============================================================================
 
-/// Snapshot loading reports listed compactions but reconstructs state from original commits.
-
+/// Snapshot loading reads the listed compaction in place of the commits it covers.
 #[tokio::test]
 async fn snapshot_with_log_compaction_emits_expected_metrics() -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
@@ -368,8 +493,16 @@ async fn snapshot_with_log_compaction_emits_expected_metrics() -> delta_kernel::
     assert_eq!(reporter.checkpoint_files.get(), 0);
     assert_eq!(reporter.compaction_files.get(), 1);
 
-    assert_eq!(reporter.json_read_calls.get(), 1);
-    assert_eq!(reporter.json_files_read.get(), 4);
+    // With adaptiveMetadata support, a cover containing a compaction makes replay read the newest
+    // commit on its own before the older files.
+    let expected_json_read_calls = if cfg!(feature = "adaptive-metadata-in-dev") {
+        2
+    } else {
+        1
+    };
+    assert_eq!(reporter.json_read_calls.get(), expected_json_read_calls);
+    // Commit 3 plus the 0..=2 compaction.
+    assert_eq!(reporter.json_files_read.get(), 2);
     assert_eq!(reporter.parquet_read_calls.get(), 0);
 
     Ok(())
@@ -402,7 +535,7 @@ async fn snapshot_with_crc_at_target_version_skips_json_replay() -> delta_kernel
     assert_eq!(reporter.json_read_calls.get(), 0);
     assert_eq!(reporter.parquet_read_calls.get(), 0);
     // Two storage reads: (1) _last_checkpoint hint attempt (file absent for this table),
-    // (2) the CRC file itself. Both go through StorageHandler::read_files.
+    // (2) the CRC file itself. Both go through StorageHandler::read_small_file.
     assert_eq!(reporter.storage_read_calls.get(), 2);
     // Listing sees both the commit file and the CRC file
     assert_eq!(reporter.list_calls.get(), 1);

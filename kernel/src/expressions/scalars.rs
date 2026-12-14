@@ -8,7 +8,6 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use delta_kernel_derive::internal_api;
 use derive_more::From;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 use strum::AsRefStr;
 
 use crate::error::add_scalar_path_context;
@@ -17,7 +16,7 @@ use crate::schema::IntervalYearToMonthType::{IntervalMonth, IntervalYear, Interv
 use crate::schema::derive_macro_utils::{GetStructField, ToDataType};
 use crate::schema::{
     ArrayType, DataType, DecimalType, IntervalDayToSecondType, IntervalFieldRange,
-    IntervalYearToMonthType, MapType, PrimitiveType, StructField, StructType, parse_interval_type,
+    IntervalYearToMonthType, MapType, PrimitiveType, SchemaRef, StructField, parse_interval_type,
 };
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
@@ -33,7 +32,7 @@ pub(crate) trait IntoScalar: Into<Scalar> + ToDataType {}
 
 impl<T: Into<Scalar> + ToDataType> IntoScalar for T {}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DecimalData {
     bits: i128,
     ty: DecimalType,
@@ -42,9 +41,8 @@ pub struct DecimalData {
 /// A year-month interval value stored as a signed month count and an ANSI qualifier.
 ///
 /// For example, `INTERVAL '2' YEAR` is stored as 24 months with the `YEAR` qualifier.
-/// Construction and deserialization reject `YEAR` values that are not whole multiples of 12 months.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "RawIntervalYearMonthData")]
+/// Construction rejects `YEAR` values that are not whole multiples of 12 months.
+#[derive(Debug, Clone, PartialEq)]
 pub struct IntervalYearMonthData {
     months: i32,
     ty: IntervalYearToMonthType,
@@ -85,26 +83,9 @@ impl From<i32> for IntervalYearMonthData {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename = "IntervalYearMonthData")]
-struct RawIntervalYearMonthData {
-    months: i32,
-    ty: IntervalYearToMonthType,
-}
-
-impl TryFrom<RawIntervalYearMonthData> for IntervalYearMonthData {
-    type Error = KernelError;
-
-    fn try_from(raw: RawIntervalYearMonthData) -> KernelResult<Self> {
-        Self::try_new(raw.months, raw.ty)
-    }
-}
-
 /// A day-time interval value stored as signed microseconds and an ANSI qualifier.
-/// Construction and deserialization reject values containing a fraction of the qualifier's
-/// end unit.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "RawIntervalDayTimeData")]
+/// Construction rejects values containing a fraction of the qualifier's end unit.
+#[derive(Debug, Clone, PartialEq)]
 pub struct IntervalDayTimeData {
     micros: i64,
     ty: IntervalDayToSecondType,
@@ -146,21 +127,6 @@ impl From<i64> for IntervalDayTimeData {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename = "IntervalDayTimeData")]
-struct RawIntervalDayTimeData {
-    micros: i64,
-    ty: IntervalDayToSecondType,
-}
-
-impl TryFrom<RawIntervalDayTimeData> for IntervalDayTimeData {
-    type Error = KernelError;
-
-    fn try_from(raw: RawIntervalDayTimeData) -> KernelResult<Self> {
-        Self::try_new(raw.micros, raw.ty)
-    }
-}
-
 impl DecimalData {
     pub fn try_new(bits: impl Into<i128>, ty: DecimalType) -> KernelResult<Self> {
         let bits = bits.into();
@@ -199,7 +165,7 @@ fn get_decimal_precision(value: i128) -> u8 {
     value.unsigned_abs().checked_ilog10().map_or(0, |p| p + 1) as _
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ArrayData {
     tpe: ArrayType,
     /// This exists currently for literal list comparisons, but should not be depended on see below
@@ -277,7 +243,7 @@ impl<T: IntoScalar> From<Vec<Option<T>>> for ArrayData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MapData {
     data_type: MapType,
     pairs: Vec<(Scalar, Scalar)>,
@@ -368,32 +334,46 @@ impl<K: IntoScalar, V: IntoScalar> From<HashMap<K, Option<V>>> for MapData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Values for a struct with a shared schema.
+#[derive(Debug, Clone)]
 pub struct StructData {
-    fields: Vec<StructField>,
+    schema: SchemaRef,
     values: Vec<Scalar>,
 }
 
 impl StructData {
-    /// Try to create a new struct data with the given fields and values.
+    /// Creates struct data from a shared schema and values in field order.
     ///
     /// This will return an error:
     /// - if the number of fields and values do not match
     /// - if the data types of the values do not match the data types of the fields
     /// - if a null value is assigned to a non-nullable field
-    pub fn try_new(fields: Vec<StructField>, values: Vec<Scalar>) -> KernelResult<Self> {
+    pub fn try_new(schema: SchemaRef, values: Vec<Scalar>) -> KernelResult<Self> {
         require!(
-            fields.len() == values.len(),
+            schema.num_fields() == values.len(),
             KernelError::invalid_struct_data(format!(
                 "Incorrect number of values for Struct fields, expected {} got {}",
-                fields.len(),
+                schema.num_fields(),
                 values.len()
             ))
         );
 
-        for (f, a) in fields.iter().zip(&values) {
+        for (f, a) in schema.fields().zip(&values) {
+            let matches_type = match (f.data_type(), a) {
+                (expected, Scalar::Null(actual)) => expected == actual,
+                (DataType::Array(expected), Scalar::Array(actual)) => {
+                    expected.as_ref() == actual.array_type()
+                }
+                (DataType::Map(expected), Scalar::Map(actual)) => {
+                    expected.as_ref() == actual.map_type()
+                }
+                (DataType::Struct(expected), Scalar::Struct(actual)) => {
+                    expected.as_ref() == actual.schema.as_ref()
+                }
+                _ => f.data_type() == &a.data_type(),
+            };
             require!(
-                f.data_type() == &a.data_type(),
+                matches_type,
                 KernelError::invalid_struct_data(format!(
                     "Incorrect datatype for Struct field {:?}, expected {} got {}",
                     f.name(),
@@ -412,32 +392,42 @@ impl StructData {
             );
         }
 
-        Ok(Self { fields, values })
+        Ok(Self { schema, values })
     }
 
     /// Infallible constructor used by `From<T>` where `schema` and `values` are produced using
     /// [`ToSchema`](delta_kernel::schema::ToSchema) and `Into<Scalar>`. Does not re-validate types
     /// or lengths.
     #[internal_api]
-    pub(crate) fn from_values_unchecked(schema: StructType, values: Vec<Scalar>) -> Self {
-        Self {
-            fields: schema.into_fields().collect(),
-            values,
-        }
+    pub(crate) fn from_values_unchecked(schema: SchemaRef, values: Vec<Scalar>) -> Self {
+        Self { schema, values }
     }
 
-    pub fn fields(&self) -> &[StructField] {
-        &self.fields
+    /// Returns the shared schema of this struct.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    pub fn fields(&self) -> impl ExactSizeIterator<Item = &StructField> + DoubleEndedIterator {
+        self.schema.fields()
     }
 
     pub fn values(&self) -> &[Scalar] {
         &self.values
     }
 
-    /// Consume this struct and return its fields and values.
+    /// Consume this struct and return its shared schema and values.
     #[internal_api]
-    pub(crate) fn into_parts(self) -> (Vec<StructField>, Vec<Scalar>) {
-        (self.fields, self.values)
+    pub(crate) fn into_parts(self) -> (SchemaRef, Vec<Scalar>) {
+        (self.schema, self.values)
+    }
+}
+
+impl PartialEq for StructData {
+    fn eq(&self, other: &Self) -> bool {
+        // StructType equality ignores field order; struct values are positional.
+        (Arc::ptr_eq(&self.schema, &other.schema) || self.fields().eq(other.fields()))
+            && self.values == other.values
     }
 }
 
@@ -446,7 +436,7 @@ impl StructData {
 ///
 /// NOTE: `PartialEq` uses physical (structural) comparison semantics.
 /// For SQL NULL semantics, use [`Scalar::logical_eq`] or [`Scalar::logical_partial_cmp`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, AsRefStr, From)]
+#[derive(Debug, Clone, PartialEq, AsRefStr, From)]
 #[strum(serialize_all = "snake_case")]
 pub enum Scalar {
     /// 32bit integer
@@ -528,7 +518,7 @@ impl Scalar {
             Self::Binary(_) => DataType::BINARY,
             Self::Decimal(d) => DataType::from(*d.ty()),
             Self::Null(data_type) => data_type.clone(),
-            Self::Struct(data) => DataType::struct_type_unchecked(data.fields.clone()),
+            Self::Struct(data) => data.schema.as_ref().clone().into(),
             Self::Array(data) => data.tpe.clone().into(),
             Self::Map(data) => data.data_type.clone().into(),
         }
@@ -692,7 +682,7 @@ impl Display for Scalar {
             Self::Struct(data) => {
                 write!(f, "{{")?;
                 let mut delim = "";
-                for (value, field) in data.values.iter().zip(data.fields.iter()) {
+                for (value, field) in data.values.iter().zip(data.fields()) {
                     write!(f, "{delim}{}: {value}", field.name)?;
                     delim = ", ";
                 }
@@ -878,6 +868,7 @@ impl_try_from_scalar!(
     (Double, f64),
     (Boolean, bool),
     (String, String),
+    (String, Arc<String>),
     (Binary, bytes::Bytes),
     (Decimal, DecimalData),
     (IntervalYearMonth, IntervalYearMonthData),
@@ -895,10 +886,12 @@ impl<T: TryFrom<Scalar, Error = KernelError> + ToDataType> TryFrom<Scalar> for O
     fn try_from(scalar: Scalar) -> KernelResult<Self> {
         match scalar {
             Scalar::Null(data_type) => {
-                let expected = T::to_data_type();
                 require!(
-                    data_type == expected,
-                    KernelError::scalar_conversion(expected.kind_name(), data_type.kind_name())
+                    T::matches_data_type(&data_type),
+                    KernelError::scalar_conversion(
+                        T::to_data_type().kind_name(),
+                        data_type.kind_name()
+                    )
                 );
                 Ok(None)
             }
@@ -1382,6 +1375,7 @@ fn parse_day_time_micros(raw: &str) -> Option<i64> {
 mod tests {
     use std::f32::consts::PI;
     use std::fmt::Debug;
+    use std::sync::LazyLock;
 
     use bytes::Bytes;
     use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData};
@@ -1390,7 +1384,9 @@ mod tests {
     use super::*;
     use crate::Predicate as Pred;
     use crate::expressions::{BinaryPredicateOp, col, lit};
-    use crate::schema::{ToSchema, schema};
+    use crate::schema::{
+        ColumnNamesAndTypes, StructType, ToSchema, lazy_schema_ref, schema, schema_ref,
+    };
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -2159,54 +2155,6 @@ mod tests {
     }
 
     #[rstest]
-    fn interval_year_month_deserialization_rejects_unaligned_years(
-        #[values(13, -13, i32::MIN, i32::MAX)] months: i32,
-        #[values(false, true)] inside_scalar: bool,
-    ) {
-        let payload = serde_json::json!({ "months": months, "ty": "interval year" });
-        let err = if inside_scalar {
-            serde_json::from_value::<Scalar>(serde_json::json!({ "IntervalYearMonth": payload }))
-                .unwrap_err()
-        } else {
-            serde_json::from_value::<IntervalYearMonthData>(payload).unwrap_err()
-        };
-        assert!(err.to_string().contains("not divisible by 12"));
-    }
-
-    #[rstest]
-    #[case::year_zero(0, IntervalYearToMonthType::IntervalYear)]
-    #[case::year_positive(24, IntervalYearToMonthType::IntervalYear)]
-    #[case::year_negative(-24, IntervalYearToMonthType::IntervalYear)]
-    #[case::year_min_aligned(-2_147_483_640, IntervalYearToMonthType::IntervalYear)]
-    #[case::year_max_aligned(2_147_483_640, IntervalYearToMonthType::IntervalYear)]
-    #[case::month_positive(13, IntervalYearToMonthType::IntervalMonth)]
-    #[case::month_negative(-13, IntervalYearToMonthType::IntervalMonth)]
-    #[case::month_min(i32::MIN, IntervalYearToMonthType::IntervalMonth)]
-    #[case::month_max(i32::MAX, IntervalYearToMonthType::IntervalMonth)]
-    #[case::full_positive(13, IntervalYearToMonthType::IntervalYearToMonth)]
-    #[case::full_negative(-13, IntervalYearToMonthType::IntervalYearToMonth)]
-    #[case::full_min(i32::MIN, IntervalYearToMonthType::IntervalYearToMonth)]
-    #[case::full_max(i32::MAX, IntervalYearToMonthType::IntervalYearToMonth)]
-    fn interval_year_month_serde_preserves_payload_and_qualifier(
-        #[case] months: i32,
-        #[case] ty: IntervalYearToMonthType,
-        #[values(false, true)] inside_scalar: bool,
-    ) {
-        let payload = serde_json::json!({ "months": months, "ty": ty });
-        if inside_scalar {
-            let serialized = serde_json::json!({ "IntervalYearMonth": payload });
-            let scalar: Scalar = serde_json::from_value(serialized.clone()).unwrap();
-            assert_eq!(scalar, Scalar::interval_year_month(months, ty).unwrap());
-            assert_eq!(serde_json::to_value(scalar).unwrap(), serialized);
-        } else {
-            let data: IntervalYearMonthData = serde_json::from_value(payload.clone()).unwrap();
-            assert_eq!(data.months(), months);
-            assert_eq!(data.ty(), &ty);
-            assert_eq!(serde_json::to_value(data).unwrap(), payload);
-        }
-    }
-
-    #[rstest]
     fn interval_day_time_payload_requires_end_unit_alignment(
         #[values(
             0,
@@ -2235,12 +2183,6 @@ mod tests {
     ) {
         let payload = IntervalDayTimeData::try_new(micros, dtype);
         let scalar = Scalar::interval_day_time(micros, dtype);
-        let serialized_data = serde_json::json!({ "micros": micros, "ty": dtype });
-        let deserialized_data =
-            serde_json::from_value::<IntervalDayTimeData>(serialized_data.clone());
-        let deserialized_scalar = serde_json::from_value::<Scalar>(
-            serde_json::json!({ "IntervalDayTime": serialized_data }),
-        );
         if micros % dtype.unit_micros() != 0 {
             assert!(matches!(
                 payload.unwrap_err(),
@@ -2250,18 +2192,6 @@ mod tests {
                 scalar.unwrap_err(),
                 KernelError::InvalidInterval(_)
             ));
-            assert!(
-                deserialized_data
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not divisible")
-            );
-            assert!(
-                deserialized_scalar
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not divisible")
-            );
             return;
         }
         let data = payload.unwrap();
@@ -2269,8 +2199,6 @@ mod tests {
         assert_eq!(data.micros(), micros);
         assert_eq!(data.ty(), &dtype);
         assert_eq!(scalar.data_type(), DataType::interval_day_time(dtype));
-        assert_eq!(deserialized_data.unwrap(), data);
-        assert_eq!(deserialized_scalar.unwrap(), scalar);
     }
 
     #[rstest]
@@ -2280,48 +2208,6 @@ mod tests {
         let data = IntervalDayTimeData::from(micros);
         assert_eq!(data.micros(), micros);
         assert_eq!(data.ty(), &IntervalDayToSecondType::IntervalDayToSecond);
-    }
-
-    #[rstest]
-    #[case::day_zero(0, IntervalDayToSecondType::IntervalDay)]
-    #[case::day_positive(86_400_000_000, IntervalDayToSecondType::IntervalDay)]
-    #[case::day_negative(-86_400_000_000, IntervalDayToSecondType::IntervalDay)]
-    #[case::day_min_aligned(
-        i64::MIN / 86_400_000_000 * 86_400_000_000,
-        IntervalDayToSecondType::IntervalDay
-    )]
-    #[case::day_max_aligned(
-        i64::MAX / 86_400_000_000 * 86_400_000_000,
-        IntervalDayToSecondType::IntervalDay
-    )]
-    #[case::hour(93_600_000_000, IntervalDayToSecondType::IntervalHour)]
-    #[case::minute(93_780_000_000, IntervalDayToSecondType::IntervalMinute)]
-    #[case::second(93_784_500_000, IntervalDayToSecondType::IntervalSecond)]
-    #[case::day_hour(93_600_000_000, IntervalDayToSecondType::IntervalDayToHour)]
-    #[case::day_minute(93_780_000_000, IntervalDayToSecondType::IntervalDayToMinute)]
-    #[case::day_second(93_784_500_000, IntervalDayToSecondType::IntervalDayToSecond)]
-    #[case::hour_minute(93_780_000_000, IntervalDayToSecondType::IntervalHourToMinute)]
-    #[case::hour_second(93_784_500_000, IntervalDayToSecondType::IntervalHourToSecond)]
-    #[case::minute_second(93_784_500_000, IntervalDayToSecondType::IntervalMinuteToSecond)]
-    #[case::second_min(i64::MIN, IntervalDayToSecondType::IntervalSecond)]
-    #[case::full_max(i64::MAX, IntervalDayToSecondType::IntervalDayToSecond)]
-    fn interval_day_time_serde_preserves_payload_and_qualifier(
-        #[case] micros: i64,
-        #[case] ty: IntervalDayToSecondType,
-        #[values(false, true)] inside_scalar: bool,
-    ) {
-        let payload = serde_json::json!({ "micros": micros, "ty": ty });
-        if inside_scalar {
-            let serialized = serde_json::json!({ "IntervalDayTime": payload });
-            let scalar: Scalar = serde_json::from_value(serialized.clone()).unwrap();
-            assert_eq!(scalar, Scalar::interval_day_time(micros, ty).unwrap());
-            assert_eq!(serde_json::to_value(scalar).unwrap(), serialized);
-        } else {
-            let data: IntervalDayTimeData = serde_json::from_value(payload.clone()).unwrap();
-            assert_eq!(data.micros(), micros);
-            assert_eq!(data.ty(), &ty);
-            assert_eq!(serde_json::to_value(data).unwrap(), payload);
-        }
     }
 
     #[rstest]
@@ -2652,16 +2538,31 @@ mod tests {
         assert_result_error_with_message(i64::try_from(scalar), expected);
     }
 
-    #[test]
-    fn null_option_requires_matching_element_data_type() {
-        assert_eq!(
-            Option::<i32>::try_from(Scalar::null(DataType::INTEGER)).unwrap(),
-            None
-        );
-        assert_result_error_with_message(
-            Option::<i32>::try_from(Scalar::null(DataType::STRING)),
-            "expected integer, found string",
-        );
+    #[rstest]
+    #[case::integer(Option::<i32>::try_from, DataType::INTEGER, None)]
+    #[case::wrong_primitive(Option::<i32>::try_from, DataType::STRING, Some("expected integer, found string"))]
+    #[case::derived_struct(Option::<Address>::try_from, Address::to_schema().into(), None)]
+    #[case::wrong_struct_type(Option::<Address>::try_from, DataType::STRING, Some("expected struct, found string"))]
+    #[case::reordered_fields(Option::<Address>::try_from,
+        schema! { nullable "zip": INTEGER, not_null "city": STRING }.into(), None)]
+    #[case::changed_nullability(Option::<Address>::try_from,
+        schema! { nullable "city": STRING, nullable "zip": INTEGER }.into(),
+        Some("expected struct, found struct"))]
+    #[case::changed_metadata(Option::<Address>::try_from,
+        schema! {
+            (StructField::not_null("city", DataType::STRING).with_metadata([("key", "value")])),
+            nullable "zip": INTEGER,
+        }.into(), Some("expected struct, found struct"))]
+    fn null_option_requires_matching_element_data_type<T: Debug>(
+        #[case] decode: fn(Scalar) -> KernelResult<Option<T>>,
+        #[case] data_type: DataType,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let result = decode(Scalar::null(data_type));
+        match expected_error {
+            Some(message) => assert_result_error_with_message(result, message),
+            None => assert!(result.unwrap().is_none()),
+        }
     }
 
     #[test]
@@ -2686,6 +2587,16 @@ mod tests {
         display_names: Vec<String>,
     }
 
+    #[derive(Debug, PartialEq, ToSchema, IntoStructData, TryFromStructData)]
+    #[schema_snake_case]
+    struct SnakeCaseNullableMaps {
+        first_row_id: i64,
+        #[allow_null_container_values]
+        required_values: HashMap<String, String>,
+        #[allow_null_container_values]
+        optional_values: Option<HashMap<String, String>>,
+    }
+
     #[derive(ToSchema, IntoStructData)]
     struct OptionalFeatures {
         features: Option<Vec<TableFeature>>,
@@ -2698,8 +2609,17 @@ mod tests {
     }
 
     impl ToSchema for NullableMapValues {
-        fn to_schema() -> StructType {
-            schema! { not_null "values": { STRING => nullable STRING } }
+        fn schema_ref() -> &'static SchemaRef {
+            static SCHEMA_INFO: LazyLock<SchemaRef> = lazy_schema_ref! {
+                not_null "values": { STRING => nullable STRING }
+            };
+            &SCHEMA_INFO
+        }
+
+        fn leaf_columns() -> &'static ColumnNamesAndTypes {
+            static LEAF_COLUMNS: LazyLock<ColumnNamesAndTypes> =
+                LazyLock::new(|| NullableMapValues::schema_ref().leaves(None));
+            &LEAF_COLUMNS
         }
     }
 
@@ -2725,6 +2645,72 @@ mod tests {
         assert_round_trip(test_person(), Person::to_schema());
     }
 
+    #[rstest]
+    #[case::absent(false)]
+    #[case::present(true)]
+    fn snake_case_struct_conversion_drops_null_map_values(#[case] present: bool) {
+        // GIVEN: snake_case fields and nullable map values, including a null entry.
+        let values = HashMap::from([
+            ("kept".to_string(), Some("value".to_string())),
+            ("dropped".to_string(), None),
+        ]);
+        let optional = if present {
+            Scalar::from(values.clone())
+        } else {
+            Scalar::null(MapType::new(DataType::STRING, DataType::STRING, true))
+        };
+        let data = StructData::try_new(
+            SnakeCaseNullableMaps::schema_ref().clone(),
+            vec![1i64.into(), Scalar::from(values), optional],
+        )
+        .unwrap();
+
+        // WHEN: decoding the struct and encoding it again.
+        let decoded = SnakeCaseNullableMaps::try_from(data).unwrap();
+        let encoded: StructData = SnakeCaseNullableMaps {
+            first_row_id: decoded.first_row_id,
+            required_values: decoded.required_values.clone(),
+            optional_values: decoded.optional_values.clone(),
+        }
+        .into();
+
+        // THEN: null entries are removed, absent maps stay absent, and field names stay snake_case.
+        let expected = HashMap::from([("kept".to_string(), "value".to_string())]);
+        assert_eq!(decoded.first_row_id, 1);
+        assert_eq!(decoded.required_values, expected);
+        assert_eq!(decoded.optional_values, present.then_some(expected));
+        assert_eq!(
+            encoded
+                .fields()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            vec!["first_row_id", "required_values", "optional_values"]
+        );
+        assert_eq!(SnakeCaseNullableMaps::try_from(encoded).unwrap(), decoded);
+    }
+
+    #[rstest]
+    #[case::empty(StructData::try_new(schema_ref! {}, vec![]).unwrap())]
+    #[case::nested(StructData::from(test_person()))]
+    fn struct_data_clone_shares_schema(#[case] data: StructData) {
+        assert!(Arc::ptr_eq(data.schema(), data.clone().schema()));
+    }
+
+    #[test]
+    fn struct_data_equality_preserves_field_order() {
+        let a = StructData::try_new(
+            schema_ref! { not_null "a": INTEGER, not_null "b": INTEGER },
+            vec![1.into(), 1.into()],
+        )
+        .unwrap();
+        let b = StructData::try_new(
+            schema_ref! { not_null "b": INTEGER, not_null "a": INTEGER },
+            vec![1.into(), 1.into()],
+        )
+        .unwrap();
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn derived_struct_conversion_preserves_nullable_map_value_type() {
         let data: StructData = NullableMapValues {
@@ -2735,7 +2721,7 @@ mod tests {
             panic!("expected one map value");
         };
         assert!(values.map_type().value_contains_null());
-        StructData::try_new(data.fields().to_vec(), data.values().to_vec())
+        StructData::try_new(data.schema().clone(), data.values().to_vec())
             .expect("derived value must match its declared schema");
     }
 
@@ -2750,7 +2736,7 @@ mod tests {
             values: values.clone(),
         }
         .into();
-        StructData::try_new(data.fields().to_vec(), data.values().to_vec())
+        StructData::try_new(data.schema().clone(), data.values().to_vec())
             .expect("derived value must match its declared schema");
         match (values, &data.values()[0]) {
             (None, Scalar::Null(_)) => {}
@@ -2788,7 +2774,7 @@ mod tests {
     fn struct_data_rejects_null_for_non_nullable_field() {
         assert_result_error_with_message(
             StructData::try_new(
-                vec![StructField::not_null("value", DataType::STRING)],
+                schema_ref! { not_null "value": STRING },
                 vec![Scalar::null(DataType::STRING)],
             ),
             "Value for non-nullable field \"value\" cannot be null",
@@ -2799,7 +2785,7 @@ mod tests {
     #[case::not_a_struct(Scalar::Long(1), "expected Person, found long")]
     #[case::wrong_field_type(
         Scalar::Struct(StructData::from_values_unchecked(
-            Person::to_schema(),
+            Person::schema_ref().clone(),
             vec![
                 Scalar::from("not an integer"),
                 Scalar::from(Address { city: "NYC".to_string(), zip: None }),
@@ -2815,10 +2801,52 @@ mod tests {
         assert_result_error_with_message(Person::try_from(scalar), expected);
     }
 
+    #[rstest]
+    fn derived_struct_conversion_rejects_unconsumed_manual_schema_fields(
+        #[values(false, true)] wrapped: bool,
+    ) {
+        #[derive(Debug, TryFromStructData)]
+        struct Row {
+            value: i32,
+        }
+
+        impl ToSchema for Row {
+            fn schema_ref() -> &'static SchemaRef {
+                static SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+                    not_null "value": INTEGER,
+                    nullable "zExtra": STRING,
+                    nullable "aExtra": STRING,
+                };
+                &SCHEMA
+            }
+
+            fn leaf_columns() -> &'static ColumnNamesAndTypes {
+                static LEAF_COLUMNS: LazyLock<ColumnNamesAndTypes> =
+                    LazyLock::new(|| Row::schema_ref().leaves(None));
+                &LEAF_COLUMNS
+            }
+        }
+
+        let data = StructData::try_new(
+            Row::schema_ref().clone(),
+            vec![Scalar::Integer(7), Scalar::from("z"), Scalar::from("a")],
+        )
+        .unwrap();
+        let result = if wrapped {
+            Row::try_from(Scalar::Struct(data))
+        } else {
+            Row::try_from(data)
+        };
+        assert_result_error_with_message(
+            result.map(|row| row.value),
+            "expected no additional fields, found fields [\"aExtra\", \"zExtra\"]",
+        );
+    }
+
     #[test]
     fn derived_struct_conversion_requires_exact_field_count() {
         let values = vec![Scalar::from(1)];
-        let struct_data = StructData::from_values_unchecked(Person::to_schema(), values);
+        let struct_data = StructData::from_values_unchecked(Person::schema_ref().clone(), values);
         assert_result_error_with_message(
             Person::try_from(struct_data),
             "expected 3 struct values, found 1 struct values",
@@ -2831,21 +2859,23 @@ mod tests {
         let Scalar::Struct(data) = Scalar::from(person.clone()) else {
             unreachable!()
         };
-        let (mut fields, mut values) = data.into_parts();
+        let (schema, mut values) = data.into_parts();
+        let mut fields: Vec<_> = schema.fields().cloned().collect();
         fields.swap(0, 2);
         values.swap(0, 2);
-        let reordered = StructData::try_new(fields, values).unwrap();
+        let reordered =
+            StructData::try_new(Arc::new(StructType::try_new(fields).unwrap()), values).unwrap();
         assert_eq!(Person::try_from(reordered).unwrap(), person);
     }
 
     #[test]
     fn derived_struct_conversion_builds_nested_error_path_while_unwinding() {
         let address = StructData::from_values_unchecked(
-            Address::to_schema(),
+            Address::schema_ref().clone(),
             vec![Scalar::from(7), Scalar::null(DataType::INTEGER)],
         );
         let person = StructData::from_values_unchecked(
-            Person::to_schema(),
+            Person::schema_ref().clone(),
             vec![
                 Scalar::from(1),
                 Scalar::from(address),
@@ -2861,7 +2891,7 @@ mod tests {
     #[test]
     fn container_conversion_adds_index_to_nested_error_path() {
         let address = StructData::from_values_unchecked(
-            Address::to_schema(),
+            Address::schema_ref().clone(),
             vec![Scalar::from(7), Scalar::null(DataType::INTEGER)],
         );
         let array = ArrayData::try_new(
@@ -2879,7 +2909,7 @@ mod tests {
     fn derived_struct_conversion_checks_null_field_data_type() {
         // `Option::try_from` rejects a typed null whose data type does not match `T`.
         let address = StructData::from_values_unchecked(
-            schema! {
+            schema_ref! {
                 not_null "city": STRING,
                 nullable "zip": STRING,
             },

@@ -7,7 +7,7 @@ use delta_kernel::committer::{
     CommitMetadata, CommitResponse, CommitType, Committer, PublishMetadata,
 };
 #[cfg(feature = "declarative-plans")]
-use delta_kernel::plans::{RelationRef, ScopedPlanExecutor};
+use delta_kernel::plans::{PlanExecutor, RelationRef};
 use delta_kernel::{
     Engine, FileMeta, FilteredEngineData, KernelError as DeltaError, KernelResult,
     KernelResultIterator,
@@ -285,7 +285,7 @@ impl<C: UpdateTableClient + 'static> Committer for UCCommitter<C> {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
@@ -350,7 +350,7 @@ mod tests {
     use delta_kernel::engine::sync::plan::SyncPlanExecutor;
     use delta_kernel::object_store::local::LocalFileSystem;
     #[cfg(feature = "declarative-plans")]
-    use delta_kernel::plans::{PlanBuilder, ScopedPlanExecutor};
+    use delta_kernel::plans::{PlanBuilder, PlanExecutor};
     #[cfg(feature = "declarative-plans")]
     use delta_kernel::schema::schema_ref;
     use delta_kernel::{EngineData, FilteredEngineData, Version};
@@ -445,7 +445,7 @@ mod tests {
             }
             #[cfg(feature = "declarative-plans")]
             CommitStyle::Declarative => {
-                let executor = SyncPlanExecutor::default().get_scoped();
+                let executor = SyncPlanExecutor::default();
                 let actions = values
                     .iter()
                     .enumerate()
