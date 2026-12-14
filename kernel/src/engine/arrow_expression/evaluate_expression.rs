@@ -3133,7 +3133,8 @@ mod tests {
     }
 
     /// An empty string is not valid JSON, so it does not parse to an empty struct. A row that fails
-    /// to parse becomes NULL without affecting the other rows.
+    /// to parse becomes NULL without affecting the other rows. A value of the wrong JSON type nulls
+    /// only its field.
     #[rstest]
     #[case::empty_string(vec![Some("")], vec![true], vec![None])]
     #[case::malformed(vec![Some("{not json")], vec![true], vec![None])]
@@ -3142,15 +3143,20 @@ mod tests {
         vec![true, false],
         vec![None, Some(1)]
     )]
-    #[case::strict_leaf_mismatch(
-        vec![Some(r#"{"a":1}"#), Some(r#"{"a":"not_a_number"}"#)],
-        vec![false, true],
-        vec![Some(1), None]
+    #[case::type_mismatch_nulls_only_its_field(
+        vec![Some(r#"{"a":1}"#), Some(r#"{"a":"not_a_number"}"#), Some(r#"{"a":{"n":1}}"#)],
+        vec![false, false, false],
+        vec![Some(1), None, None]
     )]
     #[case::alternating_bad_and_good(
-        vec![Some("{not json"), Some(r#"{"a":1}"#), Some(r#"{"a":"x"}"#), Some(r#"{"a":2}"#)],
+        vec![Some("{not json"), Some(r#"{"a":1}"#), Some(r#"{"a":"#), Some(r#"{"a":2}"#)],
         vec![true, false, true, false],
         vec![None, Some(1), None, Some(2)]
+    )]
+    #[case::type_mismatch_and_malformed_rows(
+        vec![Some(r#"{"a":[1]}"#), Some("{not json"), Some(r#"{"a":2}"#)],
+        vec![false, true, false],
+        vec![None, None, Some(2)]
     )]
     #[case::sql_nulls_and_bad_rows(
         vec![None, Some("{not json"), Some(r#"{"a":3}"#), None, Some(r#"{}"#)],
@@ -3225,6 +3231,17 @@ mod tests {
         decimal_10_2(-15)
     )]
     #[case::decimal_string(DataType::decimal(10, 2).unwrap(), r#""12.3""#, decimal_10_2(1230))]
+    #[case::decimal_positive_exponent(DataType::decimal(10, 2).unwrap(), "1E+3", decimal_10_2(100_000))]
+    #[case::decimal_zero_exponent(
+        DataType::decimal(20, 10).unwrap(),
+        "0E-10",
+        Arc::new(Decimal128Array::from(vec![0]).with_precision_and_scale(20, 10).unwrap())
+    )]
+    #[case::decimal_long_coefficient(
+        DataType::decimal(10, 0).unwrap(),
+        "123000000000000000000000000000000000000000E-39",
+        Arc::new(Decimal128Array::from(vec![123]).with_precision_and_scale(10, 0).unwrap())
+    )]
     #[case::date(DataType::DATE, r#""2024-02-29""#, Arc::new(Date32Array::from(vec![19_782])))]
     #[case::timestamp_seven_digits(
         DataType::TIMESTAMP,

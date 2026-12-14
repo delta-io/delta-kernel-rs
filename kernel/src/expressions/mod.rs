@@ -517,9 +517,13 @@ pub struct CaseWhenExpression {
 /// # Default engine behavior
 ///
 /// The default engine decodes timestamp, date and decimal leaves as strings and safe-casts them
-/// back, so a bad value in one of those degrades to a NULL for that field alone. A row that fails
-/// to decode for any other reason, such as structurally invalid JSON or a type mismatch on another
-/// leaf, produces a NULL struct without affecting the other rows.
+/// back, so a bad value in one of those degrades to a NULL for that field alone. A value whose
+/// JSON type does not match a nullable field, such as an object for a `LONG`, is also NULL. A row
+/// that fails to decode for any other reason, such as structurally invalid JSON or a bad value in a
+/// required field, produces a NULL struct without affecting the other rows.
+///
+/// The default engine cannot parse a `TIMESTAMP` with a `+HH:MM:SS` or `-HH:MM:SS` offset whose
+/// instant in UTC falls outside years 0000 through 9999, and reads it as NULL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParseJsonExpression {
     /// The expression that evaluates to a STRING column containing JSON objects.

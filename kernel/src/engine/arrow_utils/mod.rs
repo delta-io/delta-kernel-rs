@@ -1342,8 +1342,7 @@ pub(crate) fn parse_json_impl(
     json_strings: &dyn ArrowArray,
     schema: SchemaRef,
 ) -> KernelResult<RecordBatch> {
-    // A RecordBatch holds top-level columns and requires every row to have a present root.
-    JsonStructDecoder::try_new(&schema, false)?
+    JsonStructDecoder::try_new(&schema, JsonDecodeMode::Strict)?
         .decode(json_strings)
         .map(RecordBatch::from)
 }
@@ -1352,8 +1351,8 @@ pub(crate) fn parse_json_impl(
 /// parse produces a NULL struct instead of failing the batch.
 ///
 /// SQL NULL input and the JSON literal `null` produce a NULL struct. Bad values in
-/// failure-prone leaves (`Timestamp`, `TimestampNtz`, `Date`, `Decimal`) become NULL for
-/// that cell only; see [`parse_json`] for details.
+/// failure-prone leaves (`Timestamp`, `TimestampNtz`, `Date`, `Decimal`) and values whose JSON
+/// type does not match a nullable field become NULL for that cell only.
 ///
 /// See [`ParseJsonExpression`](crate::expressions::ParseJsonExpression) for NULL-input examples.
 ///
@@ -1371,13 +1370,13 @@ pub(crate) fn parse_json_to_struct(
         is_json_string_type(input_type),
         non_string_json_input(input_type)
     );
-    let decoder = JsonStructDecoder::try_new(&schema, true)?;
+    let decoder = JsonStructDecoder::try_new(&schema, JsonDecodeMode::Lenient)?;
     let err = match decoder.decode(json_strings) {
         Ok(parsed) => return Ok(parsed),
         Err(err) => err,
     };
-    // arrow-json fails the whole batch on one bad row, so decode row by row and null only the
-    // rows that fail on their own.
+    // arrow-json fails the whole batch on malformed JSON or a NULL in a required field, so decode
+    // row by row and null only the rows that fail on their own.
     let null_row = new_null_array(&decoder.target_type, 1);
     let mut num_failed = 0;
     let rows: Vec<ArrowArrayRef> = (0..json_strings.len())
@@ -1413,6 +1412,16 @@ fn non_string_json_input(data_type: &ArrowDataType) -> KernelError {
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonDecodeMode {
+    /// For the top-level columns of a record batch: every row must be a present object, and a
+    /// value whose JSON type does not match its field fails the batch.
+    Strict,
+    /// For a nullable struct column: a value whose JSON type does not match a nullable field,
+    /// such as an object for a `LONG`, becomes NULL.
+    Lenient,
+}
+
 /// The schema-derived state for decoding JSON strings into structs of one schema, built once so
 /// that decoding many slices of a batch does not redo the schema conversion.
 struct JsonStructDecoder {
@@ -1420,10 +1429,11 @@ struct JsonStructDecoder {
     root: ArrowField,
     /// The struct type the decoded values are cast to.
     target_type: ArrowDataType,
+    mode: JsonDecodeMode,
 }
 
 impl JsonStructDecoder {
-    fn try_new(schema: &StructType, nullable_root: bool) -> KernelResult<Self> {
+    fn try_new(schema: &StructType, mode: JsonDecodeMode) -> KernelResult<Self> {
         let target_fields = ArrowSchema::try_from_kernel(schema)?.fields;
         // Decode failure-prone leaves as strings so a bad timestamp, date, or decimal can be
         // safe-cast to NULL without losing other values in the batch.
@@ -1431,9 +1441,11 @@ impl JsonStructDecoder {
             Cow::Borrowed(_) => target_fields.clone(),
             Cow::Owned(relaxed) => ArrowSchema::try_from_kernel(&relaxed)?.fields,
         };
+        let nullable_root = mode == JsonDecodeMode::Lenient;
         Ok(Self {
             root: ArrowField::new_struct("parsed", decode_fields, nullable_root),
             target_type: ArrowDataType::Struct(target_fields),
+            mode,
         })
     }
 
@@ -1441,19 +1453,20 @@ impl JsonStructDecoder {
     fn decode(&self, json_strings: &dyn ArrowArray) -> KernelResult<StructArray> {
         let num_rows = json_strings.len();
         let root = self.root.clone();
+        let mode = self.mode;
         let decoded = match json_strings.data_type() {
             ArrowDataType::Utf8 => {
-                decode_with_arrow_json(json_strings.as_string::<i32>().iter(), num_rows, root)
+                decode_with_arrow_json(json_strings.as_string::<i32>().iter(), num_rows, root, mode)
             }
             ArrowDataType::LargeUtf8 => {
-                decode_with_arrow_json(json_strings.as_string::<i64>().iter(), num_rows, root)
+                decode_with_arrow_json(json_strings.as_string::<i64>().iter(), num_rows, root, mode)
             }
             ArrowDataType::Utf8View => {
-                decode_with_arrow_json(json_strings.as_string_view().iter(), num_rows, root)
+                decode_with_arrow_json(json_strings.as_string_view().iter(), num_rows, root, mode)
             }
             dt => Err(non_string_json_input(dt)),
         }?;
-        let decoded = normalize_second_offsets(decoded, &self.target_type)?;
+        let decoded = normalize_decoded_strings(decoded, &self.target_type)?;
         let parsed = cast_array_to_type(
             decoded,
             &self.target_type,
@@ -1475,6 +1488,7 @@ fn decode_with_arrow_json<'a>(
     json_strings: impl Iterator<Item = Option<&'a str>>,
     num_rows: usize,
     root: ArrowField,
+    mode: JsonDecodeMode,
 ) -> KernelResult<ArrowArrayRef> {
     if num_rows == 0 {
         return Ok(new_empty_array(root.data_type()));
@@ -1484,6 +1498,7 @@ fn decode_with_arrow_json<'a>(
     let mut decoder = ReaderBuilder::new_with_field(root)
         .with_batch_size(num_rows)
         .with_coerce_primitive(true)
+        .with_ignore_type_conflicts(mode == JsonDecodeMode::Lenient)
         .build_decoder()?;
 
     for (json, row_number) in json_strings.zip(1..) {
@@ -1518,13 +1533,16 @@ fn decode_with_arrow_json<'a>(
     ))
 }
 
-/// Rewrites `TIMESTAMP` strings that end in a `+HH:MM:SS` or `-HH:MM:SS` offset as the same
-/// instant in UTC, because Arrow's timestamp cast rejects offsets with seconds. Spark-based writers
-/// print them for instants before the session time zone adopted standard time, such as
-/// `-07:52:58` for `America/Los_Angeles` before 1883.
+/// Rewrites stringified leaves that Arrow's casts reject into an equivalent form they accept:
+///
+/// - `TIMESTAMP` strings that end in a `+HH:MM:SS` or `-HH:MM:SS` offset become the same instant in
+///   UTC. Spark-based writers print such offsets for instants before the session time zone adopted
+///   standard time, such as `-07:52:58` for `America/Los_Angeles` before 1883.
+/// - `DECIMAL` strings in exponent form become plain decimals. Java's `BigDecimal` prints exponent
+///   forms such as `0E-10`, and Arrow 59 cannot cast them.
 ///
 /// `decoded` is the struct [`StringifyFailureProneLeaves`] decoded, and `target` its final type.
-fn normalize_second_offsets(
+fn normalize_decoded_strings(
     decoded: ArrowArrayRef,
     target: &ArrowDataType,
 ) -> KernelResult<ArrowArrayRef> {
@@ -1535,7 +1553,7 @@ fn normalize_second_offsets(
                 .columns()
                 .iter()
                 .zip(target_fields)
-                .map(|(column, field)| normalize_second_offsets(column.clone(), field.data_type()))
+                .map(|(column, field)| normalize_decoded_strings(column.clone(), field.data_type()))
                 .try_collect()?;
             if columns
                 .iter()
@@ -1567,8 +1585,71 @@ fn normalize_second_offsets(
                 .collect();
             Ok(Arc::new(normalized))
         }
+        (ArrowDataType::Decimal128(..), ArrowDataType::Utf8) => {
+            let strings = decoded.as_string::<i32>();
+            let has_exponent = |raw: &str| raw.bytes().any(|b| matches!(b, b'e' | b'E'));
+            if !strings.iter().flatten().any(has_exponent) {
+                return Ok(decoded);
+            }
+            let normalized: StringArray = strings
+                .iter()
+                .map(|raw| {
+                    raw.map(|raw| exponent_decimal_to_plain(raw).unwrap_or_else(|| raw.to_string()))
+                })
+                .collect();
+            Ok(Arc::new(normalized))
+        }
         _ => Ok(decoded),
     }
+}
+
+/// Writes a decimal in exponent form, such as `-1.5E-1`, in plain form, such as `-0.15`.
+///
+/// Returns `None` for input that is not an exponent-form decimal, and for values with more than 38
+/// integer or fraction digits, which no `DECIMAL` holds without rounding.
+fn exponent_decimal_to_plain(raw: &str) -> Option<String> {
+    const MAX_DIGITS: i64 = 38;
+    let (sign, unsigned) = match raw.as_bytes().first()? {
+        b'-' => ("-", raw.get(1..)?),
+        b'+' => ("", raw.get(1..)?),
+        _ => ("", raw),
+    };
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E'])?;
+    let exponent: i32 = exponent.parse().ok()?;
+    let (int_digits, frac_digits) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if (int_digits.is_empty() && frac_digits.is_empty())
+        || !int_digits
+            .bytes()
+            .chain(frac_digits.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let all_digits = format!("{int_digits}{frac_digits}");
+    let digits = all_digits.trim_start_matches('0');
+    let leading_zeros = all_digits.len() - digits.len();
+    let digits = digits.trim_end_matches('0');
+    if digits.is_empty() {
+        return Some("0".to_string());
+    }
+    // The position of the decimal point, counted in digits from the first significant digit.
+    let point = int_digits.len() as i64 - leading_zeros as i64 + i64::from(exponent);
+    let num_digits = digits.len() as i64;
+    if point > MAX_DIGITS || num_digits - point > MAX_DIGITS {
+        return None;
+    }
+    let plain = if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat(-point as usize))
+    } else if point >= num_digits {
+        format!(
+            "{sign}{digits}{}",
+            "0".repeat((point - num_digits) as usize)
+        )
+    } else {
+        let (int_part, frac_part) = digits.split_at(point as usize);
+        format!("{sign}{int_part}.{frac_part}")
+    };
+    Some(plain)
 }
 
 /// Parses a normalized `+HH:MM[:SS]` or `-HH:MM[:SS]` offset within the conventional `-18:00`
@@ -2218,6 +2299,25 @@ mod tests {
             .timestamp_micros();
         let ts = batch.column(0).as_primitive::<TimestampMicrosecondType>();
         assert_eq!(ts.value(0), expected);
+    }
+
+    #[rstest]
+    #[case::positive_exponent("1.23E1", Some("12.3"))]
+    #[case::plus_exponent("1E+3", Some("1000"))]
+    #[case::negative_exponent("-1.5e-1", Some("-0.15"))]
+    #[case::leading_zeros_after_point("1.5E-4", Some("0.00015"))]
+    #[case::zero("0E-10", Some("0"))]
+    #[case::trailing_zeros_trimmed("123000000000000000000000000000000000000000E-39", Some("123"))]
+    #[case::leading_zeros_trimmed("0.00012345E6", Some("123.45"))]
+    #[case::no_exponent("12.3", None)]
+    #[case::empty_mantissa("E5", None)]
+    #[case::bad_exponent("1E", None)]
+    #[case::non_digit("1x2E3", None)]
+    #[case::too_many_integer_digits("1E38", None)]
+    #[case::too_many_fraction_digits("1E-39", None)]
+    #[case::huge_exponent("1E99999999999", None)]
+    fn test_exponent_decimal_to_plain(#[case] raw: &str, #[case] expected: Option<&str>) {
+        assert_eq!(exponent_decimal_to_plain(raw).as_deref(), expected);
     }
 
     /// Second-offset normalization recurses into nested structs and keeps rows aligned. Offsets
