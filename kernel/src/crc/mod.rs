@@ -18,6 +18,8 @@
 
 use std::collections::HashSet;
 
+#[cfg(feature = "declarative-plans")]
+pub mod declarative;
 mod delta;
 mod file_size_histogram;
 mod file_stats;
@@ -47,6 +49,7 @@ pub(crate) use writer::try_write_crc_file;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{Add, DomainMetadata, Metadata, Protocol, SetTransaction};
+use crate::table_features::TableFeature;
 use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
 use crate::{KernelError, KernelResult, Version};
 
@@ -637,6 +640,11 @@ impl TryFrom<&[Add]> for DerivedDeletionStats {
             histogram,
         })
     }
+}
+
+fn tracks_dv_stats(protocol: &Protocol, metadata: &Metadata) -> bool {
+    protocol.has_table_feature(&TableFeature::DeletionVectors)
+        && metadata.parse_table_properties().enable_deletion_vectors == Some(true)
 }
 
 fn validate_sum(name: &str, values: &[i64], expected: i64) -> KernelResult<()> {

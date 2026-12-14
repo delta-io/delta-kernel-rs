@@ -11,13 +11,12 @@ use tracing::warn;
 use super::file_stats::{DeletionVectorStatsDelta, FileStatsDelta};
 use super::{
     Crc, DeletedRecordCountsHistogram, DomainMetadataState, FileSizeHistogram, FileStats,
-    FileStatsState, SetTransactionState,
+    FileStatsState, SetTransactionState, tracks_dv_stats,
 };
 use crate::Version;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{DomainMetadata, Metadata, Protocol, SetTransaction};
-use crate::table_features::TableFeature;
 
 /// CRC-relevant changes aggregated over commits `(X, Y]`.
 #[derive(Debug, Clone, Default)]
@@ -32,6 +31,10 @@ pub(crate) struct CrcDelta {
     pub(crate) domain_metadata: HashMap<String, DomainMetadata>,
     /// SetTransaction actions keyed by app_id.
     pub(crate) set_transactions: HashMap<String, SetTransaction>,
+    /// Whether `domain_metadata` may miss changes, so the result's domains are unknown.
+    pub(crate) domain_metadata_unknown: bool,
+    /// Whether `set_transactions` may miss changes, so the result's transactions are unknown.
+    pub(crate) set_transactions_unknown: bool,
     /// In-commit timestamp at `Y`. Replaces the base's ICT unconditionally
     /// (whether `Some` or `None`).
     pub(crate) in_commit_timestamp: Option<i64>,
@@ -55,11 +58,9 @@ pub(crate) struct CrcDelta {
 
 impl CrcDelta {
     /// Convert this delta into a fresh [`Crc`] at `version`. Used when the delta represents the
-    /// entire table state: CREATE TABLE (version 0), or a full-history reverse replay over all
-    /// commits when no CRC or checkpoint is available.
+    /// entire table state, such as a checkpoint or a full scan of live files.
     ///
-    /// Because the delta covers the whole table, the resulting domain-metadata and
-    /// set-transaction states are [`Complete`](DomainMetadataState::Complete) (authoritative).
+    /// Domain metadata and set transactions are complete unless the producer marked them unknown.
     /// If the file-stats portion is not incremental-safe, file stats are
     /// [`Indeterminate`](FileStatsState::Indeterminate).
     ///
@@ -71,13 +72,21 @@ impl CrcDelta {
         let deletion_vector_stats =
             deletion_vector_stats.filter(|_| tracks_dv_stats(&protocol, &metadata));
         // Drop tombstones (a from-scratch state has no prior domains to remove).
-        let domain_metadata_state = DomainMetadataState::Complete(
-            self.domain_metadata
-                .into_iter()
-                .filter(|(_, dm)| !dm.is_removed())
-                .collect(),
-        );
-        let set_transaction_state = SetTransactionState::Complete(self.set_transactions);
+        let domain_metadata_state = if self.domain_metadata_unknown {
+            DomainMetadataState::Partial(HashMap::new())
+        } else {
+            DomainMetadataState::Complete(
+                self.domain_metadata
+                    .into_iter()
+                    .filter(|(_, dm)| !dm.is_removed())
+                    .collect(),
+            )
+        };
+        let set_transaction_state = if self.set_transactions_unknown {
+            SetTransactionState::Partial(HashMap::new())
+        } else {
+            SetTransactionState::Complete(self.set_transactions)
+        };
         let file_stats_state = if self.is_incremental_safe {
             FileStatsState::Complete(FileStats {
                 num_files: self.file_stats.net_files(),
@@ -147,7 +156,8 @@ impl Crc {
     /// - `lastManifestCommit`: unconditional replace, same as ICT.
     /// - Domain metadata: tombstones (`is_removed()`) drop the key from the base map; all others
     ///   upsert by domain. Set transactions: upsert by app_id. The `Complete`/`Partial` variant is
-    ///   preserved in both cases.
+    ///   preserved in both cases, unless the delta marks the field unknown, which leaves an empty
+    ///   `Partial`.
     /// - File stats: governed by the [`FileStatsState`] state machine.
     /// - Deletion-vector totals: each known total advances by the delta's net change. A total
     ///   becomes unknown when the base total or the delta's change is unknown, and never becomes
@@ -171,18 +181,28 @@ impl Crc {
         // Apply the delta onto the CRC's existing map: upsert each non-removed entry
         // (newest wins), drop each tombstone. The variant (Complete or Partial) stays the
         // same since a delta never changes whether the base was authoritative.
+        // A delta that may miss changes leaves no entry known to be correct.
+        if delta.domain_metadata_unknown {
+            self.domain_metadata_state = DomainMetadataState::Partial(HashMap::new());
+        }
         let map = match &mut self.domain_metadata_state {
             DomainMetadataState::Complete(m) | DomainMetadataState::Partial(m) => m,
         };
-        merge_domain_metadata(map, delta.domain_metadata);
+        if !delta.domain_metadata_unknown {
+            merge_domain_metadata(map, delta.domain_metadata);
+        }
 
         // Apply the delta onto the CRC's existing map: upsert each entry (newest wins).
         // The variant (Complete or Partial) stays the same since a delta never changes whether
         // the base was authoritative.
-        let map = match &mut self.set_transaction_state {
-            SetTransactionState::Complete(m) | SetTransactionState::Partial(m) => m,
-        };
-        map.extend(delta.set_transactions);
+        if delta.set_transactions_unknown {
+            self.set_transaction_state = SetTransactionState::Partial(HashMap::new());
+        } else {
+            let map = match &mut self.set_transaction_state {
+                SetTransactionState::Complete(m) | SetTransactionState::Partial(m) => m,
+            };
+            map.extend(delta.set_transactions);
+        }
 
         // In-commit timestamp at `Y` (end of the range). Unconditional replace; `None` is a
         // legal value (ICT disabled at `Y`).
@@ -238,13 +258,6 @@ pub(crate) fn merge_domain_metadata(
             base.insert(domain, dm);
         }
     }
-}
-
-/// Whether a CRC records deletion vector statistics: when the table supports deletion vectors and
-/// enables them, as Delta computes them only for tables it can write deletion vectors to.
-fn tracks_dv_stats(protocol: &Protocol, metadata: &Metadata) -> bool {
-    protocol.has_table_feature(&TableFeature::DeletionVectors)
-        && metadata.parse_table_properties().enable_deletion_vectors == Some(true)
 }
 
 /// Advance a known non-negative CRC total by `net`. Returns `None` when either input is unknown,

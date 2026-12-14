@@ -212,6 +212,59 @@ pub(crate) enum FileStatsPolicy {
     Unsupported,
 }
 
+/// Operations that update metadata on existing files by re-adding them.
+pub(crate) const IGNORE_ADDS_OPERATIONS: &[&str] = &[
+    "COMPUTE STATS",
+    "ROW TRACKING BACKFILL",
+    "ROW TRACKING UNBACKFILL",
+    "DROP FEATURE",
+    "LIQUID BACKFILL",
+    "LIQUID TAGGING",
+    "REPLACE PARTITIONED BY WITH CLUSTER BY",
+];
+
+/// Operations whose tombstones protect deletion vectors from VACUUM without removing data files.
+pub(crate) const IGNORE_REMOVES_OPERATIONS: &[&str] = &["Deletion Vector Tombstones"];
+
+/// Operations whose adds and removes all change the table's files.
+pub(crate) const APPLY_ALL_OPERATIONS: &[&str] = &[
+    // Data writes.
+    "WRITE",
+    "STREAMING UPDATE",
+    "DELETE",
+    "UPDATE",
+    "MERGE",
+    "TRUNCATE",
+    // Table creation and replacement.
+    "CREATE TABLE",
+    "CREATE TABLE AS SELECT",
+    "REPLACE TABLE",
+    "REPLACE TABLE AS SELECT",
+    "CREATE OR REPLACE TABLE AS SELECT",
+    // Schema and table metadata changes.
+    "ADD COLUMNS",
+    "DROP COLUMNS",
+    "RENAME COLUMN",
+    "CHANGE COLUMN",
+    "CHANGE COLUMNS",
+    "REPLACE COLUMNS",
+    "UPDATE SCHEMA",
+    "REMOVE COLUMN MAPPING",
+    "ADD CONSTRAINT",
+    "DROP CONSTRAINT",
+    "UPGRADE PROTOCOL",
+    // Maintenance operations.
+    "OPTIMIZE",
+    "RECOMPRESSION",
+    "REORG",
+    "VACUUM START",
+    "VACUUM END",
+    "REPAIR METADATA",
+    "CLUSTER BY",
+    "Empty Commit",
+    "DOMAIN METADATA CLEANUP",
+];
+
 impl FileStatsPolicy {
     /// Selects which file actions contribute to incremental checksum statistics.
     /// Operation names are matched exactly, including case.
@@ -219,54 +272,15 @@ impl FileStatsPolicy {
         // These operation-name heuristics depend on writer conventions. The protocol proposal at
         // https://github.com/delta-io/delta/pull/6798 makes the add/remove policy explicit through
         // `commitInfo.incremental`.
-        match operation {
-            // These operations update metadata on existing files by re-adding them.
-            "COMPUTE STATS"
-            | "ROW TRACKING BACKFILL"
-            | "ROW TRACKING UNBACKFILL"
-            | "DROP FEATURE"
-            | "LIQUID BACKFILL"
-            | "LIQUID TAGGING"
-            | "REPLACE PARTITIONED BY WITH CLUSTER BY" => Self::IgnoreAdds,
-            // These tombstones protect deletion vectors from VACUUM without removing data files.
-            "Deletion Vector Tombstones" => Self::IgnoreRemoves,
-            // Data writes.
-            "WRITE"
-            | "STREAMING UPDATE"
-            | "DELETE"
-            | "UPDATE"
-            | "MERGE"
-            | "TRUNCATE"
-            // Table creation and replacement.
-            | "CREATE TABLE"
-            | "CREATE TABLE AS SELECT"
-            | "REPLACE TABLE"
-            | "REPLACE TABLE AS SELECT"
-            | "CREATE OR REPLACE TABLE AS SELECT"
-            // Schema and table metadata changes.
-            | "ADD COLUMNS"
-            | "DROP COLUMNS"
-            | "RENAME COLUMN"
-            | "CHANGE COLUMN"
-            | "CHANGE COLUMNS"
-            | "REPLACE COLUMNS"
-            | "UPDATE SCHEMA"
-            | "REMOVE COLUMN MAPPING"
-            | "ADD CONSTRAINT"
-            | "DROP CONSTRAINT"
-            | "UPGRADE PROTOCOL"
-            // Maintenance operations.
-            | "OPTIMIZE"
-            | "RECOMPRESSION"
-            | "REORG"
-            | "VACUUM START"
-            | "VACUUM END"
-            | "REPAIR METADATA"
-            | "CLUSTER BY"
-            | "Empty Commit"
-            | "DOMAIN METADATA CLEANUP" => Self::ApplyAll,
+        if IGNORE_ADDS_OPERATIONS.contains(&operation) {
+            Self::IgnoreAdds
+        } else if IGNORE_REMOVES_OPERATIONS.contains(&operation) {
+            Self::IgnoreRemoves
+        } else if APPLY_ALL_OPERATIONS.contains(&operation) {
+            Self::ApplyAll
+        } else {
             // Manual updates and unrecognized operations have no trusted file-action policy.
-            _ => Self::Unsupported,
+            Self::Unsupported
         }
     }
 }
