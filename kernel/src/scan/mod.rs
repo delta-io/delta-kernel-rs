@@ -1247,15 +1247,14 @@ impl Scan {
     ///
     /// # Performance
     ///
-    /// Kernel does not cache the active-file listing in the snapshot: each call starts log replay
-    /// over the selected checkpoint and commit tail, even for a selective query that returns few
-    /// files. Data skipping can reduce work but does not guarantee that little log metadata is
-    /// examined. Storage work can occur both when creating the iterator and while advancing it;
-    /// the engine may cache the underlying I/O.
+    /// This method does not reuse earlier scan results or the CRC's live-file list: each call
+    /// starts action replay over the selected checkpoint and commit tail, even for a selective
+    /// query that returns few files. Data skipping can reduce work but does not guarantee that
+    /// little log metadata is examined. Storage work can occur both when creating the iterator
+    /// and while advancing it; the engine may cache the underlying I/O.
     ///
     /// Streaming batches does not imply constant memory: file-action reconciliation retains keys
-    /// across batches. To reuse caller-cached results, see [`Self::scan_metadata_from`], which
-    /// requires preserving the version and filtering semantics of the request that consumes them.
+    /// across batches.
     pub fn scan_metadata(
         &self,
         engine: &dyn Engine,
@@ -1277,6 +1276,8 @@ impl Scan {
     /// The existing iterator is assumed to contain data from a previous call to `scan_metadata`.
     /// Engines may decide to cache the results of `scan_metadata` to avoid additional IO operations
     /// required to replay the log.
+    ///
+    /// This unstable API is public only with the `internal-api` feature.
     ///
     /// As such the new scan's predicate must "contain" the previous scan's predicate. That is, the
     /// new scan's predicate MUST skip all files the previous scan's predicate skipped. The new
@@ -1307,6 +1308,14 @@ impl Scan {
     /// the current predicate.
     ///
     /// </div>
+    ///
+    /// # Performance
+    ///
+    /// Reusing cached metadata can reduce replay, not guarantee a replay-free refresh. At the
+    /// same table version, this method processes the supplied metadata without replaying log
+    /// actions. Older metadata requires replaying commits after `existing_version`; if a newer
+    /// checkpoint prevents reuse, the cache is discarded and a full scan is performed instead.
+    /// Even without replay, the supplied batches must be consumed and processed.
     ///
     /// # Parameters
     ///
