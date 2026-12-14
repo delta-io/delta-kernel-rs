@@ -33,6 +33,14 @@ use crate::{KernelError, KernelResult};
 pub(crate) mod column_default;
 pub use column_default::ColumnDefault;
 pub(crate) use column_default::{try_collect_column_defaults, validate_column_defaults_metadata};
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+pub(crate) mod concurrent_identity_column;
+#[cfg(all(test, feature = "concurrent-identity-columns-in-dev"))]
+pub(crate) use concurrent_identity_column::{classic_identity_column, concurrent_identity_column};
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+pub(crate) use concurrent_identity_column::{
+    find_concurrent_sequence_id, has_concurrent_sequence_id,
+};
 pub(crate) mod compare;
 #[cfg(feature = "schema-diff")]
 pub(crate) mod diff;
@@ -295,6 +303,11 @@ pub enum ColumnMetadataKey {
     IdentityHighWaterMark,
     #[strum(serialize = "delta.identity.allowExplicitInsert")]
     IdentityAllowExplicitInsert,
+    /// Catalog sequence id of a Concurrent Identity Column; its presence marks the column as
+    /// concurrent. Only valid on tables supporting `concurrentIdentityColumns`.
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
+    #[strum(serialize = "delta.identity.concurrent.sequenceId")]
+    IdentityConcurrentSequenceId,
     #[strum(serialize = "delta.isInternalColumn")]
     InternalColumn,
     #[strum(serialize = "delta.invariants")]
