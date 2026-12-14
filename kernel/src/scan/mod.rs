@@ -1244,6 +1244,18 @@ impl Scan {
     ///   row. The resultant schema for this expression is guaranteed to be
     ///   [`Self::logical_schema()`]. Some entries in this `Vec` may be `None`, and the whole `Vec`
     ///   may be empty. See [`ScanMetadata::scan_file_transforms`] for details of these cases.
+    ///
+    /// # Performance
+    ///
+    /// Holding a snapshot does not guarantee a cached file listing. Without usable cached file
+    /// state, each call can read and reconcile the selected checkpoint and commit tail, even for a
+    /// selective query that returns few files. Data skipping can reduce work but does not guarantee
+    /// that little log metadata is examined. Storage work can occur both when creating the iterator
+    /// and while advancing it.
+    ///
+    /// Streaming batches does not imply constant memory: file-action reconciliation retains keys
+    /// across batches. Connector-cached scan metadata must preserve the version and filtering
+    /// semantics of the request that consumes it.
     pub fn scan_metadata(
         &self,
         engine: &dyn Engine,
@@ -1752,6 +1764,15 @@ impl Scan {
     /// [`ScanBuilder::without_row_transforms`] or
     /// [`PartitionValuesOptions::with_timestamp_timezone`] on a table with `TIMESTAMP` partition
     /// columns; use [`Scan::scan_metadata`] instead.
+    ///
+    /// # Performance
+    ///
+    /// Includes the metadata-replay costs of [`Self::scan_metadata`], then reads selected data
+    /// files and any deletion vectors through the engine as the iterator advances. Files are
+    /// requested one at a time; this method does not schedule concurrent file reads. The scan's
+    /// row predicate is not passed to the data-file Parquet reader, so do not rely on row-group
+    /// predicate pushdown to reduce these reads. Use [`Self::scan_metadata`] when the connector
+    /// needs to schedule data reads or apply its own reader optimizations.
     // This calls [`Scan::scan_metadata`] to get an iterator of `ScanMetadata` actions for the scan,
     // and then uses the `engine`'s [`crate::ParquetHandler`] to read the actual table data.
     pub fn execute(

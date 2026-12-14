@@ -33,7 +33,9 @@ Choose where to document something by the reader's task and the scope of the exp
   lifecycle, and usage; function and method docs explain the caller's contract. Keep enough
   context for readers to use the API without first reading the guide. Follow the
   [comment and documentation style](#comment--doc-style), including its guidance on errors and
-  doctests.
+  doctests. Document expensive cases, cost drivers, and eager versus deferred I/O at the relevant
+  API. When a change affects those performance characteristics, update that Rustdoc in the same PR;
+  do not infer bounded latency or memory from a small result or an iterator-shaped API.
 - **The user guide** provides introductions, longer examples, and broader connector workflows
   that would make everyday API navigation harder if included in rustdoc. Keep enough context to
   follow each page, and link to rustdoc for API details. Follow the

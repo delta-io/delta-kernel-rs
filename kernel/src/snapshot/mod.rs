@@ -1695,6 +1695,12 @@ impl Snapshot {
     /// See the [`crate::checkpoint`] module documentation for more details on checkpoint types
     /// and the overall checkpoint process.
     ///
+    /// # Performance
+    ///
+    /// Creating the writer can read domain metadata to resolve clustering columns; it is not
+    /// necessarily I/O-free. It does not write the checkpoint. See
+    /// [`CheckpointWriter::checkpoint_data`] for the costs of generating checkpoint data.
+    ///
     /// # Errors
     ///
     /// Returns an error if Kernel does not support reading or writing the table, if Kernel does
@@ -1800,8 +1806,8 @@ impl Snapshot {
     // Mutations
     // ============================================================================
 
-    /// Writes a version checksum (CRC) file for this snapshot. Writers should call this after
-    /// every commit because checksums enable faster snapshot loading and table state validation.
+    /// Writes a version checksum (CRC) file for this snapshot. Producing checksums after commits
+    /// enables faster snapshot loading and table state validation.
     ///
     /// The CRC is resolved best-effort from the newest available root: an in-memory CRC at this
     /// version, a stale on-disk CRC advanced to this version, a checkpoint advanced to this
@@ -1814,6 +1820,24 @@ impl Snapshot {
     ///
     /// Reports one [`crate::metrics::MetricEvent::ChecksumWriteSuccess`] or
     /// [`crate::metrics::MetricEvent::ChecksumWriteFailure`] event when the call returns.
+    ///
+    /// # Performance
+    ///
+    /// This is synchronous post-commit maintenance, not a bounded-latency commit step. When a write
+    /// is needed, resolving the checksum, serializing it, and writing it through the engine all
+    /// complete before this call returns. A failure here does not roll back an already committed
+    /// transaction.
+    ///
+    /// An in-memory CRC at this version avoids replay. A stale CRC requires reading the commits
+    /// after it. Without a CRC, resolution reads the checkpoint's full state and any later
+    /// commits, or all commits from version zero when no checkpoint is available. Cost therefore
+    /// depends on the actions processed, not just the size of the resulting checksum file. Even
+    /// the cached path must serialize the CRC and write it to storage.
+    ///
+    /// [`SnapshotBuilder::with_incremental_crc_replay`] can prepare CRC state during snapshot
+    /// loading, but its replay limit does not bound work in this method. Schedule checksum writes
+    /// outside the commit-acknowledgement critical path when that path needs predictable latency.
+    /// Reuse the returned snapshot to retain the resolved CRC for later builds and writes.
     ///
     /// # Errors
     ///
@@ -2020,6 +2044,18 @@ impl Snapshot {
     /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
     /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
     /// dropped from the returned snapshot.
+    ///
+    /// # Performance
+    ///
+    /// Writing a new checkpoint synchronously replays and reconciles the selected checkpoint and
+    /// later commits, writes the resulting state, verifies the output, and updates
+    /// `_last_checkpoint`. Work scales with the table's retained actions, including active files
+    /// and retained tombstones, not just changes since the last checkpoint. It does not read table
+    /// data rows. Schedule this maintenance outside latency-sensitive commit acknowledgement.
+    ///
+    /// Reconciliation retains state across batches; see [`CheckpointWriter::checkpoint_data`].
+    /// Splitting V2 output into sidecars changes output file sizes, not the total replay work or
+    /// the reconciliation state required for the checkpoint.
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
