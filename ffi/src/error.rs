@@ -93,6 +93,7 @@ pub enum FFIKernelError {
     UnsupportedReferencedFilePathError = 58,
     OriginalCommitsUnavailable = 59,
     StatsValidationError = 60,
+    PermissionDeniedError = 61,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -186,6 +187,7 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::InvalidTransactionState(_) => FFIKernelError::InvalidTransactionStateError,
             KernelError::LogHistory(_) => FFIKernelError::LogHistoryError,
             KernelError::Cancelled => FFIKernelError::CancelledError,
+            KernelError::PermissionDenied(_) => FFIKernelError::PermissionDeniedError,
             _ => FFIKernelError::UnknownError,
         }
     }
@@ -378,6 +380,7 @@ impl From<EngineExecError> for KernelError {
             FFIKernelError::InvalidCheckpoint => KernelError::InvalidCheckpoint(message),
             FFIKernelError::SchemaError => KernelError::Schema(message),
             FFIKernelError::StatsValidationError => KernelError::StatsValidation(message),
+            FFIKernelError::PermissionDeniedError => KernelError::PermissionDenied(message),
             FFIKernelError::InvalidTransactionStateError => {
                 KernelError::InvalidTransactionState(message)
             }
@@ -455,6 +458,23 @@ mod error_code_tests {
         assert!(matches!(
             error,
             KernelError::StatsValidation(message) if message == "invalid statistics"
+        ));
+    }
+
+    #[test]
+    fn permission_denied_error_has_stable_ffi_mapping() {
+        let error = KernelError::permission_denied("access denied");
+        assert_eq!(
+            FFIKernelError::from(&error),
+            FFIKernelError::PermissionDeniedError
+        );
+        assert_eq!(FFIKernelError::PermissionDeniedError as i32, 61);
+
+        let error: KernelError =
+            exec_error(FFIKernelError::PermissionDeniedError, "access denied").into();
+        assert!(matches!(
+            error,
+            KernelError::PermissionDenied(message) if message == "access denied"
         ));
     }
 

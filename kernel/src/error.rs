@@ -584,6 +584,10 @@ pub enum KernelError {
     /// [Engine operation cancellation contract](crate::cancellation#engine-operation-contract).
     #[error("Operation cancelled")]
     Cancelled,
+
+    /// Storage or catalog access was denied.
+    #[error("Permission denied: {0}")]
+    PermissionDenied(String),
 }
 
 // Convenience constructors for KernelError types that take a String argument
@@ -609,6 +613,9 @@ impl KernelError {
     }
     pub fn file_not_found(path: impl ToString) -> Self {
         Self::FileNotFound(path.to_string())
+    }
+    pub fn permission_denied(msg: impl ToString) -> Self {
+        Self::PermissionDenied(msg.to_string())
     }
     pub fn missing_column(name: impl ToString) -> Self {
         Self::MissingColumn(name.to_string()).with_backtrace()
