@@ -471,13 +471,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duplicate_first("z", true)]
-    #[case::unknown_first("a", false)]
-    fn test_validate_keys_reports_first_violation_in_sorted_order(
-        #[case] unknown_column: &str,
-        #[case] duplicate_first: bool,
-    ) {
+    #[case::duplicate_first("z")]
+    #[case::unknown_first("a")]
+    fn test_validate_keys_reports_first_violation_in_sorted_order(#[case] unknown_column: &str) {
+        let duplicate_first = unknown_column > "b";
         let columns = vec!["b".to_string()];
+        // Each HashMap::from draws a fresh RandomState, so the loop covers many iteration orders.
         for _ in 0..32 {
             // GIVEN: duplicate and unknown keys in an independently seeded map.
             let values = HashMap::from([
