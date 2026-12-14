@@ -111,7 +111,10 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::EngineDataType(_) => FFIKernelError::EngineDataTypeError,
             KernelError::Extract(..) => FFIKernelError::ExtractError,
             KernelError::Generic(_) => FFIKernelError::GenericError,
-            KernelError::GenericError { .. } => FFIKernelError::GenericError,
+            KernelError::GenericError { .. }
+            | KernelError::CatalogReadError { .. }
+            | KernelError::CommitterRuntimeUnavailable { .. }
+            | KernelError::CommitterPanicked { .. } => FFIKernelError::GenericError,
             KernelError::CommitRange(_) => FFIKernelError::CommitRangeError,
             KernelError::MaxCatalogVersion(_) => FFIKernelError::MaxCatalogVersionError,
             KernelError::LogTailVersionsNotContiguous { .. } => FFIKernelError::InvalidLogSegment,
@@ -434,7 +437,23 @@ impl From<EngineExecError> for KernelError {
 
 #[cfg(test)]
 mod error_code_tests {
+    use rstest::rstest;
+
     use super::*;
+
+    #[rstest]
+    #[case::catalog_read(KernelError::CatalogReadError {
+        source: "catalog read failed".into(),
+    })]
+    #[case::runtime_unavailable(KernelError::CommitterRuntimeUnavailable {
+        source: "runtime unavailable".into(),
+    })]
+    #[case::panic(KernelError::CommitterPanicked {
+        message: "committer panicked".into(),
+    })]
+    fn committer_errors_use_generic_ffi_mapping(#[case] error: KernelError) {
+        assert_eq!(FFIKernelError::from(error), FFIKernelError::GenericError);
+    }
 
     fn exec_error(etype: FFIKernelError, message: &str) -> EngineExecError {
         let message: Handle<ExclusiveRustString> = Box::new(message.to_string()).into();
