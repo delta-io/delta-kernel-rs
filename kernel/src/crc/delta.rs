@@ -300,16 +300,27 @@ fn transition_file_stats(
             unsupported_operation,
             invalid_file_stats,
         },
-        FileStatsState::Complete(stats) => FileStatsState::Complete(FileStats {
+        FileStatsState::Complete(stats) => {
             // Counts and bytes have no non-negative check.
-            num_files: stats.num_files + delta.net_files(),
-            table_size_bytes: stats.table_size_bytes + delta.net_bytes(),
-            // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
-            file_size_histogram: merge_histogram(
-                stats.file_size_histogram.as_ref(),
-                delta.net_histogram.as_ref(),
-            ),
-        }),
+            let (Some(num_files), Some(table_size_bytes)) = (
+                stats.num_files.checked_add(delta.net_files()),
+                stats.table_size_bytes.checked_add(delta.net_bytes()),
+            ) else {
+                return FileStatsState::Indeterminate {
+                    unsupported_operation: None,
+                    invalid_file_stats: Some("the table's file statistics overflow".to_owned()),
+                };
+            };
+            FileStatsState::Complete(FileStats {
+                num_files,
+                table_size_bytes,
+                // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
+                file_size_histogram: merge_histogram(
+                    stats.file_size_histogram.as_ref(),
+                    delta.net_histogram.as_ref(),
+                ),
+            })
+        }
     }
 }
 
@@ -627,6 +638,25 @@ mod tests {
         assert_eq!(stats.table_size_bytes(), 1200); // 1000 + 600 - 400
         assert!(crc.file_stats_state.is_complete());
         assert_eq!(crc.version, 2);
+    }
+
+    /// A total that overflows leaves the file statistics indeterminate instead of wrapping.
+    #[test]
+    fn apply_with_overflowing_totals_makes_file_stats_indeterminate() {
+        let mut crc = base_crc();
+        crc.file_stats_state = FileStatsState::Complete(FileStats {
+            num_files: 1,
+            table_size_bytes: i64::MAX,
+            file_size_histogram: None,
+        });
+        let crc = crc.apply(add_files_delta(1, 1), 1);
+        assert_eq!(
+            crc.file_stats_state,
+            FileStatsState::Indeterminate {
+                unsupported_operation: None,
+                invalid_file_stats: Some("the table's file statistics overflow".to_owned()),
+            }
+        );
     }
 
     #[test]
