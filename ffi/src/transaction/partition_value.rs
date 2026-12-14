@@ -369,7 +369,7 @@ pub unsafe extern "C" fn partition_value_map_insert_decimal(
 
 /// Insert a typed `null` partition value under `name`.
 ///
-/// Returns an error for [`FfiTypeDescriptor::NonPrimitive`] or invalid decimal precision and scale.
+/// Returns an error for [`FfiTypeDescriptor::NonPrimitive`] or invalid type parameters.
 /// A null partition value is only legal for a nullable partition column; the kernel rejects it
 /// otherwise when the write context is built.
 ///
@@ -377,6 +377,7 @@ pub unsafe extern "C" fn partition_value_map_insert_decimal(
 ///
 /// Caller must pass valid handles and a valid `name` slice.
 /// `nullable_type` must be a valid [`FfiTypeDescriptor`] value with an initialized active payload.
+/// For [`FfiTypeDescriptor::IntervalYearMonth`], its qualifier must be a valid enum discriminant.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn partition_value_map_insert_null(
     mut map: Handle<ExclusivePartitionValueMap>,
@@ -620,9 +621,11 @@ mod tests {
 
         #[test]
         fn null_wrapper_dispatches_nullable_types_and_rejects_unsupported_types() {
+            // GIVEN: An empty partition-value map and an engine for decoding names.
             let engine = get_default_engine("memory:///partition_value_null_test/");
             let map = partition_value_map_new();
 
+            // WHEN: Insert a decimal null and each year-month qualifier.
             // Decimal null carries precision/scale through to the data type.
             let n = "dec_null";
             ok_or_panic(unsafe {
@@ -638,12 +641,47 @@ mod tests {
             });
             let expected =
                 Scalar::Null(DataType::Primitive(PrimitiveType::decimal(10, 2).unwrap()));
+
+            // THEN: The decimal null retains its precision and scale.
             assert_eq!(
                 unsafe { map.as_ref() }.inner.get("dec_null"),
                 Some(&expected)
             );
 
-            // Types that the descriptor cannot reconstruct and invalid decimal parameters fail.
+            for (key, qualifier, expected_qualifier) in [
+                (
+                    "year_null",
+                    crate::FfiIntervalYearToMonthType::IntervalYear,
+                    delta_kernel::schema::IntervalYearToMonthType::IntervalYear,
+                ),
+                (
+                    "month_null",
+                    crate::FfiIntervalYearToMonthType::IntervalMonth,
+                    delta_kernel::schema::IntervalYearToMonthType::IntervalMonth,
+                ),
+                (
+                    "year_to_month_null",
+                    crate::FfiIntervalYearToMonthType::IntervalYearToMonth,
+                    delta_kernel::schema::IntervalYearToMonthType::IntervalYearToMonth,
+                ),
+            ] {
+                ok_or_panic(unsafe {
+                    partition_value_map_insert_null(
+                        map.shallow_copy(),
+                        kernel_string_slice!(key),
+                        FfiTypeDescriptor::IntervalYearMonth { qualifier },
+                        engine.shallow_copy(),
+                    )
+                });
+                let expected = Scalar::Null(DataType::Primitive(PrimitiveType::IntervalYearMonth(
+                    expected_qualifier,
+                )));
+                // Each stored null retains the qualifier supplied by the caller.
+                assert_eq!(unsafe { map.as_ref() }.inner.get(key), Some(&expected));
+            }
+
+            // WHEN: Try to reconstruct an unsupported type and an invalid decimal type.
+            // Types that the descriptor cannot reconstruct and invalid parameters fail.
             let expect_err = |result: ExternResult<bool>| match result {
                 ExternResult::Err(e) => unsafe { recover_error(e) }.etype,
                 ExternResult::Ok(_) => panic!("expected error"),
@@ -657,7 +695,9 @@ mod tests {
                     engine.shallow_copy(),
                 )
             });
+            // THEN: The unsupported type is rejected without adding its key.
             assert_eq!(err, FFIKernelError::GenericError);
+            assert!(!unsafe { map.as_ref() }.inner.contains_key("bad"));
             let err = expect_err(unsafe {
                 partition_value_map_insert_null(
                     map.shallow_copy(),
@@ -669,8 +709,9 @@ mod tests {
                     engine.shallow_copy(),
                 )
             });
+
+            // THEN: The invalid decimal type is rejected without adding its key.
             assert_eq!(err, FFIKernelError::InvalidDecimalError);
-            // Failed inserts did not add the "bad" key.
             assert!(!unsafe { map.as_ref() }.inner.contains_key("bad"));
 
             unsafe {

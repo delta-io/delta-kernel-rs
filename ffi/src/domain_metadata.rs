@@ -141,9 +141,9 @@ pub unsafe extern "C" fn snapshot_row_tracking_high_water_mark_with_correlation_
 ///     enabled this is the logical name, not the physical identifier stored in the domain.
 ///   - `physical_column`: the column path as stored in the domain. Use this to correlate a
 ///     clustering column with per-file statistics, which are keyed on physical names.
-///   - `type_descriptor`: the column's data type, including decimal parameters. Interval values are
-///     reported by family without their individual qualifier. `FfiTypeDescriptor::NonPrimitive`
-///     reports a type that needs a schema visitor for full details.
+///   - `type_descriptor`: the column's data type, including decimal parameters and year-month
+///     interval qualifiers. `FfiTypeDescriptor::NonPrimitive` reports a type that needs a schema
+///     visitor for full details.
 ///
 /// Both column paths are dotted strings with individual fields backtick-escaped when they
 /// contain special characters, losslessly parseable back into a multi-part column reference.
@@ -834,7 +834,7 @@ mod tests {
         Ok(())
     }
 
-    // Decimal is the only `FfiTypeDescriptor` variant with a payload, so pin its parameters.
+    // Pin parameters carried by payload-bearing descriptors.
     #[tokio::test]
     async fn test_visit_clustering_columns_decimal_reports_precision_and_scale() -> KernelResult<()>
     {
@@ -871,6 +871,76 @@ mod tests {
         assert_eq!(
             columns,
             vec![("amt".to_string(), "amt".to_string(), TYPE_DECIMAL)]
+        );
+
+        unsafe { free_snapshot(snapshot) }
+        unsafe { free_engine(engine) }
+
+        Ok(())
+    }
+
+    // Clustering descriptors preserve year-month interval qualifiers.
+    #[tokio::test]
+    async fn test_visit_clustering_columns_preserves_year_month_qualifiers() -> KernelResult<()> {
+        // GIVEN: The table schema and clustering domain use all supported year-month qualifiers.
+        let storage = Arc::new(InMemory::new());
+        let engine = DefaultEngineBuilder::new(storage.clone()).build();
+        let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
+        let table_root = "memory:///test_clustering_year_month_intervals/";
+        let schema = json!({
+            "type": "struct",
+            "fields": [
+                {"name": "period_year", "type": "interval year", "nullable": true, "metadata": {}},
+                {"name": "period_month", "type": "interval month", "nullable": true, "metadata": {}},
+                {"name": "period_year_to_month", "type": "interval year to month", "nullable": true, "metadata": {}}
+            ]
+        })
+        .to_string();
+        let commit = join_actions(&[
+            protocol_action(true),
+            metadata_action(&schema),
+            clustering_domain_action(
+                r#"{"clusteringColumns":[["period_year"],["period_month"],["period_year_to_month"]]}"#,
+                false,
+            ),
+        ]);
+        add_commit(table_root, storage.as_ref(), 0, commit)
+            .await
+            .unwrap();
+
+        let snapshot =
+            unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
+
+        // WHEN: Kernel visits the snapshot's clustering columns.
+        let (count, columns) = unsafe { collect_clustering_columns(&snapshot, &engine) };
+
+        // THEN: Each descriptor retains the qualifier declared by its schema field.
+        assert_eq!(count, Some(3));
+        assert_eq!(
+            columns,
+            vec![
+                (
+                    "period_year".to_string(),
+                    "period_year".to_string(),
+                    FfiTypeDescriptor::IntervalYearMonth {
+                        qualifier: crate::FfiIntervalYearToMonthType::IntervalYear,
+                    },
+                ),
+                (
+                    "period_month".to_string(),
+                    "period_month".to_string(),
+                    FfiTypeDescriptor::IntervalYearMonth {
+                        qualifier: crate::FfiIntervalYearToMonthType::IntervalMonth,
+                    },
+                ),
+                (
+                    "period_year_to_month".to_string(),
+                    "period_year_to_month".to_string(),
+                    FfiTypeDescriptor::IntervalYearMonth {
+                        qualifier: crate::FfiIntervalYearToMonthType::IntervalYearToMonth,
+                    },
+                ),
+            ]
         );
 
         unsafe { free_snapshot(snapshot) }
