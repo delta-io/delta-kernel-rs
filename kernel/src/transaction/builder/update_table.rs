@@ -1871,7 +1871,94 @@ mod tests {
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
             .unwrap_err();
 
-        assert!(error.to_string().contains("domainMetadata"), "{error}");
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+        assert_eq!(error.parameters()[0].value(), "app.config");
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::repeated_additions(
+        &["app.config", "app.other", "app.config"], &[], "app.config, app.other"
+    )]
+    #[case::additions_and_removals(
+        &["app.config"], &["app.other", "app.config", "app.other"], "app.config, app.other"
+    )]
+    #[case::repeated_removals(
+        &[], &["app.config", "app.other", "app.config"], "app.config, app.other"
+    )]
+    fn domain_metadata_without_table_feature_reports_unique_domains(
+        #[case] additions: &[&str],
+        #[case] removals: &[&str],
+        #[case] expected_domains: &str,
+    ) -> Result<()> {
+        // GIVEN: post-build domain operations on a table without domainMetadata support.
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let mut transaction = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        for domain in additions {
+            transaction = transaction.with_domain_metadata((*domain).to_string(), "{}".to_string());
+        }
+        for domain in removals {
+            transaction = transaction.with_domain_metadata_removed((*domain).to_string());
+        }
+
+        // WHEN: domain metadata operations are validated.
+        let error = transaction
+            .validate_domain_metadata_operations()
+            .unwrap_err();
+
+        // THEN: each domain is reported once in first-occurrence order with the Kernel cause.
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+        assert_eq!(error.parameters()[0].name(), "domainNames");
+        assert_eq!(error.parameters()[0].value(), expected_domains);
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn row_tracking_high_water_mark_without_domain_metadata_reports_row_tracking_domain()
+    -> Result<()> {
+        // GIVEN: only a high-water mark on a table without domainMetadata support.
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .with_row_tracking_high_water_mark(17)?;
+
+        // WHEN: domain metadata operations are validated.
+        let error = transaction
+            .validate_domain_metadata_operations()
+            .unwrap_err();
+
+        // THEN: the unsupported domain is delta.rowTracking even without explicit domain metadata.
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+        assert_eq!(error.parameters()[0].name(), "domainNames");
+        assert_eq!(error.parameters()[0].value(), "delta.rowTracking");
         Ok(())
     }
 
