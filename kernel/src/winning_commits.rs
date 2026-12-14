@@ -195,12 +195,14 @@ pub fn list_published_commits(
 ///
 /// The catalog tail must be contiguous and end at `max_catalog_version`, unless empty. Catalog
 /// paths take precedence from the tail's first version onward. Every supplied path must belong
-/// to this table; published observations must not contain staged proposals. The result covers
-/// `start_version..=max_catalog_version`, including when the catalog tail is empty.
+/// to this table; published observations must not contain staged proposals. After merging, retained
+/// published commits must precede retained staged commits; see [`WinningCommits::try_new`].
+/// The result covers `start_version..=max_catalog_version`, even when the catalog tail is empty.
 ///
 /// Missing coverage is reported through the same errors as [`WinningCommits::try_new`]. After
 /// validating the catalog tail and paths, a missing published prefix may require another storage
 /// listing.
+///
 /// Obtain published observations separately with [`list_published_commits`].
 pub fn merge_published_and_ratified_commits(
     table_root: &Url,
