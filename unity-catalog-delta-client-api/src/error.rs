@@ -28,6 +28,10 @@ pub enum Error {
     #[error("Authentication failed")]
     AuthenticationFailed,
 
+    /// The catalog service is temporarily unavailable.
+    #[error("Service unavailable: {0}")]
+    ServiceUnavailable(String),
+
     /// A generic error with a descriptive message.
     #[error("{0}")]
     Generic(String),

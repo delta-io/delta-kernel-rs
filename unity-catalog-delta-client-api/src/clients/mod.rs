@@ -1,5 +1,7 @@
+use std::future::Future;
+
 use crate::error::Result;
-use crate::models::{TableIdentifier, UpdateTableRequest};
+use crate::models::{LoadTableResponse, TableIdentifier, UpdateTableRequest};
 
 #[cfg(any(test, feature = "test-utils"))]
 mod in_memory;
@@ -19,4 +21,27 @@ pub trait UpdateTableClient: Send + Sync {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> Result<()>;
+}
+
+/// A client for loading table metadata and commits tracked by UC.
+///
+/// Implementations are responsible for retries on transient failures.
+pub trait LoadTableClient: Send + Sync {
+    /// Loads table metadata and commits tracked by UC.
+    ///
+    /// The returned future is [`Send`] so it can be used in tasks that move between threads.
+    ///
+    /// The response contains the table's actual UUID. Callers loading a previously opened table
+    /// must compare it with the opened UUID and reject a replacement before using its metadata or
+    /// commits.
+    ///
+    /// For example, a caller opens `catalog.schema.orders` with UUID A. If the table is dropped
+    /// and recreated with UUID B, a load by name returns B. The caller must reject that response
+    /// because it describes a different table.
+    fn load_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> impl Future<Output = Result<LoadTableResponse>> + Send;
 }
