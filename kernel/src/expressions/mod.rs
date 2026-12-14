@@ -424,21 +424,24 @@ pub struct VariadicExpression {
 
 /// A searched SQL `CASE WHEN` expression.
 ///
-/// Conditions are checked in order. The first TRUE condition selects its result expression;
+/// Branches take precedence in order. The first TRUE condition selects its result expression;
 /// FALSE and NULL conditions fall through to the next branch. If no condition is TRUE,
 /// `else_expr` is selected.
 ///
-/// `branches` must not be empty, and engines may reject an expression without branches;
-/// [`Expression::case_when`] returns `else_expr` instead of building one. Every THEN result and
-/// `else_expr` must have the same logical data type, including typed NULLs. For example, integer
-/// results require an integer ELSE or a NULL typed as [`DataType::INTEGER`]. When the types
-/// differ, the result is unspecified: an engine may reject the expression or coerce the results.
+/// Producers must not build an expression with empty `branches`; [`Expression::case_when`]
+/// returns `else_expr` in that case. Engines may reject an empty `branches` list. Every THEN
+/// result and `else_expr` must have the same logical data type, including typed NULLs. For
+/// example, integer results require an integer ELSE or a NULL typed as [`DataType::INTEGER`].
+/// When the types differ, the behavior is unspecified; for example, an engine may reject the
+/// expression or coerce the results. Kernel does not insert casts.
 ///
-/// For each row, an error in a condition up to and including the selecting one, or in the selected
-/// result, must fail the evaluation; an engine may skip a subexpression whose value cannot change
-/// the result. Whether the other conditions and results are evaluated, and so whether their errors
-/// surface, is unspecified, so callers must not use CASE WHEN to guard against errors. This lets an
-/// engine evaluate every branch eagerly. Evaluation order is also unspecified.
+/// For each row, an error in the selected result, or in any condition up to and including the first
+/// TRUE one (every condition, when `else_expr` is selected), must fail the evaluation. An engine
+/// may still skip a subexpression whose value cannot change the result, for example through
+/// constant folding. Whether the other conditions and results are evaluated, and so whether their
+/// errors surface, is unspecified, so callers must not use CASE WHEN to guard against errors. This
+/// lets an engine evaluate every branch eagerly. Only branch selection is ordered; the order in
+/// which conditions and results are evaluated is unspecified.
 ///
 /// # Default engine behavior
 ///
@@ -1091,7 +1094,8 @@ impl Expression {
 
     /// Creates a searched CASE expression from ordered condition/result `branches` and an
     /// `else_expr` fallback. Empty `branches` return `else_expr` directly.
-    /// All branch results and `else_expr` must have the same logical type, including typed NULLs.
+    /// All branch results and `else_expr` must have the same logical type, including typed NULLs;
+    /// no implicit type coercion is performed.
     /// See [`CaseWhenExpression`] for evaluation semantics.
     pub fn case_when(
         branches: impl IntoIterator<Item = (Predicate, Expression)>,
