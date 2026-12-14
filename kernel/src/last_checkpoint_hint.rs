@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use delta_kernel_derive::internal_api;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,17 @@ use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version};
 /// created for the table. This file is used as a hint for the engine to quickly locate
 /// the latest checkpoint without a full directory listing.
 const LAST_CHECKPOINT_FILE_NAME: &str = "_last_checkpoint";
+
+/// Total attempts (initial read plus retries) when reading `_last_checkpoint`.
+///
+/// `_last_checkpoint` is the only Delta log file overwritten in place, so a concurrent
+/// checkpoint write can briefly trigger a storage inconsistent-read error or expose
+/// partial JSON. Persistent I/O errors propagate after exhaustion rather than triggering
+/// an unbounded full log listing.
+const LAST_CHECKPOINT_MAX_READ_ATTEMPTS: usize = 3;
+
+/// Pause between `_last_checkpoint` read retries so an in-progress overwrite can complete.
+const LAST_CHECKPOINT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Per-field count cap on a retained hint's `sidecarFiles` / `nonFileActions`. Matches the
 /// Delta-Spark defaults for `lastCheckpoint.{sidecars,nonFileActions}.threshold` (both 30), which
@@ -442,6 +454,26 @@ impl LastCheckpointHint {
     /// event per call when metrics reporting is enabled. Empty or invalid hints report
     /// [`LastCheckpointReadOutcome::Invalid`], while a file-not-found error reports
     /// [`LastCheckpointReadOutcome::NotFound`].
+    /// Reads and parses `_last_checkpoint`, retrying up to [`LAST_CHECKPOINT_MAX_READ_ATTEMPTS`]
+    /// times (sleeping [`LAST_CHECKPOINT_RETRY_DELAY`] between attempts) on transient read errors
+    /// or truncated/malformed JSON from concurrent overwrites.
+    ///
+    /// Fails fast without retrying on `FileNotFound`, `Cancelled`, `PermissionDenied`,
+    /// `InternalError`, and deterministic unsupported checkpoint formats. Propagates persistent
+    /// I/O errors after retries are exhausted and drops persistent malformed JSON to `Ok(None)`.
+    pub(crate) fn try_read(
+        storage: &dyn StorageHandler,
+        log_root: &Url,
+        metric_context: &SnapshotLoadMetricContext,
+    ) -> KernelResult<Option<LastCheckpointHint>> {
+        Self::try_read_with_retry_delay(
+            storage,
+            log_root,
+            metric_context,
+            LAST_CHECKPOINT_RETRY_DELAY,
+        )
+    }
+
     #[instrument(
         name = LAST_CHECKPOINT_READ_SPAN,
         skip_all,
@@ -454,45 +486,82 @@ impl LastCheckpointHint {
         ),
         err
     )]
-    pub(crate) fn try_read(
+    fn try_read_with_retry_delay(
         storage: &dyn StorageHandler,
         log_root: &Url,
         metric_context: &SnapshotLoadMetricContext,
+        retry_delay: Duration,
     ) -> KernelResult<Option<LastCheckpointHint>> {
         let file_path = Self::path(log_root)?;
-        match storage.read_small_file((file_path, None)) {
-            Ok(data) => {
-                let result = Self::from_bytes_with_oversized_fields_dropped(&data)
-                    .inspect_err(|e| warn!("invalid _last_checkpoint JSON: {e}"))
-                    .ok()
-                    // Kernel cannot tell which checkpoint a hint describes if its `checkpointType`
-                    // is unrecognized or its AMT fields are inconsistent. Such a hint is dropped so
-                    // the reader falls back to log replay.
-                    .filter(|hint| {
-                        if let Some(problem) = hint.unsupported_format_reason() {
+        for attempt in 1..=LAST_CHECKPOINT_MAX_READ_ATTEMPTS {
+            match storage.read_small_file((file_path.clone(), None)) {
+                Ok(data) => match Self::from_bytes_with_oversized_fields_dropped(&data) {
+                    Ok(hint) => {
+                        // Kernel cannot tell which checkpoint a hint describes if its
+                        // `checkpointType` is unrecognized or its AMT fields are inconsistent.
+                        // Such a hint is dropped immediately so the reader falls back to log
+                        // replay.
+                        let result = if let Some(problem) = hint.unsupported_format_reason() {
                             warn!(
                                 version = hint.version,
                                 "_last_checkpoint {problem}; dropping"
                             );
-                            return false;
+                            None
+                        } else {
+                            Some(hint)
+                        };
+                        record_read_outcome(if result.is_some() {
+                            LastCheckpointReadOutcome::Success
+                        } else {
+                            LastCheckpointReadOutcome::Invalid
+                        });
+                        info!(hint = result.as_ref().map(|h| h.summary()));
+                        return Ok(result);
+                    }
+                    Err(err) => {
+                        // A non-atomic overwrite can briefly expose empty or truncated JSON. Retry
+                        // within the bounded budget before dropping the hint and listing the log.
+                        if attempt < LAST_CHECKPOINT_MAX_READ_ATTEMPTS {
+                            warn!(
+                                attempt,
+                                max_attempts = LAST_CHECKPOINT_MAX_READ_ATTEMPTS,
+                                "invalid _last_checkpoint JSON; retrying: {err}"
+                            );
+                            if !retry_delay.is_zero() {
+                                std::thread::sleep(retry_delay);
+                            }
+                            continue;
                         }
-                        true
-                    });
-                record_read_outcome(if result.is_some() {
-                    LastCheckpointReadOutcome::Success
-                } else {
-                    LastCheckpointReadOutcome::Invalid
-                });
-                info!(hint = result.as_ref().map(|h| h.summary()));
-                Ok(result)
+                        warn!("invalid _last_checkpoint JSON: {err}");
+                        record_read_outcome(LastCheckpointReadOutcome::Invalid);
+                        info!(hint = Option::<String>::None);
+                        return Ok(None);
+                    }
+                },
+                Err(err) if matches!(err.without_backtrace(), KernelError::FileNotFound(_)) => {
+                    record_read_outcome(LastCheckpointReadOutcome::NotFound);
+                    info!("_last_checkpoint file not found");
+                    return Ok(None);
+                }
+                Err(err) => {
+                    if !is_non_retryable_read_error(&err)
+                        && attempt < LAST_CHECKPOINT_MAX_READ_ATTEMPTS
+                    {
+                        warn!(
+                            attempt,
+                            max_attempts = LAST_CHECKPOINT_MAX_READ_ATTEMPTS,
+                            "failed to read _last_checkpoint; retrying: {err}"
+                        );
+                        if !retry_delay.is_zero() {
+                            std::thread::sleep(retry_delay);
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
-            Err(KernelError::FileNotFound(_)) => {
-                record_read_outcome(LastCheckpointReadOutcome::NotFound);
-                info!("_last_checkpoint file not found");
-                Ok(None)
-            }
-            Err(err) => Err(err),
         }
+        unreachable!("LAST_CHECKPOINT_MAX_READ_ATTEMPTS is non-zero")
     }
 
     /// Succinct summary string for logging purposes.
@@ -568,12 +637,30 @@ impl LastCheckpointV2 {
     }
 }
 
+/// Errors that will not resolve by retrying `_last_checkpoint` and must fail fast.
+fn is_non_retryable_read_error(err: &KernelError) -> bool {
+    match err.without_backtrace() {
+        KernelError::Cancelled
+        | KernelError::PermissionDenied(_)
+        | KernelError::InternalError(_) => true,
+        KernelError::IOError(io_err) => io_err.kind() == std::io::ErrorKind::PermissionDenied,
+        #[cfg(feature = "default-engine-base")]
+        KernelError::ObjectStore(
+            crate::object_store::Error::PermissionDenied { .. }
+            | crate::object_store::Error::Unauthenticated { .. },
+        ) => true,
+        _ => false,
+    }
+}
+
 fn record_read_outcome(outcome: LastCheckpointReadOutcome) {
     tracing::Span::current().record("outcome", outcome.as_ref());
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use bytes::Bytes;
     use rstest::rstest;
 
@@ -608,48 +695,141 @@ mod tests {
         IteratorNotFound,
         IteratorError,
         EmptyIterator,
+        PermissionDenied,
+        BacktracedFileNotFound,
+        BacktracedPermissionDenied,
+        IoPermissionDenied,
+        Cancelled,
+        #[cfg(feature = "default-engine-base")]
+        ObjectStorePermissionDenied,
+        #[cfg(feature = "default-engine-base")]
+        ObjectStoreUnauthenticated,
     }
+
+    const VALID_HINT_JSON: &[u8] = br#"{"version": 5, "size": 10}"#;
 
     #[rstest]
     #[case::valid(
-        ReadBehavior::Data(br#"{"version": 5, "size": 10}"#),
+        ReadBehavior::Data(VALID_HINT_JSON),
         LastCheckpointReadOutcome::Success,
-        false
+        false,
+        1
     )]
-    #[case::empty_file(ReadBehavior::Data(b""), LastCheckpointReadOutcome::Invalid, false)]
+    #[case::empty_file(
+        ReadBehavior::Data(b""),
+        LastCheckpointReadOutcome::Invalid,
+        false,
+        LAST_CHECKPOINT_MAX_READ_ATTEMPTS
+    )]
     #[case::malformed(
         ReadBehavior::Data(b"invalid"),
         LastCheckpointReadOutcome::Invalid,
-        false
+        false,
+        LAST_CHECKPOINT_MAX_READ_ATTEMPTS
     )]
-    #[case::missing_fields(ReadBehavior::Data(b"{}"), LastCheckpointReadOutcome::Invalid, false)]
+    #[case::missing_fields(
+        ReadBehavior::Data(b"{}"),
+        LastCheckpointReadOutcome::Invalid,
+        false,
+        LAST_CHECKPOINT_MAX_READ_ATTEMPTS
+    )]
+    #[case::unsupported_format_no_retry(
+        ReadBehavior::Data(br#"{"version": 5, "size": 10, "checkpointType": "future"}"#),
+        LastCheckpointReadOutcome::Invalid,
+        false,
+        1
+    )]
     #[case::top_level_not_found(
         ReadBehavior::TopLevelNotFound,
         LastCheckpointReadOutcome::NotFound,
-        false
+        false,
+        1
     )]
-    #[case::top_level_error(ReadBehavior::TopLevelError, LastCheckpointReadOutcome::Error, true)]
+    #[case::top_level_error(
+        ReadBehavior::TopLevelError,
+        LastCheckpointReadOutcome::Error,
+        true,
+        LAST_CHECKPOINT_MAX_READ_ATTEMPTS
+    )]
     #[case::iterator_not_found(
         ReadBehavior::IteratorNotFound,
         LastCheckpointReadOutcome::NotFound,
-        false
+        false,
+        1
     )]
-    #[case::iterator_error(ReadBehavior::IteratorError, LastCheckpointReadOutcome::Error, true)]
-    #[case::empty_iterator(ReadBehavior::EmptyIterator, LastCheckpointReadOutcome::Error, true)]
+    #[case::iterator_error(
+        ReadBehavior::IteratorError,
+        LastCheckpointReadOutcome::Error,
+        true,
+        LAST_CHECKPOINT_MAX_READ_ATTEMPTS
+    )]
+    #[case::empty_iterator_no_retry(
+        ReadBehavior::EmptyIterator,
+        LastCheckpointReadOutcome::Error,
+        true,
+        1
+    )]
+    #[case::permission_denied_no_retry(
+        ReadBehavior::PermissionDenied,
+        LastCheckpointReadOutcome::Error,
+        true,
+        1
+    )]
+    #[case::backtraced_not_found_no_retry(
+        ReadBehavior::BacktracedFileNotFound,
+        LastCheckpointReadOutcome::NotFound,
+        false,
+        1
+    )]
+    #[case::backtraced_permission_denied_no_retry(
+        ReadBehavior::BacktracedPermissionDenied,
+        LastCheckpointReadOutcome::Error,
+        true,
+        1
+    )]
+    #[case::io_permission_denied_no_retry(
+        ReadBehavior::IoPermissionDenied,
+        LastCheckpointReadOutcome::Error,
+        true,
+        1
+    )]
+    #[case::cancelled_no_retry(ReadBehavior::Cancelled, LastCheckpointReadOutcome::Error, true, 1)]
+    #[cfg_attr(
+        feature = "default-engine-base",
+        case::object_store_permission_denied_no_retry(
+            ReadBehavior::ObjectStorePermissionDenied,
+            LastCheckpointReadOutcome::Error,
+            true,
+            1
+        )
+    )]
+    #[cfg_attr(
+        feature = "default-engine-base",
+        case::object_store_unauthenticated_no_retry(
+            ReadBehavior::ObjectStoreUnauthenticated,
+            LastCheckpointReadOutcome::Error,
+            true,
+            1
+        )
+    )]
     fn try_read_reports_one_outcome_and_preserves_result(
         #[case] behavior: ReadBehavior,
         #[case] expected: LastCheckpointReadOutcome,
         #[case] returns_error: bool,
+        #[case] expected_attempts: usize,
     ) {
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let log_root = Url::parse("memory:///_delta_log/").unwrap();
-        let result = LastCheckpointHint::try_read(
-            &TestStorageHandler(Some(behavior)),
+        let storage = TestStorageHandler::repeating(behavior);
+        let result = LastCheckpointHint::try_read_with_retry_delay(
+            &storage,
             &log_root,
             &SnapshotLoadMetricContext::for_test(),
+            Duration::ZERO,
         );
         assert_eq!(result.is_err(), returns_error);
+        assert_eq!(storage.attempts(), expected_attempts);
         if !returns_error {
             assert_eq!(
                 result.unwrap().is_some(),
@@ -659,6 +839,53 @@ mod tests {
         assert_read_outcome(&reporter, expected);
     }
 
+    #[rstest]
+    #[case::single_iterator_error(
+        vec![ReadBehavior::IteratorError, ReadBehavior::Data(VALID_HINT_JSON)],
+        LastCheckpointReadOutcome::Success,
+        Some(5)
+    )]
+    #[case::two_top_level_errors(
+        vec![
+            ReadBehavior::TopLevelError,
+            ReadBehavior::TopLevelError,
+            ReadBehavior::Data(VALID_HINT_JSON),
+        ],
+        LastCheckpointReadOutcome::Success,
+        Some(5)
+    )]
+    #[case::transient_truncated_json(
+        vec![ReadBehavior::Data(b"{\"version\":"), ReadBehavior::Data(VALID_HINT_JSON)],
+        LastCheckpointReadOutcome::Success,
+        Some(5)
+    )]
+    #[case::transient_error_then_not_found(
+        vec![ReadBehavior::IteratorError, ReadBehavior::IteratorNotFound],
+        LastCheckpointReadOutcome::NotFound,
+        None
+    )]
+    fn try_read_recovers_after_transient_failures(
+        #[case] behaviors: Vec<ReadBehavior>,
+        #[case] expected_outcome: LastCheckpointReadOutcome,
+        #[case] expected_version: Option<Version>,
+    ) {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let log_root = Url::parse("memory:///_delta_log/").unwrap();
+        let expected_attempts = behaviors.len();
+        let storage = TestStorageHandler::sequence(behaviors);
+        let result = LastCheckpointHint::try_read_with_retry_delay(
+            &storage,
+            &log_root,
+            &SnapshotLoadMetricContext::for_test(),
+            Duration::ZERO,
+        )
+        .expect("transient failure should recover within retry budget");
+        assert_eq!(result.map(|h| h.version), expected_version);
+        assert_eq!(storage.attempts(), expected_attempts);
+        assert_read_outcome(&reporter, expected_outcome);
+    }
+
     #[test]
     fn invalid_log_root_reports_error_without_reading_storage() {
         let reporter = Arc::new(CapturingReporter::default());
@@ -666,7 +893,7 @@ mod tests {
         let log_root = Url::parse("data:text/plain,not-a-directory").unwrap();
         assert!(
             LastCheckpointHint::try_read(
-                &TestStorageHandler(None),
+                &TestStorageHandler::never_called(),
                 &log_root,
                 &SnapshotLoadMetricContext::for_test()
             )
@@ -1607,7 +1834,52 @@ mod tests {
     }
 
     /// Only the configured read behavior is allowed; all other storage calls panic.
-    struct TestStorageHandler(Option<ReadBehavior>);
+    enum TestStorageMode {
+        NeverCalled,
+        Repeating(ReadBehavior),
+        Sequence(Vec<ReadBehavior>),
+    }
+
+    struct TestStorageHandler {
+        mode: TestStorageMode,
+        attempts: AtomicUsize,
+        on_attempt: Option<Box<dyn Fn(usize) + Send + Sync>>,
+    }
+
+    impl TestStorageHandler {
+        fn never_called() -> Self {
+            Self {
+                mode: TestStorageMode::NeverCalled,
+                attempts: AtomicUsize::new(0),
+                on_attempt: None,
+            }
+        }
+
+        fn repeating(behavior: ReadBehavior) -> Self {
+            Self {
+                mode: TestStorageMode::Repeating(behavior),
+                attempts: AtomicUsize::new(0),
+                on_attempt: None,
+            }
+        }
+
+        fn sequence(behaviors: Vec<ReadBehavior>) -> Self {
+            Self {
+                mode: TestStorageMode::Sequence(behaviors),
+                attempts: AtomicUsize::new(0),
+                on_attempt: None,
+            }
+        }
+
+        fn with_on_attempt(mut self, hook: impl Fn(usize) + Send + Sync + 'static) -> Self {
+            self.on_attempt = Some(Box::new(hook));
+            self
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(Ordering::SeqCst)
+        }
+    }
 
     impl StorageHandler for TestStorageHandler {
         fn list_from(
@@ -1621,8 +1893,14 @@ mod tests {
             &self,
             _files: Vec<crate::FileSlice>,
         ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
-            let Some(behavior) = self.0 else {
-                panic!("read_files should not be called");
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = &self.on_attempt {
+                hook(attempt);
+            }
+            let behavior = match &self.mode {
+                TestStorageMode::NeverCalled => panic!("read_files should not be called"),
+                TestStorageMode::Repeating(behavior) => *behavior,
+                TestStorageMode::Sequence(behaviors) => behaviors[attempt],
             };
             match behavior {
                 ReadBehavior::Data(data) => {
@@ -1637,6 +1915,45 @@ mod tests {
                     KernelError::generic("read failed"),
                 )))),
                 ReadBehavior::EmptyIterator => Ok(Box::new(std::iter::empty())),
+                ReadBehavior::PermissionDenied => {
+                    Err(KernelError::permission_denied("access denied"))
+                }
+                ReadBehavior::BacktracedFileNotFound => Err(KernelError::Backtraced {
+                    source: Box::new(KernelError::file_not_found("hint")),
+                    backtrace: Box::new(std::backtrace::Backtrace::disabled()),
+                }),
+                ReadBehavior::BacktracedPermissionDenied => Err(KernelError::Backtraced {
+                    source: Box::new(KernelError::permission_denied("access denied")),
+                    backtrace: Box::new(std::backtrace::Backtrace::disabled()),
+                }),
+                ReadBehavior::IoPermissionDenied => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied",
+                )
+                .into()),
+                ReadBehavior::Cancelled => Err(KernelError::Cancelled),
+                #[cfg(feature = "default-engine-base")]
+                ReadBehavior::ObjectStorePermissionDenied => {
+                    Err(crate::object_store::Error::PermissionDenied {
+                        path: "_last_checkpoint".to_string(),
+                        source: Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "403 forbidden",
+                        )),
+                    }
+                    .into())
+                }
+                #[cfg(feature = "default-engine-base")]
+                ReadBehavior::ObjectStoreUnauthenticated => {
+                    Err(crate::object_store::Error::Unauthenticated {
+                        path: "_last_checkpoint".to_string(),
+                        source: Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "401 unauthorized",
+                        )),
+                    }
+                    .into())
+                }
             }
         }
         fn put(&self, _path: &Url, _data: bytes::Bytes, _overwrite: bool) -> KernelResult<()> {
@@ -1663,7 +1980,7 @@ mod tests {
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let log_root = Url::parse("memory:///_delta_log/").unwrap();
         let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
-            .with_storage_handler(Arc::new(TestStorageHandler(None)));
+            .with_storage_handler(Arc::new(TestStorageHandler::never_called()));
         let engine = CancellableEngine::new(
             &engine,
             Arc::new(crate::unit_test_utils::TestCancellationToken::cancelled()),
@@ -1674,6 +1991,34 @@ mod tests {
             &SnapshotLoadMetricContext::for_test(),
         );
         assert!(matches!(result, Err(KernelError::Cancelled)));
+        assert_read_outcome(&reporter, LastCheckpointReadOutcome::Error);
+    }
+
+    #[test]
+    fn try_read_stops_retrying_when_cancelled_between_attempts() {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let log_root = Url::parse("memory:///_delta_log/").unwrap();
+        let token = Arc::new(crate::unit_test_utils::TestCancellationToken::default());
+        let token_for_hook = token.clone();
+        let storage = Arc::new(
+            TestStorageHandler::sequence(vec![ReadBehavior::IteratorError]).with_on_attempt(
+                move |_| {
+                    token_for_hook.cancel();
+                },
+            ),
+        );
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
+            .with_storage_handler(storage.clone());
+        let engine = CancellableEngine::new(&engine, token);
+        let result = LastCheckpointHint::try_read_with_retry_delay(
+            engine.storage_handler().as_ref(),
+            &log_root,
+            &SnapshotLoadMetricContext::for_test(),
+            Duration::ZERO,
+        );
+        assert!(matches!(result, Err(KernelError::Cancelled)));
+        assert_eq!(storage.attempts(), 1);
         assert_read_outcome(&reporter, LastCheckpointReadOutcome::Error);
     }
 }

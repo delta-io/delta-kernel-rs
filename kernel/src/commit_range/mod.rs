@@ -314,8 +314,8 @@ fn add_version_context(version: Version, error: Error) -> Error {
     }
 }
 
-/// Adds commit-version context while preserving protocol and schema error kinds, typed
-/// cancellation, and a captured backtrace.
+/// Adds commit-version context while preserving protocol, schema, and permission-denied error
+/// kinds, typed cancellation, and a captured backtrace.
 fn with_version_context(version: Version, err: KernelError) -> KernelError {
     match err {
         KernelError::Backtraced { source, backtrace } => KernelError::Backtraced {
@@ -323,6 +323,9 @@ fn with_version_context(version: Version, err: KernelError) -> KernelError {
             backtrace,
         },
         KernelError::Cancelled => KernelError::Cancelled,
+        KernelError::PermissionDenied(msg) => {
+            KernelError::PermissionDenied(format!("commit v={version}: {msg}"))
+        }
         KernelError::Unsupported(msg) => {
             KernelError::Unsupported(format!("commit v={version}: {msg}"))
         }
@@ -1643,6 +1646,15 @@ mod tests {
         assert!(matches!(
             error.without_backtrace(),
             KernelError::Schema(message) if message == "commit v=3: shares its physical name"
+        ));
+    }
+
+    #[test]
+    fn version_context_preserves_permission_denied() {
+        let error = with_version_context(7, KernelError::permission_denied("403 forbidden"));
+        assert!(matches!(
+            error,
+            KernelError::PermissionDenied(message) if message == "commit v=7: 403 forbidden"
         ));
     }
 }
