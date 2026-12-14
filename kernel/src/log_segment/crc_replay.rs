@@ -845,11 +845,12 @@ fn remove_deletion_vector<'a>(
 // ============================================================================
 
 impl CrcReplayAccumulator {
-    // Checkpoint adds are live, so no commit policy can exclude an invalid value.
+    // Checkpoint adds are live, so no commit policy can exclude an invalid value or offset
+    // an overflow. Check the byte total before inserting a size into a signed histogram bin.
     fn on_checkpoint_add(&mut self, size: i64, cardinality: Option<i64>) -> KernelResult<()> {
-        if self.current_commit_adds.is_none() {
+        let Some(stats) = &self.current_commit_adds else {
             return Ok(());
-        }
+        };
         if size < 0 || cardinality.is_some_and(|n| n < 0) {
             self.current_commit_invalid_file_stats = Some(if size < 0 {
                 "a live file has a missing or negative size"
@@ -858,6 +859,15 @@ impl CrcReplayAccumulator {
             });
             self.current_commit_adds = None;
             return Ok(());
+        }
+        if stats.gross_add_bytes > (i64::MAX - size) as u64
+            || stats
+                .deletion_vector_stats
+                .is_some_and(|dv| dv.net_deleted_records > i64::MAX - cardinality.unwrap_or(0))
+        {
+            return Err(KernelError::ChecksumWriteUnsupported(
+                "Cannot resolve a CRC to write: the table's file statistics overflow".to_owned(),
+            ));
         }
         self.on_add(size)?;
         self.on_add_deletion_vector(match cardinality {

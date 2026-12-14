@@ -149,8 +149,12 @@ impl Crc {
     ///   preserved in both cases.
     /// - File stats: governed by the [`FileStatsState`] state machine.
     /// - Deletion-vector totals: each known total advances by the delta's net change. A total
-    ///   becomes unknown when the base total or the delta's change is unknown, and never becomes
-    ///   negative.
+    ///   becomes unknown when the base total or the delta's change is unknown.
+    /// - A known counter that the delta would make negative (file count, table size, a
+    ///   deletion-vector total, or a bin of either histogram) leaves the file statistics
+    ///   indeterminate and the deletion-vector totals unknown, so the CRC is neither written nor
+    ///   advanced further: the base and the commits disagree, for example on a remove of a file
+    ///   that isn't in the table.
     pub(crate) fn apply(mut self, delta: CrcDelta, new_version: Version) -> Self {
         debug_assert!(
             new_version > self.version,
@@ -158,6 +162,7 @@ impl Crc {
             self.version,
             new_version
         );
+        let negative_counter = negative_counter(&self, &delta);
         let deletion_vector_stats = delta.deletion_vector_stats();
         // Protocol and metadata: replace if present.
         if let Some(p) = delta.protocol {
@@ -213,6 +218,18 @@ impl Crc {
             delta.unsupported_operation,
             delta.invalid_file_stats,
         );
+        if let Some(counter) = negative_counter {
+            warn!("Discarding the incremental CRC at version {new_version}: {counter} is negative");
+            self.file_stats_state = FileStatsState::Indeterminate {
+                unsupported_operation: None,
+                invalid_file_stats: Some(format!(
+                    "{counter} is negative; a remove may name a file that isn't in the table"
+                )),
+            };
+            self.num_deleted_records_opt = None;
+            self.num_deletion_vectors_opt = None;
+            self.deleted_record_counts_histogram_opt = None;
+        }
 
         // These fields describe one exact table version and are not maintained by incremental
         // replay. Keeping them would make the advanced CRC expose stale state.
@@ -237,6 +254,59 @@ pub(crate) fn merge_domain_metadata(
             base.insert(domain, dm);
         }
     }
+}
+
+/// The first known counter of `base` that `delta` makes negative. Counters the delta doesn't
+/// advance (an indeterminate base or an unsafe delta) and histograms over different bin
+/// boundaries are skipped; overflow is handled where each counter advances.
+fn negative_counter(base: &Crc, delta: &CrcDelta) -> Option<&'static str> {
+    fn goes_negative(total: i64, net: i64) -> bool {
+        total.checked_add(net).is_some_and(|total| total < 0)
+    }
+    fn any_bin_goes_negative(bins: &[i64], net: &[i64]) -> bool {
+        bins.iter()
+            .zip(net)
+            .any(|(bin, net)| goes_negative(*bin, *net))
+    }
+    if !delta.is_incremental_safe {
+        return None;
+    }
+    let file_stats = &delta.file_stats;
+    if let FileStatsState::Complete(stats) = &base.file_stats_state {
+        if goes_negative(stats.num_files, file_stats.net_files()) {
+            return Some("numFiles");
+        }
+        if goes_negative(stats.table_size_bytes, file_stats.net_bytes()) {
+            return Some("tableSizeBytes");
+        }
+        if let (Some(histogram), Some(net)) =
+            (&stats.file_size_histogram, &file_stats.net_histogram)
+            && histogram.sorted_bin_boundaries == net.sorted_bin_boundaries
+            && (any_bin_goes_negative(&histogram.file_counts, &net.file_counts)
+                || any_bin_goes_negative(&histogram.total_bytes, &net.total_bytes))
+        {
+            return Some("fileSizeHistogram");
+        }
+    }
+    let dv = delta.deletion_vector_stats()?;
+    if base
+        .num_deletion_vectors_opt
+        .is_some_and(|total| goes_negative(total, dv.net_deletion_vectors))
+    {
+        return Some("numDeletionVectors");
+    }
+    if base
+        .num_deleted_records_opt
+        .is_some_and(|total| goes_negative(total, dv.net_deleted_records))
+    {
+        return Some("numDeletedRecords");
+    }
+    base.deleted_record_counts_histogram_opt
+        .as_ref()
+        .filter(|histogram| {
+            any_bin_goes_negative(&histogram.deleted_record_counts, &dv.net_histogram)
+        })
+        .map(|_| "deletedRecordCountsHistogram")
 }
 
 /// Advance a known non-negative CRC total by `net`. Returns `None` when either input is unknown,
@@ -292,16 +362,27 @@ fn transition_file_stats(
             unsupported_operation,
             invalid_file_stats,
         },
-        FileStatsState::Complete(stats) => FileStatsState::Complete(FileStats {
-            // Counts and bytes have no non-negative check.
-            num_files: stats.num_files + delta.net_files(),
-            table_size_bytes: stats.table_size_bytes + delta.net_bytes(),
-            // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
-            file_size_histogram: merge_histogram(
-                stats.file_size_histogram.as_ref(),
-                delta.net_histogram.as_ref(),
-            ),
-        }),
+        FileStatsState::Complete(stats) => {
+            // Negative results are caught by `negative_counter` in `Crc::apply`.
+            let (Some(num_files), Some(table_size_bytes)) = (
+                stats.num_files.checked_add(delta.net_files()),
+                stats.table_size_bytes.checked_add(delta.net_bytes()),
+            ) else {
+                return FileStatsState::Indeterminate {
+                    unsupported_operation: None,
+                    invalid_file_stats: Some("the table's file statistics overflow".to_owned()),
+                };
+            };
+            FileStatsState::Complete(FileStats {
+                num_files,
+                table_size_bytes,
+                // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
+                file_size_histogram: merge_histogram(
+                    stats.file_size_histogram.as_ref(),
+                    delta.net_histogram.as_ref(),
+                ),
+            })
+        }
     }
 }
 
@@ -619,6 +700,102 @@ mod tests {
         assert_eq!(stats.table_size_bytes(), 1200); // 1000 + 600 - 400
         assert!(crc.file_stats_state.is_complete());
         assert_eq!(crc.version, 2);
+    }
+
+    /// A total that overflows leaves the file statistics indeterminate instead of wrapping.
+    #[test]
+    fn apply_with_overflowing_totals_makes_file_stats_indeterminate() {
+        let mut crc = base_crc();
+        crc.file_stats_state = FileStatsState::Complete(FileStats {
+            num_files: 1,
+            table_size_bytes: i64::MAX,
+            file_size_histogram: None,
+        });
+        let crc = crc.apply(add_files_delta(1, 1), 1);
+        assert_eq!(
+            crc.file_stats_state,
+            FileStatsState::Indeterminate {
+                unsupported_operation: None,
+                invalid_file_stats: Some("the table's file statistics overflow".to_owned()),
+            }
+        );
+    }
+
+    fn negative_counter_stats(counter: &str) -> FileStatsState {
+        FileStatsState::Indeterminate {
+            unsupported_operation: None,
+            invalid_file_stats: Some(format!(
+                "{counter} is negative; a remove may name a file that isn't in the table"
+            )),
+        }
+    }
+
+    /// A counter that a delta would make negative discards the file and deletion-vector
+    /// statistics instead of writing a negative or dropping only that field.
+    #[rstest]
+    #[case::num_files(base_crc(), remove_files_delta(11, 100), "numFiles")]
+    #[case::table_size_bytes(base_crc(), remove_files_delta(1, 1001), "tableSizeBytes")]
+    #[case::file_size_histogram_bin(
+        base_crc_with_histogram(&[100, 10_000]),
+        write_delta_with_histograms(&[], &[200, 200]),
+        "fileSizeHistogram"
+    )]
+    #[case::deletion_vectors(base_crc(), deletion_vector_delta(Some((-2, 0)), true), "numDeletionVectors")]
+    #[case::deleted_records(base_crc(), deletion_vector_delta(Some((0, -5)), true), "numDeletedRecords")]
+    fn apply_with_negative_counter_makes_file_stats_indeterminate(
+        #[case] base: Crc,
+        #[case] delta: CrcDelta,
+        #[case] counter: &str,
+    ) {
+        let crc = Crc {
+            num_deletion_vectors_opt: Some(1),
+            num_deleted_records_opt: Some(4),
+            deleted_record_counts_histogram_opt: Some(histogram(&[1])),
+            ..base
+        }
+        .apply(delta, 1);
+        assert_eq!(crc.file_stats_state, negative_counter_stats(counter));
+        assert_eq!(deletion_vector_totals(&crc), (None, None));
+        assert_eq!(crc.deleted_record_counts_histogram_opt, None);
+    }
+
+    #[test]
+    fn apply_with_negative_deleted_record_bin_makes_file_stats_indeterminate() {
+        let mut delta = deletion_vector_delta(Some((0, 0)), true);
+        if let Some(stats) = delta.file_stats.deletion_vector_stats.as_mut() {
+            stats.net_histogram[0] = -2;
+        }
+        let crc = Crc {
+            num_deletion_vectors_opt: Some(1),
+            num_deleted_records_opt: Some(1),
+            deleted_record_counts_histogram_opt: Some(histogram(&[1])),
+            ..base_crc()
+        }
+        .apply(delta, 1);
+        assert_eq!(
+            crc.file_stats_state,
+            negative_counter_stats("deletedRecordCountsHistogram")
+        );
+    }
+
+    /// Counters that the base doesn't know can't go negative, and an unsafe delta is already
+    /// indeterminate for its own reason.
+    #[test]
+    fn apply_ignores_negative_changes_to_unknown_counters() {
+        let crc = base_crc().apply(deletion_vector_delta(Some((-2, -5)), true), 1);
+        assert!(crc.file_stats_state.is_complete());
+        let unsafe_change = CrcDelta {
+            is_incremental_safe: false,
+            invalid_file_stats: Some("a remove has no size".to_owned()),
+            ..remove_files_delta(11, 100)
+        };
+        assert_eq!(
+            base_crc().apply(unsafe_change, 1).file_stats_state,
+            FileStatsState::Indeterminate {
+                unsupported_operation: None,
+                invalid_file_stats: Some("a remove has no size".to_owned()),
+            }
+        );
     }
 
     #[test]
