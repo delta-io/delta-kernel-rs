@@ -92,17 +92,33 @@ pub(crate) const CONTENT_ROOT_NAME: &str = "contentRoot";
 
 pub(crate) const INTERNAL_DOMAIN_PREFIX: &str = "delta.";
 
+/// Field names inside actions, as they appear in the action schemas. Plans name action columns
+/// with these, e.g. `col!(ADD_NAME, fields::PATH)`.
+#[cfg_attr(not(feature = "declarative-plans"), allow(dead_code))]
+pub(crate) mod fields {
+    pub(crate) const PATH: &str = "path";
+    pub(crate) const SIZE: &str = "size";
+    pub(crate) const DELETION_VECTOR: &str = "deletionVector";
+    pub(crate) const CARDINALITY: &str = "cardinality";
+    pub(crate) const ID: &str = "id";
+    pub(crate) const MIN_READER_VERSION: &str = "minReaderVersion";
+    pub(crate) const APP_ID: &str = "appId";
+    pub(crate) const VERSION: &str = "version";
+    pub(crate) const DOMAIN: &str = "domain";
+    pub(crate) const OPERATION: &str = "operation";
+}
+
 /// Returns the required leaf used to identify rows containing `action_name`.
 ///
 /// Returns `None` when `action_name` is unknown or has no required identifying leaf.
 pub(crate) fn action_presence_leaf(action_name: &str) -> Option<&'static str> {
     match action_name {
-        ADD_NAME | REMOVE_NAME | CDC_NAME | SIDECAR_NAME => Some("path"),
-        METADATA_NAME => Some("id"),
-        PROTOCOL_NAME => Some("minReaderVersion"),
-        SET_TRANSACTION_NAME => Some("appId"),
-        DOMAIN_METADATA_NAME => Some("domain"),
-        CHECKPOINT_METADATA_NAME => Some("version"),
+        ADD_NAME | REMOVE_NAME | CDC_NAME | SIDECAR_NAME => Some(fields::PATH),
+        METADATA_NAME => Some(fields::ID),
+        PROTOCOL_NAME => Some(fields::MIN_READER_VERSION),
+        SET_TRANSACTION_NAME => Some(fields::APP_ID),
+        DOMAIN_METADATA_NAME => Some(fields::DOMAIN),
+        CHECKPOINT_METADATA_NAME => Some(fields::VERSION),
         _ => None,
     }
 }

@@ -1566,7 +1566,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 .should_emit_metadata
                 .then(|| self.effective_table_config.metadata().clone()),
             domain_metadata,
+            domain_metadata_unknown: false,
             set_transactions,
+            set_transactions_unknown: false,
             in_commit_timestamp: commit_info.in_commit_timestamp,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: commit_info.last_manifest_commit,
