@@ -241,7 +241,7 @@ fn partition_values_match_partition_columns(
     add(Some("good"), Some(1), Some(1)),
     add(Some("bad"), Some(1), Some(1)).with_clustering_provider(Some("custom")),
 ], Some("'bad'"))]
-fn clustering_provider_requires_clustering_feature(
+fn clustering_provider_must_be_null(
     #[case] actions: &[StagedAction],
     #[case] expected_error: Option<&str>,
 ) -> KernelResult<()> {
