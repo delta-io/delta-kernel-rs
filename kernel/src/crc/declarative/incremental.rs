@@ -10,6 +10,8 @@
 //! A commit with file actions and an operation without a known file statistics policy, or without
 //! a `commitInfo`, makes the file statistics indeterminate, as in log replay. The plan doesn't
 //! read transactions or domains, so the CRC omits them.
+//!
+//! [`commit_file_stats`] aggregates a declarative commit's own file actions the same way.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -26,10 +28,10 @@ use crate::actions::{ADD_NAME, COMMIT_INFO_NAME, REMOVE_NAME};
 use crate::crc::file_stats::{
     APPLY_ALL_OPERATIONS, FileStatsPolicy, IGNORE_ADDS_OPERATIONS, IGNORE_REMOVES_OPERATIONS,
 };
-use crate::crc::{Crc, CrcDelta, tracks_dv_stats};
+use crate::crc::{Crc, CrcDelta, FileStatsDelta, tracks_dv_stats};
 use crate::expressions::{Expression as Expr, Predicate, Scalar, col, column_name, lit, null_lit};
 use crate::path::ParsedLogPath;
-use crate::plans::ir::nodes::ScanFile;
+use crate::plans::ir::nodes::{RelationRef, ScanFile};
 use crate::plans::{Plan, PlanBuilder, PlanExecutor, PlanExecutorExt};
 use crate::schema::{
     DataType, SchemaRef, StructField, ToSchema as _, lazy_schema_ref, schema, schema_ref,
@@ -60,8 +62,21 @@ pub(crate) fn plan(base: &Crc, commits: &[ParsedLogPath]) -> KernelResult<Plan> 
     // and by Kernel's own commits. For cached commits, drop the ignored adds and removes with
     // `version IN (...)` filters before aggregation, and group them by a NULL version so the
     // output stays bounded. Skip a cached commit's file when nothing in it counts.
-    let operation = col!(COMMIT_INFO_NAME, OPERATION);
-    PlanBuilder::scan_json(files, &[VERSION], TAIL_SCHEMA.clone())?
+    aggregate_actions(
+        PlanBuilder::scan_json(files, &[VERSION], TAIL_SCHEMA.clone())?,
+        col!(COMMIT_INFO_NAME, OPERATION),
+        col!(VERSION),
+        &size_boundaries(base),
+    )
+}
+
+fn aggregate_actions(
+    actions: PlanBuilder,
+    operation: Expr,
+    version: Expr,
+    boundaries: &[i64],
+) -> KernelResult<Plan> {
+    actions
         .project(
             Expr::struct_from([
                 action_kind(&operation),
@@ -71,7 +86,7 @@ pub(crate) fn plan(base: &Crc, commits: &[ParsedLogPath]) -> KernelResult<Plan> 
                     col!(REMOVE_NAME, DELETION_VECTOR, CARDINALITY),
                 ]),
                 operation,
-                col!(VERSION),
+                version,
             ]),
             schema_ref! {
                 nullable KIND: LONG,
@@ -82,7 +97,7 @@ pub(crate) fn plan(base: &Crc, commits: &[ParsedLogPath]) -> KernelResult<Plan> 
             },
         )?
         .filter(col!(KIND).is_not_null())?
-        .project_patch(|patch| append_buckets(patch, &size_boundaries(base)))?
+        .project_patch(|patch| append_buckets(patch, boundaries))?
         .aggregate_by(
             [
                 column_name!(KIND),
@@ -186,6 +201,40 @@ fn into_crc_delta(
         invalid_file_stats,
         ..target.into_delta()
     })
+}
+
+/// The file statistics of a declarative commit's `actions`, in the commit schema, with a net
+/// histogram over `bin_boundaries` when given. Every add and remove counts: the committing
+/// transaction decides whether its operation is incremental-safe. Fails on a file action with a
+/// missing or negative size or a negative DV cardinality.
+pub(crate) fn commit_file_stats(
+    executor: &dyn PlanExecutor,
+    actions: Option<&RelationRef>,
+    bin_boundaries: Option<&[i64]>,
+) -> KernelResult<FileStatsDelta> {
+    let Some(actions) = actions else {
+        return file_stats_delta(&[], &[], bin_boundaries);
+    };
+    let boundaries = bin_boundaries.map_or_else(default_size_boundaries, <[i64]>::to_vec);
+    let plan = aggregate_actions(
+        PlanBuilder::relation_source(actions.clone()),
+        null_lit(DataType::STRING),
+        null_lit(DataType::LONG),
+        &boundaries,
+    )?;
+    let rows: Vec<DeclarativeCrcPlanResult> = executor.execute_plan_into(plan)?;
+    let (mut added, mut removed) = (vec![], vec![]);
+    for row in rows {
+        if row.invalid_file_stats().is_some() {
+            return Err(invalid_file());
+        }
+        match row.kind {
+            Some(kind::ADD) => added.push(row),
+            Some(kind::REMOVE) => removed.push(row),
+            _ => continue,
+        }
+    }
+    file_stats_delta(&added, &removed, Some(&boundaries))
 }
 
 /// Checks that `commits` start right after `base_version` and have no gaps.

@@ -21,6 +21,7 @@ use super::{
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::committer::{CommitMetadata, CommitResponse};
 use crate::crc::FileStatsDelta;
+use crate::crc::declarative::commit_file_stats;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanExecutor, PlanExecutorExt as _, RelationRef};
 use crate::scan::log_replay::{
@@ -41,9 +42,9 @@ impl<S> Transaction<S, Declarative> {
     /// of the transaction (see [`Declarative`]). `engine` reads the table metadata needed to
     /// prepare the commit.
     ///
-    /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
-    /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
-    /// and connector-supplied `EngineData` commit info are unsupported.
+    /// The post-commit snapshot's CRC advances the read snapshot's with file statistics that a plan
+    /// on `executor` computes from the committed actions. Deletion-vector updates, adaptive
+    /// metadata, and connector-supplied `EngineData` commit info are unsupported.
     // TODO: Make this public once all required pre-commit validations are implemented.
     #[cfg_attr(not(test), allow(dead_code))] // No production callers until validation is complete.
     #[instrument(
@@ -86,6 +87,7 @@ impl<S> Transaction<S, Declarative> {
         let CommitBatches {
             actions,
             domain_metadata_changes: dm_changes,
+            commit_actions,
         } = self.assemble_commit_batches(engine, executor, &nonfile)?;
         let NonfileCommitActions {
             commit_version,
@@ -120,7 +122,7 @@ impl<S> Transaction<S, Declarative> {
             post_commit_inputs,
             prepare_duration,
             committer_duration,
-            |txn| txn.compute_file_stats(executor),
+            |txn| txn.compute_file_stats(executor, commit_actions.as_ref()),
         )
     }
 
@@ -170,13 +172,21 @@ impl<S> Transaction<S, Declarative> {
         (commit_response, committer_start.elapsed())
     }
 
+    /// The file statistics of the committed `actions`, computed with a plan on `executor`, with a
+    /// net histogram over the read snapshot's bin boundaries, as for an imperative commit.
+    // TODO: Enable the report field on the commit span.
     fn compute_file_stats(
         &self,
-        _executor: &dyn PlanExecutor,
+        executor: &dyn PlanExecutor,
+        actions: Option<&RelationRef>,
     ) -> KernelResult<Option<FileStatsDelta>> {
-        // TODO: Compute declarative file statistics for CRC updates and enable the report field
-        // on the commit span. A post-commit snapshot requires these statistics.
-        Ok(None)
+        let bin_boundaries = self
+            .read_snapshot_opt
+            .as_ref()
+            .and_then(|snapshot| snapshot.get_file_stats_if_present())
+            .and_then(|stats| stats.file_size_histogram)
+            .map(|histogram| histogram.sorted_bin_boundaries);
+        commit_file_stats(executor, actions, bin_boundaries.as_deref()).map(Some)
     }
 
     /// Performs validation against this transaction's staged file actions by executing a
@@ -801,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_commits_return_maintenance_counts_without_a_snapshot() -> Result<()> {
+    fn successful_commits_return_maintenance_counts_and_a_snapshot() -> Result<()> {
         // GIVEN: A declarative create-table transaction with no staged data files.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
@@ -820,9 +830,9 @@ mod tests {
             .commit_declarative(&engine, &executor)?
             .unwrap_committed();
 
-        // THEN: The result has initial maintenance counts and no post-commit snapshot.
+        // THEN: The result has initial maintenance counts and a post-commit snapshot.
         assert_eq!(committed.commit_version(), 0);
-        assert!(committed.post_commit_snapshot().is_none());
+        assert!(committed.post_commit_snapshot().is_some());
         assert_eq!(committed.post_commit_stats().commits_since_checkpoint, 1);
         assert_eq!(
             committed.post_commit_stats().commits_since_log_compaction,
@@ -848,9 +858,9 @@ mod tests {
             .commit_declarative(&engine, &executor)?
             .unwrap_committed();
 
-        // THEN: Both maintenance counts advance from the read snapshot, without returning one.
+        // THEN: Both maintenance counts advance from the read snapshot.
         assert_eq!(committed.commit_version(), expected_version);
-        assert!(committed.post_commit_snapshot().is_none());
+        assert!(committed.post_commit_snapshot().is_some());
         assert_eq!(
             committed.post_commit_stats().commits_since_checkpoint,
             expected_checkpoint_count,
@@ -859,6 +869,57 @@ mod tests {
             committed.post_commit_stats().commits_since_log_compaction,
             expected_compaction_count,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn post_commit_snapshot_crc_counts_the_committed_files() -> Result<()> {
+        // GIVEN: An empty table whose post-commit snapshot holds the CRC at version 0.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default();
+        let created = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+        let read_snapshot = created.post_commit_snapshot().unwrap().clone();
+        assert!(read_snapshot.crc_at_version().is_some());
+
+        // WHEN: A declarative write adds two files.
+        let mut txn = read_snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let schema = schema_ref! {
+            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+            nullable "stats": (txn.stats_schema()?),
+        };
+        let rows = [("a.parquet", 10), ("b.parquet", 9000)].map(|(path, size)| {
+            json!({
+                "path": path, "partitionValues": {}, "size": size,
+                "modificationTime": 100, "stats": {"numRecords": 1},
+            })
+        });
+        txn.add_files_ref(stage_rows(&executor, schema, rows)?)?;
+        let committed = txn
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+
+        // THEN: The post-commit snapshot's CRC counts them, as the full CRC of the table does.
+        let post_commit = committed.post_commit_snapshot().unwrap();
+        let crc = post_commit.crc_at_version().unwrap();
+        let stats = crc.file_stats().unwrap();
+        assert_eq!((stats.num_files, stats.table_size_bytes), (2, 9010));
+        let reloaded =
+            crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
+        let full = crate::crc::declarative::full_crc(&reloaded, &engine)?;
+        assert_eq!(crc.file_stats(), full.file_stats());
         Ok(())
     }
 
