@@ -714,29 +714,6 @@ impl LeafReadContext {
         self.next_position += entries.len();
         Ok(filtered)
     }
-
-    /// Checks, once all of the leaf's batches are converted, that the manifest deletion vector
-    /// removes no position at or past the leaf's entry count.
-    ///
-    /// # Errors
-    /// Returns an `InvalidCheckpoint` error naming `location` if the deletion vector has such a
-    /// position, since it then does not describe this leaf.
-    fn finish(&self, location: &str) -> KernelResult<()> {
-        let Some(dv) = &self.manifest_dv else {
-            return Ok(());
-        };
-        // Mumbling positions fit in 21 bits, so none can be at or past a larger entry count.
-        let Ok(end) = u32::try_from(self.next_position) else {
-            return Ok(());
-        };
-        match dv.iter_from(end).next() {
-            Some(pos) => Err(KernelError::invalid_checkpoint(format!(
-                "AMT leaf manifest '{location}' has {end} entries, but its \
-                 {MANIFEST_INFO}.{MANIFEST_DV} removes position {pos}"
-            ))),
-            None => Ok(()),
-        }
-    }
 }
 
 // === Helpers ===
@@ -857,15 +834,11 @@ impl Iterator for LeafToAddActions {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let Some(next) = self.batches.as_mut()?.next() else {
-                // Dropping the batches fuses the iterator, including after a finish error.
-                // Sort by location so the first error is deterministic when multiple leaves fail.
+                // Dropping the batches fuses the iterator; clearing `pending` frees the leaf
+                // contexts before the iterator itself is dropped.
                 self.batches = None;
-                let mut pending: Vec<_> = self.pending.drain().collect();
-                pending.sort_by(|(a, _), (b, _)| a.cmp(b));
-                let result = pending
-                    .into_iter()
-                    .try_for_each(|(location, context)| context.finish(&location));
-                return result.err().map(Err);
+                self.pending.clear();
+                return None;
             };
             let result = match next {
                 // An empty batch carries no `_file` to group by, and no actions.
@@ -1267,7 +1240,8 @@ impl<'a> RemovedEntries<'a> {
 }
 
 /// Marks the rows of a `len`-row leaf batch, whose first row is at leaf position `start`, that
-/// `manifest_dv` removes. Returns an empty mask (removing none) when there is no DV.
+/// `manifest_dv` removes. A position past the leaf's last entry marks nothing. Returns an empty
+/// mask (removing none) when there is no DV.
 fn removed_mask(manifest_dv: Option<&MumblingBitmap>, start: usize, len: usize) -> Vec<bool> {
     let Some(dv) = manifest_dv else {
         return Vec::new();
@@ -2240,7 +2214,11 @@ mod tests {
             5,
             1000,
         );
-        let empty_leaf = write_leaf(&engine, "metadata/empty.parquet", &[], 6, 5000);
+        // A deletion vector on an empty leaf removes nothing.
+        let empty_leaf = with_manifest_dv(
+            write_leaf(&engine, "metadata/empty.parquet", &[], 6, 5000),
+            &[0],
+        );
         let mut leaf3 = write_leaf(
             &engine,
             "metadata/leaf3.parquet",
@@ -2304,7 +2282,8 @@ mod tests {
         #[case] expected_order: &[&str],
     ) {
         // GIVEN: two seeded leaves (`a` with base row ID 1000 and DV removing index 1; `b` with
-        // base row ID 9000 and DV removing index 0) plus an empty leaf in between.
+        // base row ID 9000 and DV removing index 0) plus an empty leaf in between. The DVs also
+        // contain positions past the ends of `a` and the empty leaf, which remove nothing.
         let engine = shaped_engine(shape);
         let a = write_leaf(
             &engine,
@@ -2331,7 +2310,11 @@ mod tests {
         );
         let checkpoint = write_root(
             &engine,
-            &[with_manifest_dv(a, &[1]), empty, with_manifest_dv(b, &[0])],
+            &[
+                with_manifest_dv(a, &[1, 3]),
+                with_manifest_dv(empty, &[0]),
+                with_manifest_dv(b, &[0]),
+            ],
         );
 
         // WHEN: the tree is read through a reversing or interleaving Parquet handler.
@@ -2536,9 +2519,9 @@ mod tests {
             6,
             9000,
         );
-        let without_dv = write_leaf(
+        let last = write_leaf(
             &engine,
-            "metadata/without_dv.parquet",
+            "metadata/last.parquet",
             &[leaf_entry("g.parquet", 700, 7, None, None, None)],
             7,
             20000,
@@ -2547,8 +2530,10 @@ mod tests {
             &engine,
             &[
                 with_manifest_dv(with_dv, &[1, 3]),
-                with_manifest_dv(second_with_dv, &[0]),
-                without_dv,
+                // Positions 2 and 5 are past the leaf's 2 entries, so they remove nothing.
+                with_manifest_dv(second_with_dv, &[0, 2, 5]),
+                // Position 1 is past the last leaf's only entry.
+                with_manifest_dv(last, &[1]),
             ],
         );
 
@@ -2640,137 +2625,6 @@ mod tests {
         leaf.manifest_info.as_mut().unwrap().dv = Some(dv);
         let checkpoint = write_root(&engine, &[leaf]);
         assert_result_error_with_message(read_tree(&engine, &checkpoint), message);
-    }
-
-    #[rstest]
-    #[case::first_leaf(&[0, 2], &[], "'memory:///table/metadata/first.parquet' has 2 entries")]
-    #[case::last_leaf(&[], &[1], "'memory:///table/metadata/last.parquet' has 1 entries")]
-    fn read_add_actions_from_amt_rejects_manifest_dv_position_past_leaf_end(
-        #[values(ReadShape::AsIs, ReadShape::Split)] shape: ReadShape,
-        #[case] first_dv: &[u32],
-        #[case] last_dv: &[u32],
-        #[case] message: &str,
-    ) {
-        let engine = shaped_engine(shape);
-        let first = write_leaf(
-            &engine,
-            "metadata/first.parquet",
-            &[
-                leaf_entry("a.parquet", 100, 10, None, None, None),
-                leaf_entry("b.parquet", 200, 20, None, None, None),
-            ],
-            5,
-            1000,
-        );
-        let last = write_leaf(
-            &engine,
-            "metadata/last.parquet",
-            &[leaf_entry("c.parquet", 300, 30, None, None, None)],
-            6,
-            2000,
-        );
-        let checkpoint = write_root(
-            &engine,
-            &[
-                with_manifest_dv(first, first_dv),
-                with_manifest_dv(last, last_dv),
-            ],
-        );
-        assert_result_error_with_message(read_tree(&engine, &checkpoint), message);
-    }
-
-    #[test]
-    fn read_add_actions_from_amt_rejects_manifest_dv_on_empty_leaf() {
-        let engine = SyncEngine::in_memory();
-        let leaf = write_leaf(&engine, "metadata/leaf.parquet", &[], 5, 100);
-        let checkpoint = write_root(&engine, &[with_manifest_dv(leaf, &[0])]);
-        assert_result_error_with_message(
-            read_tree(&engine, &checkpoint),
-            "'memory:///table/metadata/leaf.parquet' has 0 entries, but its manifest_info.dv \
-             removes position 0",
-        );
-    }
-
-    #[rstest]
-    #[case::empty_leaf(false, true, "metadata/empty.parquet' has 0 entries")]
-    #[case::populated_leaf(true, false, "metadata/a.parquet' has 2 entries")]
-    #[case::both_leaves_deterministic(true, true, "metadata/a.parquet' has 2 entries")]
-    fn leaf_actions_finish_all_unordered_leaves_at_eof(
-        #[values(ReadShape::Reverse, ReadShape::Interleave)] shape: ReadShape,
-        #[case] invalid_a: bool,
-        #[case] invalid_empty: bool,
-        #[case] message: &str,
-    ) {
-        // GIVEN: two populated leaves, one empty leaf, and one skipped missing leaf, with
-        // out-of-bounds manifest DVs attached according to the test case.
-        let engine = shaped_engine(shape);
-        let a = write_leaf(
-            &engine,
-            "metadata/a.parquet",
-            &[
-                leaf_entry("a0.parquet", 1, 1, None, None, None),
-                leaf_entry("a1.parquet", 1, 1, None, None, None),
-            ],
-            5,
-            100,
-        );
-        let empty = write_leaf(&engine, "metadata/empty.parquet", &[], 6, 200);
-        let b = write_leaf(
-            &engine,
-            "metadata/b.parquet",
-            &[
-                leaf_entry("b0.parquet", 1, 1, None, None, None),
-                leaf_entry("b1.parquet", 1, 1, None, None, None),
-            ],
-            7,
-            300,
-        );
-        let a = if invalid_a {
-            with_manifest_dv(a, &[2])
-        } else {
-            a
-        };
-        let empty = if invalid_empty {
-            with_manifest_dv(empty, &[0])
-        } else {
-            empty
-        };
-        let skipped = missing_leaf();
-        let mut leaves = collect_leaf_refs(&[&[a, skipped, empty, b]]).unwrap();
-        leaves[1].skipped = true;
-
-        // WHEN: all leaf batches are consumed in reversed or interleaved order until EOF.
-        let mut actions = LeafToAddActions::try_new(
-            &engine,
-            leaves,
-            ManifestReadSchema::new(None).leaf,
-            &read_ctx(),
-            None,
-        )
-        .unwrap();
-        let mut paths = Vec::new();
-        loop {
-            match actions.next().unwrap() {
-                Ok(batch) => {
-                    let batch = filtered_to_batch(batch).try_into_record_batch().unwrap();
-                    paths.extend(action_paths(&batch, ADD_NAME));
-                }
-                Err(e) => {
-                    assert!(e.to_string().contains(message), "{e}");
-                    break;
-                }
-            }
-        }
-
-        // THEN: all live entries were emitted before EOF, the deterministic finish error surfaced
-        // at EOF, pending contexts were drained, and the iterator fused.
-        paths.sort();
-        assert_eq!(
-            paths,
-            ["a0.parquet", "a1.parquet", "b0.parquet", "b1.parquet"]
-        );
-        assert!(actions.pending.is_empty());
-        assert!(actions.next().is_none());
     }
 
     #[test]
