@@ -636,24 +636,26 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// primitive (excluding VOID) or variant; other types and malformed IDs return an error.
     /// Following the [Expression Statistics RFC], `expressionStats` contains `minValues`,
     /// `maxValues`, and `nullCount`, each keyed by registration ID. Bounds retain the result type,
-    /// independently of the input columns; null counts are LONG. Boolean, Binary, and Variant
-    /// results have only null counts. Variant path bounds are not represented by this schema. The
-    /// table's indexed-column limit does not filter these expression results.
+    /// independently of the input columns; null counts are LONG. Bounds follow ordinary min/max
+    /// statistics eligibility with default settings. Other accepted types, including Boolean,
+    /// Binary, interval, Variant, and geospatial results under `geo-type-in-dev`, have only null
+    /// counts. Variant path bounds are not represented by this schema. The table's indexed-column
+    /// limit does not filter these expression results.
     ///
     /// Collation identifiers follow [`Self::stats_schema_with_collations`]. Empty expression
     /// results return that method's schema without an `expressionStats` field.
     ///
     /// This constructs a serialization schema only. The caller supplies currently valid
-    /// registration IDs and result types from the table's registry. It does not register
-    /// expressions, enable the proposed writer feature, compute statistics, or add expression-based
-    /// data skipping.
+    /// registration IDs and result types from the table's registry; result types must be permitted
+    /// by the table's protocol. It does not register expressions, enable the proposed writer
+    /// feature, compute statistics, or add expression-based data skipping.
     ///
     /// [Expression Statistics RFC]: https://github.com/delta-io/delta/pull/8248
     pub fn stats_schema_with_extensions(
         &self,
         collation_identifiers: &[String],
         expression_result_types: &StructType,
-    ) -> KernelResult<SchemaRef> {
+    ) -> Result<SchemaRef> {
         let expression_stats = expression_stats_schema(expression_result_types)?;
         let schema = self.stats_schema_with_collations(collation_identifiers)?;
         let Some(expression_stats) = expression_stats else {
@@ -1791,6 +1793,8 @@ mod tests {
     use crate::object_store::path::Path;
     use crate::scan::state_info::tests::RowTrackingState;
     use crate::schema::{ArrayType, MapType, StructType, column_name, schema, schema_ref};
+    #[cfg(feature = "geo-type-in-dev")]
+    use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
     use crate::table_features::{ColumnMappingMode, TableFeature};
     use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_ROW_TRACKING};
     use crate::transaction::create_table::create_table;
@@ -2464,10 +2468,26 @@ mod tests {
     #[case::boolean(DataType::BOOLEAN, false)]
     #[case::date(DataType::DATE, true)]
     #[case::timestamp(DataType::TIMESTAMP, true)]
+    #[case::interval_year_month(DataType::INTERVAL_YEAR_MONTH, false)]
+    #[case::interval_day_time(DataType::INTERVAL_DAY_TIME, false)]
+    #[cfg_attr(
+        feature = "geo-type-in-dev",
+        case::geometry(GeometryType::try_new("EPSG:4326").unwrap().into(), false)
+    )]
+    #[cfg_attr(
+        feature = "geo-type-in-dev",
+        case::geography(
+            GeographyType::try_new("EPSG:4326", EdgeInterpolationAlgorithm::Spherical)
+                .unwrap()
+                .into(),
+            false
+        )
+    )]
     fn expression_statistics_preserve_supported_result_types(
         #[case] data_type: DataType,
         #[case] has_bounds: bool,
     ) {
+        // GIVEN: a registered result type independent of the table's string column.
         let engine = SyncEngine::in_memory();
         let txn = create_table(
             "memory:///t",
@@ -2480,7 +2500,10 @@ mod tests {
         let results =
             StructType::try_new([StructField::nullable("9c41d2e07a35b816", data_type.clone())])
                 .unwrap();
+        // WHEN: the caller requests a typed schema for that result.
         let schema = txn.stats_schema_with_extensions(&[], &results).unwrap();
+
+        // THEN: every result has LONG null counts; only eligible types retain typed bounds.
         let counts = schema! { nullable "9c41d2e07a35b816": LONG };
         let expected = if has_bounds {
             schema! {

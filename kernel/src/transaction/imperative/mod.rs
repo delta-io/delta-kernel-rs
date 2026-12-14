@@ -1127,6 +1127,7 @@ mod tests {
             "test",
             true,
         )
+        .with_table_properties([("delta.feature.collations", "supported")])
         .build(&engine, Box::new(FileSystemCommitter::new()))
         .unwrap();
         let results = schema_ref! {

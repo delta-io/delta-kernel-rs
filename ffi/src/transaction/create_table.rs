@@ -193,7 +193,7 @@ pub unsafe extern "C" fn create_table_txn_stats_schema_with_extensions(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<crate::SharedSchema>> {
     let engine = unsafe { engine.as_ref() };
-    let result = catch_panic(|| -> KernelResult<_> {
+    let result = catch_panic(|| -> delta_kernel::Result<_> {
         let txn = unsafe { txn.as_ref() }
             .ok_or_else(|| delta_kernel::KernelError::generic("transaction must not be null"))?;
         let expression_result_types =
