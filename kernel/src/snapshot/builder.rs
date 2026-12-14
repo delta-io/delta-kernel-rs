@@ -99,6 +99,14 @@ impl<Mode> std::fmt::Debug for SnapshotBuilder<Mode> {
 /// A resolved CRC gives the snapshot precomputed file statistics (file count and sizes, useful
 /// for query optimization and for writers producing a post-commit CRC) along with domain metadata
 /// and set transactions (useful for writers), all without extra log replay.
+///
+/// # Performance
+///
+/// Advancing a CRC reads and processes the intervening commits during snapshot construction.
+/// [`Self::UpToCommits`] bounds version distance, not bytes, action count, memory, or elapsed time;
+/// one commit can contain many actions. [`Self::Unlimited`] can move work from later metadata
+/// lookups or checksum writes into snapshot loading, but an old CRC can make the build expensive.
+/// This setting does not limit ordinary snapshot metadata replay or [`Snapshot::write_checksum`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum IncrementalReplay {
     /// Never advance a stale CRC; fall back to normal log replay. `UpToCommits(0)` is equivalent.
@@ -338,8 +346,10 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// Bound how many commits kernel will replay to advance a stale CRC to the target version.
     /// See [`IncrementalReplay`]. Defaults to [`IncrementalReplay::Disabled`].
     ///
-    /// Writers should set this to [`IncrementalReplay::Unlimited`] for faster writes, as should
-    /// readers that always want table-level file statistics for query optimization.
+    /// Writers and readers needing file statistics can use [`IncrementalReplay::Unlimited`] to
+    /// prepare reusable CRC state during the build. This trades more work during loading for less
+    /// replay in later operations; it is not a latency guarantee. See [`IncrementalReplay`] for
+    /// the scope and limits of the replay budget.
     ///
     /// Applies to both fresh and incremental builds.
     pub fn with_incremental_crc_replay(mut self, mode: IncrementalReplay) -> Self {
@@ -370,6 +380,18 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// Reports metrics: [`MetricEvent::SnapshotBuildSuccess`] or
     /// [`MetricEvent::SnapshotBuildFailure`]. Events include `load_type`; hinted builds use
     /// `snapshot_hint` and emit no child log-load events because they perform no engine I/O.
+    ///
+    /// # Performance
+    ///
+    /// Without a snapshot hint, this call can synchronously list log files and read CRC,
+    /// checkpoint, or commit metadata. A recent usable CRC or checkpoint can reduce replay;
+    /// missing metadata can require searching older history. Enabling incremental CRC replay
+    /// adds the work described by [`IncrementalReplay`].
+    ///
+    /// A successful build does not guarantee that the active-file listing or every metadata
+    /// lookup is cached. Later scans and [`Snapshot::reader`] calls can perform more storage reads.
+    /// Reusing a snapshot through [`Snapshot::builder_from`] can reuse retained state, but does
+    /// not make refreshes or subsequent operations I/O-free.
     ///
     /// # Parameters
     ///

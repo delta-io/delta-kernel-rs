@@ -29,11 +29,18 @@ use crate::{CancellationTokenRef, Engine, KernelResult};
 /// at the same version before retrying; catalog-managed reads must preserve their catalog
 /// visibility bounds.
 ///
+/// # Performance
+///
 /// Getters run synchronously and may block on I/O. By default, they use the supplied engine's
 /// normal cancellation and timeout behavior. [`Self::with_cancellation_token`] adds cooperative
 /// cancellation to handler-backed reads; it does not make the getters asynchronous. Cached
 /// results can be returned without checking the token, and interrupting in-flight I/O depends
 /// on the engine. Creating or configuring a reader does not issue I/O.
+///
+/// Application-transaction and domain-metadata lookups can replay the selected checkpoint and
+/// commit tail when CRC state cannot answer them. Returning a single value, or proving that a key
+/// is absent, can therefore require substantial metadata I/O. These fallback lookups do not cache
+/// their results in the snapshot; repeated calls can repeat replay even on the same reader.
 ///
 /// The reader borrows its snapshot and retains no engine. The snapshot retains neither the reader
 /// nor its token, so callers can use different readers on the same snapshot.
@@ -101,6 +108,9 @@ impl<'a> SnapshotReader<'a> {
     /// UUID-named checkpoints carry `v2Checkpoint`, even when a classic-named checkpoint
     /// references sidecars. The portable hint contains no resolved layout and does not
     /// establish complete metadata when deserialized.
+    /// Adaptive-metadata tables are unsupported.
+    ///
+    /// # Performance
     ///
     /// The first getter or scan that needs checkpoint metadata resolves the complete leaf schema
     /// and sidecar list through the engine's plan executor. Successful results are shared by all
@@ -111,7 +121,6 @@ impl<'a> SnapshotReader<'a> {
     /// cancellation behavior. During initialization, the plan executor must not request checkpoint
     /// metadata recursively on the same snapshot, including through scan planning: the recursive
     /// call would wait for the initialization already in progress.
-    /// Adaptive-metadata tables are unsupported.
     #[cfg(feature = "declarative-plans")]
     pub fn get_checkpoint_info(
         &self,
