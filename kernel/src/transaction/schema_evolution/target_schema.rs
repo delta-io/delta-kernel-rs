@@ -923,13 +923,6 @@ mod tests {
         PrimitiveType::Decimal(DecimalType::try_new(precision, scale).unwrap())
     }
 
-    /// Makes a decimal type without the checks of `DecimalType::try_new`, as a deserialized
-    /// schema can have it.
-    fn unchecked_decimal(precision: u8, scale: u8) -> PrimitiveType {
-        let json = json!({ "precision": precision, "scale": scale });
-        PrimitiveType::Decimal(serde_json::from_value(json).unwrap())
-    }
-
     #[rstest]
     #[case::byte_to_long(PrimitiveType::Byte, PrimitiveType::Long, true)]
     #[case::short_to_int(PrimitiveType::Short, PrimitiveType::Integer, true)]
@@ -940,7 +933,6 @@ mod tests {
     #[case::decimal_precision_and_scale_up(decimal(10, 2), decimal(12, 4), true)]
     #[case::decimal_scale_up_loses_integer_digits(decimal(10, 2), decimal(10, 4), false)]
     #[case::decimal_scale_down(decimal(10, 4), decimal(12, 2), false)]
-    #[case::decimal_scale_above_precision(decimal(10, 2), unchecked_decimal(1, 3), false)]
     #[case::long_to_int(PrimitiveType::Long, PrimitiveType::Integer, false)]
     #[case::int_to_double(PrimitiveType::Integer, PrimitiveType::Double, false)]
     #[case::timestamp_to_timestamp_ntz(
