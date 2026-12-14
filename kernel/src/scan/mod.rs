@@ -1266,15 +1266,15 @@ impl Scan {
     ///
     /// # Performance
     ///
-    /// Holding a snapshot does not guarantee a cached file listing. Without usable cached file
-    /// state, each call can read and reconcile the selected checkpoint and commit tail, even for a
-    /// selective query that returns few files. Data skipping can reduce work but does not guarantee
-    /// that little log metadata is examined. Storage work can occur both when creating the iterator
-    /// and while advancing it.
+    /// Kernel does not cache the active-file listing in the snapshot: each call starts log replay
+    /// over the selected checkpoint and commit tail, even for a selective query that returns few
+    /// files. Data skipping can reduce work but does not guarantee that little log metadata is
+    /// examined. Storage work can occur both when creating the iterator and while advancing it;
+    /// the engine may cache the underlying I/O.
     ///
     /// Streaming batches does not imply constant memory: file-action reconciliation retains keys
-    /// across batches. Connector-cached scan metadata must preserve the version and filtering
-    /// semantics of the request that consumes it.
+    /// across batches. To reuse caller-cached results, see [`Self::scan_metadata_from`], which
+    /// requires preserving the version and filtering semantics of the request that consumes them.
     pub fn scan_metadata(
         &self,
         engine: &dyn Engine,
