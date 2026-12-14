@@ -9,10 +9,12 @@ use std::sync::LazyLock;
 use delta_kernel_derive::internal_api;
 use itertools::Itertools;
 
-use super::log_replay::TableChangesScanMetadata;
+use super::log_replay::{TableChangesScanMetadata, dv_heap_bytes};
+use super::replay_memory::{ReplayReservation, hash_table_bytes, hash_table_reserve_bytes};
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::actions::visitors::visit_deletion_vector_at;
-use crate::engine_data::{GetData, TypedGetData};
+use crate::actions::visitors::visit_deletion_vector_at_with_admission;
+use crate::cancellation::{CancellationTokenRef, check_cancelled};
+use crate::engine_data::{GetData, MapItem, TypedGetData};
 use crate::expressions::{Expression, col, lit};
 use crate::scan::state::DvInfo;
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, lazy_schema_ref};
@@ -63,7 +65,11 @@ pub(crate) struct CdfScanFile {
     pub default_row_commit_version: Option<i64>,
 }
 
-pub(crate) type CdfScanCallback<T> = fn(context: &mut T, scan_file: CdfScanFile);
+type CdfScanCallback<T> = fn(
+    context: &mut T,
+    scan_file: CdfScanFile,
+    reservation: &mut ReplayReservation,
+) -> KernelResult<()>;
 
 /// Describes one data file and the metadata required to reconstruct row-level changes.
 ///
@@ -132,7 +138,14 @@ pub(crate) struct TableChangesFileAction {
 impl TableChangesFileAction {
     /// Converts a scan file, preserving both sides of a same-commit deletion-vector update.
     pub(crate) fn try_from_scan_file(scan_file: CdfScanFile) -> KernelResult<Self> {
-        match scan_file.scan_type {
+        Self::try_from_scan_file_with_admission(scan_file, &mut ReplayReservation::default())
+    }
+
+    fn try_from_scan_file_with_admission(
+        scan_file: CdfScanFile,
+        reservation: &mut ReplayReservation,
+    ) -> KernelResult<Self> {
+        let is_add = match scan_file.scan_type {
             CdfScanFileType::Add => {
                 require!(
                     scan_file.base_row_id.is_some(),
@@ -149,48 +162,79 @@ impl TableChangesFileAction {
                         scan_file.path, scan_file.commit_version
                     ))
                 );
-                let remove = scan_file.remove_dv.as_ref().map(|dv| {
-                    TableChangesScanFile::from_scan_file(&scan_file, dv.deletion_vector.clone())
-                });
-                Ok(TableChangesFileAction {
-                    add: Some(TableChangesScanFile::from_scan_file(
-                        &scan_file,
-                        scan_file.dv_info.deletion_vector.clone(),
-                    )),
-                    remove,
-                })
+                true
             }
-            CdfScanFileType::Remove => Ok(TableChangesFileAction {
-                add: None,
-                remove: Some(TableChangesScanFile::from_scan_file(
-                    &scan_file,
-                    scan_file.dv_info.deletion_vector.clone(),
-                )),
-            }),
-            CdfScanFileType::Cdc => Err(KernelError::internal_error(format!(
-                "Row-tracking change feed listing unexpectedly produced a cdc scan file: \
-                 path={}, version={}",
-                scan_file.path, scan_file.commit_version
-            ))),
-        }
-    }
-}
-
-impl TableChangesScanFile {
-    fn from_scan_file(
-        scan_file: &CdfScanFile,
-        deletion_vector: Option<DeletionVectorDescriptor>,
-    ) -> Self {
-        TableChangesScanFile {
-            path: scan_file.path.clone(),
-            deletion_vector,
-            partition_values: scan_file.partition_values.clone(),
+            CdfScanFileType::Remove => false,
+            CdfScanFileType::Cdc => {
+                return Err(KernelError::internal_error(format!(
+                    "Row-tracking change feed listing unexpectedly produced a cdc scan file: \
+                     path={}, version={}",
+                    scan_file.path, scan_file.commit_version
+                )));
+            }
+        };
+        let primary = TableChangesScanFile {
+            path: scan_file.path,
+            deletion_vector: scan_file.dv_info.deletion_vector,
+            partition_values: scan_file.partition_values,
             size: scan_file.size,
             commit_version: scan_file.commit_version,
             commit_timestamp: scan_file.commit_timestamp,
             base_row_id: scan_file.base_row_id,
             default_row_commit_version: scan_file.default_row_commit_version,
+        };
+        if !is_add {
+            return Ok(Self {
+                add: None,
+                remove: Some(primary),
+            });
         }
+        let remove = if let Some(dv) = scan_file.remove_dv {
+            if reservation.is_enabled() {
+                reservation.grow(
+                    primary
+                        .path
+                        .len()
+                        .saturating_add(partition_heap_bytes(&primary.partition_values)),
+                )?;
+            }
+            Some(TableChangesScanFile {
+                path: primary.path.clone(),
+                partition_values: primary.partition_values.clone(),
+                deletion_vector: dv.deletion_vector,
+                ..primary
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            add: Some(primary),
+            remove,
+        })
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.add
+            .as_ref()
+            .map_or(0, TableChangesScanFile::heap_bytes)
+            .saturating_add(
+                self.remove
+                    .as_ref()
+                    .map_or(0, TableChangesScanFile::heap_bytes),
+            )
+    }
+}
+
+impl TableChangesScanFile {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.path
+            .capacity()
+            .saturating_add(partition_heap_bytes(&self.partition_values))
+            .saturating_add(
+                self.deletion_vector
+                    .as_ref()
+                    .map_or(0, |dv| dv.path_or_inline_dv.capacity()),
+            )
     }
 }
 
@@ -202,54 +246,73 @@ pub(crate) fn scan_metadata_to_scan_file(
     scan_metadata
         .map(|scan_metadata| -> Result<_> {
             let scan_metadata = scan_metadata?;
-            let callback: CdfScanCallback<Vec<CdfScanFile>> =
-                |context, scan_file| context.push(scan_file);
-            Ok(visit_cdf_scan_files(&scan_metadata, vec![], callback)?.into_iter())
+            let callback: CdfScanCallback<Vec<CdfScanFile>> = |context, scan_file, _| {
+                context.push(scan_file);
+                Ok(())
+            };
+            Ok(visit_cdf_scan_files(
+                &scan_metadata,
+                vec![],
+                callback,
+                &mut ReplayReservation::default(),
+                None,
+            )?
+            .into_iter())
         }) // Iterator-Result-Iterator
         .flatten_ok() // Iterator-Result
 }
 
-/// Request that the kernel call a callback on each valid file that needs to be read for the
-/// scan.
-///
-/// The arguments to the callback are:
-/// * `context`: an `&mut context` argument. this can be anything that engine needs to pass through
-///   to each call
-/// * `CdfScanFile`: a [`CdfScanFile`] struct that holds all the metadata required to perform Change
-///   Data Feed
-///
-/// ## Context
-/// A note on the `context`. This can be any value the engine wants. This function takes ownership
-/// of the passed arg, but then returns it, so the engine can repeatedly call `visit_cdf_scan_files`
-/// with the same context.
-///
-/// ## Example
-/// ```ignore
-/// let mut context = [my context];
-/// for res in scan_metadata { // scan metadata table_changes_scan.scan_metadata()
-///     let (data, vector, remove_dv) = res?;
-///     context = delta_kernel::table_changes::scan_file::visit_cdf_scan_files(
-///        data.as_ref(),
-///        selection_vector,
-///        context,
-///        my_callback,
-///     )?;
-/// }
-/// ```
-pub(crate) fn visit_cdf_scan_files<T>(
+/// Visits the selected files and returns the context updated by the callback.
+fn visit_cdf_scan_files<T>(
     scan_metadata: &TableChangesScanMetadata,
     context: T,
     callback: CdfScanCallback<T>,
+    reservation: &mut ReplayReservation,
+    token: Option<&CancellationTokenRef>,
 ) -> KernelResult<T> {
     let mut visitor = CdfScanFileVisitor {
         callback,
         context,
         selection_vector: &scan_metadata.selection_vector,
-        remove_dvs: scan_metadata.remove_dvs.as_ref(),
+        remove_dvs: scan_metadata.remove_dvs(),
+        reservation,
+        token,
     };
 
     visitor.visit_rows_of(scan_metadata.scan_metadata.as_ref())?;
     Ok(visitor.context)
+}
+
+pub(super) fn append_file_actions(
+    scan_metadata: &TableChangesScanMetadata,
+    token: Option<&CancellationTokenRef>,
+    listing: &mut super::ListingBuffer,
+) -> KernelResult<()> {
+    visit_cdf_scan_files(
+        scan_metadata,
+        &mut listing.actions,
+        |actions, scan_file, reservation| {
+            let action =
+                TableChangesFileAction::try_from_scan_file_with_admission(scan_file, reservation)?;
+            reservation.ensure_push_capacity(actions)?;
+            actions.push(action);
+            Ok(())
+        },
+        &mut listing.reservation,
+        token,
+    )?;
+    Ok(())
+}
+
+fn partition_heap_bytes(values: &HashMap<String, String>) -> usize {
+    values.iter().fold(
+        hash_table_bytes::<(String, String)>(values.capacity()),
+        |bytes, (key, value)| {
+            bytes
+                .saturating_add(key.capacity())
+                .saturating_add(value.capacity())
+        },
+    )
 }
 
 /// A visitor that extracts [`CdfScanFile`]s from engine data. Expects data to have the schema
@@ -258,6 +321,8 @@ struct CdfScanFileVisitor<'a, T> {
     callback: CdfScanCallback<T>,
     selection_vector: &'a [bool],
     remove_dvs: &'a HashMap<String, DvInfo>,
+    reservation: &'a mut ReplayReservation,
+    token: Option<&'a CancellationTokenRef>,
     context: T,
 }
 
@@ -310,23 +375,39 @@ fn read_file_side<'a>(
     row_index: usize,
     getters: &[&'a dyn GetData<'a>],
     spec: &FileSideSpec,
+    reservation: &mut ReplayReservation,
 ) -> KernelResult<Option<FileSide>> {
-    let Some(path) = getters[spec.start_index].get_opt(row_index, spec.path_field)? else {
+    let Some(path) = getters[spec.start_index].get_str(row_index, spec.path_field)? else {
         return Ok(None);
     };
-    let deletion_vector = visit_deletion_vector_at(
+    let partition_values =
+        getters[spec.start_index + 6].get_map(row_index, spec.partition_values_field)?;
+    if reservation.is_enabled() {
+        reservation.grow(path.len())?;
+        if let Some(map) = &partition_values {
+            let entries = map.entries_with_nulls();
+            let table_bytes = hash_table_reserve_bytes::<(String, String)>(entries.len());
+            let bytes = entries.fold(table_bytes, |bytes, (key, value)| {
+                value.map_or(bytes, |value| {
+                    bytes.saturating_add(key.len()).saturating_add(value.len())
+                })
+            });
+            reservation.grow(bytes)?;
+        }
+    }
+    let deletion_vector = visit_deletion_vector_at_with_admission(
         row_index,
         &getters[spec.start_index + 1..=spec.start_index + 5],
+        |bytes| reservation.grow(bytes),
     )?;
-    let partition_values =
-        getters[spec.start_index + 6].get_opt(row_index, spec.partition_values_field)?;
+    let partition_values = partition_values.as_ref().map(MapItem::materialize);
     let size = getters[spec.start_index + 7].get_opt(row_index, spec.size_field)?;
     let base_row_id = getters[spec.start_index + 8].get_opt(row_index, spec.base_row_id_field)?;
     let default_row_commit_version =
         getters[spec.start_index + 9].get_opt(row_index, spec.default_row_commit_version_field)?;
     Ok(Some(FileSide {
         scan_type: spec.scan_type,
-        path,
+        path: path.to_owned(),
         deletion_vector,
         partition_values,
         size,
@@ -345,24 +426,32 @@ impl<T> RowVisitor for CdfScanFileVisitor<'_, T> {
             ))
         );
         for row_index in 0..row_count {
+            check_cancelled(self.token)?;
             if !self.selection_vector[row_index] {
                 continue;
             }
 
-            let file_side = if let Some(side) = read_file_side(row_index, getters, &ADD_FILE_SIDE)?
+            let file_side = if let Some(side) =
+                read_file_side(row_index, getters, &ADD_FILE_SIDE, self.reservation)?
             {
                 side
-            } else if let Some(side) = read_file_side(row_index, getters, &REMOVE_FILE_SIDE)? {
+            } else if let Some(side) =
+                read_file_side(row_index, getters, &REMOVE_FILE_SIDE, self.reservation)?
+            {
                 side
             } else if let Some(path) =
-                getters[CDC_PATH_INDEX].get_opt(row_index, "scanFile.cdc.path")?
+                getters[CDC_PATH_INDEX].get_str(row_index, "scanFile.cdc.path")?
             {
+                require!(
+                    !self.reservation.is_enabled(),
+                    KernelError::internal_error("CDF admission does not support CDC files")
+                );
                 let partition_values = getters[CDC_PARTITION_VALUES_INDEX]
                     .get_opt(row_index, "scanFile.cdc.fileConstantValues.partitionValues")?;
                 let size = getters[CDC_SIZE_INDEX].get_opt(row_index, "scanFile.cdc.size")?;
                 FileSide {
                     scan_type: CdfScanFileType::Cdc,
-                    path,
+                    path: path.to_owned(),
                     deletion_vector: None,
                     partition_values,
                     size,
@@ -372,8 +461,12 @@ impl<T> RowVisitor for CdfScanFileVisitor<'_, T> {
             } else {
                 continue;
             };
+            let remove_dv = self.remove_dvs.get(&file_side.path);
+            if let Some(remove_dv) = remove_dv {
+                self.reservation.grow(dv_heap_bytes(remove_dv))?;
+            }
             let scan_file = CdfScanFile {
-                remove_dv: self.remove_dvs.get(&file_side.path).cloned(),
+                remove_dv: remove_dv.cloned(),
                 scan_type: file_side.scan_type,
                 path: file_side.path,
                 dv_info: DvInfo {
@@ -388,7 +481,7 @@ impl<T> RowVisitor for CdfScanFileVisitor<'_, T> {
                 base_row_id: file_side.base_row_id,
                 default_row_commit_version: file_side.default_row_commit_version,
             };
-            (self.callback)(&mut self.context, scan_file)
+            (self.callback)(&mut self.context, scan_file, self.reservation)?;
         }
         Ok(())
     }
