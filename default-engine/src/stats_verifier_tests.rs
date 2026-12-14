@@ -390,29 +390,14 @@ mod tests {
         let stats = collect_stats(&batch, &[column_name!("col")]).unwrap();
 
         // numRecords should match row count
-        let num_records = stats
-            .column_by_name("numRecords")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let num_records = test_utils::get_column!(stats, "numRecords", Int64Array);
         assert_eq!(num_records.value(0), num_rows as i64);
 
         // All-null/empty columns are present in minValues/maxValues with null values
-        let min_values = stats
-            .column_by_name("minValues")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let min_values = test_utils::get_column!(stats, "minValues", StructArray);
         assert!(min_values.column_by_name("col").unwrap().is_null(0));
 
-        let max_values = stats
-            .column_by_name("maxValues")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let max_values = test_utils::get_column!(stats, "maxValues", StructArray);
         assert!(max_values.column_by_name("col").unwrap().is_null(0));
     }
 
