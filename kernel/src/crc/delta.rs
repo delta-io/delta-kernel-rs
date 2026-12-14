@@ -66,28 +66,11 @@ impl CrcDelta {
         let deletion_vector_stats = self.deletion_vector_stats();
         let protocol = self.protocol?;
         let metadata = self.metadata?;
-        // Delta records deletion-vector stats only for tables it can write deletion vectors to.
-        let table_has_dvs = protocol.has_table_feature(&TableFeature::DeletionVectors)
-            && metadata.parse_table_properties().enable_deletion_vectors == Some(true);
-        let deletion_vector_stats = deletion_vector_stats.filter(|_| table_has_dvs);
-        let num_deleted_records_opt = apply_stat_delta(
-            "numDeletedRecordsOpt",
-            Some(0),
-            deletion_vector_stats.map(|stats| stats.net_deleted_records),
-            add_to_total,
-        );
-        let num_deletion_vectors_opt = apply_stat_delta(
-            "numDeletionVectorsOpt",
-            Some(0),
-            deletion_vector_stats.map(|stats| stats.net_deletion_vectors),
-            add_to_total,
-        );
-        let deleted_record_counts_histogram_opt = apply_stat_delta(
-            "deletedRecordCountsHistogramOpt",
-            Some(&DeletedRecordCountsHistogram::create_default()),
-            deletion_vector_stats.map(|stats| stats.net_histogram),
-            |base, delta| base.try_apply_delta(&delta),
-        );
+        let DeletionVectorStats {
+            num_deleted_records_opt,
+            num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt,
+        } = DeletionVectorStats::compute_complete(&protocol, &metadata, deletion_vector_stats);
         // Drop tombstones (a from-scratch state has no prior domains to remove).
         let domain_metadata_state = DomainMetadataState::Complete(
             self.domain_metadata
@@ -204,24 +187,16 @@ impl Crc {
             self.last_manifest_commit_opt = delta.last_manifest_commit;
         }
 
-        self.num_deleted_records_opt = apply_stat_delta(
-            "numDeletedRecordsOpt",
-            self.num_deleted_records_opt,
-            deletion_vector_stats.map(|stats| stats.net_deleted_records),
-            add_to_total,
-        );
-        self.num_deletion_vectors_opt = apply_stat_delta(
-            "numDeletionVectorsOpt",
-            self.num_deletion_vectors_opt,
-            deletion_vector_stats.map(|stats| stats.net_deletion_vectors),
-            add_to_total,
-        );
-        self.deleted_record_counts_histogram_opt = apply_stat_delta(
-            "deletedRecordCountsHistogramOpt",
-            self.deleted_record_counts_histogram_opt.as_ref(),
-            deletion_vector_stats.map(|stats| stats.net_histogram),
-            |base, delta| base.try_apply_delta(&delta),
-        );
+        let base = DeletionVectorStats {
+            num_deleted_records_opt: self.num_deleted_records_opt,
+            num_deletion_vectors_opt: self.num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt: self.deleted_record_counts_histogram_opt.take(),
+        };
+        DeletionVectorStats {
+            num_deleted_records_opt: self.num_deleted_records_opt,
+            num_deletion_vectors_opt: self.num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt: self.deleted_record_counts_histogram_opt,
+        } = base.apply(deletion_vector_stats);
 
         self.file_stats_state = transition_file_stats(
             &self.file_stats_state,
@@ -251,6 +226,60 @@ pub(crate) fn merge_domain_metadata(
             base.remove(&domain);
         } else {
             base.insert(domain, dm);
+        }
+    }
+}
+
+/// The CRC deletion-vector stats. `None` means unknown.
+#[derive(Debug)]
+struct DeletionVectorStats {
+    num_deleted_records_opt: Option<i64>,
+    num_deletion_vectors_opt: Option<i64>,
+    deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogram>,
+}
+
+impl DeletionVectorStats {
+    /// The stats of a table rebuilt from scratch by `delta`. Delta records them only for tables
+    /// it can write deletion vectors to.
+    fn compute_complete(
+        protocol: &Protocol,
+        metadata: &Metadata,
+        delta: Option<DeletionVectorStatsDelta>,
+    ) -> Self {
+        let table_has_dvs = protocol.has_table_feature(&TableFeature::DeletionVectors)
+            && metadata.parse_table_properties().enable_deletion_vectors == Some(true);
+        let empty = Self {
+            num_deleted_records_opt: Some(0),
+            num_deletion_vectors_opt: Some(0),
+            deleted_record_counts_histogram_opt: Some(
+                DeletedRecordCountsHistogram::create_default(),
+            ),
+        };
+        empty.apply(delta.filter(|_| table_has_dvs))
+    }
+
+    /// Advances each known stat by `delta`. A stat becomes unknown when it or `delta` is unknown,
+    /// or when the result is invalid.
+    fn apply(self, delta: Option<DeletionVectorStatsDelta>) -> Self {
+        Self {
+            num_deleted_records_opt: apply_stat_delta(
+                "numDeletedRecordsOpt",
+                self.num_deleted_records_opt,
+                delta.map(|delta| delta.net_deleted_records),
+                add_to_total,
+            ),
+            num_deletion_vectors_opt: apply_stat_delta(
+                "numDeletionVectorsOpt",
+                self.num_deletion_vectors_opt,
+                delta.map(|delta| delta.net_deletion_vectors),
+                add_to_total,
+            ),
+            deleted_record_counts_histogram_opt: apply_stat_delta(
+                "deletedRecordCountsHistogramOpt",
+                self.deleted_record_counts_histogram_opt,
+                delta.map(|delta| delta.net_histogram),
+                |base, delta| base.try_apply_delta(&delta),
+            ),
         }
     }
 }
