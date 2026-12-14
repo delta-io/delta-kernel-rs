@@ -39,7 +39,7 @@ impl TableData {
     fn update_table(&mut self, request: &UpdateTableRequest) -> Result<()> {
         let backfilled = request.latest_backfilled_version();
 
-        let commit = request.try_staged_commit()?.ok_or_else(|| {
+        let commit = request.try_extract_staged_commit()?.ok_or_else(|| {
             Error::UnsupportedOperation("exactly one add-commit update is required".to_string())
         })?;
 
@@ -54,7 +54,7 @@ impl TableData {
                 }
                 return Ok(());
             }
-            return Err(Error::CommitVersionAlreadyExists {
+            return Err(Error::CommitVersionConflict {
                 version: commit.version,
             });
         }
@@ -237,7 +237,7 @@ mod tests {
         } else {
             assert!(matches!(
                 result,
-                Err(Error::CommitVersionAlreadyExists { version: 1 })
+                Err(Error::CommitVersionConflict { version: 1 })
             ));
         }
         let after = client

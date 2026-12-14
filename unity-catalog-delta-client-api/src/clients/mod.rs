@@ -18,7 +18,7 @@ pub trait UpdateTableClient: Send + Sync {
     /// Apply the typed `requirements + updates` payload atomically against `target`.
     ///
     /// An identical staged-commit replay may succeed or return
-    /// [`crate::Error::CommitVersionAlreadyExists`], depending on the implementation. Callers must
+    /// [`crate::Error::CommitVersionConflict`], depending on the implementation. Callers must
     /// handle either outcome.
     async fn update_table(
         &self,

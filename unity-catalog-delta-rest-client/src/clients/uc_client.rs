@@ -218,7 +218,9 @@ impl UpdateTableClient for UCDeltaTableClient {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> unity_catalog_delta_client_api::Result<()> {
-        let submitted_version = request.try_staged_commit()?.map(|commit| commit.version);
+        let submitted_version = request
+            .try_extract_staged_commit()?
+            .map(|commit| commit.version);
         let result: crate::error::Result<()> = async {
             let path = format!(
                 "delta/v1/catalogs/{}/schemas/{}/tables/{}",
@@ -245,7 +247,7 @@ impl UpdateTableClient for UCDeltaTableClient {
                         body.error.error_type == COMMIT_VERSION_CONFLICT_EXCEPTION
                     }) =>
             {
-                unity_catalog_delta_client_api::Error::CommitVersionAlreadyExists { version }
+                unity_catalog_delta_client_api::Error::CommitVersionConflict { version }
             }
             // The update-table API uses HTTP 429 ResourceExhaustedException for a full
             // unpublished-commit queue; ordinary throttling uses TooManyRequestsException.

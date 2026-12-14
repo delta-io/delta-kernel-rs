@@ -241,7 +241,7 @@ impl<C: UpdateTableClient> UCCommitter<C> {
             Ok(_) => Ok(CommitResponse::Committed {
                 file_meta: committed,
             }),
-            Err(ClientError::CommitVersionAlreadyExists { version })
+            Err(ClientError::CommitVersionConflict { version })
                 if u64::try_from(version).ok() == Some(commit_metadata.version()) =>
             {
                 Ok(CommitResponse::Conflict {
@@ -366,7 +366,7 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    enum MockResponse {
+    enum MockUpdateTableOutcome {
         #[default]
         Success,
         VersionConflict(i64),
@@ -376,7 +376,7 @@ mod tests {
     #[derive(Default)]
     struct MockUpdateTableClient {
         requests: Mutex<Vec<UpdateTableRequest>>,
-        response: MockResponse,
+        response: MockUpdateTableOutcome,
     }
 
     impl UpdateTableClient for MockUpdateTableClient {
@@ -387,11 +387,11 @@ mod tests {
         ) -> Result<()> {
             self.requests.lock().unwrap().push(request);
             match &self.response {
-                MockResponse::Success => Ok(()),
-                MockResponse::VersionConflict(version) => {
-                    Err(ClientError::CommitVersionAlreadyExists { version: *version })
+                MockUpdateTableOutcome::Success => Ok(()),
+                MockUpdateTableOutcome::VersionConflict(version) => {
+                    Err(ClientError::CommitVersionConflict { version: *version })
                 }
-                MockResponse::Unknown => {
+                MockUpdateTableOutcome::Unknown => {
                     Err(ClientError::Generic("Unknown acceptance".to_string()))
                 }
             }
@@ -399,10 +399,12 @@ mod tests {
     }
 
     fn test_committer() -> UCCommitter<MockUpdateTableClient> {
-        test_committer_with_response(MockResponse::Success)
+        test_committer_with_response(MockUpdateTableOutcome::Success)
     }
 
-    fn test_committer_with_response(response: MockResponse) -> UCCommitter<MockUpdateTableClient> {
+    fn test_committer_with_response(
+        response: MockUpdateTableOutcome,
+    ) -> UCCommitter<MockUpdateTableClient> {
         UCCommitter::new(
             Arc::new(MockUpdateTableClient {
                 response,
@@ -512,8 +514,8 @@ mod tests {
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         fs::create_dir_all(tmp_dir.path().join("_delta_log/_staged_commits")).unwrap();
         let committer = test_committer_with_response(match rejected_version {
-            Some(version) => MockResponse::VersionConflict(version),
-            None => MockResponse::Unknown,
+            Some(version) => MockUpdateTableOutcome::VersionConflict(version),
+            None => MockUpdateTableOutcome::Unknown,
         });
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
 

@@ -144,7 +144,7 @@ async fn version_conflict_uses_submitted_version_without_reading_history(
     // THEN: the backfill update does not affect which version conflicted.
     assert!(matches!(
         error,
-        ApiError::CommitVersionAlreadyExists { version: 7 }
+        ApiError::CommitVersionConflict { version: 7 }
     ));
 }
 

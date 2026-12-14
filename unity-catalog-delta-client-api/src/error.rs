@@ -13,8 +13,8 @@ pub enum Error {
 
     /// The catalog rejected a ratification request because the commit version was already ratified.
     #[error("Commit version {version} already exists")]
-    CommitVersionAlreadyExists {
-        /// The submitted version rejected by the catalog.
+    CommitVersionConflict {
+        /// The commit version submitted in the rejected request.
         version: i64,
     },
 
