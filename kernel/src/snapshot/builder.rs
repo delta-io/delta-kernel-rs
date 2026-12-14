@@ -355,10 +355,11 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// missing metadata can require searching older history. Enabling incremental CRC replay
     /// adds the work described by [`IncrementalReplay`].
     ///
-    /// A successful build does not guarantee that the active-file listing or every metadata
-    /// lookup is cached. Later scans and [`Snapshot::reader`] calls can perform more storage reads.
-    /// Reusing a snapshot through [`Snapshot::builder_from`] can reuse retained state, but does
-    /// not make refreshes or subsequent operations I/O-free.
+    /// Kernel does not cache the active-file listing in a snapshot. Scans replay the log unless
+    /// the connector supplies cached scan metadata through
+    /// [`crate::scan::Scan::scan_metadata_from`]. [`Snapshot::reader`] calls can also perform
+    /// more storage reads. Reusing a snapshot through [`Snapshot::builder_from`] can reuse
+    /// retained state, but does not make refreshes or subsequent operations I/O-free.
     ///
     /// # Parameters
     ///
