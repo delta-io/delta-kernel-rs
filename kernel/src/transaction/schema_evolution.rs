@@ -17,6 +17,7 @@ use crate::table_features::{
     try_assign_flat_column_mapping_info, validate_column_mapping_id,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
+use crate::transaction::protocol_prep::protocol_with_timestamp_ntz;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::FoldWithOption as _;
 use crate::{KernelResult, Result};
@@ -158,12 +159,11 @@ pub(crate) fn apply_schema_operations(
     for op in operations {
         let mut root = DataType::from(schema);
         match op {
-            // Protocol feature checks for the field's data type (e.g. `timestampNtz`) happen
-            // later when the caller builds a new TableConfiguration from the evolved schema --
-            // the alter is rejected if the table doesn't already have the required feature
-            // enabled. This matches Spark, which also rejects with
-            // `DELTA_FEATURES_REQUIRE_MANUAL_ENABLEMENT` and requires the user to enable the
-            // feature explicitly before adding such a column.
+            // Protocol feature checks for the field's data type (e.g. `variantType`) happen later
+            // when the caller builds a new TableConfiguration from the evolved schema -- the
+            // alter is rejected if the table doesn't already have the required feature enabled.
+            // This matches Spark's `DELTA_FEATURES_REQUIRE_MANUAL_ENABLEMENT`. `timestampNtz` is
+            // the exception: `evolve_table_config` adds it to the protocol.
             SchemaOperation::AddColumn { parent, field } => {
                 reject_generated_or_identity_metadata(&field)?;
                 if field.is_metadata_column() {
@@ -297,8 +297,20 @@ pub(crate) fn evolve_table_config(
             evolved_metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
         });
 
-    // Validates the evolved metadata against the protocol.
-    TableConfiguration::try_new_with_schema(table_config, evolved_metadata, evolved_schema)
+    // Adds `timestampNtz` to the protocol when the evolved schema needs it, then validates the
+    // evolved metadata against the protocol, which must carry every other feature the schema
+    // requires.
+    match protocol_with_timestamp_ntz(table_config.protocol(), &evolved_schema)? {
+        Some(protocol) => TableConfiguration::try_new_with_schema_and_protocol(
+            table_config,
+            evolved_metadata,
+            evolved_schema,
+            protocol,
+        ),
+        None => {
+            TableConfiguration::try_new_with_schema(table_config, evolved_metadata, evolved_schema)
+        }
+    }
 }
 
 #[cfg(test)]

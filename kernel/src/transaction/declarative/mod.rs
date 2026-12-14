@@ -100,7 +100,7 @@ impl<S> Transaction<S, Declarative> {
             commit_version,
             kernel_commit_info.in_commit_timestamp,
             protocol,
-            metadata,
+            metadata.clone(),
             dm_changes.clone(),
         )?;
         let prepare_duration = commit_start.elapsed();
@@ -110,6 +110,7 @@ impl<S> Transaction<S, Declarative> {
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
             commit_info: kernel_commit_info,
+            metadata,
             dm_changes,
             num_dv_updates: 0,
             #[cfg(feature = "adaptive-metadata-in-dev")]
