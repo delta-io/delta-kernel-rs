@@ -1466,7 +1466,7 @@ impl JsonStructDecoder {
             }
             dt => Err(non_string_json_input(dt)),
         }?;
-        let decoded = normalize_decoded_strings(decoded, &self.target_type)?;
+        let decoded = normalize_second_offsets(decoded, &self.target_type)?;
         let parsed = cast_array_to_type(
             decoded,
             &self.target_type,
@@ -1533,16 +1533,13 @@ fn decode_with_arrow_json<'a>(
     ))
 }
 
-/// Rewrites stringified leaves that Arrow's casts reject into an equivalent form they accept:
-///
-/// - `TIMESTAMP` strings that end in a `+HH:MM:SS` or `-HH:MM:SS` offset become the same instant in
-///   UTC. Spark-based writers print such offsets for instants before the session time zone adopted
-///   standard time, such as `-07:52:58` for `America/Los_Angeles` before 1883.
-/// - `DECIMAL` strings in exponent form become plain decimals. Java's `BigDecimal` prints exponent
-///   forms such as `0E-10`, and Arrow 59 cannot cast them.
+/// Rewrites `TIMESTAMP` strings that end in a `+HH:MM:SS` or `-HH:MM:SS` offset as the same
+/// instant in UTC, because Arrow's timestamp cast rejects offsets with seconds. Spark-based writers
+/// print them for instants before the session time zone adopted standard time, such as
+/// `-07:52:58` for `America/Los_Angeles` before 1883.
 ///
 /// `decoded` is the struct [`StringifyFailureProneLeaves`] decoded, and `target` its final type.
-fn normalize_decoded_strings(
+fn normalize_second_offsets(
     decoded: ArrowArrayRef,
     target: &ArrowDataType,
 ) -> KernelResult<ArrowArrayRef> {
@@ -1553,7 +1550,7 @@ fn normalize_decoded_strings(
                 .columns()
                 .iter()
                 .zip(target_fields)
-                .map(|(column, field)| normalize_decoded_strings(column.clone(), field.data_type()))
+                .map(|(column, field)| normalize_second_offsets(column.clone(), field.data_type()))
                 .try_collect()?;
             if columns
                 .iter()
@@ -1585,71 +1582,8 @@ fn normalize_decoded_strings(
                 .collect();
             Ok(Arc::new(normalized))
         }
-        (ArrowDataType::Decimal128(..), ArrowDataType::Utf8) => {
-            let strings = decoded.as_string::<i32>();
-            let has_exponent = |raw: &str| raw.bytes().any(|b| matches!(b, b'e' | b'E'));
-            if !strings.iter().flatten().any(has_exponent) {
-                return Ok(decoded);
-            }
-            let normalized: StringArray = strings
-                .iter()
-                .map(|raw| {
-                    raw.map(|raw| exponent_decimal_to_plain(raw).unwrap_or_else(|| raw.to_string()))
-                })
-                .collect();
-            Ok(Arc::new(normalized))
-        }
         _ => Ok(decoded),
     }
-}
-
-/// Writes a decimal in exponent form, such as `-1.5E-1`, in plain form, such as `-0.15`.
-///
-/// Returns `None` for input that is not an exponent-form decimal, and for values with more than 38
-/// integer or fraction digits, which no `DECIMAL` holds without rounding.
-fn exponent_decimal_to_plain(raw: &str) -> Option<String> {
-    const MAX_DIGITS: i64 = 38;
-    let (sign, unsigned) = match raw.as_bytes().first()? {
-        b'-' => ("-", raw.get(1..)?),
-        b'+' => ("", raw.get(1..)?),
-        _ => ("", raw),
-    };
-    let (mantissa, exponent) = unsigned.split_once(['e', 'E'])?;
-    let exponent: i32 = exponent.parse().ok()?;
-    let (int_digits, frac_digits) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if (int_digits.is_empty() && frac_digits.is_empty())
-        || !int_digits
-            .bytes()
-            .chain(frac_digits.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let all_digits = format!("{int_digits}{frac_digits}");
-    let digits = all_digits.trim_start_matches('0');
-    let leading_zeros = all_digits.len() - digits.len();
-    let digits = digits.trim_end_matches('0');
-    if digits.is_empty() {
-        return Some("0".to_string());
-    }
-    // The position of the decimal point, counted in digits from the first significant digit.
-    let point = int_digits.len() as i64 - leading_zeros as i64 + i64::from(exponent);
-    let num_digits = digits.len() as i64;
-    if point > MAX_DIGITS || num_digits - point > MAX_DIGITS {
-        return None;
-    }
-    let plain = if point <= 0 {
-        format!("{sign}0.{}{digits}", "0".repeat(-point as usize))
-    } else if point >= num_digits {
-        format!(
-            "{sign}{digits}{}",
-            "0".repeat((point - num_digits) as usize)
-        )
-    } else {
-        let (int_part, frac_part) = digits.split_at(point as usize);
-        format!("{sign}{int_part}.{frac_part}")
-    };
-    Some(plain)
 }
 
 /// Parses a normalized `+HH:MM[:SS]` or `-HH:MM[:SS]` offset within the conventional `-18:00`
@@ -2299,25 +2233,6 @@ mod tests {
             .timestamp_micros();
         let ts = batch.column(0).as_primitive::<TimestampMicrosecondType>();
         assert_eq!(ts.value(0), expected);
-    }
-
-    #[rstest]
-    #[case::positive_exponent("1.23E1", Some("12.3"))]
-    #[case::plus_exponent("1E+3", Some("1000"))]
-    #[case::negative_exponent("-1.5e-1", Some("-0.15"))]
-    #[case::leading_zeros_after_point("1.5E-4", Some("0.00015"))]
-    #[case::zero("0E-10", Some("0"))]
-    #[case::trailing_zeros_trimmed("123000000000000000000000000000000000000000E-39", Some("123"))]
-    #[case::leading_zeros_trimmed("0.00012345E6", Some("123.45"))]
-    #[case::no_exponent("12.3", None)]
-    #[case::empty_mantissa("E5", None)]
-    #[case::bad_exponent("1E", None)]
-    #[case::non_digit("1x2E3", None)]
-    #[case::too_many_integer_digits("1E38", None)]
-    #[case::too_many_fraction_digits("1E-39", None)]
-    #[case::huge_exponent("1E99999999999", None)]
-    fn test_exponent_decimal_to_plain(#[case] raw: &str, #[case] expected: Option<&str>) {
-        assert_eq!(exponent_decimal_to_plain(raw).as_deref(), expected);
     }
 
     /// Second-offset normalization recurses into nested structs and keeps rows aligned. Offsets

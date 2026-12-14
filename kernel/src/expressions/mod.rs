@@ -523,7 +523,8 @@ pub struct CaseWhenExpression {
 /// required field, produces a NULL struct without affecting the other rows.
 ///
 /// The default engine cannot parse a `TIMESTAMP` with a `+HH:MM:SS` or `-HH:MM:SS` offset whose
-/// instant in UTC falls outside years 0000 through 9999, and reads it as NULL.
+/// instant in UTC falls outside years 0000 through 9999, and reads it as NULL. With Arrow 59, it
+/// also reads `DECIMAL` values in exponent form, such as `1.5E-1`, as NULL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParseJsonExpression {
     /// The expression that evaluates to a STRING column containing JSON objects.
