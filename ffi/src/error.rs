@@ -93,6 +93,8 @@ pub enum FFIKernelError {
     UnsupportedReferencedFilePathError = 58,
     OriginalCommitsUnavailable = 59,
     StatsValidationError = 60,
+    /// A catalog read failed or returned an invalid response.
+    CatalogReadError = 61,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -111,10 +113,8 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::EngineDataType(_) => FFIKernelError::EngineDataTypeError,
             KernelError::Extract(..) => FFIKernelError::ExtractError,
             KernelError::Generic(_) => FFIKernelError::GenericError,
-            KernelError::GenericError { .. }
-            | KernelError::CatalogReadError { .. }
-            | KernelError::CommitterRuntimeUnavailable { .. }
-            | KernelError::CommitterPanicked { .. } => FFIKernelError::GenericError,
+            KernelError::GenericError { .. } => FFIKernelError::GenericError,
+            KernelError::CatalogReadError { .. } => FFIKernelError::CatalogReadError,
             KernelError::CommitRange(_) => FFIKernelError::CommitRangeError,
             KernelError::MaxCatalogVersion(_) => FFIKernelError::MaxCatalogVersionError,
             KernelError::LogTailVersionsNotContiguous { .. } => FFIKernelError::InvalidLogSegment,
@@ -343,6 +343,9 @@ impl From<EngineExecError> for KernelError {
             FFIKernelError::CheckpointWriteError => KernelError::CheckpointWrite(message),
             FFIKernelError::EngineDataTypeError => KernelError::EngineDataType(message),
             FFIKernelError::GenericError => KernelError::Generic(message),
+            FFIKernelError::CatalogReadError => KernelError::CatalogReadError {
+                source: message.into(),
+            },
             FFIKernelError::CommitRangeError => KernelError::CommitRange(message),
             FFIKernelError::MaxCatalogVersionError => KernelError::MaxCatalogVersion(message),
             FFIKernelError::InternalError => KernelError::InternalError(message),
@@ -437,22 +440,18 @@ impl From<EngineExecError> for KernelError {
 
 #[cfg(test)]
 mod error_code_tests {
-    use rstest::rstest;
-
     use super::*;
 
-    #[rstest]
-    #[case::catalog_read(KernelError::CatalogReadError {
-        source: "catalog read failed".into(),
-    })]
-    #[case::runtime_unavailable(KernelError::CommitterRuntimeUnavailable {
-        source: "runtime unavailable".into(),
-    })]
-    #[case::panic(KernelError::CommitterPanicked {
-        message: "committer panicked".into(),
-    })]
-    fn committer_errors_use_generic_ffi_mapping(#[case] error: KernelError) {
-        assert_eq!(FFIKernelError::from(error), FFIKernelError::GenericError);
+    #[test]
+    fn catalog_read_errors_have_stable_ffi_mapping() {
+        let error = KernelError::CatalogReadError {
+            source: "catalog read failed".into(),
+        };
+        assert_eq!(
+            FFIKernelError::from(error),
+            FFIKernelError::CatalogReadError
+        );
+        assert_eq!(FFIKernelError::CatalogReadError as i32, 61);
     }
 
     fn exec_error(etype: FFIKernelError, message: &str) -> EngineExecError {
@@ -703,6 +702,7 @@ mod tests {
     #[case::schema(FFIKernelError::SchemaError, "Schema error: boom")]
     #[case::unsupported(FFIKernelError::UnsupportedError, "Unsupported: boom")]
     #[case::generic(FFIKernelError::GenericError, "Generic delta kernel error: boom")]
+    #[case::catalog_read(FFIKernelError::CatalogReadError, "Catalog read error: boom")]
     #[case::invalid_expr(
         FFIKernelError::InvalidExpression,
         "Invalid expression evaluation: boom"

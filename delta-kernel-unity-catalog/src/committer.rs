@@ -404,11 +404,9 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
 fn with_tokio_blocking_context<T>(
     operation: impl FnOnce(&tokio::runtime::Handle) -> T,
 ) -> KernelResult<T> {
-    let handle = tokio::runtime::Handle::try_current().map_err(|source| {
-        DeltaError::CommitterRuntimeUnavailable {
-            source: Box::new(source),
-        }
-    })?;
+    // TODO(#4476): revisit committer runtime/panic error classification and FFI mapping.
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| DeltaError::generic("UCCommitter may only be used within a tokio runtime"))?;
     // The FFI runtime can appear single-threaded even when block_in_place is supported, so
     // runtime_flavor cannot reliably replace catching this runtime precondition failure.
     catch_unwind(AssertUnwindSafe(|| {
@@ -420,7 +418,9 @@ fn with_tokio_blocking_context<T>(
             .map(|s| s.to_string())
             .or_else(|| panic.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown panic".to_string());
-        DeltaError::CommitterPanicked { message: msg }
+        DeltaError::generic(format!(
+            "UCCommitter commit panicked (requires a multi-threaded tokio runtime): {msg}"
+        ))
     })
 }
 
@@ -1033,7 +1033,7 @@ mod tests {
         assert!(matches!(
             &result,
             Err(delta_kernel::Error::Kernel(error))
-                if matches!(error.without_backtrace(), DeltaError::CommitterPanicked { .. })
+                if matches!(error.without_backtrace(), DeltaError::Generic(_))
         ));
         test_utils::assert_result_error_with_message(
             result,
@@ -1078,11 +1078,10 @@ mod tests {
         let committer = test_committer();
         let root = Url::parse("memory:///table/").unwrap();
         let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
-        assert!(matches!(
+        test_utils::assert_result_error_with_message(
             committer.get_winning_commits(&engine, &root, 1),
-            Err(delta_kernel::Error::Kernel(err))
-                if matches!(err.without_backtrace(), DeltaError::CommitterRuntimeUnavailable { .. })
-        ));
+            "UCCommitter may only be used within a tokio runtime",
+        );
         assert_eq!(
             committer.table_client.history_calls.load(Ordering::SeqCst),
             0
@@ -1412,10 +1411,7 @@ mod tests {
 
         let err =
             commit_with_style(&test_committer(), &engine, style, commit_metadata).unwrap_err();
-        assert!(matches!(
-            err.without_backtrace(),
-            DeltaError::CommitterPanicked { .. }
-        ));
+        assert!(matches!(err.without_backtrace(), DeltaError::Generic(_)));
         assert!(
             err.to_string().contains("multi-threaded"),
             "expected a multi-threaded-runtime error, got: {err}"
