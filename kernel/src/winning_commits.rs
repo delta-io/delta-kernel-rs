@@ -7,7 +7,9 @@ use crate::log_segment::{
     validate_commit_files_contiguous, validate_commit_files_sorted,
     validate_start_version_available,
 };
-use crate::log_segment_files::LogSegmentFiles;
+use crate::log_segment_files::{
+    LogSegmentFiles, list_delta_log_from_storage, should_process_log_file,
+};
 use crate::path::{LogPathFileType, LogRoot, ParsedLogPath};
 use crate::{FileMeta, KernelError, KernelResult, LogPath, Version};
 
@@ -177,17 +179,21 @@ pub fn list_published_commits(
     end_version: Option<Version>,
 ) -> crate::Result<Vec<WinningCommit>> {
     let log_root = LogRoot::new(table_root.clone())?;
-    Ok(LogSegmentFiles::list_commits(
-        storage,
-        log_root.log_root(),
-        vec![],
-        Some(start_version),
-        end_version,
-    )?
-    .ascending_commit_files
-    .into_iter()
-    .map(|commit_file| Ok(WinningCommit::new(LogPath::try_new(commit_file.location)?)))
-    .collect::<KernelResult<_>>()?)
+    let end_version = end_version.unwrap_or(Version::MAX);
+    let mut commits = Vec::new();
+    for file in
+        list_delta_log_from_storage(storage, log_root.log_root(), start_version, end_version)?
+    {
+        let file = file?;
+        if file.file_type == LogPathFileType::Commit
+            && file.version >= start_version
+            && file.version <= end_version
+        {
+            should_process_log_file(&file);
+            commits.push(WinningCommit::new(LogPath::try_new(file.location)?));
+        }
+    }
+    Ok(commits)
 }
 
 /// Merges ascending published commit descriptors with a ratified catalog tail without performing
@@ -195,8 +201,8 @@ pub fn list_published_commits(
 ///
 /// The catalog tail must be contiguous and end at `max_catalog_version`, unless empty. Catalog
 /// paths take precedence from the tail's first version onward. Every supplied path must belong
-/// to this table; published observations must not contain staged proposals. After merging, retained
-/// published commits must precede retained staged commits; see [`WinningCommits::try_new`].
+/// to this table; published observations must not contain staged proposals. In the returned range,
+/// published commits precede staged commits; see [`WinningCommits::try_new`].
 /// The result covers `start_version..=max_catalog_version`, even when the catalog tail is empty.
 ///
 /// Missing coverage is reported through the same errors as [`WinningCommits::try_new`]. After
@@ -279,7 +285,7 @@ fn validate_ratified_tail(
         None, // latest_commit_version: validated against the catalog tail below.
     )?;
     validate_catalog_managed_log_tail(
-        None, // requested_version: discovery does not select a snapshot.
+        None, // requested_version: require a nonempty tail to end at max_catalog_version.
         Some(max_catalog_version),
         ratified_commit_tail,
     )?;

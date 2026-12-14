@@ -101,11 +101,6 @@ impl Committer for FileSystemCommitter {
         Self::commit_response(result, version)
     }
 
-    /// Discovers published winning commits without reading their actions.
-    ///
-    /// Lists from `conflict_version` with no upper version bound. The returned range includes
-    /// `conflict_version` through the highest individual commit version observed by that listing;
-    /// it does not use a separately fetched latest-version bound.
     fn get_winning_commits(
         &self,
         engine: &dyn Engine,
