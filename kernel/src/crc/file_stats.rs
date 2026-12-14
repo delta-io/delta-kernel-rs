@@ -13,7 +13,6 @@ use std::borrow::Borrow;
 use std::sync::LazyLock;
 
 use delta_kernel_derive::internal_api;
-use tracing::warn;
 
 use super::{DeletedRecordCountsHistogram, FileSizeHistogram};
 use crate::engine_data::{
@@ -282,18 +281,14 @@ pub(crate) fn is_incremental_safe_operation(operation: &str) -> bool {
 
 impl FileStatsDelta {
     /// Adds another delta's gross totals and net histogram, using matching bin boundaries.
-    /// If either delta has no histogram, or the histograms overflow when combined, the combined
-    /// delta has none.
+    /// If either delta has no histogram, the combined delta has none.
     pub(crate) fn accumulate(&mut self, source: &Self) {
         self.gross_add_files += source.gross_add_files;
         self.gross_remove_files += source.gross_remove_files;
         self.gross_add_bytes += source.gross_add_bytes;
         self.gross_remove_bytes += source.gross_remove_bytes;
         if let (Some(target), Some(source)) = (&mut self.net_histogram, &source.net_histogram) {
-            if let Err(e) = target.try_accumulate(source) {
-                warn!("Dropping file size histogram: {e}");
-                self.net_histogram = None;
-            }
+            target.accumulate(source);
         } else {
             self.net_histogram = None;
         }
@@ -334,14 +329,14 @@ impl FileStatsDelta {
             .and_then(|stats| stats.checked_with_file(deletion_vector, is_remove));
     }
 
-    /// Net change in file count (added minus removed), or `None` if it does not fit in an `i64`.
-    pub(crate) fn net_files(&self) -> Option<i64> {
-        checked_net(self.gross_add_files, self.gross_remove_files)
+    /// Net change in file count (added minus removed).
+    pub(crate) fn net_files(&self) -> i64 {
+        self.gross_add_files as i64 - self.gross_remove_files as i64
     }
 
-    /// Net change in total bytes (added minus removed), or `None` if it does not fit in an `i64`.
-    pub(crate) fn net_bytes(&self) -> Option<i64> {
-        checked_net(self.gross_add_bytes, self.gross_remove_bytes)
+    /// Net change in total bytes (added minus removed).
+    pub(crate) fn net_bytes(&self) -> i64 {
+        self.gross_add_bytes as i64 - self.gross_remove_bytes as i64
     }
 
     /// Compute file stats and a delta histogram from a transaction's staged add and remove
@@ -369,10 +364,10 @@ impl FileStatsDelta {
         dv_update_files_metadata: &[impl Borrow<FilteredEngineData>],
         bin_boundaries: Option<&[i64]>,
     ) -> KernelResult<Self> {
-        let mut histogram = Some(match bin_boundaries {
+        let mut histogram = match bin_boundaries {
             Some(b) => FileSizeHistogram::create_empty_with_boundaries(b.to_vec())?,
             None => FileSizeHistogram::create_default(),
-        });
+        };
         let mut gross_add_files = 0u64;
         let mut gross_remove_files = 0u64;
         let mut gross_add_bytes = 0u64;
@@ -403,7 +398,7 @@ impl FileStatsDelta {
             gross_remove_files,
             gross_add_bytes,
             gross_remove_bytes,
-            ..Self::empty(histogram)
+            ..Self::empty(Some(histogram))
         };
         // Added files carry no deletion vector, so they count in deleted-record bin 0.
         delta.deletion_vector_stats = delta
@@ -436,10 +431,6 @@ impl FileStatsDelta {
     }
 }
 
-fn checked_net(added: u64, removed: u64) -> Option<i64> {
-    i64::try_from(i128::from(added) - i128::from(removed)).ok()
-}
-
 /// Read a file `size` (a non-negative byte count stored as `i64`) as `u64`, erroring on a
 /// negative size (corrupt input).
 pub(crate) fn size_to_u64(size: i64) -> KernelResult<u64> {
@@ -469,16 +460,15 @@ struct FileStatsVisitor<'sv, 'h> {
     count: u64,
     /// Total bytes of files visited.
     total_size: u64,
-    /// Shared histogram that all visitors (add and remove) write to. Set to `None` if a bin
-    /// overflows.
-    histogram: &'h mut Option<FileSizeHistogram>,
+    /// Shared histogram that all visitors (add and remove) write to.
+    histogram: &'h mut FileSizeHistogram,
 }
 
 impl<'sv, 'h> FileStatsVisitor<'sv, 'h> {
     fn new(
         selection_vector: Option<&'sv [bool]>,
         is_remove: bool,
-        histogram: &'h mut Option<FileSizeHistogram>,
+        histogram: &'h mut FileSizeHistogram,
     ) -> Self {
         Self {
             selection_vector,
@@ -515,16 +505,10 @@ impl RowVisitor for FileStatsVisitor<'_, '_> {
                 let size: i64 = getters[0].get(i, "size")?;
                 self.count += 1;
                 self.total_size += size_to_u64(size)?;
-                if let Some(histogram) = self.histogram.as_mut() {
-                    let result = if self.is_remove {
-                        histogram.remove(size)
-                    } else {
-                        histogram.insert(size)
-                    };
-                    if let Err(e) = result {
-                        warn!("Dropping file size histogram: {e}");
-                        *self.histogram = None;
-                    }
+                if self.is_remove {
+                    self.histogram.remove(size)?;
+                } else {
+                    self.histogram.insert(size)?;
                 }
             }
         }
@@ -715,8 +699,8 @@ mod tests {
             .collect();
         let stats =
             FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, None).unwrap();
-        assert_eq!(stats.net_files(), Some(case.expected_net_files));
-        assert_eq!(stats.net_bytes(), Some(case.expected_net_bytes));
+        assert_eq!(stats.net_files(), case.expected_net_files);
+        assert_eq!(stats.net_bytes(), case.expected_net_bytes);
     }
 
     #[test]
@@ -734,8 +718,8 @@ mod tests {
             FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, None).unwrap();
         // adds: 3 files, 600 bytes (100 + 200 + 300)
         // removes: 4 files, 2400 bytes (400 + 500 + 700 + 800)
-        assert_eq!(stats.net_files(), Some(-1)); // 3 - 4
-        assert_eq!(stats.net_bytes(), Some(-1800)); // 600 - 2400
+        assert_eq!(stats.net_files(), -1); // 3 - 4
+        assert_eq!(stats.net_bytes(), -1800); // 600 - 2400
         assert_eq!(stats.gross_add_files, 3);
         assert_eq!(stats.gross_remove_files, 4);
         assert_eq!(stats.gross_add_bytes, 600);
@@ -791,7 +775,7 @@ mod tests {
             stats.deletion_vector_stats,
             Some(dv_stats(0, 4, &[(0, -2), (1, 0)]))
         );
-        assert_eq!(stats.net_files(), Some(-2));
+        assert_eq!(stats.net_files(), -2);
     }
 
     #[rstest]
@@ -932,59 +916,5 @@ mod tests {
         let merged = base.try_apply_delta(&delta).unwrap();
         assert_eq!(merged.file_counts, vec![1, 2, 0]); // (1+1-1), (1+1-0), (0+0-0)
         assert_eq!(merged.total_bytes, vec![100, 800, 0]); // (150+100-150), (500+300-0)
-    }
-
-    #[test]
-    fn try_compute_drops_histogram_on_bin_overflow() {
-        let adds = vec![size_batch(vec![i64::MAX, i64::MAX])];
-        let removes: [FilteredEngineData; 0] = [];
-        let stats =
-            FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, None).unwrap();
-        assert_eq!(stats.net_histogram, None);
-        assert_eq!(stats.net_files(), Some(2));
-        assert_eq!(stats.net_bytes(), None);
-    }
-
-    #[rstest]
-    #[case::fits_after_subtraction(i64::MAX as u64 + 1, 1, Some(i64::MAX))]
-    #[case::min(0, i64::MAX as u64 + 1, Some(i64::MIN))]
-    #[case::too_large(i64::MAX as u64 + 1, 0, None)]
-    #[case::too_small(0, i64::MAX as u64 + 2, None)]
-    fn net_totals_are_checked(
-        #[case] added: u64,
-        #[case] removed: u64,
-        #[case] expected: Option<i64>,
-    ) {
-        let stats = FileStatsDelta {
-            gross_add_files: added,
-            gross_remove_files: removed,
-            gross_add_bytes: added,
-            gross_remove_bytes: removed,
-            ..Default::default()
-        };
-        assert_eq!(stats.net_files(), expected);
-        assert_eq!(stats.net_bytes(), expected);
-    }
-
-    #[test]
-    fn accumulate_drops_histogram_on_bin_overflow() {
-        let histogram =
-            |bytes| FileSizeHistogram::try_new(vec![0, 100], vec![0, 1], vec![0, bytes]).unwrap();
-        let mut target = FileStatsDelta {
-            gross_add_files: 1,
-            gross_add_bytes: i64::MAX as u64,
-            net_histogram: Some(histogram(i64::MAX)),
-            ..Default::default()
-        };
-        let source = FileStatsDelta {
-            gross_add_files: 1,
-            gross_add_bytes: 100,
-            net_histogram: Some(histogram(100)),
-            ..Default::default()
-        };
-        target.accumulate(&source);
-        assert_eq!(target.net_histogram, None);
-        assert_eq!(target.gross_add_files, 2);
-        assert_eq!(target.gross_add_bytes, i64::MAX as u64 + 100);
     }
 }

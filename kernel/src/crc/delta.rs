@@ -79,15 +79,10 @@ impl CrcDelta {
                 .collect(),
         );
         let set_transaction_state = SetTransactionState::Complete(self.set_transactions);
-        let totals = self.file_stats.net_files().zip(self.file_stats.net_bytes());
-        let file_stats_state = if !self.is_incremental_safe {
-            FileStatsState::Indeterminate {
-                unsupported_operation: self.unsupported_operation,
-            }
-        } else if let Some((num_files, table_size_bytes)) = totals {
+        let file_stats_state = if self.is_incremental_safe {
             FileStatsState::Complete(FileStats {
-                num_files,
-                table_size_bytes,
+                num_files: self.file_stats.net_files(),
+                table_size_bytes: self.file_stats.net_bytes(),
                 // The delta IS the full table histogram. Validate that all bins are non-negative
                 // (a real table can't have negative file counts). If validation fails, drop the
                 // histogram.
@@ -101,9 +96,8 @@ impl CrcDelta {
                 }),
             })
         } else {
-            warn!("File count or size overflows, file stats are indeterminate");
             FileStatsState::Indeterminate {
-                unsupported_operation: None,
+                unsupported_operation: self.unsupported_operation,
             }
         };
         Some(Crc {
@@ -328,33 +322,18 @@ fn transition_file_stats(
         _ if !is_incremental_safe => FileStatsState::Indeterminate {
             unsupported_operation,
         },
-        FileStatsState::Complete(stats) => {
-            let num_files = delta
-                .net_files()
-                .and_then(|net| stats.num_files.checked_add(net));
-            let table_size_bytes = delta
-                .net_bytes()
-                .and_then(|net| stats.table_size_bytes.checked_add(net));
+        FileStatsState::Complete(stats) => FileStatsState::Complete(FileStats {
             // Counts and bytes have no non-negative check.
-            let Some((num_files, table_size_bytes)) = num_files.zip(table_size_bytes) else {
-                warn!("File count or size overflows, file stats are indeterminate");
-                return FileStatsState::Indeterminate {
-                    unsupported_operation: None,
-                };
-            };
-            FileStatsState::Complete(FileStats {
-                num_files,
-                table_size_bytes,
-                // Histogram: per-bin merge; drop on boundary mismatch, overflow, or a negative
-                // bin.
-                file_size_histogram: apply_stat_delta(
-                    "file size histogram",
-                    stats.file_size_histogram.as_ref(),
-                    delta.net_histogram.as_ref(),
-                    FileSizeHistogram::try_apply_delta,
-                ),
-            })
-        }
+            num_files: stats.num_files + delta.net_files(),
+            table_size_bytes: stats.table_size_bytes + delta.net_bytes(),
+            // Histogram: per-bin merge; drop on boundary mismatch, overflow, or a negative bin.
+            file_size_histogram: apply_stat_delta(
+                "file size histogram",
+                stats.file_size_histogram.as_ref(),
+                delta.net_histogram.as_ref(),
+                FileSizeHistogram::try_apply_delta,
+            ),
+        }),
     }
 }
 
@@ -666,21 +645,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::net_files_overflow(add_files_delta(i64::MAX as u64 + 1, 0))]
-    #[case::net_bytes_overflow(add_files_delta(0, i64::MAX as u64 + 1))]
-    #[case::num_files_overflow(add_files_delta(i64::MAX as u64, 0))]
-    #[case::table_size_bytes_overflow(add_files_delta(0, i64::MAX as u64))]
-    fn test_apply_overflow_transitions_to_indeterminate(#[case] delta: CrcDelta) {
-        let crc = base_crc().apply(delta, 1);
-        assert_eq!(
-            crc.file_stats_state,
-            FileStatsState::Indeterminate {
-                unsupported_operation: None
-            }
-        );
-    }
-
-    #[rstest]
     fn test_indeterminate_stays_indeterminate(
         #[values(None, Some("UNKNOWN"))] unsupported_operation: Option<&str>,
     ) {
@@ -940,24 +904,6 @@ mod tests {
             crc.file_stats_state,
             FileStatsState::Indeterminate {
                 unsupported_operation: unsupported_operation.map(str::to_owned),
-            }
-        );
-    }
-
-    #[rstest]
-    #[case::net_files_overflow(add_files_delta(i64::MAX as u64 + 1, 0))]
-    #[case::net_bytes_overflow(add_files_delta(0, i64::MAX as u64 + 1))]
-    fn into_complete_crc_with_overflow_is_indeterminate(#[case] delta: CrcDelta) {
-        let delta = CrcDelta {
-            protocol: Some(test_protocol()),
-            metadata: Some(Metadata::default()),
-            ..delta
-        };
-        let crc = delta.into_complete_crc(0).unwrap();
-        assert_eq!(
-            crc.file_stats_state,
-            FileStatsState::Indeterminate {
-                unsupported_operation: None
             }
         );
     }
