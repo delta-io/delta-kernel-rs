@@ -18,7 +18,8 @@ use super::LogSegment;
 use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, Format, Metadata, Protocol, SetTransaction};
 use crate::crc::{
-    Crc, DomainMetadataState, FileSizeHistogram, SetTransactionState, try_read_crc_file,
+    Crc, DomainMetadataState, FileSizeHistogram, FileStats, FileStatsState, SetTransactionState,
+    try_read_crc_file,
 };
 use crate::engine::CancellableEngine;
 use crate::engine::sync::SyncEngine;
@@ -1531,7 +1532,9 @@ async fn test_replay_advances_deletion_vector_totals(
     #[case] v1_actions: Vec<Value>,
     #[case] expected: (Option<i64>, Option<i64>),
 ) {
+    // The base holds the files the cases remove: `a` with a DV of 5 rows and `c` without one.
     let base = Crc {
+        file_stats_state: FileStatsState::Complete(FileStats::try_new(2, 200, None).unwrap()),
         num_deletion_vectors_opt: BASE_DV_TOTALS.0,
         num_deleted_records_opt: BASE_DV_TOTALS.1,
         ..crc_complete_empty_dm_set_txn()
