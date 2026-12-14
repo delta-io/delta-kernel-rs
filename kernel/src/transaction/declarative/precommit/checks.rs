@@ -370,8 +370,8 @@ impl StagedDataCheck for ClusteringProviderCheck {
         results.clustering_provider.as_ref()
     }
 
-    /// Fails an add when it sets a `clusteringProvider`. The check runs only on tables without
-    /// the `clustering` feature, where the provider must be NULL. So the failure condition is:
+    /// Fails an add that sets a `clusteringProvider` on a table without the `clustering` feature.
+    /// On such tables the provider must be NULL, so the failure condition is:
     ///
     /// ```text
     /// add IS NOT NULL AND add.clusteringProvider IS NOT NULL
