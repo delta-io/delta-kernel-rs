@@ -2205,19 +2205,66 @@ mod tests {
     async fn expression_statistics_schema_validates_and_retains_transaction(
         #[case] registration: Option<&str>,
         #[case] invalid_visitor: bool,
+        #[values(false, true)] create_table: bool,
     ) -> KernelResult<()> {
         // GIVEN: registered result types supplied through the existing engine schema visitor.
-        let (table_url, _store, engine) =
-            setup_domain_metadata_table("ffi_expression_statistics", false).await?;
-        let txn = unsafe {
-            build_update_transaction(
-                table_url.as_str(),
+        let (store, _kernel_engine, table_url) =
+            test_utils::engine_store_setup("ffi_expression_statistics", None);
+        let (path, engine, builder) = create_table_txn_builder(
+            true,
+            &store,
+            &table_url,
+            vec![StructField::nullable("text", DataType::STRING)],
+        );
+        if create_table {
+            let txn = ok_or_panic(unsafe {
+                create_table_txn_builder_build(builder, engine.shallow_copy())
+            });
+            assert_expression_statistics_schema_ownership(
+                txn,
+                create_table_txn_stats_schema_with_extensions,
+                free_create_table_txn,
                 &engine,
-                true,
-                "test",
-                KernelUpdateTableOperation::Write,
-            )
-        };
+                registration,
+                invalid_visitor,
+            );
+        } else {
+            build_and_commit(builder, &engine);
+            let txn = unsafe {
+                build_update_transaction(
+                    &path,
+                    &engine,
+                    true,
+                    "test",
+                    KernelUpdateTableOperation::Write,
+                )
+            };
+            assert_expression_statistics_schema_ownership(
+                txn,
+                update_table_txn_stats_schema_with_extensions,
+                free_update_table_txn,
+                &engine,
+                registration,
+                invalid_visitor,
+            );
+        }
+        unsafe { free_engine(engine) };
+        Ok(())
+    }
+
+    fn assert_expression_statistics_schema_ownership<T>(
+        txn: T,
+        stats_schema: unsafe extern "C" fn(
+            *const T,
+            FfiStringArray,
+            *const EngineSchema,
+            Handle<SharedExternEngine>,
+        ) -> ExternResult<Handle<crate::SharedSchema>>,
+        free_txn: unsafe extern "C" fn(T),
+        engine: &Handle<SharedExternEngine>,
+        registration: Option<&str>,
+        invalid_visitor: bool,
+    ) {
         let fields: Vec<_> = registration
             .map(|id| StructField::nullable(id, DataType::LONG))
             .into_iter()
@@ -2232,39 +2279,36 @@ mod tests {
         };
 
         // WHEN: result types are decoded and validated without consuming the transaction.
+        let identifiers = [ffi_str("ICU.en_US.72")];
         let result = unsafe {
-            update_table_txn_stats_schema_with_extensions(
+            stats_schema(
                 &txn,
-                FfiStringArray::empty(),
+                FfiStringArray::new_unsafe(&identifiers),
                 &schema_input,
                 engine.shallow_copy(),
             )
         };
-        if invalid_visitor {
+        let requested_schema = if invalid_visitor {
             assert_extern_result_error_contains(
                 result,
                 FFIKernelError::SchemaError,
                 "Final returned id was not a struct",
             );
+            None
         } else if registration == Some("invalid") {
             assert_extern_result_error_contains(
                 result,
                 FFIKernelError::StatsValidationError,
                 "Invalid expression statistics registration ID",
             );
+            None
         } else {
-            let schema = ok_or_panic(result);
-            let schema_ref = unsafe { schema.as_ref() };
-            assert_eq!(
-                schema_ref.field("expressionStats").is_some(),
-                registration.is_some(),
-            );
-            unsafe { free_schema(schema) };
-        }
+            Some(ok_or_panic(result))
+        };
         for null_transaction in [false, true] {
             assert_extern_result_error_contains(
                 unsafe {
-                    update_table_txn_stats_schema_with_extensions(
+                    stats_schema(
                         if null_transaction {
                             std::ptr::null()
                         } else {
@@ -2284,20 +2328,49 @@ mod tests {
             );
         }
 
-        // THEN: schema requests after every error still succeed on the original transaction.
+        // THEN: requests after every error succeed, and schemas outlive the transaction.
+        let fields = Vec::new();
+        let empty_schema_input = EngineSchema {
+            schema: (&fields as *const Vec<StructField>).cast_mut().cast(),
+            visitor: visit_test_schema,
+        };
         let schema = ok_or_panic(unsafe {
-            update_table_txn_stats_schema_with_collations(
+            stats_schema(
                 &txn,
                 FfiStringArray::empty(),
+                &empty_schema_input,
                 engine.shallow_copy(),
             )
         });
-        unsafe {
-            free_update_table_txn(txn);
-            free_schema(schema);
-            free_engine(engine);
+        unsafe { free_txn(txn) };
+        assert_eq!(
+            unsafe { schema.as_ref() }
+                .field("numRecords")
+                .unwrap()
+                .data_type(),
+            &DataType::LONG,
+        );
+        if let Some(schema) = requested_schema {
+            let schema_ref = unsafe { schema.as_ref() };
+            assert!(schema_ref.field("statsWithCollation").is_some());
+            assert_eq!(
+                schema_ref.field("expressionStats").is_some(),
+                registration.is_some(),
+            );
+            if let Some(id) = registration {
+                for statistic in ["minValues", "maxValues", "nullCount"] {
+                    assert_eq!(
+                        schema_ref
+                            .field_at(&ColumnName::new(["expressionStats", statistic, id]))
+                            .unwrap()
+                            .data_type(),
+                        &DataType::LONG,
+                    );
+                }
+            }
+            unsafe { free_schema(schema) };
         }
-        Ok(())
+        unsafe { free_schema(schema) };
     }
 
     /// Create a [`CreateTableTransactionBuilder`] handle via the FFI, using the given schema
