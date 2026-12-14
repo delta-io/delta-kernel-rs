@@ -447,20 +447,20 @@ impl LastCheckpointHint {
 
     /// Reads and validates the `_last_checkpoint` hint.
     ///
-    /// Returns `Ok(None)` for a [missing](KernelError::FileNotFound), empty or invalid hint. Other
-    /// errors, including [cancellation](KernelError::Cancelled), propagate.
+    /// Makes up to [`LAST_CHECKPOINT_MAX_READ_ATTEMPTS`] attempts (sleeping
+    /// [`LAST_CHECKPOINT_RETRY_DELAY`] between attempts) on transient read errors or
+    /// truncated/malformed JSON from concurrent overwrites. Fails fast without retrying on
+    /// [`KernelError::FileNotFound`], [`KernelError::Cancelled`],
+    /// [`KernelError::PermissionDenied`], [`KernelError::InternalError`], and deterministic
+    /// unsupported checkpoint formats.
+    ///
+    /// Returns `Ok(None)` for a missing, empty, or persistently invalid hint. Other errors
+    /// propagate after the attempts are exhausted.
     ///
     /// Emits one [`LastCheckpointReadCompleted`](crate::metrics::LastCheckpointReadCompleted)
     /// event per call when metrics reporting is enabled. Empty or invalid hints report
     /// [`LastCheckpointReadOutcome::Invalid`], while a file-not-found error reports
     /// [`LastCheckpointReadOutcome::NotFound`].
-    /// Reads and parses `_last_checkpoint`, retrying up to [`LAST_CHECKPOINT_MAX_READ_ATTEMPTS`]
-    /// times (sleeping [`LAST_CHECKPOINT_RETRY_DELAY`] between attempts) on transient read errors
-    /// or truncated/malformed JSON from concurrent overwrites.
-    ///
-    /// Fails fast without retrying on `FileNotFound`, `Cancelled`, `PermissionDenied`,
-    /// `InternalError`, and deterministic unsupported checkpoint formats. Propagates persistent
-    /// I/O errors after retries are exhausted and drops persistent malformed JSON to `Ok(None)`.
     pub(crate) fn try_read(
         storage: &dyn StorageHandler,
         log_root: &Url,
