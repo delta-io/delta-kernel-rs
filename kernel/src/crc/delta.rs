@@ -66,11 +66,8 @@ impl CrcDelta {
         let deletion_vector_stats = self.deletion_vector_stats();
         let protocol = self.protocol?;
         let metadata = self.metadata?;
-        let DeletionVectorStats {
-            num_deleted_records_opt,
-            num_deletion_vectors_opt,
-            deleted_record_counts_histogram_opt,
-        } = DeletionVectorStats::compute_complete(&protocol, &metadata, deletion_vector_stats);
+        let deletion_vector_stats =
+            DeletionVectorStats::compute_complete(&protocol, &metadata, deletion_vector_stats);
         // Drop tombstones (a from-scratch state has no prior domains to remove).
         let domain_metadata_state = DomainMetadataState::Complete(
             self.domain_metadata
@@ -108,9 +105,10 @@ impl CrcDelta {
             domain_metadata_state,
             set_transaction_state,
             in_commit_timestamp_opt: self.in_commit_timestamp,
-            num_deleted_records_opt,
-            num_deletion_vectors_opt,
-            deleted_record_counts_histogram_opt,
+            num_deleted_records_opt: deletion_vector_stats.num_deleted_records_opt,
+            num_deletion_vectors_opt: deletion_vector_stats.num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt: deletion_vector_stats
+                .deleted_record_counts_histogram_opt,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit_opt: self.last_manifest_commit,
             ..Default::default()
@@ -181,16 +179,16 @@ impl Crc {
             self.last_manifest_commit_opt = delta.last_manifest_commit;
         }
 
-        let base = DeletionVectorStats {
+        let deletion_vector_stats = DeletionVectorStats {
             num_deleted_records_opt: self.num_deleted_records_opt,
             num_deletion_vectors_opt: self.num_deletion_vectors_opt,
             deleted_record_counts_histogram_opt: self.deleted_record_counts_histogram_opt.take(),
-        };
-        DeletionVectorStats {
-            num_deleted_records_opt: self.num_deleted_records_opt,
-            num_deletion_vectors_opt: self.num_deletion_vectors_opt,
-            deleted_record_counts_histogram_opt: self.deleted_record_counts_histogram_opt,
-        } = base.apply(deletion_vector_stats);
+        }
+        .apply(deletion_vector_stats);
+        self.num_deleted_records_opt = deletion_vector_stats.num_deleted_records_opt;
+        self.num_deletion_vectors_opt = deletion_vector_stats.num_deletion_vectors_opt;
+        self.deleted_record_counts_histogram_opt =
+            deletion_vector_stats.deleted_record_counts_histogram_opt;
 
         self.file_stats_state = transition_file_stats(
             &self.file_stats_state,
