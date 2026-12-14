@@ -1290,13 +1290,11 @@ impl Scan {
     }
 
     /// Get an updated iterator of [`ScanMetadata`]s based on an existing iterator of
-    /// [`EngineData`]s.
+    /// [`EngineData`]s. This unstable API is public only with the `internal-api` feature.
     ///
     /// The existing iterator is assumed to contain data from a previous call to `scan_metadata`.
     /// Engines may decide to cache the results of `scan_metadata` to avoid additional IO operations
     /// required to replay the log.
-    ///
-    /// This unstable API is public only with the `internal-api` feature.
     ///
     /// As such the new scan's predicate must "contain" the previous scan's predicate. That is, the
     /// new scan's predicate MUST skip all files the previous scan's predicate skipped. The new
@@ -1348,9 +1346,8 @@ impl Scan {
     /// with `TIMESTAMP` partition columns,
     /// if `existing_version` exceeds the snapshot version, or if scan metadata cannot be
     /// restored or read.
-    /// Advancing cached metadata requires original commits after `existing_version`, or returns
-    /// [`KernelError::OriginalCommitsUnavailable`]. If a newer checkpoint prevents reuse, the
-    /// existing metadata is discarded and a full scan is performed instead.
+    /// Incrementally advancing cached metadata requires original commits after `existing_version`,
+    /// or returns [`KernelError::OriginalCommitsUnavailable`].
     #[allow(unused)]
     #[internal_api]
     pub(crate) fn scan_metadata_from(
