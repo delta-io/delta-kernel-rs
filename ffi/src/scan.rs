@@ -320,8 +320,6 @@ pub unsafe extern "C" fn scan_builder(
 ///
 /// Copies the identifier before returning. Repeated calls replace the previous value; an empty
 /// value clears it. Invalid UTF-8 or a null pointer with nonzero length returns an error.
-/// Like [`ScanBuilder::with_correlation_id`], this identifier does not survive serialization of
-/// parallel scan state.
 ///
 /// # Safety
 ///

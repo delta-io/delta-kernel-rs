@@ -50,8 +50,9 @@ use crate::stats::collect_stats;
 pub struct DefaultParquetHandler<E: TaskExecutor> {
     store: Arc<DynObjectStore>,
     task_executor: Arc<E>,
-    /// The maximum number of files to read concurrently in [`Self::read_parquet_files()`]. This is
-    /// the number of futures buffered by `buffered`, i.e. the file-level I/O readahead depth.
+    /// The maximum number of files to open concurrently in [`Self::read_parquet_files()`]. This is
+    /// the number of futures buffered by `buffer_unordered`, i.e. the file-level I/O readahead
+    /// depth.
     buffer_size: NonZero<usize>,
     /// The maximum number of rows per RecordBatch yielded by the read stream.
     batch_size: NonZero<usize>,
@@ -161,7 +162,7 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
         }
     }
 
-    /// Set the maximum number of files to read concurrently in [Self::read_parquet_files()].
+    /// Set the maximum number of files to open concurrently in [Self::read_parquet_files()].
     ///
     /// Defaults to `super::DEFAULT_READ_BUFFER_SIZE`.
     ///
@@ -169,11 +170,10 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
     /// presigned URL (`https://...`), reads bypass the object store and this value has no effect;
     /// use [`Self::with_batch_size`] to tune RecordBatch chunking in that path.
     ///
-    /// Memory constraints can be imposed by constraining the buffer size and batch size. Note that
-    /// overall memory usage is proportional to the product of these two values.
-    /// 1. Batch size governs the size of RecordBatches yielded in each iteration of the stream.
-    /// 2. Buffer size governs the number of concurrent file reads (which equals the size of the
-    ///    readahead buffer).
+    /// Memory usage can be bounded by tuning buffer size and batch size:
+    /// 1. Buffer size governs the number of concurrent file opens and loaded Parquet footers
+    ///    (file-level I/O readahead depth). Files may be emitted in any order as opens complete.
+    /// 2. Batch size governs the size of RecordBatches yielded by the single active file stream.
     pub fn with_buffer_size(mut self, buffer_size: NonZero<usize>) -> Self {
         self.buffer_size = buffer_size;
         self
@@ -303,16 +303,16 @@ async fn read_parquet_files_impl(
         return Ok(Box::pin(stream));
     }
 
-    // an iterator of futures that open each file
     let file_futures = files.into_iter().map(move |file| {
         let store = store.clone();
         let schema = physical_schema.clone();
         let predicate = predicate.clone();
         async move { open_parquet_file(store, schema, predicate, None, batch_size, file).await }
     });
-    // create a stream from that iterator which buffers up to `buffer_size` futures at a time
+    // `buffer_unordered` opens up to `buffer_size` files concurrently and yields them in
+    // completion order rather than input order; `try_flatten` preserves row order within each file.
     let result_stream = stream::iter(file_futures)
-        .buffered(buffer_size)
+        .buffer_unordered(buffer_size)
         .try_flatten()
         .map_ok(|record_batch| -> Box<dyn EngineData> {
             Box::new(ArrowEngineData::new(record_batch))
@@ -595,9 +595,11 @@ impl FileOpener for PresignedUrlOpener {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::ops::Range;
     use std::path::PathBuf;
     use std::slice;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use bytes::Bytes;
     use delta_kernel::EngineData;
@@ -622,7 +624,8 @@ mod tests {
     };
     use delta_kernel::parquet::arrow::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY};
     use delta_kernel::schema::{
-        ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema, schema_ref,
+        ColumnMetadataKey, DataType, MetadataColumnSpec, MetadataValue, StructField, StructType,
+        schema, schema_ref,
     };
     use delta_kernel_default_engine_test_utils::{
         assert_result_error_with_message, current_time_ms,
@@ -898,6 +901,320 @@ mod tests {
 
         assert_eq!(data.len(), 1);
         assert_eq!(data[0].num_rows(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_reads_preserve_file_boundaries_and_row_order() {
+        // GIVEN: three multi-batch Parquet files with distinct ordered row values and a handler
+        // reading concurrently with `_file` metadata enabled.
+        let store = Arc::new(InMemory::new());
+        let data_schema = Arc::new(long_schema("value"));
+        let arrow_schema: Arc<ArrowSchema> =
+            Arc::new(data_schema.as_ref().try_into_arrow().unwrap());
+        let read_schema = Arc::new(
+            StructType::try_new([
+                StructField::nullable("value", DataType::LONG),
+                StructField::create_metadata_column("_file", MetadataColumnSpec::FilePath),
+            ])
+            .unwrap(),
+        );
+        let mut files = Vec::new();
+        let mut expected = HashMap::new();
+        for file in 0..3 {
+            let name = format!("file{file}.parquet");
+            let location = Url::parse(&format!("memory:///{name}")).unwrap();
+            let values: Vec<i64> = (0..7).map(|row| file * 10 + row).collect();
+            let batch = RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![Arc::new(Int64Array::from(values.clone()))],
+            )
+            .unwrap();
+            let bytes = record_batch_to_bytes(&batch);
+            let size = bytes.len() as u64;
+            store.put(&Path::from(name), bytes.into()).await.unwrap();
+            expected.insert(location.to_string(), values);
+            files.push(FileMeta::new(location, 0, size));
+        }
+        let handler = DefaultParquetHandler::new(store, Arc::new(TokioBackgroundExecutor::new()))
+            .with_buffer_size(NonZero::new(2).unwrap())
+            .with_batch_size(NonZero::new(2).unwrap());
+
+        // WHEN: all files are read in a single multi-file call.
+        let mut actual: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut counts = HashMap::new();
+        for batch in handler
+            .read_parquet_files(&files, read_schema, None)
+            .unwrap()
+        {
+            let batch = into_record_batch(batch).unwrap();
+            let paths = batch.column_by_name("_file").unwrap().as_string::<i32>();
+            let values = batch
+                .column_by_name("value")
+                .unwrap()
+                .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>();
+            let path = paths.value(0);
+            assert!(paths.iter().all(|value| value == Some(path)));
+            actual
+                .entry(path.to_owned())
+                .or_default()
+                .extend(values.values().iter().copied());
+            *counts.entry(path.to_owned()).or_insert(0) += 1;
+        }
+
+        // THEN: each batch stays within a single file, every file spans multiple batches, and
+        // rows within each file arrive in file order.
+        assert_eq!(actual, expected);
+        assert!(counts.values().all(|count| *count > 1));
+    }
+
+    /// An `ObjectStore` wrapper that blocks reads of `gated_path` until `release` becomes `true`.
+    #[derive(Debug)]
+    struct GatedFileStore {
+        inner: InMemory,
+        gated_path: Path,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl GatedFileStore {
+        async fn wait_if_gated(&self, location: &Path) {
+            if location == &self.gated_path {
+                let mut rx = self.release.clone();
+                let _ = rx.wait_for(|&released| released).await;
+            }
+        }
+    }
+
+    impl std::fmt::Display for GatedFileStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "GatedFileStore({})", self.gated_path)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for GatedFileStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> ObjectStoreResult<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> ObjectStoreResult<GetResult> {
+            if !options.head {
+                self.wait_if_gated(location).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[Range<u64>],
+        ) -> ObjectStoreResult<Vec<Bytes>> {
+            self.wait_if_gated(location).await;
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjectStoreResult<Path>>,
+        ) -> BoxStream<'static, ObjectStoreResult<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> ObjectStoreResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> ObjectStoreResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_read_does_not_head_of_line_block() {
+        // GIVEN: two Parquet files where `file0.parquet` is blocked on a gate while
+        // `file1.parquet` can open immediately, read with `buffer_size = 2`.
+        let inner = InMemory::new();
+        let data_schema = Arc::new(long_schema("value"));
+        let arrow_schema: Arc<ArrowSchema> =
+            Arc::new(data_schema.as_ref().try_into_arrow().unwrap());
+        let read_schema = Arc::new(
+            StructType::try_new([
+                StructField::nullable("value", DataType::LONG),
+                StructField::create_metadata_column("_file", MetadataColumnSpec::FilePath),
+            ])
+            .unwrap(),
+        );
+        let mut files = Vec::new();
+        for (name, values) in [
+            ("file0.parquet", vec![0, 1, 2, 3]),
+            ("file1.parquet", vec![10, 11, 12, 13]),
+        ] {
+            let batch = RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![Arc::new(Int64Array::from(values))],
+            )
+            .unwrap();
+            let bytes = record_batch_to_bytes(&batch);
+            let size = bytes.len() as u64;
+            inner.put(&Path::from(name), bytes.into()).await.unwrap();
+            let location = Url::parse(&format!("memory:///{name}")).unwrap();
+            files.push(FileMeta::new(location, 0, size));
+        }
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let store: Arc<DynObjectStore> = Arc::new(GatedFileStore {
+            inner,
+            gated_path: Path::from("file0.parquet"),
+            release: release_rx,
+        });
+
+        // WHEN: the multi-file stream is polled before `file0.parquet` is released.
+        let mut stream = read_parquet_files_impl(
+            store,
+            files,
+            read_schema,
+            None,
+            2, // buffer_size
+            2, // batch_size
+        )
+        .await
+        .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("file1.parquet should not wait on gated file0.parquet")
+            .unwrap()
+            .unwrap();
+
+        // THEN: `file1.parquet` yields first without waiting for `file0.parquet`; once
+        // `file0.parquet` is released, both files yield all rows in intra-file order.
+        let mut actual: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut record = |data: Box<dyn EngineData>| -> String {
+            let batch = into_record_batch(Ok(data)).unwrap();
+            let paths = batch.column_by_name("_file").unwrap().as_string::<i32>();
+            let values = batch
+                .column_by_name("value")
+                .unwrap()
+                .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>();
+            let path = paths.value(0).to_owned();
+            assert!(paths.iter().all(|p| p == Some(path.as_str())));
+            actual
+                .entry(path.clone())
+                .or_default()
+                .extend(values.values().iter().copied());
+            path
+        };
+        assert_eq!(record(first), "memory:///file1.parquet");
+
+        release_tx.send(true).unwrap();
+        while let Some(batch) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("remaining batches should arrive once file0.parquet is released")
+        {
+            record(batch.unwrap());
+        }
+        assert_eq!(
+            actual,
+            HashMap::from([
+                ("memory:///file0.parquet".to_owned(), vec![0, 1, 2, 3]),
+                ("memory:///file1.parquet".to_owned(), vec![10, 11, 12, 13]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_read_open_error_and_cancellation() {
+        // GIVEN: one missing file and two valid files read with `buffer_size > 1`.
+        let store = Arc::new(InMemory::new());
+        let schema = Arc::new(long_schema("value"));
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.as_ref().try_into_arrow().unwrap()),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let bytes = record_batch_to_bytes(&batch);
+        let size = bytes.len() as u64;
+        store
+            .put(&Path::from("good.parquet"), bytes.clone().into())
+            .await
+            .unwrap();
+        store
+            .put(&Path::from("good2.parquet"), bytes.into())
+            .await
+            .unwrap();
+        let files = [
+            FileMeta::new(Url::parse("memory:///missing.parquet").unwrap(), 0, 0),
+            FileMeta::new(Url::parse("memory:///good.parquet").unwrap(), 0, size),
+            FileMeta::new(Url::parse("memory:///good2.parquet").unwrap(), 0, size),
+        ];
+        let handler = DefaultParquetHandler::new(store, Arc::new(TokioBackgroundExecutor::new()))
+            .with_buffer_size(NonZero::new(2).unwrap())
+            .with_batch_size(NonZero::new(1).unwrap());
+
+        // WHEN: all three files are read.
+        let results = handler
+            .read_parquet_files(&files, schema.clone(), None)
+            .unwrap();
+        let mut errors = 0;
+        let mut rows = 0;
+        for result in results {
+            match result {
+                Ok(data) => rows += data.len(),
+                Err(_) => errors += 1,
+            }
+        }
+
+        // THEN: the missing file yields one error while the two valid files yield all 6 rows.
+        assert_eq!((errors, rows), (1, 6));
+
+        // WHEN: a multi-file read is cancelled after the first batch.
+        let token = Arc::new(test_utils::TestCancellationToken::default());
+        let mut results = handler
+            .read_parquet_files_with_cancellation(&files[1..], schema, None, Some(token.clone()))
+            .unwrap();
+        assert!(results.next().unwrap().is_ok());
+        token.cancel();
+
+        // THEN: the next pull returns Cancelled and the iterator fuses.
+        assert!(matches!(
+            results.next().unwrap(),
+            Err(KernelError::Cancelled)
+        ));
+        assert!(results.next().is_none());
     }
 
     #[tokio::test]

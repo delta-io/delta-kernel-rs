@@ -196,7 +196,6 @@ Each `as_data_skipping_predicate` or `eval_as_data_skipping_predicate` callback 
 safe result for its `inverted` flag's polarity, or `None` when it can't safely prune.
 Kernel combines those results conservatively. Scalar evaluation has a different contract:
 `eval_pred_scalar` returns `Err` for unsupported evaluation and `Ok(None)` for a SQL NULL result.
-Opaque predicates can't be serialized; reconstruct them on each worker when distributing a scan.
 
 To let an opaque predicate skip files with collation bounds, request the bounds it compares
 with [`StatsOptions::with_collation_stats`], naming the collation by its exact

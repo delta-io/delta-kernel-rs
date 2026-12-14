@@ -8,7 +8,6 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use delta_kernel_derive::internal_api;
 use derive_more::From;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 use strum::AsRefStr;
 
 use crate::error::add_scalar_path_context;
@@ -17,8 +16,7 @@ use crate::schema::IntervalYearToMonthType::{IntervalMonth, IntervalYear, Interv
 use crate::schema::derive_macro_utils::{GetStructField, ToDataType};
 use crate::schema::{
     ArrayType, DataType, DecimalType, IntervalDayToSecondType, IntervalFieldRange,
-    IntervalYearToMonthType, MapType, PrimitiveType, SchemaRef, StructField, StructType,
-    parse_interval_type,
+    IntervalYearToMonthType, MapType, PrimitiveType, SchemaRef, StructField, parse_interval_type,
 };
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
@@ -34,7 +32,7 @@ pub(crate) trait IntoScalar: Into<Scalar> + ToDataType {}
 
 impl<T: Into<Scalar> + ToDataType> IntoScalar for T {}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DecimalData {
     bits: i128,
     ty: DecimalType,
@@ -43,9 +41,8 @@ pub struct DecimalData {
 /// A year-month interval value stored as a signed month count and an ANSI qualifier.
 ///
 /// For example, `INTERVAL '2' YEAR` is stored as 24 months with the `YEAR` qualifier.
-/// Construction and deserialization reject `YEAR` values that are not whole multiples of 12 months.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "RawIntervalYearMonthData")]
+/// Construction rejects `YEAR` values that are not whole multiples of 12 months.
+#[derive(Debug, Clone, PartialEq)]
 pub struct IntervalYearMonthData {
     months: i32,
     ty: IntervalYearToMonthType,
@@ -86,26 +83,9 @@ impl From<i32> for IntervalYearMonthData {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename = "IntervalYearMonthData")]
-struct RawIntervalYearMonthData {
-    months: i32,
-    ty: IntervalYearToMonthType,
-}
-
-impl TryFrom<RawIntervalYearMonthData> for IntervalYearMonthData {
-    type Error = KernelError;
-
-    fn try_from(raw: RawIntervalYearMonthData) -> KernelResult<Self> {
-        Self::try_new(raw.months, raw.ty)
-    }
-}
-
 /// A day-time interval value stored as signed microseconds and an ANSI qualifier.
-/// Construction and deserialization reject values containing a fraction of the qualifier's
-/// end unit.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "RawIntervalDayTimeData")]
+/// Construction rejects values containing a fraction of the qualifier's end unit.
+#[derive(Debug, Clone, PartialEq)]
 pub struct IntervalDayTimeData {
     micros: i64,
     ty: IntervalDayToSecondType,
@@ -147,21 +127,6 @@ impl From<i64> for IntervalDayTimeData {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename = "IntervalDayTimeData")]
-struct RawIntervalDayTimeData {
-    micros: i64,
-    ty: IntervalDayToSecondType,
-}
-
-impl TryFrom<RawIntervalDayTimeData> for IntervalDayTimeData {
-    type Error = KernelError;
-
-    fn try_from(raw: RawIntervalDayTimeData) -> KernelResult<Self> {
-        Self::try_new(raw.micros, raw.ty)
-    }
-}
-
 impl DecimalData {
     pub fn try_new(bits: impl Into<i128>, ty: DecimalType) -> KernelResult<Self> {
         let bits = bits.into();
@@ -200,7 +165,7 @@ fn get_decimal_precision(value: i128) -> u8 {
     value.unsigned_abs().checked_ilog10().map_or(0, |p| p + 1) as _
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ArrayData {
     tpe: ArrayType,
     /// This exists currently for literal list comparisons, but should not be depended on see below
@@ -278,7 +243,7 @@ impl<T: IntoScalar> From<Vec<Option<T>>> for ArrayData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MapData {
     data_type: MapType,
     pairs: Vec<(Scalar, Scalar)>,
@@ -370,13 +335,8 @@ impl<K: IntoScalar, V: IntoScalar> From<HashMap<K, Option<V>>> for MapData {
 }
 
 /// Values for a struct with a shared schema.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct StructData {
-    #[serde(
-        rename = "fields",
-        serialize_with = "serialize_struct_fields",
-        deserialize_with = "deserialize_struct_fields"
-    )]
     schema: SchemaRef,
     values: Vec<Scalar>,
 }
@@ -476,7 +436,7 @@ impl PartialEq for StructData {
 ///
 /// NOTE: `PartialEq` uses physical (structural) comparison semantics.
 /// For SQL NULL semantics, use [`Scalar::logical_eq`] or [`Scalar::logical_partial_cmp`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, AsRefStr, From)]
+#[derive(Debug, Clone, PartialEq, AsRefStr, From)]
 #[strum(serialize_all = "snake_case")]
 pub enum Scalar {
     /// 32bit integer
@@ -1411,22 +1371,6 @@ fn parse_day_time_micros(raw: &str) -> Option<i64> {
     )
 }
 
-fn serialize_struct_fields<S: serde::Serializer>(
-    schema: &SchemaRef,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(schema.fields())
-}
-
-fn deserialize_struct_fields<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<SchemaRef, D::Error> {
-    let fields = Vec::<StructField>::deserialize(deserializer)?;
-    StructType::try_new(fields)
-        .map(Arc::new)
-        .map_err(serde::de::Error::custom)
-}
-
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
@@ -1440,7 +1384,9 @@ mod tests {
     use super::*;
     use crate::Predicate as Pred;
     use crate::expressions::{BinaryPredicateOp, col, lit};
-    use crate::schema::{ColumnNamesAndTypes, ToSchema, lazy_schema_ref, schema, schema_ref};
+    use crate::schema::{
+        ColumnNamesAndTypes, StructType, ToSchema, lazy_schema_ref, schema, schema_ref,
+    };
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -2209,54 +2155,6 @@ mod tests {
     }
 
     #[rstest]
-    fn interval_year_month_deserialization_rejects_unaligned_years(
-        #[values(13, -13, i32::MIN, i32::MAX)] months: i32,
-        #[values(false, true)] inside_scalar: bool,
-    ) {
-        let payload = serde_json::json!({ "months": months, "ty": "interval year" });
-        let err = if inside_scalar {
-            serde_json::from_value::<Scalar>(serde_json::json!({ "IntervalYearMonth": payload }))
-                .unwrap_err()
-        } else {
-            serde_json::from_value::<IntervalYearMonthData>(payload).unwrap_err()
-        };
-        assert!(err.to_string().contains("not divisible by 12"));
-    }
-
-    #[rstest]
-    #[case::year_zero(0, IntervalYearToMonthType::IntervalYear)]
-    #[case::year_positive(24, IntervalYearToMonthType::IntervalYear)]
-    #[case::year_negative(-24, IntervalYearToMonthType::IntervalYear)]
-    #[case::year_min_aligned(-2_147_483_640, IntervalYearToMonthType::IntervalYear)]
-    #[case::year_max_aligned(2_147_483_640, IntervalYearToMonthType::IntervalYear)]
-    #[case::month_positive(13, IntervalYearToMonthType::IntervalMonth)]
-    #[case::month_negative(-13, IntervalYearToMonthType::IntervalMonth)]
-    #[case::month_min(i32::MIN, IntervalYearToMonthType::IntervalMonth)]
-    #[case::month_max(i32::MAX, IntervalYearToMonthType::IntervalMonth)]
-    #[case::full_positive(13, IntervalYearToMonthType::IntervalYearToMonth)]
-    #[case::full_negative(-13, IntervalYearToMonthType::IntervalYearToMonth)]
-    #[case::full_min(i32::MIN, IntervalYearToMonthType::IntervalYearToMonth)]
-    #[case::full_max(i32::MAX, IntervalYearToMonthType::IntervalYearToMonth)]
-    fn interval_year_month_serde_preserves_payload_and_qualifier(
-        #[case] months: i32,
-        #[case] ty: IntervalYearToMonthType,
-        #[values(false, true)] inside_scalar: bool,
-    ) {
-        let payload = serde_json::json!({ "months": months, "ty": ty });
-        if inside_scalar {
-            let serialized = serde_json::json!({ "IntervalYearMonth": payload });
-            let scalar: Scalar = serde_json::from_value(serialized.clone()).unwrap();
-            assert_eq!(scalar, Scalar::interval_year_month(months, ty).unwrap());
-            assert_eq!(serde_json::to_value(scalar).unwrap(), serialized);
-        } else {
-            let data: IntervalYearMonthData = serde_json::from_value(payload.clone()).unwrap();
-            assert_eq!(data.months(), months);
-            assert_eq!(data.ty(), &ty);
-            assert_eq!(serde_json::to_value(data).unwrap(), payload);
-        }
-    }
-
-    #[rstest]
     fn interval_day_time_payload_requires_end_unit_alignment(
         #[values(
             0,
@@ -2285,12 +2183,6 @@ mod tests {
     ) {
         let payload = IntervalDayTimeData::try_new(micros, dtype);
         let scalar = Scalar::interval_day_time(micros, dtype);
-        let serialized_data = serde_json::json!({ "micros": micros, "ty": dtype });
-        let deserialized_data =
-            serde_json::from_value::<IntervalDayTimeData>(serialized_data.clone());
-        let deserialized_scalar = serde_json::from_value::<Scalar>(
-            serde_json::json!({ "IntervalDayTime": serialized_data }),
-        );
         if micros % dtype.unit_micros() != 0 {
             assert!(matches!(
                 payload.unwrap_err(),
@@ -2300,18 +2192,6 @@ mod tests {
                 scalar.unwrap_err(),
                 KernelError::InvalidInterval(_)
             ));
-            assert!(
-                deserialized_data
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not divisible")
-            );
-            assert!(
-                deserialized_scalar
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not divisible")
-            );
             return;
         }
         let data = payload.unwrap();
@@ -2319,8 +2199,6 @@ mod tests {
         assert_eq!(data.micros(), micros);
         assert_eq!(data.ty(), &dtype);
         assert_eq!(scalar.data_type(), DataType::interval_day_time(dtype));
-        assert_eq!(deserialized_data.unwrap(), data);
-        assert_eq!(deserialized_scalar.unwrap(), scalar);
     }
 
     #[rstest]
@@ -2330,48 +2208,6 @@ mod tests {
         let data = IntervalDayTimeData::from(micros);
         assert_eq!(data.micros(), micros);
         assert_eq!(data.ty(), &IntervalDayToSecondType::IntervalDayToSecond);
-    }
-
-    #[rstest]
-    #[case::day_zero(0, IntervalDayToSecondType::IntervalDay)]
-    #[case::day_positive(86_400_000_000, IntervalDayToSecondType::IntervalDay)]
-    #[case::day_negative(-86_400_000_000, IntervalDayToSecondType::IntervalDay)]
-    #[case::day_min_aligned(
-        i64::MIN / 86_400_000_000 * 86_400_000_000,
-        IntervalDayToSecondType::IntervalDay
-    )]
-    #[case::day_max_aligned(
-        i64::MAX / 86_400_000_000 * 86_400_000_000,
-        IntervalDayToSecondType::IntervalDay
-    )]
-    #[case::hour(93_600_000_000, IntervalDayToSecondType::IntervalHour)]
-    #[case::minute(93_780_000_000, IntervalDayToSecondType::IntervalMinute)]
-    #[case::second(93_784_500_000, IntervalDayToSecondType::IntervalSecond)]
-    #[case::day_hour(93_600_000_000, IntervalDayToSecondType::IntervalDayToHour)]
-    #[case::day_minute(93_780_000_000, IntervalDayToSecondType::IntervalDayToMinute)]
-    #[case::day_second(93_784_500_000, IntervalDayToSecondType::IntervalDayToSecond)]
-    #[case::hour_minute(93_780_000_000, IntervalDayToSecondType::IntervalHourToMinute)]
-    #[case::hour_second(93_784_500_000, IntervalDayToSecondType::IntervalHourToSecond)]
-    #[case::minute_second(93_784_500_000, IntervalDayToSecondType::IntervalMinuteToSecond)]
-    #[case::second_min(i64::MIN, IntervalDayToSecondType::IntervalSecond)]
-    #[case::full_max(i64::MAX, IntervalDayToSecondType::IntervalDayToSecond)]
-    fn interval_day_time_serde_preserves_payload_and_qualifier(
-        #[case] micros: i64,
-        #[case] ty: IntervalDayToSecondType,
-        #[values(false, true)] inside_scalar: bool,
-    ) {
-        let payload = serde_json::json!({ "micros": micros, "ty": ty });
-        if inside_scalar {
-            let serialized = serde_json::json!({ "IntervalDayTime": payload });
-            let scalar: Scalar = serde_json::from_value(serialized.clone()).unwrap();
-            assert_eq!(scalar, Scalar::interval_day_time(micros, ty).unwrap());
-            assert_eq!(serde_json::to_value(scalar).unwrap(), serialized);
-        } else {
-            let data: IntervalDayTimeData = serde_json::from_value(payload.clone()).unwrap();
-            assert_eq!(data.micros(), micros);
-            assert_eq!(data.ty(), &ty);
-            assert_eq!(serde_json::to_value(data).unwrap(), payload);
-        }
     }
 
     #[rstest]
@@ -2856,18 +2692,8 @@ mod tests {
     #[rstest]
     #[case::empty(StructData::try_new(schema_ref! {}, vec![]).unwrap())]
     #[case::nested(StructData::from(test_person()))]
-    fn struct_data_shares_schema_and_preserves_serialization(#[case] data: StructData) {
+    fn struct_data_clone_shares_schema(#[case] data: StructData) {
         assert!(Arc::ptr_eq(data.schema(), data.clone().schema()));
-        let expected = serde_json::json!({
-            "fields": data.fields().collect::<Vec<_>>(),
-            "values": data.values(),
-        });
-        let serialized = serde_json::to_value(&data).unwrap();
-        assert_eq!(serialized, expected);
-        assert_eq!(
-            serde_json::from_value::<StructData>(serialized).unwrap(),
-            data
-        );
     }
 
     #[test]

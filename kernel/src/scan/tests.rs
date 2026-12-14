@@ -3263,8 +3263,6 @@ mod scan_metadata_completed_tests {
         )));
     }
 
-    // The parallel-scan paths (both sequential and parallel phase events) are covered by
-    // `parallel_scan_metadata_phases_carry_correlation_id` in `parallel::parallel_phase`.
     #[rstest]
     #[case::with_id(Some("scan-req-1"))]
     #[case::without_id(None)]

@@ -199,7 +199,6 @@ public final class MetricCallbacks {
         @Delegate
         void call(
                 int tableType,
-                int scanType,
                 long durationNs,
                 long numAddFilesSeen,
                 long numAddFilesSeenFromDeltaFiles,
