@@ -5,18 +5,21 @@ use super::plan::join_key_type::Kind as JoinKeyTypeKind;
 use super::plan::{JoinKeyPrimitiveType as JoinKeyPrimitive, agg as proto_agg};
 #[cfg(feature = "geo-type-in-dev")]
 use super::schema::EdgeInterpolationAlgorithm as EdgeAlgo;
-use super::schema::SimplePrimitiveType as Simple;
 use super::schema::data_type::Kind as DataTypeKind;
 use super::schema::metadata_value::Value as MetadataValueKind;
 use super::schema::primitive_type::Kind as PrimitiveTypeKind;
+use super::schema::{
+    IntervalYearMonthType as ProtoIntervalYearMonthType,
+    IntervalYearToMonthKind as ProtoIntervalYearToMonthKind, SimplePrimitiveType as Simple,
+};
 use super::{
     expressions as proto_expr, operation as proto_op, plan as proto_plan, schema as proto_schema,
 };
 use crate::expressions::{
     ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CastMode,
     ColumnName, DecimalData, Expression, ExpressionFieldPatch, ExpressionStructPatch,
-    JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME, MapData,
-    MapToStructExpression, MapToStructOptions, OpaqueExpression, OpaquePredicate,
+    IntervalYearMonthData, JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME,
+    MapData, MapToStructExpression, MapToStructOptions, OpaqueExpression, OpaquePredicate,
     ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression, UnaryExpressionOp,
     UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
@@ -812,7 +815,7 @@ impl From<&Scalar> for proto_expr::Scalar {
             Scalar::Boolean(v) => Value::Boolean(*v),
             Scalar::Timestamp(v) => Value::Timestamp(*v),
             Scalar::TimestampNtz(v) => Value::TimestampNtz(*v),
-            Scalar::IntervalYearMonth(v) => Value::IntervalYearMonth(v.months()),
+            Scalar::IntervalYearMonth(v) => Value::IntervalYearMonthData(v.into()),
             Scalar::IntervalDayTime(v) => Value::IntervalDayTime(v.micros()),
             Scalar::Date(v) => Value::Date(*v),
             Scalar::Binary(v) => Value::Binary(v.clone()),
@@ -831,6 +834,15 @@ impl From<&DecimalData> for proto_expr::DecimalData {
         proto_expr::DecimalData {
             bits: decimal.bits().to_be_bytes().to_vec(),
             decimal_type: Some((*decimal.ty()).into()),
+        }
+    }
+}
+
+impl From<&IntervalYearMonthData> for proto_expr::IntervalYearMonthData {
+    fn from(value: &IntervalYearMonthData) -> Self {
+        Self {
+            months: value.months(),
+            interval_type: Some(value.ty().into()),
         }
     }
 }
@@ -932,9 +944,8 @@ impl From<&PrimitiveType> for proto_schema::PrimitiveType {
                 PrimitiveTypeKind::Geography(geography.as_ref().into())
             }
             PrimitiveType::Void => PrimitiveTypeKind::Simple(Simple::Void as i32),
-            PrimitiveType::IntervalYearMonth(_) => {
-                // The proto tag carries no qualifier; decoding reconstructs the full-range type.
-                PrimitiveTypeKind::Simple(Simple::IntervalYearMonth as i32)
+            PrimitiveType::IntervalYearMonth(qualifier) => {
+                PrimitiveTypeKind::IntervalYearMonth(qualifier.into())
             }
             PrimitiveType::IntervalDayTime(_) => {
                 PrimitiveTypeKind::Simple(Simple::IntervalDayTime as i32)
@@ -950,6 +961,19 @@ impl From<DecimalType> for proto_schema::DecimalType {
             precision: u32::from(decimal.precision()),
             scale: u32::from(decimal.scale()),
         }
+    }
+}
+
+impl From<&IntervalYearToMonthType> for ProtoIntervalYearMonthType {
+    fn from(qualifier: &IntervalYearToMonthType) -> Self {
+        let kind = match qualifier {
+            IntervalYearToMonthType::IntervalYear => ProtoIntervalYearToMonthKind::IntervalYear,
+            IntervalYearToMonthType::IntervalMonth => ProtoIntervalYearToMonthKind::IntervalMonth,
+            IntervalYearToMonthType::IntervalYearToMonth => {
+                ProtoIntervalYearToMonthKind::IntervalYearToMonth
+            }
+        };
+        Self { kind: kind as i32 }
     }
 }
 
@@ -1140,9 +1164,6 @@ impl TryFrom<proto_schema::PrimitiveType> for PrimitiveType {
                     Simple::Timestamp => PrimitiveType::Timestamp,
                     Simple::TimestampNtz => PrimitiveType::TimestampNtz,
                     Simple::Void => PrimitiveType::Void,
-                    Simple::IntervalYearMonth => PrimitiveType::interval_year_month(
-                        IntervalYearToMonthType::IntervalYearToMonth,
-                    ),
                     Simple::IntervalDayTime => PrimitiveType::interval_day_time(
                         IntervalDayToSecondType::IntervalDayToSecond,
                     ),
@@ -1152,6 +1173,9 @@ impl TryFrom<proto_schema::PrimitiveType> for PrimitiveType {
                 }
             }
             PrimitiveTypeKind::Decimal(decimal) => PrimitiveType::Decimal(decimal.try_into()?),
+            PrimitiveTypeKind::IntervalYearMonth(qualifier) => {
+                PrimitiveType::IntervalYearMonth(qualifier.try_into()?)
+            }
             #[cfg(feature = "geo-type-in-dev")]
             PrimitiveTypeKind::Geometry(geometry) => {
                 PrimitiveType::Geometry(Box::new(geometry.try_into()?))
@@ -1170,6 +1194,27 @@ impl TryFrom<proto_schema::PrimitiveType> for PrimitiveType {
             }
         };
         Ok(primitive)
+    }
+}
+
+impl TryFrom<ProtoIntervalYearMonthType> for IntervalYearToMonthType {
+    type Error = KernelError;
+
+    fn try_from(proto: ProtoIntervalYearMonthType) -> KernelResult<Self> {
+        let kind = ProtoIntervalYearToMonthKind::try_from(proto.kind).map_err(|_| {
+            KernelError::schema(format!(
+                "unknown IntervalYearToMonthKind value: {}",
+                proto.kind
+            ))
+        })?;
+        match kind {
+            ProtoIntervalYearToMonthKind::IntervalYear => Ok(Self::IntervalYear),
+            ProtoIntervalYearToMonthKind::IntervalMonth => Ok(Self::IntervalMonth),
+            ProtoIntervalYearToMonthKind::IntervalYearToMonth => Ok(Self::IntervalYearToMonth),
+            ProtoIntervalYearToMonthKind::Unspecified => Err(KernelError::schema(
+                "IntervalYearToMonthKind is unspecified",
+            )),
+        }
     }
 }
 
@@ -2811,6 +2856,10 @@ mod tests {
     #[case(Scalar::Boolean(true), "boolean")]
     #[case(Scalar::Timestamp(9), "timestamp")]
     #[case(Scalar::TimestampNtz(9), "timestamp_ntz")]
+    #[case(
+        Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap(),
+        "interval_year_month"
+    )]
     #[case(Scalar::Date(9), "date")]
     #[case(Scalar::Binary(vec![1, 2, 3]), "binary")]
     #[case(
@@ -2856,7 +2905,7 @@ mod tests {
             Value::Boolean(_) => "boolean",
             Value::Timestamp(_) => "timestamp",
             Value::TimestampNtz(_) => "timestamp_ntz",
-            Value::IntervalYearMonth(_) => "interval_year_month",
+            Value::IntervalYearMonthData(_) => "interval_year_month",
             Value::IntervalDayTime(_) => "interval_day_time",
             Value::Date(_) => "date",
             Value::Binary(_) => "binary",
@@ -2870,22 +2919,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(
-        Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
-        proto_expr::scalar::Value::IntervalYearMonth(30)
-    )]
-    #[case(
-        Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap(),
-        proto_expr::scalar::Value::IntervalYearMonth(24)
-    )]
-    #[case(
-        Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalMonth).unwrap(),
-        proto_expr::scalar::Value::IntervalYearMonth(30)
-    )]
-    #[case(
-        Scalar::interval_year_month(i32::MIN, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
-        proto_expr::scalar::Value::IntervalYearMonth(i32::MIN)
-    )]
     #[case(
         Scalar::interval_day_time(-5, IntervalDayToSecondType::IntervalDayToSecond).unwrap(),
         proto_expr::scalar::Value::IntervalDayTime(-5)
@@ -2902,7 +2935,7 @@ mod tests {
         Scalar::interval_day_time(93_600_000_000, IntervalDayToSecondType::IntervalDayToHour).unwrap(),
         proto_expr::scalar::Value::IntervalDayTime(93_600_000_000)
     )]
-    fn from_interval_scalar_preserves_payload(
+    fn from_interval_day_time_scalar_preserves_payload(
         #[case] scalar: Scalar,
         #[case] expected: proto_expr::scalar::Value,
     ) {
@@ -2910,17 +2943,47 @@ mod tests {
     }
 
     #[rstest]
+    #[case::year(
+        24,
+        IntervalYearToMonthType::IntervalYear,
+        proto_schema::IntervalYearToMonthKind::IntervalYear
+    )]
+    #[case::month(
+        -13,
+        IntervalYearToMonthType::IntervalMonth,
+        proto_schema::IntervalYearToMonthKind::IntervalMonth
+    )]
+    #[case::year_to_month(
+        i32::MIN,
+        IntervalYearToMonthType::IntervalYearToMonth,
+        proto_schema::IntervalYearToMonthKind::IntervalYearToMonth
+    )]
+    fn from_interval_year_month_scalar_preserves_payload_and_qualifier(
+        #[case] months: i32,
+        #[case] qualifier: IntervalYearToMonthType,
+        #[case] expected_kind: proto_schema::IntervalYearToMonthKind,
+    ) {
+        let proto = scalar_value_of(Scalar::interval_year_month(months, qualifier).unwrap());
+        let proto_expr::scalar::Value::IntervalYearMonthData(data) = proto else {
+            panic!("expected interval year-month data");
+        };
+
+        assert_eq!(data.months, months);
+        assert_eq!(data.interval_type.unwrap().kind, expected_kind as i32);
+    }
+
+    #[rstest]
     #[case(IntervalYearToMonthType::IntervalYear)]
     #[case(IntervalYearToMonthType::IntervalMonth)]
     #[case(IntervalYearToMonthType::IntervalYearToMonth)]
-    fn from_interval_year_month_null_encodes_generic_type(#[case] dtype: IntervalYearToMonthType) {
+    fn from_interval_year_month_null_preserves_qualifier(#[case] dtype: IntervalYearToMonthType) {
         let scalar = Scalar::Null(DataType::interval_year_month(dtype));
         let proto_expr::scalar::Value::Null(data_type) = scalar_value_of(scalar) else {
             panic!("expected a null scalar");
         };
 
         let decoded = DataType::try_from(data_type).unwrap();
-        assert_eq!(decoded, DataType::INTERVAL_YEAR_MONTH);
+        assert_eq!(decoded, DataType::interval_year_month(dtype));
     }
 
     #[rstest]
@@ -3114,18 +3177,6 @@ mod tests {
     )]
     #[case(PrimitiveType::Void, proto_schema::SimplePrimitiveType::Void)]
     #[case(
-        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth),
-        proto_schema::SimplePrimitiveType::IntervalYearMonth
-    )]
-    #[case(
-        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYear),
-        proto_schema::SimplePrimitiveType::IntervalYearMonth
-    )]
-    #[case(
-        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalMonth),
-        proto_schema::SimplePrimitiveType::IntervalYearMonth
-    )]
-    #[case(
         PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond),
         proto_schema::SimplePrimitiveType::IntervalDayTime
     )]
@@ -3147,6 +3198,35 @@ mod tests {
             panic!("expected a simple primitive type");
         };
         assert_eq!(simple, expected as i32);
+    }
+
+    #[rstest]
+    #[case(
+        IntervalYearToMonthType::IntervalYear,
+        proto_schema::IntervalYearToMonthKind::IntervalYear
+    )]
+    #[case(
+        IntervalYearToMonthType::IntervalMonth,
+        proto_schema::IntervalYearToMonthKind::IntervalMonth
+    )]
+    #[case(
+        IntervalYearToMonthType::IntervalYearToMonth,
+        proto_schema::IntervalYearToMonthKind::IntervalYearToMonth
+    )]
+    fn from_interval_year_month_primitive_type(
+        #[case] qualifier: IntervalYearToMonthType,
+        #[case] expected_kind: proto_schema::IntervalYearToMonthKind,
+    ) {
+        let primitive = PrimitiveType::interval_year_month(qualifier);
+        let encoded = proto_schema::PrimitiveType::from(&primitive);
+        let Some(proto_schema::primitive_type::Kind::IntervalYearMonth(interval_type)) =
+            encoded.kind.as_ref()
+        else {
+            panic!("expected an interval year-month primitive type");
+        };
+
+        assert_eq!(interval_type.kind, expected_kind as i32);
+        assert_eq!(PrimitiveType::try_from(encoded).unwrap(), primitive);
     }
 
     #[test]
@@ -3376,6 +3456,16 @@ mod tests {
         assert_schema_round_trips(schema);
     }
 
+    #[test]
+    fn round_trip_year_month_schema_qualifiers() {
+        let schema = schema! {
+            nullable "year": (DataType::interval_year_month(IntervalYearToMonthType::IntervalYear)),
+            nullable "month": (DataType::interval_year_month(IntervalYearToMonthType::IntervalMonth)),
+            nullable "year_to_month": (DataType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth)),
+        };
+        assert_schema_round_trips(schema);
+    }
+
     /// The proto `VariantType` is currently opaque, so any variant (even a shredded one)
     /// decodes to the canonical unshredded form rather than round-tripping its inner struct.
     #[test]
@@ -3429,6 +3519,12 @@ mod tests {
         )))
     }
 
+    fn interval_year_month_data_type(kind: i32) -> proto_schema::DataType {
+        primitive_data_type(Some(proto_schema::primitive_type::Kind::IntervalYearMonth(
+            proto_schema::IntervalYearMonthType { kind },
+        )))
+    }
+
     #[rstest]
     #[case::missing_data_type_kind(proto_schema::DataType { kind: None })]
     #[case::missing_primitive_kind(primitive_data_type(None))]
@@ -3436,6 +3532,11 @@ mod tests {
         proto_schema::SimplePrimitiveType::Unspecified as i32
     ))]
     #[case::unknown_primitive(simple_primitive_data_type(9999))]
+    #[case::interval_year_month_unspecified(interval_year_month_data_type(
+        proto_schema::IntervalYearToMonthKind::Unspecified as i32
+    ))]
+    #[case::interval_year_month_negative_kind(interval_year_month_data_type(-1))]
+    #[case::interval_year_month_unknown_kind(interval_year_month_data_type(999))]
     #[case::decimal_zero_precision(decimal_data_type(0, 0))]
     #[case::decimal_precision_too_large(decimal_data_type(39, 0))]
     #[case::decimal_scale_exceeds_precision(decimal_data_type(5, 6))]
