@@ -185,11 +185,18 @@ pub(crate) fn apply_schema_operations(
                 // nullable so existing data files can return NULL for the new column)
                 // NOTE: non-nullable columns depend on invariants feature
                 if !field.is_nullable() {
-                    return Err(KernelError::schema(format!(
+                    let source = KernelError::schema(format!(
                         "Cannot add non-nullable column '{}'. Added columns must be nullable \
                          because existing data files do not contain this column.",
                         field.name()
-                    ))
+                    ));
+                    let column = parent
+                        .unwrap_or_else(|| ColumnName::new(Vec::<String>::new()))
+                        .join(&ColumnName::new([field.name()]));
+                    return Err(DeltaError::cannot_add_non_nullable_column(
+                        &column.to_string(),
+                        Some(Box::new(source)),
+                    )
                     .into());
                 }
                 // TODO: Reject caller-supplied column mapping IDs and physical names recursively.
