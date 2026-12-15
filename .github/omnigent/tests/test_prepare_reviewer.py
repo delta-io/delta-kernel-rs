@@ -5,10 +5,15 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 
-REVIEWER_DIR = Path(__file__).parents[1] / "reviewer"
+sys.path.insert(0, str(Path(__file__).parents[1]))
+try:
+    from review_events import CHECKER_ROLE, REVIEWER as REVIEWER_DIR
+finally:
+    sys.path.pop(0)
 
 
 def _load_prepare_reviewer():
@@ -178,7 +183,7 @@ class PrepareReviewerTest(unittest.TestCase):
         docs = " ".join((agents / "docs-reviewer/REVIEW.md").read_text().split())
         self.assertIn("metadata_only`, check only the title and description", docs)
         self.assertIn("exact old and new lines", docs)
-        checker = (agents / "disprove-reviewer/REVIEW.md").read_text()
+        checker = (agents / CHECKER_ROLE / "REVIEW.md").read_text()
         self.assertIn('repository="patch"', checker)
         self.assertIn('path="pr_diff.txt"', checker)
         self.assertIn("CONTESTED", checker)
@@ -190,7 +195,7 @@ class PrepareReviewerTest(unittest.TestCase):
         for path in sorted(destination.rglob("REVIEW.md")):
             with self.subTest(role=path.parent.name):
                 prompt = path.read_text()
-                if path.parent in (destination, destination / "agents/disprove-reviewer"):
+                if path.parent in (destination, destination / "agents" / CHECKER_ROLE):
                     self.assertNotIn(result, prompt)
                     continue
                 self.assertEqual(prompt.count(result), 1)

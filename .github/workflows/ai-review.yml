@@ -1294,8 +1294,8 @@ jobs:
                       "timeout": ("timeout", "timed out"),
                       "tool": ("tool", "source"),
                   }
-                  failed = reason.partition("failed agents:")[2].strip().split(",")
-                  reported = {item.strip() for item in failed}
+                  failed = reason.partition("failed agents:")[2].partition("\n")[0]
+                  reported = {item.strip().strip("`*.") for item in failed.split(",")}
                   agents = [name for name in roles() if name in reported]
                   record("incomplete", agents=agents)
                   categories = [

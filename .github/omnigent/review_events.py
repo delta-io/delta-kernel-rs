@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 
 REVIEWER = Path(__file__).parent / "reviewer"
+CHECKER_ROLE = "disprove-reviewer"
 
 
 @cache

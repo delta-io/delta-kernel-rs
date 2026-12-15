@@ -8,7 +8,7 @@ from pathlib import PureWindowsPath
 import re
 from typing import Any
 
-from review_events import record, roles
+from review_events import CHECKER_ROLE, record, roles
 
 _FINDING_FIELDS = {
     "path", "line", "side", "severity", "scope", "issue", "evidence", "fix", "rule_id",
@@ -89,7 +89,7 @@ def validate_reviewer_result(event: dict) -> dict:
     # Redelivery after a transient policy error retains the child ID. A fresh retry changes it.
     child = args.get("conversation_id")
     attempt = hashlib.sha256(child.encode()).hexdigest() if _text(child) else None
-    if role == "disprove-reviewer":
+    if role == CHECKER_ROLE:
         record("checker", attempt=attempt, full=full, preview=preview)
         return {"result": "ALLOW"}
 

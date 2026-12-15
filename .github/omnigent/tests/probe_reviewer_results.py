@@ -7,8 +7,11 @@ session history from memory without starting a model.
 
 import asyncio
 import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 from omnigent.harness_aliases import is_native_harness
@@ -20,12 +23,19 @@ from omnigent.server.routes.sessions import _build_evaluation_context
 from omnigent.spec import load
 from omnigent.spec.types import Phase
 
+import reviewer_result
+from review_events import CHECKER_ROLE
+
 CLEAN = '{"findings":[],"coverage_gaps":[]}'
 PARENT = "conv_probe_parent"
 
 
 class ResultDeliveryTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.events = Path(directory.name) / "events"
+        self.enterContext(patch.dict(os.environ, REVIEW_METRICS=str(self.events)))
         self.reviewer = load(Path(".github/omnigent/reviewer"), expand_env=False)
         policies = self.reviewer.guardrails.policies
         names = [policy.name for policy in policies]
@@ -97,12 +107,14 @@ class ResultDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_pass_validation_precedes_clipping(self):
         # GIVEN: The preview ends inside a JSON string on whitespace that the inbox trims.
+        limit = tool_dispatch._INBOX_OUTPUT_MAX_CHARS
+        self.assertEqual(reviewer_result._INBOX_CHARS, limit)
         prefix = '{"findings":[],"coverage_gaps":["'
-        output = prefix.ljust(12_000, " ") + 'missing evidence"]}'
+        output = prefix.ljust(limit, " ") + 'missing evidence"]}'
         harnesses = set()
         for agent in self.reviewer.sub_agents:
             role = agent.name
-            if role == "disprove-reviewer":
+            if role == CHECKER_ROLE:
                 continue
             harnesses.add(tool_dispatch._subagent_harness(role, self.reviewer))
             with self.subTest(role=role):
@@ -117,10 +129,10 @@ class ResultDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(f"{prefix}\n...[truncated", accepted)
                 self.assertIn(f"conversation_id={self.child}", accepted)
                 pages = []
-                for offset in (0, 12_000):
+                for offset in (0, limit):
                     history = await tool_dispatch._session_get_history_via_rest({
                         "conversation_id": self.child, "tail_items": 1,
-                        "content_max_chars": 12_000, "content_offset_chars": offset,
+                        "content_max_chars": limit, "content_offset_chars": offset,
                     }, self.client)
                     text = json.loads(history)["items"][0]["text"]
                     pages.append(text.removesuffix(" [truncated]"))
@@ -143,7 +155,17 @@ class ResultDeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.child, replay)
         self.assertEqual(replay.count(CLEAN), 1)
         self.assertTrue(self.inbox.empty())
-        self.assertIn("CONFIRMED", await self.deliver("disprove-reviewer", "CONFIRMED"))
+        attempts = [
+            event["attempt"] for event in map(json.loads, self.events.read_text().splitlines())
+            if event["event"] == "result"
+        ]
+        self.assertEqual(len(attempts), 3)
+        for attempt in attempts:
+            self.assertIsInstance(attempt, str)
+            self.assertTrue(attempt)
+        self.assertNotEqual(attempts[0], attempts[1])
+        self.assertEqual(attempts[1], attempts[2])
+        self.assertIn("CONFIRMED", await self.deliver(CHECKER_ROLE, "CONFIRMED"))
 
 
 if __name__ == "__main__":
