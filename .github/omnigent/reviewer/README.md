@@ -698,9 +698,9 @@ ${pr_description}
 You are an elite documentation reviewer specializing in Rust codebases ...
 [the docs reviewer's mission and review process]
 
-${reviewer_result}
-
 ${ci_environment}
+
+${reviewer_result}
 ```
 
 The two maintainer reviewers have identical `REVIEW.md` files. They differ only in `config.yaml`,

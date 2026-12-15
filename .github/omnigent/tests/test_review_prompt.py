@@ -199,7 +199,12 @@ class ReviewPromptTest(unittest.TestCase):
         failed = dict(event="result", role="docs-reviewer", valid=False,
                       attempt="first", full=20_000, preview=12_000)
         retry = dict(failed, attempt="second", valid=True, gaps=2)
-        report = metrics.result_summary([failed, failed, retry, retry])
+        checker = dict(event="checker", attempt="third", full=300, preview=300)
+        report = metrics.result_summary([
+            failed, failed, retry, retry, dict(retry, attempt=None), checker, checker,
+        ])
+        self.assertEqual(report.count("disprove-reviewer | 1 | n/a | unknown | 300 | 300"), 1)
+        self.assertFalse(any(line.startswith("disprove-reviewer | 2") for line in report))
         self.assertIn("docs-reviewer | 1 | invalid | unknown | 20000 | 12000", report)
         self.assertIn("docs-reviewer | 2 | valid | 2 | 20000 | 12000", report)
         self.assertEqual(sum(line.startswith("docs-reviewer") for line in report), 2)
