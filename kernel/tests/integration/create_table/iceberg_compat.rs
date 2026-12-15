@@ -29,7 +29,7 @@ use test_utils::{assert_result_error_with_message, test_table_setup};
 )]
 #[case::row_tracking_disabled(
     &[("delta.enableRowTracking", "false")],
-    "to be 'true', got 'false'",
+    "requires table property 'delta.enableRowTracking' to be set to 'true'",
 )]
 #[case::iceberg_compat_v1_active(
     &[("delta.enableIcebergCompatV1", "true")],
