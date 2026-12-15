@@ -281,12 +281,19 @@ def _run_identity(marker: re.Match | None) -> tuple[str, str]:
 
 def _clean_finding(body: str) -> str:
     footer = _FOOTER.search(body)
-    if footer and all(fence is None for pos, _, fence in markdown_lines(body)
-                      if pos >= footer.start()):
-        body = body[:footer.start()]
-        if footer[1]:
-            body += "\nRaised by: " + footer[1]
-    return body.removesuffix(FINDING_FEEDBACK_FOOTER).strip()
+    if footer:
+        start = footer.start()
+    elif body.endswith(FINDING_FEEDBACK_FOOTER):
+        start = len(body) - len(FINDING_FEEDBACK_FOOTER)
+    else:
+        return body
+    # A reviewer can quote a publication footer in an unfinished code sample.
+    if any(fence is not None for pos, _, fence in markdown_lines(body) if pos >= start):
+        return body
+    claim = body[:start].rstrip()
+    if footer and footer[1]:
+        claim += "\nRaised by: " + footer[1]
+    return claim
 
 
 def _trusted_inline_comments(
