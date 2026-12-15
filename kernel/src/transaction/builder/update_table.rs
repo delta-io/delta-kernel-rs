@@ -68,7 +68,10 @@ pub type UpdateTableTransactionBuilder<MODE = Imperative> = TransactionBuilder<U
 pub struct UpdateTableBuilderState {
     snapshot: SnapshotRef,
     operation: UpdateTableOperation,
+    /// Incremental schema changes, such as from `add_column`, in call order.
     schema_changes: Option<Vec<SchemaOperation>>,
+    /// The complete target schema from `with_schema`. It cannot be combined with
+    /// `schema_changes`.
     target_schema: Option<SchemaRef>,
     /// Property-add batches in call order. Each inner vec is one
     /// [`with_table_properties_added`](UpdateTableTransactionBuilder::with_table_properties_added)
@@ -151,25 +154,34 @@ impl TransactionBuilder<UpdateTable> {
 impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Sets the complete target schema for the table.
     ///
-    /// Kernel matches the fields of `schema` to the current schema by column mapping ID, so the
-    /// table must use column mapping. It validates the changes and writes the new schema in the
-    /// Metadata action. Each field of the current schema must also be in `schema`.
+    /// Kernel matches each field of `schema` to the current schema by its column mapping ID, not
+    /// by its name. By name, a rename looks the same as a drop and an add. So the table must use
+    /// column mapping, in `name` or `id` mode. Both modes give each field an ID. Each field of the
+    /// current schema must also be in `schema`, with the same ID.
     ///
-    /// Kernel accepts these changes:
+    /// [`build`](Self::build) validates the target, and the commit writes the new schema in the
+    /// Metadata action. For a data operation, [`Transaction::write_state`] uses the new schema. A
+    /// second call replaces the first target. This method cannot be combined with incremental
+    /// schema changes such as [`add_column`](Self::add_column).
+    ///
+    /// This method is experimental. It needs the `schema-diff` feature.
+    ///
+    /// # Supported changes
+    ///
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
-    /// Adds, drops, and renames are rejected. A field that stays must have the same metadata as in
-    /// the current schema, for example the same comment, default value, and `delta.typeChanges`.
+    /// A field that stays must have the same metadata as in the current schema, for example the
+    /// same comment, default value, and `delta.typeChanges`.
     ///
-    /// Tables that reject schema changes, such as tables with `icebergCompatV2`, enabled column
-    /// defaults, or generated columns, also reject `with_schema`, even with the current schema.
+    /// # Temporary limitations
     ///
-    /// A second call replaces the first target. This method cannot be combined with incremental
-    /// schema changes such as [`add_column`](Self::add_column). [`build`](Self::build) validates
-    /// the target, so for a data operation [`Transaction::write_state`] uses the new schema.
+    /// Adds, drops, renames, and type changes are rejected.
     ///
-    /// This method is experimental. It needs the `schema-diff` feature.
+    /// # Table feature limitations
+    ///
+    /// Tables with `icebergCompatV2`, `icebergCompatV3`, enabled `allowColumnDefaults`, or
+    /// generated columns reject `with_schema`, even with the current schema.
     #[cfg(feature = "schema-diff")]
     pub fn with_schema(mut self, schema: SchemaRef) -> Self {
         self.local_state.target_schema = Some(schema);
@@ -527,8 +539,8 @@ fn try_new_update_table<MODE: ExecutionMode>(
         Some(schema) => {
             validate_schema_change_supported(&effective_table_config)?;
             let evolved = evolve_to_target_schema(&effective_table_config, &schema)?;
-            has_target_schema_changes =
-                is_alter || has_schema_changes_since(&evolved, read_snapshot.table_configuration());
+            has_target_schema_changes = is_alter
+                || schema_or_configuration_changed(read_snapshot.table_configuration(), &evolved);
             evolved
         }
         None => effective_table_config,
@@ -583,10 +595,14 @@ fn try_new_update_table<MODE: ExecutionMode>(
 }
 
 /// Returns `true` if the schema, including the field order at all levels, or the configuration
-/// differs. The comparison does not use the schema string, because its key order is not stable.
-fn has_schema_changes_since(evolved: &TableConfiguration, read: &TableConfiguration) -> bool {
-    !same_fields_in_order(&evolved.logical_schema(), &read.logical_schema())
-        || evolved.metadata().configuration() != read.metadata().configuration()
+/// changes from `read` to `evolved`. The comparison does not use the schema string, because its
+/// key order is not stable.
+fn schema_or_configuration_changed(
+    read: &TableConfiguration,
+    evolved: &TableConfiguration,
+) -> bool {
+    !same_fields_in_order(&read.logical_schema(), &evolved.logical_schema())
+        || read.metadata().configuration() != evolved.metadata().configuration()
 }
 
 /// Returns `true` if the two structs have equal fields in the same order, at all levels.
