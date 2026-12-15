@@ -9,10 +9,10 @@ Every reviewer starts with two texts:
   it the material to work on.
 
 The orchestrator's task is built by the "Collect PR data and build reviewer tasks" step in
-`ai-review.yml`. A child's task is the orchestrator's assignment followed by the child task body
-built here: the PR data, preceded by root `AGENTS.md` from the trusted workflow revision for the
-reviewers that check general project conventions. Docs also receives the complete PR patch for
-title and description verification when the selected code range does not cover the entire PR.
+`ai-review.yml`. A child's task starts with the orchestrator's assignment. For maintainers, the
+task builder inserts root `AGENTS.md` and the applicable directory guide list from the trusted
+workflow revision before the PR data. Docs also receives the complete PR patch for title and
+description verification when the selected code range does not cover the entire PR.
 """
 
 from __future__ import annotations

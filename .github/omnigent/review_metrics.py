@@ -6,7 +6,6 @@ a review publishable. The final Actions step renders only known labels, revision
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -16,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from review_events import record
+from review_events import guide_key, record
 from review_history import MAX_HISTORY_CHARS
 from review_incremental import FULL_REASONS
 
@@ -150,7 +149,8 @@ def guidance_summary(events, mode):
         f"Revision `{revision(info.get('revision'))}` | Selected guides {selected} | "
         f"Discovery gaps {number(info, 'gaps')}",
         "",
-        "Maintainer | Attempt | Root chars | Guide list chars | Guides sent | Full reads | Reported gaps",
+        "Maintainer | Attempt | Root chars | Guide list chars | "
+        "Guides sent | Full reads | Reported gaps",
         "---|---:|---:|---:|---:|---|---",
     ]
     attempts = Counter()
@@ -170,14 +170,19 @@ def guidance_summary(events, mode):
     # reviewers could create apparent coverage that neither reviewer actually received.
     reads = [e for e in events if e.get("event") == "source"
              and e.get("repository") == "guidance" and e.get("tool") == "read_source_file"]
-    lines += ["", "Reader observations span all sessions. Pages cannot establish who read a guide.",
-              "", f"Observed calls {len(reads)} | Errors {sum(e.get('status') == 'error' for e in reads)}"]
+    errors = sum(e.get("status") == "error" for e in reads)
+    lines += [
+        "",
+        "Reader observations span all sessions. Pages cannot establish who read a guide.",
+        "",
+        f"Observed calls {len(reads)} | Errors {errors}",
+    ]
     guides = [e for e in events if e.get("event") == "guide"]
     for guide in guides:
         name, scopes = guide.get("name"), guide.get("scopes")
         if not isinstance(name, str) or not isinstance(scopes, list):
             continue
-        digest = hashlib.sha256(os.fsencode(name)).hexdigest()
+        digest = guide_key(name)
         pages = [e for e in reads if e.get("guide") == digest]
         whole = sum(e.get("start") == 1 and e.get("status") == "eof" for e in pages)
         scope = ", ".join(_guide_name(d) for d in scopes[:5])

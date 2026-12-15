@@ -1,7 +1,13 @@
 """Append content-free measurements from workflow steps and reviewer tool subprocesses."""
 
+import hashlib
 import json
 import os
+
+
+def guide_key(path: str) -> str:
+    """Join reads to selected guides using their canonical repository-relative paths."""
+    return hashlib.sha256(os.fsencode(path)).hexdigest()
 
 
 def record(kind: str, **fields) -> None:

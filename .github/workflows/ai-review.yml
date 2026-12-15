@@ -768,7 +768,8 @@ jobs:
               try:
                   events = [json.loads(line) for line in probe_events.read_text().splitlines()]
                   reads = [
-                      e for e in events if isinstance(e, dict) and e.get("tool") == "read_source_file"
+                      e for e in events
+                      if isinstance(e, dict) and e.get("tool") == "read_source_file"
                       and e.get("repository") == "guidance" and e.get("status") in ("cursor", "eof")
                   ]
                   if len(reads) != len(reviewer.sub_agents):
@@ -1116,7 +1117,9 @@ jobs:
               body=pr_description, diff=None if selection.mode == "metadata_only" else selection.diff,
               review_history=history.text,
           )
-          pathlib.Path("/tmp/child_task_root_guidance.md").write_text(maintainer_guidance, encoding="utf-8")
+          pathlib.Path("/tmp/child_task_root_guidance.md").write_text(
+              maintainer_guidance, encoding="utf-8"
+          )
           pathlib.Path("/tmp/child_task_pr_data.md").write_text(common, encoding="utf-8")
           record_preparation(
               selection, base=review_base_sha, head=pr_metadata["head"]["sha"],
