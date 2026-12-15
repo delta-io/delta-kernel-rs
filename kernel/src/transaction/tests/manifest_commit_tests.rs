@@ -12,8 +12,8 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::{TableFeature, find_max_column_id_in_schema};
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
-    minimal_checkpoint_action, setup_table, write_commit_after_manifest_commit,
-    write_manifest_commit,
+    minimal_checkpoint_action, setup_adaptive_metadata_table, setup_table,
+    write_commit_after_manifest_commit, write_manifest_commit,
 };
 use crate::unit_test_utils::{
     MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -30,6 +30,9 @@ fn adaptive_table_config() -> TableConfiguration {
         )
         .build()
 }
+
+// These tests never commit, so any In-Commit Timestamp works.
+const STAGED_IN_COMMIT_TIMESTAMP: i64 = 1;
 
 /// A root manifest `FileMeta` located under the transaction's table root.
 fn dummy_root_manifest_file_meta(txn: &Transaction) -> FileMeta {
@@ -48,8 +51,65 @@ fn with_root_manifest_file_rejects_non_adaptive_table() -> Result<()> {
     let (_engine, txn, _tempdir) = create_existing_table_txn()?;
     let file = dummy_root_manifest_file_meta(&txn);
     assert_result_error_with_message(
-        txn.with_root_manifest_file(file),
+        txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP),
         "adaptiveMetadata-preview",
+    );
+    Ok(())
+}
+
+// The documented limit on how far a provided In-Commit Timestamp may be ahead of kernel's own pick.
+const ONE_DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+// How far ahead of the previous In-Commit Timestamp the clock is set when the clock sets the bound.
+const CLOCK_LEAD_MS: i64 = 10_000;
+
+#[rstest::rstest]
+#[case::behind_the_kernel_clock(|p| p + CLOCK_LEAD_MS, |p| p + 1, None)]
+#[case::at_the_clock_bound(|p| p + CLOCK_LEAD_MS, |p| p + CLOCK_LEAD_MS + ONE_DAY_MS, None)]
+#[case::past_the_clock_bound(
+    |p| p + CLOCK_LEAD_MS,
+    |p| p + CLOCK_LEAD_MS + ONE_DAY_MS + 1,
+    Some("is more than one day later than")
+)]
+#[case::at_the_previous_ict_bound(|p| p, |p| p + 1 + ONE_DAY_MS, None)]
+#[case::past_the_previous_ict_bound(
+    |p| p,
+    |p| p + 2 + ONE_DAY_MS,
+    Some("is more than one day later than")
+)]
+#[case::bound_saturates(|_| i64::MAX, |p| p + 1, None)]
+fn root_manifest_commit_bounds_the_provided_in_commit_timestamp(
+    #[case] clock: fn(i64) -> i64,
+    #[case] provided: fn(i64) -> i64,
+    #[case] expected_error: Option<&str>,
+) -> Result<()> {
+    // GIVEN: a write transaction whose clock and a root manifest's In-Commit Timestamp are each
+    // derived from the table's In-Commit Timestamp.
+    let (engine, table_root) = setup_adaptive_metadata_table();
+    let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
+    let previous_ict = snapshot.reader().get_in_commit_timestamp(&engine)?.unwrap();
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test", true)
+        .build(&engine)?;
+    txn.commit_timestamp = clock(previous_ict);
+    let provided_ict = provided(previous_ict);
+    let file = dummy_root_manifest_file_meta(&txn);
+
+    // WHEN: the root manifest commit provides that In-Commit Timestamp.
+    let result = txn
+        .with_root_manifest_file(file, provided_ict)?
+        .commit(&engine, &FileSystemCommitter);
+
+    // THEN: a value up to one day past kernel's own pick commits unchanged, even one behind
+    // kernel's clock; a later value fails the commit.
+    if let Some(message) = expected_error {
+        assert_result_error_with_message(result, message);
+        return Ok(());
+    }
+    let post_commit = result?.unwrap_post_commit_snapshot();
+    assert_eq!(
+        post_commit.reader().get_in_commit_timestamp(&engine)?,
+        Some(provided_ict)
     );
     Ok(())
 }
@@ -59,7 +119,7 @@ fn validate_manifest_write_allows_root_manifest_on_adaptive_table() -> Result<()
     let (_engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
     let file = dummy_root_manifest_file_meta(&txn);
-    txn = txn.with_root_manifest_file(file)?;
+    txn = txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP)?;
     txn.validate_manifest_write_semantics()?;
     Ok(())
 }
@@ -69,7 +129,7 @@ fn validate_manifest_write_rejects_root_manifest_with_file_actions() -> Result<(
     let (_engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
     let file = dummy_root_manifest_file_meta(&txn);
-    txn = txn.with_root_manifest_file(file)?;
+    txn = txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP)?;
     add_dummy_file(&mut txn);
     assert_result_error_with_message(
         txn.validate_manifest_write_semantics(),
@@ -120,7 +180,7 @@ fn stage_manifest_commit_rejects_when_root_manifest_staged() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
     let file = dummy_root_manifest_file_meta(&txn);
-    txn = txn.with_root_manifest_file(file)?;
+    txn = txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP)?;
     assert_result_error_with_message(
         txn.stage_manifest_commit(engine.as_ref()),
         "mutually exclusive",
@@ -134,7 +194,10 @@ fn with_root_manifest_file_rejects_when_manifest_commit_staged() -> Result<()> {
     txn.effective_table_config = adaptive_table_config();
     txn.stage_manifest_commit(engine.as_ref())?;
     let file = dummy_root_manifest_file_meta(&txn);
-    assert_result_error_with_message(txn.with_root_manifest_file(file), "mutually exclusive");
+    assert_result_error_with_message(
+        txn.with_root_manifest_file(file, STAGED_IN_COMMIT_TIMESTAMP),
+        "mutually exclusive",
+    );
     Ok(())
 }
 

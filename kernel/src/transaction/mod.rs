@@ -193,6 +193,11 @@ static TAGS_AND_CLUSTERING_PROVIDER_ADD_FILES_SCHEMA: LazyLock<SchemaRef> = lazy
     (&ADD_FILE_CLUSTERING_PROVIDER_FIELD),
 };
 
+// The most a provided In-Commit Timestamp may exceed the one kernel would pick. Every later
+// In-Commit Timestamp must be larger, so a committed value in the wrong unit or from a skewed clock
+// cannot be undone.
+const MAX_PROVIDED_IN_COMMIT_TIMESTAMP_LEAD_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// The add-files schema with the optional columns present in a batch.
 fn add_files_schema_with(tags: bool, clustering_provider: bool) -> &'static SchemaRef {
     match (tags, clustering_provider) {
@@ -335,8 +340,11 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // would make error messaging unnecessarily difficult. Thus, we keep Vec here and deduplicate
     // in the commit method.
     set_transactions: Vec<SetTransaction>,
-    // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
-    // keep all timestamps within the same commit consistent.
+    // Kernel's clock when the transaction was built, in milliseconds since the Unix epoch. Kernel
+    // uses it for `commitInfo.timestamp`, `txn.lastUpdated` and `remove.deletionTimestamp`, and as
+    // the lower bound when it picks the In-Commit Timestamp. When a commit provides an In-Commit
+    // Timestamp, kernel uses that value as the In-Commit Timestamp instead, and limits how far it
+    // may be ahead of kernel's own pick.
     commit_timestamp: i64,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
@@ -1234,8 +1242,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         })
     }
 
-    /// Computes the in-commit timestamp for this transaction if ICT is enabled.
-    /// Returns `None` if ICT is not enabled on the table. A feature being in the protocol
+    /// Returns this commit's In-Commit Timestamp, or `None` if ICT is not enabled on the table. A
+    /// value provided with the root manifest is checked against the previous In-Commit Timestamp
+    /// and kernel's own pick, then returned unchanged. A feature being in the protocol
     /// (`is_feature_supported`) is not sufficient -- the `delta.enableInCommitTimestamps`
     /// property must also be `true` (`is_feature_enabled`).
     fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
@@ -1252,15 +1261,53 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             return Ok(Some(self.commit_timestamp));
         }
 
-        // Existing table: enforce monotonicity per the Delta protocol. The timestamp
-        // must be the larger of:
-        // - The time at which the writer attempted the commit
-        // - One millisecond later than the previous commit's inCommitTimestamp
-        Ok(self
+        let Some(prev_ict) = self
             .read_snapshot()?
             .reader()
             .get_in_commit_timestamp(engine)?
-            .map(|prev_ict| self.commit_timestamp.max(prev_ict + 1)))
+        else {
+            return Ok(None);
+        };
+        // Existing table: kernel's own pick follows the Delta protocol. It is the larger of:
+        // - The time at which the writer attempted the commit
+        // - One millisecond later than the previous commit's inCommitTimestamp
+        let next_ict = prev_ict.checked_add(1).ok_or_else(|| {
+            KernelError::invalid_transaction_state(format!(
+                "cannot pick an In-Commit Timestamp later than the previous In-Commit Timestamp \
+                 {prev_ict}"
+            ))
+        })?;
+        let kernel_ict = self.commit_timestamp.max(next_ict);
+        let Some(provided) = self.provided_in_commit_timestamp() else {
+            return Ok(Some(kernel_ict));
+        };
+        require!(
+            provided > prev_ict,
+            KernelError::invalid_transaction_state(format!(
+                "In-Commit Timestamp {provided} provided with the root manifest is not later than \
+                 the previous In-Commit Timestamp {prev_ict}"
+            ))
+        );
+        require!(
+            provided <= kernel_ict.saturating_add(MAX_PROVIDED_IN_COMMIT_TIMESTAMP_LEAD_MS),
+            KernelError::invalid_transaction_state(format!(
+                "In-Commit Timestamp {provided} provided with the root manifest is more than one \
+                 day later than {kernel_ict}, the In-Commit Timestamp kernel would otherwise pick"
+            ))
+        );
+        // Not adjusted: the caller chose this value for the root manifest it wrote, so kernel
+        // commits it unchanged.
+        Ok(Some(provided))
+    }
+
+    /// The In-Commit Timestamp provided with
+    /// [`with_root_manifest_file`](Transaction::with_root_manifest_file), if any.
+    fn provided_in_commit_timestamp(&self) -> Option<i64> {
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(ManifestWrite::RootFile(root_manifest_file)) = &self.manifest_write {
+            return Some(root_manifest_file.in_commit_timestamp_ms);
+        }
+        None
     }
 
     /// Returns the commit version for this transaction.
@@ -3997,25 +4044,21 @@ mod tests {
         }
     }
 
-    #[apply(test_all_txn_modes)]
-    fn test_commit_metadata_receives_ict_not_wall_time(
-        helper: impl TransactionTestHelper,
-    ) -> Result<()> {
-        let state = helper.new_state(None);
-        // Set up a table with ICT enabled and a very high previous ICT so that the
-        // monotonicity rule (max(wall_time, prev_ict + 1)) produces a value strictly
-        // greater than the current wall time. This lets us verify the computed ICT is
-        // passed to CommitMetadata (not the wall-clock timestamp).
+    /// Writes a table with In-Commit Timestamps enabled whose only commit has In-Commit Timestamp
+    /// `previous_ict`.
+    fn ict_enabled_table(
+        engine: &SyncEngine,
+        previous_ict: i64,
+    ) -> Result<(tempfile::TempDir, SnapshotRef)> {
         let tempdir = tempfile::tempdir().unwrap();
         let log_dir = tempdir.path().join("_delta_log");
         std::fs::create_dir_all(&log_dir).unwrap();
 
-        let future_ict: i64 = 9_999_999_999_999; // far-future timestamp in ms
         let commit_info = serde_json::json!({
             "commitInfo": {
                 "timestamp": 1000,
                 "operation": "WRITE",
-                "inCommitTimestamp": future_ict
+                "inCommitTimestamp": previous_ict
             }
         });
         let protocol = serde_json::json!({
@@ -4050,8 +4093,20 @@ mod tests {
         std::fs::write(log_dir.join("00000000000000000000.json"), commit0).unwrap();
 
         let table_url = Url::from_directory_path(tempdir.path()).unwrap();
+        let snapshot = Snapshot::builder_for(table_url).build(engine)?;
+        Ok((tempdir, snapshot))
+    }
+
+    #[apply(test_all_txn_modes)]
+    fn test_commit_metadata_receives_ict_not_wall_time(
+        helper: impl TransactionTestHelper,
+    ) -> Result<()> {
+        let state = helper.new_state(None);
+        // A very high previous ICT makes the monotonicity rule (max(wall_time, prev_ict + 1))
+        // produce a value strictly greater than the current wall time.
+        let future_ict: i64 = 9_999_999_999_999; // far-future timestamp in ms
         let engine = SyncEngine::new();
-        let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
+        let (_tempdir, snapshot) = ict_enabled_table(&engine, future_ict)?;
 
         let prev_ict = snapshot.reader().get_in_commit_timestamp(&engine)?;
         assert_eq!(prev_ict, Some(future_ict));
@@ -4079,6 +4134,31 @@ mod tests {
             future_ict + 1,
             "CommitMetadata.in_commit_timestamp should be the computed ICT (prev_ict + 1), \
              not the wall-clock time"
+        );
+        Ok(())
+    }
+
+    #[apply(test_all_txn_modes)]
+    fn commit_after_the_largest_in_commit_timestamp_fails(
+        helper: impl TransactionTestHelper,
+    ) -> Result<()> {
+        // GIVEN: a table whose latest In-Commit Timestamp is the largest possible value.
+        let state = helper.new_state(None);
+        let engine = SyncEngine::new();
+        let (_tempdir, snapshot) = ict_enabled_table(&engine, i64::MAX)?;
+        let mut txn = helper.build_txn(
+            snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+            &engine,
+        )?;
+        stage_dummy_file(&helper, &mut txn, &state)?;
+
+        // WHEN: a commit follows it.
+        let result = helper.commit(txn, &engine, &FileSystemCommitter, &state);
+
+        // THEN: the commit fails because no later In-Commit Timestamp exists.
+        assert_result_error_with_message(
+            result,
+            "cannot pick an In-Commit Timestamp later than the previous In-Commit Timestamp",
         );
         Ok(())
     }

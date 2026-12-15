@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_utils::{
     assert_result_error_with_message, begin_transaction_with, create_table,
-    create_table_with_column_mapping_mode, engine_store_setup, read_actions_from_commit,
+    create_table_with_column_mapping_mode, engine_store_setup, next_in_commit_timestamp,
+    read_actions_from_commit,
 };
 use url::Url;
 
@@ -71,14 +72,14 @@ async fn test_with_root_manifest_file_produces_a_self_contained_checkpoint_actio
         size: 1024,
     };
     let txn = begin_transaction_with(
-        snapshot,
+        snapshot.clone(),
         &engine,
         UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder,
     )?
-    .with_root_manifest_file(file.clone())?;
+    .with_root_manifest_file(file.clone(), next_in_commit_timestamp(&snapshot, &engine))?;
     let snapshot = txn
         .commit(&engine, &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
@@ -126,6 +127,66 @@ async fn test_with_root_manifest_file_produces_a_self_contained_checkpoint_actio
     Ok(())
 }
 
+#[rstest]
+// The table's In-Commit Timestamp is far behind kernel's clock, so kernel would not pick this
+// value on its own.
+#[case::behind_the_kernel_clock(|previous| previous + 1_000_000, None)]
+#[case::equal_to_previous(|previous| previous, Some("is not later than the previous"))]
+#[case::before_previous(|previous| previous - 1, Some("is not later than the previous"))]
+#[case::largest_timestamp(|_| i64::MAX, Some("is more than one day later than"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn root_manifest_commit_uses_the_provided_commit_timestamp(
+    #[case] provided_from_previous: fn(i64) -> i64,
+    #[case] expected_error: Option<&str>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an adaptiveMetadata table and a timestamp derived from its In-Commit Timestamp.
+    let (engine, _temp_dir, table_url, snapshot) =
+        setup_adaptive_metadata_table("root_manifest_commit_timestamp").await?;
+    let previous_ict = snapshot
+        .reader()
+        .get_in_commit_timestamp(&engine)?
+        .expect("adaptiveMetadata tables record an In-Commit Timestamp");
+    let commit_timestamp = provided_from_previous(previous_ict);
+
+    // WHEN: a root manifest commit provides that timestamp.
+    let file = FileMeta {
+        location: table_url.join("metadata/root-v1.parquet")?,
+        last_modified: 0,
+        size: 1024,
+    };
+    let result = begin_with_data_change(snapshot, &engine, true)?
+        .with_root_manifest_file(file, commit_timestamp)?
+        .commit(&engine, &FileSystemCommitter);
+
+    // THEN: a timestamp later than the previous one, and not more than a day ahead of kernel's
+    // clock, becomes both the In-Commit Timestamp and the content root's `commitTimestamp`; any
+    // other fails the commit.
+    if let Some(message) = expected_error {
+        assert_result_error_with_message(result, message);
+        let latest = Snapshot::builder_for(table_url).build(&engine)?;
+        assert_eq!(latest.version(), 0);
+        return Ok(());
+    }
+    let snapshot = result?.unwrap_post_commit_snapshot();
+    assert_eq!(
+        snapshot.reader().get_in_commit_timestamp(&engine)?,
+        Some(commit_timestamp)
+    );
+    let commit_info = commit_info_at(&table_url, 1)?;
+    assert_eq!(commit_info["inCommitTimestamp"], json!(commit_timestamp));
+    // `commitInfo.timestamp` stays on kernel's clock.
+    assert_ne!(commit_info["timestamp"], json!(commit_timestamp));
+    let checkpoint_actions = read_actions_from_commit(&table_url, 1, "checkpoint")?;
+    let content_root = checkpoint_actions[0]
+        .as_array()
+        .expect("checkpoint is an array")
+        .iter()
+        .find_map(|e| e.get("contentRoot"))
+        .expect("contentRoot entry");
+    assert_eq!(content_root["commitTimestamp"], json!(commit_timestamp));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn alter_table_commit_rejects_root_manifest()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -141,7 +202,7 @@ async fn alter_table_commit_rejects_root_manifest()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("fresh_column", DataType::INTEGER))
         .build(&engine)?
-        .with_root_manifest_file(file)?;
+        .with_root_manifest_file(file, next_in_commit_timestamp(&before, &engine))?;
 
     let error = txn.commit(&engine, &FileSystemCommitter).unwrap_err();
     assert!(
@@ -182,7 +243,7 @@ async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions()
         size: 1024,
     };
     let txn = begin_transaction_with(
-        snapshot,
+        snapshot.clone(),
         &engine,
         delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
@@ -193,7 +254,7 @@ async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions()
                 .with_domain_metadata("my.domain", "v2")
         },
     )?
-    .with_root_manifest_file(file)?;
+    .with_root_manifest_file(file, next_in_commit_timestamp(&snapshot, &engine))?;
     txn.commit(&engine, &FileSystemCommitter)?
         .unwrap_committed();
 
@@ -243,8 +304,9 @@ async fn test_with_root_manifest_file_requires_the_feature()
         last_modified: 0,
         size: 1024,
     };
+    // Staging fails before the In-Commit Timestamp is used.
     let result = test_utils::load_and_begin_transaction(table_url.as_str(), &engine)?
-        .with_root_manifest_file(file);
+        .with_root_manifest_file(file, 1);
     assert_result_error_with_message(
         result,
         "root manifest file commit requires the adaptiveMetadata-preview feature",
@@ -291,20 +353,14 @@ async fn test_commit_info_data_change(
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("commit_info_data_change").await?;
 
-    let mut txn = begin_transaction_with(
-        snapshot,
-        &engine,
-        UpdateTableOperation::Write,
-        "test-engine",
-        data_change,
-        |builder| builder,
-    )?;
+    let mut txn = begin_with_data_change(snapshot.clone(), &engine, data_change)?;
     if root_manifest {
-        txn = txn.with_root_manifest_file(FileMeta {
+        let file = FileMeta {
             location: table_url.join("metadata/root-v1.parquet")?,
             last_modified: 0,
             size: 1024,
-        })?;
+        };
+        txn = txn.with_root_manifest_file(file, next_in_commit_timestamp(&snapshot, &engine))?;
     }
     txn.commit(&engine, &FileSystemCommitter)?
         .unwrap_committed();
@@ -348,10 +404,12 @@ async fn test_commit_info_records_data_change_and_last_manifest_commit(
                 last_modified: 0,
                 size: 1024,
             };
-            Ok(begin_with_data_change(snapshot, &engine, data_change)?
-                .with_root_manifest_file(file)?
-                .commit(&engine, &FileSystemCommitter)?
-                .unwrap_post_commit_snapshot())
+            Ok(
+                begin_with_data_change(snapshot.clone(), &engine, data_change)?
+                    .with_root_manifest_file(file, next_in_commit_timestamp(&snapshot, &engine))?
+                    .commit(&engine, &FileSystemCommitter)?
+                    .unwrap_post_commit_snapshot(),
+            )
         };
 
     // v1: log commit before any manifest commit.
@@ -420,9 +478,9 @@ fn commit_around_root_manifest(
     manifest: Configure,
     after: Configure,
 ) -> std::result::Result<SnapshotRef, Box<dyn std::error::Error>> {
-    let commit = |snapshot, configure, root_manifest: Option<FileMeta>| {
+    let commit = |snapshot: SnapshotRef, configure, root_manifest: Option<FileMeta>| {
         let mut txn = begin_transaction_with(
-            snapshot,
+            snapshot.clone(),
             engine,
             UpdateTableOperation::Write,
             "test-engine",
@@ -430,7 +488,7 @@ fn commit_around_root_manifest(
             configure,
         )?;
         if let Some(file) = root_manifest {
-            txn = txn.with_root_manifest_file(file)?;
+            txn = txn.with_root_manifest_file(file, next_in_commit_timestamp(&snapshot, engine))?;
         }
         Ok::<_, Box<dyn std::error::Error>>(
             txn.commit(engine, &FileSystemCommitter)?
