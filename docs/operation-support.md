@@ -215,7 +215,7 @@ history, or schedule maintenance.
 
 - See [CREATE TABLE][create-table] for schema, layout, and initial-data requirements.
 - Writes do not automatically upgrade protocols. Schema additions need existing protocol support.
-- Follow the [append][append] and [removal/DV][remove-files] workflows for file metadata.
+- Follow the [append][append] and [removal][remove-files] workflows for file metadata.
 - [Property][properties], [domain-metadata][domains], and [application-transaction][idempotent]
   commits still require table write support.
 
