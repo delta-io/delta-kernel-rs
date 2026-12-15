@@ -341,6 +341,17 @@ jobs:
             ':(exclude).github/omnigent' |
             tar --extract --file - --directory "$guidance_dir" \
               --no-same-owner --no-same-permissions
+          # The reviewer guide applies to changes in this directory. Keep all other
+          # instructions and test fixtures under .github/omnigent out of the snapshot.
+          guide=.github/omnigent/AGENTS.md
+          mode="$(git ls-tree --format='%(objectmode)' "$GITHUB_SHA" -- "$guide")"
+          if [[ "$mode" == 100644 || "$mode" == 100755 ]]; then
+            mkdir -p "$guidance_dir/.github/omnigent"
+            git cat-file blob "$GITHUB_SHA:$guide" > "$guidance_dir/$guide"
+          elif [[ -n "$mode" ]]; then
+            echo "::error::$guide must be a regular file."
+            exit 1
+          fi
           printf 'GUIDANCE_SOURCE_ROOT=%s\n' "$guidance_dir" >> "$GITHUB_ENV"
 
       # Reference data only. Reviewers have no execution-capable tools and can
@@ -514,11 +525,21 @@ jobs:
           guidance_root = pathlib.Path(os.environ["GUIDANCE_SOURCE_ROOT"])
           guidance = read_root_guidance(guidance_root)
           for excluded in (
-              "CHANGELOG.md", "docs/user-guide/src", ".github/omnigent",
+              "CHANGELOG.md", "docs/user-guide/src",
               ".agents/skills/delta-kernel-review", ".agents/rules"
           ):
               if guidance_root.joinpath(excluded).exists():
                   print(f"::error::The guidance snapshot must not contain {excluded}.")
+                  sys.exit(1)
+          reviewer_guidance = guidance_root / ".github/omnigent"
+          if reviewer_guidance.exists() or reviewer_guidance.is_symlink():
+              guide = reviewer_guidance / "AGENTS.md"
+              if (
+                  reviewer_guidance.is_symlink() or not reviewer_guidance.is_dir()
+                  or guide.is_symlink() or not guide.is_file()
+                  or list(reviewer_guidance.iterdir()) != [guide]
+              ):
+                  print("::error::Only a regular AGENTS.md is allowed under .github/omnigent.")
                   sys.exit(1)
           guidance_line, guidance_text = next(
               (number, line)
@@ -679,6 +700,9 @@ jobs:
               os.environ["PR_PATCH_FILE"] = str(patch_probe)
               os.environ["PR_SOURCE_ROOT"] = source_root
               os.environ["DELTA_SOURCE_ROOT"] = source_root
+              # Probe the deployed tool subprocesses without counting synthetic reviewer activity.
+              probe_events = source_path / "probe.jsonl"
+              os.environ["REVIEW_METRICS"] = str(probe_events)
 
               for sub_agent in reviewer.sub_agents:
                   declared_source_tools = {
@@ -739,6 +763,18 @@ jobs:
                               sys.exit(1)
                   finally:
                       sub_manager.shutdown()
+
+              del os.environ["REVIEW_METRICS"]
+              try:
+                  events = [json.loads(line) for line in probe_events.read_text().splitlines()]
+                  reads = [
+                      e for e in events if isinstance(e, dict) and e.get("tool") == "read_source_file"
+                      and e.get("repository") == "guidance" and e.get("status") in ("cursor", "eof")
+                  ]
+                  if len(reads) != len(reviewer.sub_agents):
+                      print("::warning::Incomplete guidance measurements in the runtime probe.")
+              except (OSError, ValueError):
+                  print("::warning::Guidance measurements unavailable in the runtime probe.")
 
           root_guidance_probe = build_root_guidance(
               guidance_root=guidance_root, revision=os.environ["GITHUB_SHA"]
@@ -1009,7 +1045,8 @@ jobs:
               format_review_history,
           )
           from child_task import build_pr_data, build_root_guidance
-          from review_metrics import record, record_preparation, record_task
+          from review_guidance import discover_guidance
+          from review_metrics import record, record_guidance, record_preparation, record_task
           from review_scope import strip_stack_navigation
 
           review_marker = os.environ["REVIEW_MARKER"]
@@ -1062,16 +1099,24 @@ jobs:
               else ""
           )
           review_scope += f"## Repeat-review scope ({selection.mode})\n{selection.scope}\n\n"
-          root_guidance = build_root_guidance(
-              guidance_root=pathlib.Path(os.environ["GUIDANCE_SOURCE_ROOT"]),
-              revision=os.environ["GITHUB_SHA"],
-          )
+          guidance_root = pathlib.Path(os.environ["GUIDANCE_SOURCE_ROOT"])
+          revision = os.environ["GITHUB_SHA"]
+          root_guidance = build_root_guidance(guidance_root=guidance_root, revision=revision)
+          guides = None
+          if selection.mode != "metadata_only":
+              guides = discover_guidance(guidance_root, selection.diff, selection.files)
+              if guides.gaps:
+                  print("::warning::Some paths or trusted review guides could not be resolved.")
+          record_guidance(revision, root_guidance, guides)
+          maintainer_guidance = root_guidance
+          if guides and guides.text:
+              maintainer_guidance += "\n" + guides.text
           common = review_scope + build_pr_data(
               meta=pr_metadata, review_base_sha=review_base_sha,
               body=pr_description, diff=None if selection.mode == "metadata_only" else selection.diff,
               review_history=history.text,
           )
-          pathlib.Path("/tmp/child_task_root_guidance.md").write_text(root_guidance, encoding="utf-8")
+          pathlib.Path("/tmp/child_task_root_guidance.md").write_text(maintainer_guidance, encoding="utf-8")
           pathlib.Path("/tmp/child_task_pr_data.md").write_text(common, encoding="utf-8")
           record_preparation(
               selection, base=review_base_sha, head=pr_metadata["head"]["sha"],

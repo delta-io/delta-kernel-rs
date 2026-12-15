@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Literal
+
+from review_events import record
 
 Repository = Literal["pr", "delta", "guidance", "patch"]
 
@@ -134,7 +137,7 @@ def read_source_file(
     try:
         if start_line < 1 or not 1 <= line_count <= 1000:
             raise ValueError("start_line must be positive and line_count must be 1 through 1000")
-        _, target = _resolve(repository, path)
+        root, target = _resolve(repository, path)
         if not target.is_file():
             raise ValueError("path is not a file")
         lines = _patch_lines(target) if repository == "patch" else iter(_lines(_read_text(target)))
@@ -157,10 +160,24 @@ def read_source_file(
             numbered.append(line)
             body_chars += len(line) + 1
             next_line = index + 2
-        footer = "End of file." if len(numbered) == len(page) else f"Next line: {next_line}"
-        return "\n".join([*numbered, footer])
+        eof = len(numbered) == len(page)
+        footer = "End of file." if eof else f"Next line: {next_line}"
+        result = "\n".join([*numbered, footer])
     except (OSError, TypeError, ValueError) as exc:
-        return f"Error: {exc}"
+        result = f"Error: {exc}"
+        if repository == "guidance":
+            record("source", tool="read_source_file", repository="guidance",
+                   status="error", chars=len(result))
+        return result
+
+    if repository == "guidance":
+        # The subprocess sees a shared workdir, so these ranges cannot identify a maintainer.
+        canonical = target.relative_to(root).as_posix()
+        record("source", tool="read_source_file", repository="guidance",
+               status="eof" if eof else "cursor", chars=len(result),
+               guide=hashlib.sha256(os.fsencode(canonical)).hexdigest(),
+               start=start_line, end=next_line - 1)
+    return result
 
 
 def list_source_files(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -18,6 +19,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import review_metrics as metrics
 from review_incremental import ReviewSelection
+from review_guidance import Guidance
 
 
 class ReviewPromptTest(unittest.TestCase):
@@ -162,6 +164,30 @@ class ReviewPromptTest(unittest.TestCase):
                     self.assertIn("::warning::", warning.call_args.args[0])
                     self.assertIn("Docs attempts 1", output.read_text())
                     self.assertFalse(events.exists())
+
+    def test_guide_pages_without_session_identity_cannot_prove_maintainer_coverage(self):
+        # GIVEN: Both maintainers get a guide. The reader returns noncontiguous pages.
+        guide = "ffi/AGENTS.md"
+        key = hashlib.sha256(guide.encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / "events"
+            with patch.dict(os.environ, REVIEW_METRICS=str(events)):
+                metrics.record_guidance("a" * 40, "Root", Guidance({guide: ["ffi"]}, [], "List"))
+                for role in ("maintainer-claude-reviewer", "maintainer-codex-reviewer"):
+                    metrics.record_task(role, task="Task", assignment="Work", guidance="Root + List")
+                for first, status in ((1, "cursor"), (3, "eof")):
+                    metrics.record("source", repository="guidance", tool="read_source_file",
+                                   guide=key, start=first, end=first, status=status)
+
+            # WHEN: Render the actual selection, delivery and read observations together.
+            records = list(map(json.loads, events.read_text().splitlines()))
+            report = metrics.summary(records)
+
+            # THEN: The last page cannot establish a complete read by either maintainer.
+            self.assertEqual(report.count("| 4 | 4 | 1 | unknown | unknown"), 2)
+            self.assertIn("pages 2, single reads from start through EOF 0", report)
+            self.assertIn(guide, report)
+            self.assertNotIn(key, report)
 
     def test_missing_metrics_do_not_fail_the_workflow(self):
         workflow = yaml.safe_load(

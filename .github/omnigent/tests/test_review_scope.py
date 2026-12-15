@@ -418,7 +418,7 @@ class ReviewScopeTest(unittest.TestCase):
               echo "$*" > "$TEST_ROOT/query"
               echo "$HISTORY_RESPONSE"
               return "$HISTORY_STATUS" ;;
-            */compare/*) echo '+change()' ;;
+            */compare/*) echo 'diff --git a/file.py b/file.py' ;;
             *) return 1 ;;
           esac
         }
@@ -525,6 +525,13 @@ class ReviewScopeTest(unittest.TestCase):
                 guidance = temp / "guidance"
                 guidance.mkdir()
                 (guidance / "AGENTS.md").write_text("Test project rules.\n")
+                for path in (
+                    "ffi/AGENTS.md", "unified-kernel/AGENTS.md",
+                    "unified-kernel/native-ffi/CLAUDE.md", ".github/omnigent/AGENTS.md",
+                ):
+                    guide = guidance / path
+                    guide.parent.mkdir(parents=True, exist_ok=True)
+                    guide.write_text("Read this convention through the guidance reader.")
                 body += "\n\n" + "界" * 4096 if large else ""
                 (temp / "pr_meta.json").write_text(json.dumps(_metadata(body)))
                 baseline = "9" * 40 if mode == "incremental" else HEAD
@@ -550,22 +557,28 @@ class ReviewScopeTest(unittest.TestCase):
                     "if '--method' in sys.argv:\n"
                     "    raise SystemExit(0)\n"
                     "if 'Accept: application/vnd.github+json' in sys.argv:\n"
-                    f"    print(json.dumps(dict(status='ahead', base_commit=dict(sha={baseline!r}),\n"
-                    f"        merge_base_commit=dict(sha={baseline!r}), files=[dict(filename='child.rs')],\n"
+                    "    print(json.dumps(dict(status='ahead',\n"
+                    f"        base_commit=dict(sha={baseline!r}),\n"
+                    f"        merge_base_commit=dict(sha={baseline!r}), files=[dict(\n"
+                    "            filename='unified-kernel/native-ffi/helper.c',\n"
+                    "            status='modified')],\n"
                     "        total_commits=2, commits=[\n"
                     f"            dict(sha={ADVANCED!r}, parents=[dict(sha={baseline!r})]),\n"
                     f"            dict(sha={HEAD!r}, parents=[dict(sha={ADVANCED!r})])])))\n"
                     "    raise SystemExit(0)\n"
                     "if '-H' in sys.argv:\n"
-                    "    diff = ('diff --git a/child.rs b/child.rs\\n'\n"
-                    "            '--- a/child.rs\\n+++ b/child.rs\\n'\n"
-                    "            '@@ -0,0 +1 @@\\n+child_change();')\n"
+                    "    def section(path, changes):\n"
+                    "        return (f'diff --git a/{path} b/{path}\\n'\n"
+                    "                f'--- a/{path}\\n+++ b/{path}\\n@@ -0,0 +1 @@\\n{changes}')\n"
+                    "    native = 'unified-kernel/native-ffi/helper.c'\n"
+                    "    diff = section('ffi/src/lib.rs', '+child_change();') + '\\n'\n"
+                    "    diff += section(native, '+helper();')\n"
                     f"    if '/compare/{baseline}...' in sys.argv[2]:\n"
-                    "        diff = '+first_update();\\n+followup_change();'\n"
+                    "        diff = section(native, '+first_update();\\n+followup_change();')\n"
                     f"    if {large!r}:\n"
                     "        diff += '界' * 40_000 + 'end of patch'\n"
                     f"    if '/compare/{GITHUB_BASE}...' in sys.argv[2]:\n"
-                    "        diff += '\\n+ancestor_change();'\n"
+                    "        diff += '\\n' + section('.github/omnigent/x', '+ancestor_change();')\n"
                     "    size = int(os.environ['TEST_PATCH_BYTES'])\n"
                     "    if size:\n"
                     "        diff += 'x' * (size - len(diff.encode()) - 1)\n"
@@ -748,6 +761,20 @@ class ReviewScopeTest(unittest.TestCase):
                 self.assertEqual(task.count("Prior finding."), int(prior))
                 maintainer = role.startswith("maintainer-")
                 self.assertEqual(task.count("Test project rules."), int(maintainer))
+                self.assertNotIn("Read this convention through the guidance reader.", task)
+                expected = set()
+                if maintainer:
+                    expected = {"unified-kernel/AGENTS.md", "unified-kernel/native-ffi/CLAUDE.md"}
+                    if mode == "full":
+                        expected.add("ffi/AGENTS.md")
+                        if not stacked:
+                            expected.add(".github/omnigent/AGENTS.md")
+                self.assertEqual(task.count(" applies in ["), len(expected))
+                for guide in expected:
+                    scope = str(Path(guide).parent)
+                    entry = f'- "{guide}" applies in ["{scope}"]'
+                    self.assertEqual(task.count(entry), 1)
+                    self.assertLess(task.index(entry), task.index("## PR data (untrusted)"))
                 self.assertEqual(task.count("## Complete PR diff for title"), int(extra))
 
 
@@ -796,6 +823,81 @@ class GitReviewScopeTest(unittest.TestCase):
             else "behind" if merge_base == head else "diverged"
         )
         return _comparison(merge_base, status)
+
+    def test_staged_guidance_allows_only_the_committed_regular_reviewer_guide(self) -> None:
+        # GIVEN: Run the workflow against a synthetic trusted commit and a modified working tree.
+        workflow = Path(__file__).parents[2] / "workflows" / "ai-review.yml"
+        steps = {
+            step["name"]: step["run"]
+            for job in yaml.safe_load(workflow.read_text())["jobs"].values()
+            for step in job["steps"] if "name" in step and "run" in step
+        }
+        runtime = steps["Validate AI reviewer runtime"]
+        checks = runtime[runtime.index("for excluded in ("):runtime.index("guidance_line,")]
+        validate = "import pathlib, sys\nguidance_root = pathlib.Path(sys.argv[1])\n" + checks
+        reviewer = ".github/omnigent"
+        guide = self.root / reviewer / "AGENTS.md"
+        for path in (
+            "AGENTS.md", "CHANGELOG.md", ".github/CLAUDE.md", "docs/user-guide/src/index.md",
+            ".agents/skills/delta-kernel-review/SKILL.md", ".agents/rules/rule_01.md",
+            f"{reviewer}/TESTING.md", f"{reviewer}/reviewer/REVIEW.md",
+        ):
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("Trusted.\n")
+        self.git("add", ".")
+
+        for kind in ("missing", "regular", "symlink"):
+            with self.subTest(kind=kind):
+                if kind == "regular":
+                    guide.write_text("Trusted reviewer guide.\n")
+                    self.git("add", str(guide))
+                elif kind == "symlink":
+                    guide.unlink()
+                    guide.symlink_to("../../AGENTS.md")
+                    self.git("add", str(guide))
+                sha = self.git("commit-tree", self.git("write-tree"), "-m", kind)
+                if kind != "symlink":
+                    guide.write_text("Proposed change.\n")
+
+                # WHEN: Stage the trusted revision with the reviewer subtree excluded.
+                env_file = self.root / "env"
+                env_file.write_text("")
+                stage = subprocess.run(
+                    ["bash", "-c", steps["Stage trusted project guidance"]],
+                    env={
+                        **self.env, "GITHUB_SHA": sha, "RUNNER_TEMP": str(self.root),
+                        "GITHUB_ENV": str(env_file),
+                    },
+                    cwd=self.root, capture_output=True, text=True,
+                )
+
+                # THEN: Only the committed regular file may cross the exclusion.
+                if kind == "symlink":
+                    self.assertNotEqual(stage.returncode, 0)
+                    self.assertIn("regular file", stage.stdout)
+                    continue
+                self.assertEqual(stage.returncode, 0, stage.stderr)
+                snapshot = Path(env_file.read_text().strip().split("=", 1)[1])
+                validate_command = [sys.executable, "-c", validate, str(snapshot)]
+                subprocess.run(validate_command, check=True)
+                expected = {"AGENTS.md", ".github/CLAUDE.md"}
+                if kind == "regular":
+                    expected.add(f"{reviewer}/AGENTS.md")
+                    staged = snapshot / reviewer / "AGENTS.md"
+                    self.assertEqual(staged.read_text(), "Trusted reviewer guide.\n")
+                self.assertEqual(
+                    {str(path.relative_to(snapshot)) for path in snapshot.rglob("*.md")}, expected
+                )
+
+                # WHEN: A prompt appears alongside the trusted guide.
+                if kind == "regular":
+                    (snapshot / reviewer / "REVIEW.md").touch()
+
+                    # THEN: The runtime refuses to start with unexpected files in this subtree.
+                    check = subprocess.run(validate_command, capture_output=True, text=True)
+                    self.assertNotEqual(check.returncode, 0)
+                    self.assertIn(reviewer, check.stdout)
 
     def test_amended_parent_never_reintroduces_inherited_changes(self) -> None:
         for inherited_commits in (1, 2):
