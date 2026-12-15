@@ -12,8 +12,8 @@ from markdown_utils import markdown_lines
 from review_publish import (
     BOT_MARKER,
     FINDING_FEEDBACK_FOOTER,
-    FINDING_FEEDBACK_PROMPT,
     REVISION_MARKER,
+    strip_finding_footer,
     strip_review_body,
 )
 
@@ -27,11 +27,6 @@ _MARKER = re.compile(r"^<!-- ai-review-(main|finding) (\{[^\n]*\}) -->\s*")
 _FINDING_PREFIX = re.compile(
     r"^\*\*(?:\[(Blocker|Should Fix|Nit)\s+[1-9][0-9]*\]|"
     r"(Blocker|ShouldFix|Nit|[BN])[1-9][0-9]*)\*\*\s*", re.I
-)
-_FOOTER = re.compile(
-    r"\n+---\n<sub>(?:Raised by: ([^\n]+) · )?Reviewed `[0-9a-f]+` · "
-    r"\[AI Review\]\([^\n]+\)</sub>(?:<br>)?\n<sub>"
-    + re.escape(FINDING_FEEDBACK_PROMPT) + "</sub>$"
 )
 
 
@@ -148,7 +143,12 @@ def _select(entries: list[_Entry], header: str, stats: dict) -> str:
             continue
         text = entry.text
         if size < len(text):
-            text = text[:size - len(_CLIP)] + _CLIP
+            prefix = text[:size - len(_CLIP)]
+            # Keep the omission notice and later run headings outside truncated examples.
+            fence = None
+            for _, _, fence in markdown_lines(prefix):
+                pass
+            text = prefix[:fence].rstrip() + _CLIP
             stats["shortened"] += 1
         stats[f"selected_{entry.category}"] += 1
         groups.setdefault(entry.heading, [entry.heading]).append(text)
@@ -229,11 +229,9 @@ def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Ent
                 legacy_head = oid or (revision[2] if revision else None)
                 if isinstance(legacy_head, str) and re.fullmatch(r"[0-9a-f]{40}", legacy_head):
                     heading += f" (head {legacy_head})"
-                if not marker and "comments" in parent:
-                    run = parent_id
             if record is parent and not (marker and marker[1] == "finding"):
                 body = strip_review_body(body)
-            body = _clean_finding(body)
+            body = strip_finding_footer(body)
             if not body:
                 continue
             label = _FINDING_PREFIX.match(body)
@@ -277,23 +275,6 @@ def _run_identity(marker: re.Match | None) -> tuple[str, str]:
         ):
             return url, head
     return "", ""
-
-
-def _clean_finding(body: str) -> str:
-    footer = _FOOTER.search(body)
-    if footer:
-        start = footer.start()
-    elif body.endswith(FINDING_FEEDBACK_FOOTER):
-        start = len(body) - len(FINDING_FEEDBACK_FOOTER)
-    else:
-        return body
-    # A reviewer can quote a publication footer in an unfinished code sample.
-    if any(fence is not None for pos, _, fence in markdown_lines(body) if pos >= start):
-        return body
-    claim = body[:start].rstrip()
-    if footer and footer[1]:
-        claim += "\nRaised by: " + footer[1]
-    return claim
 
 
 def _trusted_inline_comments(
