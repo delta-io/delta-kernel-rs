@@ -37,7 +37,7 @@ use test_utils::{assert_result_error_with_message, test_table_setup};
 )]
 #[case::iceberg_compat_v2_active(
     &[("delta.enableIcebergCompatV2", "true")],
-    "IcebergCompatV2 cannot be enabled together with 'delta.enableIcebergCompatV3'",
+    "Only one IcebergCompat version can be enabled",
 )]
 fn v3_create_table_rejects_incompatible_props(
     #[case] extra_props: &[(&str, &str)],
