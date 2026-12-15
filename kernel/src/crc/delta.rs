@@ -77,13 +77,12 @@ impl CrcDelta {
                 // The delta IS the full table histogram. Validate that all bins are non-negative
                 // (a real table can't have negative file counts). If validation fails, drop the
                 // histogram.
-                file_size_histogram: self.file_stats.net_histogram.and_then(|delta| {
-                    delta
-                        .check_non_negative()
-                        .inspect_err(|e| {
-                            warn!("Non-negative file count check failed, dropping file size histogram: {e}");
-                        })
-                        .ok()
+                file_size_histogram: self.file_stats.net_histogram.filter(|delta| {
+                    let Some(bin) = delta.first_negative_bin() else {
+                        return true;
+                    };
+                    warn!(bin, "Dropping file size histogram: negative bin");
+                    false
                 }),
             })
         } else {
@@ -909,14 +908,23 @@ mod tests {
         assert_eq!(hist.total_bytes[0], 1500);
     }
 
-    #[test]
-    fn into_complete_crc_without_histogram() {
-        // add_files_delta() produces a CrcDelta with no histogram delta, so
-        // into_complete_crc cannot construct a file size histogram.
+    #[rstest]
+    #[case::missing(None)]
+    #[case::negative(Some(
+        FileSizeHistogram::try_new(vec![0, 200], vec![0, -1], vec![0, -100]).unwrap()
+    ))]
+    fn into_complete_crc_omits_missing_or_negative_histogram(
+        #[case] net_histogram: Option<FileSizeHistogram>,
+    ) {
         let delta = CrcDelta {
             protocol: Some(test_protocol()),
             metadata: Some(Metadata::default()),
-            ..add_files_delta(0, 0)
+            file_stats: FileStatsDelta {
+                net_histogram,
+                ..Default::default()
+            },
+            is_incremental_safe: true,
+            ..Default::default()
         };
         let crc = delta.into_complete_crc(0).unwrap();
         let stats = crc.file_stats().unwrap();

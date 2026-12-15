@@ -44,7 +44,8 @@ impl FileStats {
     ///
     /// # Errors
     ///
-    /// Returns an error for negative file or byte totals, or negative histogram bins.
+    /// Returns an error for negative file or byte totals, mismatched histogram arrays, or
+    /// negative histogram bins.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn try_new(
@@ -62,10 +63,18 @@ impl FileStats {
                 )));
             }
         }
-        let file_size_histogram = file_size_histogram
-            .map(FileSizeHistogram::check_non_negative)
-            .transpose()
-            .map_err(|error| KernelError::generic(error.to_string()))?;
+        if let Some(histogram) = &file_size_histogram {
+            let bins = histogram.sorted_bin_boundaries.len();
+            require!(
+                histogram.file_counts.len() == bins && histogram.total_bytes.len() == bins,
+                KernelError::generic("CRC fileSizeHistogram arrays must have the same length")
+            );
+            if let Some(bin) = histogram.first_negative_bin() {
+                return Err(KernelError::generic(format!(
+                    "CRC fileSizeHistogram has negative counts or bytes at bin {bin}"
+                )));
+            }
+        }
         Ok(Self {
             num_files,
             table_size_bytes,
@@ -366,10 +375,27 @@ impl RowVisitor for FileStatsVisitor<'_, '_> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use test_utils::{IntoArray, generate_batch};
+    use test_utils::{IntoArray, assert_result_error_with_message, generate_batch};
 
     use super::*;
     use crate::engine::arrow_data::ArrowEngineData;
+
+    #[test]
+    fn file_stats_rejects_deserialized_histogram_with_mismatched_arrays() {
+        // GIVEN: Standalone deserialization leaves the negative file count without a byte total.
+        let histogram = serde_json::from_value(serde_json::json!({
+            "sortedBinBoundaries": [0, 1],
+            "fileCounts": [0, -1],
+            "totalBytes": [0],
+        }))
+        .unwrap();
+
+        // WHEN: The caller supplies the histogram as complete file stats.
+        let result = FileStats::try_new(0, 0, Some(histogram));
+
+        // THEN: The length mismatch is rejected before the bin scan can skip the negative count.
+        assert_result_error_with_message(result, "arrays must have the same length");
+    }
 
     fn size_batch(sizes: Vec<i64>) -> Box<dyn EngineData> {
         let batch = generate_batch(vec![("size", sizes.into_arrow_array())]).unwrap();

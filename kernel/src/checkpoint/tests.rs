@@ -1366,23 +1366,14 @@ async fn test_stats_config_round_trip_partitioned(
     if struct2 {
         let mut found_add = false;
         for record_batch in &all_batches {
-            let add_col = record_batch
-                .column_by_name("add")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .unwrap();
+            let add_col = test_utils::get_column!(record_batch, "add", StructArray);
             for row in 0..record_batch.num_rows() {
                 if !add_col.is_valid(row) {
                     continue;
                 }
                 found_add = true;
-                let pv_parsed = add_col
-                    .column_by_name("partitionValues_parsed")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .unwrap();
+                let pv_parsed =
+                    test_utils::get_column!(add_col, "partitionValues_parsed", StructArray);
                 let category_col = pv_parsed
                     .column_by_name("category")
                     .expect("partitionValues_parsed should have category field");

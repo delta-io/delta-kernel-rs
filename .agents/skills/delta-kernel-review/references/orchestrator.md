@@ -97,6 +97,8 @@ toward silence), and write one orchestrator report with these sections:
 4. **Summary** -- one paragraph. Report in-scope and out-of-scope counts separately.
 Omit any empty section. Do NOT comment on style/formatting a linter catches,
 and do NOT restate the diff. "No blocking issues" is a fine review.
+If a reviewer triaged supplied lint output, retain in-scope proposed fixes and rare exceptions
+with their reasons in the Summary only. Do not duplicate them as individual findings.
 
 Convention-only findings belong in **Non-blocking notes**, with the violated guidance rule cited.
 Keep only violations introduced or worsened by changes in the selected PR change patch. Omit

@@ -1538,13 +1538,7 @@ mod tests {
         assert!(now - last_modified < 10_000);
 
         // Check numRecords from stats
-        let num_records = stats
-            .column_by_name(NUM_RECORDS)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0);
+        let num_records = test_utils::get_column!(stats, NUM_RECORDS, Int64Array).value(0);
         assert_eq!(num_records, 3);
 
         // check we can read back

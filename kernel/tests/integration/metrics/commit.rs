@@ -166,8 +166,7 @@ async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Resu
         ],
     ];
     for batch in batches {
-        let metadata = create_add_files_metadata(add_files_schema, batch)
-            .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
+        let metadata = create_add_files_metadata(add_files_schema, batch)?;
         txn.add_files(metadata);
     }
     txn.commit(engine.as_ref())?.unwrap_committed();
