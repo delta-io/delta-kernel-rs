@@ -158,7 +158,7 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 ///
 /// ```compile_fail,E0624
 /// use delta_kernel::committer::FileSystemCommitter;
-/// use delta_kernel::plans::{PlanExecutor, RelationRef};
+/// use delta_kernel::plans::RelationRef;
 /// use delta_kernel::snapshot::SnapshotRef;
 /// use delta_kernel::transaction::{CommitResult, Declarative, UpdateTable, UpdateTableOperation};
 /// use delta_kernel::{Result, Engine};
@@ -166,7 +166,6 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 /// fn commit(
 ///     snapshot: SnapshotRef,
 ///     engine: &dyn Engine,
-///     executor: &dyn PlanExecutor,
 ///     adds: RelationRef,
 ///     removes: RelationRef,
 /// ) -> Result<CommitResult<UpdateTable, Declarative>> {
@@ -177,7 +176,7 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
 ///     txn.add_files_ref(adds)?;
 ///     txn.remove_files_ref(removes)?;
-///     Ok(txn.commit_declarative(engine, executor)?)
+///     Ok(txn.commit_declarative(engine)?)
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -188,7 +187,7 @@ pub struct DeclarativeCommit;
 ///
 /// ```compile_fail,E0624
 /// use delta_kernel::committer::FileSystemCommitter;
-/// use delta_kernel::plans::{PlanExecutor, RelationRef};
+/// use delta_kernel::plans::RelationRef;
 /// use delta_kernel::schema::SchemaRef;
 /// use delta_kernel::transaction::create_table::create_table;
 /// use delta_kernel::transaction::{CommitResult, CreateTable, Declarative};
@@ -196,7 +195,6 @@ pub struct DeclarativeCommit;
 ///
 /// fn create(
 ///     engine: &dyn Engine,
-///     executor: &dyn PlanExecutor,
 ///     schema: SchemaRef,
 ///     adds: RelationRef,
 /// ) -> Result<CommitResult<CreateTable, Declarative>> {
@@ -205,7 +203,7 @@ pub struct DeclarativeCommit;
 ///         .with_table_properties([("app.version", "1")])
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
 ///     txn.add_files_ref(adds)?;
-///     Ok(txn.commit_declarative(engine, executor)?)
+///     Ok(txn.commit_declarative(engine)?)
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -361,7 +359,7 @@ pub struct ImperativeCannotUpdateDeletionVectorsRef;
 /// use delta_kernel::Engine;
 ///
 /// fn commit(txn: Transaction, engine: &dyn Engine, executor: &dyn PlanExecutor) {
-///     txn.commit_declarative(engine, executor);
+///     txn.commit_declarative(engine);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]

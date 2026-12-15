@@ -37,9 +37,9 @@ impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
     ///
     /// See [`Transaction::commit`] for result semantics and validation requirements.
-    /// The executor runs plans against retained relations, which must remain valid for the duration
-    /// of the transaction (see [`Declarative`]). `engine` reads the table metadata needed to
-    /// prepare the commit.
+    /// The engine's plan executor runs plans against retained relations, which must remain valid
+    /// for the duration of the transaction (see [`Declarative`]). The engine also reads the table
+    /// metadata needed to prepare the commit.
     ///
     /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
     /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
@@ -72,8 +72,9 @@ impl<S> Transaction<S, Declarative> {
     pub(crate) fn commit_declarative(
         self,
         engine: &dyn Engine,
-        executor: &dyn PlanExecutor,
     ) -> Result<CommitResult<S, Declarative>> {
+        let executor = engine.require_plan_executor()?;
+        let executor = executor.as_ref();
         let commit_start = Instant::now();
 
         // === Pre-commit validation ===
@@ -105,7 +106,7 @@ impl<S> Transaction<S, Declarative> {
         )?;
         let prepare_duration = commit_start.elapsed();
         let (commit_response, committer_duration) =
-            self.perform_commit(executor, actions, commit_metadata);
+            self.perform_commit(engine, actions, commit_metadata);
 
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
@@ -157,13 +158,13 @@ impl<S> Transaction<S, Declarative> {
     /// Submits actions and returns the committer's response with its elapsed time.
     fn perform_commit(
         &self,
-        executor: &dyn PlanExecutor,
+        engine: &dyn Engine,
         actions: Vec<RelationRef>,
         commit_metadata: CommitMetadata,
     ) -> (KernelResult<CommitResponse>, Duration) {
         let committer_start = Instant::now();
         let commit_response = self.committer.commit_declarative(
-            executor,
+            engine,
             Box::new(actions.into_iter()),
             commit_metadata,
         );
@@ -805,7 +806,6 @@ mod tests {
         // GIVEN: A declarative create-table transaction with no staged data files.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default();
         let txn = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
@@ -816,9 +816,7 @@ mod tests {
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
 
         // WHEN: The create-table transaction commits.
-        let committed = txn
-            .commit_declarative(&engine, &executor)?
-            .unwrap_committed();
+        let committed = txn.commit_declarative(&engine)?.unwrap_committed();
 
         // THEN: The result has initial maintenance counts and no post-commit snapshot.
         assert_eq!(committed.commit_version(), 0);
@@ -844,9 +842,7 @@ mod tests {
             .build(&engine, Box::new(FileSystemCommitter::new()))?;
 
         // WHEN: The existing-table transaction commits.
-        let committed = txn
-            .commit_declarative(&engine, &executor)?
-            .unwrap_committed();
+        let committed = txn.commit_declarative(&engine)?.unwrap_committed();
 
         // THEN: Both maintenance counts advance from the read snapshot, without returning one.
         assert_eq!(committed.commit_version(), expected_version);
@@ -873,7 +869,6 @@ mod tests {
         // format.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default();
         let committer = FailingCommitter::terminal();
         let calls = committer.calls.clone();
         let mut txn = create_table(
@@ -912,7 +907,7 @@ mod tests {
         }
 
         // WHEN: Commit preparation encounters the error.
-        let error = txn.commit_declarative(&engine, &executor).unwrap_err();
+        let error = txn.commit_declarative(&engine).unwrap_err();
 
         // THEN: The committer is never called and no commit file is created.
         assert!(error.to_string().contains(expected), "{error}");

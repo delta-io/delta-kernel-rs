@@ -9,7 +9,7 @@ use super::publish_types::PublishMetadata;
 #[cfg(feature = "declarative-plans")]
 use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{PlanExecutor, RelationRef};
+use crate::plans::RelationRef;
 use crate::{
     Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
     WinningCommits,
@@ -91,13 +91,14 @@ impl Committer for FileSystemCommitter {
     )]
     fn commit_declarative(
         &self,
-        executor: &dyn PlanExecutor,
+        engine: &dyn Engine,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
+        let executor = engine.require_plan_executor()?;
         let version = commit_metadata.version();
         let path = commit_metadata.published_commit_path()?;
-        let result = write_commit_json_declarative(executor, actions, path);
+        let result = write_commit_json_declarative(executor.as_ref(), actions, path);
         Self::commit_response(result, version)
     }
 
@@ -153,6 +154,8 @@ mod tests {
     use super::*;
     use crate::actions::{LOG_METADATA_SCHEMA, Metadata, Protocol};
     use crate::committer::{CommitProtocolMetadata, CommitType};
+    #[cfg(feature = "declarative-plans")]
+    use crate::engine::DelegatingEngine;
     #[cfg(feature = "declarative-plans")]
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
@@ -260,8 +263,11 @@ mod tests {
                 let executor = SyncPlanExecutor::new(Some(storage));
                 let actions =
                     executor.create_ref("commit-actions", LOG_METADATA_SCHEMA.clone(), batch)?;
+                let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
+                    .with_storage_handler(engine.storage_handler())
+                    .with_plan_executor(Arc::new(executor));
                 committer.commit_declarative(
-                    &executor,
+                    &engine,
                     Box::new(std::iter::once(actions)),
                     commit_metadata,
                 )
