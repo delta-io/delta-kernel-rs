@@ -161,6 +161,15 @@ static ADD_FILE_TAGS_FIELD: LazyLock<StructField> = LazyLock::new(|| {
 static ADD_FILE_CLUSTERING_PROVIDER_FIELD: LazyLock<StructField> =
     LazyLock::new(|| StructField::nullable(CLUSTERING_PROVIDER_NAME, DataType::STRING));
 
+/// Returns the optional staged add-file column names.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn optional_add_files_field_names() -> [&'static str; 2] {
+    [
+        ADD_FILE_TAGS_FIELD.name(),
+        ADD_FILE_CLUSTERING_PROVIDER_FIELD.name(),
+    ]
+}
+
 static TAGS_ADD_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     ..(BASE_ADD_FILES_SCHEMA.fields().cloned()),
     (&ADD_FILE_TAGS_FIELD),

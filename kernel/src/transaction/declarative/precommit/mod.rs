@@ -36,13 +36,14 @@ use checks::{
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use crate::expressions::{ColumnName, Expression, StructData, col, null_lit};
+use crate::expressions::{ColumnName, Expression, StructData, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
 use crate::scan::log_replay::CLUSTERING_PROVIDER_NAME;
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::StructPatchBuilder;
+use crate::transaction::optional_add_files_field_names;
 use crate::{KernelError, KernelResult};
 
 /// Checks selected from the transaction's effective configuration, in validation order.
@@ -173,51 +174,30 @@ fn build_input(
     );
     let add_type = schema.field_at(&ColumnName::new(["add"]))?.data_type();
     let remove_type = schema.field_at(&ColumnName::new(["remove"]))?.data_type();
-    // The staged add schema makes clusteringProvider optional. A relation without the column
-    // projects NULL and is validated against the add type without that field.
-    let unclustered_add_type = StructPatchBuilder::<StructField>::new()
-        .drop_at(["add"], CLUSTERING_PROVIDER_NAME)
-        .build(&schema)?
-        .field_at(&ColumnName::new(["add"]))?
-        .data_type()
-        .clone();
+    let (DataType::Struct(add_fields), DataType::Struct(remove_fields)) = (add_type, remove_type)
+    else {
+        return Err(KernelError::internal_error("Expected an action struct"));
+    };
     let mut inputs = Vec::new();
     for relation in adds {
-        let has_provider = relation.schema().contains(CLUSTERING_PROVIDER_NAME);
-        let provider = if has_provider {
-            col!("clusteringProvider")
-        } else {
-            null_lit(DataType::STRING)
-        };
         let row = Expression::struct_from([
-            Expression::struct_from([
-                col!("path"),
-                col!("partitionValues"),
-                col!("size"),
-                col!("modificationTime"),
-                col!("stats"),
-                provider,
-            ]),
+            project_action(relation, add_fields),
             null_lit(remove_type.clone()),
         ]);
-        let required = if has_provider {
-            add_type
-        } else {
-            &unclustered_add_type
-        };
-        inputs.push(relation_input(relation, row, required, &schema)?);
-    }
-    let remove_row = Expression::struct_from([
-        null_lit(add_type.clone()),
-        Expression::struct_from([col!("path"), col!("size")]),
-    ]);
-    for relation in removes {
         inputs.push(relation_input(
             relation,
-            remove_row.clone(),
-            remove_type,
+            row,
+            add_fields,
+            &optional_add_files_field_names(),
             &schema,
         )?);
+    }
+    for relation in removes {
+        let row = Expression::struct_from([
+            null_lit(add_type.clone()),
+            project_action(relation, remove_fields),
+        ]);
+        inputs.push(relation_input(relation, row, remove_fields, &[], &schema)?);
     }
     if inputs.is_empty() {
         PlanBuilder::values(schema, vec![])
@@ -226,19 +206,33 @@ fn build_input(
     }
 }
 
+/// Projects each action field from the relation. A field the relation omits projects NULL.
+fn project_action(relation: &RelationRef, action: &StructType) -> Expression {
+    Expression::struct_from(action.fields().map(|field| {
+        if relation.schema().contains(field.name()) {
+            Expression::column([field.name()])
+        } else {
+            null_lit(field.data_type().clone())
+        }
+    }))
+}
+
 /// Validates a relation's action columns against the input schema and projects its action row.
 fn relation_input(
     relation: &RelationRef,
     row: Expression,
-    action_type: &DataType,
+    action: &StructType,
+    optional_fields: &[&str],
     schema: &SchemaRef,
 ) -> KernelResult<PlanBuilder> {
-    let DataType::Struct(required) = action_type else {
-        return Err(KernelError::internal_error("Expected an action struct"));
-    };
-    let leaves = required.leaves(None);
+    let leaves = action.leaves(None);
     let (columns, types) = leaves.as_ref();
     for (column, expected) in columns.iter().zip(types) {
+        if column.path().first().is_some_and(|name| {
+            optional_fields.contains(&name.as_str()) && !relation.schema().contains(name)
+        }) {
+            continue;
+        }
         let actual = relation.schema().field_at(column)?.data_type();
         // Reading without widening accepts non-nullable map values where the input schema
         // expects nullable values.

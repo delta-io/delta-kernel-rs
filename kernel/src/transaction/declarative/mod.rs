@@ -774,12 +774,15 @@ mod tests {
     }
 
     #[rstest]
+    #[case::absent(false, None)]
+    #[case::null(true, None)]
+    #[case::set(true, Some("custom"))]
     fn clustering_provider_requires_table_feature(
+        #[case] has_column: bool,
+        #[case] provider: Option<&str>,
         #[values(false, true)] clustered: bool,
-        #[values(None, Some("custom"))] provider: Option<&str>,
     ) -> Result<()> {
-        // GIVEN: a table with or without the clustering feature and a staged add with a set or
-        // NULL clusteringProvider.
+        // GIVEN: a table and a staged add with an absent, NULL, or set clusteringProvider.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let layout = if clustered {
             DataLayout::clustered(["id"])
@@ -798,7 +801,7 @@ mod tests {
         let schema = Arc::new(
             SchemaStructPatchBuilder::new()
                 .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
-                .build(add_files_schema_with(false, true))?,
+                .build(add_files_schema_with(false, has_column))?,
         );
         let stats = clustered.then(|| {
             json!({
@@ -808,14 +811,16 @@ mod tests {
                 "maxValues": {"id": 2},
             })
         });
-        let row = json!({
+        let mut row = json!({
             "path": "file",
             "partitionValues": {},
             "size": 1,
             "modificationTime": 1,
             "stats": stats,
-            "clusteringProvider": provider,
         });
+        if has_column {
+            row["clusteringProvider"] = json!(provider);
+        }
         let executor = SyncPlanExecutor::default().get_scoped();
         txn.add_files_ref(stage_rows(&executor, schema, [row])?)?;
 
