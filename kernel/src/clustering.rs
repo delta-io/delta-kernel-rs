@@ -106,11 +106,17 @@ pub(crate) fn validate_clustering_columns(
         match field.data_type() {
             DataType::Primitive(ptype) if is_skipping_eligible_datatype(ptype) => {}
             dt => {
-                return Err(KernelError::generic(format!(
+                // TODO(#3421): Remove the legacy Generic source after the error migration.
+                let source = KernelError::generic(format!(
                     "Clustering column '{col}' has unsupported type '{dt}'. \
                      Supported types: Byte, Short, Integer, Long, Float, Double, \
                      Decimal, Date, Timestamp, TimestampNtz, String"
-                ))
+                ));
+                return Err(DeltaError::clustering_column_data_type_not_supported(
+                    col,
+                    dt,
+                    Some(Box::new(source)),
+                )
                 .into());
             }
         }
