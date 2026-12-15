@@ -305,6 +305,16 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertIn("A retained claim.", github.issues[1]["body"])
         self.assertIn("PR title.", github.issues[2]["body"])
 
+    def test_long_paths_reuse_the_original_unanchored_discussion(self):
+        github = FakeGitHub()
+        original = publish(github, [finding(line=None)])["findings"][0]
+        for length, delivery in ((501, "reused"), (500, "new")):
+            with self.subTest(length=length):
+                entry = dict(finding(), path="a" * length)
+                posted = publish(github, [entry])["findings"][0]
+                self.assertEqual(posted["delivery"], delivery)
+                self.assertEqual(posted["url"] == original["url"], delivery == "reused")
+
     def test_rejected_inline_finding_uses_visible_fallback(self):
         github = FakeGitHub()
         github.failures["Nit1"] = "reject"

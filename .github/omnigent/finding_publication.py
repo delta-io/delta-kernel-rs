@@ -74,6 +74,9 @@ def collect_findings(report: dict) -> list[dict[str, Any]]:
     """Deduplicate the validated in-scope findings using the published discussion identity."""
     fingerprints = {}
     for entry in report["findings"]:
+        # Previous publications fingerprinted paths over 500 characters as unanchored.
+        if entry["path"] and len(entry["path"]) > 500:
+            entry = dict(entry, path=None, line=None, side=None)
         category = entry["id"].rstrip("0123456789")
         severity = "Should Fix" if category == "ShouldFix" else category
         body = entry["body"].strip()

@@ -749,6 +749,8 @@ class ReviewScopeTest(unittest.TestCase):
         # THEN: Check both complete patches and their unique lines to detect partial leaks.
         for role, task in tasks.items():
             with self.subTest(role=role):
+                for delimiter in ("AI_REVIEW_START_", "AI_REVIEW_END_"):
+                    self.assertEqual(task.count(delimiter), int(role == "orchestrator"))
                 extra = role == "docs-reviewer" and mode != "full"
                 needs_full = mode == "full" or extra
                 self.assertEqual(task.count(full), int(needs_full))
