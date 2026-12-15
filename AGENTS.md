@@ -52,6 +52,14 @@ Use crate manifests for package and feature inventories, and the Delta protocol 
 rules. An explanation involving several APIs can still belong in module or type rustdoc; neither
 the number of APIs nor the length alone determines its home.
 
+Use `# Feature Limitations` for API restrictions involving table features, table properties,
+protocol modes, or Cargo feature gates. State required and unsupported combinations and when they
+are checked; distinguish protocol support from property-based enablement. Document shared gates
+once on the owning type or module, and link from affected methods alongside their local exceptions.
+Keep cost and scheduling guidance in a separate `# Performance` section. Update the owning sections
+in the same PR when those limitations change; do not add empty sections or copy a support matrix
+into each API's docs.
+
 For example, document how to use `Snapshot::checkpoint` and its caller requirements in the method's
 rustdoc. Explain how the checkpoint APIs work together in module docs. Use the guide for a
 connector's maintenance workflow, including scheduling and operational choices, with links to the
