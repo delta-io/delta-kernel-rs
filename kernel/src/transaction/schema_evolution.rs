@@ -920,6 +920,34 @@ mod tests {
         assert_eq!(names, vec!["alpha", "beta", "gamma"]);
     }
 
+    #[rstest]
+    fn missing_max_column_id_preserves_protocol_source(
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
+    ) {
+        let error = apply_schema_operations(
+            simple_schema(),
+            vec![add_col("new", true)],
+            mode,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET");
+        assert_eq!(error.parameters()[0].value(), COLUMN_MAPPING_MAX_COLUMN_ID);
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::InvalidProtocol(_)
+        ));
+        assert!(source.to_string().contains("Column mapping is enabled but"));
+    }
+
     // === Column mapping tests ===
 
     #[rstest]
@@ -961,27 +989,6 @@ mod tests {
         assert_eq!(get_cm_id(added), expected_id);
         assert!(get_physical_name(added).starts_with("col-"));
         assert_eq!(result.new_max_column_id, Some(expected_id));
-    }
-
-    #[test]
-    fn add_column_without_max_column_id_fails_when_mapping_enabled() {
-        let ops = vec![SchemaOperation::add_column(
-            None,
-            StructField::nullable("email", DataType::STRING),
-        )];
-        let err = apply_schema_operations(
-            simple_schema(),
-            ops,
-            ColumnMappingMode::Name,
-            None,
-            false, /* cdf_enabled */
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            crate::Error::Kernel(KernelError::InvalidProtocol(_))
-        ));
-        assert!(err.to_string().contains("maxColumnId"));
     }
 
     /// Multiple columns added in a single ALTER on a CM table: each must get a distinct ID
