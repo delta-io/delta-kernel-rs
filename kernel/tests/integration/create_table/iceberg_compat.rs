@@ -87,7 +87,7 @@ fn v3_create_table_rejects_void_column(#[case] void_field: StructField) -> Kerne
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("does not support type at column") && err.contains("(void)"),
+        err.contains("does not support the data type") && err.contains("void"),
         "expected V3 allowlist rejection of the void column, got: {err}",
     );
     Ok(())
@@ -117,7 +117,7 @@ fn v3_create_table_rejects_interval_column(
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("does not support type at column"),
+        err.contains("does not support the data type"),
         "expected V3 allowlist rejection of the interval column, got: {err}",
     );
     Ok(())

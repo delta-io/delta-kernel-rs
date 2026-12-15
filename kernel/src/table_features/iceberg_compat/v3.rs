@@ -27,9 +27,13 @@ pub(crate) const V3_VALIDATOR: IcebergCompatValidator = IcebergCompatValidator {
 
 const V3_CHECKS: &[IcebergCompatCheck] = &[
     IcebergCompatCheck::always(check_v3_supported_types),
-    IcebergCompatCheck::always(check_no_legacy_nested_ids),
-    IcebergCompatCheck::write_only(iceberg_compat_v3_type_changes_validation),
-    IcebergCompatCheck::write_only(iceberg_compat_v3_column_defaults_validation),
+    IcebergCompatCheck::always(|tc| check_no_legacy_nested_ids(tc).map_err(crate::Error::Kernel)),
+    IcebergCompatCheck::write_only(|tc| {
+        iceberg_compat_v3_type_changes_validation(tc).map_err(crate::Error::Kernel)
+    }),
+    IcebergCompatCheck::write_only(|tc| {
+        iceberg_compat_v3_column_defaults_validation(tc).map_err(crate::Error::Kernel)
+    }),
 ];
 
 pub(super) fn is_v3_supported_type(dt: &DataType) -> bool {
