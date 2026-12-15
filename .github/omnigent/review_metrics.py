@@ -204,17 +204,14 @@ def result_summary(events):
         checker = event["event"] == "checker"
         role = "disprove-reviewer" if checker else label(event.get("role"), roles())
         attempt = event.get("attempt")
-        if isinstance(attempt, str) and attempt:
-            if attempt in seen:
-                continue
-            seen.add(attempt)
-        else:
-            # A delivery without an ID could be a replay of any prior response.
+        # A delivery without an ID could be a replay of any prior response.
+        if not isinstance(attempt, str) or not attempt or attempt in seen:
             continue
+        seen.add(attempt)
         counts[role] += 1
-        state = "n/a" if checker else {True: "valid", False: "invalid"}.get(
-            event.get("valid") if type(event.get("valid")) is bool else None, UNKNOWN
-        )
+        state = "n/a" if checker else UNKNOWN
+        if not checker and isinstance(event.get("valid"), bool):
+            state = "valid" if event["valid"] else "invalid"
         lines.append(f"{role} | {counts[role]} | {state} | {number(event, 'gaps')} | "
                      f"{number(event, 'full')} | {number(event, 'preview')}")
     if not counts:
