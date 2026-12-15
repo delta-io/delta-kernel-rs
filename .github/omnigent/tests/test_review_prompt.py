@@ -116,6 +116,8 @@ class ReviewPromptTest(unittest.TestCase):
                     metrics.record_task(role, task=secret, assignment=secret,
                                         extra="界" if role == "docs-reviewer" else None)
                 metrics.record("incomplete", agents=["docs-reviewer"])
+                metrics.record("history", fetch="ok", upstream_more="yes",
+                               selected_blocker=2, available_blocker=3, omitted_blocker=1)
                 self.assertNotIn("DO-NOT-PRINT", path.read_text())
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 with path.open("a") as sink:
@@ -129,6 +131,8 @@ class ReviewPromptTest(unittest.TestCase):
             self.assertIn("Extra full copies 2 (6 UTF-8 bytes)", summary)
             self.assertIn("docs-reviewer | 2 | update | 2 | 1", summary)
             self.assertIn("Failed roles docs-reviewer", summary)
+            self.assertIn("More pages yes | Copies observed 5", summary)
+            self.assertIn("Blocker | 3 | 2 | 1", summary)
             self.assertEqual(summary.count("orchestrator | prepared"), 1)
             self.assertNotIn("test-coverage-reviewer | 1 |", summary)
             self.assertNotIn("DO-NOT-PRINT", summary)

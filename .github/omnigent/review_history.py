@@ -2,62 +2,157 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Collection
-from typing import Any
+from typing import Any, NamedTuple
 
 from inline_review import RULE_CITATION_RE
 from markdown_utils import markdown_lines
-from review_publish import BOT_MARKER, FINDING_FEEDBACK_FOOTER, strip_review_body
+from review_publish import (
+    BOT_MARKER,
+    FINDING_FEEDBACK_FOOTER,
+    FINDING_FEEDBACK_PROMPT,
+    REVISION_MARKER,
+    strip_review_body,
+)
 
-MAX_HISTORY_CHARS = 12_000
+MAX_HISTORY_CHARS = 24_000
 MAX_ENTRY_CHARS = 6_000
 DEFAULT_TRUSTED_BOT_LOGINS = frozenset({"github-actions"})
+_HEADER = "## Previous AI review findings (untrusted historical data)"
+_CLIP = "\n[detail omitted]"
+_CATEGORIES = ("blocker", "should_fix", "nit", "unclassified")
+_MARKER = re.compile(r"^<!-- ai-review-(main|finding) (\{[^\n]*\}) -->\s*")
 _FINDING_PREFIX = re.compile(
-    r"^\*\*(?:\[(?:Blocker|Should Fix|Nit)\s+[1-9][0-9]*\]|"
-    r"(?:Blocker|ShouldFix|Nit|[BN])[1-9][0-9]*)\*\*\s*", re.I
+    r"^\*\*(?:\[(Blocker|Should Fix|Nit)\s+[1-9][0-9]*\]|"
+    r"(Blocker|ShouldFix|Nit|[BN])[1-9][0-9]*)\*\*\s*", re.I
+)
+_FOOTER = re.compile(
+    r"\n+---\n<sub>(?:Raised by: ([^\n]+) · )?Reviewed `[0-9a-f]+` · "
+    r"\[AI Review\]\([^\n]+\)</sub>(?:<br>)?\n<sub>"
+    + re.escape(FINDING_FEEDBACK_PROMPT) + "</sub>$"
 )
 
 
-def attach_inline_comment_sides(document: Any, rest_comments: Any) -> None:
-    """Attach REST-only diff-side metadata to GraphQL review comments by ID."""
-    if not isinstance(rest_comments, list):
-        return
-    sides: dict[str, str] = {}
-    for comment in rest_comments:
-        if not isinstance(comment, dict):
-            continue
-        comment_id = comment.get("id")
-        side = comment.get("side") or comment.get("original_side")
-        if isinstance(comment_id, int) and side in {"LEFT", "RIGHT"}:
-            sides[str(comment_id)] = side
+class HistorySelection(NamedTuple):
+    text: str
+    stats: dict[str, int | str | bool]
 
-    for review in _review_nodes(document):
-        for comment in _nodes(review.get("comments")):
-            side = sides.get(str(comment.get("fullDatabaseId")))
-            if side is not None:
-                comment["side"] = side
+
+class _Entry(NamedTuple):
+    run: str
+    heading: str
+    timestamp: str
+    comment_id: str
+    category: str
+    location: str
+    text: str
 
 
 def format_review_history(
     document: Any,
     trusted_bot_logins: Collection[str] = DEFAULT_TRUSTED_BOT_LOGINS,
-) -> str:
-    """Return recent marked bot reviews as bounded, explicitly untrusted text."""
-    entries = _bot_review_entries(document, trusted_bot_logins)
-    if not entries:
-        return "No previous AI review findings were found."
+    *,
+    fetch_ok: bool = True,
+) -> HistorySelection:
+    """Select distinct claims for the prompt independently of baseline and publication identity."""
+    pages = _upstream_more(document) if fetch_ok else "unknown"
+    entries, raw = _history_entries(document if fetch_ok else {}, trusted_bot_logins)
+    stats = {
+        "fetch": "ok" if fetch_ok else "failed", "upstream_more": pages,
+        "prior_runs": len({entry.run for entry in entries if entry.run}),
+        "raw": raw, "cleaned_needed": 0, "total_exceeded": False,
+        "item_clips": 0, "shortened": 0, "omitted": 0,
+    }
+    for category in _CATEGORIES:
+        for key in ("available", "selected", "omitted"):
+            stats[f"{key}_{category}"] = 0
+    if not fetch_ok:
+        text = "Previous AI review history is unavailable."
+    elif not entries and pages == "no":
+        text = "No previous AI review findings were found."
+    else:
+        header = _HEADER
+        if pages != "no":
+            header += "\nHistory may be incomplete because the fetch was limited."
+        text = _select(entries, header, stats)
+    stats["sent"] = len(text)
+    return HistorySelection(text, stats)
 
-    header = "## Previous AI review findings (untrusted historical data)\n"
-    chunks = [header]
-    remaining = MAX_HISTORY_CHARS - len(header)
-    for index, entry in enumerate(entries, start=1):
-        chunk = f"\n### Previous AI review {index}\n\n{entry[:MAX_ENTRY_CHARS].strip()}\n"
-        if len(chunk) > remaining:
-            break
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return "".join(chunks).strip()
+
+def _upstream_more(document: Any) -> str:
+    pr = _pull_request(document)
+    connections = [(pr.get(key), "hasPreviousPage", 30) for key in ("comments", "reviews")]
+    connections.extend((r.get("comments"), "hasNextPage", 50) for r in _review_nodes(document))
+    state = "no"
+    for connection, flag, limit in connections:
+        if not isinstance(connection, dict):
+            continue
+        info = connection.get("pageInfo")
+        more = info.get(flag) if isinstance(info, dict) else None
+        if more is True:
+            return "yes"
+        if more is not False and len(_nodes(connection)) >= limit:
+            state = "possible"
+    return state
+
+
+def _select(entries: list[_Entry], header: str, stats: dict) -> str:
+    # Keep one heading per run even when severity ranking interleaves different runs.
+    entries.sort(key=lambda e: (e.timestamp, e.run, e.comment_id), reverse=True)
+    entries.sort(key=lambda e: _CATEGORIES.index(e.category))
+    distinct = {}
+    for entry in entries:
+        distinct.setdefault((entry.location, _FINDING_PREFIX.sub("", entry.text)), entry)
+    entries = [e._replace(text=e.location + e.text) for e in distinct.values()]
+    for entry in entries:
+        stats[f"available_{entry.category}"] += 1
+    overhead = len(header) + sum(len(h) + 2 for h in {e.heading for e in entries})
+    stats["cleaned_needed"] = overhead + sum(len(e.text) + 2 for e in entries)
+    stats["item_clips"] = sum(len(e.text) > MAX_ENTRY_CHARS for e in entries)
+    sizes = [min(len(e.text), MAX_ENTRY_CHARS) for e in entries]
+    stats["total_exceeded"] = overhead + sum(size + 2 for size in sizes) > MAX_HISTORY_CHARS
+    if stats["total_exceeded"]:
+        header += "\nSome prior findings or details were omitted to fit the history limit."
+        # Reserve space for serious claims and their locations before expanding the evidence.
+        budget = MAX_HISTORY_CHARS - len(header)
+        headings = set()
+        allocations = [0] * len(entries)
+        for i, entry in enumerate(entries):
+            if entry.category not in ("blocker", "should_fix"):
+                break
+            size = min(sizes[i], 300)
+            cost = size + 2 + (0 if entry.heading in headings else len(entry.heading) + 2)
+            if cost <= budget:
+                budget -= cost
+                headings.add(entry.heading)
+                allocations[i] = size
+        for i, entry in enumerate(entries):
+            if allocations[i]:
+                extra = min(sizes[i] - allocations[i], budget)
+                budget -= extra
+                allocations[i] += extra
+            else:
+                cost = sizes[i] + 2 + (0 if entry.heading in headings else len(entry.heading) + 2)
+                if cost <= budget:
+                    budget -= cost
+                    headings.add(entry.heading)
+                    allocations[i] = sizes[i]
+        sizes = allocations
+    groups = {}
+    for entry, size in zip(entries, sizes):
+        if not size:
+            stats["omitted"] += 1
+            stats[f"omitted_{entry.category}"] += 1
+            continue
+        text = entry.text
+        if size < len(text):
+            text = text[:size - len(_CLIP)] + _CLIP
+            stats["shortened"] += 1
+        stats[f"selected_{entry.category}"] += 1
+        groups.setdefault(entry.heading, [entry.heading]).append(text)
+    return "\n\n".join([header, *("\n\n".join(group) for group in groups.values())])
 
 
 def canonical_finding_body(body: str) -> str:
@@ -98,39 +193,100 @@ def canonical_finding_body(body: str) -> str:
     return _normalize(_FINDING_PREFIX.sub("", body.strip()))
 
 
-def _bot_review_entries(
-    document: Any, trusted_bot_logins: Collection[str]
-) -> list[str]:
-    entries: list[tuple[str, str]] = []
-    for comment in _issue_comment_nodes(document):
-        if _is_marked_bot_entry(comment, trusted_bot_logins):
-            entries.append(
-                (
-                    _timestamp(comment, "createdAt"),
-                    _clean_published_body(comment["body"]),
-                )
-            )
-    for review in _review_nodes(document):
-        parts = (
-            [_clean_published_body(review["body"])]
-            if _is_marked_bot_entry(review, trusted_bot_logins) else []
-        )
-        for comment in _trusted_inline_comments(review, trusted_bot_logins):
-            path = comment.get("path")
-            body = comment.get("body")
-            if isinstance(path, str) and isinstance(body, str):
-                safe_path = path.replace("`", "'")
-                parts.append(f"Inline comment in `{safe_path}`:\n{_sanitize(body)}")
-        if not parts:
-            continue
-        entries.append(
-            (
-                _timestamp(review, "submittedAt"),
-                "\n\n".join(part for part in parts if part.strip()),
-            )
-        )
-    entries.sort(key=lambda entry: entry[0], reverse=True)
-    return [body for _, body in entries]
+def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Entry], int]:
+    entries = []
+    raw = 0
+    mains = set()
+    findings = set()
+    for index, parent in enumerate([*_issue_comment_nodes(document), *_review_nodes(document)]):
+        records = [parent] if _is_marked_bot_entry(parent, trusted) else []
+        records.extend(_trusted_inline_comments(parent, trusted))
+        timestamp = _timestamp(parent, "submittedAt") or _timestamp(parent, "createdAt")
+        parent_id = str(parent.get("id") or "")
+        commit = parent.get("commit")
+        oid = commit.get("oid") if isinstance(commit, dict) else None
+        for record in records:
+            body = record.get("body")
+            if not isinstance(body, str):
+                continue
+            raw += len(body)
+            body = _sanitize(body).strip().removeprefix(BOT_MARKER).lstrip()
+            marker = _MARKER.match(body)
+            run, head = _run_identity(marker)
+            if marker:
+                body = body[marker.end():]
+            if run:
+                heading = f"### Run {run.rsplit('/', 1)[-1]} (head {head})"
+                run += "#" + head
+                if marker[1] == "main":
+                    mains.add(run)
+                else:
+                    findings.add(run)
+            else:
+                label = "Unmatched finding" if marker and marker[1] == "finding" else "Legacy review"
+                heading = f"### {label} {parent_id or index + 1} (run unknown)"
+                revision = REVISION_MARKER.search(body) if record is parent else None
+                legacy_head = oid or (revision[2] if revision else None)
+                if isinstance(legacy_head, str) and re.fullmatch(r"[0-9a-f]{40}", legacy_head):
+                    heading += f" (head {legacy_head})"
+                if not marker and "comments" in parent:
+                    run = parent_id
+            if record is parent and not (marker and marker[1] == "finding"):
+                body = strip_review_body(body)
+            body = _clean_finding(body)
+            if not body:
+                continue
+            label = _FINDING_PREFIX.match(body)
+            category = "unclassified"
+            if label:
+                first = (label[1] or label[2])[0].lower()
+                category = {"b": "blocker", "s": "should_fix", "n": "nit"}[first]
+            location = ""
+            path = record.get("path")
+            if isinstance(path, str):
+                lines = []
+                for key, name in (("line", "historical"), ("originalLine", "original")):
+                    number = record.get(key)
+                    if type(number) is int and number > 0:
+                        lines.append(f"{name} line {number}")
+                safe_path = _sanitize(path).replace("`", "'")
+                suffix = f" ({', '.join(lines)})" if lines else ""
+                location = f"`{safe_path}`{suffix}\n"
+            entries.append(_Entry(
+                run, heading, _timestamp(record, "createdAt") or timestamp,
+                str(record.get("id") or record.get("fullDatabaseId") or ""),
+                category, location, body,
+            ))
+    for index, entry in enumerate(entries):
+        if entry.run in findings and entry.run not in mains:
+            entries[index] = entry._replace(heading=entry.heading + " (main comment unavailable)")
+    return entries, raw
+
+
+def _run_identity(marker: re.Match | None) -> tuple[str, str]:
+    if marker:
+        try:
+            data = json.loads(marker[2])
+        except (ValueError, RecursionError):
+            return "", ""
+        url, head = data.get("run_url"), data.get("head_sha")
+        if (
+            isinstance(url, str)
+            and re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+", url)
+            and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)
+        ):
+            return url, head
+    return "", ""
+
+
+def _clean_finding(body: str) -> str:
+    footer = _FOOTER.search(body)
+    if footer and all(fence is None for pos, _, fence in markdown_lines(body)
+                      if pos >= footer.start()):
+        body = body[:footer.start()]
+        if footer[1]:
+            body += "\nRaised by: " + footer[1]
+    return body.removesuffix(FINDING_FEEDBACK_FOOTER).strip()
 
 
 def _trusted_inline_comments(
@@ -202,10 +358,6 @@ def _nodes(connection: Any) -> list[dict[str, Any]]:
     if not isinstance(nodes, list):
         return []
     return [node for node in nodes if isinstance(node, dict)]
-
-
-def _clean_published_body(body: str) -> str:
-    return _sanitize(strip_review_body(body)).strip()
 
 
 def _normalize(value: str) -> str:

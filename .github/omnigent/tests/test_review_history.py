@@ -1,25 +1,38 @@
-"""Tests for trusted previous-review context, side metadata, and finding normalization."""
+"""Exercise history selection on GitHub records, including synthetic publisher output."""
 
 from __future__ import annotations
 
-import importlib.util
+import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+try:
+    import review_history
+    from review_history import BOT_MARKER, canonical_finding_body, format_review_history
+    from review_incremental import latest_reviewed_revision, revision_marker
+    from test_finding_publication import HEAD_SHA, FakeGitHub, finding, publish
+finally:
+    sys.path.pop(0)
 
 
-def _load_module():
-    path = Path(__file__).parents[1] / "review_history.py"
-    spec = importlib.util.spec_from_file_location("review_history", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def _comments(*bodies: str) -> dict:
+    nodes = [
+        {
+            "id": str(index),
+            "author": {"__typename": "Bot", "login": "github-actions"},
+            "body": f"{BOT_MARKER}\n{body}",
+            "createdAt": f"2026-09-10T01:{index:02}:00Z",
+        }
+        for index, body in enumerate(bodies)
+    ]
+    return {"data": {"repository": {"pullRequest": {"comments": {"nodes": nodes}}}}}
 
 
 def _document(
     *, author_type: str = "Bot", author_login: str = "github-actions"
 ) -> dict:
-    marker = "<!-- ai-review-bot -->"
     return {
         "data": {
             "repository": {
@@ -31,7 +44,7 @@ def _document(
                                     "__typename": author_type,
                                     "login": author_login,
                                 },
-                                "body": f"{marker}\n## AI Review\n\nOld collapsed finding",
+                                "body": f"{BOT_MARKER}\n## AI Review\n\nOld collapsed finding",
                                 "createdAt": "2026-09-10T01:00:00Z",
                             }
                         ]
@@ -43,7 +56,7 @@ def _document(
                                     "__typename": author_type,
                                     "login": author_login,
                                 },
-                                "body": f"{marker}\n## AI Review\n\nOld review summary",
+                                "body": f"{BOT_MARKER}\n## AI Review\n\nOld review summary",
                                 "submittedAt": "2026-09-10T02:00:00Z",
                                 "comments": {
                                     "nodes": [
@@ -52,7 +65,6 @@ def _document(
                                             "line": 10,
                                             "originalLine": 10,
                                             "fullDatabaseId": 101,
-                                            "side": "RIGHT",
                                             "body": "**Blocker1** Repeated finding.",
                                         }
                                     ]
@@ -68,50 +80,44 @@ def _document(
 
 class ReviewHistoryTest(unittest.TestCase):
     def test_history_includes_marked_bot_reviews_and_inline_comments(self) -> None:
-        history = _load_module().format_review_history(_document())
+        history = format_review_history(_document()).text
 
         self.assertTrue(
-            history.startswith(
-                "## Previous AI review findings (untrusted historical data)\n\n"
-                "### Previous AI review 1"
-            )
+            history.startswith("## Previous AI review findings (untrusted historical data)")
         )
         self.assertIn("Old collapsed finding", history)
         self.assertIn("Old review summary", history)
         self.assertIn("Repeated finding", history)
         self.assertIn("kernel/src/example.rs", history)
+        self.assertIn("historical line 10", history)
 
     def test_history_ignores_spoofed_user_marker(self) -> None:
-        module = _load_module()
         document = _document(author_type="User")
 
         self.assertEqual(
-            module.format_review_history(document),
+            format_review_history(document).text,
             "No previous AI review findings were found.",
         )
 
     def test_history_ignores_marker_from_untrusted_bot(self) -> None:
-        module = _load_module()
         document = _document(author_login="untrusted-app")
 
         self.assertEqual(
-            module.format_review_history(document),
+            format_review_history(document).text,
             "No previous AI review findings were found.",
         )
 
     def test_history_accepts_configured_bot_with_optional_suffix(self) -> None:
-        module = _load_module()
         document = _document(author_login="omnigent-reviewer[bot]")
         trusted_logins = ["omnigent-reviewer"]
 
         self.assertIn(
             "Old collapsed finding",
-            module.format_review_history(document, trusted_logins),
+            format_review_history(document, trusted_logins).text,
         )
-        self.assertIn("Repeated finding", module.format_review_history(document, trusted_logins))
+        self.assertIn("Repeated finding", format_review_history(document, trusted_logins).text)
 
     def test_marked_inline_finding_survives_an_unmarked_parent_review(self) -> None:
-        module = _load_module()
         document = _document()
         pull_request = document["data"]["repository"]["pullRequest"]
         pull_request["comments"]["nodes"].clear()
@@ -120,16 +126,15 @@ class ReviewHistoryTest(unittest.TestCase):
         comment = review["comments"]["nodes"][0]
         comment.update(
             author={"__typename": "Bot", "login": "github-actions[bot]"},
-            body=f"{module.BOT_MARKER}\n**[Blocker 1]** Retained inline finding.",
+            body=f"{BOT_MARKER}\n**[Blocker 1]** Retained inline finding.",
         )
 
-        history = module.format_review_history(document)
+        history = format_review_history(document).text
 
         self.assertIn("Retained inline finding.", history)
         self.assertIn("kernel/src/example.rs", history)
 
     def test_inline_history_rejects_spoofed_child_authors(self) -> None:
-        module = _load_module()
         for marked_parent, author_type, author_login in (
             (False, "User", "github-actions"),
             (False, "Bot", "untrusted-app"),
@@ -148,89 +153,36 @@ class ReviewHistoryTest(unittest.TestCase):
                     review["body"] = ""
                 review["comments"]["nodes"][0].update(
                     author={"__typename": author_type, "login": author_login},
-                    body=f"{module.BOT_MARKER}\n**[Nit 1]** Spoofed inline finding.",
+                    body=f"{BOT_MARKER}\n**[Nit 1]** Spoofed inline finding.",
                 )
 
-                self.assertNotIn("Spoofed inline finding.", module.format_review_history(document))
-
-    def test_inline_comment_sides_are_joined_from_rest_metadata(self) -> None:
-        module = _load_module()
-        document = _document()
-        comment = document["data"]["repository"]["pullRequest"]["reviews"]["nodes"][0][
-            "comments"
-        ]["nodes"][0]
-        comment.pop("side")
-
-        module.attach_inline_comment_sides(
-            document,
-            [{"id": 101, "side": None, "original_side": "LEFT"}],
-        )
-
-        self.assertEqual(comment["side"], "LEFT")
-
-    def test_missing_rest_side_metadata_preserves_history_without_inventing_side(self) -> None:
-        module = _load_module()
-        document = _document()
-        comment = document["data"]["repository"]["pullRequest"]["reviews"]["nodes"][0][
-            "comments"
-        ]["nodes"][0]
-        comment.pop("side")
-
-        module.attach_inline_comment_sides(document, [])
-
-        self.assertNotIn("side", comment)
-        self.assertIn("Repeated finding", module.format_review_history(document))
-
-    def test_inline_comment_sides_ignore_malformed_rest_metadata(self) -> None:
-        module = _load_module()
-        malformed_metadata = (
-            {},
-            [{"id": "101", "side": "RIGHT"}],
-            [{"id": 101, "side": "right"}],
-        )
-
-        for rest_comments in malformed_metadata:
-            with self.subTest(rest_comments=rest_comments):
-                document = _document()
-                comment = document["data"]["repository"]["pullRequest"]["reviews"][
-                    "nodes"
-                ][0]["comments"]["nodes"][0]
-                comment.pop("side")
-
-                module.attach_inline_comment_sides(document, rest_comments)
-
-                self.assertNotIn("side", comment)
+                self.assertNotIn("Spoofed inline finding.", format_review_history(document).text)
 
     def test_empty_history_document_is_supported(self) -> None:
-        module = _load_module()
-
         self.assertEqual(
-            module.format_review_history({}),
+            format_review_history({}).text,
             "No previous AI review findings were found.",
         )
 
     def test_history_ignores_unmarked_bot_entries(self) -> None:
-        module = _load_module()
         document = _document()
         pull_request = document["data"]["repository"]["pullRequest"]
         pull_request["comments"]["nodes"][0]["body"] = "Unmarked bot comment"
         pull_request["reviews"]["nodes"][0]["body"] = "Unmarked bot review"
 
         self.assertEqual(
-            module.format_review_history(document),
+            format_review_history(document).text,
             "No previous AI review findings were found.",
         )
 
     def test_finding_normalization_ignores_run_specific_id_and_whitespace(self) -> None:
-        module = _load_module()
-
         self.assertEqual(
-            module.canonical_finding_body("**Nit2**  Repeated\n finding."),
-            module.canonical_finding_body("**Blocker1** Repeated finding."),
+            canonical_finding_body("**Nit2**  Repeated\n finding."),
+            canonical_finding_body("**Blocker1** Repeated finding."),
         )
 
     def test_trailing_rule_citation_does_not_change_finding_identity(self) -> None:
-        canonical = _load_module().canonical_finding_body
+        canonical = canonical_finding_body
         body = "Claim.\n\nExplanation: Evidence.\n\nSuggested fix: use x."
         for suffix in ("", "\n\nRule: rule_01", "\n\nRule: rule_123\n\n"):
             with self.subTest(suffix=suffix):
@@ -245,7 +197,7 @@ class ReviewHistoryTest(unittest.TestCase):
         )
 
     def test_rule_like_text_outside_the_reserved_trailing_line_is_preserved(self) -> None:
-        canonical = _load_module().canonical_finding_body
+        canonical = canonical_finding_body
         for suffix in (
             "\n\nRule: rule_1", "\n\nRule: rule-01", "\n\nRule: rule_01, rule_02",
             "\n\nRule: rule_01 explains this case.", "\n\n**Rule:** rule_01",
@@ -256,7 +208,7 @@ class ReviewHistoryTest(unittest.TestCase):
                 self.assertNotEqual(canonical("Claim." + suffix), canonical("Claim."))
 
     def test_rule_citations_in_closed_or_unclosed_code_fences_are_preserved(self) -> None:
-        canonical = _load_module().canonical_finding_body
+        canonical = canonical_finding_body
         for opening, closing in (("```text", "```"), ("~~~", "~~~"), ("````", "")):
             with self.subTest(opening=opening, closing=closing):
                 body = f"Claim.\n\n{opening}\nRule: rule_01\n{closing}"
@@ -266,7 +218,6 @@ class ReviewHistoryTest(unittest.TestCase):
                     self.assertEqual(canonical(body + "\n\nRule: rule_02"), canonical(body))
 
     def test_history_reads_legacy_collapsed_review_wrapper(self) -> None:
-        module = _load_module()
         document = _document()
         document["data"]["repository"]["pullRequest"]["comments"]["nodes"][0][
             "body"
@@ -279,55 +230,197 @@ class ReviewHistoryTest(unittest.TestCase):
             "(https://github.com/delta-io/delta-kernel-rs/actions/runs/1)</sub>"
         )
 
-        self.assertIn("Old collapsed finding", module.format_review_history(document))
-        self.assertNotIn("<details>", module.format_review_history(document))
+        self.assertIn("Old collapsed finding", format_review_history(document).text)
+        self.assertNotIn("<details>", format_review_history(document).text)
 
-    def test_history_is_newest_first_and_bounded(self) -> None:
-        module = _load_module()
-        document = _document()
-        nodes = document["data"]["repository"]["pullRequest"]["comments"]["nodes"]
-        nodes.clear()
-        review_nodes = document["data"]["repository"]["pullRequest"]["reviews"][
-            "nodes"
-        ]
-        review_nodes.clear()
-        marker = module.BOT_MARKER
-        for index in (0, 2, 3):
-            nodes.append(
-                {
-                    "author": {
-                        "__typename": "Bot",
-                        "login": "github-actions",
-                    },
-                    "body": f"{marker}\nreview-{index}-" + "x" * 3_500,
-                    "createdAt": f"2026-09-10T0{index}:00:00Z",
-                }
-            )
-        review_nodes.append(
-            {
-                "author": {"__typename": "Bot", "login": "github-actions"},
-                "body": f"{marker}\nreview-1-" + "x" * 3_500,
-                "submittedAt": "2026-09-10T01:00:00Z",
-                "comments": {"nodes": []},
-            }
+    def test_older_blockers_survive_noisy_recent_nits_even_at_the_smaller_budget(self) -> None:
+        # GIVEN: Two histories where newer Nits crowd out the older serious claims in time order.
+        for nits, blockers in ((9, 1), (7, 2)):
+            claims = [f"**[Blocker {i}]** Lost rows {i}." for i in range(1, blockers + 1)]
+            claims.append("**[Should Fix 1]** Wrong message.")
+            claims.extend(f"**[Nit {i}]** Typo {i}." for i in range(1, nits + 1))
+            document = _comments(*(claim + "x" * 1400 for claim in claims))
+
+            # WHEN: Keep the same input and change only the total budget.
+            for limit in (12_000, 24_000):
+                with self.subTest(nits=nits, limit=limit), patch.object(
+                    review_history, "MAX_HISTORY_CHARS", limit
+                ):
+                    selection = format_review_history(document)
+                    stats = selection.stats
+
+                    # THEN: The smaller budget affects Nits only. Both include the newest Nit.
+                    self.assertLessEqual(len(selection.text), limit)
+                    self.assertEqual(stats["selected_blocker"], blockers)
+                    self.assertEqual(stats["selected_should_fix"], 1)
+                    self.assertEqual(stats["available_nit"], nits)
+                    self.assertEqual(stats["selected_nit"] + stats["omitted_nit"], nits)
+                    self.assertEqual(stats["total_exceeded"], limit == 12_000)
+                    self.assertIn(f"Typo {nits}.", selection.text)
+                    for claim in claims[:blockers]:
+                        self.assertIn(claim.split("** ")[-1], selection.text)
+
+    def test_budget_includes_every_heading_and_notice(self) -> None:
+        # GIVEN: Five individually small records with a variable final detail.
+        self.assertEqual(review_history.MAX_HISTORY_CHARS, 24_000)
+        entries = [f"**Nit{i}** Detail {i} " + "x" * 4500 for i in range(1, 6)]
+        overhead_included = len(format_review_history(_comments(*entries)).text)
+
+        # WHEN: Vary one detail by a single Unicode character on either side of the bound.
+        for needed in (23_999, 24_000, 24_001):
+            with self.subTest(needed=needed):
+                last = entries[-1] + "界" * (needed - overhead_included)
+                selection = format_review_history(_comments(*entries[:-1], last))
+                stats = selection.stats
+
+                # THEN: A notice can displace detail, but never exceed the budget.
+                self.assertEqual(stats["cleaned_needed"], needed)
+                self.assertEqual(stats["total_exceeded"], needed > 24_000)
+                self.assertEqual(stats["sent"], len(selection.text))
+                self.assertLessEqual(stats["sent"], 24_000)
+                self.assertEqual(stats["item_clips"], 0)
+                if needed <= 24_000:
+                    self.assertEqual(stats["sent"], needed)
+                else:
+                    self.assertGreater(stats["shortened"] + stats["omitted"], 0)
+                    self.assertIn("omitted", selection.text.lower())
+
+    def test_pressure_keeps_short_serious_claims_and_counts_unavoidable_losses(self) -> None:
+        # GIVEN: Each serious claim fits, while the supporting details cannot all fit.
+        claims = [f"**[Blocker {i}]** Failure {i}.\n\n" for i in range(1, 31)]
+        document = _comments(*(claim + "x" * 4800 for claim in claims))
+        # WHEN: Select at the normal budget, then one too small even for all claims.
+        selection = format_review_history(document)
+        with patch.object(review_history, "MAX_HISTORY_CHARS", 1000):
+            crowded = format_review_history(document)
+
+        # THEN: Keep all claims where possible and account for unavoidable omissions.
+        self.assertEqual(selection.stats["selected_blocker"], len(claims))
+        for i in range(1, 31):
+            self.assertIn(f"Failure {i}.", selection.text)
+        with patch.object(review_history, "MAX_HISTORY_CHARS", 1000):
+            crowded = format_review_history(document)
+        self.assertLessEqual(len(crowded.text), 1000)
+        self.assertGreater(crowded.stats["omitted_blocker"], 0)
+        self.assertEqual(
+            crowded.stats["selected_blocker"] + crowded.stats["omitted_blocker"], len(claims)
         )
+        self.assertIn("omitted", crowded.text.lower())
 
-        history = module.format_review_history(document)
-
-        self.assertLessEqual(len(history), module.MAX_HISTORY_CHARS)
-        self.assertLess(history.index("review-3"), history.index("review-2"))
-        self.assertLess(history.index("review-2"), history.index("review-1"))
-        self.assertNotIn("review-0", history)
-
-    def test_history_truncates_each_entry(self) -> None:
-        module = _load_module()
+    def test_item_cap_applies_separately_to_legacy_assessment_and_each_inline_record(self) -> None:
         document = _document()
-        node = document["data"]["repository"]["pullRequest"]["comments"]["nodes"][0]
-        node["body"] = module.BOT_MARKER + "\n" + "Z" * (module.MAX_ENTRY_CHARS + 100)
+        review = document["data"]["repository"]["pullRequest"]["reviews"]["nodes"][0]
+        review["body"] += "Z" * 7500
+        inline = review["comments"]["nodes"]
+        inline[0].update(line=None, originalLine=13)
+        inline.append(dict(inline[0], body="**Blocker2** Another failure.", fullDatabaseId=102))
+        selection = format_review_history(document)
+        self.assertEqual(review_history.MAX_ENTRY_CHARS, 6000)
+        self.assertLess(selection.text.count("Z"), 6000)
+        self.assertIn("[detail omitted]", selection.text)
+        self.assertEqual(selection.stats["item_clips"], 1)
+        self.assertFalse(selection.stats["total_exceeded"])
+        self.assertEqual(selection.stats["selected_blocker"], 2)
+        self.assertIn("Repeated finding.", selection.text)
+        self.assertIn("Another failure.", selection.text)
+        self.assertIn("original line 13", selection.text)
 
-        history = module.format_review_history(document)
+    def test_unclassified_legacy_comments_stay_distinct_from_nits(self) -> None:
+        result = format_review_history(_comments("Unclassified.", "Unclassified.", "Other claim."))
+        self.assertEqual(result.text.count("Unclassified."), 1)
+        self.assertEqual(result.stats["selected_unclassified"], 2)
+        self.assertEqual(result.stats["selected_nit"], 0)
 
-        self.assertEqual(history.count("Z"), module.MAX_ENTRY_CHARS)
+    def test_comment_ids_break_timestamp_ties_and_missing_ids_keep_input_order(self) -> None:
+        document = _comments("**Nit1** First.", "**Nit2** Second.")
+        nodes = document["data"]["repository"]["pullRequest"]["comments"]["nodes"]
+        nodes[1]["createdAt"] = nodes[0]["createdAt"]
+        text = format_review_history(document).text
+        nodes.reverse()
+        self.assertEqual(text, format_review_history(document).text)
+        for node in nodes:
+            del node["id"]
+        text = format_review_history(document).text
+        self.assertLess(text.index("Second."), text.index("First."))
+
+    def test_real_publication_groups_by_run_and_keeps_technical_evidence(self) -> None:
+        # GIVEN: Two runs on one head. Each main comment and finding has the same timestamp.
+        github = FakeGitHub()
+        example = "```text\n---\n<sub>Feedback: test</sub>\n```"
+        link = "[contract](https://example.org/docs)"
+        for run in (1, 2):
+            body = (
+                f"Claim {run}.\n\nExplanation: {link}\n\n{example}\n\n"
+                "Suggested fix: Check the path.\n\nRaised by: docs-reviewer\n\nRule: rule_01"
+            )
+            publish(
+                github, [finding("Blocker1", body, line=900)],
+                run_url=f"https://github.com/example/project/actions/runs/{run}",
+                review=f"## Summary\nAssessment {run}.\n" + revision_marker("b" * 40, HEAD_SHA),
+            )
+        document = _comments(
+            *(item["body"].removeprefix(BOT_MARKER).lstrip() for item in github.issues)
+        )
+        nodes = document["data"]["repository"]["pullRequest"]["comments"]["nodes"]
+        for node in nodes:
+            node["createdAt"] = "2026-09-10T01:00:00Z"
+
+        # WHEN: Change retrieval order without changing trusted run or comment IDs.
+        result = format_review_history(document)
+        nodes.reverse()
+        self.assertEqual(result, format_review_history(document))
+
+        # THEN: Preserve attribution, examples and citations while dropping publisher decoration.
+        self.assertEqual(result.stats["prior_runs"], 2)
+        self.assertEqual(result.text.count("### Run "), 2)
+        self.assertLess(result.text.index("Claim 2."), result.text.index("Claim 1."))
+        for value in (example, link, "Check the path.", "docs-reviewer", "Rule: rule_01"):
+            self.assertEqual(result.text.count(value), 2)
+        for value in ("fingerprint", "Feedback: react", "/actions/runs/", "ai-review-finding"):
+            self.assertNotIn(value, result.text)
+        self.assertLess(result.stats["cleaned_needed"], result.stats["raw"])
+
+    def test_new_incomplete_publication_never_establishes_a_baseline(self) -> None:
+        source = f'{{"head_sha":"{HEAD_SHA}","run_url":"https://example.org/actions/runs/2"}}'
+        earlier = source.replace("/runs/2", "/runs/1")
+        marker = revision_marker("b" * 40, HEAD_SHA)
+        complete = f"<!-- ai-review-main {earlier} -->\nOlder.\n{marker}"
+        self.assertEqual(latest_reviewed_revision(_comments(complete)), ("b" * 40, HEAD_SHA))
+        document = _comments(
+            complete,
+            f"<!-- ai-review-main {source} -->\nPublication incomplete.",
+            "**[Nit 1]** Unmatched finding.",
+        )
+        self.assertIn("Unmatched finding.", format_review_history(document).text)
+        self.assertIsNone(latest_reviewed_revision(document))
+
+    def test_failed_fetch_empty_response_and_partial_pages_are_distinguishable(self) -> None:
+        failed = format_review_history({}, fetch_ok=False)
+        self.assertIn("unavailable", failed.text)
+        self.assertEqual(failed.stats["fetch"], "failed")
+        self.assertEqual(failed.stats["upstream_more"], "unknown")
+        empty = format_review_history(_comments())
+        self.assertEqual(empty.stats["fetch"], "ok")
+        for more, expected in ((None, "possible"), (True, "yes"), (False, "no")):
+            with self.subTest(more=more):
+                document = _comments(*(f"claim {i}" for i in range(30)))
+                if more is not None:
+                    comments = document["data"]["repository"]["pullRequest"]["comments"]
+                    comments["pageInfo"] = {"hasPreviousPage": more}
+                self.assertEqual(format_review_history(document).stats["upstream_more"], expected)
+
+    def test_older_reviews_and_missing_inline_pages_are_reported_even_below_limits(self) -> None:
+        for inline in (True, False):
+            with self.subTest(inline=inline):
+                document = _document()
+                reviews = document["data"]["repository"]["pullRequest"]["reviews"]
+                if inline:
+                    reviews["nodes"][0]["comments"]["pageInfo"] = {"hasNextPage": True}
+                else:
+                    reviews["pageInfo"] = {"hasPreviousPage": True}
+                result = format_review_history(document)
+                self.assertEqual(result.stats["upstream_more"], "yes")
+                self.assertIn("Repeated finding.", result.text)
 
 
 if __name__ == "__main__":
