@@ -3,7 +3,7 @@
 use url::Url;
 
 use crate::log_segment::{
-    validate_catalog_managed_log_tail, validate_catalog_version_bounds, validate_commit_file_types,
+    validate_catalog_managed_log_tail, validate_commit_file_types,
     validate_commit_files_contiguous, validate_commit_files_sorted,
     validate_start_version_available,
 };
@@ -279,12 +279,8 @@ fn validate_ratified_tail(
     ratified_commit_tail: &[ParsedLogPath],
     max_catalog_version: Version,
 ) -> KernelResult<()> {
-    validate_catalog_version_bounds(
-        Some(start_version),
-        Some(max_catalog_version),
-        None, // latest_commit_version: validated against the catalog tail below.
-    )?;
     validate_catalog_managed_log_tail(
+        Some(start_version),
         None, // requested_version: require a nonempty tail to end at max_catalog_version.
         Some(max_catalog_version),
         ratified_commit_tail,

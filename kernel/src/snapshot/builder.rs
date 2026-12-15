@@ -517,8 +517,8 @@ impl<Mode> SnapshotBuilder<Mode> {
     ) -> Result<()> {
         // TODO(#3421): Move this Delta error classification into validate_catalog_managed_log_tail
         // when CommitRangeBuilder::build and its callers migrate to `Result`.
-        validate_catalog_managed_log_tail(version, max_catalog_version, log_tail).map_err(|error| {
-            match error.without_backtrace() {
+        validate_catalog_managed_log_tail(None, version, max_catalog_version, log_tail).map_err(
+            |error| match error.without_backtrace() {
                 KernelError::LogTailVersionsNotContiguous {
                     first_version,
                     second_version,
@@ -543,8 +543,8 @@ impl<Mode> SnapshotBuilder<Mode> {
                     }
                 }
                 _ => Error::Kernel(error),
-            }
-        })
+            },
+        )
     }
 
     /// Require a catalog bound when a latest version request resolves to a catalog-managed
