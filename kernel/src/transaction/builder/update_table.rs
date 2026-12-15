@@ -403,7 +403,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
 
     /// Validates the builder and returns the canonicalized property additions that the retention
     /// check ran against.
-    fn validate(&self) -> KernelResult<HashMap<String, String>> {
+    fn validate(&self) -> Result<HashMap<String, String>> {
         let operation = &self.local_state.operation;
         operation
             .validate()
@@ -412,38 +412,45 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
             if !self.local_state.has_metadata_changes() {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires at least one table change",
-                ));
+                )
+                .into());
             }
             if self.local_state.is_blind_append {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE cannot be marked as a blind append",
-                ));
+                )
+                .into());
             }
             if self.common_state.data_change {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires data_change to be false",
-                ));
+                )
+                .into());
             }
         }
         if self.local_state.is_blind_append && !self.common_state.data_change {
             return Err(KernelError::invalid_transaction_state(
                 "blind append requires data_change to be true",
-            ));
+            )
+            .into());
         }
         if self.local_state.target_schema.is_some() && self.local_state.schema_changes.is_some() {
             return Err(KernelError::invalid_transaction_state(
                 "with_schema cannot be combined with incremental schema changes",
-            ));
+            )
+            .into());
         }
         if self.local_state.is_blind_append && self.local_state.has_schema_changes() {
             return Err(KernelError::invalid_transaction_state(
                 "blind append cannot include schema changes",
-            ));
+            )
+            .into());
         }
         if self.local_state.is_blind_append && self.local_state.has_property_changes() {
             return Err(KernelError::invalid_transaction_state(
                 "blind append cannot include property changes",
-            ));
+            )
+            .into());
         }
         validate_properties_removed_keys(&self.local_state.properties_removed)?;
         // Overlap check needs canonical add keys (`DELTA.checkpointInterval` vs remove of
@@ -467,6 +474,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 KernelError::invalid_transaction_state(format!(
                     "domain metadata '{domain}' is removed more than once"
                 ))
+                .into()
             },
         )?;
         for metadata in &self.common_state.domain_metadata_additions {
