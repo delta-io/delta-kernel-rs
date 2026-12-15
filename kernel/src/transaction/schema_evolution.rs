@@ -231,9 +231,24 @@ pub(crate) fn apply_schema_operations(
                     .path()
                     .split_last()
                     .ok_or_else(|| KernelError::generic("empty column path"))?;
-                set_field_nullable(root.struct_at_path(parent)?, leaf).map_err(|e| {
-                    KernelError::generic(format!("Cannot set nullable on column '{column}': {e}"))
-                })?;
+                if let Err(error) = set_field_nullable(root.struct_at_path(parent)?, leaf) {
+                    // TODO(#3421): Remove the legacy Generic source after the error migration.
+                    let source = KernelError::generic(format!(
+                        "Cannot set nullable on column '{column}': {error}"
+                    ));
+                    let DataType::Struct(schema) = &root else {
+                        return Err(KernelError::internal_error(
+                            "schema root changed type during schema evolution",
+                        )
+                        .into());
+                    };
+                    return Err(DeltaError::column_not_found_in_schema(
+                        &column.to_string(),
+                        schema,
+                        Some(Box::new(source)),
+                    )
+                    .into());
+                }
             }
         }
 
