@@ -669,9 +669,17 @@ fn maybe_enable_iceberg_compat_v3_dependencies(
     // Row tracking must not be suspended (suspension cannot coexist with row tracking actively
     // enabled, which V3 requires).
     if validated.is_property_true(ROW_TRACKING_SUSPENDED) {
-        return Err(KernelError::generic(format!(
+        // TODO(#3421): Remove the legacy Generic source after the error migration.
+        let source = KernelError::generic(format!(
             "IcebergCompatV3 cannot be enabled while '{ROW_TRACKING_SUSPENDED}' is 'true'"
-        ))
+        ));
+        return Err(DeltaError::iceberg_compat_wrong_required_table_property(
+            3,
+            ROW_TRACKING_SUSPENDED,
+            "false",
+            "true",
+            Some(Box::new(source)),
+        )
         .into());
     }
 
@@ -688,9 +696,17 @@ fn maybe_enable_iceberg_compat_v3_dependencies(
         }
         Some("true") => {}
         Some(other) => {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the legacy Generic source after the error migration.
+            let source = KernelError::generic(format!(
                 "IcebergCompatV3 requires '{ENABLE_ROW_TRACKING}' to be 'true', got '{other}'"
-            ))
+            ));
+            return Err(DeltaError::iceberg_compat_wrong_required_table_property(
+                3,
+                ENABLE_ROW_TRACKING,
+                "true",
+                other,
+                Some(Box::new(source)),
+            )
             .into());
         }
     }
