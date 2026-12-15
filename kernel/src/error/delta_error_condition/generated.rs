@@ -14,12 +14,18 @@ use super::ConditionMetadata;
 pub enum DeltaErrorCondition {
     /// `DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE` (SQLSTATE `42000`).
     DeltaAdaptiveMetadataRequiresColumnMappingIdMode,
+    /// `DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN` (SQLSTATE `429BQ`).
+    DeltaCannotChangeDataTypeAddNonNullableColumn,
     /// `DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS` (SQLSTATE `428GU`).
     DeltaCannotWriteEmptySchemaTableNoColumns,
     /// `DELTA_CHANGELOG_ROW_TRACKING_DISABLED_IN_RANGE` (SQLSTATE `0AKDE`).
     DeltaChangelogRowTrackingDisabledInRange,
     /// `DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE` (SQLSTATE `0AKDC`).
     DeltaChangeDataFeedIncompatibleSchemaChange,
+    /// `DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED` (SQLSTATE `0A000`).
+    DeltaClusteringColumnsDatatypeNotSupported,
+    /// `DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET` (SQLSTATE `42703`).
+    DeltaColumnMappingMaxColumnIdNotSet,
     /// `DELTA_COLUMN_NOT_FOUND_IN_SCHEMA` (SQLSTATE `42703`).
     DeltaColumnNotFoundInSchema,
     /// `DELTA_COLUMN_PATH_NOT_NESTED` (SQLSTATE `42704`).
@@ -30,12 +36,26 @@ pub enum DeltaErrorCondition {
     DeltaDeletionVectorSizeMismatch,
     /// `DELTA_DOMAIN_METADATA_NOT_SUPPORTED` (SQLSTATE `0A000`).
     DeltaDomainMetadataNotSupported,
+    /// `DELTA_DUPLICATE_COLUMNS_FOUND.ADDING_COLUMNS` (SQLSTATE `42711`).
+    DeltaDuplicateColumnsFoundAddingColumns,
+    /// `DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY` (SQLSTATE `42711`).
+    DeltaDuplicateColumnsFoundClusterBy,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA` (SQLSTATE `42711`).
     DeltaDuplicateColumnsFoundExistingSchema,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS` (SQLSTATE `42711`).
     DeltaDuplicateColumnsFoundPartitionColumns,
+    /// `DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR` (SQLSTATE `42601`).
+    DeltaDuplicateDomainMetadataInternalError,
     /// `DELTA_FAILED_CAST_PARTITION_VALUE` (SQLSTATE `22018`).
     DeltaFailedCastPartitionValue,
+    /// `DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE` (SQLSTATE `KD00E`).
+    DeltaIcebergCompatViolationUnsupportedDataType,
+    /// `DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING` (SQLSTATE `KD00E`).
+    DeltaIcebergCompatViolationUnsupportedTypeWidening,
+    /// `DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE` (SQLSTATE `KD00E`).
+    DeltaIcebergCompatViolationVersionMutualExclusive,
+    /// `DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY` (SQLSTATE `KD00E`).
+    DeltaIcebergCompatViolationWrongRequiredTableProperty,
     /// `DELTA_INVALID_CDC_RANGE` (SQLSTATE `22003`).
     DeltaInvalidCdcRange,
     /// `DELTA_INVALID_PARTITION_COLUMN_TYPE` (SQLSTATE `42996`).
@@ -77,6 +97,12 @@ impl DeltaErrorCondition {
                 parameter_names: &["feature", "prop", "mode"],
                 message_template: "The table feature '<feature>' requires column mapping mode 'id', but the table property '<prop>' is set to '<mode>'. Recreate the table with '<prop>' = 'id', or omit the property to have it set automatically.",
             },
+            Self::DeltaCannotChangeDataTypeAddNonNullableColumn => ConditionMetadata {
+                name: "DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN",
+                sql_state: Some("429BQ"),
+                parameter_names: &["columnName"],
+                message_template: "Cannot change the table schema. Adding non-nullable column <columnName> is not supported.",
+            },
             Self::DeltaCannotWriteEmptySchemaTableNoColumns => ConditionMetadata {
                 name: "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS",
                 sql_state: Some("428GU"),
@@ -94,6 +120,18 @@ impl DeltaErrorCondition {
                 sql_state: Some("0AKDC"),
                 parameter_names: &["start", "end", "readSchema", "readVersion", "incompatibleVersion"],
                 message_template: "Retrieving table changes between version <start> and <end> failed because of an incompatible schema change.\nYour read schema is <readSchema> at version <readVersion>, but we found an incompatible schema change at version <incompatibleVersion>.\nIf possible, please query table changes separately from version <start> to <incompatibleVersion> - 1, and from version <incompatibleVersion> to <end>.",
+            },
+            Self::DeltaClusteringColumnsDatatypeNotSupported => ConditionMetadata {
+                name: "DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED",
+                sql_state: Some("0A000"),
+                parameter_names: &["columnsWithDataTypes"],
+                message_template: "CLUSTER BY is not supported because the following column(s): <columnsWithDataTypes> don't support data skipping.",
+            },
+            Self::DeltaColumnMappingMaxColumnIdNotSet => ConditionMetadata {
+                name: "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET",
+                sql_state: Some("42703"),
+                parameter_names: &["prop"],
+                message_template: "The max column id property (<prop>) is not set on a column mapping enabled table.",
             },
             Self::DeltaColumnNotFoundInSchema => ConditionMetadata {
                 name: "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA",
@@ -125,6 +163,18 @@ impl DeltaErrorCondition {
                 parameter_names: &["domainNames"],
                 message_template: "Detected DomainMetadata action(s) for domains <domainNames>, but DomainMetadataTableFeature is not enabled.",
             },
+            Self::DeltaDuplicateColumnsFoundAddingColumns => ConditionMetadata {
+                name: "DELTA_DUPLICATE_COLUMNS_FOUND.ADDING_COLUMNS",
+                sql_state: Some("42711"),
+                parameter_names: &["duplicateCols"],
+                message_template: "Found duplicate column(s): <duplicateCols>. The duplicate was found while adding columns.",
+            },
+            Self::DeltaDuplicateColumnsFoundClusterBy => ConditionMetadata {
+                name: "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY",
+                sql_state: Some("42711"),
+                parameter_names: &["duplicateCols"],
+                message_template: "Found duplicate column(s): <duplicateCols>. The duplicate was found in CLUSTER BY.",
+            },
             Self::DeltaDuplicateColumnsFoundExistingSchema => ConditionMetadata {
                 name: "DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA",
                 sql_state: Some("42711"),
@@ -137,11 +187,41 @@ impl DeltaErrorCondition {
                 parameter_names: &["duplicateCols"],
                 message_template: "Found duplicate column(s): <duplicateCols>. The duplicate was found in the partition columns.",
             },
+            Self::DeltaDuplicateDomainMetadataInternalError => ConditionMetadata {
+                name: "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR",
+                sql_state: Some("42601"),
+                parameter_names: &["domainName"],
+                message_template: "Internal error: two DomainMetadata actions within the same transaction have the same domain <domainName>",
+            },
             Self::DeltaFailedCastPartitionValue => ConditionMetadata {
                 name: "DELTA_FAILED_CAST_PARTITION_VALUE",
                 sql_state: Some("22018"),
                 parameter_names: &["value", "dataType"],
                 message_template: "Failed to cast partition value `<value>` to <dataType>",
+            },
+            Self::DeltaIcebergCompatViolationUnsupportedDataType => ConditionMetadata {
+                name: "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE",
+                sql_state: Some("KD00E"),
+                parameter_names: &["version", "dataType", "schema"],
+                message_template: "The validation of IcebergCompatV<version> has failed. IcebergCompatV<version> does not support the data type <dataType> in your schema. Your schema:\n<schema>",
+            },
+            Self::DeltaIcebergCompatViolationUnsupportedTypeWidening => ConditionMetadata {
+                name: "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING",
+                sql_state: Some("KD00E"),
+                parameter_names: &["version", "fieldPath", "prevType", "newType"],
+                message_template: "The validation of IcebergCompatV<version> has failed. IcebergCompatV<version> is incompatible with a type change applied to this table:\nField <fieldPath> was changed from <prevType> to <newType>.",
+            },
+            Self::DeltaIcebergCompatViolationVersionMutualExclusive => ConditionMetadata {
+                name: "DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE",
+                sql_state: Some("KD00E"),
+                parameter_names: &["version"],
+                message_template: "The validation of IcebergCompatV<version> has failed. Only one IcebergCompat version can be enabled, please explicitly disable all other IcebergCompat versions that are not needed.",
+            },
+            Self::DeltaIcebergCompatViolationWrongRequiredTableProperty => ConditionMetadata {
+                name: "DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY",
+                sql_state: Some("KD00E"),
+                parameter_names: &["version", "key", "requiredValue", "actualValue"],
+                message_template: "The validation of IcebergCompatV<version> has failed. IcebergCompatV<version> requires table property '<key>' to be set to '<requiredValue>'. Current value: '<actualValue>'.",
             },
             Self::DeltaInvalidCdcRange => ConditionMetadata {
                 name: "DELTA_INVALID_CDC_RANGE",

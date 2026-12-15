@@ -29,7 +29,7 @@ use test_utils::{assert_result_error_with_message, test_table_setup};
 )]
 #[case::row_tracking_disabled(
     &[("delta.enableRowTracking", "false")],
-    "to be 'true', got 'false'",
+    "requires table property 'delta.enableRowTracking' to be set to 'true'",
 )]
 #[case::iceberg_compat_v1_active(
     &[("delta.enableIcebergCompatV1", "true")],
@@ -37,7 +37,7 @@ use test_utils::{assert_result_error_with_message, test_table_setup};
 )]
 #[case::iceberg_compat_v2_active(
     &[("delta.enableIcebergCompatV2", "true")],
-    "IcebergCompatV2 cannot be enabled together with 'delta.enableIcebergCompatV3'",
+    "Only one IcebergCompat version can be enabled",
 )]
 fn v3_create_table_rejects_incompatible_props(
     #[case] extra_props: &[(&str, &str)],
@@ -87,7 +87,7 @@ fn v3_create_table_rejects_void_column(#[case] void_field: StructField) -> Kerne
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("does not support type at column") && err.contains("(void)"),
+        err.contains("does not support the data type") && err.contains("void"),
         "expected V3 allowlist rejection of the void column, got: {err}",
     );
     Ok(())
@@ -117,7 +117,7 @@ fn v3_create_table_rejects_interval_column(
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("does not support type at column"),
+        err.contains("does not support the data type"),
         "expected V3 allowlist rejection of the interval column, got: {err}",
     );
     Ok(())
@@ -250,7 +250,7 @@ fn v2_create_table_rejects_unsupported_type_change() -> KernelResult<()> {
     let err = result.expect_err("V2 CREATE should reject the type change");
     assert!(
         err.to_string()
-            .contains("icebergCompatV2 does not support type change"),
+            .contains("IcebergCompatV2 is incompatible with a type change"),
         "unexpected error: {err}",
     );
     Ok(())

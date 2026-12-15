@@ -4790,7 +4790,23 @@ mod test {
                     .build(),
             )
             .try_build();
-        assert_result_error_with_message(result, "does not support type");
+        let Error::Delta(error) = result.unwrap_err() else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE"
+        );
+        assert_eq!(error.parameters()[0].value(), "2");
+        assert_eq!(error.parameters()[1].value(), "void");
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::Generic(_)
+        ));
     }
 
     /// IcebergCompatV2 implies partition-column materialization and the `numRecords` stat

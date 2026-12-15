@@ -15,7 +15,7 @@ use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::{KernelError, KernelResult};
+use crate::{DeltaError, KernelError, KernelResult, Result};
 
 pub(crate) enum IcebergCompatVersion {
     // TODO: Add V1 when kernel supports it
@@ -36,7 +36,7 @@ impl IcebergCompatVersion {
     }
 }
 
-type IcebergCompatCheckFn = fn(&TableConfiguration) -> KernelResult<()>;
+type IcebergCompatCheckFn = fn(&TableConfiguration) -> Result<()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IcebergCompatValidationContext {
@@ -88,7 +88,7 @@ pub(crate) fn validate_iceberg_compat_if_needed(
     tc: &TableConfiguration,
     validator: &IcebergCompatValidator,
     context: IcebergCompatValidationContext,
-) -> KernelResult<()> {
+) -> Result<()> {
     if !tc.is_feature_enabled(&validator.version.as_table_feature()) {
         return Ok(());
     }
@@ -105,30 +105,41 @@ pub(crate) fn validate_iceberg_compat_if_needed(
 pub(super) fn check_only_supported_types(
     tc: &TableConfiguration,
     is_supported: fn(&DataType) -> bool,
-    feature_label: &str,
-) -> KernelResult<()> {
+    version: &IcebergCompatVersion,
+) -> Result<()> {
     let mut v = TypeAllowListVisitor {
         is_supported,
         offender: None,
         path: vec![],
     };
     v.transform_struct(&tc.logical_schema());
-    let Some(offender) = v.offender else {
+    let Some((path, data_type)) = v.offender else {
         return Ok(());
     };
-    Err(KernelError::generic(format!(
-        "{feature_label} does not support type at column: {offender}",
-    )))
+    let feature_label = version.as_table_feature();
+    // TODO(#3421): Remove the legacy Generic source after the error migration.
+    let source = KernelError::generic(format!(
+        "{feature_label} does not support type at column: {path} ({data_type})",
+    ));
+    let version = match version {
+        IcebergCompatVersion::V2 => 2,
+        IcebergCompatVersion::V3 => 3,
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        IcebergCompatVersion::NativeV4 => return Err(crate::Error::Kernel(source)),
+    };
+    Err(DeltaError::iceberg_compat_unsupported_data_type(
+        version,
+        &data_type,
+        tc.logical_schema_ref(),
+        Some(Box::new(source)),
+    )
+    .into())
 }
 
 struct TypeAllowListVisitor {
     is_supported: fn(&DataType) -> bool,
-    /// The first unsupported field encountered, rendered as `<dotted.path> (<type>)`, or `None`
-    /// if every field is supported.
-    ///
-    /// For example, given schema `struct<events: array<struct<ts: timestamp>>>` (and assuming
-    /// `timestamp` is unsupported), the offender is `events.element.ts (timestamp)`.
-    offender: Option<String>,
+    /// Path and datatype of the first unsupported field, including array/map path segments.
+    offender: Option<(String, DataType)>,
     path: Vec<String>,
 }
 
@@ -136,7 +147,7 @@ impl TypeAllowListVisitor {
     /// If `dt` isn't allowed, record it as the offender. No-op if an offender is already set.
     fn check(&mut self, dt: &DataType) {
         if self.offender.is_none() && !(self.is_supported)(dt) {
-            self.offender = Some(format!("{} ({})", self.path.join("."), dt));
+            self.offender = Some((self.path.join("."), dt.clone()));
         }
     }
 
@@ -252,7 +263,7 @@ struct TypeChangesValidator {
 }
 
 impl TypeChangesValidator {
-    fn validate_field_type_changes(&self, field: &StructField) -> KernelResult<()> {
+    fn validate_field_type_changes(&self, field: &StructField) -> Result<()> {
         let type_changes_key = ColumnMetadataKey::TypeChanges.as_ref();
         let Some(metadata) = field.metadata().get(type_changes_key) else {
             return Ok(());
@@ -262,7 +273,8 @@ impl TypeChangesValidator {
             return Err(KernelError::schema(format!(
                 "Field '{path}' has a non-array `{type_changes_key}` annotation: \
                  {metadata}"
-            )));
+            ))
+            .into());
         };
         let type_changes: Vec<TypeChange> = serde_json::from_value(value.clone()).map_err(|e| {
             KernelError::schema(format!(
@@ -271,12 +283,26 @@ impl TypeChangesValidator {
         })?;
         for type_change in type_changes {
             if !is_iceberg_allowed_type_change(&type_change.from_type, &type_change.to_type) {
-                return Err(KernelError::schema(format!(
+                let source = KernelError::schema(format!(
                     "{} does not support type change on field '{path}': {} -> {}",
                     self.version.as_table_feature(),
                     type_change.from_type,
                     type_change.to_type
-                )));
+                ));
+                let version = match self.version {
+                    IcebergCompatVersion::V2 => 2,
+                    IcebergCompatVersion::V3 => 3,
+                    #[cfg(feature = "adaptive-metadata-in-dev")]
+                    IcebergCompatVersion::NativeV4 => return Err(crate::Error::Kernel(source)),
+                };
+                return Err(DeltaError::iceberg_compat_unsupported_type_widening(
+                    version,
+                    &crate::expressions::ColumnName::new(&self.path).to_string(),
+                    &type_change.from_type,
+                    &type_change.to_type,
+                    Some(Box::new(source)),
+                )
+                .into());
             }
         }
         Ok(())
@@ -284,9 +310,9 @@ impl TypeChangesValidator {
 }
 
 impl<'a> SchemaTransform<'a> for TypeChangesValidator {
-    transform_output_type!(|'a, T| KernelResult<()>);
+    transform_output_type!(|'a, T| Result<()>);
 
-    fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
+    fn transform_struct_field(&mut self, field: &'a StructField) -> Result<()> {
         self.path.push(field.name().clone());
         let result = self
             .validate_field_type_changes(field)
@@ -295,28 +321,28 @@ impl<'a> SchemaTransform<'a> for TypeChangesValidator {
         result
     }
 
-    fn transform_array_element(&mut self, etype: &'a DataType) -> KernelResult<()> {
+    fn transform_array_element(&mut self, etype: &'a DataType) -> Result<()> {
         self.path.push("element".to_string());
         let result = self.transform(etype);
         self.path.pop();
         result
     }
 
-    fn transform_map_key(&mut self, ktype: &'a DataType) -> KernelResult<()> {
+    fn transform_map_key(&mut self, ktype: &'a DataType) -> Result<()> {
         self.path.push("key".to_string());
         let result = self.transform(ktype);
         self.path.pop();
         result
     }
 
-    fn transform_map_value(&mut self, vtype: &'a DataType) -> KernelResult<()> {
+    fn transform_map_value(&mut self, vtype: &'a DataType) -> Result<()> {
         self.path.push("value".to_string());
         let result = self.transform(vtype);
         self.path.pop();
         result
     }
 
-    fn transform_variant(&mut self, _stype: &'a crate::schema::StructType) -> KernelResult<()> {
+    fn transform_variant(&mut self, _stype: &'a crate::schema::StructType) -> Result<()> {
         Ok(())
     }
 }
@@ -327,6 +353,41 @@ mod tests {
 
     use super::*;
     use crate::schema::{ArrayType, MetadataValue, PrimitiveType, StructType, schema};
+
+    #[rstest]
+    #[case::v2(IcebergCompatVersion::V2, "2")]
+    #[case::v3(IcebergCompatVersion::V3, "3")]
+    fn unsupported_datatype_preserves_schema_and_first_offender(
+        #[case] version: IcebergCompatVersion,
+        #[case] expected_version: &str,
+    ) {
+        let schema = schema! { nullable "items": [ nullable VOID ], nullable "later": VOID };
+        let tc = crate::unit_test_utils::MockTableConfigurationBuilder::new()
+            .with_schema(schema.clone())
+            .build();
+        let error =
+            check_only_supported_types(&tc, |dt| *dt != DataType::VOID, &version).unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE"
+        );
+        assert_eq!(error.parameters()[0].value(), expected_version);
+        assert_eq!(error.parameters()[1].value(), "void");
+        assert_eq!(error.parameters()[2].value(), schema.to_string());
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::Generic(_)
+        ));
+        assert!(source.to_string().contains("items.element (void)"));
+        assert!(!source.to_string().contains("later"));
+    }
 
     // === LegacyNestedIdsVisitor: parquet.field.nested.ids detection ===
 
@@ -501,7 +562,10 @@ mod tests {
             path: vec![],
         };
         v.transform_struct(&schema);
-        assert_eq!(v.offender, expected);
+        assert_eq!(
+            v.offender.map(|(path, dt)| format!("{path} ({dt})")),
+            expected
+        );
     }
 
     fn decimal(precision: u8, scale: u8) -> DataType {

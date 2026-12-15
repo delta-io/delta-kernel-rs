@@ -135,9 +135,26 @@ async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Err
         .with_domain_metadata("app.config".to_string(), "v1".to_string())
         .with_domain_metadata("app.config".to_string(), "v2".to_string())
         .commit(&engine);
-    assert_result_error_with_message(
-        res,
-        "Metadata for domain app.config already specified in this transaction",
+    let delta_kernel::Error::Delta(error) = res.unwrap_err() else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(
+        error.name(),
+        "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR"
+    );
+    assert_eq!(error.parameters()[0].value(), "app.config");
+    let source = std::error::Error::source(&error)
+        .unwrap()
+        .downcast_ref::<delta_kernel::KernelError>()
+        .unwrap();
+    assert!(matches!(
+        source.without_backtrace(),
+        delta_kernel::KernelError::Generic(_)
+    ));
+    assert!(
+        source
+            .to_string()
+            .contains("Metadata for domain app.config already specified")
     );
 
     Ok(())
@@ -459,7 +476,18 @@ async fn test_builder_domain_metadata_with_late_operation(
     let result = transaction.commit(&engine);
 
     if late_domain == "app.config" {
-        assert_result_error_with_message(result, "already specified in this transaction");
+        if remove {
+            assert_result_error_with_message(result, "already specified in this transaction");
+        } else {
+            let delta_kernel::Error::Delta(error) = result.unwrap_err() else {
+                panic!("expected Delta error")
+            };
+            assert_eq!(
+                error.name(),
+                "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR"
+            );
+            assert_eq!(error.parameters()[0].value(), late_domain);
+        }
         let latest = Snapshot::builder_for(table_url).build(&engine)?;
         assert_eq!(latest.version(), snapshot.version());
         assert_eq!(

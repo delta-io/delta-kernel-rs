@@ -227,7 +227,7 @@ fn validate_clustering_and_make_domain_metadata(
     logical_columns: &[ColumnName],
     reader_features: &mut Vec<TableFeature>,
     writer_features: &mut Vec<TableFeature>,
-) -> KernelResult<DomainMetadata> {
+) -> Result<DomainMetadata> {
     validate_clustering_columns(logical_schema, logical_columns)?;
 
     add_feature_to_lists(
@@ -593,7 +593,7 @@ const ICEBERG_COMPAT_COLUMN_MAPPING_MODES: &[ColumnMappingMode] =
 ///     `delta.enableDeletionVectors` is `true`.
 fn maybe_enable_iceberg_compat_v2_dependencies(
     validated: &mut ValidatedTableProperties,
-) -> KernelResult<()> {
+) -> Result<()> {
     let enabled = validated.is_property_true(ENABLE_ICEBERG_COMPAT_V2);
     if !enabled
         && !validated
@@ -625,9 +625,18 @@ fn maybe_enable_iceberg_compat_v2_dependencies(
         ENABLE_DELETION_VECTORS,
     ] {
         if validated.is_property_true(key) {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the legacy Generic source after the error migration.
+            let source = KernelError::generic(format!(
                 "IcebergCompatV2 cannot be enabled together with '{key}'"
-            )));
+            ));
+            if key == ENABLE_DELETION_VECTORS {
+                return Err(crate::Error::Kernel(source));
+            }
+            return Err(DeltaError::iceberg_compat_versions_mutually_exclusive(
+                2,
+                Some(Box::new(source)),
+            )
+            .into());
         }
     }
 
@@ -644,7 +653,7 @@ fn maybe_enable_iceberg_compat_v2_dependencies(
 ///   * Reject if `delta.enableIcebergCompatV1` or `delta.enableIcebergCompatV2` is `true`.
 fn maybe_enable_iceberg_compat_v3_dependencies(
     validated: &mut ValidatedTableProperties,
-) -> KernelResult<()> {
+) -> Result<()> {
     if !validated.is_property_true(ENABLE_ICEBERG_COMPAT_V3) {
         return Ok(());
     }
@@ -658,9 +667,18 @@ fn maybe_enable_iceberg_compat_v3_dependencies(
     // Row tracking must not be suspended (suspension cannot coexist with row tracking actively
     // enabled, which V3 requires).
     if validated.is_property_true(ROW_TRACKING_SUSPENDED) {
-        return Err(KernelError::generic(format!(
+        // TODO(#3421): Remove the legacy Generic source after the error migration.
+        let source = KernelError::generic(format!(
             "IcebergCompatV3 cannot be enabled while '{ROW_TRACKING_SUSPENDED}' is 'true'"
-        )));
+        ));
+        return Err(DeltaError::iceberg_compat_wrong_required_table_property(
+            3,
+            ROW_TRACKING_SUSPENDED,
+            "false",
+            "true",
+            Some(Box::new(source)),
+        )
+        .into());
     }
 
     // Row tracking enablement: require `true`; default to `true`.
@@ -676,18 +694,33 @@ fn maybe_enable_iceberg_compat_v3_dependencies(
         }
         Some("true") => {}
         Some(other) => {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the legacy Generic source after the error migration.
+            let source = KernelError::generic(format!(
                 "IcebergCompatV3 requires '{ENABLE_ROW_TRACKING}' to be 'true', got '{other}'"
-            )));
+            ));
+            return Err(DeltaError::iceberg_compat_wrong_required_table_property(
+                3,
+                ENABLE_ROW_TRACKING,
+                "true",
+                other,
+                Some(Box::new(source)),
+            )
+            .into());
         }
     }
 
     // V1/V2 must not be active.
     for key in [ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2] {
         if validated.is_property_true(key) {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the legacy Generic source after the error migration.
+            let source = KernelError::generic(format!(
                 "IcebergCompatV3 cannot be enabled together with '{key}'"
-            )));
+            ));
+            return Err(DeltaError::iceberg_compat_versions_mutually_exclusive(
+                3,
+                Some(Box::new(source)),
+            )
+            .into());
         }
     }
 
@@ -2924,27 +2957,50 @@ mod tests {
     #[case::cm_mode_none(
         &[(COLUMN_MAPPING_MODE, "none")],
         "delta.columnMapping.mode",
+        None,
+        &[],
     )]
     #[case::row_tracking_false(
         &[(ENABLE_ROW_TRACKING, "false")],
         "delta.enableRowTracking",
+        Some("DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY"),
+        &[
+            ("version", "3"),
+            ("key", ENABLE_ROW_TRACKING),
+            ("requiredValue", "true"),
+            ("actualValue", "false"),
+        ],
     )]
     #[case::row_tracking_suspended(
         &[("delta.rowTrackingSuspended", "true")],
         "delta.rowTrackingSuspended",
+        Some("DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY"),
+        &[
+            ("version", "3"),
+            ("key", ROW_TRACKING_SUSPENDED),
+            ("requiredValue", "false"),
+            ("actualValue", "true"),
+        ],
     )]
     #[case::v1_concurrent(
         &[(ENABLE_ICEBERG_COMPAT_V1, "true")],
         "delta.enableIcebergCompatV1",
+        Some("DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE"),
+        &[("version", "3")],
     )]
     #[case::v2_concurrent(
         &[("delta.enableIcebergCompatV2", "true")],
         "delta.enableIcebergCompatV2",
+        Some("DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE"),
+        &[("version", "3")],
     )]
     fn test_v3_dependencies_rejects_invalid_combinations(
         #[case] extra_props: &[(&str, &str)],
         #[case] expected_substring: &str,
+        #[case] expected_condition: Option<&str>,
+        #[case] expected_parameters: &[(&str, &str)],
     ) {
+        // GIVEN: V3 is enabled with an incompatible dependency property.
         let mut properties: HashMap<String, String> =
             HashMap::from([(ENABLE_ICEBERG_COMPAT_V3.to_string(), "true".to_string())]);
         for (k, v) in extra_props {
@@ -2955,11 +3011,37 @@ mod tests {
             reader_features: Vec::new(),
             writer_features: Vec::new(),
         };
+        // WHEN: dependency validation rejects the combination.
         let err = maybe_enable_iceberg_compat_v3_dependencies(&mut validated).unwrap_err();
-        assert!(
-            err.to_string().contains(expected_substring),
-            "expected error mentioning '{expected_substring}', got: {err}",
-        );
+        // THEN: the error has the expected classification, parameters, and diagnostic source.
+        match (expected_condition, &err) {
+            (Some(condition), Error::Delta(delta)) => {
+                assert_eq!(delta.name(), condition);
+                let parameters: Vec<_> = delta
+                    .parameters()
+                    .iter()
+                    .map(|parameter| (parameter.name(), parameter.value()))
+                    .collect();
+                assert_eq!(parameters, expected_parameters);
+                let source = std::error::Error::source(delta)
+                    .unwrap()
+                    .downcast_ref::<KernelError>()
+                    .unwrap();
+                assert!(matches!(
+                    source.without_backtrace(),
+                    KernelError::Generic(_)
+                ));
+                assert!(source.to_string().contains(expected_substring), "{source}");
+            }
+            (None, Error::Kernel(source)) => {
+                assert!(matches!(
+                    source.without_backtrace(),
+                    KernelError::Generic(_)
+                ));
+                assert!(source.to_string().contains(expected_substring), "{source}");
+            }
+            _ => panic!("unexpected error classification: {err}"),
+        }
     }
 
     /// `assign_column_mapping_metadata` rejects schemas where any field has pre-populated
@@ -3159,17 +3241,34 @@ mod tests {
     /// Property combinations that violate V2's dependency requirements must be rejected by
     /// `maybe_enable_iceberg_compat_v2_dependencies`.
     #[rstest]
-    #[case::cm_mode_none(&[(COLUMN_MAPPING_MODE, "none")], "delta.columnMapping.mode")]
-    #[case::v1_concurrent(&[(ENABLE_ICEBERG_COMPAT_V1, "true")], "delta.enableIcebergCompatV1")]
-    #[case::v3_concurrent(&[(ENABLE_ICEBERG_COMPAT_V3, "true")], "delta.enableIcebergCompatV3")]
+    #[case::cm_mode_none(
+        &[(COLUMN_MAPPING_MODE, "none")], "delta.columnMapping.mode", None, &[],
+    )]
+    #[case::v1_concurrent(
+        &[(ENABLE_ICEBERG_COMPAT_V1, "true")],
+        "delta.enableIcebergCompatV1",
+        Some("DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE"),
+        &[("version", "2")],
+    )]
+    #[case::v3_concurrent(
+        &[(ENABLE_ICEBERG_COMPAT_V3, "true")],
+        "delta.enableIcebergCompatV3",
+        Some("DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE"),
+        &[("version", "2")],
+    )]
     #[case::deletion_vectors_enabled(
         &[(ENABLE_DELETION_VECTORS, "true")],
         "delta.enableDeletionVectors",
+        None,
+        &[],
     )]
     fn test_v2_dependencies_rejects_invalid_combinations(
         #[case] extra_props: &[(&str, &str)],
         #[case] expected_substring: &str,
+        #[case] expected_condition: Option<&str>,
+        #[case] expected_parameters: &[(&str, &str)],
     ) {
+        // GIVEN: V2 is enabled with an incompatible dependency property.
         let mut properties: HashMap<String, String> =
             HashMap::from([(ENABLE_ICEBERG_COMPAT_V2.to_string(), "true".to_string())]);
         for (k, v) in extra_props {
@@ -3180,11 +3279,37 @@ mod tests {
             reader_features: Vec::new(),
             writer_features: Vec::new(),
         };
+        // WHEN: dependency validation rejects the combination.
         let err = maybe_enable_iceberg_compat_v2_dependencies(&mut validated).unwrap_err();
-        assert!(
-            err.to_string().contains(expected_substring),
-            "expected error mentioning '{expected_substring}', got: {err}",
-        );
+        // THEN: the error has the expected classification, parameters, and diagnostic source.
+        match (expected_condition, &err) {
+            (Some(condition), Error::Delta(delta)) => {
+                assert_eq!(delta.name(), condition);
+                let parameters: Vec<_> = delta
+                    .parameters()
+                    .iter()
+                    .map(|parameter| (parameter.name(), parameter.value()))
+                    .collect();
+                assert_eq!(parameters, expected_parameters);
+                let source = std::error::Error::source(delta)
+                    .unwrap()
+                    .downcast_ref::<KernelError>()
+                    .unwrap();
+                assert!(matches!(
+                    source.without_backtrace(),
+                    KernelError::Generic(_)
+                ));
+                assert!(source.to_string().contains(expected_substring), "{source}");
+            }
+            (None, Error::Kernel(source)) => {
+                assert!(matches!(
+                    source.without_backtrace(),
+                    KernelError::Generic(_)
+                ));
+                assert!(source.to_string().contains(expected_substring), "{source}");
+            }
+            _ => panic!("unexpected error classification: {err}"),
+        }
     }
 
     fn build_create_table_txn(

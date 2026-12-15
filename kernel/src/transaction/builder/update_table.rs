@@ -323,7 +323,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
 
     /// Validates the builder and returns the canonicalized property additions that the retention
     /// check ran against.
-    fn validate(&self) -> KernelResult<HashMap<String, String>> {
+    fn validate(&self) -> Result<HashMap<String, String>> {
         let operation = &self.local_state.operation;
         operation
             .validate()
@@ -332,33 +332,39 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
             if !self.local_state.has_metadata_changes() {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires at least one table change",
-                ));
+                )
+                .into());
             }
             if self.local_state.is_blind_append {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE cannot be marked as a blind append",
-                ));
+                )
+                .into());
             }
             if self.common_state.data_change {
                 return Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires data_change to be false",
-                ));
+                )
+                .into());
             }
         }
         if self.local_state.is_blind_append && !self.common_state.data_change {
             return Err(KernelError::invalid_transaction_state(
                 "blind append requires data_change to be true",
-            ));
+            )
+            .into());
         }
         if self.local_state.is_blind_append && self.local_state.schema_changes.is_some() {
             return Err(KernelError::invalid_transaction_state(
                 "blind append cannot include schema changes",
-            ));
+            )
+            .into());
         }
         if self.local_state.is_blind_append && self.local_state.has_property_changes() {
             return Err(KernelError::invalid_transaction_state(
                 "blind append cannot include property changes",
-            ));
+            )
+            .into());
         }
         validate_properties_removed_keys(&self.local_state.properties_removed)?;
         // Overlap check needs canonical add keys (`DELTA.checkpointInterval` vs remove of
@@ -389,7 +395,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
             if removals.contains(domain) {
                 return Err(KernelError::invalid_transaction_state(format!(
                     "domain metadata '{domain}' cannot be added and removed in one transaction"
-                )));
+                ))
+                .into());
             }
         }
         // Duplicate additions are validated by the shared builder state.
@@ -1816,7 +1823,7 @@ mod tests {
     #[rstest]
     #[case::duplicate_app_id(&[], &[], &["app", "app"], "app_id app appears more than once")]
     #[case::duplicate_domain(
-        &["domain", "domain"], &[], &[], "domain metadata 'domain' appears more than once"
+        &["domain", "domain"], &[], &[], "two DomainMetadata actions"
     )]
     #[case::added_and_removed_domain(
         &["domain"], &["domain"], &[], "cannot be added and removed"
@@ -1854,10 +1861,29 @@ mod tests {
         let error = builder
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
             .unwrap_err();
-        assert!(matches!(
-            &error,
-            Error::Kernel(KernelError::InvalidTransactionState(_))
-        ));
+        if additions == ["domain", "domain"] && removals.is_empty() && app_ids.is_empty() {
+            let Error::Delta(error) = &error else {
+                panic!("expected Delta error: {error}")
+            };
+            assert_eq!(
+                error.name(),
+                "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR"
+            );
+            assert_eq!(error.parameters()[0].value(), "domain");
+            let source = std::error::Error::source(error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap();
+            assert!(matches!(
+                source.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            ));
+        } else {
+            assert!(matches!(
+                &error,
+                Error::Kernel(KernelError::InvalidTransactionState(_))
+            ));
+        }
         assert!(error.to_string().contains(expected), "{error}");
         Ok(())
     }

@@ -7,7 +7,7 @@ use crate::actions::DomainMetadata;
 use crate::schema::SchemaRef;
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::utils::require;
-use crate::{EngineData, KernelError, KernelResult};
+use crate::{DeltaError, EngineData, KernelError, Result};
 
 /// Shared transaction configuration collected before build.
 #[derive(Default)]
@@ -48,13 +48,14 @@ impl TransactionBuilderState {
         }
     }
 
-    pub(super) fn validate(&self) -> KernelResult<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         if let Some((commit_info, _)) = &self.engine_commit_info {
             require!(
                 commit_info.len() == 1,
                 KernelError::invalid_transaction_state(
                     "Connector commit info must contain exactly one row"
                 )
+                .into()
             );
         }
 
@@ -66,7 +67,8 @@ impl TransactionBuilderState {
         {
             return Err(KernelError::invalid_transaction_state(format!(
                 "app_id {app_id} appears more than once"
-            )));
+            ))
+            .into());
         }
 
         validate_unique_domains(
@@ -74,8 +76,12 @@ impl TransactionBuilderState {
                 .iter()
                 .map(DomainMetadata::domain),
             |domain| {
-                KernelError::invalid_transaction_state(format!(
+                let source = KernelError::invalid_transaction_state(format!(
                     "domain metadata '{domain}' appears more than once in transaction builder"
+                ));
+                crate::Error::from(DeltaError::duplicate_domain_metadata(
+                    domain,
+                    Some(Box::new(source)),
                 ))
             },
         )?;
