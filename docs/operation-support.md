@@ -149,10 +149,10 @@ A listed feature can be inactive: `appendOnly` restricts changes only when `delt
 Feature notes describe the active state unless stated otherwise; legacy protocols can imply features
 without listing them.
 
-The tables assume the [experimental build flags](operation-support.md#experimental-builds) are off.
-`internal-api` interfaces are experimental; `declarative-plans` requires a compatible plan executor.
-Availability through one execution path does not establish support in every engine or language
-binding.
+The `*-in-dev` flags described under [experimental builds](operation-support.md#experimental-builds)
+are assumed off. The Log compaction column requires `declarative-plans` and a compatible plan
+executor. `internal-api` interfaces are experimental. Support through one execution path does not
+establish support in every engine or language binding.
 
 This page owns the compatibility overview. Rustdoc owns API contracts; the linked user-guide pages
 explain connector workflows. The matrix is not a performance guarantee.
@@ -198,65 +198,35 @@ history, or schedule maintenance.
 
 ### Read requirements
 
-- Snapshot construction/update can target a specified or latest discoverable version. Successful
-  construction does not imply scan, replay-backed metadata, or write support.
-- Scan metadata requires a nonempty schema. File skipping is conservative: apply the original row
-  filter after reading. Projection and metadata-column requests have their own input requirements.
+- Snapshot construction does not imply scan, replay-backed metadata, or write support.
+- Apply the original row filter after reading; see [filter pushdown][filters].
 - The scan column covers ordinary scan metadata. Reusing cached scan metadata rejects supplied
   timezones on `TIMESTAMP` partition columns. Declarative scans require `declarative-plans` and a
   plan executor, and reject adaptive-metadata checkpoint actions and those timezone requests.
-- [Incremental scans][incremental] return file changes/summaries, not row changes. They require
-  original commits after the base version; unavailable history requires a full-scan fallback.
-  Typed partition-value output is unsupported. Schema changes within the interval still matter.
+- [Incremental scans][incremental] require original commits; follow the guide's fallback rules.
 - [CDF][cdf] requires retained compatible history and identical logical schemas across the checked
   versions. Schema evolution within the range can prevent CDF reads even when snapshot scans work.
 - Row-tracking change listings are separate from CDF row reads. They require row tracking throughout
   the range and materialized row ID/commit-version column names. The connector reads files, applies
   DVs, and reconciles rows by stable ID/version. Additive nullable fields and relaxed nullability
   are allowed; datatype changes are not. CDF reader-feature restrictions still apply.
-- Commit inspection/summaries require original history; inspecting a CDC action does not read its
-  rows. Timestamp/history queries depend on retained history and timestamp information.
-- Missing cached statistics do not mean zero. Replay-backed metadata lookups reject load-only
-  features. User-domain metadata reads cannot access system-controlled `delta.*` domains.
 
 ### Write requirements
 
-- CREATE TABLE supports unpartitioned, partitioned, or clustered layouts. Partitioning and
-  clustering are mutually exclusive; replace-table operations are unsupported. Listing a feature
-  differs from using its schema annotations or active properties.
-- Writes do not automatically upgrade protocols. Schema additions cannot introduce an unsupported
-  feature. Metadata-only schema changes require `dataChange=false` and cannot stage file actions.
-- Added files need valid physical schemas/data, partition values, and required statistics. Empty,
-  all-void, or unsupported void-containing data schemas cannot be written. Removals/DV updates need
-  correct matching metadata for existing files.
-- `dataChange=false` rewrites must preserve logical rows and active-feature obligations. Kernel does
-  not verify rewritten values. Defaults, generated columns, and CHECK constraints can require
-  connector evaluation and acknowledgment.
+- See [CREATE TABLE][create-table] for schema, layout, and initial-data requirements.
+- Writes do not automatically upgrade protocols. Schema additions need existing protocol support.
+- Follow the [file-writing requirements][append] for physical schemas, data, and file metadata.
 - Property, domain-metadata, and application-transaction commits still require table write support.
-- [User-domain metadata][domains] requires `domainMetadata` and cannot modify `delta.*` domains.
-  Repeated domains or setting/removing the same domain in one transaction are rejected. Removing
-  a nonexistent user domain is a no-op.
-- [Idempotent writes][idempotent] require the connector to check the recorded application version
-  and supply a consistent ID. Retention affects lookups; recording an ID alone is insufficient.
 
 ### Common log-write requirements
 
 - Checkpoint, CRC, and declarative log compaction require both read and write support. Writer-only
   features can prevent them. Copying table state does not require data-write acknowledgments.
-- [Checkpoints][checkpointing] need complete state, a published snapshot, and engine support for
-  checkpoint reads, Parquet writes, and metadata lookups. V2 supports sidecars or a single file.
-  Selecting V2 without `v2Checkpoint`, or V1 with it, is rejected; the latter is a Kernel
-  limitation. Declarative checkpoint writing supports V1 only; use the imperative writer for V2.
-- [CRC writing][checksums] needs reconstructible statistics and required commit timestamps.
-  Non-incremental operations or incomplete counted-file metadata can leave statistics indeterminate
-  and prevent writing. Existing CRC files are not overwritten.
-- [Log compaction][log-compaction] requires `declarative-plans`, a plan executor, a fresh latest
-  snapshot built with checkpoint discovery, and published original commits after the checkpoint.
-  Adaptive-metadata tables and staged commit paths are unsupported. The legacy writer is
+- [Checkpoints][checkpointing] require complete state and a published snapshot.
+- [CRC writing][checksums] requires reconstructible statistics and required commit timestamps.
+- [Log compaction][log-compaction] requires published original commits and a fresh latest snapshot
+  built with checkpoint discovery. Adaptive-metadata tables are unsupported; the legacy writer is
   unavailable.
-- Publication copies catalog-ratified commits into the published log. Use the returned published
-  snapshot. It is a no-op without catalog commits, rejects load-only features, and is separate from
-  checkpointing.
 
 ## Feature notes
 
@@ -533,8 +503,9 @@ information prevents the write.
 
 #### V2 checkpoints: checkpoint writes
 
-Existing V2 checkpoints can be read. Writers choose a compatible V2 format; forcing a V1 write on
-such a table is unsupported. Other read/write restrictions still apply.
+Selecting V2 requires `v2Checkpoint`; forcing V1 on a table with this feature is unsupported.
+Declarative checkpoint writing supports V1 only; use the imperative writer for V2. See
+[checkpoint formats][checkpointing].
 
 #### Checkpoint protection
 
@@ -550,8 +521,8 @@ A connector performing physical cleanup owns that operation.
 
 #### Domain metadata
 
-`domainMetadata` enables domain actions, with the reserved-domain and transaction restrictions
-above. It does not make every system domain user-editable.
+[User-domain metadata][domains] requires `domainMetadata` and cannot edit system-controlled
+`delta.*` domains. See the guide for transaction and validation rules.
 
 ## Experimental builds
 
@@ -580,22 +551,14 @@ above. It does not make every system domain user-editable.
 
 ## Table properties and unknown features
 
-Properties configure behavior; they are not another independent support matrix. Check the property
-state together with the feature and operation. For example, a table can support deletion vectors
-without enabling new DV writes, and can list append-only without prohibiting changes.
+Check properties together with the feature and operation. For example, `deletionVectors` support
+does not enable new DV writes unless `delta.enableDeletionVectors=true`.
 
-- Existing-table property updates accept supported configuration keys such as checkpoint/statistics
-  settings, retention, and Parquet settings. They reject feature-enablement/protocol changes and
-  kernel-managed keys. Removing `delta.*` properties is unsupported. Application properties outside
-  that namespace can be set/unset.
-- Create accepts a different set of properties and feature signals, including supported enablement
-  properties. Internal values such as materialized row-tracking column names and column-mapping
-  maximum ID are not caller-controlled configuration settings.
-- Retention settings, automatic optimization hints, and file-size targets do not imply that Kernel
-  schedules maintenance, optimizes files, or implements an engine's policy. Recognizing/parsing a
-  property is distinct from accepting an update to it and from performing the behavior it names.
-- Unknown or unparsable configuration can be retained unparsed when reading existing metadata.
-  This is not a promise to honor it, or permission to set unknown `delta.*` keys.
+- [Property updates][properties] and [table creation][create-table] accept different settings.
+- Creation can infer features and dependencies; see [auto-enabled features][create-features].
+- Recognizing a property does not mean Kernel performs the maintenance or policy it names.
+- Unknown properties can be retained when reading; this does not allow setting unknown `delta.*`
+  keys.
 - An unknown writer-only protocol feature does not by itself prevent reads. An unknown reader
   feature prevents snapshot loads/scans; unknown writer features prevent writes and log maintenance.
   Do not infer write support from a successful read.
@@ -606,10 +569,12 @@ within those requirements; it is not a substitute for the protocol or a performa
 
 [incremental]: user-guide/src/reading/incremental_scan.md
 [cdf]: user-guide/src/reading/change_data_feed.md
+[create-table]: user-guide/src/writing/create_table.md
 [create-features]: user-guide/src/writing/create_table.md#auto-enabled-features
 [alter-table]: user-guide/src/writing/alter_table.md
+[properties]: user-guide/src/writing/alter_table.md#setting-table-properties
+[append]: user-guide/src/writing/append.md
 [domains]: user-guide/src/writing/domain_metadata.md
-[idempotent]: user-guide/src/writing/idempotent_writes.md
 [checkpointing]: user-guide/src/maintenance/checkpointing.md
 [checksums]: user-guide/src/maintenance/version_checksums.md
 [log-compaction]: user-guide/src/maintenance/checkpointing.md#log-compaction
