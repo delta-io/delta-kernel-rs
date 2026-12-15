@@ -1,6 +1,6 @@
 spec_version: 1
 name: architecture-reviewer
-description: 'Reviews the SHAPE of a change: abstractions, API surface, bloat.'
+description: 'Reviews responsibilities, abstractions, public APIs, and dependencies.'
 skills: none
 tool_groups:
   projects: false
