@@ -474,7 +474,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
             if removals.contains(domain) {
                 return Err(KernelError::invalid_transaction_state(format!(
                     "domain metadata '{domain}' cannot be added and removed in one transaction"
-                )));
+                ))
+                .into());
             }
         }
         // Duplicate additions are validated by the shared builder state.
@@ -2034,31 +2035,34 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duplicate_app_id(&[], &[], &["app", "app"], "app_id app appears more than once")]
+    #[case::duplicate_app_id(&[], &[], &["app", "app"], "app_id app appears more than once", None)]
     #[case::duplicate_domain(
-        &["domain", "domain"], &[], &[], "domain metadata 'domain' appears more than once"
+        &["domain", "domain"], &[], &[], "two DomainMetadata actions",
+        Some("DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR")
     )]
     #[case::added_and_removed_domain(
-        &["domain"], &["domain"], &[], "cannot be added and removed"
+        &["domain"], &["domain"], &[], "cannot be added and removed", None
     )]
     #[case::duplicate_removals(
-        &[], &["domain", "domain"], &[], "removed more than once"
+        &[], &["domain", "domain"], &[], "removed more than once", None
     )]
     #[case::duplicate_removal_precedes_add_remove_conflict(
-        &["domain"], &["domain", "domain"], &[], "removed more than once"
+        &["domain"], &["domain", "domain"], &[], "removed more than once", None
     )]
     #[case::add_remove_conflict_precedes_duplicate_addition(
-        &["domain", "domain"], &["domain"], &[], "cannot be added and removed"
+        &["domain", "domain"], &["domain"], &[], "cannot be added and removed", None
     )]
     #[case::duplicate_app_id_precedes_duplicate_addition(
-        &["domain", "domain"], &[], &["app", "app"], "app_id app appears more than once"
+        &["domain", "domain"], &[], &["app", "app"], "app_id app appears more than once", None
     )]
     fn duplicate_builder_values_are_rejected(
         #[case] additions: &[&str],
         #[case] removals: &[&str],
         #[case] app_ids: &[&str],
         #[case] expected: &str,
+        #[case] condition: Option<&str>,
     ) -> Result<()> {
+        // GIVEN: A builder with duplicate or conflicting actions.
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let mut builder = snapshot.update_table(UpdateTableOperation::Write, "test-engine", true);
         for domain in additions {
@@ -2071,12 +2075,27 @@ mod tests {
             builder = builder.with_transaction_id(*app_id, 1);
         }
 
+        // WHEN: The builder validates the actions.
         let error = builder.build(engine.as_ref()).unwrap_err();
-        assert!(matches!(
-            &error,
-            Error::Kernel(KernelError::InvalidTransactionState(_))
-        ));
+        // THEN: The first violation determines the error classification.
         assert!(error.to_string().contains(expected), "{error}");
+        if let Some(condition) = condition {
+            let Error::Delta(error) = error else {
+                panic!("expected Delta error: {error}")
+            };
+            assert_eq!(error.name(), condition);
+            assert_eq!(error.parameters()[0].value(), "domain");
+            let source = error.try_into_kernel_error().unwrap();
+            assert!(matches!(
+                source.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            ));
+        } else {
+            assert!(matches!(
+                &error,
+                Error::Kernel(KernelError::InvalidTransactionState(_))
+            ));
+        }
         Ok(())
     }
 
