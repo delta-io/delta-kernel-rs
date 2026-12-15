@@ -4066,7 +4066,12 @@ mod tests {
         vec![vec!["id", "child"]],
         "intermediate field 'id' is not a struct or `file` type", None,
     )]
-    #[case::struct_as_leaf(vec![vec!["parent"]], "has unsupported type", None)]
+    #[case::struct_as_leaf(
+        vec![vec!["parent"]],
+        "CLUSTER BY is not supported because the following column(s): \
+         parent : struct<child: string> don't support data skipping.",
+        Some("DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED"),
+    )]
     #[case::duplicate_nested_path(
         vec![vec!["parent", "child"], vec!["parent", "child"]],
         "Found duplicate column(s): parent.child. The duplicate was found in CLUSTER BY.",

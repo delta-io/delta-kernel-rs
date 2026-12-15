@@ -37,7 +37,7 @@ fn test_create_table_rejects_interval_clustering(
             columns: vec![clustering_column],
         })
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
-    test_utils::assert_result_error_with_message(result, "unsupported type");
+    test_utils::assert_result_error_with_message(result, "don't support data skipping");
     Ok(())
 }
 
