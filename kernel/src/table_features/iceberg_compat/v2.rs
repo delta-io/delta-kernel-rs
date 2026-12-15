@@ -4,12 +4,12 @@ use super::{
     IcebergCompatCheck, IcebergCompatValidator, IcebergCompatVersion, check_no_legacy_nested_ids,
     check_only_supported_types,
 };
-use crate::KernelResult;
 use crate::schema::DataType;
 use crate::schema::PrimitiveType::*;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::SchemaTransform as _;
+use crate::{KernelResult, Result};
 
 /// V2 invariants paired with the version constant. Fed to
 /// [`super::validate_iceberg_compat_if_needed`].
@@ -46,12 +46,8 @@ fn is_v2_supported_type(dt: &DataType) -> bool {
     )
 }
 
-fn check_v2_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
-    check_only_supported_types(
-        tc,
-        is_v2_supported_type,
-        IcebergCompatVersion::V2.as_table_feature().as_ref(),
-    )
+fn check_v2_supported_types(tc: &TableConfiguration) -> Result<()> {
+    check_only_supported_types(tc, is_v2_supported_type, &IcebergCompatVersion::V2)
 }
 
 /// Validates that historical type changes on an IcebergCompatV2 table are compatible with Iceberg

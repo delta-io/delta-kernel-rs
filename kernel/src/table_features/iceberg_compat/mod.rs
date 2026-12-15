@@ -15,7 +15,7 @@ use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::{KernelError, KernelResult};
+use crate::{DeltaError, Error, KernelError, KernelResult, Result};
 
 pub(crate) enum IcebergCompatVersion {
     // TODO: Add V1 when kernel supports it
@@ -32,6 +32,15 @@ impl IcebergCompatVersion {
             Self::V3 => TableFeature::IcebergCompatV3,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             Self::NativeV4 => TableFeature::IcebergNativeV4Preview,
+        }
+    }
+
+    fn catalog_version(&self) -> Option<u8> {
+        match self {
+            Self::V2 => Some(2),
+            Self::V3 => Some(3),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            Self::NativeV4 => None,
         }
     }
 }
@@ -100,35 +109,43 @@ pub(crate) fn validate_iceberg_compat_if_needed(
     Ok(())
 }
 
-/// Walks `tc.logical_schema()` and errors on the first field whose data type
-/// fails `is_supported`. Reports the offending column path + type in the error.
+/// Rejects the first unsupported type in the logical schema. For V2 and V3, the Delta error
+/// reports the type and logical schema. Its source identifies the offending column path.
 pub(super) fn check_only_supported_types(
     tc: &TableConfiguration,
     is_supported: fn(&DataType) -> bool,
-    feature_label: &str,
-) -> KernelResult<()> {
+    version: &IcebergCompatVersion,
+) -> Result<()> {
     let mut v = TypeAllowListVisitor {
         is_supported,
         offender: None,
         path: vec![],
     };
     v.transform_struct(&tc.logical_schema());
-    let Some(offender) = v.offender else {
+    let Some((path, data_type)) = v.offender else {
         return Ok(());
     };
-    Err(KernelError::generic(format!(
-        "{feature_label} does not support type at column: {offender}",
-    )))
+    let feature_label = version.as_table_feature();
+    // TODO(#3421): Remove the legacy Generic source after the error migration.
+    let source = KernelError::generic(format!(
+        "{feature_label} does not support type at column: {path} ({data_type})",
+    ));
+    let Some(version) = version.catalog_version() else {
+        return Err(Error::Kernel(source));
+    };
+    Err(DeltaError::iceberg_compat_unsupported_data_type(
+        version,
+        &data_type,
+        tc.logical_schema_ref(),
+        Some(Box::new(source)),
+    )
+    .into())
 }
 
 struct TypeAllowListVisitor {
     is_supported: fn(&DataType) -> bool,
-    /// The first unsupported field encountered, rendered as `<dotted.path> (<type>)`, or `None`
-    /// if every field is supported.
-    ///
-    /// For example, given schema `struct<events: array<struct<ts: timestamp>>>` (and assuming
-    /// `timestamp` is unsupported), the offender is `events.element.ts (timestamp)`.
-    offender: Option<String>,
+    /// Path and datatype of the first unsupported field, including array/map path segments.
+    offender: Option<(String, DataType)>,
     path: Vec<String>,
 }
 
@@ -136,7 +153,7 @@ impl TypeAllowListVisitor {
     /// If `dt` isn't allowed, record it as the offender. No-op if an offender is already set.
     fn check(&mut self, dt: &DataType) {
         if self.offender.is_none() && !(self.is_supported)(dt) {
-            self.offender = Some(format!("{} ({})", self.path.join("."), dt));
+            self.offender = Some((self.path.join("."), dt.clone()));
         }
     }
 
@@ -327,6 +344,39 @@ mod tests {
 
     use super::*;
     use crate::schema::{ArrayType, MetadataValue, PrimitiveType, StructType, schema};
+    use crate::unit_test_utils::MockTableConfigurationBuilder;
+
+    #[rstest]
+    #[case::v2(IcebergCompatVersion::V2, "2")]
+    #[case::v3(IcebergCompatVersion::V3, "3")]
+    fn unsupported_datatype_preserves_schema_and_first_offender(
+        #[case] version: IcebergCompatVersion,
+        #[case] expected_version: &str,
+    ) {
+        let schema = schema! { nullable "items": [ nullable VOID ], nullable "later": VOID };
+        let tc = MockTableConfigurationBuilder::new()
+            .with_schema(schema.clone())
+            .build();
+        let error =
+            check_only_supported_types(&tc, |dt| *dt != DataType::VOID, &version).unwrap_err();
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE"
+        );
+        assert_eq!(error.parameters()[0].value(), expected_version);
+        assert_eq!(error.parameters()[1].value(), "void");
+        assert_eq!(error.parameters()[2].value(), schema.to_string());
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::Generic(_)
+        ));
+        assert!(source.to_string().contains("items.element (void)"));
+        assert!(!source.to_string().contains("later"));
+    }
 
     // === LegacyNestedIdsVisitor: parquet.field.nested.ids detection ===
 
@@ -501,7 +551,10 @@ mod tests {
             path: vec![],
         };
         v.transform_struct(&schema);
-        assert_eq!(v.offender, expected);
+        assert_eq!(
+            v.offender.map(|(path, dt)| format!("{path} ({dt})")),
+            expected
+        );
     }
 
     fn decimal(precision: u8, scale: u8) -> DataType {

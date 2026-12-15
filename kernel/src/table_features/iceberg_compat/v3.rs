@@ -6,7 +6,6 @@ use super::{
     IcebergCompatCheck, IcebergCompatValidator, IcebergCompatVersion, check_no_legacy_nested_ids,
     check_only_supported_types,
 };
-use crate::KernelResult;
 use crate::schema::PrimitiveType::{
     Binary, Boolean, Byte, Date, Decimal, Double, Float, Integer, Long, Short,
     String as StringType, Timestamp, TimestampNtz,
@@ -17,6 +16,7 @@ use crate::schema::{DataType, try_collect_column_defaults};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::SchemaTransform;
+use crate::{KernelResult, Result};
 
 /// V3 invariants paired with the version constant. Fed to
 /// [`super::validate_iceberg_compat_if_needed`].
@@ -48,12 +48,8 @@ pub(super) fn is_v3_supported_type(dt: &DataType) -> bool {
     }
 }
 
-fn check_v3_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
-    check_only_supported_types(
-        tc,
-        is_v3_supported_type,
-        IcebergCompatVersion::V3.as_table_feature().as_ref(),
-    )
+fn check_v3_supported_types(tc: &TableConfiguration) -> Result<()> {
+    check_only_supported_types(tc, is_v3_supported_type, &IcebergCompatVersion::V3)
 }
 
 /// Validates that historical type changes on an IcebergCompatV3 table are compatible with Iceberg
