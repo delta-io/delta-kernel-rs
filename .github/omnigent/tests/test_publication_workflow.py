@@ -53,21 +53,35 @@ def _install_fake_github(root: Path) -> Path:
 
 
 class PublicationWorkflowTest(unittest.TestCase):
-    def test_inline_rejection_keeps_structured_only_finding_visible_in_conversation_and_checks(self):
+    def test_validated_report_survives_inline_rejection_and_check_fallback(self):
         repository = Path(__file__).resolve().parents[3]
         workflow = yaml.safe_load((repository / ".github/workflows/ai-review.yml").read_text())
-        step = next(
-            step for job in workflow["jobs"].values() for step in job.get("steps", [])
-            if step.get("name") == "Publish review findings and summary"
-        )
+        steps = {step.get("name"): step for step in workflow["jobs"]["review"]["steps"]}
+        for name in ("Mint App token", "Publish review findings and summary"):
+            self.assertIn("steps.review.outputs.ready == 'true'", steps[name]["if"])
+        check = "Publish non-blocking PR check"
+        self.assertIn("steps.review.outputs.ready == 'true'", steps[check]["env"]["REVIEW_READY"])
+
         with tempfile.TemporaryDirectory() as directory:
+            # GIVEN: The stream replays a prefix of a report with one finding and a separate note.
             root = Path(directory)
             state = _install_fake_github(root)
-            (root / "review_output.txt").write_text("## PR Summary\nChanges a call.\n")
-            (root / "inline_findings.json").write_text(json.dumps([{
-                "id": "ShouldFix1", "path": "file.rs", "line": 1, "side": "RIGHT",
-                "body": "Derive the mode once.\n\nSuggested fix: reuse the selected mode.",
-            }]))
+            marker = "c" * 32
+            start = f"<!-- AI_REVIEW_START_{marker} -->\n"
+            end = f"\n<!-- AI_REVIEW_END_{marker} -->"
+            claim = "Derive the mode once."
+            attribution = "maintainer-claude-reviewer, delta-protocol-reviewer"
+            note = "The helper drops a read error on the base too."
+            report = json.dumps({
+                "assessment": "The mode needs correction.",
+                "findings": [{
+                    "id": "ShouldFix1", "path": "file.rs", "line": 1, "side": "RIGHT",
+                    "body": f"{claim}\n\nRaised by: {attribution}\nExplanation: Duplicate mode."
+                            "\nSuggested fix: Reuse the selected mode.\n\nRule: rule_01",
+                }],
+                "out_of_scope": [{"id": "OutOfScope1", "severity": "Should Fix", "body": note}],
+            })
+            (root / "review_scope.json").write_text('{"mode":"full"}')
             diff = (
                 "diff --git a/file.rs b/file.rs\n--- a/file.rs\n+++ b/file.rs\n"
                 "@@ -1 +1 @@\n-old\n+new\n"
@@ -75,25 +89,66 @@ class PublicationWorkflowTest(unittest.TestCase):
             for name in ("pr_diff.txt", "github_pr_diff.txt"):
                 (root / name).write_text(diff)
             (root / "trusted_bot_logins.json").write_text('["github-actions"]')
-            result = subprocess.run(
-                ["bash", "-c", step["run"].replace("/tmp/", f"{root}/")],
-                cwd=repository, capture_output=True, text=True,
-                env={
-                    **os.environ, "PATH": f"{root}:{os.environ['PATH']}",
-                    "FAKE_STATE": str(state), "HEAD_SHA": "a" * 40,
-                    "PR_NUMBER": "1", "REPO": "example/project",
-                    "RUN_URL": "https://github.com/example/project/actions/runs/1",
-                },
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            output = root / "output"
+            events = root / "events"
+            raw = root / "review_raw_output.txt"
+
+            def run_step(name):
+                return subprocess.run(
+                    ["bash", "-c", steps[name]["run"].replace("/tmp/", f"{root}/")],
+                    cwd=repository, capture_output=True, text=True,
+                    env={
+                        "PATH": f"{root}:{os.environ['PATH']}", "FAKE_STATE": str(state),
+                        "HEAD_SHA": "a" * 40, "GITHUB_BASE_SHA": "b" * 40,
+                        "REVIEW_BASE_SHA": "b" * 40, "PR_NUMBER": "1", "REPO": "example/project",
+                        "RUN_URL": "https://github.com/example/project/actions/runs/1",
+                        "REVIEW_MARKER": marker, "GITHUB_OUTPUT": str(output),
+                        "REVIEW_STATUS": "0", "LLM_API_KEY": "", "REVIEW_METRICS": str(events),
+                        "BOT_TOKEN": "", "GH_TOKEN": "test-token", "REVIEW_READY": "true",
+                        "JOB_CANCELLED": "false",
+                    },
+                )
+
+            # WHEN: A malformed tail prevents publication, then a complete report passes.
+            raw.write_text(start + report + " extra" + end)
+            self.assertNotEqual(run_step("Validate review output").returncode, 0)
+            self.assertFalse(output.exists())
+            self.assertFalse((root / "review_report.json").exists())
+            raw.write_text(start + report[:40] + start + report + end)
+            for name in ("Validate review output", "Publish review findings and summary"):
+                result = run_step(name)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(output.read_text(), "ready=true\n")
             record = json.loads((root / "publication_record.json").read_text())
             self.assertTrue(record["complete"], record["errors"])
             self.assertEqual(record["findings"][0]["placement"], "conversation")
-            self.assertEqual(len(json.loads(state.read_text())), 2)
-            self.assertIn("Derive the mode once", (root / "check-summary.txt").read_text())
-            main = json.loads(state.read_text())[0]["body"]
-            self.assertNotIn("⚠️", main)
-            self.assertNotIn("Incomplete review input", main)
+
+            # THEN: GitHub rejected inline placement. One discussion and both Check paths retain
+            # the same finding. Only the main comment and Check include the out-of-scope note.
+            main, finding = json.loads(state.read_text())
+            self.assertIn(note, main["body"])
+            self.assertIn(claim, main["body"])
+            self.assertIn(finding["html_url"], main["body"])
+            self.assertIn("ai-review-revision", main["body"])
+            self.assertNotIn(note, finding["body"])
+            for fallback in (False, True):
+                if fallback:
+                    (root / "check-summary.txt").unlink()
+                result = run_step(check)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                summary = json.loads(state.read_text())[-1]["output"]["summary"]
+                self.assertIn(note, summary)
+                for body in (summary, finding["body"]):
+                    for value in (claim, "Rule: rule_01", attribution):
+                        self.assertIn(value, body)
+                    self.assertNotIn(marker, body)
+                    self.assertNotIn('"findings":', body)
+            observed = list(map(json.loads, events.read_text().splitlines()))
+            self.assertEqual(observed[0], dict(event="report", length=len(report), replays=1,
+                                               findings=1, notes=1))
+            self.assertEqual(observed[1], dict(event="publication", complete=True))
+            self.assertEqual(observed[-1], dict(event="check", length=len(summary)))
+            self.assertNotIn(claim, events.read_text())
 
     def test_preparation_failure_reason_reaches_the_pr_comment_and_check(self):
         # GIVEN: task preparation failed before model execution could start.

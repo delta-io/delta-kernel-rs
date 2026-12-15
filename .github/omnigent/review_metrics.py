@@ -291,6 +291,18 @@ def summary(events):
             lines.append("Orchestrator reported incomplete review. Failed roles " +
                          (", ".join(missing) or UNKNOWN))
     history = next((e for e in events if e.get("event") == "history"), {})
+    report = next((e for e in events if e.get("event") == "report"), {})
+    publication = next((e for e in events if e.get("event") == "publication"), {})
+    check = next((e for e in events if e.get("event") == "check"), {})
+    lines += [
+        "", "### Review publication", "",
+        f"Validated report chars {number(report, 'length')} | "
+        f"Truncated stream copies {number(report, 'replays')} | "
+        f"In scope {number(report, 'findings')} | Out of scope {number(report, 'notes')}",
+        "",
+        f"Check summary chars {number(check, 'length')} | "
+        f"Comment publication complete {flag(publication, 'complete')}",
+    ]
     lines.extend(result_summary(events))
     lines.extend(history_summary(history, history_copies if attempts else UNKNOWN))
     lines.extend(guidance_summary(events, mode))

@@ -10,6 +10,8 @@ from markdown_utils import markdown_lines
 
 
 BOT_MARKER = "<!-- ai-review-bot -->"
+OUT_OF_SCOPE_START = "<!-- ai-review-out-of-scope-start -->"
+OUT_OF_SCOPE_END = "<!-- ai-review-out-of-scope-end -->"
 REVISION_MARKER = re.compile(
     r"<!-- ai-review-revision base=([0-9a-f]{40}) head=([0-9a-f]{40}) -->"
 )
@@ -163,6 +165,17 @@ def strip_finding_footer(body: str) -> str:
     return claim
 
 
+def format_out_of_scope(notes: list[dict[str, str]]) -> str:
+    """Render existing issues separately from the findings that receive their own comments."""
+    if not notes:
+        return ""
+    parts = [f"## Out of scope / existing issues ({len(notes)})"]
+    for note in notes:
+        number = note["id"].removeprefix("OutOfScope")
+        parts.append(f"### OutOfScope {number} ({note['severity']})\n\n{note['body']}")
+    return "\n\n".join(parts)
+
+
 def format_review_summary(
     *,
     overview: str,
@@ -202,8 +215,8 @@ def format_review_summary(
             + "\n".join(rows)
             + "\n\n</details>"
         )
-    if out_of_scope:
-        parts.append(out_of_scope.strip())
+    # Mark even an empty section so headings in the assessment stay in scope for the verifier.
+    parts.append(f"{OUT_OF_SCOPE_START}\n\n{out_of_scope.strip()}\n\n{OUT_OF_SCOPE_END}")
     checks_url = checks_url or run_url
     parts.append(
         f"<sub>Reviewed `{head_sha[:8]}` · [Full AI review → Checks]({checks_url})"
