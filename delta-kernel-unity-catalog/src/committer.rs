@@ -71,7 +71,8 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
 
     /// Fetches this table's ratified catalog tail and latest version from UC.
     ///
-    /// Both come from one validated [`LoadTableClient::load_table`] response.
+    /// Both come from one validated [`LoadTableClient::load_table`] response, which must include
+    /// a nonnegative `latest_table_version` even when its commit list is empty.
     async fn get_catalog_commits(
         &self,
         table_root: &url::Url,
@@ -317,8 +318,7 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
 
     /// Loads winning history from published files and catalog-ratified staged commits.
     ///
-    /// The load response must include a nonnegative `latest_table_version`, even when its commit
-    /// list is empty. Call this method from within a multi-threaded Tokio runtime.
+    /// Call this method from within a multi-threaded Tokio runtime.
     ///
     /// Returns [`delta_kernel::KernelError::Unsupported`] if the client's
     /// [`LoadTableClient::load_table`] returns [`ClientError::UnsupportedOperation`].
@@ -355,7 +355,10 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
         );
         if let Some(first_catalog_commit) = ratified_commit_tail.first() {
             let catalog_start_version = WinningCommit::new(first_catalog_commit.clone()).version();
-            // Validate the tail before any LIST, even when it starts after the conflict.
+            // Validate from the later of the conflict and the first catalog commit, so the tail
+            // alone covers the range. A missing published prefix is listed below before
+            // the final merge starts at conflict_version. Invalid catalog history must
+            // fail before any LIST.
             let catalog_winning_commits = merge_published_and_ratified_commits(
                 table_root,
                 conflict_version.max(catalog_start_version),
