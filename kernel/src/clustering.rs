@@ -198,13 +198,7 @@ mod tests {
         let schema = schema! { not_null "id": INTEGER };
         let columns = vec![column_name!("nonexistent")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("not found in schema")
-        );
+        test_utils::assert_result_error_with_message(result, "not found in schema");
     }
 
     #[test]
@@ -234,8 +228,7 @@ mod tests {
         // Clustering on an entire struct (not a leaf primitive) should fail
         let columns = vec![column_name!("parent")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("unsupported type"));
+        test_utils::assert_result_error_with_message(result, "unsupported type");
     }
 
     #[test]
@@ -245,13 +238,7 @@ mod tests {
         // Trying to traverse into a non-struct field should fail
         let columns = vec![column_name!("flat_col", "child")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("is not a struct or `file` type")
-        );
+        test_utils::assert_result_error_with_message(result, "is not a struct or `file` type");
     }
 
     #[test]
@@ -263,13 +250,7 @@ mod tests {
         // Nested field that doesn't exist should fail
         let columns = vec![column_name!("parent", "nonexistent")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("not found in schema")
-        );
+        test_utils::assert_result_error_with_message(result, "not found in schema");
     }
 
     #[test]
@@ -422,12 +403,7 @@ mod tests {
         let schema = schema! { not_null "id": INTEGER };
         let columns = vec![column_name!("id"), column_name!("id")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Duplicate clustering column")
-        );
+        test_utils::assert_result_error_with_message(result, "Duplicate clustering column");
     }
 
     #[test]
@@ -436,7 +412,6 @@ mod tests {
         // Create a ColumnName with empty path (can't easily express in rstest case)
         let columns: Vec<ColumnName> = vec![ColumnName::new(Vec::<String>::new())];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("cannot be empty"));
+        test_utils::assert_result_error_with_message(result, "cannot be empty");
     }
 }
