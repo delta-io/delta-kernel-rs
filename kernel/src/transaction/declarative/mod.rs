@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use precommit::{
-    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringProviderCheck, ClusteringStatsCheck,
-    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck,
+    NoClusteringProviderCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use prepare::CommitBatches;
 use tracing::instrument;
@@ -215,7 +215,7 @@ impl<S> Transaction<S, Declarative> {
             .effective_table_config
             .is_feature_supported(&TableFeature::ClusteredTable)
         {
-            checks.push(Box::new(ClusteringProviderCheck));
+            checks.push(Box::new(NoClusteringProviderCheck));
         }
 
         if self.data_change
@@ -642,7 +642,7 @@ mod tests {
             "addFields",
             "removeFields",
             "partitionValues",
-            "clusteringProvider",
+            "noClusteringProvider",
         ];
         if append_only && data_change {
             expected.push("appendOnly");
@@ -685,7 +685,7 @@ mod tests {
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let mut expected = vec!["addFields", "removeFields", "partitionValues"];
         if columns.is_empty() {
-            expected.push("clusteringProvider");
+            expected.push("noClusteringProvider");
         } else {
             expected.push("clusteringStats");
         }

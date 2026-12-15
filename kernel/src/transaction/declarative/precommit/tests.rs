@@ -246,7 +246,7 @@ fn clustering_provider_must_be_null(
     #[case] expected_error: Option<&str>,
 ) -> KernelResult<()> {
     assert_result(
-        run_checks(vec![Box::new(ClusteringProviderCheck)], actions),
+        run_checks(vec![Box::new(NoClusteringProviderCheck)], actions),
         expected_error,
     )
 }

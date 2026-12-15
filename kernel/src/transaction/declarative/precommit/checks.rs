@@ -353,21 +353,21 @@ impl StagedDataCheck for ClusteringStatsCheck {
 
 /// Rejects staged adds that set `clusteringProvider` on a table without the `clustering` writer
 /// feature. The materialized error contains the add `path`, which may be null.
-pub(in crate::transaction::declarative) struct ClusteringProviderCheck;
+pub(in crate::transaction::declarative) struct NoClusteringProviderCheck;
 
 /// The rejected add's path.
 #[derive(ToSchema, TryFromStructData)]
-pub(in crate::transaction::declarative) struct ClusteringProviderError {
+pub(in crate::transaction::declarative) struct NoClusteringProviderError {
     path: Option<String>,
 }
 
-impl StagedDataCheck for ClusteringProviderCheck {
-    type ErrorInfo = ClusteringProviderError;
+impl StagedDataCheck for NoClusteringProviderCheck {
+    type ErrorInfo = NoClusteringProviderError;
 
-    const NAME: &'static str = "clusteringProvider";
+    const NAME: &'static str = "noClusteringProvider";
 
     fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
-        results.clustering_provider.as_ref()
+        results.no_clustering_provider.as_ref()
     }
 
     /// Fails an add that sets a `clusteringProvider` on a table without the `clustering` writer
