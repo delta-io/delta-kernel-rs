@@ -20,8 +20,10 @@ pub(crate) const V2_VALIDATOR: IcebergCompatValidator = IcebergCompatValidator {
 
 const V2_CHECKS: &[IcebergCompatCheck] = &[
     IcebergCompatCheck::always(check_v2_supported_types),
-    IcebergCompatCheck::always(check_no_legacy_nested_ids),
-    IcebergCompatCheck::write_only(iceberg_compat_v2_type_changes_validation),
+    IcebergCompatCheck::always(|tc| check_no_legacy_nested_ids(tc).map_err(crate::Error::Kernel)),
+    IcebergCompatCheck::write_only(|tc| {
+        iceberg_compat_v2_type_changes_validation(tc).map_err(crate::Error::Kernel)
+    }),
 ];
 
 fn is_v2_supported_type(dt: &DataType) -> bool {

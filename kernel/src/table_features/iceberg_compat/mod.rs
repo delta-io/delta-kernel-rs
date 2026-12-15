@@ -36,7 +36,7 @@ impl IcebergCompatVersion {
     }
 }
 
-type IcebergCompatCheckFn = fn(&TableConfiguration) -> KernelResult<()>;
+type IcebergCompatCheckFn = fn(&TableConfiguration) -> Result<()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IcebergCompatValidationContext {
@@ -88,7 +88,7 @@ pub(crate) fn validate_iceberg_compat_if_needed(
     tc: &TableConfiguration,
     validator: &IcebergCompatValidator,
     context: IcebergCompatValidationContext,
-) -> KernelResult<()> {
+) -> Result<()> {
     if !tc.is_feature_enabled(&validator.version.as_table_feature()) {
         return Ok(());
     }
