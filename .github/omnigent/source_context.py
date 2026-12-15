@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Literal
 
-from review_events import record
+from review_events import guide_key, record
 
 Repository = Literal["pr", "delta", "guidance", "patch"]
 
@@ -175,7 +174,7 @@ def read_source_file(
         canonical = target.relative_to(root).as_posix()
         record("source", tool="read_source_file", repository="guidance",
                status="eof" if eof else "cursor", chars=len(result),
-               guide=hashlib.sha256(os.fsencode(canonical)).hexdigest(),
+               guide=guide_key(canonical),
                start=start_line, end=next_line - 1)
     return result
 

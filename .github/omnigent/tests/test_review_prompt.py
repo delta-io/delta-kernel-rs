@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import subprocess
@@ -19,6 +18,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import review_metrics as metrics
 from review_incremental import ReviewSelection
+from review_events import guide_key
 from review_guidance import Guidance
 
 
@@ -168,13 +168,16 @@ class ReviewPromptTest(unittest.TestCase):
     def test_guide_pages_without_session_identity_cannot_prove_maintainer_coverage(self):
         # GIVEN: Both maintainers get a guide. The reader returns noncontiguous pages.
         guide = "ffi/AGENTS.md"
-        key = hashlib.sha256(guide.encode()).hexdigest()
+        key = guide_key(guide)
         with tempfile.TemporaryDirectory() as directory:
             events = Path(directory) / "events"
             with patch.dict(os.environ, REVIEW_METRICS=str(events)):
-                metrics.record_guidance("a" * 40, "Root", Guidance({guide: ["ffi", "x" * 20_000]}, [], "List"))
+                guides = Guidance({guide: ["ffi", "x" * 20_000]}, [], "List")
+                metrics.record_guidance("a" * 40, "Root", guides)
                 for role in ("maintainer-claude-reviewer", "maintainer-codex-reviewer"):
-                    metrics.record_task(role, task="Task", assignment="Work", guidance="Root + List")
+                    metrics.record_task(
+                        role, task="Task", assignment="Work", guidance="Root + List"
+                    )
                 for first, status in ((1, "cursor"), (3, "eof")):
                     metrics.record("source", repository="guidance", tool="read_source_file",
                                    guide=key, start=first, end=first, status=status)

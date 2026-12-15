@@ -1,13 +1,18 @@
 """Exercise selected patch paths and scoped guides in a staged Markdown tree, without GitHub."""
 
+import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
     from review_guidance import discover_guidance, parse_patch_paths
+    from review_metrics import guidance_summary, record_guidance
+    from source_context import read_source_file
 finally:
     sys.path.pop(0)
 
@@ -74,13 +79,38 @@ class ReviewGuidanceTest(unittest.TestCase):
         ])
 
     def test_root_alias_and_distinct_claude_guide(self):
+        # GIVEN: Both root guides resolve to the same instructions.
         (self.root / "AGENTS.md").rename(self.root / "policy.md")
         (self.root / "AGENTS.md").symlink_to("policy.md")
+        # WHEN: Discovery follows the root redirect and symlink.
         result = discover_guidance(self.root, "", [{"filename": "x"}])
+        # THEN: The root instructions already in the task need no extra read.
         self.assertEqual(result.guides, {})
+
+        # WHEN: CLAUDE.md adds an independent rule.
         self.write("CLAUDE.md", "@AGENTS.md\nExtra rule")
         result = discover_guidance(self.root, "", [{"filename": "x"}])
+        # THEN: Reviewers must read the additional root guide.
         self.assertEqual(result.guides, {"CLAUDE.md": ["."]})
+
+    def test_guide_read_through_alias_counts_as_one_complete_read(self):
+        # GIVEN: The selected directory guide points to a shared file.
+        self.write("shared.md")
+        (self.root / "lib").mkdir()
+        (self.root / "lib/AGENTS.md").symlink_to("../shared.md")
+        events = self.root.parent / "events"
+        guides = discover_guidance(self.root, "", [{"filename": "lib/file"}])
+
+        # WHEN: The reader requests the alias instead of the canonical name.
+        with patch.dict(
+            os.environ, REVIEW_METRICS=str(events), GUIDANCE_SOURCE_ROOT=str(self.root)
+        ):
+            record_guidance("a" * 40, "Root instructions", guides)
+            read_source_file("guidance", "lib/AGENTS.md")
+        report = guidance_summary(list(map(json.loads, events.read_text().splitlines())), "full")
+
+        # THEN: The report credits the single read to the selected file.
+        self.assertIn("pages 1, single reads from start through EOF 1", "\n".join(report))
 
     def test_previous_filename_and_removed_file_select_old_guidance(self):
         for directory in ("old", "new", "removed"):
@@ -107,6 +137,7 @@ class ReviewGuidanceTest(unittest.TestCase):
         self.assertEqual(discover_guidance(self.root, "", []).text, "")
 
     def test_unreadable_guides_leave_other_scopes_available(self):
+        # GIVEN: A valid parent guide coexists with a missing target, cycle and escaping link.
         self.write("lib/AGENTS.md")
         self.write("lib/missing/CLAUDE.md", "@AGENTS.md")
         self.write("lib/loop/CLAUDE.md", "@AGENTS.md")
@@ -114,7 +145,9 @@ class ReviewGuidanceTest(unittest.TestCase):
         (self.root.parent / "outside.md").write_text("outside")
         (self.root / "lib/CLAUDE.md").symlink_to("../../outside.md")
         files = [{"filename": f"lib/{d}/x", "status": "modified"} for d in ("loop", "missing")]
+        # WHEN: Both subtrees have changes.
         result = discover_guidance(self.root, "", files)
+        # THEN: Report gaps without losing the parent guide or disclosing invalid paths.
         self.assertEqual(result.guides, {"lib/AGENTS.md": ["lib"]})
         self.assertTrue(result.gaps)
         self.assertNotIn("outside.md", result.text)

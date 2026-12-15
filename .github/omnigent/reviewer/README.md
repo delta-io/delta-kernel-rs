@@ -839,8 +839,8 @@ source tools and dispatch policies can import the shared helpers.
 To run one subagent, load its `config.yaml` from the copy and send it a task: an assignment followed
 by the output of `build_pr_data()`. For a maintainer reviewer, put the output of
 `build_root_guidance()` and the list from `discover_guidance()` between them. For Docs outside
-`full`, append the labeled full patch. To run the orchestrator, prepare the files named under `append_child_task_body` in `config.yaml`, including the mode in
-`review_scope.json`.
+`full`, append the labeled full patch. To run the orchestrator, prepare the files named under
+`append_child_task_body` in `config.yaml`, including the mode in `review_scope.json`.
 
 The unit tests and the workflow's runtime probes check that instructions expand and load, tasks
 are assembled in order, and sources are readable. They do not measure review quality. For live
