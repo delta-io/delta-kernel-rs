@@ -24,6 +24,8 @@ pub enum DeltaErrorCondition {
     DeltaChangeDataFeedIncompatibleSchemaChange,
     /// `DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED` (SQLSTATE `0A000`).
     DeltaClusteringColumnsDatatypeNotSupported,
+    /// `DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET` (SQLSTATE `42703`).
+    DeltaColumnMappingMaxColumnIdNotSet,
     /// `DELTA_COLUMN_NOT_FOUND_IN_SCHEMA` (SQLSTATE `42703`).
     DeltaColumnNotFoundInSchema,
     /// `DELTA_COLUMN_PATH_NOT_NESTED` (SQLSTATE `42704`).
@@ -124,6 +126,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("0A000"),
                 parameter_names: &["columnsWithDataTypes"],
                 message_template: "CLUSTER BY is not supported because the following column(s): <columnsWithDataTypes> don't support data skipping.",
+            },
+            Self::DeltaColumnMappingMaxColumnIdNotSet => ConditionMetadata {
+                name: "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET",
+                sql_state: Some("42703"),
+                parameter_names: &["prop"],
+                message_template: "The max column id property (<prop>) is not set on a column mapping enabled table.",
             },
             Self::DeltaColumnNotFoundInSchema => ConditionMetadata {
                 name: "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA",
