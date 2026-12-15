@@ -8,6 +8,8 @@
 //! as a JSON object with a `clusteringColumns` field containing an array of column paths,
 //! where each path is an array of field names (to handle nested columns).
 
+use std::collections::HashSet;
+
 use delta_kernel_derive::internal_api;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +17,7 @@ use crate::actions::DomainMetadata;
 use crate::expressions::ColumnName;
 use crate::scan::data_skipping::stats_schema::is_skipping_eligible_datatype;
 use crate::schema::{DataType, StructType, is_null_count_only_file_sub_field};
-use crate::{KernelError, KernelResult};
+use crate::{DeltaError, KernelError, KernelResult, Result};
 
 /// Domain metadata structure for clustering columns.
 ///
@@ -82,16 +84,18 @@ pub(crate) struct ClusteringColumnInfo {
 pub(crate) fn validate_clustering_columns(
     schema: &StructType,
     columns: &[ColumnName],
-) -> KernelResult<()> {
-    use std::collections::HashSet;
-
+) -> Result<()> {
     // Validate each column and check for duplicates
     let mut seen = HashSet::new();
     for col in columns {
         if !seen.insert(col) {
-            return Err(KernelError::generic(format!(
-                "Duplicate clustering column: '{col}'"
-            )));
+            // TODO(#3421): Remove the legacy Generic source after the error migration.
+            let source = KernelError::generic(format!("Duplicate clustering column: '{col}'"));
+            return Err(DeltaError::duplicate_clustering_column(
+                &col.to_string(),
+                Some(Box::new(source)),
+            )
+            .into());
         }
 
         if is_null_count_only_file_sub_field(&schema.fields_of_path(col)?) {
@@ -422,12 +426,20 @@ mod tests {
         let schema = schema! { not_null "id": INTEGER };
         let columns = vec![column_name!("id"), column_name!("id")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Duplicate clustering column")
-        );
+        let crate::Error::Delta(error) = result.unwrap_err() else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY");
+        assert_eq!(error.parameters()[0].value(), "id");
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::Generic(_)
+        ));
+        assert!(source.to_string().contains("Duplicate clustering column"));
     }
 
     #[test]
