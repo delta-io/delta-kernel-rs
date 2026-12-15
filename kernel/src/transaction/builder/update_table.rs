@@ -49,6 +49,10 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// [`UpdateTableOperation::Write`], and configure the schema changes on the same builder. The same
 /// builder also accepts table-property updates alongside a write.
 ///
+/// Give schema changes in one of two ways. Incremental changes, such as `add_column`, apply in
+/// call order. `with_schema` gives the complete target schema, and Kernel finds the changes. A
+/// transaction can use only one of them.
+///
 /// In both workflows, configure schema operations and property updates before `build()`, which
 /// validates and applies them. For schema evolution, stage data-file changes on the returned
 /// [`Transaction`], using the evolved schema provided by [`Transaction::write_state`].
@@ -283,7 +287,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// must be nullable because existing data files do not contain it. On column-mapping tables,
     /// Kernel assigns or preserves column-mapping IDs and physical names.
     ///
-    /// Schema changes are applied in call order and validated by [`build`](Self::build).
+    /// Schema changes are applied in call order and validated by [`build`](Self::build). They
+    /// cannot be combined with `with_schema`.
     pub fn add_column(mut self, field: StructField) -> Self {
         self.local_state
             .schema_changes
@@ -300,7 +305,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// sibling. On column-mapping tables, Kernel assigns or preserves column-mapping IDs and
     /// physical names.
     ///
-    /// Schema changes are applied in call order and validated by [`build`](Self::build).
+    /// Schema changes are applied in call order and validated by [`build`](Self::build). They
+    /// cannot be combined with `with_schema`.
     pub fn add_column_at(mut self, parent: ColumnName, field: StructField) -> Self {
         self.local_state
             .schema_changes
