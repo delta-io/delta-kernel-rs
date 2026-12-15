@@ -433,16 +433,8 @@ impl CommitRangeBuilder {
     }
 
     fn validate_catalog_managed_inputs(&self) -> KernelResult<()> {
-        if let Some(max_catalog_version) = self.max_catalog_version {
-            require!(
-                self.start_version <= max_catalog_version,
-                KernelError::MaxCatalogVersion(format!(
-                    "Start version {} exceeds max catalog version {max_catalog_version}",
-                    self.start_version
-                ))
-            );
-        }
         validate_catalog_managed_log_tail(
+            Some(self.start_version),
             self.end_version,
             self.max_catalog_version,
             &self.log_tail,
