@@ -12,6 +12,8 @@ try:
     import review_history
     from review_history import BOT_MARKER, canonical_finding_body, format_review_history
     from review_incremental import latest_reviewed_revision, revision_marker
+    from review_metrics import history_summary
+    from review_publish import FINDING_FEEDBACK_PROMPT
     from test_finding_publication import HEAD_SHA, FakeGitHub, finding, publish
 finally:
     sys.path.pop(0)
@@ -52,6 +54,7 @@ def _document(
                     "reviews": {
                         "nodes": [
                             {
+                                "id": "legacy-review",
                                 "author": {
                                     "__typename": author_type,
                                     "login": author_login,
@@ -80,8 +83,10 @@ def _document(
 
 class ReviewHistoryTest(unittest.TestCase):
     def test_history_includes_marked_bot_reviews_and_inline_comments(self) -> None:
-        history = format_review_history(_document()).text
+        result = format_review_history(_document())
+        history = result.text
 
+        self.assertEqual(result.stats["prior_runs"], 0)
         self.assertTrue(
             history.startswith("## Previous AI review findings (untrusted historical data)")
         )
@@ -285,6 +290,27 @@ class ReviewHistoryTest(unittest.TestCase):
                     self.assertGreater(stats["shortened"] + stats["omitted"], 0)
                     self.assertIn("omitted", selection.text.lower())
 
+    def test_clipped_example_does_not_swallow_the_next_heading(self) -> None:
+        # GIVEN: The newer finding has more evidence than either budget can fit.
+        for fence in ("````", "~~~"):
+            document = _comments(
+                "**Blocker1** Earlier claim.",
+                f"**Blocker2** Later claim.\n{fence}text\n" + "x" * 7000 + f"\n{fence}",
+            )
+
+            # WHEN: Clip at the per-item cap or under total budget pressure.
+            for limit in (24_000, 900):
+                with self.subTest(fence=fence, limit=limit), patch.object(
+                    review_history, "MAX_HISTORY_CHARS", limit
+                ):
+                    result = format_review_history(document)
+
+                    # THEN: Drop the unfinished example and keep both claims.
+                    self.assertLessEqual(len(result.text), limit)
+                    self.assertNotIn(fence, result.text)
+                    self.assertIn("Later claim.\n[detail omitted]\n\n### ", result.text)
+                    self.assertIn("Earlier claim.", result.text)
+
     def test_pressure_keeps_short_serious_claims_and_counts_unavoidable_losses(self) -> None:
         # GIVEN: Each serious claim fits, while the supporting details cannot all fit.
         claims = [f"**[Blocker {i}]** Failure {i}.\n\n" for i in range(1, 31)]
@@ -298,23 +324,25 @@ class ReviewHistoryTest(unittest.TestCase):
         self.assertEqual(selection.stats["selected_blocker"], len(claims))
         for i in range(1, 31):
             self.assertIn(f"Failure {i}.", selection.text)
-        with patch.object(review_history, "MAX_HISTORY_CHARS", 1000):
-            crowded = format_review_history(document)
         self.assertLessEqual(len(crowded.text), 1000)
         self.assertGreater(crowded.stats["omitted_blocker"], 0)
         self.assertEqual(
             crowded.stats["selected_blocker"] + crowded.stats["omitted_blocker"], len(claims)
         )
-        self.assertIn("omitted", crowded.text.lower())
+        self.assertGreater(crowded.stats["shortened"], 0)
+        self.assertIn("[detail omitted]", crowded.text)
 
     def test_item_cap_applies_separately_to_legacy_assessment_and_each_inline_record(self) -> None:
+        # GIVEN: A legacy review bundles a long assessment and two inline Blockers.
         document = _document()
         review = document["data"]["repository"]["pullRequest"]["reviews"]["nodes"][0]
         review["body"] += "Z" * 7500
         inline = review["comments"]["nodes"]
         inline[0].update(line=None, originalLine=13)
         inline.append(dict(inline[0], body="**Blocker2** Another failure.", fullDatabaseId=102))
+        # WHEN: Format both findings with their original line after the file changed.
         selection = format_review_history(document)
+        # THEN: Only the assessment loses detail. Both claims and their location survive.
         self.assertEqual(review_history.MAX_ENTRY_CHARS, 6000)
         self.assertLess(selection.text.count("Z"), 6000)
         self.assertIn("[detail omitted]", selection.text)
@@ -332,16 +360,27 @@ class ReviewHistoryTest(unittest.TestCase):
         self.assertEqual(result.stats["selected_nit"], 0)
 
     def test_comment_ids_break_timestamp_ties_and_missing_ids_keep_input_order(self) -> None:
+        # GIVEN: Two comments share the same timestamp and severity.
         document = _comments("**Nit1** First.", "**Nit2** Second.")
         nodes = document["data"]["repository"]["pullRequest"]["comments"]["nodes"]
         nodes[1]["createdAt"] = nodes[0]["createdAt"]
         text = format_review_history(document).text
+        # WHEN: GitHub returns the same IDs in reverse order.
         nodes.reverse()
+        # THEN: Stable IDs preserve the displayed order.
         self.assertEqual(text, format_review_history(document).text)
+        # WHEN: Neither comment has an ID.
         for node in nodes:
             del node["id"]
         text = format_review_history(document).text
+        # THEN: The input order breaks the tie.
         self.assertLess(text.index("Second."), text.index("First."))
+
+    def test_legacy_feedback_footer_is_removed_outside_code(self):
+        claim = "**Nit1** Review the example."
+        result = format_review_history(_comments(claim + review_history.FINDING_FEEDBACK_FOOTER))
+        self.assertIn(claim, result.text)
+        self.assertNotIn(FINDING_FEEDBACK_PROMPT, result.text)
 
     def test_feedback_footer_inside_an_unclosed_fence_remains_evidence(self):
         example = "```md\nSample" + review_history.FINDING_FEEDBACK_FOOTER
@@ -378,6 +417,7 @@ class ReviewHistoryTest(unittest.TestCase):
         # THEN: Preserve attribution, examples and citations while dropping publisher decoration.
         self.assertEqual(result.stats["prior_runs"], 2)
         self.assertEqual(result.text.count("### Run "), 2)
+        self.assertNotIn("main comment unavailable", result.text)
         self.assertLess(result.text.index("Claim 2."), result.text.index("Claim 1."))
         for value in (example, link, "Check the path.", "docs-reviewer", "Rule: rule_01"):
             self.assertEqual(result.text.count(value), 2)
@@ -385,33 +425,50 @@ class ReviewHistoryTest(unittest.TestCase):
             self.assertNotIn(value, result.text)
         self.assertLess(result.stats["cleaned_needed"], result.stats["raw"])
 
+        # WHEN: Only the finding from run 1 survives the history fetch.
+        nodes[:] = [node for node in nodes if "Claim 1." in node["body"]
+                    and "ai-review-finding" in node["body"]]
+        partial = format_review_history(document)
+        # THEN: Its run identity survives without implying the main comment was available.
+        self.assertIn(f"### Run 1 (head {HEAD_SHA}) (main comment unavailable)", partial.text)
+
     def test_new_incomplete_publication_never_establishes_a_baseline(self) -> None:
+        # GIVEN: The stamped main comment establishes a usable baseline.
         source = f'{{"head_sha":"{HEAD_SHA}","run_url":"https://example.org/actions/runs/2"}}'
         earlier = source.replace("/runs/2", "/runs/1")
         marker = revision_marker("b" * 40, HEAD_SHA)
         complete = f"<!-- ai-review-main {earlier} -->\nOlder.\n{marker}"
         self.assertEqual(latest_reviewed_revision(_comments(complete)), ("b" * 40, HEAD_SHA))
+        # WHEN: A newer publication leaves an unstamped main comment and a finding.
         document = _comments(
             complete,
             f"<!-- ai-review-main {source} -->\nPublication incomplete.",
             "**[Nit 1]** Unmatched finding.",
         )
+        # THEN: The finding remains useful evidence but no revision qualifies for reuse.
         self.assertIn("Unmatched finding.", format_review_history(document).text)
         self.assertIsNone(latest_reviewed_revision(document))
 
     def test_failed_fetch_empty_response_and_partial_pages_are_distinguishable(self) -> None:
-        failed = format_review_history({}, fetch_ok=False)
+        # GIVEN: The same empty response can follow a successful fetch or a failed one.
+        document = _comments()
+        # WHEN: Format each with its actual retrieval status.
+        failed = format_review_history(document, fetch_ok=False)
+        empty = format_review_history(document)
+        # THEN: Missing history cannot establish that zero prior findings exist.
         self.assertIn("unavailable", failed.text)
         self.assertEqual(failed.stats["fetch"], "failed")
         self.assertEqual(failed.stats["upstream_more"], "unknown")
-        empty = format_review_history(_comments())
+        self.assertIn("Previous findings unknown.", history_summary(failed.stats, copies=1))
         self.assertEqual(empty.stats["fetch"], "ok")
+        # WHEN: A response fills the query window with or without explicit pagination metadata.
         for more, expected in ((None, "possible"), (True, "yes"), (False, "no")):
             with self.subTest(more=more):
                 document = _comments(*(f"claim {i}" for i in range(30)))
                 if more is not None:
                     comments = document["data"]["repository"]["pullRequest"]["comments"]
                     comments["pageInfo"] = {"hasPreviousPage": more}
+                # THEN: Prefer GitHub's pagination flag to the count-based estimate.
                 self.assertEqual(format_review_history(document).stats["upstream_more"], expected)
 
     def test_older_reviews_and_missing_inline_pages_are_reported_even_below_limits(self) -> None:
