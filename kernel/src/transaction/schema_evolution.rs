@@ -797,7 +797,55 @@ mod tests {
     }
 
     #[rstest]
-    #[case::nonexistent_column(column_name!("nonexistent"), "does not exist")]
+    #[case::top_level(column_name!("missing"), "missing")]
+    #[case::nested(column_name!("added.missing"), "added.missing")]
+    #[case::quoted(ColumnName::new(["added", "with.dot"]), "added.`with.dot`")]
+    fn set_nullable_missing_leaf_reports_evolving_schema(
+        #[case] column: ColumnName,
+        #[case] expected_path: &str,
+    ) {
+        // GIVEN: an added struct changes the schema before SetNullable is applied.
+        let added = StructField::nullable("added", schema! { nullable "child": STRING });
+        let mut expected = simple_schema();
+        add_field(
+            &mut expected,
+            added.clone(),
+            ColumnName::new(Vec::<String>::new()),
+        )
+        .unwrap();
+        // WHEN: the next operation targets a missing leaf in that evolving schema.
+        let error = apply_schema_operations(
+            simple_schema(),
+            vec![
+                SchemaOperation::add_column(None, added),
+                SchemaOperation::SetNullable { column },
+            ],
+            ColumnMappingMode::None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        // THEN: diagnostics include the full path, evolved schema, and legacy wrapper source.
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA");
+        assert_eq!(error.parameters()[0].value(), expected_path);
+        assert_eq!(error.parameters()[1].value(), expected.to_string());
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::Generic(_)
+        ));
+        assert!(source.to_string().contains("Cannot set nullable on column"));
+        assert!(source.to_string().contains("does not exist"));
+    }
+
+    #[rstest]
+    #[case::nonexistent_column(column_name!("nonexistent"), "Couldn't find column")]
     #[case::through_non_struct(column_name!("name.inner"), "not a struct")]
     #[case::empty_path(ColumnName::new(Vec::<String>::new()), "empty column path")]
     fn set_nullable_fails(#[case] column: ColumnName, #[case] error_contains: &str) {
