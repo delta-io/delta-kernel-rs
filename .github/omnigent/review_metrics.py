@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from review_events import REVIEWER, guide_key, record, roles
+from review_events import CHECKER_ROLE, REVIEWER, guide_key, record, roles
 from review_history import MAX_HISTORY_CHARS
 from review_incremental import FULL_REASONS
 
@@ -191,7 +191,8 @@ def result_summary(events):
     """The delayed policy knows the child session, but sees neither send order nor task status."""
     lines = [
         "", "### Reviewer responses", "",
-        "Rows follow first observed response per child session. Task status and quorum are unknown.",
+        "Rows follow first observed response per child session. "
+        "Task status and quorum are unknown.",
         "Gap counts include all reported limitations, including missed guidance.", "",
         "Role | Response | JSON | Reported gaps | Full chars | Preview chars",
         "---|---:|---|---:|---:|---:",
@@ -202,7 +203,7 @@ def result_summary(events):
         if event.get("event") not in ("result", "checker"):
             continue
         checker = event["event"] == "checker"
-        role = "disprove-reviewer" if checker else label(event.get("role"), roles())
+        role = CHECKER_ROLE if checker else label(event.get("role"), roles())
         attempt = event.get("attempt")
         # A delivery without an ID could be a replay of any prior response.
         if not isinstance(attempt, str) or not attempt or attempt in seen:
@@ -215,7 +216,8 @@ def result_summary(events):
         lines.append(f"{role} | {counts[role]} | {state} | {number(event, 'gaps')} | "
                      f"{number(event, 'full')} | {number(event, 'preview')}")
     if not counts:
-        return ["", "### Reviewer responses", "", "No identifiable responses observed. Status unknown."]
+        return ["", "### Reviewer responses", "",
+                "No identifiable responses observed. Status unknown."]
     return lines
 
 

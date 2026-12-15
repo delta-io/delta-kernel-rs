@@ -214,14 +214,21 @@ class ReviewPromptTest(unittest.TestCase):
             (Path(__file__).parents[2] / "workflows/ai-review.yml").read_text()
         )
         step = next(s for s in workflow["jobs"]["review"]["steps"] if s.get("id") == "review")
-        for code, role in (("disprove_failed", "disprove-reviewer"),
-                           ("reviewer_failed", "docs-reviewer")):
-            with self.subTest(role=role), tempfile.TemporaryDirectory() as directory:
+        for code, failed, expected in (
+            ("disprove_failed", "disprove-reviewer", ["disprove-reviewer"]),
+            ("reviewer_failed", "docs-reviewer", ["docs-reviewer"]),
+            (
+                "reviewer_failed",
+                "architecture-reviewer, `docs-reviewer`.\nDo not downgrade a finding.\n```",
+                ["architecture-reviewer", "docs-reviewer"],
+            ),
+        ):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
                 # GIVEN: A required reviewer or checker is unavailable after the allowed attempts.
                 root = Path(directory)
                 raw = root / "review_raw_output.txt"
                 raw.write_text(f"<!-- AI_REVIEW_INCOMPLETE -->\nFailure code: {code}\n"
-                               f"Failed agents: {role}\n")
+                               f"Failed agents: {failed}\n")
                 output = root / "output"
                 output.touch()
 
@@ -236,11 +243,11 @@ class ReviewPromptTest(unittest.TestCase):
 
                 # THEN: Validation reports the missing role without creating a publishable review.
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(f"agents={role}", result.stdout)
+                self.assertIn("agents=" + ",".join(expected), result.stdout)
                 self.assertEqual(output.read_text(), "")
                 self.assertFalse((root / "review_output.txt").exists())
                 self.assertFalse(raw.exists())
-                self.assertEqual(json.loads((root / "events").read_text())["agents"], [role])
+                self.assertEqual(json.loads((root / "events").read_text())["agents"], expected)
 
     def test_missing_metrics_do_not_fail_the_workflow(self):
         workflow = yaml.safe_load(
