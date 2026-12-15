@@ -10,6 +10,8 @@ from typing import Iterator, Literal, get_args
 from review_events import guide_key, record
 
 Repository = Literal["pr", "delta", "guidance", "patch"]
+REPOSITORIES = get_args(Repository)
+SOURCE_TOOLS = frozenset({"read_source_file", "search_source_code", "list_source_files"})
 
 _ROOT_ENV = {
     "pr": "PR_SOURCE_ROOT",
@@ -66,7 +68,7 @@ def _result(
     tool: str, repository: Repository, text: str, status: str, limited: bool = False, **guide
 ) -> str:
     """Count returned characters without capturing the request or response text."""
-    label = repository if repository in get_args(Repository) else "unknown"
+    label = repository if repository in REPOSITORIES else "unknown"
     record("source", tool=tool, repository=label, status=status, chars=len(text),
            limited=limited, **guide)
     return text
