@@ -13,7 +13,6 @@ import sys
 import tempfile
 import unittest
 
-
 MOCK_TOOL = """\
 import json
 import os
@@ -31,6 +30,8 @@ with open(os.environ["TOOL_CALLS"], "a") as calls:
     }) + "\\n")
 
 if tool == "cargo":
+    if os.environ.get("EMPTY_RUST_SELECTION") == "true":
+        sys.exit(0)
     phase = arguments[arguments.index("--save-baseline") + 1]
     failed = os.environ.get("FAIL_PHASE") == phase
     if failed and os.environ.get("FAIL_BEFORE_OUTPUT") == "true":
@@ -108,17 +109,23 @@ class BenchmarkScriptTests(unittest.TestCase):
         self.base_sha = self.git("rev-parse", "HEAD").strip()
         self.git("checkout", "--quiet", "-b", "changes")
         shutil.copyfile(source_directory / "parse_critcmp.py", formatter)
+        shutil.copyfile(source_directory / "parse_jmh.py", formatter.with_name("parse_jmh.py"))
         self.git("add", ".")
         self.git("commit", "--quiet", "-m", "changes")
         self.changes_sha = self.git("rev-parse", "HEAD").strip()
         self.git("remote", "add", "origin", str(self.repository))
         self.script = self.root / "run-benchmarks.sh"
+        shutil.copyfile(
+            source_directory / "run-unified-benchmarks.sh",
+            self.root / "run-unified-benchmarks.sh",
+        )
         script = (source_directory / "run-benchmarks.sh").read_text()
         self.assertIn("} > /tmp/bench-comment.md", script)
         self.assertIn("export BENCH_REGRESSION_FILE=/tmp/bench-regression.txt", script)
         self.script.write_text(
-            script.replace("/tmp/bench-comment.md", str(self.comment_file))
-            .replace("/tmp/bench-regression.txt", str(self.regression_file))
+            script.replace("/tmp/bench-comment.md", str(self.comment_file)).replace(
+                "/tmp/bench-regression.txt", str(self.regression_file)
+            )
         )
         self.tools = self.root / "tools"
         self.tools.mkdir()
@@ -203,9 +210,7 @@ class BenchmarkScriptTests(unittest.TestCase):
                 results = self.results_directory()
                 self.assertEqual(results.parent, self.runner_temp)
                 self.assertNotEqual(results, previous_results)
-                self.assertEqual(
-                    {entry.name for entry in results.iterdir()}, {"base", "changes"}
-                )
+                self.assertEqual({entry.name for entry in results.iterdir()}, {"base", "changes"})
                 for phase in ("base", "changes"):
                     self.assert_phase_output(results, phase)
                     measured_sha = self.base_sha if phase == "base" else self.changes_sha
@@ -219,14 +224,18 @@ class BenchmarkScriptTests(unittest.TestCase):
                     self.assertEqual(
                         call["arguments"],
                         [
-                            "bench", "--locked", "--bench", "workload_bench", "--",
-                            "--save-baseline", phase, "snapshotLatest|readMetadata",
+                            "bench",
+                            "--locked",
+                            "--bench",
+                            "workload_bench",
+                            "--",
+                            "--save-baseline",
+                            phase,
+                            "snapshotLatest|readMetadata",
                         ],
                     )
                     self.assertEqual(call["tags"], "base,my-tag")
-                    self.assertEqual(
-                        call["criterion_home"], str(results / phase / "criterion")
-                    )
+                    self.assertEqual(call["criterion_home"], str(results / phase / "criterion"))
                 self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.changes_sha)
                 self.assertEqual(stale.read_text(), "stale cache output")
                 self.assertFalse((self.root / "old-criterion").exists())
@@ -274,7 +283,8 @@ class BenchmarkScriptTests(unittest.TestCase):
                     self.assertEqual(self.regression_file.read_text(), regressed)
                     self.assertEqual(self.outputs()["archive_results"], regressed)
                     verdict = next(
-                        line for line in self.comment_file.read_text().splitlines()
+                        line
+                        for line in self.comment_file.read_text().splitlines()
                         if line.startswith("## Benchmark results:")
                     )
                     if regressed == "true" and ignored == "true":
@@ -293,11 +303,13 @@ class BenchmarkScriptTests(unittest.TestCase):
             ("/bench --filter snapshotLatest --archive", None, "snapshotLatest"),
             (
                 "/bench --archive --tags base,my-tag --filter snapshotLatest",
-                "base,my-tag", "snapshotLatest",
+                "base,my-tag",
+                "snapshotLatest",
             ),
             (
                 "/bench --filter snapshotLatest --archive --tags base,my-tag",
-                "base,my-tag", "snapshotLatest",
+                "base,my-tag",
+                "snapshotLatest",
             ),
         ):
             with self.subTest(comment=comment):
@@ -327,6 +339,47 @@ class BenchmarkScriptTests(unittest.TestCase):
         for phase in ("base", "changes"):
             self.assert_phase_output(self.results_directory(), phase)
         self.assertFalse(self.comment_file.exists())
+
+    def test_java_only_selection_still_reports_both_jdks(self):
+        # GIVEN: Java matches cases while Criterion has no matching measurements.
+        from test_unified_benchmarks import MOCK_TOOL as JAVA_TOOL
+
+        module = self.repository / "unified-kernel"
+        (module / "benchmarks").mkdir(parents=True)
+        (module / "benchmarks" / "pom.xml").touch()
+        (module / "rust-kernel-revision").write_text(self.base_sha)
+        (module / "build-native.sh").write_text("exit 0\n")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "original Java suite")
+        self.changes_sha = self.git("rev-parse", "HEAD").strip()
+        for executable in [
+            self.tools / "mvn",
+            *(self.root / str(jdk) / "bin" / "java" for jdk in (17, 25)),
+        ]:
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            executable.write_text(f"#!{sys.executable}\n" + JAVA_TOOL)
+            executable.chmod(0o755)
+        # WHEN: the existing top-level runner completes both revision phases.
+        completed = self.run_benchmarks(
+            EMPTY_RUST_SELECTION="true",
+            CALLS=str(self.calls_file),
+            BENCH_JAVA17_HOME=str(self.root / "17"),
+            BENCH_JAVA25_HOME=str(self.root / "25"),
+        )
+        # THEN: Java output is retained despite an empty Rust comparison and absent base suite.
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(self.regression_file.read_text(), "false")
+        comment = self.comment_file.read_text()
+        self.assertIn("no Rust comparison", comment)
+        self.assertIn("JDK 17", comment)
+        self.assertIn("JDK 25", comment)
+        self.assertIn("suite unavailable", comment)
+        for jdk in (17, 25):
+            self.assertTrue(
+                (
+                    self.results_directory() / "unified" / "changes" / f"jdk{jdk}" / "jmh.json"
+                ).exists()
+            )
 
 
 if __name__ == "__main__":

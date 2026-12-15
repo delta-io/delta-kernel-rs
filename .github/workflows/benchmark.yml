@@ -196,6 +196,18 @@ jobs:
         # --locked is omitted for cargo install (same exemption as cargo miri
         # setup); --version pins the top-level crate.
         run: cargo install critcmp --version 0.1.8
+      - name: Install benchmark JDK 17
+        id: java17
+        uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install benchmark JDK 25
+        id: java25
+        uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
+        with:
+          distribution: temurin
+          java-version: '25'
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           # Check out the integration commit (PR head merged into base) that
@@ -236,6 +248,8 @@ jobs:
           BASE_REF: ${{ steps.pr.outputs.base_ref }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           BENCH_IGNORE_FAILURE: ${{ steps.pr.outputs.ignore_failure }}
+          BENCH_JAVA17_HOME: ${{ steps.java17.outputs.path }}
+          BENCH_JAVA25_HOME: ${{ steps.java25.outputs.path }}
         run: bash benchmarks/ci/run-benchmarks.sh
       - name: Upload bench comment
         # Default `if: success()` -- a bench failure leaves no body to post.
@@ -270,4 +284,12 @@ jobs:
           path: ${{ steps.bench.outputs.results_dir }}
           include-hidden-files: true
           if-no-files-found: warn
+          retention-days: 7
+      - name: Upload Unified Kernel results
+        if: ${{ always() && steps.bench.outputs.results_dir != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unified-bench-results
+          path: ${{ steps.bench.outputs.results_dir }}/unified
+          if-no-files-found: ignore
           retention-days: 7

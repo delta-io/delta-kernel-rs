@@ -24,6 +24,7 @@
 
 set -euo pipefail
 shopt -s extglob
+source "$(dirname "${BASH_SOURCE[0]}")/run-unified-benchmarks.sh"
 
 # ---------------------------------------------------------------------------
 # 1. Parse the /bench comment
@@ -103,6 +104,7 @@ MERGE_SHA=$(git rev-parse HEAD)
 printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
 (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/changes/criterion" \
   cargo bench --locked --bench workload_bench -- --save-baseline changes "$FILTER")
+run_unified_benchmarks changes
 
 # ---------------------------------------------------------------------------
 # 4. Switch to the base branch and benchmark it
@@ -113,6 +115,7 @@ git checkout FETCH_HEAD
 printf 'Benchmark phase: base, commit: %s\n' "$(git rev-parse HEAD)"
 (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
   cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")
+run_unified_benchmarks base
 
 # ---------------------------------------------------------------------------
 # 5. Compare baselines with critcmp and format as a markdown comment
@@ -133,11 +136,24 @@ git checkout "$MERGE_SHA"
 # parse_critcmp.py records whether any benchmark regressed past its fail
 # threshold in this file; benchmark.yml's gate step reads it to fail the job.
 export BENCH_REGRESSION_FILE=/tmp/bench-regression.txt
-critcmp --target-dir "$BENCH_RESULTS_DIR/base" --export base > "$BENCH_COMPARISON_DIR/base.json"
-critcmp --target-dir "$BENCH_RESULTS_DIR/changes" --export changes \
-  > "$BENCH_COMPARISON_DIR/changes.json"
-COMPARISON=$(critcmp "$BENCH_COMPARISON_DIR/base.json" "$BENCH_COMPARISON_DIR/changes.json" \
-  | python3 benchmarks/ci/parse_critcmp.py)
+if python3 - "$BENCH_RESULTS_DIR" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+sys.exit(0 if all(any((root / phase / "criterion").rglob("benchmark.json"))
+                 for phase in ("base", "changes")) else 1)
+PY
+then
+  critcmp --target-dir "$BENCH_RESULTS_DIR/base" --export base > "$BENCH_COMPARISON_DIR/base.json"
+  critcmp --target-dir "$BENCH_RESULTS_DIR/changes" --export changes \
+    > "$BENCH_COMPARISON_DIR/changes.json"
+  COMPARISON=$(critcmp "$BENCH_COMPARISON_DIR/base.json" "$BENCH_COMPARISON_DIR/changes.json" \
+    | python3 benchmarks/ci/parse_critcmp.py)
+else
+  printf 'false' > "$BENCH_REGRESSION_FILE"
+  COMPARISON=$'## Benchmark results: no Rust comparison\n\nNo matching Rust measurements on one or both revisions.'
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Write results to /tmp/bench-comment.md
@@ -161,6 +177,7 @@ SUMMARY+=" &middot; Updated: $(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')
 {
   echo "<!-- delta-kernel-bench-comment -->"
   echo "$COMPARISON"
+  python3 benchmarks/ci/parse_jmh.py "$BENCH_RESULTS_DIR/unified"
   echo "<sub>${SUMMARY}</sub>"
 } > /tmp/bench-comment.md
 

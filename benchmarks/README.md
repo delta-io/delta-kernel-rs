@@ -177,6 +177,11 @@ Examples:
 See [By tag (`BENCH_TAGS`)](#by-tag-bench_tags) for how tags work and [By benchmark name](#by-benchmark-name) for regex pattern examples. Results are posted automatically as a PR comment, comparing the PR branch against the base branch.
 CI timings are noisy and tend to run higher than on dedicated hardware, but proportional differences between branches are a rough signal for performance changes.
 
+The same run also benchmarks [Unified Kernel on JDK 17 and 25](../unified-kernel/benchmarks/README.md#pr-benchmarks),
+with the same tags and name regex. The comment reports per-JDK comparisons and the
+`unified-bench-results` artifact retains Java JSON results and logs. These Java results
+are informational and do not extend the Rust regression gate.
+
 ## Registry (`bench-registry.json`)
 
 [`bench-registry.json`](bench-registry.json) is checked in separately from the downloaded workload

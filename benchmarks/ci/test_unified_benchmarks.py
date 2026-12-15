@@ -1,0 +1,194 @@
+"""Exercise JMH orchestration on old/new base trees without running expensive benchmarks."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import parse_jmh
+
+MOCK_TOOL = """\
+import json
+import os
+from pathlib import Path
+import sys
+
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as calls:
+    calls.write(json.dumps({"tool": tool, "args": args, "java_home": os.environ.get("JAVA_HOME"), "tags": os.environ.get("BENCH_TAGS")}) + "\\n")
+if tool == "java":
+    if "--list" in args:
+        # The original launcher supports only substring --filter and --list.
+        assert args[-1] == "--list" and "--filter-regex" not in args
+        print("table/snapshotLatest\\ntable/readMetadata/serial")
+    else:
+        if os.environ.get("FAIL_JDK") == Path(sys.argv[0]).parent.parent.name:
+            sys.exit(17)
+        output = Path(args[args.index("-rff") + 1])
+        jdk = Path(sys.argv[0]).parent.parent.name
+        selected = args[args.index("-p") + 1].removeprefix("caseName=").split(",")
+        output.write_text(json.dumps([{
+            "params": {"caseName": name}, "jdkVersion": jdk + ".0.1", "mode": "avgt",
+            "primaryMetric": {"score": 10.0, "scoreUnit": "ms/op"},
+        } for name in selected]))
+        print("IO profile: mocked")
+"""
+
+
+class UnifiedBenchmarkTests(unittest.TestCase):
+    def setUp(self):
+        # GIVEN: a checkout with an original-launcher suite and independent JDK tools.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.repository = self.root / "repository with spaces"
+        self.repository.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repository)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.repository),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+            check=True,
+        )
+        self.native_revision = subprocess.check_output(
+            ["git", "-C", str(self.repository), "rev-parse", "HEAD"], text=True
+        ).strip()
+        module = self.repository / "unified-kernel"
+        (module / "benchmarks").mkdir(parents=True)
+        (module / "benchmarks" / "pom.xml").touch()
+        (module / "rust-kernel-revision").write_text(self.native_revision)
+        (module / "build-native.sh").write_text("exit 0\n")
+        self.calls = self.root / "calls.jsonl"
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        for executable in [
+            self.tools / "mvn",
+            *(self.root / str(jdk) / "bin" / "java" for jdk in (17, 25)),
+        ]:
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            executable.write_text(f"#!{sys.executable}\n" + MOCK_TOOL)
+            executable.chmod(0o755)
+        self.results = self.root / "results"
+        self.script = Path(__file__).with_name("run-unified-benchmarks.sh").resolve()
+
+    def run_phase(self, phase="changes", pattern="", **overrides):
+        return subprocess.run(
+            [
+                "bash",
+                "-euo",
+                "pipefail",
+                "-c",
+                'source "$1"; run_unified_benchmarks "$2"',
+                "test",
+                str(self.script),
+                phase,
+            ],
+            cwd=self.repository,
+            env={
+                **os.environ,
+                "PATH": str(self.tools) + os.pathsep + os.environ["PATH"],
+                "BENCH_JAVA17_HOME": str(self.root / "17"),
+                "BENCH_JAVA25_HOME": str(self.root / "25"),
+                "BENCH_RESULTS_DIR": str(self.results),
+                "FILTER": pattern,
+                "BENCH_TAGS": "base,my-tag",
+                "CALLS": str(self.calls),
+                **overrides,
+            },
+            text=True,
+            capture_output=True,
+        )
+
+    def test_original_launcher_regex_selection_and_both_jdks_are_isolated(self):
+        # WHEN: both revisions run with a regex and the original launcher API.
+        for phase in ("changes", "base"):
+            completed = self.run_phase(phase, "snapshotLatest|readMetadata")
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+        # THEN: exact case parameters, runtimes, flags and phase output remain separate.
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        measured = [call for call in calls if call["tool"] == "java" and "-rff" in call["args"]]
+        self.assertEqual(len(measured), 4)
+        self.assertEqual(
+            len({call["args"][call["args"].index("-rff") + 1] for call in measured}), 4
+        )
+        for call in measured:
+            args = call["args"]
+            self.assertEqual(
+                args[args.index("-p") + 1],
+                "caseName=table/snapshotLatest,table/readMetadata/serial",
+            )
+            self.assertEqual(args[args.index("-jvm") + 1], call["java_home"] + "/bin/java")
+            self.assertEqual(call["tags"], "base,my-tag")
+            flags = args[args.index("-jvmArgsAppend") + 1]
+            self.assertIn("--enable-native-access=ALL-UNNAMED", flags)
+            self.assertIn('"' + str(self.repository) + '/benchmarks/workloads/benchmarks"', flags)
+        summary = parse_jmh.format_results(self.results / "unified")
+        self.assertIn("JDK 17", summary)
+        self.assertIn("JDK 25", summary)
+        self.assertIn("1.000x", summary)
+
+    def test_base_without_suite_and_empty_selection_are_explicit_skips(self):
+        # WHEN: the base predates the suite, while the head's filter matches no Java case.
+        shutil.rmtree(self.repository / "unified-kernel")
+        completed = self.run_phase("base")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("unavailable", completed.stdout)
+        self.assertFalse(self.calls.exists())
+        (self.repository / "unified-kernel" / "benchmarks").mkdir(parents=True)
+        (self.repository / "unified-kernel" / "benchmarks" / "pom.xml").touch()
+        (self.repository / "unified-kernel" / "rust-kernel-revision").write_text(
+            self.native_revision
+        )
+        (self.repository / "unified-kernel" / "build-native.sh").write_text("exit 0\n")
+        completed = self.run_phase(pattern="rustOnly")
+        # THEN: no JMH run is fabricated, and the summary identifies missing measurements.
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertTrue((self.results / "unified" / "changes" / "no-matches.txt").exists())
+        self.assertFalse(list(self.results.rglob("jmh.json")))
+        summary = parse_jmh.format_results(self.results / "unified")
+        self.assertIn("suite unavailable", summary)
+        self.assertIn("no matching workloads", summary)
+
+    def test_failed_jvm_retains_partial_results_and_fails(self):
+        completed = self.run_phase(FAIL_JDK="25")
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertTrue((self.results / "unified" / "changes" / "jdk17" / "jmh.json").exists())
+        self.assertTrue((self.results / "unified" / "changes" / "jdk25" / "run.log").exists())
+
+    def test_formatter_rejects_wrong_runtime_and_escapes_workload_names(self):
+        completed = self.run_phase()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = self.results / "unified" / "changes" / "jdk17" / "jmh.json"
+        rows = json.loads(result.read_text())
+        rows[0]["params"]["caseName"] = "<table>|`bad`"
+        result.write_text(json.dumps(rows))
+        self.assertIn(
+            "&lt;table&gt;&#124;&#96;bad&#96;", parse_jmh.format_results(self.results / "unified")
+        )
+        rows[0]["jdkVersion"] = "25.0.1"
+        result.write_text(json.dumps(rows))
+        with self.assertRaisesRegex(ValueError, "Expected JDK 17"):
+            parse_jmh.format_results(self.results / "unified")
+
+
+if __name__ == "__main__":
+    unittest.main()
