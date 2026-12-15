@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
+/** Checks DAT discovery, registry validation, and schema-aware predicate conversion. */
 class WorkloadsTest {
     @TempDir Path root;
 
@@ -38,6 +39,9 @@ class WorkloadsTest {
         return path;
     }
 
+    /**
+     * Keeps display names, on-disk registry keys, exact versions, and union tag selection aligned.
+     */
     @Test
     void discoveryUsesLabelForNameDirectoryForRegistryAndAnyMatchingTag() throws Exception {
         createTable("disk-name", "label", "[\"a\",\"b\"]", "{\"type\":\"read\",\"version\":0}");
@@ -53,6 +57,9 @@ class WorkloadsTest {
         assertTrue(cases.get(0).tableUrl().endsWith("disk-name/delta/"));
     }
 
+    /**
+     * Rejects invalid versions and snapshot, empty, duplicate, or unsupported registry settings.
+     */
     @Test
     void invalidSpecsAndRegistryEntriesFailClearly() throws Exception {
         Path table = createTable("table", "label", "[]", "{\"type\":\"snapshot\",\"version\":-1}");
@@ -70,6 +77,9 @@ class WorkloadsTest {
         assertThrows(IllegalArgumentException.class, () -> Workloads.load(root, registry, ""));
     }
 
+    /**
+     * Preserves integer column types and rejects unsupported SQL, missing columns, and overflow.
+     */
     @Test
     void predicatesUseSnapshotColumnTypesAndRejectUnsupportedInput() {
         StructType schema =

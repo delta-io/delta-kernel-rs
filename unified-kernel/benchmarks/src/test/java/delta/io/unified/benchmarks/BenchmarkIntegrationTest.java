@@ -20,7 +20,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 
+/** Exercises benchmark setup, scanning, profiling, and cleanup against a real local Delta table. */
 class BenchmarkIntegrationTest {
+    /** Scans version zero with a predicate and verifies selected metadata and closed resources. */
     @Test
     void exactVersionAndPredicateSelectExpectedMetadataRows() {
         String url =
@@ -57,6 +59,9 @@ class BenchmarkIntegrationTest {
         assertTrue(engine.isClosed());
     }
 
+    /**
+     * Recovers from invalid setup and excludes timed operations from the single-operation profile.
+     */
     @Test
     void trialProfilesExactlyOneOperationAndRecoversFromSetupFailure(@TempDir Path root)
             throws Exception {

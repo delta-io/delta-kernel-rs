@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+/** Converts supported DAT integer comparisons into schema-typed Kernel predicates. */
 final class Predicates {
     private static final Pattern COMPARISON =
             Pattern.compile("\\s*([A-Za-z_][A-Za-z_0-9]*)\\s*(<|=)\\s*(-?[0-9]+)\\s*");

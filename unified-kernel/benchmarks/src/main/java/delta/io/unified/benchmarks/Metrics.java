@@ -6,6 +6,7 @@ import delta.io.unified.metrics.MetricEvent;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+/** Collects fork-wide Kernel events for the benchmark's untimed per-operation IO profile. */
 final class Metrics {
     private static final Metrics INSTANCE = new Metrics();
     private final Map<String, Long> counts = new LinkedHashMap<>();

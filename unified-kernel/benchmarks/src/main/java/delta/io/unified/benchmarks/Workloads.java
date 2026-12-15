@@ -13,11 +13,15 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
 
+/**
+ * Discovers local DAT cases and validates their tags, specifications, and serial registry entries.
+ */
 final class Workloads {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Set<String> SPEC_FIELDS =
             Set.of("type", "version", "timestamp", "predicate", "columns", "expected", "error");
 
+    /** A named snapshot or metadata-scan operation, including optional version and predicate. */
     record Case(String name, String tableUrl, boolean read, Long version, String predicate) {}
 
     static List<Case> load(Path root, Path registryPath, String tags) throws IOException {

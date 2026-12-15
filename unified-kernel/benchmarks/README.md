@@ -10,10 +10,13 @@ export JAVA_HOME=/path/to/jdk-17 # or /path/to/jdk-25
 (cd unified-kernel && ./build-native.sh && mvn -DskipTests install)
 (cd unified-kernel/benchmarks && mvn clean package)
 cargo build -p delta_kernel_benchmarks
-"$JAVA_HOME/bin/java" -jar unified-kernel/benchmarks/target/unified-kernel-benchmarks-0.0.1-SNAPSHOT.jar --list
-"$JAVA_HOME/bin/java" -jar unified-kernel/benchmarks/target/unified-kernel-benchmarks-0.0.1-SNAPSHOT.jar \
+"$JAVA_HOME/bin/java" -jar unified-kernel/benchmarks/target/delta-unified-kernel-benchmarks-0.0.1-SNAPSHOT.jar --list
+"$JAVA_HOME/bin/java" -jar unified-kernel/benchmarks/target/delta-unified-kernel-benchmarks-0.0.1-SNAPSHOT.jar \
   --filter readMetadata -rf json -rff unified-results-jdk17.json
 ```
+
+Format this module's POM with `mvn -f unified-kernel/benchmarks/pom.xml sortpom:sort`.
+Maven verifies the POM format during `validate`, so the regular build also checks formatting.
 
 For a JDK 25 run, set `JAVA_HOME` to the JDK 25 installation and use a separate output
 file such as `unified-results-jdk25.json`. The launcher uses its own Java executable for JMH

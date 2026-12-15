@@ -27,7 +27,12 @@ import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-/** Measures one DAT workload in a JMH fork. */
+/**
+ * Measures one DAT snapshot-construction or metadata-scan workload in a JMH fork.
+ *
+ * <p>Snapshot cases create and close a snapshot on each invocation. Scan cases reuse the trial's
+ * snapshot and predicate, timing scan construction, complete metadata iteration, and cleanup.
+ */
 @State(Scope.Benchmark)
 @Threads(1)
 @BenchmarkMode(Mode.AverageTime)
@@ -81,7 +86,7 @@ public class KernelBenchmark {
         }
     }
 
-    /** Measures construction or full metadata iteration. */
+    /** Times one snapshot or metadata-scan operation, including deterministic resource cleanup. */
     @Benchmark
     public void execute(Blackhole blackhole) {
         executeOnce(blackhole);
