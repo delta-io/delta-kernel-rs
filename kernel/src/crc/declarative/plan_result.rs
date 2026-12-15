@@ -4,14 +4,17 @@ use std::sync::LazyLock;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::common::{DOMAINS, KIND, TXNS, kind};
+use super::all_files::{ADDED_FILE_TYPE, CollectedFiles, REMOVED_FILE_TYPE};
+use super::common::{ADDED_FILES, DOMAINS, KIND, REMOVED_FILES, TXNS, kind};
 use crate::action_reconciliation::plan::VERSION;
 use crate::actions::{DomainMetadata, SetTransaction, fields};
 use crate::crc::{DeletionVectorStatsDelta, FileSizeHistogram, FileStatsDelta};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::TryFromStructRows;
 use crate::plans::{Plan, PlanExecutor};
-use crate::schema::{ArrayType, ColumnName, ColumnNamesAndTypes, DataType, ToSchema as _, schema};
+use crate::schema::{
+    ArrayType, ColumnName, ColumnNamesAndTypes, DataType, StructType, ToSchema as _, schema,
+};
 use crate::{KernelError, KernelResult, Version};
 
 /// Scalar columns of one aggregate group.
@@ -51,6 +54,7 @@ pub(super) struct PlanRows {
     pub(super) rows: Vec<DeclarativeCrcPlanResult>,
     pub(super) txns: Entries<SetTransaction>,
     pub(super) domains: Entries<DomainMetadata>,
+    pub(super) files: Option<CollectedFiles>,
 }
 
 pub(super) struct Entries<T> {
@@ -68,7 +72,13 @@ impl<T> Default for Entries<T> {
 }
 
 pub(super) fn execute(executor: &dyn PlanExecutor, plan: Plan) -> KernelResult<PlanRows> {
-    let mut result = PlanRows::default();
+    let mut result = PlanRows {
+        files: plan
+            .schema
+            .field(ADDED_FILES)
+            .map(|_| CollectedFiles::default()),
+        ..Default::default()
+    };
     // The typed decoder handles scalar columns. Struct lists need a nested visitor on the
     // same batch, before ownership passes to the decoder.
     let batches = executor.execute_plan(plan)?.into_data()?.map(|batch| {
@@ -82,7 +92,7 @@ pub(super) fn execute(executor: &dyn PlanExecutor, plan: Plan) -> KernelResult<P
 
 impl RowVisitor for PlanRows {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        static COLUMNS: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+        static BASE: LazyLock<StructType> = LazyLock::new(|| {
             schema! {
                 nullable KIND: LONG,
                 nullable VERSION: LONG,
@@ -90,21 +100,47 @@ impl RowVisitor for PlanRows {
                 not_null TXNS: (ArrayType::new(SetTransaction::to_schema(), false)),
                 not_null DOMAINS: (ArrayType::new(DomainMetadata::to_schema(), false)),
             }
-            .leaves(None)
         });
-        COLUMNS.as_ref()
+        static COLUMNS: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| BASE.leaves(None));
+        static WITH_FILES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            let files = schema! {
+                not_null ADDED_FILES: (ArrayType::new(ADDED_FILE_TYPE.clone(), false)),
+                not_null REMOVED_FILES: (ArrayType::new(REMOVED_FILE_TYPE.clone(), false)),
+            };
+            StructType::new_unchecked(BASE.fields().chain(files.fields()).cloned()).leaves(None)
+        });
+        if self.files.is_some() {
+            WITH_FILES.as_ref()
+        } else {
+            COLUMNS.as_ref()
+        }
     }
 
     fn visit<'a>(&mut self, count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        let [kind, version, files, txns, domains] = getters else {
+        let [kind, version, files, txns, domains, file_lists @ ..] = getters else {
             return Err(KernelError::internal_error("Wrong CRC list getter count"));
+        };
+        let mut file_lists = match (&mut self.files, file_lists) {
+            (Some(files), [adds, removes]) => Some((files, *adds, *removes)),
+            (None, []) => None,
+            _ => return Err(KernelError::internal_error("Wrong CRC file getter count")),
         };
         for row in 0..count {
             let version = version.get_opt(row, VERSION)?.map(to_version).transpose()?;
             let count: i64 = files.get(row, "files")?;
-            match kind.get_opt(row, KIND)? {
-                Some(kind::TXN) => self.txns.read(*txns, row, TXNS, version, count)?,
-                Some(kind::DOMAIN) => self.domains.read(*domains, row, DOMAINS, version, count)?,
+            match (kind.get_opt(row, KIND)?, &mut file_lists) {
+                (Some(kind::TXN), _) => self.txns.read(*txns, row, TXNS, version, count)?,
+                (Some(kind::DOMAIN), _) => {
+                    self.domains.read(*domains, row, DOMAINS, version, count)?
+                }
+                (Some(kind::ADD), Some((files, adds, _))) => {
+                    files.added.read(*adds, row, ADDED_FILES, version, count)?;
+                }
+                (Some(kind::REMOVE), Some((files, _, removes))) => {
+                    files
+                        .removed
+                        .read(*removes, row, REMOVED_FILES, version, count)?;
+                }
                 _ => {}
             }
         }
@@ -136,7 +172,7 @@ impl<T> Entries<T> {
     }
 }
 
-struct List<T>(Vec<T>);
+pub(super) struct List<T>(pub(super) Vec<T>);
 
 impl RowVisitor for List<SetTransaction> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {

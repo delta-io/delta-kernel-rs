@@ -1,10 +1,15 @@
 //! Helpers shared by the full and incremental CRC plans.
 
+use std::sync::Arc;
+
 use super::CrcLimits;
+use super::all_files::{ADDED_FILE_TYPE, REMOVED_FILE_TYPE, added_file_entry};
+use crate::KernelResult;
 use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, non_content_retention_predicate};
-use crate::actions::{DOMAIN_METADATA_NAME, SET_TRANSACTION_NAME, fields};
+use crate::actions::{ADD_NAME, DOMAIN_METADATA_NAME, SET_TRANSACTION_NAME, fields};
+use crate::checkpoint::CheckpointInfo;
 use crate::crc::DeletedRecordCountsHistogram;
 use crate::expressions::{Expression as Expr, col, column_name, lit, null_lit};
 use crate::plans::PlanBuilder;
@@ -13,7 +18,6 @@ use crate::scan::StatsOptions;
 use crate::schema::{DataType, StructField};
 use crate::snapshot::Snapshot;
 use crate::struct_patch::ProjectionStructPatchBuilder;
-use crate::{Engine, KernelResult};
 
 pub(super) const KIND: &str = "kind";
 pub(super) const DV_CARDINALITY: &str = "dvCardinality";
@@ -21,6 +25,10 @@ pub(super) const SIZE_BUCKET: &str = "sizeBucket";
 pub(super) const DV_BUCKET: &str = "dvBucket";
 pub(super) const TXNS: &str = "txns";
 pub(super) const DOMAINS: &str = "domains";
+pub(super) const ADDED_FILES: &str = "addedFiles";
+pub(super) const REMOVED_FILES: &str = "removedFiles";
+const ADDED_FILE: &str = "addedFile";
+const REMOVED_FILE: &str = "removedFile";
 
 /// The `add` fields the CRC reads: file identity, size and DV cardinality.
 const FILE_FIELDS: [&str; 3] = [fields::PATH, fields::SIZE, fields::DELETION_VECTOR];
@@ -38,7 +46,11 @@ pub(crate) mod kind {
 }
 
 /// Reconcile before filtering expired transactions and removed domains, as checkpoints do.
-pub(super) fn live_actions(snapshot: &Snapshot, engine: &dyn Engine) -> KernelResult<PlanBuilder> {
+pub(super) fn live_actions(
+    snapshot: &Snapshot,
+    checkpoint: Option<Arc<CheckpointInfo>>,
+    whole_adds: bool,
+) -> KernelResult<PlanBuilder> {
     let txn_cutoff = calculate_transaction_expiration_timestamp(snapshot.table_properties())?;
     let actions = ActionSet {
         live_adds: true,
@@ -46,16 +58,22 @@ pub(super) fn live_actions(snapshot: &Snapshot, engine: &dyn Engine) -> KernelRe
         domain_metadata: true,
         ..Default::default()
     };
-    MetadataPlanner::new(
+    let planner = MetadataPlanner::new(
         snapshot.log_segment(),
         actions,
         /* use_compactions */ false,
-    )
-    .with_add_fields(&FILE_FIELDS)
-    .with_stats(StatsOptions::none())
-    .with_checkpoint_info(snapshot.checkpoint_info(engine)?)
-    .replay()?
-    .filter(non_content_retention_predicate(txn_cutoff))
+    );
+    let planner = if whole_adds {
+        planner.with_stats(StatsOptions::json_only())
+    } else {
+        planner
+            .with_add_fields(&FILE_FIELDS)
+            .with_stats(StatsOptions::none())
+    };
+    planner
+        .with_checkpoint_info(checkpoint)
+        .replay()?
+        .filter(non_content_retention_predicate(txn_cutoff))
 }
 
 pub(super) fn append_buckets<'a>(
@@ -76,6 +94,21 @@ pub(super) fn append_buckets<'a>(
         )
 }
 
+pub(super) fn append_file_entries(
+    patch: ProjectionStructPatchBuilder<'_>,
+    removed: Expr,
+) -> ProjectionStructPatchBuilder<'_> {
+    patch
+        .append(
+            StructField::nullable(ADDED_FILE, ADDED_FILE_TYPE.clone()),
+            added_file_entry(col!(ADD_NAME, fields::PATH).is_not_null()),
+        )
+        .append(
+            StructField::nullable(REMOVED_FILE, REMOVED_FILE_TYPE.clone()),
+            removed,
+        )
+}
+
 pub(super) fn file_aggregates(aggregate: AggregateBuilder) -> AggregateBuilder {
     aggregate
         .aggregate_as(Agg::count_star(), "files")
@@ -84,8 +117,12 @@ pub(super) fn file_aggregates(aggregate: AggregateBuilder) -> AggregateBuilder {
         .first_non_null(column_name!(fields::OPERATION))
 }
 
-pub(super) fn crc_aggregates(aggregate: AggregateBuilder, limits: &CrcLimits) -> AggregateBuilder {
-    file_aggregates(aggregate)
+pub(super) fn crc_aggregates(
+    aggregate: AggregateBuilder,
+    limits: &CrcLimits,
+    collect_files: bool,
+) -> AggregateBuilder {
+    let aggregate = file_aggregates(aggregate)
         .aggregate_as(
             Agg::collect_list(
                 column_name!(SET_TRANSACTION_NAME),
@@ -99,6 +136,19 @@ pub(super) fn crc_aggregates(aggregate: AggregateBuilder, limits: &CrcLimits) ->
                 cap(limits.domain_metadata),
             ),
             DOMAINS,
+        );
+    if !collect_files {
+        return aggregate;
+    }
+    let limit = cap(limits.all_files);
+    aggregate
+        .aggregate_as(
+            Agg::collect_list(column_name!(ADDED_FILE), limit),
+            ADDED_FILES,
+        )
+        .aggregate_as(
+            Agg::collect_list(column_name!(REMOVED_FILE), limit),
+            REMOVED_FILES,
         )
 }
 

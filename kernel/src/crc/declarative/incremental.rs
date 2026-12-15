@@ -11,14 +11,18 @@
 //! a `commitInfo`, makes the file statistics indeterminate, as in log replay. Transactions and
 //! domains are merged by commit version, including tombstones.
 //!
+//! When the base CRC has `allFiles`, [`all_files::replay`] also advances its files using
+//! the collected adds and remove keys, irrespective of file statistics policies.
+//!
 //! [`commit_file_stats`] aggregates a declarative commit's own file actions the same way.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use super::all_files::{self, removed_file_entry};
 use super::common::{
-    DV_BUCKET, DV_CARDINALITY, KIND, SIZE_BUCKET, append_buckets, crc_aggregates, file_aggregates,
-    kind,
+    DV_BUCKET, DV_CARDINALITY, KIND, SIZE_BUCKET, append_buckets, append_file_entries,
+    crc_aggregates, file_aggregates, kind,
 };
 use super::plan_result::{self, DeclarativeCrcPlanResult, Entries, PlanRows, file_stats_delta};
 use super::{CrcLimits, CrcTarget, default_size_boundaries};
@@ -26,8 +30,8 @@ use crate::action_reconciliation::plan::VERSION;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::fields::{APP_ID, CARDINALITY, DELETION_VECTOR, DOMAIN, OPERATION, PATH, SIZE};
 use crate::actions::{
-    ADD_NAME, COMMIT_INFO_NAME, DOMAIN_METADATA_FIELD, DOMAIN_METADATA_NAME, REMOVE_NAME,
-    SET_TRANSACTION_FIELD, SET_TRANSACTION_NAME,
+    ADD_NAME, COMMIT_INFO_NAME, DOMAIN_METADATA_FIELD, DOMAIN_METADATA_NAME, Metadata, Protocol,
+    REMOVE_NAME, SET_TRANSACTION_FIELD, SET_TRANSACTION_NAME,
 };
 use crate::crc::file_stats::{
     APPLY_ALL_OPERATIONS, FileStatsPolicy, IGNORE_ADDS_OPERATIONS, IGNORE_REMOVES_OPERATIONS,
@@ -37,22 +41,19 @@ use crate::expressions::{Expression as Expr, Predicate, Scalar, col, column_name
 use crate::path::ParsedLogPath;
 use crate::plans::ir::nodes::{RelationRef, ScanFile};
 use crate::plans::{Plan, PlanBuilder, PlanExecutor, PlanExecutorExt};
-use crate::schema::{DataType, SchemaRef, StructField, ToSchema as _, lazy_schema_ref, schema};
+use crate::schema::{DataType, SchemaRef, StructField, ToSchema as _, schema, schema_ref};
 use crate::{KernelError, KernelResult, Version};
 
-static TAIL_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    (file_action_field(ADD_NAME)),
-    (file_action_field(REMOVE_NAME)),
-    (&SET_TRANSACTION_FIELD),
-    (&DOMAIN_METADATA_FIELD),
-    nullable COMMIT_INFO_NAME: { nullable OPERATION: STRING },
-    nullable VERSION: LONG,
-};
+static TAIL_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| tail_schema(file_action_field(ADD_NAME)));
+static TAIL_SCHEMA_WITH_ADDS: LazyLock<SchemaRef> =
+    LazyLock::new(|| tail_schema(all_files::ADD_READ_FIELD.clone()));
 
 /// The plan that aggregates `commits`, the commit files right after `base`, in ascending order
 /// without gaps.
 pub(crate) fn plan(
     base: &Crc,
+    target: (&Protocol, &Metadata),
     commits: &[ParsedLogPath],
     limits: &CrcLimits,
 ) -> KernelResult<Plan> {
@@ -70,10 +71,18 @@ pub(crate) fn plan(
     // and by Kernel's own commits. For cached commits, drop the ignored adds and removes with
     // `version IN (...)` filters before aggregation, and group them by a NULL version so the
     // output stays bounded. Skip a cached commit's file when nothing in it counts.
+    let (protocol, metadata) = target;
+    let collect_files = all_files::incremental_plan_collects(base, protocol, metadata, limits);
+    let schema = if collect_files {
+        TAIL_SCHEMA_WITH_ADDS.clone()
+    } else {
+        TAIL_SCHEMA.clone()
+    };
     aggregate_actions(
-        PlanBuilder::scan_json(files, &[VERSION], TAIL_SCHEMA.clone())?,
+        PlanBuilder::scan_json(files, &[VERSION], schema)?,
         &size_boundaries(base),
         Some(limits),
+        collect_files,
     )
 }
 
@@ -81,6 +90,7 @@ fn aggregate_actions(
     actions: PlanBuilder,
     boundaries: &[i64],
     limits: Option<&CrcLimits>,
+    collect_files: bool,
 ) -> KernelResult<Plan> {
     let operation = match limits {
         Some(_) => col!(COMMIT_INFO_NAME, OPERATION),
@@ -108,7 +118,10 @@ fn aggregate_actions(
                     StructField::nullable(OPERATION, DataType::STRING),
                     operation,
                 );
-            if limits.is_some() {
+            if collect_files {
+                let removed = removed_file_entry(col!(REMOVE_NAME, PATH).is_not_null());
+                append_file_entries(patch, removed)
+            } else if limits.is_some() {
                 patch
             } else {
                 patch.append(
@@ -127,7 +140,7 @@ fn aggregate_actions(
                 column_name!(VERSION),
             ],
             |aggregate| match limits {
-                Some(limits) => crc_aggregates(aggregate, limits),
+                Some(limits) => crc_aggregates(aggregate, limits, collect_files),
                 None => file_aggregates(aggregate),
             },
         )?
@@ -149,11 +162,19 @@ pub(crate) fn build_crc(
             target.version
         )));
     }
-    let rows = plan_result::execute(executor, plan(base, commits, limits)?)?;
+    let plan = plan(base, (&target.protocol, &target.metadata), commits, limits)?;
+    let mut rows = plan_result::execute(executor, plan)?;
+    let files = rows.files.take();
     let version = target.version;
     let delta = into_crc_delta(rows, base, target)?;
     let mut crc = base.clone().apply(delta, version);
     limits.apply(&mut crc);
+    let all_files = base
+        .all_files
+        .as_deref()
+        .zip(files)
+        .and_then(|(base_files, files)| all_files::replay(base_files, files, limits.all_files));
+    all_files::attach(&mut crc, all_files);
     Ok(crc)
 }
 
@@ -167,6 +188,7 @@ fn into_crc_delta(
         rows,
         txns,
         domains,
+        ..
     }: PlanRows,
     base: &Crc,
     target: CrcTarget,
@@ -262,6 +284,7 @@ pub(crate) fn commit_file_stats(
         PlanBuilder::relation_source(actions.clone()),
         &boundaries,
         None,
+        false,
     )?;
     let rows: Vec<DeclarativeCrcPlanResult> = executor.execute_plan_into(plan)?;
     let (mut added, mut removed) = (vec![], vec![]);
@@ -295,6 +318,17 @@ fn validate_commits(base_version: Version, commits: &[ParsedLogPath]) -> KernelR
         }
     }
     Ok(())
+}
+
+fn tail_schema(add: StructField) -> SchemaRef {
+    schema_ref! {
+        (add),
+        (file_action_field(REMOVE_NAME)),
+        (&SET_TRANSACTION_FIELD),
+        (&DOMAIN_METADATA_FIELD),
+        nullable COMMIT_INFO_NAME: { nullable OPERATION: STRING },
+        nullable VERSION: LONG,
+    }
 }
 
 fn file_action_field(name: &str) -> StructField {

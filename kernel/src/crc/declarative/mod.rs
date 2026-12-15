@@ -17,12 +17,19 @@
 //!   them, as for an imperative commit.
 //!
 //! `setTransactions` and `domainMetadata` are written only within [`CrcLimits`], as Delta does.
-//! [`full_crc_plan`] and [`incremental_crc_plan`] return the plans without running them.
+//!
+//! `allFiles` is written for tables with at most [`CrcLimits::all_files`] live files. The full
+//! plan collects the live adds only when the table is likely small: the previous version's CRC has
+//! few files or, without it, the log is under [`CrcLimits::all_files_max_log_bytes`]; the
+//! incremental plan collects the commits' adds and removes when the base CRC has `allFiles`,
+//! and Kernel replays them over it (see the `all_files` module). [`full_crc_plan`] and
+//! [`incremental_crc_plan`] return the plans without running them.
 //!
 //! The plans sum file sizes and DV cardinalities with `Sum`, so the plan executor's `Sum` must fail
 //! on LONG overflow. Kernel checks every total it adds up from the plan's rows, but cannot detect a
 //! sum that an executor wrapped back to a non-negative value.
 
+mod all_files;
 mod common;
 mod full;
 mod incremental;
@@ -39,14 +46,23 @@ use crate::plans::Plan;
 use crate::snapshot::{ChecksumWriteResult, Snapshot};
 use crate::{Engine, KernelError, KernelResult, Result, Version};
 
-/// The most `setTransactions` and `domainMetadata` entries a CRC holds. A CRC with more omits the
-/// field, so readers replay the log for it.
+/// The most `setTransactions`, `domainMetadata` and `allFiles` entries a CRC holds, and when the
+/// full plan collects `allFiles` at all. A CRC with more entries omits the field, so readers
+/// replay the log for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CrcLimits {
     /// Delta's `spark.databricks.delta.setTransactionsInCrc.maxAllowed`, 100 by default.
     pub set_transactions: usize,
     /// Delta's `spark.databricks.delta.domainMetadatasInCrc.maxAllowed`, 10 by default.
     pub domain_metadata: usize,
+    /// Delta's `spark.databricks.delta.allFilesInCrc.thresholdNumFiles`, 50 by default.
+    pub all_files: usize,
+    /// Without the previous version's CRC, the full plan collects `allFiles` only when the
+    /// checkpoint and commit files it reads total less than this many bytes, 100 KiB by default.
+    /// Collecting reads every live add whole, stats included, so this bounds the extra read. With
+    /// that CRC, its file count decides instead. Whether a table is small enough is decided from
+    /// the plan's file count.
+    pub all_files_max_log_bytes: u64,
 }
 
 impl Default for CrcLimits {
@@ -54,6 +70,8 @@ impl Default for CrcLimits {
         Self {
             set_transactions: 100,
             domain_metadata: 10,
+            all_files: 50,
+            all_files_max_log_bytes: 100 << 10,
         }
     }
 }
@@ -134,7 +152,13 @@ pub fn incremental_crc_plan(
     if base.version >= snapshot.version() {
         return Err(base_not_older(base.version, snapshot.version()));
     }
-    incremental::plan(base, &commits_after(snapshot, base.version)?, limits)
+    let config = snapshot.table_configuration();
+    incremental::plan(
+        base,
+        (config.protocol(), config.metadata()),
+        &commits_after(snapshot, base.version)?,
+        limits,
+    )
 }
 
 /// Advances `base` to `snapshot`'s version over the commit files after it. Returns `base`

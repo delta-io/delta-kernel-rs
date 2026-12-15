@@ -1,21 +1,19 @@
 //! The full CRC aggregates live adds by file size and deletion vector cardinality.
 
+use super::all_files::{self, REMOVED_FILE_TYPE, full_plan_collects};
 use super::common::{
-    DV_BUCKET, DV_CARDINALITY, KIND, SIZE_BUCKET, append_buckets, crc_aggregates, kind,
-    live_actions,
+    DV_BUCKET, DV_CARDINALITY, KIND, SIZE_BUCKET, append_buckets, append_file_entries,
+    crc_aggregates, kind, live_actions,
 };
 use super::plan_result::{self, DeclarativeCrcPlanResult, PlanRows, file_stats_delta};
 use super::{CrcLimits, CrcTarget, default_size_boundaries};
 use crate::action_reconciliation::plan::VERSION;
 use crate::actions::fields::{APP_ID, CARDINALITY, DELETION_VECTOR, DOMAIN, OPERATION, PATH, SIZE};
-use crate::actions::{
-    ADD_NAME, DOMAIN_METADATA_FIELD, DOMAIN_METADATA_NAME, SET_TRANSACTION_FIELD,
-    SET_TRANSACTION_NAME,
-};
+use crate::actions::{ADD_NAME, DOMAIN_METADATA_NAME, SET_TRANSACTION_NAME};
 use crate::crc::{Crc, DomainMetadataState, SetTransactionState};
 use crate::expressions::{Expression as Expr, col, column_name, lit, null_lit};
 use crate::plans::PlanBuilder;
-use crate::schema::{DataType, StructField, schema_ref};
+use crate::schema::{DataType, StructField};
 use crate::snapshot::Snapshot;
 use crate::utils::require;
 use crate::{Engine, KernelError, KernelResult};
@@ -33,38 +31,44 @@ pub(super) fn plan(
             KernelError::MissingVersion(0)
         );
     }
-    live_actions(snapshot, engine)?
-        .project(
-            Expr::struct_from([
-                Expr::case_when(
-                    [
-                        (col!(ADD_NAME, PATH).is_not_null(), lit(kind::ADD)),
-                        (
-                            col!(SET_TRANSACTION_NAME, APP_ID).is_not_null(),
-                            lit(kind::TXN),
-                        ),
-                        (
-                            col!(DOMAIN_METADATA_NAME, DOMAIN).is_not_null(),
-                            lit(kind::DOMAIN),
-                        ),
-                    ],
-                    null_lit(DataType::LONG),
-                ),
-                col!(ADD_NAME, SIZE),
-                col!(ADD_NAME, DELETION_VECTOR, CARDINALITY),
-                null_lit(DataType::STRING),
-                col!(SET_TRANSACTION_NAME),
-                col!(DOMAIN_METADATA_NAME),
-            ]),
-            schema_ref! {
-                nullable KIND: LONG,
-                nullable SIZE: LONG,
-                nullable DV_CARDINALITY: LONG,
-                nullable OPERATION: STRING,
-                (&SET_TRANSACTION_FIELD),
-                (&DOMAIN_METADATA_FIELD),
-            },
-        )?
+    let checkpoint = snapshot.checkpoint_info(engine)?;
+    let collect_files = full_plan_collects(snapshot, checkpoint.as_deref(), limits);
+    let kind = Expr::case_when(
+        [
+            (col!(ADD_NAME, PATH).is_not_null(), lit(kind::ADD)),
+            (
+                col!(SET_TRANSACTION_NAME, APP_ID).is_not_null(),
+                lit(kind::TXN),
+            ),
+            (
+                col!(DOMAIN_METADATA_NAME, DOMAIN).is_not_null(),
+                lit(kind::DOMAIN),
+            ),
+        ],
+        null_lit(DataType::LONG),
+    );
+    live_actions(snapshot, checkpoint, collect_files)?
+        .project_patch(|patch| {
+            let patch = patch
+                .append(StructField::nullable(KIND, DataType::LONG), kind)
+                .append(
+                    StructField::nullable(SIZE, DataType::LONG),
+                    col!(ADD_NAME, SIZE),
+                )
+                .append(
+                    StructField::nullable(DV_CARDINALITY, DataType::LONG),
+                    col!(ADD_NAME, DELETION_VECTOR, CARDINALITY),
+                )
+                .append(
+                    StructField::nullable(OPERATION, DataType::STRING),
+                    null_lit(DataType::STRING),
+                );
+            if collect_files {
+                append_file_entries(patch, null_lit(REMOVED_FILE_TYPE.clone()))
+            } else {
+                patch
+            }
+        })?
         .project_patch(|patch| append_buckets(patch, &default_size_boundaries()))?
         .aggregate_by(
             [
@@ -72,7 +76,7 @@ pub(super) fn plan(
                 column_name!(SIZE_BUCKET),
                 column_name!(DV_BUCKET),
             ],
-            |aggregate| crc_aggregates(aggregate, limits),
+            |aggregate| crc_aggregates(aggregate, limits, collect_files),
         )
 }
 
@@ -88,6 +92,7 @@ pub(crate) fn build_crc(
         mut rows,
         txns,
         domains,
+        files,
     } = execute(snapshot, engine, limits)?;
     rows.retain(|row| row.kind == Some(kind::ADD));
     let mut delta = CrcTarget::from_snapshot(snapshot, engine)?.into_delta();
@@ -113,6 +118,15 @@ pub(crate) fn build_crc(
         )?;
     }
     limits.apply(&mut crc);
+    let all_files = files.and_then(|files| {
+        let added = files.added;
+        (!added.dropped && added.entries.len() <= limits.all_files).then(|| {
+            let mut adds: Vec<_> = added.entries.into_iter().map(|(_, add)| add).collect();
+            adds.sort_by(|a, b| a.path.cmp(&b.path));
+            adds
+        })
+    });
+    all_files::attach(&mut crc, all_files);
     crc.validate()?;
     Ok(crc)
 }

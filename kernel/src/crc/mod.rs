@@ -7,8 +7,8 @@
 //! [`Crc`] holds the in-memory state using shapes that make kernel queries easy: typed
 //! state enums (`FileStatsState`, `DomainMetadataState`, `SetTransactionState`) and `HashMap`s
 //! keyed by id, instead of the flat scalars and arrays of the on-disk format. It deserializes the
-//! on-disk JSON through the private `CrcRaw` serde intermediate. Serialization omits `txnId` and
-//! `allFiles`, and writes the deletion vector statistics only when the `Crc` carries them.
+//! on-disk JSON through the private `CrcRaw` serde intermediate. Serialization omits `txnId`, and
+//! writes `allFiles` and the deletion vector statistics only when the `Crc` carries them.
 //!
 //! [CRC file]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#version-checksum-file
 
@@ -16,7 +16,7 @@
 // but pub(crate) otherwise.
 #![allow(unreachable_pub)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[cfg(feature = "declarative-plans")]
 pub mod declarative;
@@ -48,6 +48,7 @@ pub(crate) use writer::try_write_crc_file;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{Add, DomainMetadata, Metadata, Protocol, SetTransaction};
 use crate::table_features::TableFeature;
 use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
@@ -100,10 +101,10 @@ pub struct Crc {
     ///       action can exist, so `Partial(_)` is semantically equivalent to
     ///       `Complete(empty)` and both serde paths could collapse the distinction.
     pub domain_metadata_state: DomainMetadataState,
-    /// All live [`Add`] file actions at this version. Present only when read whole from an
-    /// at-version CRC; `Crc::apply` drops it, since incremental advance does not reconstruct the
-    /// set.
-    // TODO(#3361): read-only for now; advancing, writing, and data-skipping use are unsupported.
+    /// All live [`Add`] file actions at this version. Present when read whole from an at-version
+    /// CRC or computed by the declarative CRC plans; `Crc::apply` drops it, since incremental
+    /// advance does not reconstruct the set.
+    // TODO(#3361): data-skipping use is unsupported.
     pub(crate) all_files: Option<Vec<Add>>,
 
     // ===== Extended optional fields =====
@@ -283,6 +284,13 @@ struct CrcRaw {
     domain_metadata: Option<Vec<DomainMetadata>>,
     #[serde(default, skip_serializing)]
     all_files: Option<Vec<Add>>,
+    /// The written form of `all_files`.
+    #[serde(
+        rename = "allFiles",
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none"
+    )]
+    written_all_files: Option<Vec<AllFileRaw>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     num_deleted_records_opt: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +416,7 @@ impl TryFrom<&Crc> for CrcRaw {
                 DomainMetadataState::Partial(_) => None,
             },
             all_files: None,
+            written_all_files: AllFileRaw::all_of(crc),
             num_deleted_records_opt: crc.num_deleted_records_opt,
             num_deletion_vectors_opt: crc.num_deletion_vectors_opt,
             deleted_record_counts_histogram_opt: crc.deleted_record_counts_histogram_opt.clone(),
@@ -415,6 +424,70 @@ impl TryFrom<&Crc> for CrcRaw {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: crc.last_manifest_commit_opt.clone(),
         })
+    }
+}
+
+/// An `allFiles` entry as written: an `add` action. [`Add`] drops NULL partition values, so every
+/// partition column without a value is written as NULL, as Delta writers do.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AllFileRaw {
+    path: String,
+    partition_values: BTreeMap<String, Option<String>>,
+    size: i64,
+    modification_time: i64,
+    data_change: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<BTreeMap<String, Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deletion_vector: Option<DeletionVectorDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_row_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_row_commit_version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clustering_provider: Option<String>,
+}
+
+impl AllFileRaw {
+    /// The written `allFiles` of `crc`, if it carries them.
+    fn all_of(crc: &Crc) -> Option<Vec<Self>> {
+        let partition_columns = crc.metadata.partition_columns();
+        let files = crc.all_files.as_ref()?;
+        Some(
+            files
+                .iter()
+                .map(|add| Self::new(add, partition_columns))
+                .collect(),
+        )
+    }
+
+    fn new(add: &Add, partition_columns: &[String]) -> Self {
+        let mut partition_values: BTreeMap<String, Option<String>> = partition_columns
+            .iter()
+            .map(|column| (column.clone(), None))
+            .collect();
+        for (column, value) in &add.partition_values {
+            partition_values.insert(column.clone(), Some(value.clone()));
+        }
+        Self {
+            path: add.path.clone(),
+            partition_values,
+            size: add.size,
+            modification_time: add.modification_time,
+            data_change: add.data_change,
+            stats: add.stats.clone(),
+            tags: add
+                .tags
+                .as_ref()
+                .map(|tags| tags.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+            deletion_vector: add.deletion_vector.clone(),
+            base_row_id: add.base_row_id,
+            default_row_commit_version: add.default_row_commit_version,
+            clustering_provider: add.clustering_provider.clone(),
+        }
     }
 }
 
@@ -1610,7 +1683,7 @@ mod tests {
     }
 
     #[test]
-    fn ser_emits_dv_stats_but_not_txn_id_or_all_files() {
+    fn ser_emits_dv_stats_and_all_files_but_not_txn_id() {
         let crc = Crc {
             protocol: valid_protocol(),
             file_stats_state: FileStatsState::Complete(FileStats::try_new(1, 5, None).unwrap()),
@@ -1629,12 +1702,11 @@ mod tests {
         };
 
         let json = serde_json::to_value(crc).unwrap();
-        for field in ["txnId", "allFiles"] {
-            assert!(
-                json.get(field).is_none(),
-                "unexpected field {field}: {json}"
-            );
-        }
+        assert!(
+            json.get("txnId").is_none(),
+            "unexpected field txnId: {json}"
+        );
+        assert_eq!(json["allFiles"][0]["path"], "part.parquet");
         for field in [
             "numDeletedRecordsOpt",
             "numDeletionVectorsOpt",

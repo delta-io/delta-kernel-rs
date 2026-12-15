@@ -17,6 +17,7 @@ use super::{CrcLimits, full};
 use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::crc::{Crc, FileStatsState};
 use crate::engine::sync::SyncEngine;
+use crate::scan::state::ScanFile;
 use crate::snapshot::{ChecksumWriteResult, Snapshot, SnapshotRef};
 use crate::{Engine, Version};
 
@@ -190,7 +191,7 @@ pub(super) fn sidecar_spec() -> CheckpointSpec {
     })
 }
 
-/// Drops NULL fields, and sorts transactions and domains by key.
+/// Drops NULL fields, and sorts transactions, domains and files by key.
 fn normalize(value: Value) -> Value {
     match value {
         Value::Object(object) => Value::Object(
@@ -202,6 +203,7 @@ fn normalize(value: Value) -> Value {
                     let sort_key = match key.as_str() {
                         "setTransactions" => Some("appId"),
                         "domainMetadata" => Some("domain"),
+                        "allFiles" => Some("path"),
                         _ => None,
                     };
                     if let (Some(sort_key), Some(entries)) = (sort_key, value.as_array_mut()) {
@@ -242,7 +244,67 @@ fn written_crc(
 
 /// The full CRC of the table's latest version.
 fn full_crc(table: &Table) -> crate::Result<Value> {
-    written_crc(table, write_full_crc)
+    let crc = written_crc(table, write_full_crc)?;
+    assert_all_files_are_live(table, &crc);
+    Ok(crc)
+}
+
+/// The paths and sizes of the files a scan of the table's latest version reads.
+fn live_files(table: &Table) -> Vec<(String, i64)> {
+    let engine = engine();
+    let scan = table.snapshot().scan_builder().build().unwrap();
+    let mut files = vec![];
+    for metadata in scan.scan_metadata(engine.as_ref()).unwrap() {
+        files = metadata
+            .unwrap()
+            .visit_scan_files(files, |files: &mut Vec<_>, file: ScanFile| {
+                files.push((file.path, file.size))
+            })
+            .unwrap();
+    }
+    files.sort();
+    files
+}
+
+/// The paths and sizes of `crc`'s `allFiles`, if it has them.
+fn all_files(crc: &Value) -> Option<Vec<(String, i64)>> {
+    let files = crc.get("allFiles")?.as_array().unwrap();
+    let mut files: Vec<_> = files
+        .iter()
+        .map(|add| {
+            (
+                add["path"].as_str().unwrap().to_owned(),
+                add["size"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    Some(files)
+}
+
+/// `crc`'s `allFiles`, if any, are the live files of the table's latest version.
+fn assert_all_files_are_live(table: &Table, crc: &Value) {
+    if let Some(files) = all_files(crc) {
+        assert_eq!(files, live_files(table));
+    }
+}
+
+fn without_all_files(mut crc: Value) -> Value {
+    crc.as_object_mut().unwrap().remove("allFiles");
+    crc
+}
+
+/// The CRCs agree; on `allFiles` only when both have them, since log replay never writes them and
+/// a base without them can't be advanced with them.
+fn assert_same_crc(crc: &Value, expected: &Value) {
+    if crc.get("allFiles").is_some() && expected.get("allFiles").is_some() {
+        assert_eq!(crc, expected);
+    } else {
+        assert_eq!(
+            without_all_files(crc.clone()),
+            without_all_files(expected.clone())
+        );
+    }
 }
 
 /// The CRC Kernel's log replay writes for the table's latest version.
@@ -260,7 +322,7 @@ fn assert_full_crc(table: &Table) -> Value {
 fn assert_matches_log_replay(table: &Table) -> Value {
     let crc = assert_full_crc(table);
     let log_replay = log_replay_crc(table).expect("log replay should write the CRC");
-    assert_eq!(crc, log_replay);
+    assert_same_crc(&crc, &log_replay);
     crc
 }
 
@@ -468,7 +530,7 @@ fn at_checkpoint_version_log_replay_matches_with_dv_stats() {
         crc["deletedRecordCountsHistogramOpt"]["deletedRecordCounts"],
         json!([2, 1, 1, 0, 0, 0, 0, 0, 0, 0])
     );
-    assert_eq!(log_replay_crc(&table).unwrap(), crc);
+    assert_same_crc(&crc, &log_replay_crc(&table).unwrap());
 }
 
 /// A table that supports deletion vectors but does not enable them gets no DV statistics from
@@ -481,7 +543,7 @@ fn dv_stats_require_deletion_vectors_enabled() {
     )]);
     let crc = assert_full_crc(&table);
     assert_eq!(crc.get("numDeletionVectorsOpt"), None);
-    assert_eq!(log_replay_crc(&table).unwrap(), crc);
+    assert_same_crc(&crc, &log_replay_crc(&table).unwrap());
 }
 
 #[rstest]
@@ -806,7 +868,10 @@ fn assert_incremental_matches_log_replay(table: &Table, base_version: Version) -
             .expect("a successful write leaves a CRC file")
     });
     let incremental = incremental_crc(table, base_version).ok();
-    assert_eq!(incremental, log_replay);
+    assert_eq!(incremental.is_some(), log_replay.is_some());
+    if let (Some(incremental), Some(log_replay)) = (&incremental, &log_replay) {
+        assert_same_crc(incremental, log_replay);
+    }
     table.take_crc(base_version);
     incremental
 }
@@ -822,7 +887,9 @@ fn incremental_crc(table: &Table, base_version: Version) -> crate::Result<Value>
     let crc = super::incremental_crc(&snapshot, engine.as_ref(), &base, &CrcLimits::default())?;
     let result = super::write_crc(&snapshot, engine.as_ref(), &crc)?;
     assert_eq!(result, ChecksumWriteResult::Written);
-    Ok(table.take_crc(snapshot.version()).unwrap())
+    let crc = table.take_crc(snapshot.version()).unwrap();
+    assert_all_files_are_live(table, &crc);
+    Ok(crc)
 }
 
 #[test]
@@ -848,7 +915,7 @@ fn incremental_over_tail() {
         file_stats(&crc),
         (3, 109_030, vec![(0, 1), (8192, 1), (65_536, 1)])
     );
-    assert_eq!(crc, full_crc(&table).unwrap());
+    assert_same_crc(&crc, &full_crc(&table).unwrap());
 }
 
 /// Like log replay, the incremental CRC trusts that every remove names a live file: a re-added
@@ -936,7 +1003,7 @@ fn incremental_advances_dv_statistics() {
     table.commit(3, &commit("WRITE", &[add("c", 7)]));
     let incremental = incremental_crc(&table, 0).unwrap();
     table.take_crc(0);
-    assert_eq!(incremental, full_crc(&table).unwrap());
+    assert_same_crc(&incremental, &full_crc(&table).unwrap());
     assert_eq!(incremental["numDeletionVectorsOpt"], json!(2));
     assert_eq!(incremental["numDeletedRecordsOpt"], json!(15));
 }
@@ -1101,7 +1168,7 @@ fn incremental_applies_each_commits_policy() {
     table.commit(7, &commit("DELETE", &[remove("d", 9000)]));
     let crc = assert_incremental_matches_log_replay(&table, 2).unwrap();
     assert_eq!(file_stats(&crc), (2, 70_030, vec![(0, 1), (65_536, 1)]));
-    assert_eq!(crc, full_crc(&table).unwrap());
+    assert_same_crc(&crc, &full_crc(&table).unwrap());
 }
 
 /// As in log replay, an operation without a known policy blocks the file statistics only in a
@@ -1113,7 +1180,7 @@ fn unknown_operation_matters_only_in_its_commit() {
     table.commit(4, &commit("WRITE", &[add("e", 1)]));
     let crc = assert_incremental_matches_log_replay(&table, 2)
         .expect("the incremental CRC should advance the base");
-    assert_eq!(crc, full_crc(&table).unwrap());
+    assert_same_crc(&crc, &full_crc(&table).unwrap());
 
     let table = sized_table(PROTOCOL_V1);
     table.commit(3, &commit("WRITE", &[add("e", 1)]));
@@ -1271,7 +1338,7 @@ fn incremental_keeps_newest_transaction_and_domain() {
         json!([{"domain": "d2", "configuration": "x", "removed": false}])
     );
     assert_eq!(crc["setTransactions"][0]["version"], json!(3));
-    assert_eq!(crc, full_crc(&table).unwrap());
+    assert_same_crc(&crc, &full_crc(&table).unwrap());
 }
 
 /// Two actions for one key in one commit can't be ordered, so the CRC omits that field.
@@ -1325,7 +1392,7 @@ fn full_crc_with_custom_limits() {
     let table = Table::new(PROTOCOL_V2, &txns(3));
     let limits = CrcLimits {
         set_transactions: 2,
-        domain_metadata: 10,
+        ..CrcLimits::default()
     };
     let crc = super::full_crc(&table.snapshot(), engine().as_ref(), &limits).unwrap();
     assert!(matches!(
@@ -1368,4 +1435,256 @@ fn collected_entries_stop_at_the_cap() {
     assert_eq!(rows.txns.entries.len(), 101);
     assert!(rows.txns.dropped);
     assert!(!rows.domains.dropped);
+}
+
+// allFiles
+
+const PARTITIONED_METADATA: &str = concat!(
+    r#"{"metaData":{"id":"5fba94ed-9794-4965-ba6e-6ee3c0d22af9","#,
+    r#""format":{"provider":"parquet","options":{}},"#,
+    r#""schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"value\","#,
+    r#"\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"p\","#,
+    r#"\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}","#,
+    r#""partitionColumns":["p"],"configuration":{"delta.enableDeletionVectors":"true"},"#,
+    r#""createdTime":1700000000000}}"#,
+);
+
+const STATS: &str = concat!(
+    r#"{"numRecords":3,"minValues":{"value":1},"#,
+    r#""maxValues":{"value":3},"nullCount":{"value":0}}"#,
+);
+
+/// An add with a partition value, stats and tags.
+fn rich_add(path: &str, partition: Option<&str>, size: i64) -> String {
+    json!({"add": {
+        "path": path,
+        "partitionValues": {"p": partition},
+        "size": size,
+        "modificationTime": 1_700_000_000_000i64,
+        "dataChange": true,
+        "stats": STATS,
+        "tags": {"INSERTION_TIME": "1700000000000000", "EMPTY": null}
+    }})
+    .to_string()
+}
+
+fn files(count: usize) -> Vec<String> {
+    (0..count).map(|i| add(&format!("f{i:03}"), 100)).collect()
+}
+
+/// The full CRC writes the live adds as `allFiles`: every field as committed, a NULL partition
+/// value as JSON null, from commit files and from a checkpoint.
+#[rstest]
+#[case::commits(false)]
+#[case::checkpoint(true)]
+fn full_crc_writes_all_files(#[case] checkpoint: bool) {
+    let table = Table::from_commits(&[&format!(
+        "{PROTOCOL_DV}\n{}",
+        commit(
+            "WRITE",
+            &[
+                PARTITIONED_METADATA.to_owned(),
+                rich_add("a", Some("x"), 10),
+                rich_add("b", None, 20),
+                add_with_dv("c", 30, 4),
+            ]
+        )
+    )]);
+    table.commit(1, &commit("DELETE", &[remove_with_dv("c", 30, 4)]));
+    table.commit(2, &commit("WRITE", &[rich_add("d", Some("y"), 40)]));
+    if checkpoint {
+        table.checkpoint(None);
+    }
+    // Read the file as written: the tests' CRC normalization drops NULLs.
+    let engine = engine();
+    let snapshot = table.snapshot();
+    let crc = full::build_crc(&snapshot, engine.as_ref(), &CrcLimits::default()).unwrap();
+    super::write_crc(&snapshot, engine.as_ref(), &crc).unwrap();
+    let crc: Value = serde_json::from_slice(&fs::read(table.crc_path(2)).unwrap()).unwrap();
+    assert_all_files_are_live(&table, &crc);
+    let files = crc["allFiles"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(
+        files[1],
+        json!({
+            "path": "b",
+            "partitionValues": {"p": null},
+            "size": 20,
+            "modificationTime": 1700000000000i64,
+            "dataChange": true,
+            "stats": STATS,
+            "tags": {"EMPTY": null, "INSERTION_TIME": "1700000000000000"},
+        })
+    );
+    assert_eq!(files[0]["partitionValues"], json!({"p": "x"}));
+}
+
+/// Kernel reads back the `allFiles` it writes, NULL partition values and tags included.
+#[test]
+fn written_all_files_round_trip() {
+    let table = Table::from_commits(&[&format!(
+        "{PROTOCOL_DV}\n{}",
+        commit(
+            "WRITE",
+            &[PARTITIONED_METADATA.to_owned(), rich_add("b", None, 20)]
+        )
+    )]);
+    let engine = engine();
+    let snapshot = table.snapshot();
+    let crc = full::build_crc(&snapshot, engine.as_ref(), &CrcLimits::default()).unwrap();
+    super::write_crc(&snapshot, engine.as_ref(), &crc).unwrap();
+    let read = Crc::try_from_json_bytes(&fs::read(table.crc_path(0)).unwrap(), 0).unwrap();
+    assert_eq!(read.all_files, crc.all_files);
+    let tags = read.all_files.unwrap()[0].tags.clone().unwrap();
+    assert_eq!(tags.get("EMPTY"), Some(&None));
+}
+
+/// `allFiles` is written up to the limit, 50 by default as in Delta, and for an empty table.
+#[rstest]
+#[case::empty(0, true)]
+#[case::at_limit(50, true)]
+#[case::over_limit(51, false)]
+fn full_crc_bounds_all_files(#[case] count: usize, #[case] has_files: bool) {
+    let table = Table::new(PROTOCOL_V1, &files(count));
+    let crc = full_crc(&table).unwrap();
+    assert_eq!(crc.get("allFiles").is_some(), has_files);
+    assert_eq!(crc["numFiles"], json!(count));
+}
+
+/// Without a previous CRC, the full plan collects `allFiles` only for small logs and tables that
+/// write stats to checkpoints, index at most 32 columns and don't use adaptive metadata.
+#[rstest]
+#[case::log_too_large(r#"{}"#, 1, false)]
+#[case::too_many_indexed_columns(r#"{"delta.dataSkippingNumIndexedCols":"33"}"#, u64::MAX, false)]
+#[case::all_columns_indexed(r#"{"delta.dataSkippingNumIndexedCols":"-1"}"#, u64::MAX, false)]
+#[case::no_checkpoint_stats(
+    concat!(
+        r#"{"delta.checkpoint.writeStatsAsJson":"false","#,
+        r#""delta.checkpoint.writeStatsAsStruct":"false"}"#,
+    ),
+    u64::MAX,
+    false
+)]
+#[case::default_settings(r#"{}"#, CrcLimits::default().all_files_max_log_bytes, true)]
+fn full_plan_collects_all_files_only_when_supported(
+    #[case] configuration: &str,
+    #[case] max_log_bytes: u64,
+    #[case] has_files: bool,
+) {
+    let mut actions = vec![metadata(configuration)];
+    actions.extend(files(3));
+    let table = Table::from_commits(&[&format!("{PROTOCOL_V1}\n{}", commit("WRITE", &actions))]);
+    let limits = CrcLimits {
+        all_files_max_log_bytes: max_log_bytes,
+        ..CrcLimits::default()
+    };
+    let crc = super::full_crc(&table.snapshot(), engine().as_ref(), &limits).unwrap();
+    assert_eq!(crc.all_files.is_some(), has_files);
+}
+
+/// With the previous version's CRC, its file count decides whether the full plan collects
+/// `allFiles`, whatever the log size: fewer files than 10 times the limit collect them.
+#[rstest]
+#[case::few_previous_files(9, 0, true)]
+#[case::many_previous_files(10, u64::MAX, false)]
+fn full_plan_collects_all_files_by_previous_file_count(
+    #[case] previous_files: usize,
+    #[case] max_log_bytes: u64,
+    #[case] has_files: bool,
+) {
+    let table = Table::new(PROTOCOL_V1, &files(previous_files));
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    let removes: Vec<_> = (1..previous_files)
+        .map(|i| remove(&format!("f{i:03}"), 100))
+        .collect();
+    table.commit(1, &commit("DELETE", &removes));
+    let limits = CrcLimits {
+        all_files: 1,
+        all_files_max_log_bytes: max_log_bytes,
+        ..CrcLimits::default()
+    };
+    let snapshot = table.snapshot();
+    assert_eq!(snapshot.base_crc().map(|crc| crc.version), Some(0));
+    let crc = super::full_crc(&snapshot, engine().as_ref(), &limits).unwrap();
+    assert_eq!(crc.all_files.is_some(), has_files);
+}
+
+/// A checkpoint without JSON stats has nothing to write as the adds' stats, so the full plan over
+/// it omits `allFiles`.
+#[test]
+fn full_crc_omits_all_files_over_a_checkpoint_without_json_stats() {
+    let mut actions = vec![metadata(concat!(
+        r#"{"delta.checkpoint.writeStatsAsJson":"false","#,
+        r#""delta.checkpoint.writeStatsAsStruct":"true"}"#,
+    ))];
+    actions.extend(files(3));
+    let table = Table::from_commits(&[&format!("{PROTOCOL_V1}\n{}", commit("WRITE", &actions))]);
+    table.checkpoint(None);
+    let crc = full_crc(&table).unwrap();
+    assert_eq!(crc.get("allFiles"), None);
+    assert_eq!(crc["numFiles"], json!(3));
+}
+
+/// From a base with `allFiles`, the incremental CRC replays the tail over them: new files, removes,
+/// a DV update and a stats re-add, which replaces the base's entry though it counts nothing.
+#[test]
+fn incremental_advances_all_files() {
+    let table = Table::new(
+        PROTOCOL_DV,
+        &[add("a", 10), add("b", 20), add_with_dv("c", 30, 2)],
+    );
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(1, &commit("WRITE", &[add("d", 40)]));
+    table.commit(2, &commit("DELETE", &[remove("a", 10)]));
+    table.commit(
+        3,
+        &commit(
+            "DELETE",
+            &[remove_with_dv("c", 30, 2), add_with_dv("c", 30, 5)],
+        ),
+    );
+    let restat = concat!(
+        r#"{"add":{"path":"b","partitionValues":{},"size":20,"modificationTime":1700000000000,"#,
+        r#""dataChange":false,"stats":"{\"numRecords\":7}"}}"#,
+    );
+    table.commit(4, &commit("COMPUTE STATS", &[restat.to_owned()]));
+    let crc = incremental_crc(&table, 0).unwrap();
+    table.take_crc(0);
+    let files = crc["allFiles"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0]["stats"], json!(r#"{"numRecords":7}"#));
+    assert_eq!(files[1]["deletionVector"]["cardinality"], json!(5));
+    assert_same_crc(&crc, &full_crc(&table).unwrap());
+}
+
+/// As in Delta, a commit that starts or ends with more files than the limit, or a commit with more
+/// adds than the collect cap, drops `allFiles`; so does a schema change. A base without them has
+/// none to advance.
+#[rstest]
+#[case::grows_over_limit(vec![commit("WRITE", &files(51)[1..])], false)]
+#[case::shrinks_back_under(
+    vec![commit("WRITE", &files(51)[1..]), commit("DELETE", &[remove("f050", 100)])],
+    false
+)]
+#[case::stays_at_limit(vec![commit("WRITE", &files(50)[1..])], true)]
+#[case::schema_change(
+    vec![commit("WRITE", &[metadata("{}").replace(r#"\"value\""#, r#"\"renamed\""#)])],
+    false
+)]
+fn incremental_drops_all_files_over_the_limit(#[case] tail: Vec<String>, #[case] has_files: bool) {
+    let table = Table::new(PROTOCOL_V1, &files(1));
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    for (offset, contents) in tail.iter().enumerate() {
+        table.commit(offset + 1, contents);
+    }
+    let base = Crc::try_from_json_bytes(&fs::read(table.crc_path(0)).unwrap(), 0).unwrap();
+    assert!(base.all_files.is_some());
+    let crc = super::incremental_crc(
+        &table.snapshot(),
+        engine().as_ref(),
+        &base,
+        &CrcLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(crc.all_files.is_some(), has_files);
 }
