@@ -183,6 +183,41 @@ class PrepareReviewerTest(unittest.TestCase):
         self.assertIn('path="pr_diff.txt"', checker)
         self.assertIn("CONTESTED", checker)
 
+    def test_first_pass_roles_have_one_result_contract_and_no_other_report(self):
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        result = (REVIEWER_DIR / "shared/reviewer_result.md").read_text().strip()
+        for path in sorted(destination.rglob("REVIEW.md")):
+            with self.subTest(role=path.parent.name):
+                prompt = path.read_text()
+                if path.parent in (destination, destination / "agents/disprove-reviewer"):
+                    self.assertNotIn(result, prompt)
+                    continue
+                self.assertEqual(prompt.count(result), 1)
+                self.assertNotRegex(
+                    prompt,
+                    r"(?im)^##+ (Output Format|Review Summary|Praise|Coverage Map|"
+                    r"Structure Your Output|Summary|Test Coverage Review)$",
+                )
+                for competing in (
+                    "Raised by:", "Rule: rule_", "Return findings\nas text",
+                    "No violations found", "say so explicitly", "write a report",
+                    "submit a comment", "save findings",
+                ):
+                    self.assertNotIn(competing, prompt)
+
+    def test_orchestrator_handles_suppression_preview_and_checker_failures(self):
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        prompt = " ".join((destination / "REVIEW.md").read_text().split())
+        for requirement in (
+            "completed task and an accepted", "Result suppressed by policy",
+            "sys_session_get_history", "content_offset_chars", "offset zero",
+            "Never recover a suppressed or failed reply", "redelivery",
+            "missing, repeated or unknown ID", "absent scope", "disprove_failed",
+        ):
+            self.assertIn(requirement, prompt)
+
     def test_every_shared_block_is_used_by_an_instruction_file(self) -> None:
         instructions = "".join(
             path.read_text(encoding="utf-8") for path in REVIEWER_DIR.rglob("REVIEW.md")

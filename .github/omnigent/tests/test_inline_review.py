@@ -210,6 +210,61 @@ class InlineReviewTest(unittest.TestCase):
         self.assertEqual(set(findings[0]), {"id", "path", "line", "side", "body"})
         self.assertNotIn("AI_REVIEW_INLINE_", review)
 
+    def test_first_pass_examples_match_the_result_validator(self):
+        validate = _load_module("reviewer_result").validate_result
+        contract = (SHARED_DIR / "reviewer_result.md").read_text()
+        examples = re.findall(r"```json\n(.*?)\n```", contract, re.DOTALL)
+        clean, partial = [validate(text) for text in examples]
+        self.assertEqual(clean, {"findings": [], "coverage_gaps": []})
+        self.assertTrue(partial["findings"])
+        self.assertTrue(partial["coverage_gaps"])
+
+    def test_confirmed_replay_finding_keeps_both_reporters_and_rule(self):
+        # GIVEN: Protocol and a maintainer independently flag the same replay defect.
+        validate = _load_module("reviewer_result").validate_result
+        candidate = {
+            "path": "kernel/src/replay.rs", "line": 81, "side": "RIGHT",
+            "severity": "Blocker", "scope": "in_scope",
+            "issue": "Path-only replay drops a live file.",
+            "evidence": "Removing (P, oldDV) hides the new Add (P, newDV) in the same commit.",
+            "fix": "Key replay by path and deletion vector.",
+        }
+        reporters = {"delta-protocol-reviewer": "rule_01", "maintainer-claude-reviewer": None}
+        for rule_id in reporters.values():
+            reply = {"findings": [dict(candidate, rule_id=rule_id)], "coverage_gaps": []}
+            self.assertEqual(validate(json.dumps(reply)), reply)
+
+        # WHEN: Simulate the orchestrator's single confirmed candidate and an unrelated note.
+        body = (
+            f"{candidate['issue']}\n\nRaised by: {', '.join(reporters)}\n"
+            f"Explanation: {candidate['evidence']}\nSuggested fix: {candidate['fix']}\n"
+            "Rule: rule_01"
+        )
+        finding = {key: candidate[key] for key in ("path", "line", "side")}
+        finding.update(id="Blocker1", body=body)
+        marker = "b" * 32
+        raw = (
+            f"<!-- AI_REVIEW_START_{marker} -->\n"
+            f"## Blocking issues\n### Blocker 1\n{body}\n"
+            "## Out of scope / existing issues\n### OutOfScope 1\n"
+            "Should Fix. The unchanged helper drops a read error on the base.\n"
+            "## Summary\nOne replay defect.\n"
+            f"<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
+            + json.dumps({"findings": [finding]})
+            + f"\n<!-- AI_REVIEW_INLINE_END_{marker} -->\n<!-- AI_REVIEW_END_{marker} -->"
+        )
+        response = self.review_publish.extract_marked_review(raw, marker)
+        review, structured = self.inline_review.extract_inline_findings(response, marker)
+        publisher = _load_module("finding_publication")
+        findings, errors = publisher.collect_findings(review, structured)
+
+        # THEN: Only the merged replay defect gets a discussion. The Check keeps both issues.
+        self.assertEqual(errors, [])
+        self.assertEqual([f["body"] for f in findings], [body])
+        check = publisher.complete_review(review, findings)
+        self.assertEqual(check.count(body), 1)
+        self.assertIn("unchanged helper", check)
+
     def test_inline_publication_requires_findings_inside_review_markers(self) -> None:
         marker = "a" * 32
         start = f"<!-- AI_REVIEW_START_{marker} -->"
@@ -261,10 +316,7 @@ class InlineReviewTest(unittest.TestCase):
         }
         self.assertEqual(agents, checked_in_agents)
         self.assertIn("error-validity-reviewer", agents)
-        workflow = (reviewer_dir.parents[1] / "workflows/ai-review.yml").read_text()
-        known_agents = re.search(r"known_agents = \((.*?)\)", workflow, re.DOTALL)
-        self.assertIsNotNone(known_agents)
-        self.assertEqual(set(re.findall(r'"([a-z-]+)"', known_agents.group(1))), agents)
+        self.assertEqual(set(_load_module("review_events").roles()), agents)
         dispatch_limit = config["guardrails"]["policies"]["spawn_bounds"]["function"][
             "arguments"
         ]["max_dispatches_per_turn"]
@@ -293,10 +345,9 @@ class InlineReviewTest(unittest.TestCase):
             "non-blocking follow-up",
             "a concrete correctness, diagnostic-loss, or compatibility problem",
             "preferences are non-blocking",
-            "Return candidate findings to the orchestrator",
             "Do not list correct error sites",
-            "coverage gaps, not findings",
-            "Return findings\nas text to the orchestrator",
+            "`coverage_gaps`",
+            "one JSON object",
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
