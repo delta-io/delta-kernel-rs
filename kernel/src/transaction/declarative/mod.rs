@@ -331,6 +331,7 @@ mod tests {
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::arrow::array::RecordBatch;
     use crate::committer::FileSystemCommitter;
+    use crate::engine::DelegatingEngine;
     use crate::engine::arrow_conversion::{TryIntoArrow, TryIntoKernel};
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
     use crate::engine::sync::SyncEngine;
@@ -861,14 +862,15 @@ mod tests {
     #[rstest]
     #[case::relation("relation", "relation")]
     #[case::commit_info("commit_info", "EngineData commit info")]
+    #[case::no_executor("no_executor", "this engine does not provide a PlanExecutor")]
     fn preparation_errors_never_submit(
         #[case] failure: &str,
         #[case] expected: &str,
     ) -> Result<()> {
-        // GIVEN: A transaction with an unavailable input relation or unsupported commit-info
-        // format.
+        // GIVEN: A transaction with an unavailable input relation, unsupported commit-info
+        // format, or an engine without an executor.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let engine = SyncEngine::new();
+        let mut engine = DelegatingEngine::new(Arc::new(SyncEngine::new()));
         let committer = FailingCommitter::terminal();
         let calls = committer.calls.clone();
         let mut txn = create_table(
@@ -903,6 +905,7 @@ mod tests {
                 ));
                 txn.engine_commit_info = Some((Arc::new(ArrowEngineData::new(data)), schema));
             }
+            "no_executor" => engine = engine.without_plan_executor(),
             _ => unreachable!(),
         }
 
@@ -911,6 +914,13 @@ mod tests {
 
         // THEN: The committer is never called and no commit file is created.
         assert!(error.to_string().contains(expected), "{error}");
+        if failure == "no_executor" {
+            assert!(matches!(
+                error,
+                crate::Error::Kernel(ref error)
+                    if matches!(error.without_backtrace(), KernelError::Unsupported(_))
+            ));
+        }
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(
             !tempdir

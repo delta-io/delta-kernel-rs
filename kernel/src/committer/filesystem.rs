@@ -240,6 +240,27 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "declarative-plans")]
+    #[test]
+    fn declarative_commit_without_executor_writes_no_files() {
+        let table_dir = tempfile::tempdir().unwrap();
+        let table_root = Url::from_directory_path(table_dir.path()).unwrap();
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::new())).without_plan_executor();
+        let error = FileSystemCommitter::new()
+            .commit_declarative(
+                &engine,
+                Box::new(std::iter::empty()),
+                CommitMetadata::new_unchecked(table_root, 0).unwrap(),
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        assert_eq!(std::fs::read_dir(table_dir.path()).unwrap().count(), 0);
+    }
+
     fn commit_with_style(
         committer: &FileSystemCommitter,
         engine: &SyncEngine,
