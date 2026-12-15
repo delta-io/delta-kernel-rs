@@ -165,6 +165,18 @@ class ReviewPromptTest(unittest.TestCase):
                     self.assertIn("Docs attempts 1", output.read_text())
                     self.assertFalse(events.exists())
 
+    def test_selection_summary_reports_counts_and_only_known_declarations(self):
+        scope = dict(event="scope", mode="full", reason="rust_declaration", files=2, changed=4,
+                     declaration="field_or_parameter")
+        summary = metrics.summary([scope])
+        self.assertIn("Reason `rust_declaration`", summary)
+        self.assertIn("Update files 2 | Added and removed lines 4 | Rust match `field_or_parameter`",
+                      summary)
+        self.assertIn("Rust match `unknown`", metrics.summary([dict(scope, declaration="private")]))
+        over = metrics.summary([dict(scope, reason="line_limit", changed=201)])
+        self.assertIn("Reason `line_limit`", over)
+        self.assertIn("Added and removed lines 201 | Rust match `n/a`", over)
+
     def test_guide_pages_without_session_identity_cannot_prove_maintainer_coverage(self):
         # GIVEN: Both maintainers get a guide. The reader returns noncontiguous pages.
         guide = "ffi/AGENTS.md"

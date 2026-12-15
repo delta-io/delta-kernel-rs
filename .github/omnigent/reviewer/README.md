@@ -426,8 +426,9 @@ The first match determines the review mode.
 | Unverified ancestry, merge or incomplete comparison? -> full                                |
 | Missing file metadata or more than 20 files? ---------> full                                |
 | Dependency, wire format, rename or removal? ----------> full                                |
-| More than 200 additions and deletions combined? ------> full                                |
-| Changed text looks like a Rust declaration? ----------> full (rust_declaration)             |
+| Ambiguous paths or inconsistent or partial hunks? ----> full (ambiguous_diff)               |
+| More than 200 additions and deletions combined? ------> full (line_limit)                   |
+| Changed .rs line looks like a declaration? -----------> full (rust_declaration)             |
 +---------------------------------------------------------------------------------------------+
                                                | no full-review condition matched
                                                v
@@ -440,10 +441,22 @@ The first match determines the review mode.
 
 A comparison at GitHub's 300-file limit or missing a patch for changed files is incomplete.
 Dependency and wire-format checks cover `Cargo.toml`, `Cargo.lock` and `.proto`.
-`major_change_reason()` scans added and removed text in every file for Rust visibility, traits,
-implementations, functions, fields, parameters and return types. A README line starting with
-`Note:` or a Rust call starting with `Self::run()` can look like a field declaration, so even
-that one-line change triggers `full`.
+The selector checks the file list against the patch headers and counts additions and removals
+across all files. Only changed lines in `.rs` files are checked for Rust declarations, including
+private functions and tests. The Actions summary shows the first deciding reason, the update
+size when known and the kind of declaration that triggered a full review.
+
+Assuming all other eligibility checks pass, adding or removing one line has these effects.
+
+| Changed line | File | Decision |
+|---|---|---|
+| `Note: updates are small.` | `README.md` | Incremental. Documentation labels do not declare Rust fields. |
+| `Self::do_work()?;` | `lib.rs` | Incremental. The double colon separates path segments. |
+| `field: crate::Type,` | `lib.rs` | Full. A single colon introduces a field or parameter type. |
+| `fn check_input() {` | `tests.rs` | Full. A private signature can affect other callers. |
+
+The declaration check is a heuristic. Use `/review full` to request a full review for any
+of these examples or when a redesign changes behavior without changing a signature.
 
 ```text
 E -------- A -------- B -------- C -------- D
