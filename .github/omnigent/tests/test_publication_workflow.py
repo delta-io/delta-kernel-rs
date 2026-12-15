@@ -12,6 +12,12 @@ from pathlib import Path
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).parents[1]))
+try:
+    import review_metrics
+finally:
+    sys.path.pop(0)
+
 
 def _install_fake_github(root: Path) -> Path:
     """Capture comment and Check Run writes, rejecting inline comments with HTTP 422."""
@@ -111,7 +117,10 @@ class PublicationWorkflowTest(unittest.TestCase):
 
             # WHEN: A malformed tail prevents publication, then a complete report passes.
             raw.write_text(start + report + " extra" + end)
-            self.assertNotEqual(run_step("Validate review output").returncode, 0)
+            rejected = run_step("Validate review output")
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("Expected a single JSON object with unique keys", rejected.stdout)
+            self.assertNotIn(claim, rejected.stdout + rejected.stderr)
             self.assertFalse(output.exists())
             self.assertFalse((root / "review_report.json").exists())
             raw.write_text(start + report[:40] + start + report + end)
@@ -149,6 +158,22 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertEqual(observed[1], dict(event="publication", complete=True))
             self.assertEqual(observed[-1], dict(event="check", length=len(summary)))
             self.assertNotIn(claim, events.read_text())
+            metrics = review_metrics.summary(observed)
+            self.assertIn(
+                f"Validated report chars {len(report)} | Truncated stream copies 1 | "
+                "In scope 1 | Out of scope 1", metrics,
+            )
+            self.assertIn(
+                f"Check summary chars {len(summary)} | Comment publication complete true", metrics,
+            )
+
+    def test_missing_publication_events_leave_counts_and_completion_unknown(self):
+        metrics = review_metrics.summary([])
+        self.assertIn(
+            "Validated report chars unknown | Truncated stream copies unknown | "
+            "In scope unknown | Out of scope unknown", metrics,
+        )
+        self.assertIn("Check summary chars unknown | Comment publication complete unknown", metrics)
 
     def test_preparation_failure_reason_reaches_the_pr_comment_and_check(self):
         # GIVEN: task preparation failed before model execution could start.

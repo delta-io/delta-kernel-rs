@@ -9,6 +9,7 @@ from typing import Any
 from markdown_utils import markdown_lines
 
 
+_FINDING_ID = re.compile(r"(Blocker|ShouldFix|Nit)([1-9][0-9]*)")
 BOT_MARKER = "<!-- ai-review-bot -->"
 REVISION_MARKER = re.compile(
     r"<!-- ai-review-revision base=([0-9a-f]{40}) head=([0-9a-f]{40}) -->"
@@ -102,13 +103,19 @@ def strip_review_body(body: str) -> str:
     return body.strip()
 
 
+def parse_finding_id(finding_id: object) -> tuple[str, str]:
+    """Return the display severity and decimal sequence number of a valid finding ID."""
+    match = _FINDING_ID.fullmatch(finding_id) if isinstance(finding_id, str) else None
+    if match is None:
+        raise ValueError("Invalid finding ID")
+    severity = "Should Fix" if match[1] == "ShouldFix" else match[1]
+    return severity, match[2]
+
+
 def finding_label(finding_id: str) -> str:
     """Return the per-severity label displayed on an individual finding."""
-    match = re.fullmatch(r"(Blocker|ShouldFix|Nit)([1-9][0-9]*)", finding_id)
-    if match is None:
-        raise ValueError("invalid final finding ID")
-    severity = "Should Fix" if match[1] == "ShouldFix" else match[1]
-    return f"[{severity} {match[2]}]"
+    severity, number = parse_finding_id(finding_id)
+    return f"[{severity} {number}]"
 
 
 def format_finding(
