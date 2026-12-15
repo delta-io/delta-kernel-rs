@@ -99,7 +99,8 @@ pub(crate) fn validate_clustering_columns(
         if is_null_count_only_file_sub_field(&schema.fields_of_path(col)?) {
             return Err(KernelError::generic(format!(
                 "Clustering column '{col}' is a `file` sub-field without min/max statistics"
-            )));
+            ))
+            .into());
         }
         let field = schema.field_at(col)?;
         match field.data_type() {
@@ -109,7 +110,8 @@ pub(crate) fn validate_clustering_columns(
                     "Clustering column '{col}' has unsupported type '{dt}'. \
                      Supported types: Byte, Short, Integer, Long, Float, Double, \
                      Decimal, Date, Timestamp, TimestampNtz, String"
-                )));
+                ))
+                .into());
             }
         }
     }

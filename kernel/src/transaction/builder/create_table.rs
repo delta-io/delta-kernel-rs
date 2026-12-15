@@ -226,7 +226,7 @@ fn validate_clustering_and_make_domain_metadata(
     logical_columns: &[ColumnName],
     reader_features: &mut Vec<TableFeature>,
     writer_features: &mut Vec<TableFeature>,
-) -> KernelResult<DomainMetadata> {
+) -> Result<DomainMetadata> {
     validate_clustering_columns(logical_schema, logical_columns)?;
 
     add_feature_to_lists(
