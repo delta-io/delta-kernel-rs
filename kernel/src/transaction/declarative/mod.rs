@@ -821,7 +821,7 @@ mod tests {
         if has_column {
             row["clusteringProvider"] = json!(provider);
         }
-        let executor = SyncPlanExecutor::default().get_scoped();
+        let executor = SyncPlanExecutor::default();
         txn.add_files_ref(stage_rows(&executor, schema, [row])?)?;
 
         // WHEN: the transaction validates its staged file actions.
