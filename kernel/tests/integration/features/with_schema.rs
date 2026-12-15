@@ -400,16 +400,18 @@ async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation(
 ) -> Result<()> {
     // GIVEN: a table with a column `c` of `column_type`, a variant column, and a file column
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    #[allow(unused_mut)]
-    let mut fields = vec![
-        StructField::nullable("id", DataType::INTEGER),
-        StructField::nullable("c", column_type),
-        StructField::nullable("v", DataType::unshredded_variant()),
-    ];
     // Writing a `file` column needs arrow 60.
-    #[cfg(feature = "arrow-60")]
-    fields.push(StructField::nullable("f", DataType::file_type()));
-    let schema = Arc::new(StructType::try_new(fields)?);
+    let file =
+        cfg!(feature = "arrow-60").then(|| StructField::nullable("f", DataType::file_type()));
+    let schema = Arc::new(StructType::try_new(
+        [
+            StructField::nullable("id", DataType::INTEGER),
+            StructField::nullable("c", column_type),
+            StructField::nullable("v", DataType::unshredded_variant()),
+        ]
+        .into_iter()
+        .chain(file),
+    )?);
     let v0 = create_table_and_load_snapshot(
         &table_path,
         schema,
