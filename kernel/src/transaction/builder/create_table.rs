@@ -593,7 +593,7 @@ const ICEBERG_COMPAT_COLUMN_MAPPING_MODES: &[ColumnMappingMode] =
 ///     `delta.enableDeletionVectors` is `true`.
 fn maybe_enable_iceberg_compat_v2_dependencies(
     validated: &mut ValidatedTableProperties,
-) -> KernelResult<()> {
+) -> Result<()> {
     let enabled = validated.is_property_true(ENABLE_ICEBERG_COMPAT_V2);
     if !enabled
         && !validated
@@ -625,9 +625,18 @@ fn maybe_enable_iceberg_compat_v2_dependencies(
         ENABLE_DELETION_VECTORS,
     ] {
         if validated.is_property_true(key) {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the legacy Generic source after the error migration.
+            let source = KernelError::generic(format!(
                 "IcebergCompatV2 cannot be enabled together with '{key}'"
-            )));
+            ));
+            if key == ENABLE_DELETION_VECTORS {
+                return Err(crate::Error::Kernel(source));
+            }
+            return Err(DeltaError::iceberg_compat_versions_mutually_exclusive(
+                2,
+                Some(Box::new(source)),
+            )
+            .into());
         }
     }
 
@@ -644,7 +653,7 @@ fn maybe_enable_iceberg_compat_v2_dependencies(
 ///   * Reject if `delta.enableIcebergCompatV1` or `delta.enableIcebergCompatV2` is `true`.
 fn maybe_enable_iceberg_compat_v3_dependencies(
     validated: &mut ValidatedTableProperties,
-) -> KernelResult<()> {
+) -> Result<()> {
     if !validated.is_property_true(ENABLE_ICEBERG_COMPAT_V3) {
         return Ok(());
     }
@@ -685,9 +694,15 @@ fn maybe_enable_iceberg_compat_v3_dependencies(
     // V1/V2 must not be active.
     for key in [ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2] {
         if validated.is_property_true(key) {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the legacy Generic source after the error migration.
+            let source = KernelError::generic(format!(
                 "IcebergCompatV3 cannot be enabled together with '{key}'"
-            )));
+            ));
+            return Err(DeltaError::iceberg_compat_versions_mutually_exclusive(
+                3,
+                Some(Box::new(source)),
+            )
+            .into());
         }
     }
 
