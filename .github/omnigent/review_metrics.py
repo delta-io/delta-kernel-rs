@@ -10,6 +10,7 @@ import json
 import os
 import re
 from collections import Counter
+from functools import cache
 from pathlib import Path
 
 import yaml
@@ -44,6 +45,7 @@ def record(kind: str, **fields) -> None:
         return
 
 
+@cache
 def roles() -> list[str]:
     return yaml.safe_load((REVIEWER / "config.yaml").read_text())["tools"]["agents"]
 
@@ -67,12 +69,14 @@ def record_preparation(selection, *, base, head, github_base, full, description,
         record("warning")
 
 
-def record_task(role, *, task, assignment, guidance="", extra=None, continuation=False):
+def record_task(role=None, *, task, assignment, guidance="", extra=None, continuation=False):
     """Measure the final join, including its separators, separately from role instructions."""
     if not os.getenv("REVIEW_METRICS"):
         return
     try:
-        if role != "orchestrator" and role not in roles():
+        if role is None:
+            role = "orchestrator"
+        elif role not in roles():
             role = UNKNOWN
         record("task", role=role, total=size(task), assignment=size(assignment),
                guidance=size(guidance), extra=size(extra or ""), supplement=extra is not None,
@@ -144,7 +148,8 @@ def summary(events):
             copies += 1
         if event.get("supplement") is True:
             extra += 1
-            volume += count(event, "extra", 1)
+            length = count(event, "extra", 1)
+            volume = volume + length if UNKNOWN not in (volume, length) else UNKNOWN
         lines.append(" | ".join(map(str, (
             role, attempt, "none" if continued else kind,
             0 if continued else count(scope, "code"), count(event, "extra"),
@@ -161,7 +166,8 @@ def summary(events):
     lines += ["", "Allowed sends may fail before startup. Completion and quorum are unknown."]
     for event in events:
         if event.get("event") == "incomplete":
-            missing = [role for role in roster if role in event.get("agents", [])]
+            agents = event.get("agents")
+            missing = [role for role in roster if isinstance(agents, list) and role in agents]
             lines.append("Orchestrator reported incomplete review. Failed roles " +
                          (", ".join(missing) or UNKNOWN))
     return "\n".join(lines) + "\n"
@@ -178,7 +184,7 @@ def write_summary():
     try:
         if path.exists():
             with path.open("rb") as stream:
-                for index in range(2048):
+                for _ in range(2048):
                     line = stream.readline(16385)
                     if not line:
                         break
@@ -192,7 +198,8 @@ def write_summary():
                     events.append(event if isinstance(event, dict) else {"event": "warning"})
                 else:
                     events.append({"event": "warning"})
-        if not events or any(e.get("event") == "warning" for e in events):
+        observed = {e.get("event") for e in events if isinstance(e.get("event"), str)}
+        if "warning" in observed or not {"scope", "task", "instructions"} <= observed:
             print("::warning::AI review measurements unavailable or incomplete.")
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as output:
             output.write(summary(events))

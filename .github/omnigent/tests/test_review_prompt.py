@@ -111,8 +111,8 @@ class ReviewPromptTest(unittest.TestCase):
                     selection, base="a"*40, head="c"*40, github_base="d"*40,
                     full="界", description=secret, history=secret, root=secret,
                 )
-                metrics.record_task("orchestrator", task=secret, assignment=secret)
-                for role in ("docs-reviewer", "docs-reviewer", secret):
+                metrics.record_task(task=secret, assignment=secret)
+                for role in ("docs-reviewer", "docs-reviewer", secret, "orchestrator"):
                     metrics.record_task(role, task=secret, assignment=secret,
                                         extra="界" if role == "docs-reviewer" else None)
                 metrics.record("incomplete", agents=["docs-reviewer"])
@@ -129,6 +129,7 @@ class ReviewPromptTest(unittest.TestCase):
             self.assertIn("Extra full copies 2 (6 UTF-8 bytes)", summary)
             self.assertIn("docs-reviewer | 2 | update | 2 | 1", summary)
             self.assertIn("Failed roles docs-reviewer", summary)
+            self.assertEqual(summary.count("orchestrator | prepared"), 1)
             self.assertNotIn("test-coverage-reviewer | 1 |", summary)
             self.assertNotIn("DO-NOT-PRINT", summary)
             self.assertNotIn("\x1b", summary)

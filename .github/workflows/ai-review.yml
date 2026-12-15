@@ -1129,7 +1129,7 @@ jobs:
           """
           task = assignment.rstrip() + "\n\n" + common
           pathlib.Path("/tmp/orchestrator_task.md").write_text(task, encoding="utf-8")
-          record_task("orchestrator", task=task, assignment=assignment.rstrip())
+          record_task(task=task, assignment=assignment.rstrip())
           PYEOF
 
       # This GitHub-generated archive is untrusted reference data. Nothing from it may be executed.
