@@ -473,7 +473,18 @@ async fn test_builder_domain_metadata_with_late_operation(
     let result = transaction.commit(&engine);
 
     if late_domain == "app.config" {
-        assert_result_error_with_message(result, "already specified in this transaction");
+        if remove {
+            assert_result_error_with_message(result, "already specified in this transaction");
+        } else {
+            let delta_kernel::Error::Delta(error) = result.unwrap_err() else {
+                panic!("expected Delta error")
+            };
+            assert_eq!(
+                error.name(),
+                "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR"
+            );
+            assert_eq!(error.parameters()[0].value(), late_domain);
+        }
         let latest = Snapshot::builder_for(table_url).build(&engine)?;
         assert_eq!(latest.version(), snapshot.version());
         assert_eq!(

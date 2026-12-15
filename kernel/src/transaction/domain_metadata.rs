@@ -6,7 +6,7 @@ use itertools::Itertools;
 use super::{CreateTable, ExecutionMode, Transaction};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX};
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, parse_clustering_columns};
-use crate::error::{DeltaError, KernelError};
+use crate::error::{DeltaError, Error, KernelError};
 use crate::row_tracking::{
     ROW_TRACKING_DOMAIN_NAME, ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata,
 };
@@ -349,8 +349,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 /// Returns the unique domains, or the caller's error for the first duplicate.
 pub(super) fn validate_unique_domains<'a>(
     domains: impl IntoIterator<Item = &'a str>,
-    duplicate_error: impl FnOnce(&str) -> KernelError,
-) -> KernelResult<HashSet<&'a str>> {
+    duplicate_error: impl FnOnce(&str) -> Error,
+) -> Result<HashSet<&'a str>> {
     let domains = domains.into_iter();
     let mut seen = HashSet::with_capacity(domains.size_hint().0);
     for domain in domains {
