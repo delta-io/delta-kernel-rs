@@ -312,6 +312,65 @@ fn checksum_after_manifest_commit_chain_counts_every_tree(
     assert_eq!(written.get_file_stats_if_present(), Some(expected));
 }
 
+#[test]
+fn checksum_counts_leaf_removes_of_carried_and_deleted_leaves() {
+    // GIVEN: a CRC at version 1, a root manifest commit at version 2 adding a leaf of three
+    // files, one at version 3 deleting the leaf's first file, and one at version 4 compacting the
+    // leaf: it marks the leaf `Deleted` with its MDV unchanged, deletes the second file, and moves
+    // the third into a new leaf.
+    let (engine, table_root) = table_with_logged_files(true);
+    let leaf_path = "metadata/leaf-v2.parquet";
+    let files = vec![
+        leaf_data("x0.parquet", 10),
+        leaf_data("x1.parquet", 20),
+        leaf_data("x2.parquet", 30),
+    ];
+    let with_leaf = |leaf_entry| {
+        let mut root = logged_files();
+        root.push(leaf_entry);
+        root
+    };
+    let added = leaf(leaf_path, 3, TrackingStatus::Added, 2, 2);
+    commit_tree(
+        &engine,
+        &table_root,
+        &with_leaf(added),
+        &[(leaf_path, files)],
+    );
+    let carried = leaf(leaf_path, 3, TrackingStatus::Existing, 2, 2);
+    commit_tree(
+        &engine,
+        &table_root,
+        &with_leaf(deleting(carried, &[0], 3)),
+        &[],
+    );
+    let mut deleted = deleting(leaf(leaf_path, 3, TrackingStatus::Deleted, 2, 4), &[1], 4);
+    deleted.manifest_info.as_mut().unwrap().dv = Some(mumbling_bitmap(&[0]));
+    let compacted_path = "metadata/leaf-v4.parquet";
+    let mut compacted = leaf(compacted_path, 1, TrackingStatus::Added, 4, 4);
+    let info = compacted.manifest_info.as_mut().unwrap();
+    (info.added_files_count, info.existing_files_count) = (0, 1);
+    let mut moved = data("x2.parquet", 30, TrackingStatus::Existing, 2, 2);
+    moved.tracking.first_row_id = Some(2);
+    let mut root = with_leaf(deleted);
+    root.push(compacted);
+    let snapshot = commit_tree(
+        &engine,
+        &table_root,
+        &root,
+        &[(compacted_path, vec![moved])],
+    );
+
+    // WHEN: the snapshot writes its CRC.
+    let (result, written) = snapshot.write_checksum(&engine).unwrap();
+
+    // THEN: the two logged files and the moved file remain, matching a full scan.
+    assert_eq!(result, ChecksumWriteResult::Written);
+    let expected = scanned_file_stats(&engine, snapshot.clone());
+    assert_eq!(expected.num_files(), 3);
+    assert_eq!(written.get_file_stats_if_present(), Some(expected));
+}
+
 /// Writes the commit at `version`: a `commitInfo` with a `WRITE` operation and the
 /// `lastManifestCommit` `pointer`, then `actions` (one JSON action each).
 fn write_log_commit(

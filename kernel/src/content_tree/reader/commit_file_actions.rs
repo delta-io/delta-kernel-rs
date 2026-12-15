@@ -41,8 +41,10 @@ pub(crate) struct CommitFileActions {
 /// The tree records what that commit changed:
 /// - A root entry, and an entry of a leaf the commit added, carries its change as its tracking
 ///   status. `Added` and `Modified` entries are adds; `Deleted` and `Replaced` entries are removes.
-/// - A leaf the commit carried over is immutable, so its root entry's `deletedPositions` and
-///   `replacedPositions` mark the leaf entries the commit removed. The commit added none of them.
+/// - A leaf the commit carried over, or removed from the tree by marking it `Deleted`, is
+///   immutable, so its root entry's `deletedPositions` and `replacedPositions` mark the leaf
+///   entries the commit removed. The commit added none of them, and the other live entries of a
+///   `Deleted` leaf moved unchanged to another manifest.
 ///
 /// A deletion vector update is thus a remove of the old entry and an add of the new one. `Existing`
 /// entries are unchanged, so a leaf the commit added that holds only `Existing` entries, such as a
@@ -179,8 +181,8 @@ impl CommitTransforms {
     }
 }
 
-/// Which entries of `leaf` the commit changed: by status for a leaf the commit added, by position
-/// for one it carried over.
+/// Which entries of `leaf` the commit changed: by status for a leaf the commit added, and by
+/// position for any other.
 fn leaf_changes(leaf: &LeafRef) -> KernelResult<CommitChanges> {
     let parent = &leaf.parent_info;
     if parent.status != TrackingStatus::Added {
@@ -198,8 +200,7 @@ fn leaf_changes(leaf: &LeafRef) -> KernelResult<CommitChanges> {
 }
 
 /// The root `DataManifest` entries whose leaves hold changes of the commit that wrote the tree:
-/// an added leaf with an entry that is not `Existing`, or a carried-over leaf with changed
-/// positions.
+/// an added leaf with an entry that is not `Existing`, or any other leaf with changed positions.
 fn changed_leaves_predicate() -> Predicate {
     let count = |field| Expression::column([MANIFEST_INFO, field]);
     let has_changed_entries = Predicate::or_from(
@@ -619,6 +620,31 @@ mod tests {
         },
         vec![file("l1.parquet", 11)],
         vec![file("l1.parquet", 11)],
+    )]
+    #[case::deleted_leaf_removes_only_its_changed_positions(
+        TestTree {
+            root: vec![with_positions(
+                leaf("metadata/leaf.parquet", TrackingStatus::Deleted, 3, 0),
+                &[0],
+                &[1],
+                &[],
+            )],
+            leaves: vec![("metadata/leaf.parquet", leaf_files(3))],
+        },
+        vec![],
+        vec![file("l1.parquet", 11)],
+    )]
+    #[case::deleted_leaf_without_positions_moved_its_entries(
+        TestTree {
+            root: vec![
+                // Neither leaf has changes, so neither is read.
+                leaf("metadata/old.parquet", TrackingStatus::Deleted, 3, 0),
+                leaf("metadata/compacted.parquet", TrackingStatus::Added, 0, 3),
+            ],
+            leaves: vec![],
+        },
+        vec![],
+        vec![],
     )]
     #[case::mixed(
         TestTree {
