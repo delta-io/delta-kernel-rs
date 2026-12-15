@@ -2164,18 +2164,108 @@ async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::change_data_feed("delta.enableChangeDataFeed")]
 #[tokio::test]
-async fn alter_table_rejects_feature_enabling_property() -> delta_kernel::Result<()> {
+async fn write_enabling_feature_commits_protocol_metadata_and_adds_together(
+    #[case] property: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a table without the feature.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    // WHEN: a data write sets the feature property and adds a file in the same commit.
+    let mut transaction = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_table_properties_added([(property, "true")])
+        .build(engine.as_ref(), committer())?;
+    let write_context = transaction.write_state()?.write_context_builder().build()?;
+    let batch = RecordBatch::try_new(
+        Arc::new(
+            write_context
+                .logical_data_schema()
+                .as_ref()
+                .try_into_arrow()
+                .map_err(KernelError::from)?,
+        ),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["a"])),
+        ],
+    )
+    .map_err(KernelError::from)?;
+    let add_metadata = engine
+        .write_parquet(&ArrowEngineData::new(batch), &write_context)
+        .await?;
+    transaction.add_files(add_metadata);
+    transaction.commit(engine.as_ref())?.unwrap_committed();
+
+    // THEN: the commit carries exactly one protocol, one metaData, and one add action.
+    let table_root = Snapshot::builder_for(&table_path)
+        .build(engine.as_ref())?
+        .table_root()
+        .clone();
+    for action in ["protocol", "metaData", "add"] {
+        let actions = read_actions_from_commit(&table_root, 1, action)?;
+        assert_eq!(actions.len(), 1, "{action} actions: {actions:?}");
+    }
+    let metadata = read_actions_from_commit(&table_root, 1, "metaData")?;
+    assert_eq!(metadata[0]["configuration"][property], "true");
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_rejects_enabling_column_mapping() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
 
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-        .with_table_properties_added([("delta.enableChangeDataFeed", "true")])
+        .with_table_properties_added([("delta.columnMapping.mode", "name")])
         .build(engine.as_ref(), committer());
 
-    assert_result_error_with_message(result, "Cannot modify the table property");
+    assert_result_error_with_message(
+        result,
+        "Changing column mapping mode on an existing table is not supported",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_enables_feature_property_and_upgrades_protocol() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    assert_ne!(
+        snapshot.table_properties().enable_change_data_feed,
+        Some(true)
+    );
+
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableChangeDataFeed", "true")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        reloaded.table_properties().enable_change_data_feed,
+        Some(true)
+    );
+    let protocol_actions = read_actions_from_commit(reloaded.table_root(), 1, "protocol")?;
+    assert_eq!(protocol_actions.len(), 1);
+    let writer_features = protocol_actions[0]["writerFeatures"]
+        .as_array()
+        .expect("writerFeatures array");
+    assert!(
+        writer_features
+            .iter()
+            .any(|feature| feature.as_str() == Some("changeDataFeed")),
+        "protocol={protocol_actions:?}"
+    );
     Ok(())
 }
 
