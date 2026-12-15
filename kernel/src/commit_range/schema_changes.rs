@@ -85,8 +85,8 @@ impl SchemaChange {
 /// `before_mode`, and the schema `after`, of the same table with the mode `after_mode`.
 ///
 /// [`SchemaDiff::try_new`] decides which fields keep their identity, including across a change of
-/// the mode, and fails if the schemas break a column mapping invariant. The order of the fields
-/// of a struct is not compared, and changes to field metadata are not reported.
+/// the mode, and fails only if a schema is invalid for its mode. The order of the fields of a
+/// struct is not compared, and changes to field metadata are not reported.
 pub(super) fn diff_schemas(
     before: &StructType,
     before_mode: ColumnMappingMode,
