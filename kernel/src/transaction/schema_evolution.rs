@@ -10,7 +10,9 @@ use delta_kernel_derive::internal_api;
 use crate::error::{DeltaError, KernelError};
 use crate::expressions::ColumnName;
 use crate::schema::validation::validate_schema;
-use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructType};
+use crate::schema::{
+    ColumnMetadataKey, DataType, SchemaRef, StructField, StructPathError, StructType,
+};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
@@ -230,9 +232,24 @@ pub(crate) fn apply_schema_operations(
                     .path()
                     .split_last()
                     .ok_or_else(|| KernelError::generic("empty column path"))?;
-                set_field_nullable(root.struct_at_path(parent)?, leaf).map_err(|e| {
-                    KernelError::generic(format!("Cannot set nullable on column '{column}': {e}"))
-                })?;
+                let result = match root.resolve_struct_path(parent) {
+                    Ok(parent) => set_field_nullable(parent, leaf).map_err(|error| {
+                        // TODO(#3421): Remove the legacy Generic source after the error migration.
+                        KernelError::generic(format!(
+                            "Cannot set nullable on column '{column}': {error}"
+                        ))
+                    }),
+                    Err(StructPathError::MissingField(source)) => Err(source),
+                    Err(StructPathError::InvalidTraversal(source)) => return Err(source.into()),
+                };
+                if let Err(source) = result {
+                    return Err(DeltaError::column_not_found_in_schema(
+                        &column.to_string(),
+                        root.struct_at_path(&[])?,
+                        Some(Box::new(source)),
+                    )
+                    .into());
+                }
             }
         }
 
