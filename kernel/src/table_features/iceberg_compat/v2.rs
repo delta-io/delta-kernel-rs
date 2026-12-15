@@ -9,7 +9,7 @@ use crate::schema::PrimitiveType::*;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::SchemaTransform as _;
-use crate::{KernelResult, Result};
+use crate::{Error, KernelResult, Result};
 
 /// V2 invariants paired with the version constant. Fed to
 /// [`super::validate_iceberg_compat_if_needed`].
@@ -20,8 +20,10 @@ pub(crate) const V2_VALIDATOR: IcebergCompatValidator = IcebergCompatValidator {
 
 const V2_CHECKS: &[IcebergCompatCheck] = &[
     IcebergCompatCheck::always(check_v2_supported_types),
-    IcebergCompatCheck::always(check_no_legacy_nested_ids),
-    IcebergCompatCheck::write_only(iceberg_compat_v2_type_changes_validation),
+    IcebergCompatCheck::always(|tc| check_no_legacy_nested_ids(tc).map_err(Error::Kernel)),
+    IcebergCompatCheck::write_only(|tc| {
+        iceberg_compat_v2_type_changes_validation(tc).map_err(Error::Kernel)
+    }),
 ];
 
 fn is_v2_supported_type(dt: &DataType) -> bool {

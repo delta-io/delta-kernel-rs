@@ -16,7 +16,7 @@ use crate::schema::{DataType, try_collect_column_defaults};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::SchemaTransform;
-use crate::{KernelResult, Result};
+use crate::{Error, KernelResult, Result};
 
 /// V3 invariants paired with the version constant. Fed to
 /// [`super::validate_iceberg_compat_if_needed`].
@@ -27,9 +27,13 @@ pub(crate) const V3_VALIDATOR: IcebergCompatValidator = IcebergCompatValidator {
 
 const V3_CHECKS: &[IcebergCompatCheck] = &[
     IcebergCompatCheck::always(check_v3_supported_types),
-    IcebergCompatCheck::always(check_no_legacy_nested_ids),
-    IcebergCompatCheck::write_only(iceberg_compat_v3_type_changes_validation),
-    IcebergCompatCheck::write_only(iceberg_compat_v3_column_defaults_validation),
+    IcebergCompatCheck::always(|tc| check_no_legacy_nested_ids(tc).map_err(Error::Kernel)),
+    IcebergCompatCheck::write_only(|tc| {
+        iceberg_compat_v3_type_changes_validation(tc).map_err(Error::Kernel)
+    }),
+    IcebergCompatCheck::write_only(|tc| {
+        iceberg_compat_v3_column_defaults_validation(tc).map_err(Error::Kernel)
+    }),
 ];
 
 pub(super) fn is_v3_supported_type(dt: &DataType) -> bool {

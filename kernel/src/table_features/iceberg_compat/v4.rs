@@ -4,10 +4,10 @@ use super::v3::is_v3_supported_type;
 use super::{
     IcebergCompatCheck, IcebergCompatValidator, IcebergCompatVersion, check_only_supported_types,
 };
+use crate::Result;
 use crate::schema::DataType;
 use crate::schema::PrimitiveType::{Byte, Short};
 use crate::table_configuration::TableConfiguration;
-use crate::{KernelResult, Result};
 
 /// IcebergNativeV4 invariants paired with the version constant. Fed to
 /// [`super::validate_iceberg_compat_if_needed`].
