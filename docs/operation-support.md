@@ -215,8 +215,9 @@ history, or schedule maintenance.
 
 - See [CREATE TABLE][create-table] for schema, layout, and initial-data requirements.
 - Writes do not automatically upgrade protocols. Schema additions need existing protocol support.
-- Follow the [file-writing requirements][append] for physical schemas, data, and file metadata.
-- Property, domain-metadata, and application-transaction commits still require table write support.
+- Follow the [append][append] and [removal/DV][remove-files] workflows for file metadata.
+- [Property][properties], [domain-metadata][domains], and [application-transaction][idempotent]
+  commits still require table write support.
 
 ### Common log-write requirements
 
@@ -504,8 +505,8 @@ information prevents the write.
 #### V2 checkpoints: checkpoint writes
 
 Selecting V2 requires `v2Checkpoint`; forcing V1 on a table with this feature is unsupported.
-Declarative checkpoint writing supports V1 only; use the imperative writer for V2. See
-[checkpoint formats][checkpointing].
+Declarative checkpoint writing supports V1 only; use the imperative writer for V2, with or without
+sidecars.
 
 #### Checkpoint protection
 
@@ -574,7 +575,9 @@ within those requirements; it is not a substitute for the protocol or a performa
 [alter-table]: user-guide/src/writing/alter_table.md
 [properties]: user-guide/src/writing/alter_table.md#setting-table-properties
 [append]: user-guide/src/writing/append.md
+[remove-files]: user-guide/src/writing/removing_files.md
 [domains]: user-guide/src/writing/domain_metadata.md
+[idempotent]: user-guide/src/writing/idempotent_writes.md
 [checkpointing]: user-guide/src/maintenance/checkpointing.md
 [checksums]: user-guide/src/maintenance/version_checksums.md
 [log-compaction]: user-guide/src/maintenance/checkpointing.md#log-compaction
