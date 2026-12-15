@@ -4046,30 +4046,36 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty_path(vec![vec![]], "Column path cannot be empty")]
-    #[case::empty_segment(vec![vec![""]], "field '' not found in schema")]
-    #[case::missing_column(vec![vec!["missing"]], "field 'missing' not found in schema")]
-    #[case::duplicate_column(vec![vec!["id"], vec!["id"]], "Duplicate clustering column")]
+    #[case::empty_path(vec![vec![]], "Column path cannot be empty", None)]
+    #[case::empty_segment(vec![vec![""]], "field '' not found in schema", None)]
+    #[case::missing_column(vec![vec!["missing"]], "field 'missing' not found in schema", None)]
+    #[case::duplicate_column(
+        vec![vec!["id"], vec!["id"]],
+        "Found duplicate column(s): id. The duplicate was found in CLUSTER BY.",
+        Some("DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY"),
+    )]
     #[case::dotted_not_split(
         vec![vec!["parent.child"]],
-        "field 'parent.child' not found in schema"
+        "field 'parent.child' not found in schema", None,
     )]
     #[case::missing_nested_field(
         vec![vec!["parent", "missing"]],
-        "field 'missing' not found in schema"
+        "field 'missing' not found in schema", None,
     )]
     #[case::traverse_primitive(
         vec![vec!["id", "child"]],
-        "intermediate field 'id' is not a struct or `file` type"
+        "intermediate field 'id' is not a struct or `file` type", None,
     )]
-    #[case::struct_as_leaf(vec![vec!["parent"]], "has unsupported type")]
+    #[case::struct_as_leaf(vec![vec!["parent"]], "has unsupported type", None)]
     #[case::duplicate_nested_path(
         vec![vec!["parent", "child"], vec!["parent", "child"]],
-        "Duplicate clustering column"
+        "Found duplicate column(s): parent.child. The duplicate was found in CLUSTER BY.",
+        Some("DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY"),
     )]
     fn test_create_table_clustering_column_paths_validate_at_build(
         #[case] paths: Vec<Vec<&str>>,
         #[case] expected_message: &str,
+        #[case] condition: Option<&str>,
     ) {
         let (store, _test_engine, table_url) =
             test_utils::engine_store_setup("clustering_paths", None);
@@ -4106,7 +4112,16 @@ mod tests {
             )
         });
         let result = unsafe { create_table_txn_builder_build(builder, engine.shallow_copy()) };
-        assert_extern_result_error_contains(result, FFIKernelError::GenericError, expected_message);
+        match condition {
+            Some(condition) => {
+                assert_extern_result_delta_error(result, condition, expected_message)
+            }
+            None => assert_extern_result_error_contains(
+                result,
+                FFIKernelError::GenericError,
+                expected_message,
+            ),
+        }
         unsafe { free_engine(engine) };
     }
 
