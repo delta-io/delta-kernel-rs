@@ -210,6 +210,15 @@ impl DeltaError {
         )
     }
 
+    /// Reports a repeated logical column path in a clustering definition.
+    pub fn duplicate_clustering_column(column: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDuplicateColumnsFoundClusterBy,
+            vec![DeltaErrorParameter::new("duplicateCols", column)],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
@@ -854,6 +863,7 @@ mod tests {
 
     #[rstest]
     #[case::duplicate_domain(|source| DeltaError::duplicate_domain_metadata("app.config", source), "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR", "42601", &[("domainName", "app.config")], "Internal error: two DomainMetadata actions within the same transaction have the same domain app.config")]
+    #[case::duplicate_clustering(|source| DeltaError::duplicate_clustering_column("user.id", source), "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY", "42711", &[("duplicateCols", "user.id")], "Found duplicate column(s): user.id. The duplicate was found in CLUSTER BY.")]
     fn transaction_constructors_report_catalog_metadata(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[case] name: &str,
@@ -896,6 +906,7 @@ mod tests {
     #[case::duplicate_schema_field(|source| DeltaError::duplicate_schema_field("a", source))]
     #[case::unsupported_type(|source| DeltaError::unsupported_schema_type("unknown", source))]
     #[case::duplicate_domain(|source| DeltaError::duplicate_domain_metadata("app.config", source))]
+    #[case::duplicate_clustering(|source| DeltaError::duplicate_clustering_column("user.id", source))]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,

@@ -30,6 +30,8 @@ pub enum DeltaErrorCondition {
     DeltaDeletionVectorSizeMismatch,
     /// `DELTA_DOMAIN_METADATA_NOT_SUPPORTED` (SQLSTATE `0A000`).
     DeltaDomainMetadataNotSupported,
+    /// `DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY` (SQLSTATE `42711`).
+    DeltaDuplicateColumnsFoundClusterBy,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA` (SQLSTATE `42711`).
     DeltaDuplicateColumnsFoundExistingSchema,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS` (SQLSTATE `42711`).
@@ -126,6 +128,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("0A000"),
                 parameter_names: &["domainNames"],
                 message_template: "Detected DomainMetadata action(s) for domains <domainNames>, but DomainMetadataTableFeature is not enabled.",
+            },
+            Self::DeltaDuplicateColumnsFoundClusterBy => ConditionMetadata {
+                name: "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY",
+                sql_state: Some("42711"),
+                parameter_names: &["duplicateCols"],
+                message_template: "Found duplicate column(s): <duplicateCols>. The duplicate was found in CLUSTER BY.",
             },
             Self::DeltaDuplicateColumnsFoundExistingSchema => ConditionMetadata {
                 name: "DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA",
