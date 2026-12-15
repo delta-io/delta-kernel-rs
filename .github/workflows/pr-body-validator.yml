@@ -39,19 +39,9 @@ jobs:
           printf '%s\n' "$PR_BODY"
           echo "::endgroup::"
 
-          python3 - <<'PYBODY'
-          import os
-
-          body = os.environ["PR_BODY"]
-          header = "## \U0001f95e Stacked PR\n"
-          if body.startswith(header):
-              generated, separator, authored = body.partition("\n---------\n")
-              if separator:
-                  # Normalize only the renderer's adornments, not arbitrary stack text.
-                  generated = generated.replace(header, "## Stacked PR\n", 1)
-                  generated = generated.replace(" \u2190 _this PR_", " <- _this PR_")
-                  body = generated + separator + authored
-          if any(not (char.isascii() and (char.isprintable() or char in "\t\n\r\v\f")) for char in body):
-              raise SystemExit("PR body contains non-ASCII characters outside recognized git-stack adornments.")
-          print("PR body contains ASCII text apart from recognized git-stack adornments.")
-          PYBODY
+          if LC_ALL=C grep -q '[^[:print:][:space:]]' <<< "$PR_BODY"; then
+            echo "PR body contains non-ascii characters. Please remove them."
+            exit 1
+          else
+            echo "PR body contains ascii characters only"
+          fi
