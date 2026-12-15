@@ -20,6 +20,8 @@ pub enum DeltaErrorCondition {
     DeltaChangelogRowTrackingDisabledInRange,
     /// `DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE` (SQLSTATE `0AKDC`).
     DeltaChangeDataFeedIncompatibleSchemaChange,
+    /// `DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED` (SQLSTATE `0A000`).
+    DeltaClusteringColumnsDatatypeNotSupported,
     /// `DELTA_COLUMN_NOT_FOUND_IN_SCHEMA` (SQLSTATE `42703`).
     DeltaColumnNotFoundInSchema,
     /// `DELTA_COLUMN_PATH_NOT_NESTED` (SQLSTATE `42704`).
@@ -98,6 +100,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("0AKDC"),
                 parameter_names: &["start", "end", "readSchema", "readVersion", "incompatibleVersion"],
                 message_template: "Retrieving table changes between version <start> and <end> failed because of an incompatible schema change.\nYour read schema is <readSchema> at version <readVersion>, but we found an incompatible schema change at version <incompatibleVersion>.\nIf possible, please query table changes separately from version <start> to <incompatibleVersion> - 1, and from version <incompatibleVersion> to <end>.",
+            },
+            Self::DeltaClusteringColumnsDatatypeNotSupported => ConditionMetadata {
+                name: "DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED",
+                sql_state: Some("0A000"),
+                parameter_names: &["columnsWithDataTypes"],
+                message_template: "CLUSTER BY is not supported because the following column(s): <columnsWithDataTypes> don't support data skipping.",
             },
             Self::DeltaColumnNotFoundInSchema => ConditionMetadata {
                 name: "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA",
