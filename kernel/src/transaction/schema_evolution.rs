@@ -398,6 +398,44 @@ mod tests {
     }
 
     #[rstest]
+    #[case::top_level(None, "new")]
+    #[case::nested(Some(column_name!("address")), "address.new")]
+    fn non_nullable_added_column_reports_full_path(
+        #[case] parent: Option<ColumnName>,
+        #[case] expected: &str,
+    ) {
+        let error = apply_schema_operations(
+            nested_schema(),
+            vec![SchemaOperation::add_column(
+                parent,
+                StructField::not_null("new", DataType::STRING),
+            )],
+            ColumnMappingMode::None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN"
+        );
+        assert_eq!(error.parameters()[0].value(), expected);
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(source.without_backtrace(), KernelError::Schema(_)));
+        assert!(
+            source
+                .to_string()
+                .contains("Cannot add non-nullable column 'new'")
+        );
+    }
+
+    #[rstest]
     #[case::case_insensitive(simple_schema(), None, "NAME", "NAME")]
     #[case::nested(nested_schema(), Some(column_name!("address")), "CITY", "address.CITY")]
     #[case::quoted(
