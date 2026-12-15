@@ -20,7 +20,7 @@
 # pull_request from a fork).
 #
 # The run-benchmark job fails if any benchmark regresses past the fail
-# threshold in benchmarks/ci/parse_critcmp.py, unless the PR carries the
+# threshold in benchmarks/ci/parse_critcmp.py for Rust or JMH, unless the PR carries the
 # ignore-benchmark-failure label. The comment artifact is uploaded before that
 # gate runs, so the result table still gets posted on a gate failure.
 on:
@@ -44,7 +44,7 @@ jobs:
     # rust-cache saves a warm target/ under main's scope. PR runs then restore
     # this entry instead of compiling cold every time. Rapid main pushes
     # dedupe via the concurrency group.
-    name: Warm bench cache
+    name: Warm Rust benchmark cache
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     concurrency:
       group: warm-bench-cache
@@ -70,7 +70,7 @@ jobs:
       - uses: ./.github/actions/cache-dat-workloads
         with:
           acceptance: false
-      - name: Compile bench harness
+      - name: Compile Rust benchmark harness
         run: (cd benchmarks && cargo bench --locked --bench workload_bench --no-run)
 
   bench-merge-queue-noop:
@@ -189,26 +189,27 @@ jobs:
         with:
           name: bench-pr-number
           path: /tmp/pr-number.txt
-      - name: Install critcmp
+      - name: Install Rust Criterion comparison tool
         # Installed before checkout so the PR's .cargo/config.toml cannot
         # redirect the registry to a malicious source. The runner's
         # pre-installed Rust is sufficient -- no toolchain setup needed here.
         # --locked is omitted for cargo install (same exemption as cargo miri
         # setup); --version pins the top-level crate.
         run: cargo install critcmp --version 0.1.8
-      - name: Install benchmark JDK 17
+      - name: Install Unified benchmark JDK 17
         id: java17
         uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install benchmark JDK 25
+      - name: Install Unified benchmark JDK 25
         id: java25
         uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
         with:
           distribution: temurin
           java-version: '25'
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Check out benchmarked PR merge
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           # Check out the integration commit (PR head merged into base) that
           # GitHub maintains at refs/pull/<N>/merge -- the same ref build.yml
@@ -218,7 +219,8 @@ jobs:
           # and the job stops (parity with build/test; see SECURITY_MODEL.md).
           ref: refs/pull/${{ steps.pr.outputs.pr_number }}/merge
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
           cache: false
       # See build.yml top-level comment for why save-if is restricted to main
@@ -226,13 +228,15 @@ jobs:
       # with `warm-bench-cache` so PR runs restore the entry that main pushes
       # save -- without the shared-key, each job's cache lives in a separate
       # namespace and the warming would not benefit PRs.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
           cache-bin: false
           shared-key: bench
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - uses: ./.github/actions/cache-dat-workloads
+      - name: Restore shared DAT workloads
+        uses: ./.github/actions/cache-dat-workloads
         with:
           acceptance: false
       - name: Run benchmarks
@@ -251,7 +255,7 @@ jobs:
           BENCH_JAVA17_HOME: ${{ steps.java17.outputs.path }}
           BENCH_JAVA25_HOME: ${{ steps.java25.outputs.path }}
         run: bash benchmarks/ci/run-benchmarks.sh
-      - name: Upload bench comment
+      - name: Upload benchmark comparison
         # Default `if: success()` -- a bench failure leaves no body to post.
         # Runs before the regression gate below so the artifact exists even
         # when the gate fails the job.
@@ -260,8 +264,8 @@ jobs:
           name: bench-comment
           path: /tmp/bench-comment.md
       - name: Enforce benchmark regression gate
-        # parse_critcmp.py wrote "true" to this file iff some benchmark crossed
-        # its fail threshold. Fail the job on a regression unless the PR opted
+        # The runner records regressions from either benchmark suite in this file.
+        # Fail the job on a regression unless the PR opted
         # out with the ignore-benchmark-failure label (resolved pre-checkout in
         # the trusted metadata step).
         env:
@@ -274,7 +278,7 @@ jobs:
             exit 1
           fi
           echo "Regression gate passed (regressed=$REGRESSED, ignore_failure=$IGNORE_FAILURE)."
-      - name: Upload Criterion results
+      - name: Upload benchmark results archive
         if: >-
           ${{ always() && steps.bench.outputs.results_dir != '' &&
               steps.bench.outputs.archive_results == 'true' }}
@@ -285,7 +289,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
-      - name: Upload Unified Kernel results
+      - name: Upload Unified JMH results
         if: ${{ always() && steps.bench.outputs.results_dir != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

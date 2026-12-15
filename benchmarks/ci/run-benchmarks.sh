@@ -166,6 +166,7 @@ git checkout "$MERGE_SHA"
 # parse_critcmp.py records whether any benchmark regressed past its fail
 # threshold in this file; benchmark.yml's gate step reads it to fail the job.
 export BENCH_REGRESSION_FILE=/tmp/bench-regression.txt
+RUST_COMPARISON=false
 if python3 - "$BENCH_RESULTS_DIR" <<'PY'
 from pathlib import Path
 import sys
@@ -175,6 +176,7 @@ sys.exit(0 if all(any((root / phase / "criterion").rglob("benchmark.json"))
                  for phase in ("base", "changes")) else 1)
 PY
 then
+  RUST_COMPARISON=true
   critcmp --target-dir "$BENCH_RESULTS_DIR/base" --export base > "$BENCH_COMPARISON_DIR/base.json"
   critcmp --target-dir "$BENCH_RESULTS_DIR/changes" --export changes \
     > "$BENCH_COMPARISON_DIR/changes.json"
@@ -195,6 +197,18 @@ fi
 #    downloads it and posts the PR comment in base-branch context.
 # ---------------------------------------------------------------------------
 SHORT_SHA="${HEAD_SHA:0:7}"
+export BENCH_JMH_REGRESSION_FILE="$BENCH_COMPARISON_DIR/jmh-regression.txt"
+export BENCH_JMH_COMPARISONS_FILE="$BENCH_COMPARISON_DIR/jmh-comparisons.txt"
+python3 benchmarks/ci/parse_jmh.py "$BENCH_RESULTS_DIR/unified" > "$BENCH_COMPARISON_DIR/jmh.md"
+if [[ "$(cat "$BENCH_JMH_REGRESSION_FILE")" == true ]]; then
+  printf 'true' > "$BENCH_REGRESSION_FILE"
+fi
+REGRESSED=$(cat "$BENCH_REGRESSION_FILE")
+if [[ "$RUST_COMPARISON" == false && "$(cat "$BENCH_JMH_COMPARISONS_FILE")" == 0 ]]; then
+  VERDICT="No comparable benchmarks"
+else
+  VERDICT=$(BENCH_COMBINED_REGRESSED="$REGRESSED" PYTHONPATH=benchmarks/ci python3 -c 'import os; from parse_critcmp import render_verdict; print(render_verdict(os.environ["BENCH_COMBINED_REGRESSED"] == "true", os.environ.get("BENCH_IGNORE_FAILURE") == "true"))')
+fi
 
 # Metadata footer shows commit + what fired this run + the active tags/filter +
 # when the comment was last refreshed, so a reviewer can tell at a glance which
@@ -210,8 +224,10 @@ SUMMARY+=" &middot; Updated: $(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')
 # the same comment instead of stacking new ones.
 {
   echo "<!-- delta-kernel-bench-comment -->"
-  echo "$COMPARISON"
-  python3 benchmarks/ci/parse_jmh.py "$BENCH_RESULTS_DIR/unified"
+  echo "## Benchmark results: $VERDICT"
+  echo
+  echo "$COMPARISON" | sed '1s/^## Benchmark results.*/### Rust Kernel (Criterion)/'
+  cat "$BENCH_COMPARISON_DIR/jmh.md"
   echo "<sub>${SUMMARY}</sub>"
 } > /tmp/bench-comment.md
 

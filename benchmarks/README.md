@@ -185,7 +185,7 @@ CI timings are noisy and tend to run higher than on dedicated hardware, but prop
 With `--suite all` (the default), the same run also benchmarks [Unified Kernel on JDK 17 and 25](../unified-kernel/benchmarks/README.md#pr-benchmarks),
 with the same tags and name regex. The comment reports per-JDK comparisons and the
 `unified-bench-results` artifact retains Java JSON results and logs. These Java results
-are informational and do not extend the Rust regression gate. `--suite rust` skips Java builds
+are gated independently per JDK using the same 1.15x slowdown threshold and override label as Rust. `--suite rust` skips Java builds
 and measurements; `--suite unified` skips Criterion builds and measurements. Unified-only runs
 still use Cargo for the native library and shared checksum-verified workload provisioning.
 Use `--filter .` to select every workload across tags; omitting tags and filter retains `base`.

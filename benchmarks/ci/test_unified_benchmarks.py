@@ -166,7 +166,7 @@ class UnifiedBenchmarkTests(unittest.TestCase):
         summary = parse_jmh.format_results(self.results / "unified")
         self.assertIn("JDK 17", summary)
         self.assertIn("JDK 25", summary)
-        self.assertIn("1.000x", summary)
+        self.assertIn("1.00x", summary)
 
     def test_base_without_suite_and_empty_selection_are_explicit_skips(self):
         # WHEN: the base predates the suite, while the head's filter matches no Java case.
@@ -223,6 +223,46 @@ class UnifiedBenchmarkTests(unittest.TestCase):
         result.write_text(json.dumps(rows))
         with self.assertRaisesRegex(ValueError, "Expected JDK 17"):
             parse_jmh.format_results(self.results / "unified")
+
+    def test_regressions_are_compared_per_jdk_and_use_rust_threshold(self):
+        # GIVEN: a complete JMH run on both revisions and JDKs.
+        for phase in ("base", "changes"):
+            completed = self.run_phase(phase)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+        path = self.results / "unified" / "changes" / "jdk25" / "jmh.json"
+        original = json.loads(path.read_text())
+        for score, expected in ((11.44, False), (11.46, True), (8.0, False)):
+            with self.subTest(score=score):
+                rows = json.loads(json.dumps(original))
+                rows[0]["primaryMetric"]["score"] = score
+                path.write_text(json.dumps(rows))
+                # WHEN: comparing same-case, same-JDK average times.
+                regressions = []
+                report = parse_jmh.format_results(self.results / "unified", regressions)
+                # THEN: the Rust displayed 1.15x boundary is applied only to JDK 25.
+                self.assertEqual(bool(regressions), expected)
+                if expected:
+                    self.assertEqual(regressions, [(25, rows[0]["params"]["caseName"])])
+                    self.assertIn("❌ 1.15x", report)
+
+    def test_missing_baseline_and_bad_results_are_not_treated_as_passes(self):
+        completed = self.run_phase("changes")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        root = self.results / "unified"
+        regressions = []
+        self.assertIn("unavailable", parse_jmh.format_results(root, regressions))
+        self.assertFalse(regressions)
+        path = root / "changes" / "jdk17" / "jmh.json"
+        rows = json.loads(path.read_text())
+        for value, unit in ((float("nan"), "ms/op"), (10, "ops/s")):
+            with self.subTest(value=value, unit=unit):
+                rows[0]["primaryMetric"].update(score=value, scoreUnit=unit)
+                path.write_text(json.dumps(rows))
+                with self.assertRaisesRegex(ValueError, "Invalid average-time"):
+                    parse_jmh.format_results(root)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing JMH results"):
+            parse_jmh.format_results(root)
 
 
 if __name__ == "__main__":

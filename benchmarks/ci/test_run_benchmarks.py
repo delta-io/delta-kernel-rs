@@ -359,8 +359,7 @@ class BenchmarkScriptTests(unittest.TestCase):
                 self.assertNotEqual(completed.returncode, 0)
                 self.assertEqual(self.calls_file.read_text(), "")
 
-    def test_java_only_selection_still_reports_both_jdks(self):
-        # GIVEN: Java matches cases while Criterion has no matching measurements.
+    def install_java_suite(self):
         from test_unified_benchmarks import MOCK_TOOL as JAVA_TOOL
         from test_unified_benchmarks import POM
 
@@ -379,8 +378,15 @@ class BenchmarkScriptTests(unittest.TestCase):
             *(self.root / str(jdk) / "bin" / "java" for jdk in (17, 25)),
         ]:
             executable.parent.mkdir(parents=True, exist_ok=True)
-            executable.write_text(f"#!{sys.executable}\n" + JAVA_TOOL)
+            executable.write_text(f"#!{sys.executable}\n" + JAVA_TOOL.replace(
+                '"score": 10.0',
+                '"score": float(os.environ.get("JMH_CHANGES_TIME", "10")) if "/changes/" in str(output) else 10.0',
+            ))
             executable.chmod(0o755)
+
+    def test_java_only_selection_still_reports_both_jdks(self):
+        # GIVEN: Java matches cases while Criterion has no matching measurements.
+        self.install_java_suite()
         # WHEN: the existing top-level runner completes both revision phases.
         completed = self.run_benchmarks(
             COMMENT="/bench --suite unified --filter readMetadata",
@@ -403,6 +409,27 @@ class BenchmarkScriptTests(unittest.TestCase):
                     self.results_directory() / "unified" / "changes" / f"jdk{jdk}" / "jmh.json"
                 ).exists()
             )
+
+    def test_unified_regression_sets_combined_gate_and_archives_results(self):
+        # GIVEN: both revisions have Java cases, and only the changes are slower.
+        self.install_java_suite()
+        self.git("branch", "-f", "main", self.changes_sha)
+        for ignored in ("false", "true"):
+            with self.subTest(ignored=ignored):
+                # WHEN: a Unified-only benchmark crosses the Rust regression threshold.
+                completed = self.run_benchmarks(
+                    COMMENT="/bench --suite unified --filter readMetadata",
+                    CALLS=str(self.calls_file),
+                    BENCH_JAVA17_HOME=str(self.root / "17"),
+                    BENCH_JAVA25_HOME=str(self.root / "25"),
+                    JMH_CHANGES_TIME="11.5",
+                    BENCH_IGNORE_FAILURE=ignored,
+                )
+                # THEN: the shared gate records the regression and retains evidence.
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(self.regression_file.read_text(), "true")
+                self.assertEqual(self.outputs()["archive_results"], "true")
+                self.assertIn("slowdown ignored" if ignored == "true" else "Fail", self.comment_file.read_text())
 
 
 if __name__ == "__main__":

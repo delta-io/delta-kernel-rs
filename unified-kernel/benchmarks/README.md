@@ -60,8 +60,8 @@ passing exact case parameters to JMH. Automatic non-draft PR runs include Java t
 CI builds the native library at each revision's pin, builds one Java 17-compatible
 jar, and runs it on both JDKs with two forks, three one-second warmup iterations,
 and five one-second measurement iterations. The PR comment contains separate JDK
-tables. These Java comparisons are informational; only the existing Rust results
-participate in the regression gate. A base that predates the Java suite is shown as
+tables. Each JDK comparison participates in the same 1.15x regression gate as Rust.
+The `ignore-benchmark-failure` label overrides either suite's regression. A base that predates the Java suite is shown as
 unavailable, and an empty Java selection skips measurement explicitly.
 
 The `unified-bench-results` artifact is uploaded for every run that produces Java
