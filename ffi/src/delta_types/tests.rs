@@ -1334,7 +1334,11 @@ fn typed_checkpoint_and_crc_reject_invalid_nested_state() {
         },
         ..empty_crc()
     };
-    assert!(unsafe { crc.try_to_kernel() }.is_err());
+    let message = unsafe { crc.try_to_kernel() }
+        .expect_err("expected a validation error for the negative histogram bin")
+        .to_string();
+    assert!(message.contains("at bin 1"), "{message}");
+    assert!(!message.contains("kernel bug"), "{message}");
 
     let crc = FfiCrc {
         txn_id: OptionalValue::Some(invalid_utf8()),

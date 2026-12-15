@@ -1,0 +1,20 @@
+[package]
+name = "kernel_dylint"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[[example]]
+name = "delta_kernel"
+path = "examples/lossy_error_conversion.rs"
+
+[dependencies]
+dylint_linting = "=6.4.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("kernel_dylint"))'] }
+
+[workspace]

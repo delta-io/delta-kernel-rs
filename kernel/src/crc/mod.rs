@@ -410,12 +410,7 @@ where
     let opt: Option<FileSizeHistogram> = Option::deserialize(deserializer)?;
     match opt {
         Some(hist) => {
-            if let Some(bin) = hist
-                .file_counts
-                .iter()
-                .zip(&hist.total_bytes)
-                .position(|(count, bytes)| *count < 0 || *bytes < 0)
-            {
+            if let Some(bin) = hist.first_negative_bin() {
                 return Err(serde::de::Error::custom(format!(
                     "CRC fileSizeHistogram has negative counts or bytes at bin {bin}"
                 )));

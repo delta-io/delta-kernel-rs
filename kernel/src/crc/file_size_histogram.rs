@@ -283,22 +283,12 @@ impl FileSizeHistogram {
         })
     }
 
-    /// Checks that all bins have non-negative file counts and total bytes.
-    ///
-    /// Returns `Ok(self)` if valid, or an error indicating the first bin that is negative.
-    /// Used to validate a delta histogram before using it as an absolute histogram (e.g. for
-    /// version zero where the delta represents the full table state).
-    pub(crate) fn check_non_negative(self) -> KernelResult<Self> {
-        for i in 0..self.sorted_bin_boundaries.len() {
-            require!(
-                self.file_counts[i] >= 0 && self.total_bytes[i] >= 0,
-                KernelError::internal_error(format!(
-                    "Histogram has negative counts or bytes at bin {}",
-                    i
-                ))
-            );
-        }
-        Ok(self)
+    /// Returns the index of the first bin with a negative file count or byte total.
+    pub(crate) fn first_negative_bin(&self) -> Option<usize> {
+        self.file_counts
+            .iter()
+            .zip(&self.total_bytes)
+            .position(|(&count, &bytes)| count < 0 || bytes < 0)
     }
 }
 

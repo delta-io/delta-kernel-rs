@@ -2117,9 +2117,7 @@ mod tests {
     ) -> KernelResult<std::collections::HashMap<String, String>> {
         let store = store.clone();
         block_on_sync(move || async move {
-            crate::read_metadata_configuration_from_store(store.as_ref(), version)
-                .await
-                .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))
+            crate::read_metadata_configuration_from_store(store.as_ref(), version).await
         })
     }
 
