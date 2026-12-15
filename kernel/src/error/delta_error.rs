@@ -235,6 +235,24 @@ impl DeltaError {
         )
     }
 
+    /// Reports the first datatype rejected by an Iceberg compatibility version.
+    pub fn iceberg_compat_unsupported_data_type(
+        version: u8,
+        data_type: &DataType,
+        schema: &StructType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaIcebergCompatViolationUnsupportedDataType,
+            vec![
+                DeltaErrorParameter::new("version", version),
+                DeltaErrorParameter::new("dataType", data_type),
+                DeltaErrorParameter::new("schema", schema),
+            ],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
@@ -881,6 +899,7 @@ mod tests {
     #[case::duplicate_domain(|source| DeltaError::duplicate_domain_metadata("app.config", source), "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR", "42601", &[("domainName", "app.config")], "Internal error: two DomainMetadata actions within the same transaction have the same domain app.config")]
     #[case::duplicate_clustering(|source| DeltaError::duplicate_clustering_column("user.id", source), "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY", "42711", &[("duplicateCols", "user.id")], "Found duplicate column(s): user.id. The duplicate was found in CLUSTER BY.")]
     #[case::clustering_type(|source| DeltaError::clustering_column_data_type_not_supported("user.active", &DataType::BOOLEAN, source), "DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED", "0A000", &[("columnsWithDataTypes", "user.active : boolean")], "CLUSTER BY is not supported because the following column(s): user.active : boolean don't support data skipping.")]
+    #[case::iceberg_type(|source| DeltaError::iceberg_compat_unsupported_data_type(2, &DataType::BOOLEAN, &StructType::try_new([]).unwrap(), source), "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE", "KD00E", &[("version", "2"), ("dataType", "boolean"), ("schema", "struct:\n")], "The validation of IcebergCompatV2 has failed. IcebergCompatV2 does not support the data type boolean in your schema. Your schema:\nstruct:\n")]
     fn transaction_constructors_report_catalog_metadata(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[case] name: &str,
@@ -925,6 +944,7 @@ mod tests {
     #[case::duplicate_domain(|source| DeltaError::duplicate_domain_metadata("app.config", source))]
     #[case::duplicate_clustering(|source| DeltaError::duplicate_clustering_column("user.id", source))]
     #[case::clustering_type(|source| DeltaError::clustering_column_data_type_not_supported("user.active", &DataType::BOOLEAN, source))]
+    #[case::iceberg_type(|source| DeltaError::iceberg_compat_unsupported_data_type(2, &DataType::BOOLEAN, &StructType::try_new([]).unwrap(), source))]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,

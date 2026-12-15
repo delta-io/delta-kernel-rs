@@ -46,12 +46,8 @@ fn is_v2_supported_type(dt: &DataType) -> bool {
     )
 }
 
-fn check_v2_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
-    check_only_supported_types(
-        tc,
-        is_v2_supported_type,
-        IcebergCompatVersion::V2.as_table_feature().as_ref(),
-    )
+fn check_v2_supported_types(tc: &TableConfiguration) -> crate::Result<()> {
+    check_only_supported_types(tc, is_v2_supported_type, &IcebergCompatVersion::V2)
 }
 
 /// Validates that historical type changes on an IcebergCompatV2 table are compatible with Iceberg
