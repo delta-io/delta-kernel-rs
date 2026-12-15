@@ -518,12 +518,15 @@ impl AddFieldSources {
 /// `Add.baseRowId`.
 const FIRST_ROW_ID_HELPER: &str = "_firstRowId";
 
-/// Schema of the appended [`FIRST_ROW_ID_HELPER`] column.
-static FIRST_ROW_ID_HELPER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
-    Arc::new(StructType::new_unchecked([StructField::nullable(
-        FIRST_ROW_ID_HELPER,
-        DataType::LONG,
-    )]))
+/// Column appended to a leaf entry batch holding its parent's sequence number.
+const SEQUENCE_NUMBER_HELPER: &str = "_sequenceNumber";
+
+/// Schema of the leaf tracking helper columns.
+static LEAF_HELPER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+    Arc::new(StructType::new_unchecked([
+        StructField::nullable(FIRST_ROW_ID_HELPER, DataType::LONG),
+        StructField::nullable(SEQUENCE_NUMBER_HELPER, DataType::LONG),
+    ]))
 });
 
 /// Column appended to an entry batch holding each selected entry's `location` encoded into the
@@ -551,8 +554,9 @@ const REMOVED_COLUMN: &str = "_removed";
 /// [`selected_predicate`]).
 const SELECTED_COLUMN: &str = "_selected";
 
-/// Converts content-tree entry batches into `Add`-action batches. The evaluators are built once,
-/// so one converter can be reused across every batch of a manifest.
+/// Converts content-tree entry batches into `Add`-action batches. The selector and action evaluator
+/// are shared across a read; the marker is specific to each manifest.
+#[derive(Clone)]
 struct EntryConverter {
     /// Appends [`REMOVED_COLUMN`] to an entry batch.
     marker: Arc<dyn ExpressionEvaluator>,
@@ -635,12 +639,34 @@ fn make_root_entry_converter(
     make_entry_converter(engine, ctx, AddFieldSources::root(), read_schema)
 }
 
+/// Builds an [`EntryConverter`] whose selector and action evaluator are shared across leaf
+/// manifests.
+fn make_leaf_entry_converter(
+    engine: &dyn Engine,
+    ctx: &ReadContext,
+    read_schema: &SchemaRef,
+    removed: Predicate,
+) -> KernelResult<EntryConverter> {
+    let sources = AddFieldSources {
+        base_row_id: Expression::column([FIRST_ROW_ID_HELPER]),
+        default_row_commit_version: expr!(coalesce(
+            path(TRACKING, SEQUENCE_NUMBER),
+            path(SEQUENCE_NUMBER_HELPER),
+        )),
+        helpers: LEAF_HELPER_SCHEMA.clone(),
+        removed,
+    };
+    make_entry_converter(engine, ctx, sources, read_schema)
+}
+
 /// Converts the entry batches of one leaf manifest into `Add` actions, filling null tracking
 /// fields from the root `DataManifest` entry that references the leaf and dropping the entries its
 /// manifest deletion vector removes.
 struct LeafReadContext {
     /// Next unassigned `first_row_id`.
     next_first_row_id: i64,
+    /// Parent sequence number inherited by leaf entries.
+    parent_sequence_number: i64,
     converter: EntryConverter,
 }
 
@@ -648,21 +674,15 @@ impl LeafReadContext {
     /// Creates a context for the leaf referenced by a root `DataManifest` entry.
     ///
     /// # Parameters
-    /// - `engine`: provides the evaluation handler for the entry->`Add` transform.
     /// - `parent`: tracking info of the root `DataManifest` entry referencing the leaf.
-    /// - `removed`: which entries the parent's manifest deletion vector removes.
-    /// - `read_schema`: the schema the leaf is read with (see [`ManifestReadSchema::leaf`]).
-    /// - `ctx`: the per-read values the entry cannot supply (see [`ReadContext`]).
+    /// - `converter`: supplies a converter with the leaf's removal marker.
     ///
     /// # Errors
     /// Returns an error if `parent` has a null `sequence_number` or `first_row_id`, or if the
     /// evaluator cannot be constructed.
     fn new(
-        engine: &dyn Engine,
         parent: &TrackingInfo,
-        removed: Predicate,
-        read_schema: &SchemaRef,
-        ctx: &ReadContext,
+        converter: impl FnOnce() -> KernelResult<EntryConverter>,
     ) -> KernelResult<Self> {
         // Root entries always carry explicit tracking values since nothing above them can be
         // inherited from, so a null here is a malformed root rather than a value to inherit.
@@ -674,19 +694,10 @@ impl LeafReadContext {
             })
         };
         let parent_sequence_number = require(parent.sequence_number, SEQUENCE_NUMBER)?;
-        let next_first_row_id = require(parent.first_row_id, FIRST_ROW_ID)?;
-        let sources = AddFieldSources {
-            base_row_id: Expression::column([FIRST_ROW_ID_HELPER]),
-            default_row_commit_version: expr!(coalesce(
-                path(TRACKING, SEQUENCE_NUMBER),
-                lit(parent_sequence_number),
-            )),
-            helpers: FIRST_ROW_ID_HELPER_SCHEMA.clone(),
-            removed,
-        };
         Ok(Self {
-            next_first_row_id,
-            converter: make_entry_converter(engine, ctx, sources, read_schema)?,
+            next_first_row_id: require(parent.first_row_id, FIRST_ROW_ID)?,
+            parent_sequence_number,
+            converter: converter()?,
         })
     }
 
@@ -712,10 +723,14 @@ impl LeafReadContext {
             let (first_row_ids, next) =
                 validate_and_assign_first_row_ids(with_selected, self.next_first_row_id)?;
             next_first_row_id = next;
-            Ok(vec![ArrayData::try_new(
-                ArrayType::new(DataType::LONG, true),
-                first_row_ids,
-            )?])
+            let helper_type = ArrayType::new(DataType::LONG, true);
+            Ok(vec![
+                ArrayData::try_new(helper_type.clone(), first_row_ids)?,
+                ArrayData::try_new(
+                    helper_type,
+                    vec![Scalar::Long(self.parent_sequence_number); entries.len()],
+                )?,
+            ])
         })?;
         self.next_first_row_id = next_first_row_id;
         Ok(filtered)
@@ -781,19 +796,25 @@ impl LeafToAddActions {
                 dup.file_meta.location
             )));
         }
+        let mut converter: Option<EntryConverter> = None;
         let (pending, files): (HashMap<_, _>, Vec<_>) = leaves
             .into_iter()
             .filter(|leaf| !leaf.skipped)
             .map(|leaf| {
                 leaf.check_readable()?;
                 let location = leaf.file_meta.location.to_string();
-                let context = LeafReadContext::new(
-                    engine,
-                    &leaf.parent_info,
-                    leaf.removed,
-                    &read_schema,
-                    ctx,
-                )
+                let context = LeafReadContext::new(&leaf.parent_info, || {
+                    if let Some(shared) = &converter {
+                        return Ok(EntryConverter {
+                            marker: make_entry_marker(engine, &read_schema, leaf.removed)?,
+                            ..shared.clone()
+                        });
+                    }
+                    let shared =
+                        make_leaf_entry_converter(engine, ctx, &read_schema, leaf.removed)?;
+                    converter = Some(shared.clone());
+                    Ok(shared)
+                })
                 .map_err(|e| match e {
                     KernelError::MissingData(msg) => {
                         KernelError::missing_data(format!("{msg} (leaf manifest '{location}')"))
@@ -910,15 +931,8 @@ fn make_entry_converter(
     read_schema: &SchemaRef,
 ) -> KernelResult<EntryConverter> {
     let handler = engine.evaluation_handler();
+    let marker = make_entry_marker(engine, read_schema, sources.removed.clone())?;
     let marked_schema = schema_with(read_schema, [&schema! { nullable REMOVED_COLUMN: BOOLEAN }]);
-    let marker = handler.new_expression_evaluator(
-        read_schema.clone(),
-        Arc::new(Expression::struct_patch(
-            ExpressionStructPatchBuilder::new()
-                .append(Arc::new(Expression::from(sources.removed.clone()))),
-        )?),
-        marked_schema.as_ref().clone().into(),
-    )?;
     let selected_schema = schema_with(
         &marked_schema,
         [&schema! { nullable SELECTED_COLUMN: BOOLEAN }],
@@ -943,6 +957,22 @@ fn make_entry_converter(
         helper_schema,
         evaluator,
     })
+}
+
+/// Builds the per-manifest evaluator that appends the removal predicate result.
+fn make_entry_marker(
+    engine: &dyn Engine,
+    read_schema: &SchemaRef,
+    removed: Predicate,
+) -> KernelResult<Arc<dyn ExpressionEvaluator>> {
+    let marked_schema = schema_with(read_schema, [&schema! { nullable REMOVED_COLUMN: BOOLEAN }]);
+    engine.evaluation_handler().new_expression_evaluator(
+        read_schema.clone(),
+        Arc::new(Expression::struct_patch(
+            ExpressionStructPatchBuilder::new().append(Arc::new(Expression::from(removed))),
+        )?),
+        marked_schema.as_ref().clone().into(),
+    )
 }
 
 /// The entries that become `Add` actions: live, not removed `Data` entries.
@@ -1415,10 +1445,10 @@ mod tests {
         DeletionVectorInfo, LOWER_BOUND, ManifestInfo, NAN_VALUE_COUNT, NULL_VALUE_COUNT,
         UPPER_BOUND, VALUE_COUNT,
     };
-    use crate::engine::DelegatingEngine;
     use crate::engine::arrow_conversion::TryFromArrow as _;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
+    use crate::engine::{CountingEngine, DelegatingEngine};
     use crate::expressions::{Predicate as Pred, StructData};
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
@@ -1452,13 +1482,9 @@ mod tests {
 
     /// A leaf context under [`valid_parent`] for batches built by [`leaf_batch`].
     fn leaf_ctx(engine: &dyn Engine, removed: Predicate) -> LeafReadContext {
-        LeafReadContext::new(
-            engine,
-            &valid_parent(),
-            removed,
-            &leaf_schema(),
-            &read_ctx(),
-        )
+        LeafReadContext::new(&valid_parent(), || {
+            make_leaf_entry_converter(engine, &read_ctx(), &leaf_schema(), removed)
+        })
         .unwrap()
     }
 
@@ -2225,6 +2251,67 @@ mod tests {
     }
 
     #[rstest]
+    #[case::no_leaves(&[], 3)]
+    #[case::one_leaf(&[5], 6)]
+    #[case::three_leaves(&[5, 17, 900], 8)]
+    fn read_add_actions_from_amt_shares_leaf_evaluators_except_markers(
+        #[case] sequences: &[i64],
+        #[case] expected_count: u64,
+    ) {
+        // GIVEN: leaves with distinct inherited sequence numbers and deletion vectors.
+        let inner = Arc::new(SyncEngine::in_memory());
+        let leaves: Vec<_> = sequences
+            .iter()
+            .enumerate()
+            .map(|(i, &sequence)| {
+                let leaf = write_leaf(
+                    inner.as_ref(),
+                    &format!("metadata/leaf{i}.parquet"),
+                    &[leaf_entry(
+                        &format!("data{i}.parquet"),
+                        1,
+                        1,
+                        None,
+                        None,
+                        None,
+                    )],
+                    sequence,
+                    i as i64,
+                );
+                match i {
+                    1 => with_manifest_dv(leaf, &[0]),
+                    2 => with_manifest_dv(leaf, &[1]),
+                    _ => leaf,
+                }
+            })
+            .collect();
+        let checkpoint = write_root(inner.as_ref(), &leaves);
+        let engine = CountingEngine::new(inner.clone());
+
+        // WHEN: the tree is read without requesting stats.
+        let actual = read_tree(&engine, &checkpoint).unwrap();
+
+        // THEN: root evaluators and shared leaf evaluators are built once, plus one marker per
+        // leaf.
+        assert_eq!(engine.evaluation.op_count(), expected_count);
+        let rows: Vec<_> = sequences
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 1)
+            .map(|(i, &sequence)| {
+                expected_add_row(&format!("data{i}.parquet"), 1, i as i64, sequence)
+            })
+            .collect();
+        let expected = expected_batch(inner.as_ref(), &rows)
+            .try_into_record_batch()
+            .unwrap();
+        assert_eq!(
+            concat_batches(&expected.schema(), &actual).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
     fn read_add_actions_from_amt_reads_all_live_leaves(
         #[values(ReadShape::AsIs, ReadShape::Split)] shape: ReadShape,
     ) {
@@ -2433,13 +2520,9 @@ mod tests {
         };
         let read_schema = ManifestReadSchema::new(None).leaf;
         let contexts = [a, b].map(|file| {
-            let context = LeafReadContext::new(
-                &engine,
-                &valid_parent(),
-                Predicate::FALSE,
-                &read_schema,
-                &read_ctx(),
-            )
+            let context = LeafReadContext::new(&valid_parent(), || {
+                make_leaf_entry_converter(&engine, &read_ctx(), &read_schema, Predicate::FALSE)
+            })
             .unwrap();
             (file.to_string(), context)
         });
@@ -3456,13 +3539,9 @@ mod tests {
             file_sequence_number,
             first_row_id,
         );
-        let result = LeafReadContext::new(
-            &engine,
-            &parent,
-            Predicate::FALSE,
-            &leaf_schema(),
-            &read_ctx(),
-        );
+        let result = LeafReadContext::new(&parent, || {
+            make_leaf_entry_converter(&engine, &read_ctx(), &leaf_schema(), Predicate::FALSE)
+        });
         assert_result_error_with_message(result, expected_field);
     }
 
