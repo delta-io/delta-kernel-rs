@@ -7,11 +7,11 @@ import re
 from collections import Counter
 from typing import Any
 
+from review_publish import parse_finding_id
 from reviewer_result import decode_json, validate_coordinates
 
 RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-_FINDING_ID = re.compile(r"(Blocker|ShouldFix|Nit)([1-9][0-9]*)")
 _FORBIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]|<!--\s*ai[-_]review[-_]", re.I)
 _MAX_REPORT_CHARS = 60_000
 _MAX_BODY_CHARS = 10_000
@@ -41,11 +41,9 @@ def validate_report(text: str) -> dict[str, Any]:
             "id", "path", "line", "side", "body"
         }:
             raise ValueError("Invalid finding fields")
-        match = _FINDING_ID.fullmatch(finding["id"]) if isinstance(finding["id"], str) else None
-        if not match:
-            raise ValueError("Invalid finding ID")
-        counts[match[1]] += 1
-        if match[2] != str(counts[match[1]]):
+        severity, number = parse_finding_id(finding["id"])
+        counts[severity] += 1
+        if number != str(counts[severity]):
             raise ValueError("Number findings consecutively from 1 per severity")
         validate_coordinates(finding)
         if finding["path"] is not None:

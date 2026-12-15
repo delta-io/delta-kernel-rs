@@ -374,6 +374,7 @@ class ReviewScopeTest(unittest.TestCase):
                 self.assertEqual(json.loads(projected), expected)
 
     def test_validated_review_reports_only_a_distinct_reviewed_range(self) -> None:
+        # GIVEN: A deleted line can refer to the PR base or to the previous reviewed head.
         repo_root = Path(__file__).resolve().parents[3]
         workflow = yaml.safe_load((repo_root / ".github/workflows/ai-review.yml").read_text())
         validate_step = next(
@@ -384,18 +385,24 @@ class ReviewScopeTest(unittest.TestCase):
         )
         script = validate_step["run"].rsplit("python3 - <<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
         marker = "1" * 32
-        review = {"assessment": "No issues found.", "findings": [], "out_of_scope": []}
+        deleted = {"id": "Nit1", "path": "file.rs", "line": 1, "side": "LEFT", "body": "Claim."}
+        review = {"assessment": "One deletion.", "findings": [deleted], "out_of_scope": []}
         for review_base in (GITHUB_BASE, PARENT):
-            with self.subTest(review_base=review_base):
-                with tempfile.TemporaryDirectory() as directory:
+            for mode, expected in (
+                ("full", deleted),
+                ("incremental", dict(deleted, path=None, line=None, side=None)),
+            ):
+                with (
+                    self.subTest(review_base=review_base, mode=mode),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
                     root = Path(directory)
                     (root / "review_raw_output.txt").write_text(
                         f"<!-- AI_REVIEW_START_{marker} -->\n{json.dumps(review)}\n"
                         f"<!-- AI_REVIEW_END_{marker} -->\n"
                     )
-                    (root / "review_scope.json").write_text(json.dumps({
-                        "mode": "full",
-                    }))
+                    (root / "review_scope.json").write_text(json.dumps({"mode": mode}))
+                    # WHEN: The workflow validates the report for an ordinary or stacked PR.
                     result = subprocess.run(
                         [sys.executable, "-c", script.replace("/tmp/", f"{root}/")],
                         cwd=repo_root,
@@ -411,6 +418,7 @@ class ReviewScopeTest(unittest.TestCase):
                         text=True,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    # THEN: Only stacked bases add a range. Only incremental deletions lose anchors.
                     prefix = (
                         f"Reviewed range: [`{review_base}...{HEAD}`]"
                         f"(https://github.com/{REPOSITORY}/compare/{review_base}...{HEAD}).\n\n"
@@ -419,7 +427,7 @@ class ReviewScopeTest(unittest.TestCase):
                     )
                     self.assertEqual(
                         json.loads((root / "review_report.json").read_text()),
-                        dict(review, assessment=prefix + review["assessment"]),
+                        dict(review, assessment=prefix + review["assessment"], findings=[expected]),
                     )
 
     def test_workflow_distinguishes_empty_partial_and_failed_history(self) -> None:

@@ -677,8 +677,9 @@ A comment URL establishes delivery, not correctness. Unconfirmed writes produce 
 posting error instead of a successful count.
 
 The command writes finding IDs, severities, reviewed SHA, comment URLs and posting errors to
-`/tmp/publication_record.json`. The Check Run includes all final findings from the validated report. Posting errors appear in the workflow log and main
-comment; the Check Run does not add a separate comment-delivery summary.
+`/tmp/publication_record.json`. The Check Run includes all final findings from the validated
+report. Posting errors appear in the workflow log and main comment. The Check Run omits the
+comment-delivery summary.
 
 ### Main AI review comment format
 
@@ -713,8 +714,7 @@ hidden bot identifiers are omitted from this example.
 `Key findings` links every final Blocker and Should Fix finding, including reused comments.
 It is absent when there are none. Nits count in the headline and have individual comments, but
 no rows in that disclosure. All disclosures start closed. A posting failure can replace the
-count line with `Finding counts unavailable.` and adds an explanation. The Check Run includes
-all final findings, including findings supplied only in structured model output.
+count line with `Finding counts unavailable.` and adds an explanation.
 
 ### Individual finding comment format
 

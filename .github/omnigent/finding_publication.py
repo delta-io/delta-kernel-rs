@@ -23,7 +23,7 @@ from review_history import canonical_finding_body
 from review_incremental import revision_marker
 from review_publish import (
     BOT_MARKER, OUT_OF_SCOPE_END, OUT_OF_SCOPE_START, finding_label, format_finding,
-    format_out_of_scope, format_review_summary,
+    format_out_of_scope, format_review_summary, parse_finding_id,
 )
 
 _HEADING = re.compile(r"^#{2,4}\s+(\[?(?:Blocker|Should\s*Fix|Nit)\s*[1-9][0-9]*\]?)(.*)$", re.I)
@@ -112,11 +112,10 @@ def collect_findings(report: dict) -> list[dict[str, Any]]:
     """Deduplicate the validated in-scope findings using the published discussion identity."""
     fingerprints = {}
     for entry in report["findings"]:
-        # Previous publications fingerprinted paths over 500 characters as unanchored.
+        # Treat long paths as unanchored so fingerprints match existing discussions.
         if entry["path"] and len(entry["path"]) > 500:
             entry = dict(entry, path=None, line=None, side=None)
-        category = entry["id"].rstrip("0123456789")
-        severity = "Should Fix" if category == "ShouldFix" else category
+        severity, _ = parse_finding_id(entry["id"])
         body = entry["body"].strip()
         fingerprint_text = json.dumps(
             [severity, entry["path"], entry["line"], entry["side"], canonical_finding_body(body)],
