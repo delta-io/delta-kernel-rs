@@ -343,6 +343,11 @@ class ReviewHistoryTest(unittest.TestCase):
         text = format_review_history(document).text
         self.assertLess(text.index("Second."), text.index("First."))
 
+    def test_feedback_footer_inside_an_unclosed_fence_remains_evidence(self):
+        example = "```md\nSample" + review_history.FINDING_FEEDBACK_FOOTER
+        history = format_review_history(_comments("**Nit1** Broken example.\n" + example))
+        self.assertIn(example, history.text)
+
     def test_real_publication_groups_by_run_and_keeps_technical_evidence(self) -> None:
         # GIVEN: Two runs on one head. Each main comment and finding has the same timestamp.
         github = FakeGitHub()
