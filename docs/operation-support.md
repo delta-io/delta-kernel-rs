@@ -604,14 +604,14 @@ when reading; writers use `timestampNtz`. See [auto-enabled features][create-fea
 
 For `variantType` / `variantType-preview`, existing-table reads/writes are available with a
 compatible engine representation. Creation infers or accepts the stable variant feature, not the
-preview feature signal; see [auto-enabled features][create-features].
+preview feature signal.
 
 #### Variant shredding
 
 For `variantShredding` / `variantShredding-preview`, support for reading shredded data does not mean
 Kernel automatically chooses or produces a shredding layout. The connector/engine supplies a
 protocol-compatible representation. Creation accepts the stable feature signal and adds its variant
-dependency; it does not enable the preview name. See [creation feature signals][create-signals].
+dependency; it does not enable the preview name.
 
 #### File references: reading and writing values
 
@@ -774,7 +774,6 @@ within those requirements; it is not a substitute for the protocol or a performa
 [incremental]: user-guide/src/reading/incremental_scan.md
 [cdf]: user-guide/src/reading/change_data_feed.md
 [create-features]: user-guide/src/writing/create_table.md#auto-enabled-features
-[create-signals]: user-guide/src/writing/create_table.md#feature-signal-only
 [alter-table]: user-guide/src/writing/alter_table.md
 [domains]: user-guide/src/writing/domain_metadata.md
 [idempotent]: user-guide/src/writing/idempotent_writes.md
