@@ -546,7 +546,10 @@ fn try_new_update_table<MODE: ExecutionMode>(
             validate_schema_change_supported(&effective_table_config)?;
             let evolved = evolve_to_target_schema(&effective_table_config, &schema)?;
             has_target_schema_changes = is_alter
-                || schema_or_configuration_changed(read_snapshot.table_configuration(), &evolved);
+                || !same_fields_in_order(
+                    &read_snapshot.table_configuration().logical_schema(),
+                    &evolved.logical_schema(),
+                );
             evolved
         }
         None => effective_table_config,
@@ -600,19 +603,8 @@ fn try_new_update_table<MODE: ExecutionMode>(
     })
 }
 
-/// Returns `true` if the schema, including the field order at all levels, or the configuration
-/// changes from `read` to `evolved`. The comparison does not use the schema string, because its
-/// key order is not stable.
-fn schema_or_configuration_changed(
-    read: &TableConfiguration,
-    evolved: &TableConfiguration,
-) -> bool {
-    !same_fields_in_order(&read.logical_schema(), &evolved.logical_schema())
-        || read.metadata().configuration() != evolved.metadata().configuration()
-}
-
 /// Returns `true` if the two structs have equal fields in the same order, at all levels.
-/// `StructType` equality ignores the field order.
+/// `StructType` equality ignores the field order, and the schema string has no stable key order.
 fn same_fields_in_order(a: &StructType, b: &StructType) -> bool {
     a.num_fields() == b.num_fields()
         && a.fields().zip(b.fields()).all(|(a, b)| {
