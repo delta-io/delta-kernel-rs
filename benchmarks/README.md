@@ -156,7 +156,7 @@ To trigger benchmarks on a pull request manually, post a comment using the follo
 /bench [--suite <all|rust|unified>] [--tags <comma separated list of tags>] [--filter <regex>] [--archive]
 ```
 
-- `--suite` selects `rust`, `unified`, or `all` (default). Unselected suites are not measured.
+- `--suite` selects `rust`, `unified`, or `all` (the manual-command default). Unselected suites are not measured.
 - `--tags` sets `BENCH_TAGS` (comma-separated), controlling which table groupings run.
 - `--filter` is a single-token regex matched against benchmark names. For `--suite all`, use syntax shared by Rust regex and Python `re`.
 - `--archive` forces a `bench-results` upload regardless of the regression band.
@@ -182,7 +182,7 @@ Examples:
 See [By tag (`BENCH_TAGS`)](#by-tag-bench_tags) for how tags work and [By benchmark name](#by-benchmark-name) for regex pattern examples. Results are posted automatically as a PR comment, comparing the PR branch against the base branch.
 CI timings are noisy and tend to run higher than on dedicated hardware, but proportional differences between branches are a rough signal for performance changes.
 
-With `--suite all` (the default), the same run also benchmarks [Unified Kernel on JDK 17 and 25](../unified-kernel/benchmarks/README.md#pr-benchmarks),
+Automatic PR runs select `rust`. With `--suite all` (the manual-command default), the same run also benchmarks [Unified Kernel on JDK 17 and 25](../unified-kernel/benchmarks/README.md#pr-benchmarks),
 with the same tags and name regex. The comment reports per-JDK comparisons and the
 `unified-bench-results` artifact retains Java JSON results and logs. These Java results
 are gated independently per JDK using the same 1.15x slowdown threshold and override label as Rust. `--suite rust` skips Java builds

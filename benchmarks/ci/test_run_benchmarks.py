@@ -422,6 +422,21 @@ class BenchmarkScriptTests(unittest.TestCase):
                 ).exists()
             )
 
+    def test_automatic_pr_run_measures_rust_without_java(self):
+        # GIVEN: a PR checkout containing the Unified suite.
+        self.install_java_suite()
+        # WHEN: the workflow starts without a /bench comment.
+        completed = self.run_benchmarks(
+            COMMENT="", TRIGGER="auto-push", GITHUB_EVENT_NAME="pull_request",
+            CALLS=str(self.calls_file),
+        )
+        # THEN: both Rust revisions run and no Java tool is invoked.
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        calls = [json.loads(line) for line in self.calls_file.read_text().splitlines()]
+        self.assertEqual(len([call for call in calls if call["tool"] == "cargo"]), 2)
+        self.assertFalse(any(call["tool"] in ("java", "mvn") for call in calls))
+        self.assertIn("Suite: `rust`", self.comment_file.read_text())
+
     def test_unified_regression_sets_combined_gate_and_archives_results(self):
         # GIVEN: both revisions have Java cases, and only the changes are slower.
         self.install_java_suite()

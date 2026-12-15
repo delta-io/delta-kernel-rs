@@ -53,9 +53,9 @@ workloads are outside this suite's local scope.
 ## PR benchmarks
 
 The existing `/bench [--suite all|rust|unified] [--tags ...] [--filter ...] [--archive]` command also runs this
-suite on JDK 17 and 25 when `--suite all` (default) or `--suite unified` is selected. The same integration/base commits and tag selection are used
+suite on JDK 17 and 25 when `--suite all` (the manual-command default) or `--suite unified` is selected. The same integration/base commits and tag selection are used
 for Rust and Java; CI applies `--filter` as a regex to full workload names before
-passing exact case parameters to JMH. Automatic non-draft PR runs include Java too.
+passing exact case parameters to JMH. Automatic non-draft PR runs select Rust only.
 
 CI builds the native library at each revision's pin, builds one Java 17-compatible
 jar, and runs it on both JDKs with two forks, three one-second warmup iterations,

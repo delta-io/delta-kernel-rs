@@ -32,20 +32,21 @@ source "$(dirname "${BASH_SOURCE[0]}")/run-unified-benchmarks.sh"
 # ---------------------------------------------------------------------------
 # 1. Parse the /bench comment
 #    Syntax: /bench [--suite <all|rust|unified>] [--tags <csv>] [--filter <regex>] [--archive]
-#      --suite   selects all (default), rust, or unified
+#      --suite   selects all, rust, or unified (automatic PR runs default to rust)
 #      --tags    sets BENCH_TAGS (comma-separated tag list); defaults to "base"
 #                when the comment is just /bench (or COMMENT is unset, i.e.
 #                the auto-trigger path)
 #      --filter  Criterion name regex passed as a positional arg to cargo bench
 # ---------------------------------------------------------------------------
 
-# Auto-trigger path leaves COMMENT unset; treat that the same as a bare /bench.
+# Auto-trigger path leaves COMMENT unset; the tag default matches a bare /bench.
 COMMENT="${COMMENT:-}"
 
 ARGS="${COMMENT#/bench}"
 ARGS="${ARGS##+( )}"
 
 SUITE="all"
+[[ "${TRIGGER:-}" == auto-push ]] && SUITE="rust"
 TAGS=""
 FILTER=""
 ARCHIVE_RESULTS=false

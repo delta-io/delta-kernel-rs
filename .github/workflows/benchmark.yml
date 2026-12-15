@@ -197,12 +197,14 @@ jobs:
         # setup); --version pins the top-level crate.
         run: cargo install critcmp --version 0.1.8
       - name: Install Unified benchmark JDK 17
+        if: github.event_name != 'pull_request'
         id: java17
         uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
         with:
           distribution: temurin
           java-version: '17'
       - name: Install Unified benchmark JDK 25
+        if: github.event_name != 'pull_request'
         id: java25
         uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
         with:
