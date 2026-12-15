@@ -35,12 +35,12 @@ or language binding.
 
 ## Read operations
 
-**Load** constructs a snapshot and exposes its schema, protocol, and properties. **Scan** covers
-snapshot file discovery and reading table rows. **CDF** reads the ordinary Change Data Feed and
-assumes CDF is enabled throughout the requested range; it is distinct from the row-tracking change
-listing described below.
+**Snapshot construction** builds a snapshot and exposes its schema, protocol, and properties.
+**Snapshot scan** discovers files and reads table rows for a particular snapshot. **CDF** reads the
+ordinary Change Data Feed and assumes CDF is enabled throughout the requested range; it is distinct
+from the row-tracking change listing described below.
 
-| Feature | Load | Scan | CDF |
+| Feature | Snapshot construction | Snapshot scan | CDF |
 |---|---|---|---|
 | `appendOnly` | Y | Y | Y |
 | `invariants` | Y | Y | Y |
@@ -121,19 +121,19 @@ listing described below.
 
 ## Write and maintenance operations
 
-**[New][create-table]** creates a table carrying the named feature, including schema/layout-based
-enablement where available. **Add** appends files. **DML** removes files, updates deletion vectors,
-or combines those actions with additions while changing logical data. Kernel supplies these
-file-level building blocks; the connector supplies SQL row processing. **Rewrite** replaces files
-while preserving logical data with `dataChange=false`. **[Schema][alter-table]** adds columns/fields
-or relaxes nullability on an existing table. **Log** writes a checkpoint, checksum, or declarative
-minor log-compaction file.
+**[CREATE TABLE][create-table]** creates a table carrying the named feature, including
+schema/layout-based enablement where available. **Add** appends files. **DML** removes files,
+updates deletion vectors, or combines those actions with additions while changing logical data.
+Kernel supplies these file-level building blocks; the connector supplies SQL row processing.
+**Rewrite** replaces files while preserving logical data with `dataChange=false`.
+**[Schema][alter-table]** adds columns/fields or relaxes nullability on an existing table. **Log**
+writes a checkpoint, checksum, or declarative minor log-compaction file.
 
 Every C cell links to its condition in the feature notes. Read the
 [common maintenance requirements](#common-maintenance-requirements) before using any Log cell.
 Ordinary data rewrites and log maintenance are different operations.
 
-| Feature | New | Add | DML | Rewrite | Schema | Log |
+| Feature | CREATE TABLE | Add | DML | Rewrite | Schema | Log |
 |---|---|---|---|---|---|---|
 | `appendOnly` | Y | Y | P | Y | Y | Y |
 | `invariants` | [C][inv] | [C][inv] | [C][inv] | [C][inv] | [C][inv] | [C][inv] |
@@ -291,7 +291,7 @@ Schema changes must avoid the CDF-reserved top-level names `_change_type`, `_com
 `_commit_timestamp`, and the physical name `_change_type`. Ordinary CDF does not span differing
 logical schemas.
 
-#### Row tracking: New
+#### Row tracking: CREATE TABLE
 
 `rowTracking` depends on `domainMetadata`. Creation initializes required tracking metadata when
 enabled. Enabled and suspended row tracking cannot coexist in one valid configuration.
@@ -303,13 +303,20 @@ updates on enabled tables require explicit acknowledgment of stable-row preserva
 data-preserving rewrites. Copied/updated rows preserve stable IDs; copied rows preserve stable
 commit versions. Kernel does not verify the connector's materialized values.
 
-#### Row tracking: Scan
+#### Row tracking: Snapshot scan
 
 Reading row ID/commit-version metadata requires row tracking to be enabled and configured.
 
 #### Row tracking: CDF
 
-Ordinary CDF cannot project row ID/commit-version metadata columns.
+CDF reads can return table data columns and these CDF metadata columns:
+
+- `_change_type`: `insert`, `delete`, `update_preimage`, or `update_postimage`.
+- `_commit_version`: the table version containing the change.
+- `_commit_timestamp`: the timestamp of that commit.
+
+These CDF columns are distinct from row tracking's stable row ID and per-row commit version.
+Requesting either of those row-tracking metadata fields in a CDF scan is rejected.
 
 ### Iceberg compatibility
 
@@ -326,16 +333,16 @@ compatible dependency defaults when V2 is enabled. Schema changes are unsupporte
 be combined with active V2. Whole-file removal and valid rewrites remain subject to the
 schema/statistics requirements of any added files.
 
-#### Iceberg V3: New and Add
+#### Iceberg V3: CREATE TABLE and Add
 
 `icebergCompatV3` requires active column mapping and row tracking, excludes active V1/V2, and
 requires compatible schemas and `numRecords` statistics. Creation fills compatible dependency
 defaults. File removals, DV updates, rewrites that remove files, and schema changes are unsupported.
 Append support does not imply support for arbitrary rearrangement/backfill operations.
 
-#### Iceberg V3: Scan and CDF
+#### Iceberg V3: Snapshot scan and CDF
 
-Data reads work through the feature's dependencies, with the [row-tracking Scan][rt-s] and
+Data reads work through the feature's dependencies, with the [row-tracking snapshot scan][rt-s] and
 [CDF][rt-c] qualifications.
 
 ### Column mapping, types, and layout
@@ -347,7 +354,7 @@ table schemas for user columns, physical schemas for file I/O, and the required 
 New mapped fields need fresh IDs/physical names. CDF still has its range-wide schema restrictions. A
 property value alone does not establish valid protocol support.
 
-#### Deletion vectors: Scan and CDF
+#### Deletion vectors: Snapshot scan and CDF
 
 Reading data must apply the vector's deleted-row mask. A connector that consumes file metadata
 supplies that filtering itself.
@@ -394,12 +401,12 @@ For `fileType` / `fileType-preview`, file-reference values are distinct from Del
 actions. Connectors manage referenced content and use valid paths/locations; returning a value does
 not fetch the referenced content.
 
-#### File references: New
+#### File references: CREATE TABLE
 
 Creation with file-typed schema fields infers `fileType-preview`; it does not write the stable
 `fileType` name.
 
-#### Clustering: New
+#### Clustering: CREATE TABLE
 
 Create with a clustered layout, rather than an explicit `clustering` feature signal. The
 clustering-column list may be empty. Depends on `domainMetadata` and cannot be combined with
@@ -427,14 +434,14 @@ collation/version for file skipping; missing bounds must keep the file, and decl
 does not use these bounds. Apply the original row filter after reading. See [filter
 pushdown][filters] for the workflow.
 
-#### Collations: New
+#### Collations: CREATE TABLE
 
 Creation infers or accepts the stable `collations` name, not the preview feature signal. Its
 [dependency and comparison requirements][co] still apply.
 
 ### Catalogs and log features
 
-#### Catalog-managed tables: Scan
+#### Catalog-managed tables: Snapshot scan
 
 For `catalogManaged` / `catalogOwned-preview`, reads need the catalog-provided log tail/version
 information when commits are not yet published. Do not substitute filesystem-only discovery for
@@ -549,27 +556,27 @@ within those requirements; it is not a substitute for the protocol or a performa
 [gen-s]: operation-support.md#generated-columns-schema
 [cdf-d]: operation-support.md#cdf-dml
 [cdf-s]: operation-support.md#cdf-schema
-[rt-n]: operation-support.md#row-tracking-new
+[rt-n]: operation-support.md#row-tracking-create-table
 [rt-w]: operation-support.md#row-tracking-data-writes
-[rt-s]: operation-support.md#row-tracking-scan
+[rt-s]: operation-support.md#row-tracking-snapshot-scan
 [rt-c]: operation-support.md#row-tracking-cdf
 [ib2]: operation-support.md#iceberg-v2
-[ib3-w]: operation-support.md#iceberg-v3-new-and-add
-[ib3-r]: operation-support.md#iceberg-v3-scan-and-cdf
+[ib3-w]: operation-support.md#iceberg-v3-create-table-and-add
+[ib3-r]: operation-support.md#iceberg-v3-snapshot-scan-and-cdf
 [cm]: operation-support.md#column-mapping
-[dv-r]: operation-support.md#deletion-vectors-scan-and-cdf
+[dv-r]: operation-support.md#deletion-vectors-snapshot-scan-and-cdf
 [dv-w]: operation-support.md#deletion-vectors-dml-and-rewrite
 [tw]: operation-support.md#type-widening-schema
 [tw-c]: operation-support.md#type-widening-cdf
 [ntz]: operation-support.md#timestamp-without-time-zone
 [vs]: operation-support.md#variant-shredding
 [ft]: operation-support.md#file-references-reading-and-writing-values
-[ft-n]: operation-support.md#file-references-new
-[cl-n]: operation-support.md#clustering-new
+[ft-n]: operation-support.md#file-references-create-table
+[cl-n]: operation-support.md#clustering-create-table
 [cl-w]: operation-support.md#clustering-data-writes
 [co]: operation-support.md#collations-reads-and-existing-table-writes
-[co-n]: operation-support.md#collations-new
-[cat-r]: operation-support.md#catalog-managed-tables-scan
+[co-n]: operation-support.md#collations-create-table
+[cat-r]: operation-support.md#catalog-managed-tables-snapshot-scan
 [cat-w]: operation-support.md#catalog-managed-tables-writes
 [cat-l]: operation-support.md#catalog-managed-tables-log
 [ict]: operation-support.md#in-commit-timestamps
