@@ -42,7 +42,7 @@ use crate::snapshot::ChecksumWriteResult;
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
-    checkpoint_line, commit_info_line, last_manifest_commit_info, pointer,
+    adaptive_metadata_pm, checkpoint_line, commit_info_line, last_manifest_commit_info, pointer,
     protocol_and_metadata_lines, txn_line,
 };
 #[cfg(feature = "declarative-plans")]
@@ -157,6 +157,48 @@ fn txn_commit() -> String {
 fn protocol_commit(min_reader_version: i32, min_writer_version: i32) -> String {
     let protocol = Protocol::try_new_legacy(min_reader_version, min_writer_version).unwrap();
     serde_json::json!({ "protocol": protocol }).to_string()
+}
+
+// Builds a commit whose protocol drops adaptiveMetadata and whose commitInfo has no
+// `lastManifestCommit`.
+fn adaptive_metadata_removal_commit() -> String {
+    format!(
+        "{}\n{}",
+        commit_info(None),
+        protocol_without_adaptive_metadata_line()
+    )
+}
+
+// Builds a commit with top-level P&M whose protocol lacks adaptiveMetadata.
+fn pm_commit_without_adaptive_metadata() -> String {
+    format!(
+        "{}\n{}",
+        commit_info(None),
+        pm_lines_without_adaptive_metadata()
+    )
+}
+
+// The `protocol` line of [`protocol_and_metadata_lines`] with adaptiveMetadata dropped.
+fn protocol_without_adaptive_metadata_line() -> String {
+    let (protocol, _) = adaptive_metadata_pm(one_column_schema(), &[]);
+    let mut protocol = serde_json::to_value(protocol).unwrap();
+    for features in ["readerFeatures", "writerFeatures"] {
+        protocol[features]
+            .as_array_mut()
+            .unwrap()
+            .retain(|feature| feature != "adaptiveMetadata-preview");
+    }
+    serde_json::json!({ "protocol": protocol }).to_string()
+}
+
+// [`protocol_and_metadata_lines`] with adaptiveMetadata dropped from the protocol.
+fn pm_lines_without_adaptive_metadata() -> String {
+    let (_, metadata) = adaptive_metadata_pm(one_column_schema(), &[]);
+    format!(
+        "{}\n{}",
+        protocol_without_adaptive_metadata_line(),
+        serde_json::json!({ "metaData": metadata })
+    )
 }
 
 // As many `txn` lines as Arrow's default JSON reader batch size (1024 rows), so the lines after
@@ -1761,23 +1803,28 @@ async fn snapshot_with_crc_at_version_serves_last_manifest_commit_from_crc(
 }
 
 // A checkpoint at or after a manifest commit lists only the files added after the manifest tree, so
-// a checksum counted from it would miss the tree's files. Kernel refuses to write such a
-// checkpoint, so it is written by hand, standing in for another writer's. Each case lists the
-// commits from version 0; the checkpoint is at `checkpoint_version`.
+// a checksum counted from it would miss the tree's files. Once a later commit removes
+// adaptiveMetadata, a checkpoint written with the feature is refused for the same reason. Kernel
+// refuses to write such a checkpoint, so it is written by hand, standing in for another writer's.
+// Each case lists the commits from version 0; the checkpoint is at `checkpoint_version` and has
+// adaptiveMetadata when `checkpoint_has_adaptive_metadata` is set.
 #[rstest]
 #[case::checkpoint_at_manifest_commit(
     vec![checkpoint_commit(0, &[], one_column_schema())],
     0,
+    true,
     Some("checkpoint 0 may not list the files of adaptiveMetadata manifest commit 0")
 )]
 #[case::checkpoint_at_manifest_commit_with_tail(
     vec![checkpoint_commit(0, &[], one_column_schema()), commit_info(Some(pointer(0, 0)))],
     0,
+    true,
     Some("checkpoint 0 may not list the files of adaptiveMetadata manifest commit 0")
 )]
 #[case::checkpoint_after_older_manifest_commit(
     vec![checkpoint_commit(0, &[], one_column_schema()), commit_info(Some(pointer(0, 0)))],
     1,
+    true,
     Some("checkpoint 1 may not list the files of adaptiveMetadata manifest commit 0")
 )]
 #[case::checkpoint_after_older_manifest_commit_with_tail(
@@ -1787,23 +1834,70 @@ async fn snapshot_with_crc_at_version_serves_last_manifest_commit_from_crc(
         commit_info(Some(pointer(0, 0))),
     ],
     1,
+    true,
     Some("checkpoint 1 may not list the files of adaptiveMetadata manifest commit 0")
 )]
 #[case::manifest_commit_after_checkpoint(
     vec![pointerless_pm_commit(), checkpoint_commit(1, &[], one_column_schema())],
     0,
+    true,
     Some("checkpoint 0 may not list the files of adaptiveMetadata manifest commit 1")
 )]
-#[case::no_manifest_commit(vec![pointerless_pm_commit()], 0, None)]
-#[case::no_manifest_commit_with_tail(vec![pointerless_pm_commit(), commit_info(None)], 0, None)]
+#[case::no_manifest_commit(vec![pointerless_pm_commit()], 0, true, None)]
+#[case::no_manifest_commit_with_tail(
+    vec![pointerless_pm_commit(), commit_info(None)],
+    0,
+    true,
+    None
+)]
+#[case::adaptive_metadata_removed_after_checkpoint(
+    commits_removing_adaptive_metadata(),
+    1,
+    true,
+    Some("checkpoint 1 has adaptiveMetadata, which a later commit removes")
+)]
+#[case::adaptive_metadata_removed_right_after_checkpoint(
+    commits_removing_adaptive_metadata(),
+    2,
+    true,
+    Some("checkpoint 2 has adaptiveMetadata, which a later commit removes")
+)]
+#[case::checkpoint_after_adaptive_metadata_removal(
+    commits_removing_adaptive_metadata(),
+    3,
+    false,
+    None
+)]
+#[case::adaptive_metadata_enabled_and_removed_after_checkpoint(
+    vec![
+        pm_commit_without_adaptive_metadata(),
+        pointerless_pm_commit(),
+        checkpoint_commit(2, &[], one_column_schema()),
+        adaptive_metadata_removal_commit(),
+        commit_info(None),
+    ],
+    0,
+    false,
+    Some("checkpoint 0 may not list the files of adaptiveMetadata manifest commit 2")
+)]
 #[tokio::test]
 async fn checksum_from_checkpoint_on_adaptive_metadata_table(
     #[case] commits: Vec<String>,
     #[case] checkpoint_version: u64,
+    #[case] checkpoint_has_adaptive_metadata: bool,
     #[case] expected_error: Option<&str>,
 ) {
     let (store, table_root) = commit_table(&commits).await;
-    put_pm_checkpoint(&store, checkpoint_version).await;
+    if checkpoint_has_adaptive_metadata {
+        put_pm_checkpoint(&store, checkpoint_version).await;
+    } else {
+        put_checkpoint(
+            &store,
+            checkpoint_version,
+            &pm_lines_without_adaptive_metadata(),
+        )
+        .await;
+    }
     let engine = SyncEngine::new_with_store(store);
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
     assert_eq!(
@@ -1815,6 +1909,18 @@ async fn checksum_from_checkpoint_on_adaptive_metadata_table(
         Some(message) => assert_result_error_with_message(result, message),
         None => assert_eq!(result.unwrap().0, ChecksumWriteResult::Written),
     }
+}
+
+// A manifest commit at v0, commits carrying its pointer at v1 and v2, the removal of
+// adaptiveMetadata at v3, and a commit at v4.
+fn commits_removing_adaptive_metadata() -> Vec<String> {
+    vec![
+        checkpoint_commit(0, &[], one_column_schema()),
+        commit_info(Some(pointer(0, 0))),
+        commit_info(Some(pointer(0, 0))),
+        adaptive_metadata_removal_commit(),
+        commit_info(None),
+    ]
 }
 
 // A snapshot that sits on a checkpoint (no CRC, no later commits) cannot read commitInfo during
@@ -1853,7 +1959,16 @@ async fn snapshot_on_checkpoint_reads_last_manifest_commit_from_commit_file(
 // Writes a parquet checkpoint at `version` holding only top-level protocol and metaData. Kernel
 // refuses to write a classic checkpoint on an adaptiveMetadata table, so it is written by hand.
 async fn put_pm_checkpoint(store: &Arc<InMemory>, version: u64) {
-    let rows = protocol_and_metadata_lines(one_column_schema(), &[]);
+    put_checkpoint(
+        store,
+        version,
+        &protocol_and_metadata_lines(one_column_schema(), &[]),
+    )
+    .await;
+}
+
+// Writes a parquet checkpoint at `version` holding the JSON action lines `rows`.
+async fn put_checkpoint(store: &Arc<InMemory>, version: u64, rows: &str) {
     add_checkpoint_to_store(
         store,
         parse_json_batch(StringArray::from(rows.lines().collect::<Vec<_>>())),

@@ -39,6 +39,8 @@ use crate::schema::{
     StructType, column_name, lazy_schema_ref,
 };
 use crate::snapshot::IncrementalReplay;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_features::TableFeature;
 use crate::utils::require;
 use crate::{Engine, FileMeta, KernelError, KernelResult, RowVisitor, Version};
 
@@ -299,13 +301,11 @@ impl LogSegment {
         acc.process_commit_file_end();
 
         let delta = acc.into_crc_delta();
-        // Whether a manifest commit hides file changes depends on the base, so `Crc::apply` and
-        // `CrcDelta::into_complete_crc` decide it from `last_manifest_commit`.
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        if let (Some(newest), Some(last_manifest_commit)) =
-            (ascending_commits.last(), &delta.last_manifest_commit)
+        if let (Some(newest), Some(pointer)) =
+            (ascending_commits.last(), &delta.newest_manifest_commit)
         {
-            last_manifest_commit.ensure_at_or_before(newest.version)?;
+            pointer.ensure_at_or_before(newest.version)?;
         }
         Ok(delta)
     }
@@ -446,9 +446,10 @@ impl CrcReplayAccumulator {
     // ===== Row-level updates (also the seams used by `on_*` unit tests) =====
 
     /// Called by the visitor once per commitInfo row (gated on any of its fields being present).
-    /// `operation` drives per-commit safety classification; `ict` and `last_manifest_commit` are
-    /// captured into the delta from the newest commit only, so an absent value there stays `None`.
-    /// Duplicate rows are ignored with a warning; the first row supplies all fields.
+    /// `operation` drives per-commit safety classification. `ict` and `last_manifest_commit` come
+    /// from the newest commit only, so an absent value there stays `None`; the delta's
+    /// `newest_manifest_commit` takes the newest pointer of any commit. Duplicate rows are ignored
+    /// with a warning; the first row supplies all fields.
     fn on_commit_info(
         &mut self,
         operation: Option<&str>,
@@ -466,6 +467,11 @@ impl CrcReplayAccumulator {
         }
         self.current_commit_operation = operation.map(str::to_owned);
         self.current_commit_saw_commit_info = true;
+        // Replay is newest-first, so the first pointer seen is the newest one.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if self.delta.newest_manifest_commit.is_none() {
+            self.delta.newest_manifest_commit = last_manifest_commit.clone();
+        }
         if self.is_first_commit {
             self.delta.in_commit_timestamp = ict;
             #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -577,8 +583,17 @@ impl CrcReplayAccumulator {
         }
         let leaves = &shared[N_SHARED_SINGLE_LEAF_COLS..];
         let n_protocol_leaves = PROTOCOL_LEAVES.as_ref().0.len();
-        if self.delta.protocol.is_none() {
-            self.delta.protocol = visit_protocol_at(i, &leaves[..n_protocol_leaves])?;
+        let protocol_leaves = &leaves[..n_protocol_leaves];
+        let newest_protocol_found = self.delta.protocol.is_some();
+        if !newest_protocol_found {
+            self.delta.protocol = visit_protocol_at(i, protocol_leaves)?;
+        }
+        // Only the feature names of a superseded protocol matter, so it is not validated: a
+        // malformed old protocol must not fail the replay.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if newest_protocol_found && !self.delta.older_protocol_has_adaptive_metadata {
+            self.delta.older_protocol_has_adaptive_metadata =
+                writer_features_name_adaptive_metadata(i, protocol_leaves)?;
         }
         if self.delta.metadata.is_none() {
             self.delta.metadata = visit_metadata_at(i, &leaves[n_protocol_leaves..])?;
@@ -589,6 +604,26 @@ impl CrcReplayAccumulator {
     fn into_crc_delta(self) -> CrcDelta {
         self.delta
     }
+}
+
+/// Whether the protocol in row `i`, if any, lists adaptiveMetadata in its writer features, which
+/// list every reader-writer feature. `protocol_leaves` are the [`PROTOCOL_LEAVES`] getters, whose
+/// last leaf is `writerFeatures`.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn writer_features_name_adaptive_metadata<'a>(
+    i: usize,
+    protocol_leaves: &[&'a dyn GetData<'a>],
+) -> KernelResult<bool> {
+    let writer_features = protocol_leaves.last().ok_or_else(|| {
+        KernelError::internal_error("CRC replay visitor has no protocol leaf getters")
+    })?;
+    let writer_features: Option<Vec<String>> =
+        writer_features.get_opt(i, "protocol.writerFeatures")?;
+    Ok(writer_features.is_some_and(|features| {
+        features
+            .iter()
+            .any(|feature| feature == TableFeature::AdaptiveMetadataPreview.as_ref())
+    }))
 }
 
 // ===== Shared column indices =====
@@ -1003,17 +1038,20 @@ mod tests {
         acc.process_batch_start("v2.json");
         acc.on_commit_info(Some("WRITE"), None, lmc(1));
         assert_eq!(acc.delta.last_manifest_commit, lmc(3));
+        assert_eq!(acc.delta.newest_manifest_commit, lmc(3));
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
-    fn on_commit_info_absent_last_manifest_commit_on_newest_commit_is_not_backfilled_by_older() {
+    fn on_commit_info_older_pointer_is_newest_manifest_commit_but_not_last_manifest_commit() {
+        let older_pointer = Some(LastManifestCommit::new(1, 1).unwrap());
         let mut acc = CrcReplayAccumulator::new(None);
         acc.process_batch_start("v3.json");
         acc.on_commit_info_without_lmc(Some("WRITE"), None);
         acc.process_batch_start("v2.json");
-        acc.on_commit_info(None, None, Some(LastManifestCommit::new(1, 1).unwrap()));
+        acc.on_commit_info(None, None, older_pointer.clone());
         assert_eq!(acc.delta.last_manifest_commit, None);
+        assert_eq!(acc.delta.newest_manifest_commit, older_pointer);
     }
 
     // ===== add =====

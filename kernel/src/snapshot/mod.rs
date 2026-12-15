@@ -1833,7 +1833,8 @@ impl Snapshot {
     ///   files in a manifest tree, so this also fails once the table has a manifest commit, unless
     ///   there is a CRC to build on that is at or after the newest manifest commit and at or after
     ///   the snapshot's checkpoint, if it has one. Such a CRC must come from a writer that knows
-    ///   the tree's files.
+    ///   the tree's files. After a later commit removes adaptiveMetadata, this fails in the same
+    ///   cases, and also when the snapshot's checkpoint was written with adaptiveMetadata.
     /// - The underlying read error if in-commit timestamps are enabled but the timestamp cannot be
     ///   read from the commit file.
     /// - I/O errors from the engine's storage handler if the write fails.
@@ -1988,17 +1989,28 @@ impl Snapshot {
                     None => "commits after the checkpoint are not incremental-safe".to_string(),
                 })
             );
-            // The tail's lastManifestCommit is set iff a manifest commit is at or before `end`. It
-            // may be older than the checkpoint, and a newer one can hide an older one, so any
-            // pointer means the checkpoint may reference a tree.
+            // While adaptiveMetadata is enabled, a commit carries lastManifestCommit iff a manifest
+            // commit is at or before it. The pointer may be older than the checkpoint, and a newer
+            // one can hide an older one, so any pointer means the checkpoint may reference a tree.
             #[cfg(feature = "adaptive-metadata-in-dev")]
-            if self.has_adaptive_metadata() {
-                require_no_manifest_tree_at_checkpoint(
-                    checkpoint_version,
-                    delta.last_manifest_commit.as_ref(),
-                )?;
-            }
+            require_no_manifest_tree_at_checkpoint(
+                checkpoint_version,
+                delta.manifest_commit(Some(self.table_configuration().protocol())),
+            )?;
             let base = self.build_crc_from_checkpoint(engine)?;
+            // Once a tail commit removes adaptiveMetadata, the tail need not carry a pointer, so
+            // it cannot show whether a checkpoint written with the feature references a tree.
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            require!(
+                self.has_adaptive_metadata()
+                    || !base
+                        .protocol
+                        .has_table_feature(&TableFeature::AdaptiveMetadataPreview),
+                unresolved_crc(&format!(
+                    "checkpoint {checkpoint_version} has adaptiveMetadata, which a later commit \
+                     removes, so it may not list the files of a manifest tree"
+                ))
+            );
             // The tail delta carries v_end's ICT, which `apply` sets on the result.
             return Ok(Arc::new(base.apply(delta, end)));
         }

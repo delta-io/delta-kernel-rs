@@ -1540,7 +1540,8 @@ impl LastManifestCommit {
     ///
     /// Callers treat any such commit as possibly keeping its file changes only in the tree, also
     /// when its content root version is older than its own version. The latest pointer is enough:
-    /// each commit after a manifest commit points to the newest one at or before it.
+    /// while adaptiveMetadata is enabled, each commit after a manifest commit points to the newest
+    /// one at or before it.
     pub(crate) fn may_have_tree_only_file_actions_after(&self, version: Version) -> bool {
         u64::try_from(self.version).is_ok_and(|v| v > version)
     }

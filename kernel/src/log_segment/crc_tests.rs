@@ -152,6 +152,16 @@ fn protocol(p: Protocol) -> serde_json::Value {
     json!({"protocol": serde_json::to_value(&p).unwrap()})
 }
 
+// A protocol that `Protocol::try_new` rejects: reader features with reader version 1.
+fn invalid_protocol() -> serde_json::Value {
+    json!({"protocol": {
+        "minReaderVersion": 1,
+        "minWriterVersion": 2,
+        "readerFeatures": [],
+        "writerFeatures": [],
+    }})
+}
+
 fn metadata(m: Metadata) -> serde_json::Value {
     json!({"metaData": serde_json::to_value(&m).unwrap()})
 }
@@ -1163,13 +1173,30 @@ fn txn_entry(app_id: &str, version: i64, last_updated: Option<i64>) -> (String, 
 
 // === Protocol / metadata ===
 
+// Each case lists the commits after the base CRC at version 0.
 #[rstest]
-#[case::newest_p_wins(vec![protocol(protocol_b()), commit_info("WRITE", None)], protocol_b(), metadata_a())]
-#[case::newest_m_wins(vec![metadata(metadata_b()), commit_info("WRITE", None)], protocol_a(), metadata_b())]
-#[case::base_preserved_when_segment_has_none(vec![commit_info("WRITE", None)], protocol_a(), metadata_a())]
+#[case::newest_p_wins(vec![vec![protocol(protocol_b()), commit_info("WRITE", None)]], protocol_b(), metadata_a())]
+#[case::newest_m_wins(vec![vec![metadata(metadata_b()), commit_info("WRITE", None)]], protocol_a(), metadata_b())]
+#[case::base_preserved_when_segment_has_none(vec![vec![commit_info("WRITE", None)]], protocol_a(), metadata_a())]
+#[case::newest_of_two_protocols_wins(
+    vec![
+        vec![protocol(protocol_b()), commit_info("WRITE", None)],
+        vec![protocol(protocol_c()), commit_info("WRITE", None)],
+    ],
+    protocol_c(),
+    metadata_a()
+)]
+#[case::superseded_invalid_protocol_is_not_validated(
+    vec![
+        vec![invalid_protocol(), commit_info("WRITE", None)],
+        vec![protocol(protocol_b()), commit_info("WRITE", None)],
+    ],
+    protocol_b(),
+    metadata_a()
+)]
 #[tokio::test]
 async fn test_p_m_propagation(
-    #[case] v1_actions: Vec<Value>,
+    #[case] commits: Vec<Vec<Value>>,
     #[case] expected_p: Protocol,
     #[case] expected_m: Metadata,
 ) {
@@ -1178,13 +1205,11 @@ async fn test_p_m_propagation(
         metadata: metadata_a(),
         ..crc_complete_empty_dm_set_txn()
     };
-    let crc = CrcReadTest::new()
-        .commit(0, create_table_actions())
-        .commit(1, v1_actions)
-        .build()
-        .await
-        .incrementally_build_crc(&base)
-        .unwrap();
+    let mut test = CrcReadTest::new().commit(0, create_table_actions());
+    for (version, commit) in (1..).zip(commits) {
+        test = test.commit(version, commit);
+    }
+    let crc = test.build().await.incrementally_build_crc(&base).unwrap();
     assert_eq!(crc.protocol, expected_p);
     assert_eq!(crc.metadata, expected_m);
 }
@@ -1420,9 +1445,10 @@ async fn test_replay_rejects_last_manifest_commit_newer_than_newest_commit() {
     );
 }
 
-// A manifest commit may record its file changes only in its tree, so on an adaptiveMetadata table
-// replay cannot count file stats once a manifest commit follows the base. Without adaptiveMetadata
-// the pointer is ignored. Each case lists the commits after the base CRC at version 0.
+// A manifest commit may record its file changes only in its tree, so when the base or the range
+// has adaptiveMetadata, replay cannot count file stats once a manifest commit follows the base.
+// Without adaptiveMetadata the pointer is ignored. Each case lists the commits after the base CRC
+// at version 0.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[rstest]
 #[case::manifest_commit_at_base_counts_later_adds(
@@ -1464,6 +1490,34 @@ async fn test_replay_rejects_last_manifest_commit_newer_than_newest_commit() {
     vec![vec![protocol(amt_protocol())], vec![last_manifest_commit_info(2, 2)]],
     None
 )]
+#[case::adaptive_metadata_removed_inside_replay_range(
+    amt_protocol(),
+    vec![
+        vec![last_manifest_commit_info(1, 1)],
+        adaptive_metadata_removal(),
+        vec![commit_info("WRITE", None), add("a", 100)],
+    ],
+    None
+)]
+#[case::adaptive_metadata_enabled_and_removed_inside_replay_range(
+    protocol_a(),
+    vec![
+        vec![protocol(amt_protocol())],
+        vec![last_manifest_commit_info(2, 2)],
+        adaptive_metadata_removal(),
+        vec![commit_info("WRITE", None), add("a", 100)],
+    ],
+    None
+)]
+#[case::adaptive_metadata_removed_after_manifest_commit_at_base_counts_later_adds(
+    amt_protocol(),
+    vec![
+        vec![write_with_last_manifest_commit(0, 0)],
+        adaptive_metadata_removal(),
+        vec![commit_info("WRITE", None), add("a", 100)],
+    ],
+    Some(1)
+)]
 #[tokio::test]
 async fn test_manifest_commit_file_stats(
     #[case] base_protocol: Protocol,
@@ -1483,17 +1537,24 @@ async fn test_manifest_commit_file_stats(
 }
 
 // A full replay from version 0 has no base, so on an adaptiveMetadata table any manifest commit
-// makes file stats unknown. Without adaptiveMetadata the pointer is ignored.
+// makes file stats unknown. Without adaptiveMetadata the pointer is ignored. `later_commits`
+// follow the manifest commit at version 1.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[rstest]
-#[case::adaptive_metadata_is_indeterminate(amt_protocol(), None)]
-#[case::without_adaptive_metadata_counts_adds(protocol_a(), Some(1))]
+#[case::adaptive_metadata_is_indeterminate(amt_protocol(), vec![], None)]
+#[case::without_adaptive_metadata_counts_adds(protocol_a(), vec![], Some(1))]
+#[case::adaptive_metadata_removed_is_indeterminate(
+    amt_protocol(),
+    vec![adaptive_metadata_removal(), vec![commit_info("WRITE", None), add("b", 100)]],
+    None
+)]
 #[tokio::test]
 async fn test_full_replay_from_version_zero_manifest_commit_file_stats(
     #[case] table_protocol: Protocol,
+    #[case] later_commits: Vec<Vec<Value>>,
     #[case] expected_num_files: Option<i64>,
 ) {
-    let crc = CrcReadTest::new()
+    let mut test = CrcReadTest::new()
         .commit(
             0,
             [
@@ -1509,7 +1570,11 @@ async fn test_full_replay_from_version_zero_manifest_commit_file_stats(
                 add("a", 100),
                 amt_checkpoint_action(1, table_protocol, metadata_a()),
             ],
-        )
+        );
+    for (version, commit) in (2..).zip(later_commits) {
+        test = test.commit(version, commit);
+    }
+    let crc = test
         .build()
         .await
         .build_crc_from_version_zero()
@@ -1543,6 +1608,12 @@ async fn test_checksum_from_checkpoint_ignores_pointer_without_adaptive_metadata
         snapshot.get_file_stats_if_present().map(|s| s.num_files()),
         Some(1)
     );
+}
+
+// A commit that removes adaptiveMetadata: its protocol drops the feature and it has no pointer.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn adaptive_metadata_removal() -> Vec<Value> {
+    vec![commit_info("DROP FEATURE", None), protocol(protocol_a())]
 }
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
