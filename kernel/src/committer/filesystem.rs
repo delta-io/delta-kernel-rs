@@ -8,7 +8,7 @@ use super::publish_types::PublishMetadata;
 #[cfg(feature = "declarative-plans")]
 use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanExecutor, RelationRef};
 use crate::{
     Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator,
 };
@@ -89,7 +89,7 @@ impl Committer for FileSystemCommitter {
     )]
     fn commit_declarative(
         &self,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
@@ -166,11 +166,11 @@ mod tests {
             #[cfg(feature = "declarative-plans")]
             CommitStyle::Declarative => {
                 let batch = ArrowEngineData::try_from_engine_data(action)?.into();
-                let scoped = SyncPlanExecutor::new(Some(storage)).get_scoped();
+                let executor = SyncPlanExecutor::new(Some(storage));
                 let actions =
-                    scoped.create_ref("commit-actions", LOG_METADATA_SCHEMA.clone(), batch)?;
+                    executor.create_ref("commit-actions", LOG_METADATA_SCHEMA.clone(), batch)?;
                 committer.commit_declarative(
-                    &scoped,
+                    &executor,
                     Box::new(std::iter::once(actions)),
                     commit_metadata,
                 )

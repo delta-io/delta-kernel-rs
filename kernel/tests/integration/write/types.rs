@@ -793,7 +793,7 @@ async fn try_write_with_void_schema(schema: SchemaRef) -> delta_kernel::Error {
 // write gate (it has no columns at all, void or otherwise) rather than by void validation.
 #[case::empty_struct_top_level(
     schema_ref! {},
-    "empty schema"
+    "schema has no columns"
 )]
 #[case::nested_empty_struct(
     schema_ref! { nullable "id": INTEGER, nullable "s": {} },
@@ -808,7 +808,22 @@ async fn write_rejects_invalid_void_placement(
     #[case] schema: SchemaRef,
     #[case] expected_msg: &str,
 ) {
+    let empty_schema = schema.num_fields() == 0;
     let err = try_write_with_void_schema(schema).await;
+    if empty_schema {
+        let delta_kernel::Error::Delta(ref error) = err else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS"
+        );
+        assert_eq!(error.sql_state(), Some("428GU"));
+        assert!(error.parameters().is_empty());
+        assert!(
+            matches!(std::error::Error::source(error).unwrap().downcast_ref::<KernelError>().unwrap().without_backtrace(), KernelError::Generic(message) if message.contains("update_table"))
+        );
+    }
     assert!(
         err.to_string().contains(expected_msg),
         "Expected error containing '{expected_msg}', got: {err}"

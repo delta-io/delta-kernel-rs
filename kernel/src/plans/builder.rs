@@ -40,17 +40,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use url::Url;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey,
-    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll,
-    Values, WriteJson, WriteParquet,
+    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin,
+    JoinKey, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin,
+    StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
-use crate::expressions::{ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData};
-use crate::schema::compare::fields_equal_ignoring_metadata;
-use crate::schema::{SchemaRef, ToSchema};
+use crate::expressions::{
+    ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData, col,
+};
+use crate::schema::compare::{fields_equal_ignoring_metadata, schemas_identical};
+use crate::schema::{DataType, SchemaRef, StructField, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::utils::CollectInto;
 use crate::{KernelError, KernelResult};
@@ -258,14 +259,14 @@ impl PlanBuilder {
     /// # use std::sync::Arc;
     /// # use delta_kernel::{KernelResult, PlanBuilder};
     /// # use delta_kernel::expressions::col;
-    /// # use delta_kernel::plans::ScopedPlanExecutor;
+    /// # use delta_kernel::plans::PlanExecutor;
     /// # use delta_kernel::schema::{DataType, StructField, StructType};
-    /// # fn build_plan(scoped: &dyn ScopedPlanExecutor) -> KernelResult<()> {
+    /// # fn build_plan(executor: &dyn PlanExecutor) -> KernelResult<()> {
     /// let schema = Arc::new(StructType::try_new([
     ///     StructField::not_null("id", DataType::INTEGER),
     /// ])?);
     /// let source = PlanBuilder::values(schema, vec![vec![1i32.into()]])?.build()?;
-    /// let relation_ref = scoped.execute_and_retain("example", source)?;
+    /// let relation_ref = executor.execute_and_retain("example", source)?;
     /// let plan = PlanBuilder::relation_source(relation_ref)
     ///     .filter(col!("id").is_not_null())?
     ///     .build()?;
@@ -278,20 +279,16 @@ impl PlanBuilder {
         Self::present(schema, relation_ref, vec![])
     }
 
-    /// Writes `inputs` to the fully qualified `file_path` as newline-delimited JSON.
-    /// All inputs must share the first input's schema. Absent inputs are dropped.
-    /// `overwrite` controls whether an existing file may be replaced. When `ordered` is true,
-    /// all rows from each input precede all rows from the next input; row order within an input
-    /// is unspecified. See [`WriteJson`].
+    /// Writes `inputs` to one newline-delimited JSON file with the supplied configuration.
     ///
-    /// Returns a relation with one row of [`FILE_META_SCHEMA`]. Returns [`KernelError::Schema`]
-    /// if input schemas differ, or [`KernelError::Generic`] if no inputs remain after dropping
-    /// absent relations.
+    /// Every input must have the first input's schema, including field metadata and the order of
+    /// fields at every nesting level; that schema becomes the write schema. Absent inputs are
+    /// dropped; no remaining inputs is an error. Returns one row of [`FILE_META_SCHEMA`] followed
+    /// by the named statistics. Missing operands and duplicate output names are errors.
+    /// See [`WriteJson`] for the execution contract.
     pub fn write_json(
         inputs: impl IntoIterator<Item = PlanBuilder>,
-        file_path: Url,
-        overwrite: bool,
-        ordered: bool,
+        mut write: WriteJson,
     ) -> KernelResult<Self> {
         let inputs = Vec::from_iter(inputs);
         let Some(schema) = inputs.first().map(|input| input.schema().clone()) else {
@@ -299,35 +296,25 @@ impl PlanBuilder {
                 "WriteJson requires at least one input",
             ));
         };
-        for (i, input) in inputs.iter().enumerate() {
-            if !input.schema().fields().eq(schema.fields()) {
+        let mut present = Vec::new();
+        for (i, input) in inputs.into_iter().enumerate() {
+            if !schemas_identical(input.schema(), &schema) {
                 return Err(KernelError::schema(format!(
                     "WriteJson input {i} has a schema differing from input 0"
                 )));
             }
+            if let PlanBuilderRoot::Present(node) = input.0 {
+                present.push(node);
+            }
         }
-        let inputs: Vec<_> = inputs
-            .into_iter()
-            .filter_map(|input| match input.0 {
-                PlanBuilderRoot::Present(node) => Some(node),
-                PlanBuilderRoot::Absent(_) => None,
-            })
-            .collect();
-        if inputs.is_empty() {
+        let Some((first, rest)) = present.split_first() else {
             return Err(KernelError::generic(
                 "WriteJson requires at least one input row",
             ));
-        }
-        Ok(Self::present(
-            FILE_META_SCHEMA.clone(),
-            WriteJson {
-                schema,
-                file_path,
-                overwrite,
-                ordered,
-            },
-            inputs,
-        ))
+        };
+        write.write_schema = schema;
+        write.output_schema = write_output_schema(first, rest, &write.stats_agg)?;
+        Ok(Self::present(write.output_schema.clone(), write, present))
     }
 
     /// Writes `inputs` to one Parquet file with the supplied configuration.
@@ -365,34 +352,12 @@ impl PlanBuilder {
                 present.push(node);
             }
         }
-        if present.is_empty() {
+        let Some((first, rest)) = present.split_first() else {
             return Err(KernelError::generic(
                 "WriteParquet requires at least one input row",
             ));
-        }
-        let stats_schema = write
-            .stats_agg
-            .iter()
-            .fold(
-                Aggregate::ungrouped(present[0].schema.clone()),
-                |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
-            )
-            .build()?
-            .schema;
-        // Input field metadata may differ, but statistics must have identical output metadata.
-        for input in &present[1..] {
-            for (stats, output) in write.stats_agg.iter().zip(stats_schema.fields()) {
-                let field = stats
-                    .agg
-                    .output_field(&input.schema, Some(stats.name.clone()))?;
-                if &field != output {
-                    return Err(KernelError::schema(
-                        "WriteParquet statistics must match every input",
-                    ));
-                }
-            }
-        }
-        write.output_schema = Arc::new(FILE_META_SCHEMA.add(stats_schema.fields().cloned())?);
+        };
+        write.output_schema = write_output_schema(first, rest, &write.stats_agg)?;
         Ok(Self::present(write.output_schema.clone(), write, present))
     }
 
@@ -583,7 +548,8 @@ impl PlanBuilder {
         self.aggregate(aggs(builder))
     }
 
-    /// Append exclusive prefixes of `input` as a new LONG column named `output`. See [`PrefixSum`].
+    /// Append exclusive prefixes of `input` as a new LONG column named `output`, starting at
+    /// `start` (`0` if `None`). See [`PrefixSum`].
     ///
     /// Over an absent input the result stays absent (with the prefix-sum output schema).
     ///
@@ -605,7 +571,7 @@ impl PlanBuilder {
     ///     schema,
     ///     vec![vec!["a".into(), 10i64.into()], vec!["b".into(), 5i64.into()]],
     /// )?
-    /// .prefix_sum(column_name!("numRecords"), "offset")?
+    /// .prefix_sum(column_name!("numRecords"), "offset", None)?
     /// .build()?;
     /// # Ok::<(), delta_kernel::KernelError>(())
     /// ```
@@ -613,8 +579,10 @@ impl PlanBuilder {
         self,
         input: impl Into<ColumnName>,
         output: impl Into<String>,
+        start: Option<i64>,
     ) -> KernelResult<Self> {
-        let prefix_sum = PrefixSum::try_new(self.schema(), input, output)?;
+        let prefix_sum =
+            PrefixSum::try_new(self.schema(), input, output)?.with_start(start.unwrap_or_default());
         let schema = Arc::clone(&prefix_sum.schema);
         Ok(self.unary_op_or_absent(schema, prefix_sum))
     }
@@ -669,25 +637,12 @@ impl PlanBuilder {
     ) -> KernelResult<Self> {
         let probe_keys = Vec::from_iter(probe_keys);
         let build_keys = Vec::from_iter(build_keys);
-        if probe_keys.len() != build_keys.len() {
-            return Err(KernelError::generic(format!(
-                "join: {} probe key(s) {probe_keys:?} but {} build key(s) {build_keys:?}; \
-                 they must match in length.",
-                probe_keys.len(),
-                build_keys.len(),
-            )));
-        }
         // Resolve the keys first so a missing column names its side and lists that side's schema;
-        // `JoinKey::try_new` then checks the key types.
+        // `JoinKey::try_new_from_pairs` then checks the key counts and types.
         check_columns_resolve(self.schema(), &probe_keys, "join probe")?;
         check_columns_resolve(build.schema(), &build_keys, "join build")?;
-        let keys = probe_keys
-            .into_iter()
-            .zip(build_keys)
-            .map(|(probe_key, build_key)| {
-                JoinKey::try_new(probe_key, build_key, self.schema(), build.schema())
-            })
-            .collect::<KernelResult<_>>()?;
+        let keys =
+            JoinKey::try_new_from_pairs(probe_keys, build_keys, self.schema(), build.schema())?;
         // An uninhabited probe always produces an uninhabited result; forward it unchanged.
         let PlanBuilderRoot::Present(probe) = self.0 else {
             return Ok(self);
@@ -704,6 +659,52 @@ impl PlanBuilder {
         let node = SemiJoin { inverted, keys };
         let schema = Arc::clone(&probe.schema);
         Ok(Self::present(schema, node, vec![probe, build]))
+    }
+
+    /// Inner join: emit one row per key present in both `self` (probe) and `build`, holding the
+    /// probe columns followed by the build columns. Inputs are recorded as `[probe, build]`. See
+    /// [`InnerJoin`] for the unique-key contract and NULL key semantics.
+    ///
+    /// Joining with an absent input yields an absent result with the joined schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`InnerJoin::try_new`].
+    ///
+    /// # Example
+    /// ```
+    /// # use delta_kernel::PlanBuilder;
+    /// # use delta_kernel::expressions::column_name;
+    /// # use delta_kernel::schema::schema_ref;
+    /// let files = schema_ref! { not_null "path": STRING, not_null "size": LONG };
+    /// let dvs = schema_ref! { not_null "file": STRING, nullable "dv": STRING };
+    /// let files = PlanBuilder::values(files, vec![vec!["a".into(), 10i64.into()]])?;
+    /// let dvs = PlanBuilder::values(dvs, vec![vec!["a".into(), "x".into()]])?;
+    /// let plan = files
+    ///     .inner_join(dvs, [column_name!("path")], [column_name!("file")])?
+    ///     .build()?;
+    /// let names = Vec::from_iter(plan.schema.fields().map(|field| field.name().as_str()));
+    /// assert_eq!(names, ["path", "size", "file", "dv"]);
+    /// # Ok::<(), delta_kernel::KernelError>(())
+    /// ```
+    pub fn inner_join(
+        self,
+        build: PlanBuilder,
+        probe_keys: impl IntoIterator<Item = ColumnName>,
+        build_keys: impl IntoIterator<Item = ColumnName>,
+    ) -> KernelResult<Self> {
+        let probe_keys = Vec::from_iter(probe_keys);
+        let build_keys = Vec::from_iter(build_keys);
+        check_columns_resolve(self.schema(), &probe_keys, "inner join probe")?;
+        check_columns_resolve(build.schema(), &build_keys, "inner join build")?;
+        let join = InnerJoin::try_new(self.schema(), build.schema(), probe_keys, build_keys)?;
+        let schema = Arc::clone(&join.schema);
+        match (self.0, build.0) {
+            (PlanBuilderRoot::Present(probe), PlanBuilderRoot::Present(build)) => {
+                Ok(Self::present(schema, join, vec![probe, build]))
+            }
+            _ => Ok(Self::absent(schema)),
+        }
     }
 
     /// Unordered bag union of `inputs` into a [`UnionAll`]. All inputs must share the same schema;
@@ -770,6 +771,17 @@ impl PlanBuilder {
         })
     }
 
+    /// Aligns writer metadata with [`FileMeta`](crate::FileMeta)'s derived schema.
+    pub(crate) fn project_file_meta(self) -> KernelResult<Self> {
+        self.project_patch(|patch| {
+            patch.replace(
+                "last_modified",
+                StructField::not_null("lastModified", DataType::LONG),
+                col!("last_modified"),
+            )
+        })
+    }
+
     /// Linearize the DAG rooted at `root` into a topologically sorted [`Plan`] with `root` as the
     /// last (terminal) node. A node's inputs always precede it, referenced by their index in
     /// [`Plan::nodes`]. Shared subgraphs are emitted once; multiple nodes can reference them.
@@ -829,6 +841,40 @@ fn check_columns_resolve<'a>(
     Ok(())
 }
 
+/// Resolves a file write's output schema: [`FILE_META_SCHEMA`] followed by `stats_agg` bound
+/// against the present inputs `first` and `rest`. Errors on missing operands, duplicate output
+/// names, or statistics whose output fields differ between inputs.
+fn write_output_schema(
+    first: &BuilderNodeRef,
+    rest: &[BuilderNodeRef],
+    stats_agg: &[StatsAgg],
+) -> KernelResult<SchemaRef> {
+    let stats_schema = stats_agg
+        .iter()
+        .fold(
+            Aggregate::ungrouped(first.schema.clone()),
+            |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
+        )
+        .build()?
+        .schema;
+    // Input field metadata may differ, but statistics must have identical output metadata.
+    for input in rest {
+        for (stats, output) in stats_agg.iter().zip(stats_schema.fields()) {
+            let field = stats
+                .agg
+                .output_field(&input.schema, Some(stats.name.clone()))?;
+            if &field != output {
+                return Err(KernelError::schema(
+                    "Write statistics must match every input",
+                ));
+            }
+        }
+    }
+    Ok(Arc::new(
+        FILE_META_SCHEMA.add(stats_schema.fields().cloned())?,
+    ))
+}
+
 /// Error unless each of `names` is a top-level, non-metadata field of `schema`. A file-constant is
 /// one scalar broadcast into a top-level field, so nested paths and engine-generated metadata
 /// columns are rejected.
@@ -858,6 +904,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use test_utils::assert_result_error_with_message;
+    use url::Url;
 
     use super::*;
     use crate::FileMeta;
@@ -893,6 +940,12 @@ mod tests {
     fn x_schema() -> SchemaRef {
         schema_ref! {
             nullable "x": LONG,
+        }
+    }
+
+    fn key_schema() -> SchemaRef {
+        schema_ref! {
+            nullable "key": STRING,
         }
     }
 
@@ -1120,7 +1173,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn write_json_preserves_inputs_and_declares_schema(
+    fn write_json_preserves_inputs_and_resolves_write_schema(
         #[values(false, true)] overwrite: bool,
         #[values(false, true)] ordered: bool,
     ) -> KernelResult<()> {
@@ -1129,9 +1182,9 @@ mod tests {
         let path = Url::parse("memory:///output")?;
         let builder = PlanBuilder::write_json(
             [first.clone(), absent_src(), second, first],
-            path.clone(),
-            overwrite,
-            ordered,
+            WriteJson::new(path.clone())
+                .with_overwrite(overwrite)
+                .with_ordered(ordered),
         )?;
         assert_eq!(builder.schema(), &*FILE_META_SCHEMA);
         let plan = assert_plan(
@@ -1141,10 +1194,60 @@ mod tests {
         let Operator::WriteJson(node) = &plan.nodes[2].op else {
             panic!("expected WriteJson");
         };
-        assert_eq!(node.schema, id_schema());
+        assert_eq!(node.write_schema, id_schema());
+        assert_eq!(node.output_schema.as_ref(), FILE_META_SCHEMA.as_ref());
+        assert!(node.stats_agg.is_empty());
         assert_eq!(node.file_path, path);
         assert_eq!(node.overwrite, overwrite);
         assert_eq!(node.ordered, ordered);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn write_resolves_statistics_after_file_metadata(
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> KernelResult<()> {
+        // GIVEN: two present inputs around an absent one, and statistics whose output nullability
+        // differs: counts are never null, while MAX over a nullable column can be.
+        let schema = schema_ref! { nullable "id": STRING, nullable "n": LONG };
+        let path = Url::parse("memory:///output")?;
+        let stats = [
+            StatsAgg::new("rows", Agg::CountStar),
+            StatsAgg::new("ids", Agg::count(column_name!("id"))),
+            StatsAgg::new("peak", Agg::max(column_name!("n"))),
+        ];
+        let inputs = [
+            vals(schema.clone()),
+            absent_over(schema.clone()),
+            vals(schema.clone()),
+        ];
+
+        // WHEN: the builder resolves the write
+        let builder = match file_type {
+            FileType::Json => {
+                PlanBuilder::write_json(inputs, WriteJson::new(path).with_stats_agg(stats))
+            }
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(schema, path).with_stats_agg(stats),
+            ),
+        }?;
+
+        // THEN: the relation and the node's output schema are the file metadata followed by the
+        // statistics in list order
+        let expected = FILE_META_SCHEMA.add([
+            StructField::not_null("rows", DataType::LONG),
+            StructField::not_null("ids", DataType::LONG),
+            StructField::nullable("peak", DataType::LONG),
+        ])?;
+        assert_eq!(builder.schema().as_ref(), &expected);
+        let plan = builder.build()?;
+        let output_schema = match &plan.nodes.last().unwrap().op {
+            Operator::WriteJson(write) => &write.output_schema,
+            Operator::WriteParquet(write) => &write.output_schema,
+            _ => panic!("expected a write"),
+        };
+        assert_eq!(output_schema, &plan.schema);
         Ok(())
     }
 
@@ -1157,7 +1260,7 @@ mod tests {
     ) -> KernelResult<()> {
         let path = Url::parse("memory:///output")?;
         let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
+            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(path)),
             FileType::Parquet => {
                 PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
             }
@@ -1183,7 +1286,7 @@ mod tests {
         let path = Url::parse("memory:///output")?;
         let inputs = [vals(id_schema()), other];
         let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
+            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(path)),
             FileType::Parquet => {
                 PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
             }
@@ -1192,25 +1295,33 @@ mod tests {
         Ok(())
     }
 
+    // Inputs match the write schema, so only statistics resolution can reject the write.
     #[rstest::rstest]
-    #[case::missing_operand(id_schema(), vec![StatsAgg::new("count", Agg::count(column_name!("missing")))])]
-    #[case::unsupported_sum(id_schema(), vec![StatsAgg::new("sum", Agg::sum(column_name!("id")))])]
-    #[case::duplicate_alias(id_schema(), vec![StatsAgg::new("count", Agg::CountStar); 2])]
-    #[case::file_column_collision(id_schema(), vec![StatsAgg::new("SIZE", Agg::CountStar)])]
-    #[case::unwritten_operand(schema_ref! { nullable "id": STRING, nullable "n": LONG },
-        vec![StatsAgg::new("min", Agg::min(column_name!("n")))])]
-    fn write_parquet_rejects_invalid_statistics(
-        #[case] input_schema: SchemaRef,
+    #[case::missing_operand(vec![StatsAgg::new("count", Agg::count(column_name!("missing")))],
+        "Could not resolve column 'missing'")]
+    #[case::unsupported_sum(vec![StatsAgg::new("sum", Agg::sum(column_name!("id")))],
+        "SUM requires a LONG operand")]
+    #[case::duplicate_alias(vec![StatsAgg::new("count", Agg::CountStar); 2],
+        "Duplicate field name (case-insensitive): 'count'")]
+    #[case::file_column_collision(vec![StatsAgg::new("SIZE", Agg::CountStar)],
+        "Duplicate field name (case-insensitive): 'SIZE'")]
+    fn write_rejects_invalid_statistics(
         #[case] stats: Vec<StatsAgg>,
+        #[case] expected: &str,
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
-        assert!(
-            PlanBuilder::write_parquet(
-                [vals(input_schema)],
-                WriteParquet::new(id_schema(), Url::parse("memory:///output")?)
-                    .with_stats_agg(stats),
-            )
-            .is_err()
-        );
+        let path = Url::parse("memory:///output")?;
+        let inputs = [vals(id_schema())];
+        let result = match file_type {
+            FileType::Json => {
+                PlanBuilder::write_json(inputs, WriteJson::new(path).with_stats_agg(stats))
+            }
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(id_schema(), path).with_stats_agg(stats),
+            ),
+        };
+        assert_result_error_with_message(result, expected);
         Ok(())
     }
 
@@ -1220,7 +1331,7 @@ mod tests {
     #[case::array_element(|schema| schema! { nullable "value": (ArrayType::new(schema, true)) })]
     #[case::map_key(|schema| schema! { nullable "value": (MapType::new(schema, DataType::LONG, true)) })]
     #[case::map_value(|schema| schema! { nullable "value": (MapType::new(DataType::STRING, schema, true)) })]
-    fn write_parquet_rejects_incompatible_fields(
+    fn write_rejects_incompatible_fields(
         #[case] wrap: fn(StructType) -> StructType,
         #[values(
             schema! { nullable "b": LONG, nullable "a": LONG },
@@ -1228,16 +1339,29 @@ mod tests {
             schema! { nullable "a": STRING, nullable "b": LONG },
             schema! { not_null "a": LONG, nullable "b": LONG }
         )]
-        target: StructType,
+        other: StructType,
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
+        // GIVEN: an input over fields `a, b`, and another schema that reorders them, adds a field,
+        // or changes a type or nullability, either at the top level or within a struct, array, or
+        // map. `StructType` equality accepts the reordered variant, so it exercises the ordered
+        // comparison at every nesting level.
         let source = Arc::new(wrap(schema! { nullable "a": LONG, nullable "b": LONG }));
-        let result = PlanBuilder::write_parquet(
-            [vals(source)],
-            WriteParquet::new(
-                Arc::new(wrap(target)),
-                Url::parse("memory:///output.parquet")?,
-            ),
-        );
+        let other = Arc::new(wrap(other));
+        let path = Url::parse("memory:///output")?;
+
+        // WHEN: a JSON write combines the input with a second input of the other schema, or a
+        // Parquet write declares the other schema as its write schema
+        let result = match file_type {
+            FileType::Json => {
+                PlanBuilder::write_json([vals(source), vals(other)], WriteJson::new(path))
+            }
+            FileType::Parquet => {
+                PlanBuilder::write_parquet([vals(source)], WriteParquet::new(other, path))
+            }
+        };
+
+        // THEN: the builder rejects the mismatch as a schema error
         assert!(matches!(result, Err(KernelError::Schema(_))));
         Ok(())
     }
@@ -1260,13 +1384,17 @@ mod tests {
     })]
     #[case::grouped_aggregate(absent_src().aggregate(
         Aggregate::group_by(part_schema(), [column_name!("id")]).max(column_name!("part"))))]
-    #[case::prefix_sum(absent_over(x_schema()).prefix_sum(column_name!("x"), "offset"))]
+    #[case::prefix_sum(absent_over(x_schema()).prefix_sum(column_name!("x"), "offset", None))]
     #[case::semi_join_absent_build(
         vals(id_schema()).semi_join(absent_src(), [column_name!("id")], [column_name!("id")]))]
     #[case::semi_join_absent_probe(
         absent_src().semi_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     #[case::anti_join_absent_probe(
         absent_src().anti_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
+    #[case::inner_join_absent_probe(
+        absent_src().inner_join(vals(key_schema()), [column_name!("id")], [column_name!("key")]))]
+    #[case::inner_join_absent_build(vals(id_schema())
+        .inner_join(absent_over(key_schema()), [column_name!("id")], [column_name!("key")]))]
     #[case::union_all_of_absent(PlanBuilder::union_all([absent_src(), absent_src()]))]
     fn collapses_to_absent(#[case] builder: KernelResult<PlanBuilder>) -> KernelResult<()> {
         assert!(builder?.build_opt()?.is_none()); // absent has no plan to run
@@ -1462,9 +1590,14 @@ mod tests {
     }
 
     /// `prefix_sum` appends the exclusive-prefix column and records a unary PrefixSum node.
-    #[test]
-    fn prefix_sum_appends_output_column() -> KernelResult<()> {
-        let plan = vals(x_schema()).prefix_sum(column_name!("x"), "offset")?;
+    #[rstest::rstest]
+    #[case::default_start(None, 0)]
+    #[case::explicit_start(Some(7), 7)]
+    fn prefix_sum_appends_output_column(
+        #[case] start: Option<i64>,
+        #[case] expected_start: i64,
+    ) -> KernelResult<()> {
+        let plan = vals(x_schema()).prefix_sum(column_name!("x"), "offset", start)?;
         let schema = plan.schema();
         assert_eq!(
             schema
@@ -1479,6 +1612,7 @@ mod tests {
         };
         assert_eq!(node.input, column_name!("x"));
         assert_eq!(node.output, "offset");
+        assert_eq!(node.start, expected_start);
         Ok(())
     }
 
@@ -1600,6 +1734,41 @@ mod tests {
                 (column_name!("n"), column_name!("m"), JoinKeyType::Long),
             ]
         );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn inner_join_appends_build_schema(
+        #[values(false, true)] build_absent: bool,
+    ) -> KernelResult<()> {
+        let build = if build_absent {
+            absent_over(key_schema())
+        } else {
+            vals(key_schema())
+        };
+        let joined =
+            vals(id_schema()).inner_join(build, [column_name!("id")], [column_name!("key")])?;
+        let expected_schema = schema_ref! { nullable "id": STRING, nullable "key": STRING };
+        assert_eq!(joined.schema(), &expected_schema);
+        Ok(())
+    }
+
+    #[test]
+    fn inner_join_records_keys_and_orders_inputs() -> KernelResult<()> {
+        let joined = vals(id_schema()).inner_join(
+            vals(key_schema()),
+            [column_name!("id")],
+            [column_name!("key")],
+        )?;
+        let plan = assert_plan(
+            joined,
+            &[(&[], "values"), (&[], "values"), (&[0, 1], "inner_join")],
+        );
+        let Operator::InnerJoin(node) = &plan.nodes[2].op else {
+            panic!("expected InnerJoin");
+        };
+        let keys = Vec::from_iter(node.keys.iter().map(|key| (key.probe(), key.build())));
+        assert_eq!(keys, [(&column_name!("id"), &column_name!("key"))]);
         Ok(())
     }
 
@@ -1806,11 +1975,11 @@ mod tests {
     #[case::aggregate_unknown_group_by("not found in schema",
         || vals(id_schema()).aggregate(Aggregate::group_by(id_schema(), [column_name!("nope")]).max(column_name!("id"))))]
     #[case::prefix_sum_unknown_input("not found in schema",
-        || vals(x_schema()).prefix_sum(column_name!("nope"), "offset"))]
+        || vals(x_schema()).prefix_sum(column_name!("nope"), "offset", None))]
     #[case::prefix_sum_non_long("must be LONG",
-        || vals(id_schema()).prefix_sum(column_name!("id"), "offset"))]
+        || vals(id_schema()).prefix_sum(column_name!("id"), "offset", None))]
     #[case::prefix_sum_duplicate_output("Duplicate field name",
-        || vals(x_schema()).prefix_sum(column_name!("x"), "x"))]
+        || vals(x_schema()).prefix_sum(column_name!("x"), "x", None))]
     // union
     #[case::union_schema_disagrees("differing",
         || PlanBuilder::union_all([vals(id_schema()), vals(x_schema())]))]
@@ -1851,6 +2020,24 @@ mod tests {
     #[case::join_key_float_absent_probe("float is not a supported join key type",
         || absent_over(schema_ref! { nullable "k": FLOAT }).semi_join(
             vals(schema_ref! { nullable "k": FLOAT }), [column_name!("k")], [column_name!("k")]))]
+    // inner-join keys and output schema
+    #[case::inner_join_unknown_probe_key("inner join probe: column `nope`",
+        || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("nope")], [column_name!("key")]))]
+    #[case::inner_join_unknown_build_key("inner join build: column `nope`",
+        || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("id")], [column_name!("nope")]))]
+    #[case::inner_join_key_arity("1 probe key(s)",
+        || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("id")], [column_name!("key"), column_name!("key")]))]
+    #[case::inner_join_no_keys("at least one key",
+        || vals(id_schema()).inner_join(vals(key_schema()), [], []))]
+    #[case::inner_join_key_type_mismatch("key types must match exactly",
+        || vals(id_schema()).inner_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::inner_join_unsupported_key_type("double is not a supported join key type", || {
+        let probe = schema_ref! { nullable "a": DOUBLE };
+        let build = schema_ref! { nullable "b": DOUBLE };
+        vals(probe).inner_join(vals(build), [column_name!("a")], [column_name!("b")])
+    })]
+    #[case::inner_join_duplicate_output_name("Duplicate field name",
+        || vals(id_schema()).inner_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     // dynamic scan file constants
     #[case::dynamic_scan_missing_source("`version`", || build_dynamic_scan_with_schemas(
         dynamic_scan_input_missing("version"),

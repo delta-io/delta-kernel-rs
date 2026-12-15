@@ -20,6 +20,11 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 /// required to avoid tracing callsite-cache poisoning. Returns a guard that uninstalls the
 /// subscriber when dropped.
 ///
+/// Install the reporter before constructing a [`Snapshot`](delta_kernel::Snapshot) and keep the
+/// guard alive through the operations under test. The snapshot stores its tracing span at
+/// construction; a different registry cannot look up that span. To exclude setup events from
+/// assertions, filter by [`MetricEvent`] variant.
+///
 /// This is the recommended way to wire a [`MetricsReporter`] into a test. Use it instead
 /// of hand-rolling [`ensure_metrics_compatible_global_subscriber`] +
 /// [`tracing_subscriber::registry()`] + [`set_default`] -- forgetting the first call
@@ -139,12 +144,12 @@ pub struct CountingReporter {
     pub list_calls: RelaxedCounter,
     /// Total files returned across all list calls.
     pub list_files_seen: RelaxedCounter,
-    /// Number of `StorageHandler::read_files` calls (one per
-    /// [`MetricEvent::StorageReadCompleted`]).
+    /// Number of storage byte-read calls (one per [`MetricEvent::StorageReadCompleted`]),
+    /// covering `StorageHandler::read_files` and `StorageHandler::read_small_file`.
     pub storage_read_calls: RelaxedCounter,
-    /// Total individual files read via `StorageHandler::read_files`.
+    /// Total individual files counted on storage byte-read completions.
     pub storage_read_files: RelaxedCounter,
-    /// Total bytes consumed via `StorageHandler::read_files`.
+    /// Total bytes counted on storage byte-read completions.
     pub storage_bytes_read: RelaxedCounter,
     /// Number of `copy_atomic` calls (one per [`MetricEvent::StorageCopyCompleted`]).
     pub copy_calls: RelaxedCounter,
@@ -432,6 +437,8 @@ impl MetricsReporter for CountingReporter {
             | MetricEvent::ChecksumWriteSuccess(_)
             | MetricEvent::ChecksumWriteFailure(_)
             | MetricEvent::ScanPlanGenerationCompleted(_)
+            | MetricEvent::DeclarativeCheckpointWriteCompleted(_)
+            | MetricEvent::PublishCompleted(_)
             | MetricEvent::ScanMetadataCompleted(_) => {}
         }
     }
@@ -592,6 +599,7 @@ mod tests {
                             correlation_id: None,
                             ..MetricContext::new(MetricId::new())
                         },
+                        checkpoint_hint_outcome: Default::default(),
                         table_type: TableType::PathBased,
                         load_type,
                         version: 7,
@@ -605,6 +613,7 @@ mod tests {
                             correlation_id: None,
                             ..MetricContext::new(MetricId::new())
                         },
+                        checkpoint_hint_outcome: Default::default(),
                         table_type: TableType::PathBased,
                         load_type,
                         duration: dur(),
@@ -899,6 +908,7 @@ mod tests {
                 correlation_id: None,
                 ..MetricContext::new(MetricId::new())
             },
+            checkpoint_hint_outcome: Default::default(),
             table_type: TableType::PathBased,
             load_type: SnapshotLoadType::SnapshotHint,
             version: 0,
@@ -909,6 +919,7 @@ mod tests {
                 correlation_id: None,
                 ..MetricContext::new(MetricId::new())
             },
+            checkpoint_hint_outcome: Default::default(),
             table_type: TableType::PathBased,
             load_type: SnapshotLoadType::SnapshotHint,
             duration: dur(),

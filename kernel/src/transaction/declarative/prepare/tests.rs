@@ -8,7 +8,7 @@ use crate::arrow::array::RecordBatch;
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
-use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
+use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::Predicate;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
@@ -22,7 +22,7 @@ use crate::transaction::declarative::test_utils::{
 use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
 fn action_batches(
-    executor: &ScopedSyncPlanExecutor,
+    executor: &SyncPlanExecutor,
     actions: &[RelationRef],
     name: &str,
     columns: &[&str],
@@ -98,7 +98,7 @@ fn assembles_create_actions_with_commit_info_first(
     // GIVEN: A row-tracking create transaction stages add relations with matching schemas.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = create_table(
         tempdir.path().to_string_lossy(),
         schema_ref! { not_null "physical.id": LONG },
@@ -219,7 +219,7 @@ fn rejects_add_relations_with_different_optional_columns(
     // GIVEN: Staged adds differ in their optional columns.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = create_table(
         tempdir.path().to_string_lossy(),
         schema_ref! { not_null "physical.id": LONG },
@@ -249,7 +249,7 @@ fn rejects_add_relations_with_different_optional_columns(
 #[test]
 fn assembles_append_without_row_tracking_fields() -> Result<()> {
     let (engine, snapshot, _table_dir) = load_test_table("table-without-dv-small")?;
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_execution_mode::<Declarative>()
@@ -307,7 +307,7 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
     // GIVEN: One staged add has missing or negative row-count statistics.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = create_table(
         tempdir.path().to_string_lossy(),
         schema_ref! { not_null "id": LONG },
@@ -335,7 +335,7 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
 #[test]
 fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()> {
     let (engine, snapshot, _table_dir) = load_test_table("table-without-dv-small")?;
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", false)
         .with_execution_mode::<Declarative>()
@@ -375,7 +375,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
     // GIVEN: A table has a reserved row ID range and user domain metadata to remove.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let snapshot = create_table(
         tempdir.path().to_string_lossy(),
         schema_ref! { not_null "id": LONG },

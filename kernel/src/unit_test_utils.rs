@@ -1,6 +1,7 @@
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod plans;
 pub(crate) mod recording_reads;
+pub(crate) mod shaped_parquet;
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -142,9 +143,11 @@ pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
         | MetricEvent::CrcReadSuccess(_)
         | MetricEvent::CrcReadFailure(_)
         | MetricEvent::LastCheckpointReadCompleted(_)
+        | MetricEvent::PublishCompleted(_)
         | MetricEvent::ChecksumWriteSuccess(_)
         | MetricEvent::ChecksumWriteFailure(_)
         | MetricEvent::ScanPlanGenerationCompleted(_)
+        | MetricEvent::DeclarativeCheckpointWriteCompleted(_)
         | MetricEvent::ScanMetadataCompleted(_) => false,
     }
 }

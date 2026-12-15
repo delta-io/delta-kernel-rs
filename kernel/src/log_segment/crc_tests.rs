@@ -23,7 +23,6 @@ use crate::crc::{
 };
 use crate::engine::CancellableEngine;
 use crate::engine::sync::SyncEngine;
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;

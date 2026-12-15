@@ -84,7 +84,8 @@ use std::time::SystemTime;
 use bytes::Bytes;
 use url::Url;
 
-use self::schema::{DataType, SchemaRef};
+use self::expressions::StructData;
+use self::schema::{ColumnNamesAndTypes, DataType, SchemaRef, ToSchema};
 
 mod action_reconciliation;
 pub mod actions;
@@ -103,11 +104,11 @@ pub(crate) mod crc;
 pub mod engine_data;
 pub mod error;
 pub mod expressions;
+pub mod file_namer;
 mod file_uri;
 pub mod incremental_scan;
 mod log_compaction;
 mod log_path;
-mod log_reader;
 pub mod metrics;
 pub(crate) mod mumbling;
 pub mod partition;
@@ -125,10 +126,12 @@ pub mod table_properties;
 pub mod transaction;
 pub mod transforms;
 pub(crate) mod uri_reference;
+mod winning_commits;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
+pub use winning_commits::{WinningCommit, WinningCommits};
 
 // Public under test-utils so integration tests can call get_high_water_mark via snapshot.
 #[cfg(feature = "test-utils")]
@@ -187,11 +190,6 @@ pub mod log_segment_files;
 pub(crate) mod log_segment_files;
 
 pub mod history_manager;
-
-#[cfg(feature = "internal-api")]
-pub mod parallel;
-#[cfg(not(feature = "internal-api"))]
-pub(crate) mod parallel;
 
 pub use action_reconciliation::{ActionReconciliationIterator, ActionReconciliationIteratorState};
 use cancellation::{CancellableIterator, check_cancelled};
@@ -253,6 +251,10 @@ pub type FileDataReadResult = (FileMeta, Box<dyn EngineData>);
 pub type FileDataReadResultIterator = Box<dyn KernelResultIterator<Box<dyn EngineData>>>;
 
 /// The metadata that describes an object.
+///
+/// Struct and scalar conversions validate the URL and reject negative file sizes.
+/// Their schema has non-null `location` (string), `size` (long), and `lastModified` (long) fields.
+/// File-write results use `last_modified`; rename it to `lastModified` before typed decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMeta {
     /// The fully qualified path to the object
@@ -317,6 +319,46 @@ impl FileMeta {
         i64::try_from(self.size)
             .map_err(|_| KernelError::generic(format!("file size {} exceeds i64::MAX", self.size)))
     }
+}
+
+impl ToSchema for FileMeta {
+    fn schema_ref() -> &'static SchemaRef {
+        FileMetaRaw::schema_ref()
+    }
+
+    fn leaf_columns() -> &'static ColumnNamesAndTypes {
+        FileMetaRaw::leaf_columns()
+    }
+}
+
+impl TryFrom<StructData> for FileMeta {
+    type Error = KernelError;
+
+    fn try_from(value: StructData) -> KernelResult<Self> {
+        let raw = FileMetaRaw::try_from(value)?;
+        let location = Url::parse(&raw.location).map_err(|err| {
+            KernelError::internal_error(format!("Invalid written file URL: {err}"))
+        })?;
+        let size = u64::try_from(raw.size)
+            .map_err(|_| KernelError::internal_error("Write returned negative file size"))?;
+        Ok(Self::new(location, raw.last_modified, size))
+    }
+}
+
+impl TryFrom<Scalar> for FileMeta {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        StructData::try_from(value)?.try_into()
+    }
+}
+
+/// Raw file metadata decoded from declarative plan results.
+#[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
+pub(crate) struct FileMetaRaw {
+    pub(crate) location: String,
+    pub(crate) size: i64,
+    pub(crate) last_modified: i64,
 }
 
 /// Extension trait that makes it easier to work with traits objects that implement [`Any`],
@@ -627,6 +669,8 @@ pub trait StorageHandler: AsAny {
     }
 
     /// Read data specified by the start and end offset from the file.
+    ///
+    /// If a file does not exist, its result must be an `Err` with [`KernelError::FileNotFound`].
     fn read_files(
         &self,
         files: Vec<FileSlice>,
@@ -648,6 +692,44 @@ pub trait StorageHandler: AsAny {
         check_cancelled(cancellation_token.as_ref())?;
         let iter = self.read_files(files)?;
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
+    }
+
+    /// Reads one complete file or byte range.
+    ///
+    /// If the file does not exist, this must fail with [`KernelError::FileNotFound`].
+    ///
+    /// The default implementation delegates to [`read_files`](Self::read_files). It fails unless
+    /// that call yields exactly one result.
+    fn read_small_file(&self, file: FileSlice) -> KernelResult<Bytes> {
+        let mut reads = self.read_files(vec![file])?.fuse();
+        let Some(data) = reads.next().transpose()? else {
+            return Err(KernelError::internal_error(
+                "single-file read returned no result",
+            ));
+        };
+        if reads.next().is_some() {
+            return Err(KernelError::internal_error(
+                "single-file read returned more than one result",
+            ));
+        }
+        Ok(data)
+    }
+
+    /// Cancellation-aware variant of [`read_small_file`].
+    ///
+    /// Implementations must follow the [Engine operation cancellation contract]. The provided
+    /// implementation checks before delegating to [`read_small_file`] but cannot interrupt the read
+    /// after it starts.
+    ///
+    /// [`read_small_file`]: Self::read_small_file
+    /// [Engine operation cancellation contract]: crate::cancellation#engine-operation-contract
+    fn read_small_file_with_cancellation(
+        &self,
+        file: FileSlice,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<Bytes> {
+        check_cancelled(cancellation_token.as_ref())?;
+        self.read_small_file(file)
     }
 
     /// Copy a file atomically from source to destination. If the destination file already exists,
@@ -1035,12 +1117,10 @@ pub trait ParquetHandler: AsAny {
     /// contains rows from `files` after any predicate push-down and must match the provided
     /// `physical_schema`.
     ///
-    /// Note: The [`FileDataReadResultIterator`] must emit data from files in the order that `files`
-    /// is given. For example if files ["a", "b"] is provided, then the engine data iterator must
-    /// first return all the engine data from file "a", _then_ all the engine data from file "b".
-    /// Moreover, for a given file, all of its [`EngineData`] and constituent rows must be in order
-    /// that they occur in the file. Consider a file with rows
-    /// (1, 2, 3). The following are legal iterator batches:
+    /// Files may be emitted in any order, and batches from different files may be interleaved.
+    /// For each file, its [`EngineData`] batches and constituent rows must be emitted in the order
+    /// they occur in that file. Consider a file with rows (1, 2, 3). The following are legal
+    /// sequences of batches from that file (batches from other files may appear between them):
     ///    iter: [EngineData(1, 2), EngineData(3)]
     ///    iter: [EngineData(1), EngineData(2, 3)]
     ///    iter: [EngineData(1, 2, 3)]
@@ -1049,7 +1129,9 @@ pub trait ParquetHandler: AsAny {
     ///    iter: [EngineData(1), EngineData(3, 2)]
     ///    iter: [EngineData(2, 1, 3)]
     ///
-    /// Additionally, engines must not merge engine data across file boundaries.
+    /// Engines must not merge engine data across file boundaries. Callers that need to identify
+    /// the source file should request the `_file` metadata column using
+    /// [`schema::MetadataColumnSpec::FilePath`].
     ///
     /// [`ColumnMetadataKey::ParquetFieldId`]: crate::schema::ColumnMetadataKey
     fn read_parquet_files(
@@ -1231,6 +1313,48 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::schema::schema_ref;
+    use crate::unit_test_utils::assert_result_error_with_message;
+
+    #[rstest]
+    #[case::valid("memory:///file", 12, None)]
+    #[case::empty_file("memory:///file", 0, None)]
+    #[case::large_file("memory:///file", i64::MAX, None)]
+    #[case::invalid_url("not a URL", 12, Some("Invalid written file URL"))]
+    #[case::negative_size("memory:///file", -1, Some("Write returned negative file size"))]
+    fn file_meta_decodes_struct_rows(
+        #[case] location: &str,
+        #[case] size: i64,
+        #[case] error: Option<&str>,
+        #[values(false, true)] wrapped: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a row with the derived metadata field names and types.
+        let schema = schema_ref! {
+            not_null "location": STRING,
+            not_null "size": LONG,
+            not_null "lastModified": LONG,
+        };
+        assert_eq!(FileMeta::schema_ref(), &schema);
+        let data = StructData::try_new(schema, vec![location.into(), size.into(), 7i64.into()])?;
+
+        // WHEN: metadata is decoded through either scalar conversion entry point.
+        let result = if wrapped {
+            FileMeta::try_from(Scalar::Struct(data))
+        } else {
+            FileMeta::try_from(data)
+        };
+
+        // THEN: domain validation is preserved while the wire path becomes a URL.
+        if let Some(error) = error {
+            assert_result_error_with_message(result, error);
+        } else {
+            assert_eq!(
+                result?,
+                FileMeta::new(Url::parse(location)?, 7, size as u64)
+            );
+        }
+        Ok(())
+    }
 
     #[rstest]
     #[case::zero(0, Some(0))]

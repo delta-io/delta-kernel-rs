@@ -534,6 +534,20 @@ use serde::{Deserialize, Serialize};
 mod test {
     use super::*;
 
+    #[test]
+    fn column_names_serde_round_trip() {
+        let cases = [
+            column_name!("simple"),
+            column_name!("a.b.c"),
+            ColumnName::default(),
+        ];
+
+        for column in cases {
+            let json = serde_json::to_string(&column).unwrap();
+            assert_eq!(serde_json::from_str::<ColumnName>(&json).unwrap(), column);
+        }
+    }
+
     impl ColumnName {
         fn empty() -> Self {
             Self::new(&[] as &[String])
