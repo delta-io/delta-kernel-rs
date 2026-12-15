@@ -4,7 +4,6 @@ use super::{
     IcebergCompatCheck, IcebergCompatValidator, IcebergCompatVersion, check_no_legacy_nested_ids,
     check_only_supported_types,
 };
-use crate::KernelResult;
 use crate::schema::DataType;
 use crate::schema::PrimitiveType::*;
 use crate::table_configuration::TableConfiguration;
@@ -21,9 +20,7 @@ pub(crate) const V2_VALIDATOR: IcebergCompatValidator = IcebergCompatValidator {
 const V2_CHECKS: &[IcebergCompatCheck] = &[
     IcebergCompatCheck::always(check_v2_supported_types),
     IcebergCompatCheck::always(|tc| check_no_legacy_nested_ids(tc).map_err(crate::Error::Kernel)),
-    IcebergCompatCheck::write_only(|tc| {
-        iceberg_compat_v2_type_changes_validation(tc).map_err(crate::Error::Kernel)
-    }),
+    IcebergCompatCheck::write_only(iceberg_compat_v2_type_changes_validation),
 ];
 
 fn is_v2_supported_type(dt: &DataType) -> bool {
@@ -62,7 +59,7 @@ fn check_v2_supported_types(tc: &TableConfiguration) -> crate::Result<()> {
 ///
 /// Returns an error if `delta.typeChanges` metadata is malformed, or if any recorded type change
 /// is outside Iceberg V2's allowed widening list.
-fn iceberg_compat_v2_type_changes_validation(tc: &TableConfiguration) -> KernelResult<()> {
+fn iceberg_compat_v2_type_changes_validation(tc: &TableConfiguration) -> crate::Result<()> {
     if !tc.is_feature_supported(&TableFeature::TypeWidening)
         && !tc.is_feature_supported(&TableFeature::TypeWideningPreview)
     {
@@ -200,14 +197,30 @@ mod tests {
             (field_with_type_change("a", from_type, to_type)),
         });
 
-        let err = iceberg_compat_v2_type_changes_validation(&table_configuration)
-            .unwrap_err()
-            .to_string();
+        let error = iceberg_compat_v2_type_changes_validation(&table_configuration).unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING"
+        );
+        assert_eq!(error.parameters()[0].value(), "2");
+        assert_eq!(error.parameters()[1].value(), "a");
+        assert_eq!(error.parameters()[2].value(), from_type);
+        assert_eq!(error.parameters()[3].value(), to_type);
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<crate::KernelError>()
+            .unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            crate::KernelError::Schema(_)
+        ));
         assert!(
-            err.contains("icebergCompatV2 does not support type change")
-                && err.contains(from_type)
-                && err.contains(to_type),
-            "unexpected error: {err}"
+            source
+                .to_string()
+                .contains("does not support type change on field 'a'")
         );
     }
 
