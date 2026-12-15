@@ -253,6 +253,26 @@ impl DeltaError {
         )
     }
 
+    /// Reports a parsed historical type change incompatible with Iceberg writes.
+    pub fn iceberg_compat_unsupported_type_widening(
+        version: u8,
+        field_path: &str,
+        previous_type: &DataType,
+        new_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaIcebergCompatViolationUnsupportedTypeWidening,
+            vec![
+                DeltaErrorParameter::new("version", version),
+                DeltaErrorParameter::new("fieldPath", field_path),
+                DeltaErrorParameter::new("prevType", previous_type),
+                DeltaErrorParameter::new("newType", new_type),
+            ],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
@@ -900,6 +920,7 @@ mod tests {
     #[case::duplicate_clustering(|source| DeltaError::duplicate_clustering_column("user.id", source), "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY", "42711", &[("duplicateCols", "user.id")], "Found duplicate column(s): user.id. The duplicate was found in CLUSTER BY.")]
     #[case::clustering_type(|source| DeltaError::clustering_column_data_type_not_supported("user.active", &DataType::BOOLEAN, source), "DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED", "0A000", &[("columnsWithDataTypes", "user.active : boolean")], "CLUSTER BY is not supported because the following column(s): user.active : boolean don't support data skipping.")]
     #[case::iceberg_type(|source| DeltaError::iceberg_compat_unsupported_data_type(2, &DataType::BOOLEAN, &StructType::try_new([]).unwrap(), source), "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE", "KD00E", &[("version", "2"), ("dataType", "boolean"), ("schema", "struct:\n")], "The validation of IcebergCompatV2 has failed. IcebergCompatV2 does not support the data type boolean in your schema. Your schema:\nstruct:\n")]
+    #[case::iceberg_widening(|source| DeltaError::iceberg_compat_unsupported_type_widening(3, "user.id", &DataType::LONG, &DataType::DOUBLE, source), "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING", "KD00E", &[("version", "3"), ("fieldPath", "user.id"), ("prevType", "long"), ("newType", "double")], "The validation of IcebergCompatV3 has failed. IcebergCompatV3 is incompatible with a type change applied to this table: Field user.id was changed from long to double.")]
     fn transaction_constructors_report_catalog_metadata(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[case] name: &str,
@@ -945,6 +966,7 @@ mod tests {
     #[case::duplicate_clustering(|source| DeltaError::duplicate_clustering_column("user.id", source))]
     #[case::clustering_type(|source| DeltaError::clustering_column_data_type_not_supported("user.active", &DataType::BOOLEAN, source))]
     #[case::iceberg_type(|source| DeltaError::iceberg_compat_unsupported_data_type(2, &DataType::BOOLEAN, &StructType::try_new([]).unwrap(), source))]
+    #[case::iceberg_widening(|source| DeltaError::iceberg_compat_unsupported_type_widening(3, "user.id", &DataType::LONG, &DataType::DOUBLE, source))]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,

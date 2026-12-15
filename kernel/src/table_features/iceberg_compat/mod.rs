@@ -263,7 +263,7 @@ struct TypeChangesValidator {
 }
 
 impl TypeChangesValidator {
-    fn validate_field_type_changes(&self, field: &StructField) -> KernelResult<()> {
+    fn validate_field_type_changes(&self, field: &StructField) -> Result<()> {
         let type_changes_key = ColumnMetadataKey::TypeChanges.as_ref();
         let Some(metadata) = field.metadata().get(type_changes_key) else {
             return Ok(());
@@ -273,7 +273,8 @@ impl TypeChangesValidator {
             return Err(KernelError::schema(format!(
                 "Field '{path}' has a non-array `{type_changes_key}` annotation: \
                  {metadata}"
-            )));
+            ))
+            .into());
         };
         let type_changes: Vec<TypeChange> = serde_json::from_value(value.clone()).map_err(|e| {
             KernelError::schema(format!(
@@ -282,12 +283,26 @@ impl TypeChangesValidator {
         })?;
         for type_change in type_changes {
             if !is_iceberg_allowed_type_change(&type_change.from_type, &type_change.to_type) {
-                return Err(KernelError::schema(format!(
+                let source = KernelError::schema(format!(
                     "{} does not support type change on field '{path}': {} -> {}",
                     self.version.as_table_feature(),
                     type_change.from_type,
                     type_change.to_type
-                )));
+                ));
+                let version = match self.version {
+                    IcebergCompatVersion::V2 => 2,
+                    IcebergCompatVersion::V3 => 3,
+                    #[cfg(feature = "adaptive-metadata-in-dev")]
+                    IcebergCompatVersion::NativeV4 => return Err(crate::Error::Kernel(source)),
+                };
+                return Err(DeltaError::iceberg_compat_unsupported_type_widening(
+                    version,
+                    &crate::expressions::ColumnName::new(&self.path).to_string(),
+                    &type_change.from_type,
+                    &type_change.to_type,
+                    Some(Box::new(source)),
+                )
+                .into());
             }
         }
         Ok(())
@@ -295,9 +310,9 @@ impl TypeChangesValidator {
 }
 
 impl<'a> SchemaTransform<'a> for TypeChangesValidator {
-    transform_output_type!(|'a, T| KernelResult<()>);
+    transform_output_type!(|'a, T| Result<()>);
 
-    fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
+    fn transform_struct_field(&mut self, field: &'a StructField) -> Result<()> {
         self.path.push(field.name().clone());
         let result = self
             .validate_field_type_changes(field)
@@ -306,28 +321,28 @@ impl<'a> SchemaTransform<'a> for TypeChangesValidator {
         result
     }
 
-    fn transform_array_element(&mut self, etype: &'a DataType) -> KernelResult<()> {
+    fn transform_array_element(&mut self, etype: &'a DataType) -> Result<()> {
         self.path.push("element".to_string());
         let result = self.transform(etype);
         self.path.pop();
         result
     }
 
-    fn transform_map_key(&mut self, ktype: &'a DataType) -> KernelResult<()> {
+    fn transform_map_key(&mut self, ktype: &'a DataType) -> Result<()> {
         self.path.push("key".to_string());
         let result = self.transform(ktype);
         self.path.pop();
         result
     }
 
-    fn transform_map_value(&mut self, vtype: &'a DataType) -> KernelResult<()> {
+    fn transform_map_value(&mut self, vtype: &'a DataType) -> Result<()> {
         self.path.push("value".to_string());
         let result = self.transform(vtype);
         self.path.pop();
         result
     }
 
-    fn transform_variant(&mut self, _stype: &'a crate::schema::StructType) -> KernelResult<()> {
+    fn transform_variant(&mut self, _stype: &'a crate::schema::StructType) -> Result<()> {
         Ok(())
     }
 }
