@@ -26,6 +26,11 @@ public final class Main {
                 filter = args[i];
             } else jmhArgs.add(args[i]);
         }
+        CommandLineOptions commandLine = new CommandLineOptions(jmhArgs.toArray(String[]::new));
+        if (commandLine.shouldHelp()) {
+            commandLine.showHelp();
+            return;
+        }
         Path root =
                 Path.of(
                                 System.getenv()
@@ -42,26 +47,35 @@ public final class Main {
                                                 "benchmarks/bench-registry.json"))
                         .toAbsolutePath()
                         .normalize();
+        String tags = System.getenv().containsKey("KERNEL_BENCH_WORKLOAD_DIR")
+                ? "" : System.getenv().getOrDefault("BENCH_TAGS", "");
         String selection = filter;
         List<Workloads.Case> cases =
-                Workloads.load(root, registry, System.getenv("BENCH_TAGS")).stream()
+                Workloads.load(root, registry, tags).stream()
                         .filter(c -> c.name().contains(selection))
                         .toList();
-        if (cases.isEmpty()) throw new IllegalArgumentException("No workloads matched");
         if (list) {
             cases.forEach(c -> System.out.println(c.name()));
             return;
         }
-        CommandLineOptions commandLine = new CommandLineOptions(jmhArgs.toArray(String[]::new));
-        if (commandLine.shouldHelp()) {
-            commandLine.showHelp();
-            return;
+        if (cases.isEmpty()) throw new IllegalArgumentException("No workloads matched");
+        if (commandLine.getForkCount().hasValue() && commandLine.getForkCount().get() == 0) {
+            throw new IllegalArgumentException("Non-forked runs are unsupported; use -f 1 or more");
         }
         if (commandLine.getThreads().hasValue() && commandLine.getThreads().get() != 1) {
             throw new IllegalArgumentException("Only one benchmark thread is supported");
         }
         System.setProperty("kernel.bench.workloads", root.toString());
         System.setProperty("kernel.bench.registry", registry.toString());
+        List<String> forkArgs = new ArrayList<>();
+        if (commandLine.getJvmArgsAppend().hasValue())
+            forkArgs.addAll(commandLine.getJvmArgsAppend().get());
+        forkArgs.addAll(List.of(
+                "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "--enable-native-access=ALL-UNNAMED",
+                "-Dkernel.bench.workloads=" + root,
+                "-Dkernel.bench.registry=" + registry,
+                "-Dkernel.bench.tags=" + tags));
         Options options =
                 new OptionsBuilder()
                         .parent(commandLine)
@@ -69,11 +83,7 @@ public final class Main {
                         .param(
                                 "caseName",
                                 cases.stream().map(Workloads.Case::name).toArray(String[]::new))
-                        .jvmArgsAppend(
-                                "--add-opens=java.base/java.nio=ALL-UNNAMED",
-                                "--enable-native-access=ALL-UNNAMED",
-                                "-Dkernel.bench.workloads=" + root,
-                                "-Dkernel.bench.registry=" + registry)
+                        .jvmArgsAppend(forkArgs.toArray(String[]::new))
                         .shouldFailOnError(true)
                         .build();
         new Runner(options).run();

@@ -28,9 +28,11 @@ The Cargo build downloads and verifies the same pinned DAT archive used by the R
 Set `KERNEL_BENCH_WORKLOAD_DIR` to an existing extracted `benchmarks` directory to use
 other local workloads, and `KERNEL_BENCH_REGISTRY` to override the registry path. Set
 `BENCH_TAGS` to a comma-separated list of table tags to select the union of matching tables.
+As in the Rust suite, setting `KERNEL_BENCH_WORKLOAD_DIR` disables tag filtering.
 `--list` prints case names, and `--filter` selects names containing its argument. Remaining
 arguments are passed to JMH; use `-wi`, `-i`, `-w`, `-r`, and `-f` to control warmup,
-measurement, and forks. Use `-rf json -rff FILE` to save results. Runs use one benchmark thread.
+measurement, and forks. Use `-rf json -rff FILE` to save results. Runs require at least one fork
+and use one benchmark thread.
 For a quick smoke run, use `-wi 0 -i 1 -r 1s -f 1`.
 
 Each trial creates one default engine. Snapshot cases time fresh snapshot construction and

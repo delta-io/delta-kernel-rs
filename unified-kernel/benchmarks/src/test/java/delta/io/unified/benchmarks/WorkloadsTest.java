@@ -62,7 +62,9 @@ class WorkloadsTest {
      */
     @Test
     void invalidSpecsAndRegistryEntriesFailClearly() throws Exception {
+        // GIVEN: a table whose spec and registry can be independently invalid.
         Path table = createTable("table", "label", "[]", "{\"type\":\"snapshot\",\"version\":-1}");
+        // WHEN / THEN: reject each invalid version or registry configuration.
         Path registry = registry("{}");
         assertThrows(IllegalArgumentException.class, () -> Workloads.load(root, registry, ""));
         Files.writeString(table.resolve("specs/case.json"), "{\"type\":\"snapshot\"}");
@@ -75,6 +77,43 @@ class WorkloadsTest {
         assertThrows(IllegalArgumentException.class, () -> Workloads.load(root, registry, ""));
         Files.writeString(registry, "{\"table\":{\"case\":[{\"name\":\"serial\",\"extra\":1}]}}");
         assertThrows(IllegalArgumentException.class, () -> Workloads.load(root, registry, ""));
+    }
+
+    @Test
+    void unsupportedInputsFailWithSpecificReasons() throws Exception {
+        // GIVEN: an otherwise valid snapshot workload.
+        Path table = createTable("table", "label", "[]", "{\"type\":\"snapshot\"}");
+        Path registry = registry("{}");
+        String[][] specs = {
+            {"{\"type\":\"snapshot\",\"timestamp\":\"now\"}", "Timestamp unsupported"},
+            {"{\"type\":\"read\",\"columns\":[]}", "Columns unsupported"},
+            {"{\"type\":\"snapshot\",\"extra\":1}", "Unsupported field"},
+            {"{\"type\":\"other\"}", "Unsupported workload"},
+            {"{\"type\":\"snapshot\",\"predicate\":\"x = 1\"}", "Snapshot predicate"}
+        };
+        // WHEN / THEN: each unsupported spec fails for its own reason.
+        for (String[] entry : specs) {
+            Files.writeString(table.resolve("specs/case.json"), entry[0]);
+            assertTrue(assertThrows(IllegalArgumentException.class,
+                    () -> Workloads.load(root, registry, "")).getMessage().contains(entry[1]));
+        }
+        Files.writeString(table.resolve("specs/case.json"), "{\"type\":\"read\"}");
+        Files.writeString(registry, "{\"table\":{\"case\":[{\"name\":\"parallel\"}]}}");
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> Workloads.load(root, registry, "")).getMessage().contains("Unsupported config: parallel"));
+        Files.writeString(registry, "{}");
+        for (String[] entry : new String[][] {
+            {"{\"name\":\"label\",\"catalogInfo\":{}}", "Catalog workloads"},
+            {"{\"name\":\"label\",\"tablePath\":\"s3://bucket/table\"}", "Only local file"}
+        }) {
+            Files.writeString(table.resolve("tableInfo.json"), entry[0]);
+            assertTrue(assertThrows(IllegalArgumentException.class,
+                    () -> Workloads.load(root, registry, "")).getMessage().contains(entry[1]));
+        }
+        Files.writeString(table.resolve("tableInfo.json"), "{\"name\":\"label\"}");
+        createTable("duplicate", "label", "[]", "{\"type\":\"read\"}");
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> Workloads.load(root, registry, "")).getMessage().contains("Duplicate case"));
     }
 
     /**

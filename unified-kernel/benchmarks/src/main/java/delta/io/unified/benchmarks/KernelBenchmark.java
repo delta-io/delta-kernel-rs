@@ -43,8 +43,8 @@ public class KernelBenchmark {
     public String caseName;
 
     private static Metrics metrics;
-    private Engine engine;
-    private Snapshot snapshot;
+    Engine engine;
+    Snapshot snapshot;
     private Predicate predicate;
     private Workloads.Case workload;
 
@@ -56,7 +56,7 @@ public class KernelBenchmark {
                 Workloads.load(
                                 Path.of(System.getProperty("kernel.bench.workloads")),
                                 Path.of(System.getProperty("kernel.bench.registry")),
-                                "")
+                                System.getProperty("kernel.bench.tags", ""))
                         .stream()
                         .filter(c -> c.name().equals(caseName))
                         .findFirst()
