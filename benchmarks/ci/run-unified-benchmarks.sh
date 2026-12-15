@@ -23,11 +23,18 @@ run_unified_benchmarks() {
 
   # Build once with the minimum supported JDK, then measure that same jar on
   # each runtime. No Maven cache is saved from this untrusted PR-code job.
+  # issue_comment uses default-branch YAML; hosted images also expose these JDKs.
+  : "${BENCH_JAVA17_HOME:=${JAVA_HOME_17_X64:-}}"
+  : "${BENCH_JAVA25_HOME:=${JAVA_HOME_25_X64:-}}"
   : "${BENCH_JAVA17_HOME:?JDK 17 is required}"
   : "${BENCH_JAVA25_HOME:?JDK 25 is required}"
   (
     export JAVA_HOME="$BENCH_JAVA17_HOME"
     export PATH="$JAVA_HOME/bin:$PATH"
+    if [[ "${SUITE:-all}" == unified && -z "${KERNEL_BENCH_WORKLOAD_DIR:-}" ]]; then
+      # Reuse the canonical checksum-verified DAT provisioning without Criterion measurement.
+      cargo build --locked -p delta_kernel_benchmarks
+    fi
     bash unified-kernel/build-native.sh
     mvn --batch-mode --no-transfer-progress -f unified-kernel/pom.xml -DskipTests install
     mvn --batch-mode --no-transfer-progress -f unified-kernel/benchmarks/pom.xml clean package

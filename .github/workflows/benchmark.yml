@@ -8,7 +8,7 @@
 # Benchmarks run on four triggers:
 #   - pull_request: every push to a non-draft PR auto-runs with BENCH_TAGS=base
 #   - push (main only): warms the rust-cache so PR runs restore a warm target/
-#   - issue_comment: a /bench [--tags ...] [--filter ...] [--archive] comment runs with
+#   - issue_comment: a /bench [--suite ...] [--tags ...] [--filter ...] [--archive] comment runs with
 #                    the supplied flags (including on draft PRs)
 #   - merge_group: declared so this workflow can be added to branch protection
 #                  as a required status check later. Currently a no-op.

@@ -30,6 +30,8 @@ with open(os.environ["TOOL_CALLS"], "a") as calls:
     }) + "\\n")
 
 if tool == "cargo":
+    if arguments[0] == "build":
+        sys.exit(0)
     if os.environ.get("EMPTY_RUST_SELECTION") == "true":
         sys.exit(0)
     phase = arguments[arguments.index("--save-baseline") + 1]
@@ -340,6 +342,23 @@ class BenchmarkScriptTests(unittest.TestCase):
             self.assert_phase_output(self.results_directory(), phase)
         self.assertFalse(self.comment_file.exists())
 
+    def test_suite_selection_and_invalid_options(self):
+        # WHEN: selecting Rust, Java without an available suite, or invalid selectors/regexes.
+        for suite in ("rust", "unified", "all"):
+            with self.subTest(suite=suite):
+                completed = self.run_benchmarks(COMMENT=f"/bench --suite {suite} --filter .")
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                calls = [json.loads(line) for line in self.calls_file.read_text().splitlines()]
+                measured = [call for call in calls if call["tool"] == "cargo"]
+                # THEN: an unselected Rust suite has no Criterion calls, and reporting is explicit.
+                self.assertEqual(len(measured), 0 if suite == "unified" else 2)
+                self.assertIn(f"Suite: `{suite}`", self.comment_file.read_text())
+        for args in ("--suite invalid", "--suite", "--filter ["):
+            with self.subTest(args=args):
+                completed = self.run_benchmarks(COMMENT=f"/bench {args}")
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertEqual(self.calls_file.read_text(), "")
+
     def test_java_only_selection_still_reports_both_jdks(self):
         # GIVEN: Java matches cases while Criterion has no matching measurements.
         from test_unified_benchmarks import MOCK_TOOL as JAVA_TOOL
@@ -364,6 +383,7 @@ class BenchmarkScriptTests(unittest.TestCase):
             executable.chmod(0o755)
         # WHEN: the existing top-level runner completes both revision phases.
         completed = self.run_benchmarks(
+            COMMENT="/bench --suite unified --filter readMetadata",
             EMPTY_RUST_SELECTION="true",
             CALLS=str(self.calls_file),
             BENCH_JAVA17_HOME=str(self.root / "17"),
@@ -373,7 +393,7 @@ class BenchmarkScriptTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(self.regression_file.read_text(), "false")
         comment = self.comment_file.read_text()
-        self.assertIn("no Rust comparison", comment)
+        self.assertIn("Rust suite not selected", comment)
         self.assertIn("JDK 17", comment)
         self.assertIn("JDK 25", comment)
         self.assertIn("suite unavailable", comment)

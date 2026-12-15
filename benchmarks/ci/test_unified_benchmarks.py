@@ -190,6 +190,19 @@ class UnifiedBenchmarkTests(unittest.TestCase):
         self.assertIn("suite unavailable", summary)
         self.assertIn("no matching workloads", summary)
 
+    def test_hosted_jdk_defaults_work_with_default_branch_workflow(self):
+        # WHEN: issue_comment YAML supplies only the hosted image's existing JDK variables.
+        completed = self.run_phase(
+            BENCH_JAVA17_HOME="",
+            BENCH_JAVA25_HOME="",
+            JAVA_HOME_17_X64=str(self.root / "17"),
+            JAVA_HOME_25_X64=str(self.root / "25"),
+        )
+        # THEN: the same script measures the actual selected runtimes without new workflow YAML.
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        for jdk in (17, 25):
+            self.assertTrue((self.results / "unified" / "changes" / f"jdk{jdk}" / "jmh.json").exists())
+
     def test_failed_jvm_retains_partial_results_and_fails(self):
         completed = self.run_phase(FAIL_JDK="25")
         self.assertNotEqual(completed.returncode, 0)

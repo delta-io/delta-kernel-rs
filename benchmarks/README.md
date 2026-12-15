@@ -153,9 +153,10 @@ python3 -m unittest discover --start-directory benchmarks/ci --pattern 'test_*.p
 To trigger benchmarks on a pull request manually, post a comment using the following syntax:
 
 ```
-/bench [--tags <comma separated list of tags>] [--filter <regex>] [--archive]
+/bench [--suite <all|rust|unified>] [--tags <comma separated list of tags>] [--filter <regex>] [--archive]
 ```
 
+- `--suite` selects `rust`, `unified`, or `all` (default). Unselected suites are not measured.
 - `--tags` sets `BENCH_TAGS` (comma-separated), controlling which table groupings run.
 - `--filter` is a single-token Criterion regex matched against benchmark names.
 - `--archive` forces a `bench-results` upload regardless of the regression band.
@@ -172,15 +173,27 @@ Examples:
 /bench --tags base --filter crcVeryStale.*snapshotLatest  # only snapshot-construction benchmarks from tables tagged "base"
 /bench --filter crcVeryStale|crcLatest                    # no BENCH_TAGS set, OR two table names
 /bench --archive                                       # BENCH_TAGS=base, force Criterion archival
+/bench --suite rust --filter . --archive                # every Rust workload, all tags
+/bench --suite unified --filter . --archive             # every Unified workload on JDK 17 and 25
+/bench --suite rust --filter ^crcLatest/snapshotLatest$  # one Rust workload
+/bench --suite unified --filter ^crcLatest/snapshotLatest$ # one Unified workload, both JDKs
 ```
 
 See [By tag (`BENCH_TAGS`)](#by-tag-bench_tags) for how tags work and [By benchmark name](#by-benchmark-name) for regex pattern examples. Results are posted automatically as a PR comment, comparing the PR branch against the base branch.
 CI timings are noisy and tend to run higher than on dedicated hardware, but proportional differences between branches are a rough signal for performance changes.
 
-The same run also benchmarks [Unified Kernel on JDK 17 and 25](../unified-kernel/benchmarks/README.md#pr-benchmarks),
+With `--suite all` (the default), the same run also benchmarks [Unified Kernel on JDK 17 and 25](../unified-kernel/benchmarks/README.md#pr-benchmarks),
 with the same tags and name regex. The comment reports per-JDK comparisons and the
 `unified-bench-results` artifact retains Java JSON results and logs. These Java results
-are informational and do not extend the Rust regression gate.
+are informational and do not extend the Rust regression gate. `--suite rust` skips Java builds
+and measurements; `--suite unified` skips Criterion builds and measurements. Unified-only runs
+still use Cargo for the native library and shared checksum-verified workload provisioning.
+Use `--filter .` to select every workload across tags; omitting tags and filter retains `base`.
+
+Comment-triggered runs use the workflow YAML from the default branch while executing the PR's
+benchmark runner. The runner can also use hosted `JAVA_HOME_17_X64`/`JAVA_HOME_25_X64` installations.
+Until the new workflow YAML lands, `--archive` retains JMH data inside `bench-results`; the separate
+`unified-bench-results` upload becomes available when that workflow is on the default branch.
 
 ## Registry (`bench-registry.json`)
 

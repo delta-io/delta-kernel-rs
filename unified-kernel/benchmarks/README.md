@@ -52,8 +52,8 @@ workloads are outside this suite's local scope.
 
 ## PR benchmarks
 
-The existing `/bench [--tags ...] [--filter ...] [--archive]` command also runs this
-suite on JDK 17 and 25. The same integration/base commits and tag selection are used
+The existing `/bench [--suite all|rust|unified] [--tags ...] [--filter ...] [--archive]` command also runs this
+suite on JDK 17 and 25 when `--suite all` (default) or `--suite unified` is selected. The same integration/base commits and tag selection are used
 for Rust and Java; CI applies `--filter` as a regex to full workload names before
 passing exact case parameters to JMH. Automatic non-draft PR runs include Java too.
 

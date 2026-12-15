@@ -28,7 +28,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/run-unified-benchmarks.sh"
 
 # ---------------------------------------------------------------------------
 # 1. Parse the /bench comment
-#    Syntax: /bench [--tags <csv>] [--filter <regex>] [--archive]
+#    Syntax: /bench [--suite <all|rust|unified>] [--tags <csv>] [--filter <regex>] [--archive]
 #      --tags    sets BENCH_TAGS (comma-separated tag list); defaults to "base"
 #                when the comment is just /bench (or COMMENT is unset, i.e.
 #                the auto-trigger path)
@@ -41,6 +41,7 @@ COMMENT="${COMMENT:-}"
 ARGS="${COMMENT#/bench}"
 ARGS="${ARGS##+( )}"
 
+SUITE="all"
 TAGS=""
 FILTER=""
 ARCHIVE_RESULTS=false
@@ -59,6 +60,7 @@ else
   i=0
   while [[ $i -lt ${#TOKENS[@]} ]]; do
     case "${TOKENS[$i]}" in
+      --suite)  i=$((i + 1)); SUITE="${TOKENS[$i]:-}" ;;
       --tags)   i=$((i + 1)); TAGS="${TOKENS[$i]:-}"   ;;
       --filter) i=$((i + 1)); FILTER="${TOKENS[$i]:-}" ;;
       --archive) ARCHIVE_RESULTS=true ;;
@@ -67,6 +69,18 @@ else
     i=$((i + 1))
   done
 fi
+
+case "$SUITE" in
+  all|rust|unified) ;;
+  *) echo "Invalid suite: '$SUITE' (expected all, rust, or unified)" >&2; exit 1 ;;
+esac
+python3 - "$FILTER" <<'PYREGEX'
+import re
+import sys
+re.compile(sys.argv[1])
+PYREGEX
+
+echo "Parsed suite:  $SUITE"
 
 # Default: if nothing was parsed, run with BENCH_TAGS=base
 if [[ -z "$TAGS" && -z "$FILTER" ]]; then
@@ -102,9 +116,17 @@ fi
 BENCH_COMPARISON_DIR=$(mktemp -d "$RUNNER_TEMP/bench-comparison.XXXXXX")
 MERGE_SHA=$(git rev-parse HEAD)
 printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
-(cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/changes/criterion" \
-  cargo bench --locked --bench workload_bench -- --save-baseline changes "$FILTER")
-run_unified_benchmarks changes
+if [[ "$SUITE" != unified ]]; then
+  (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/changes/criterion" \
+    cargo bench --locked --bench workload_bench -- --save-baseline changes "$FILTER")
+else
+  echo "Rust suite not selected at changes revision; skipping Criterion."
+fi
+if [[ "$SUITE" != rust ]]; then
+  run_unified_benchmarks changes
+else
+  echo "Unified suite not selected at changes revision; skipping Java build and measurement."
+fi
 
 # ---------------------------------------------------------------------------
 # 4. Switch to the base branch and benchmark it
@@ -113,9 +135,17 @@ run_unified_benchmarks changes
 git fetch origin -- "$BASE_REF"
 git checkout FETCH_HEAD
 printf 'Benchmark phase: base, commit: %s\n' "$(git rev-parse HEAD)"
-(cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
-  cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")
-run_unified_benchmarks base
+if [[ "$SUITE" != unified ]]; then
+  (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
+    cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")
+else
+  echo "Rust suite not selected at base revision; skipping Criterion."
+fi
+if [[ "$SUITE" != rust ]]; then
+  run_unified_benchmarks base
+else
+  echo "Unified suite not selected at base revision; skipping Java build and measurement."
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Compare baselines with critcmp and format as a markdown comment
@@ -152,7 +182,11 @@ then
     | python3 benchmarks/ci/parse_critcmp.py)
 else
   printf 'false' > "$BENCH_REGRESSION_FILE"
-  COMPARISON=$'## Benchmark results: no Rust comparison\n\nNo matching Rust measurements on one or both revisions.'
+  if [[ "$SUITE" == unified ]]; then
+    COMPARISON=$'## Benchmark results\n\nRust suite not selected.'
+  else
+    COMPARISON=$'## Benchmark results: no Rust comparison\n\nNo matching Rust measurements on one or both revisions.'
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -166,7 +200,7 @@ SHORT_SHA="${HEAD_SHA:0:7}"
 # when the comment was last refreshed, so a reviewer can tell at a glance which
 # configuration produced the displayed numbers (the same comment is reused
 # across auto-trigger and /bench runs).
-SUMMARY="Commit: \`${SHORT_SHA}\` &middot; Trigger: ${TRIGGER:-auto-push}"
+SUMMARY="Suite: \`${SUITE}\` &middot; Commit: \`${SHORT_SHA}\` &middot; Trigger: ${TRIGGER:-auto-push}"
 [[ -n "$TAGS" ]]   && SUMMARY+=" &middot; Tags: \`${TAGS}\`"
 [[ -n "$FILTER" ]] && SUMMARY+=" &middot; Filter: \`${FILTER}\`"
 SUMMARY+=" &middot; Updated: $(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')"
