@@ -296,8 +296,9 @@ pub(crate) fn evolve_table_config(
     build_evolved_table_config(table_config, evolved_schema, new_max_column_id)
 }
 
-/// Writes `evolved_schema` and, if given, the new `delta.columnMapping.maxColumnId` to the
-/// metadata of `table_config`, and validates the result against the protocol.
+/// Returns a new configuration with `evolved_schema` and, if given, the new
+/// `delta.columnMapping.maxColumnId` in its metadata, and validates it against the protocol. This
+/// only builds the configuration in memory. It does not write anything.
 fn build_evolved_table_config(
     table_config: &TableConfiguration,
     evolved_schema: SchemaRef,

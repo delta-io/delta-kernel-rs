@@ -27,13 +27,11 @@ use crate::utils::require;
 
 /// Whether two schemas are equal including field metadata, with fields in the same order at every
 /// nesting level. [`StructType`] equality compares fields by name, so it ignores their order.
-#[cfg(feature = "declarative-plans")]
 pub(crate) fn schemas_identical(left: &StructType, right: &StructType) -> bool {
     std::ptr::eq(left, right) || (left == right && structs_equal_ignoring_metadata(left, right))
 }
 
 /// Compares field names, nullability, and ordered types, ignoring field metadata recursively.
-#[cfg(feature = "declarative-plans")]
 pub(crate) fn fields_equal_ignoring_metadata(left: &StructField, right: &StructField) -> bool {
     left.name() == right.name()
         && left.is_nullable() == right.is_nullable()
@@ -45,7 +43,6 @@ pub(crate) fn fields_equal_ignoring_metadata(left: &StructField, right: &StructF
 /// Field order, names, nullability, and type identity must match, including the distinction between
 /// structs, FILE, and Variant. UDT annotations must match; metadata within their SQL types is
 /// ignored.
-#[cfg(feature = "declarative-plans")]
 pub(crate) fn data_types_equal_ignoring_metadata(left: &DataType, right: &DataType) -> bool {
     match (left, right) {
         (DataType::Struct(left), DataType::Struct(right))
@@ -272,7 +269,6 @@ impl SchemaComparison for DataType {
 
 /// Compares struct fields in order by name, nullability, and type, ignoring field metadata
 /// recursively.
-#[cfg(feature = "declarative-plans")]
 fn structs_equal_ignoring_metadata(left: &StructType, right: &StructType) -> bool {
     left.num_fields() == right.num_fields()
         && left
@@ -285,7 +281,6 @@ fn structs_equal_ignoring_metadata(left: &StructType, right: &StructType) -> boo
 mod tests {
     use rstest::rstest;
 
-    #[cfg(feature = "declarative-plans")]
     use crate::schema::compare::schemas_identical;
     use crate::schema::compare::{Error, SchemaComparison, SchemaComparisonResult};
     use crate::schema::{
@@ -663,7 +658,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "declarative-plans")]
     #[rstest]
     #[case::same(
         schema! { nullable "a": LONG, nullable "s": { nullable "x": LONG, nullable "y": LONG } },

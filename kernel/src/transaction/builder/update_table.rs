@@ -9,7 +9,8 @@ use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
-use crate::schema::{DataType, SchemaRef, StructField, StructType};
+use crate::schema::compare::schemas_identical;
+use crate::schema::{SchemaRef, StructField};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
@@ -546,7 +547,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
             validate_schema_change_supported(&effective_table_config)?;
             let evolved = evolve_to_target_schema(&effective_table_config, &schema)?;
             has_target_schema_changes = is_alter
-                || !same_fields_in_order(
+                || !schemas_identical(
                     &read_snapshot.table_configuration().logical_schema(),
                     &evolved.logical_schema(),
                 );
@@ -601,34 +602,6 @@ fn try_new_update_table<MODE: ExecutionMode>(
             commit_timestamp,
         )
     })
-}
-
-/// Returns `true` if the two structs have equal fields in the same order, at all levels.
-/// `StructType` equality ignores the field order, and the schema string has no stable key order.
-fn same_fields_in_order(a: &StructType, b: &StructType) -> bool {
-    a.num_fields() == b.num_fields()
-        && a.fields().zip(b.fields()).all(|(a, b)| {
-            a.name() == b.name()
-                && a.is_nullable() == b.is_nullable()
-                && a.metadata() == b.metadata()
-                && same_type_in_order(a.data_type(), b.data_type())
-        })
-}
-
-fn same_type_in_order(a: &DataType, b: &DataType) -> bool {
-    match (a, b) {
-        (DataType::Struct(a), DataType::Struct(b)) => same_fields_in_order(a, b),
-        (DataType::Array(a), DataType::Array(b)) => {
-            a.contains_null() == b.contains_null()
-                && same_type_in_order(a.element_type(), b.element_type())
-        }
-        (DataType::Map(a), DataType::Map(b)) => {
-            a.value_contains_null() == b.value_contains_null()
-                && same_type_in_order(a.key_type(), b.key_type())
-                && same_type_in_order(a.value_type(), b.value_type())
-        }
-        _ => a == b,
-    }
 }
 
 fn apply_schema_changes(

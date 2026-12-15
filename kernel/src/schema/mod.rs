@@ -551,6 +551,15 @@ impl StructField {
         }
     }
 
+    /// Returns this field's `delta.columnMapping.id` annotation. Use it where every field must
+    /// already have an ID. Returns an internal error if the annotation is missing or is not a
+    /// number. It does not check the range or the uniqueness of the ID.
+    pub(crate) fn required_column_mapping_id(&self) -> KernelResult<i64> {
+        self.column_mapping_id().ok_or_else(|| {
+            KernelError::internal_error(format!("Field '{}' has no column mapping ID", self.name()))
+        })
+    }
+
     /// Returns this field's column default, parsed from its `CURRENT_DEFAULT`
     /// ([`ColumnMetadataKey::CurrentDefault`]) metadata, if present.
     ///

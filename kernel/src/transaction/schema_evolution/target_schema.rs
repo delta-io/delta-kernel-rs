@@ -1,5 +1,19 @@
 //! Changes the schema of a table to a target schema that the caller supplies.
 //!
+//! A schema change is valid only if data files written with the old schema still read correctly
+//! with the new one. Readers find columns by column mapping ID or physical name, so:
+//!
+//! - Reorder fields: old files read the same.
+//! - Make a field nullable: old files have no nulls, which stays valid.
+//! - Add a nullable column: old files read it as null.
+//! - Rename a column: old files read through the same ID and physical name.
+//! - Drop a column: its data is no longer read.
+//! - Widen a type, such as `int` to `long`: old values read as the wider type.
+//!
+//! Kernel rejects making a field non-nullable or moving it to a different parent, because old
+//! files can have nulls or keep the field under its old parent. Not all of the changes above are
+//! supported yet. See `with_schema`.
+//!
 //! Kernel matches the fields of the two schemas by column mapping ID, so the table must
 //! use column mapping. [`SchemaDiff`] finds the changes and [`validate_schema_diff`] checks
 //! them. A field that stays must keep its metadata.
@@ -149,11 +163,11 @@ fn validate_updated_field(update: &FieldUpdate) -> KernelResult<()> {
 fn validate_unchanged_metadata(current: &StructType, target: &StructType) -> KernelResult<()> {
     let mut current_by_id = HashMap::new();
     try_for_each_schema_field(current, &mut |field| {
-        current_by_id.insert(column_mapping_id(field)?, field);
+        current_by_id.insert(field.required_column_mapping_id()?, field);
         Ok(())
     })?;
     try_for_each_schema_field(target, &mut |field| {
-        let Some(current) = current_by_id.get(&column_mapping_id(field)?) else {
+        let Some(current) = current_by_id.get(&field.required_column_mapping_id()?) else {
             return Ok(());
         };
         require!(
@@ -169,14 +183,6 @@ fn validate_unchanged_metadata(current: &StructType, target: &StructType) -> Ker
 }
 
 // === Helpers ===
-
-/// Returns the column mapping ID of `field`. [`SchemaDiff::new`] makes sure that each field has
-/// an ID, so an error here is an internal error.
-fn column_mapping_id(field: &StructField) -> KernelResult<i64> {
-    field.column_mapping_id().ok_or_else(|| {
-        KernelError::internal_error(format!("Field '{}' has no column mapping ID", field.name()))
-    })
-}
 
 /// Calls `f` for each struct field in `schema`, at all levels. Stops at the first error.
 fn try_for_each_schema_field<'s>(

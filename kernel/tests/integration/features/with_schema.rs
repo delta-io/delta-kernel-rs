@@ -1,20 +1,31 @@
 //! Integration tests for `with_schema`, which changes a table to a complete target schema.
 
+use std::io::Cursor;
 use std::sync::Arc;
 
+use delta_kernel::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use delta_kernel::arrow::json::writer::JsonArray;
+use delta_kernel::arrow::json::{ReaderBuilder, WriterBuilder};
 use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
     StructType, schema_ref,
 };
 use delta_kernel::snapshot::{Snapshot, SnapshotRef};
 use delta_kernel::transaction::{Transaction, UpdateTable, UpdateTableOperation};
-use delta_kernel::{Engine, Result};
+use delta_kernel::{Engine, KernelError, Result};
 use rstest::rstest;
+use serde_json::{Value, json};
+use test_utils::delta_kernel_default_engine::DefaultEngine;
+use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
     assert_result_error_with_message, create_table_and_load_snapshot, read_actions_from_commit,
-    test_table_setup,
+    read_scan, test_table_setup,
 };
+
+type TestEngine = Arc<DefaultEngine<TokioBackgroundExecutor>>;
 
 fn committer() -> Box<FileSystemCommitter> {
     Box::new(FileSystemCommitter::new())
@@ -116,18 +127,86 @@ fn cm_table(
     create_table_and_load_snapshot(table_path, base_schema(), engine, &properties)
 }
 
+/// Commits a `Write` that sets `target`, if given, and writes `rows`, one JSON object per line.
+async fn write_rows(
+    snapshot: &SnapshotRef,
+    engine: &TestEngine,
+    target: Option<StructType>,
+    rows: &str,
+) -> Result<SnapshotRef> {
+    let mut builder =
+        snapshot
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true);
+    if let Some(target) = target {
+        builder = builder.with_schema(Arc::new(target));
+    }
+    let mut txn = builder.build(engine.as_ref(), committer())?;
+    let context = txn.write_state()?.write_context_builder().build()?;
+    let arrow_schema: ArrowSchemaRef = Arc::new(
+        context
+            .logical_data_schema()
+            .as_ref()
+            .try_into_arrow()
+            .map_err(KernelError::from)?,
+    );
+    let batch = ReaderBuilder::new(arrow_schema)
+        .build(Cursor::new(rows))
+        .map_err(KernelError::from)?
+        .next()
+        .expect("at least one row")
+        .map_err(KernelError::from)?;
+    let adds = engine
+        .write_parquet(&ArrowEngineData::new(batch), &context)
+        .await?;
+    txn.add_files(adds);
+    Ok(txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot())
+}
+
+/// Reads `columns` of all rows in the latest version, as JSON objects sorted by their text.
+fn read_rows(table_path: &str, engine: &TestEngine, columns: &[&str]) -> Result<Vec<Value>> {
+    let snapshot = Snapshot::builder_for(table_path).build(engine.as_ref())?;
+    let mut rows = Vec::new();
+    for batch in read_scan(&snapshot.scan_builder().build()?, engine.clone())? {
+        let indices: Vec<_> = columns
+            .iter()
+            .map(|column| batch.schema().index_of(column).unwrap())
+            .collect();
+        let mut writer = WriterBuilder::new()
+            .with_explicit_nulls(true)
+            .build::<_, JsonArray>(Vec::new());
+        writer
+            .write(&batch.project(&indices).map_err(KernelError::from)?)
+            .map_err(KernelError::from)?;
+        writer.finish().map_err(KernelError::from)?;
+        rows.extend(serde_json::from_slice::<Vec<Value>>(&writer.into_inner()).unwrap());
+    }
+    rows.sort_by_key(Value::to_string);
+    Ok(rows)
+}
+
+fn parse_rows(rows: &[&str]) -> Vec<Value> {
+    let mut rows: Vec<Value> = rows
+        .iter()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    rows.sort_by_key(Value::to_string);
+    rows
+}
+
 // === Successful evolution ===
 
 #[rstest]
-#[case::field("id")]
-#[case::array_element("arr")]
-#[case::map_value("m")]
+#[case::field("id", r#"{"id": null, "arr": [2], "m": {"a": 2}}"#)]
+#[case::array_element("arr", r#"{"id": 2, "arr": [null], "m": {"a": 2}}"#)]
+#[case::map_value("m", r#"{"id": 2, "arr": [2], "m": {"a": null}}"#)]
 #[tokio::test]
 async fn with_schema_relaxing_nullability_writes_metadata_in_a_data_operation(
     #[case] column: &str,
+    #[case] new_row: &str,
 ) -> Result<()> {
     // GIVEN: a table with a required field, an array without null elements, and a map without
-    // null values
+    // null values, and a row in it
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = Arc::new(StructType::try_new([
         StructField::not_null("id", DataType::INTEGER),
@@ -143,9 +222,11 @@ async fn with_schema_relaxing_nullability_writes_metadata_in_a_data_operation(
         engine.as_ref(),
         &[("delta.columnMapping.mode", "name")],
     )?;
+    let old_row = r#"{"id": 1, "arr": [1], "m": {"a": 1}}"#;
+    let v1 = write_rows(&v0, &engine, None, old_row).await?;
 
-    // WHEN: a data operation makes `column` nullable
-    let target = map_field(&v0.schema(), column, |field| match field.data_type() {
+    // WHEN: a data operation makes `column` nullable and writes a row with a null there
+    let target = map_field(&v1.schema(), column, |field| match field.data_type() {
         DataType::Array(_) => with_data_type(field, ArrayType::new(DataType::INTEGER, true)),
         DataType::Map(_) => with_data_type(
             field,
@@ -156,21 +237,20 @@ async fn with_schema_relaxing_nullability_writes_metadata_in_a_data_operation(
             ..field.clone()
         },
     });
-    let post = v0
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_schema(Arc::new(target.clone()))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let post = write_rows(&v1, &engine, Some(target.clone()), new_row).await?;
 
-    // THEN: the commit has a Metadata action, and a fresh snapshot has the nullable type
+    // THEN: the commit has a Metadata action, a fresh snapshot has the nullable type, and both
+    // rows read back
     assert_eq!(
-        read_actions_from_commit(post.table_root(), 1, "metaData")?.len(),
+        read_actions_from_commit(post.table_root(), 2, "metaData")?.len(),
         1
     );
     let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(fresh.schema().as_ref(), &target);
+    assert_eq!(
+        read_rows(&table_path, &engine, &["id", "arr", "m"])?,
+        parse_rows(&[old_row, new_row])
+    );
     Ok(())
 }
 
@@ -306,13 +386,17 @@ fn field_paths_in_order(schema: &StructType) -> Vec<String> {
 }
 
 #[rstest]
-#[case::top_level(DataType::INTEGER)]
-#[case::nested_struct(xy_struct().into())]
-#[case::array_element(ArrayType::new(xy_struct(), true).into())]
-#[case::map_value(MapType::new(DataType::STRING, xy_struct(), true).into())]
+#[case::top_level(DataType::INTEGER, |x, _| json!(x))]
+#[case::nested_struct(xy_struct().into(), |x, y| json!({"x": x, "y": y}))]
+#[case::array_element(ArrayType::new(xy_struct(), true).into(), |x, y| json!([{"x": x, "y": y}]))]
+#[case::map_value(
+    MapType::new(DataType::STRING, xy_struct(), true).into(),
+    |x, y| json!({"k": {"x": x, "y": y}})
+)]
 #[tokio::test]
 async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation(
     #[case] column_type: DataType,
+    #[case] value: fn(i32, i32) -> Value,
 ) -> Result<()> {
     // GIVEN: a table with a column `c` of `column_type`, and a variant and a file column
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -328,31 +412,33 @@ async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation(
         engine.as_ref(),
         &[("delta.columnMapping.mode", "name")],
     )?;
+    let old_row = json!({"id": 1, "c": value(1, 2)}).to_string();
+    let v1 = write_rows(&v0, &engine, None, &old_row).await?;
 
-    // WHEN: a data operation sets the same fields in a different order. For a struct column, only
-    // the fields inside the struct change order.
+    // WHEN: a data operation sets the same fields in a different order and writes a row. For a
+    // struct column, only the fields inside the struct change order.
     let reordered = if matches!(
-        v0.schema().field("c").unwrap().data_type(),
+        v1.schema().field("c").unwrap().data_type(),
         DataType::Primitive(_)
     ) {
-        StructType::try_new(v0.schema().fields().cloned().rev())?
+        StructType::try_new(v1.schema().fields().cloned().rev())?
     } else {
-        map_field(&v0.schema(), "c", |field| {
+        map_field(&v1.schema(), "c", |field| {
             with_data_type(field, with_struct_fields_reversed(field.data_type()))
         })
     };
-    let post = v0
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_schema(Arc::new(reordered.clone()))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let new_row = json!({"id": 2, "c": value(3, 4)}).to_string();
+    let post = write_rows(&v1, &engine, Some(reordered.clone()), &new_row).await?;
 
-    // THEN: the commit has a Metadata action, and a fresh snapshot has the new order
+    // THEN: the commit has a Metadata action, a fresh snapshot has the new order, and each row
+    // reads back with its own values
     assert_eq!(
-        read_actions_from_commit(post.table_root(), 1, "metaData")?.len(),
+        read_actions_from_commit(post.table_root(), 2, "metaData")?.len(),
         1
+    );
+    assert_eq!(
+        read_rows(&table_path, &engine, &["id", "c"])?,
+        parse_rows(&[&old_row, &new_row])
     );
     let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(
