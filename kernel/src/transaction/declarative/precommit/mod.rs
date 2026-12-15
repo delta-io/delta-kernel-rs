@@ -3,8 +3,8 @@
 //! The main components of this module are:
 //!
 //! 1. A shared plan builder ([`build_plan`]) which unions staged inputs and feeds them to checks.
-//! 2. Row-level checks ([`StagedDataCheck`]) which read the shared input schema and project errors
-//!    into fixed result slots declared in [`CheckResults`].
+//! 2. Checks ([`StagedDataCheck`]) which read staged rows or aggregates and project errors into
+//!    fixed result slots declared in [`CheckResults`].
 //! 3. A shared validation function ([`validate_result`]) which interprets the typed summary using
 //!    the selected checks.
 //!
@@ -14,9 +14,11 @@
 //!
 //! 1. Validate staged schemas and select common input fields plus the table's statistics subtree,
 //!    then UNION staged adds and removes into a single input stream.
-//! 2. PROJECT a nullable error struct for each check, using its `project_error` expression.
-//!    Disabled checks retain their result slots with a null error struct.
-//! 3. AGGREGATE into a single summary row, taking the FIRST_NON_NULL error struct for each check.
+//! 2. Evaluate row checks together on the shared input. Each aggregate check branches from that
+//!    input with its own grouping keys and aggregates before evaluating `project_error`.
+//! 3. PROJECT each branch into the common error schema, with nulls for checks from other branches
+//!    and disabled checks, then UNION the branches.
+//! 4. AGGREGATE into a single summary row, taking the FIRST_NON_NULL error struct for each check.
 //!
 //! The plan output is decoded into [`CheckResults`]. A null error struct means the check passed;
 //! a present error struct means it failed, even when all its fields are null. [`validate_result`]
@@ -27,24 +29,27 @@ mod checks;
 use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
-    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NoClusteringProviderCheck,
-    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, DeletionVectorFieldsCheck,
+    FileActionUniquenessCheck, NoClusteringProviderCheck, NumRecordsCheck, PartitionValuesCheck,
+    RemoveFileFieldsCheck,
 };
 use checks::{
-    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, NoClusteringProviderError,
-    NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
+    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, DeletionVectorFieldsError,
+    FileActionUniquenessError, NoClusteringProviderError, NumRecordsError, PartitionValuesError,
+    RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use crate::expressions::{ColumnName, Expression, StructData, null_lit};
-use crate::plans::ir::nodes::{Agg, Aggregate};
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::expressions::{ColumnName, Expression, StructData, col, null_lit};
+use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
 use crate::scan::log_replay::CLUSTERING_PROVIDER_NAME;
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::StructPatchBuilder;
-use crate::transaction::optional_add_files_field_names;
-use crate::{KernelError, KernelResult};
+use crate::transaction::{optional_add_files_field_names, optional_remove_files_field_names};
+use crate::{Error, KernelError, KernelResult, Result};
 
 /// Checks selected from the transaction's effective configuration, in validation order.
 pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
@@ -55,29 +60,41 @@ pub(super) struct CheckResults {
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
     partition_values: Option<PartitionValuesError>,
+    deletion_vector_fields: Option<DeletionVectorFieldsError>,
+    file_action_uniqueness: Option<FileActionUniquenessError>,
     no_clustering_provider: Option<NoClusteringProviderError>,
     append_only: Option<AppendOnlyError>,
     num_records: Option<NumRecordsError>,
     clustering_stats: Option<ClusteringStatsError>,
 }
 
-/// Defines a row-level pre-commit rule over the shared input schema.
+/// Defines a pre-commit rule over staged rows or aggregates of the shared input.
 ///
 /// Each check projects a null error struct if the check passed, or a present error struct if the
 /// check failed, even when all error fields are null.
 ///
-/// A check's inputs must be present in [`INPUT_SCHEMA`]. Its [`NAME`](Self::NAME) must match its
-/// camelCase schema field in [`CheckResults`].
+/// By default, `project_error` reads [`INPUT_SCHEMA`]. A check may supply an
+/// [`aggregate`](Self::aggregate) to evaluate its error expression on grouped or global results
+/// instead. Aggregate checks have independent namespaces and share the same input plan DAG.
+/// A check's [`NAME`](Self::NAME) must match its camelCase schema field in [`CheckResults`].
 pub(super) trait StagedDataCheck {
     /// Typed details from a failing row, with conversion and schema derived from its fields.
     type ErrorInfo: TryFrom<StructData, Error = KernelError> + ToSchema;
 
     /// The camelCase schema field name in [`CheckResults`].
     const NAME: &'static str;
+    /// Optionally aggregates the common input before evaluating `project_error`.
+    ///
+    /// Build from `input_schema` using [`Aggregate::group_by`] for grouped checks or
+    /// [`Aggregate::ungrouped`] for transaction-wide checks such as total counts. The error
+    /// expression must reference the aggregate's output columns. `None` evaluates staged rows.
+    fn aggregate(&self, _input_schema: SchemaRef) -> Option<AggregateBuilder> {
+        None
+    }
     /// Returns a null error struct for a passing row or a present error struct for a failing row.
     fn project_error(&self) -> Expression;
     /// Constructs an error from this check's typed failure payload.
-    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
+    fn build_error(sample: &Self::ErrorInfo) -> Result<Error>;
     /// Selects this check's typed failure payload.
     fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo>;
 }
@@ -86,11 +103,13 @@ pub(super) trait StagedDataCheck {
 pub(super) trait DynStagedDataCheck {
     /// Returns this check's camelCase schema field name in [`CheckResults`].
     fn name(&self) -> &'static str;
+    /// Returns an optional aggregation to run before projecting this check's errors.
+    fn aggregate(&self, input_schema: SchemaRef) -> Option<AggregateBuilder>;
     /// Returns an expression which projects a null error struct if the check passed, or a present
     /// error struct if the check failed.
     fn project_error(&self) -> Expression;
     /// Builds an error from this check's selected payload.
-    fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>>;
+    fn error(&self, results: &CheckResults) -> Result<Option<Error>>;
 }
 
 impl<C: StagedDataCheck> DynStagedDataCheck for C {
@@ -98,11 +117,15 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
         C::NAME
     }
 
+    fn aggregate(&self, input_schema: SchemaRef) -> Option<AggregateBuilder> {
+        StagedDataCheck::aggregate(self, input_schema)
+    }
+
     fn project_error(&self) -> Expression {
         StagedDataCheck::project_error(self)
     }
 
-    fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
+    fn error(&self, results: &CheckResults) -> Result<Option<Error>> {
         C::slot(results).map(C::build_error).transpose()
     }
 }
@@ -128,14 +151,23 @@ pub(super) fn build_plan(
             .field_at(&ColumnName::new([check.name()]))
             .map_err(|_| invalid_summary(format!("Unknown check: {:?}", check.name())))?;
     }
-    let expressions = schema.fields().map(|field| {
-        checks
-            .iter()
-            .find(|check| check.name() == field.name())
-            .map(|check| check.project_error())
-            .unwrap_or_else(|| null_lit(field.data_type().clone()))
-    });
-    let input = input.project(Expression::struct_from(expressions), schema.clone())?;
+    let mut branches = Vec::new();
+    let mut row_errors = Vec::new();
+    for check in checks {
+        let error = (check.name(), check.project_error());
+        if let Some(aggregate) = check.aggregate(input.schema().clone()) {
+            branches.push(project_errors(
+                input.clone().aggregate(aggregate)?,
+                &[error],
+            )?);
+        } else {
+            row_errors.push(error);
+        }
+    }
+    if !row_errors.is_empty() {
+        branches.push(project_errors(input, &row_errors)?);
+    }
+    let input = PlanBuilder::union_all(branches)?;
 
     let mut aggregate = Aggregate::ungrouped(schema.clone());
     for field in schema.fields() {
@@ -149,13 +181,27 @@ pub(super) fn build_plan(
 pub(super) fn validate_result(
     result: CheckResults,
     checks: &[Box<dyn DynStagedDataCheck>],
-) -> KernelResult<()> {
+) -> Result<()> {
     for check in checks {
         if let Some(error) = check.error(&result)? {
             return Err(error);
         }
     }
     Ok(())
+}
+
+// Converts (error name, error expression) pairs into CheckResults' schema: one column per error
+// struct, with NULL for checks not represented by this branch.
+fn project_errors(input: PlanBuilder, errors: &[(&str, Expression)]) -> KernelResult<PlanBuilder> {
+    let schema = CheckResults::schema_ref();
+    let expressions = schema.fields().map(|field| {
+        errors
+            .iter()
+            .find(|(name, _)| *name == field.name())
+            .map(|(_, expression)| expression.clone())
+            .unwrap_or_else(|| null_lit(field.data_type().clone()))
+    });
+    input.project(Expression::struct_from(expressions), schema.clone())
 }
 
 fn build_input(
@@ -183,6 +229,7 @@ fn build_input(
         let row = Expression::struct_from([
             project_action(relation, add_fields),
             null_lit(remove_type.clone()),
+            col!("path"),
         ]);
         inputs.push(relation_input(
             relation,
@@ -196,8 +243,15 @@ fn build_input(
         let row = Expression::struct_from([
             null_lit(add_type.clone()),
             project_action(relation, remove_fields),
+            col!("path"),
         ]);
-        inputs.push(relation_input(relation, row, remove_fields, &[], &schema)?);
+        inputs.push(relation_input(
+            relation,
+            row,
+            remove_fields,
+            &optional_remove_files_field_names(),
+            &schema,
+        )?);
     }
     if inputs.is_empty() {
         PlanBuilder::values(schema, vec![])
@@ -261,11 +315,14 @@ static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         nullable "modificationTime": LONG,
         nullable "stats": { nullable "numRecords": LONG },
         nullable CLUSTERING_PROVIDER_NAME: STRING,
+        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
     },
     nullable "remove": {
         nullable "path": STRING,
         nullable "size": LONG,
+        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
     },
+    nullable "path": STRING,
 };
 
 #[cfg(test)]

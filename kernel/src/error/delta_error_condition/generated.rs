@@ -30,6 +30,8 @@ pub enum DeltaErrorCondition {
     DeltaDeletionVectorSizeMismatch,
     /// `DELTA_DOMAIN_METADATA_NOT_SUPPORTED` (SQLSTATE `0A000`).
     DeltaDomainMetadataNotSupported,
+    /// `DELTA_DUPLICATE_ACTIONS_FOUND` (SQLSTATE `2D521`).
+    DeltaDuplicateActionsFound,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA` (SQLSTATE `42711`).
     DeltaDuplicateColumnsFoundExistingSchema,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS` (SQLSTATE `42711`).
@@ -124,6 +126,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("0A000"),
                 parameter_names: &["domainNames"],
                 message_template: "Detected DomainMetadata action(s) for domains <domainNames>, but DomainMetadataTableFeature is not enabled.",
+            },
+            Self::DeltaDuplicateActionsFound => ConditionMetadata {
+                name: "DELTA_DUPLICATE_ACTIONS_FOUND",
+                sql_state: Some("2D521"),
+                parameter_names: &["actionType", "path", "conflictingPath"],
+                message_template: "File operation '<actionType>' for path <path> was specified several times.\nIt conflicts with <conflictingPath>. \nIt is not valid for multiple file operations with the same path to exist in a single commit.",
             },
             Self::DeltaDuplicateColumnsFoundExistingSchema => ConditionMetadata {
                 name: "DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA",

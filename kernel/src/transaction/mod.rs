@@ -19,6 +19,8 @@ use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
+#[cfg(feature = "declarative-plans")]
+use crate::scan::log_replay::DELETION_VECTOR_NAME;
 use crate::scan::log_replay::STATS_NAME;
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::collation_utils::valid_versioned_collation_identifier;
@@ -163,11 +165,18 @@ static ADD_FILE_CLUSTERING_PROVIDER_FIELD: LazyLock<StructField> =
 
 /// Returns the optional staged add-file column names.
 #[cfg(feature = "declarative-plans")]
-pub(crate) fn optional_add_files_field_names() -> [&'static str; 2] {
+pub(crate) fn optional_add_files_field_names() -> [&'static str; 3] {
     [
         ADD_FILE_TAGS_FIELD.name(),
         ADD_FILE_CLUSTERING_PROVIDER_FIELD.name(),
+        DELETION_VECTOR_NAME,
     ]
+}
+
+/// Returns the optional staged remove-file column names.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn optional_remove_files_field_names() -> [&'static str; 1] {
+    [DELETION_VECTOR_NAME]
 }
 
 static TAGS_ADD_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {

@@ -215,6 +215,27 @@ impl DeltaError {
         )
     }
 
+    /// Reports conflicting file operations in a single commit.
+    ///
+    /// `action_type` identifies the repeated or conflicting action, such as `add` or `remove`.
+    /// The paths identify the operation being rejected and the operation it conflicts with.
+    pub fn duplicate_file_actions(
+        action_type: &str,
+        path: &str,
+        conflicting_path: &str,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDuplicateActionsFound,
+            vec![
+                DeltaErrorParameter::new("actionType", action_type),
+                DeltaErrorParameter::new("path", path),
+                DeltaErrorParameter::new("conflictingPath", conflicting_path),
+            ],
+            source,
+        )
+    }
+
     /// Reports an active file's partition value that cannot be read as the expected type.
     pub fn failed_cast_partition_value(
         value: &str,
@@ -851,6 +872,7 @@ mod tests {
         "table/_delta_log/00000000000000000001.json", 2, None, None, source
     ))]
     #[case::invalid_version(|source| DeltaError::invalid_version(-1, source))]
+    #[case::duplicate_files(|source| DeltaError::duplicate_file_actions("add", "part", "part", source))]
     #[case::duplicate_partition(|source| DeltaError::duplicate_partition_column("p", source))]
     #[case::domains(|source| DeltaError::domain_metadata_not_supported(
         ["app.first", "app.second"].map(String::from), source
@@ -895,6 +917,35 @@ mod tests {
             "none" => assert!(error.source().is_none()),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn duplicate_file_actions_reports_catalog_metadata() {
+        let error = DeltaError::duplicate_file_actions("add", "part", "./part", None);
+        assert_eq!(
+            error.condition(),
+            DeltaErrorCondition::DeltaDuplicateActionsFound
+        );
+        assert_eq!(error.sql_state(), Some("2D521"));
+        assert_eq!(
+            error
+                .parameters()
+                .iter()
+                .map(|parameter| (parameter.name(), parameter.value()))
+                .collect::<Vec<_>>(),
+            [
+                ("actionType", "add"),
+                ("path", "part"),
+                ("conflictingPath", "./part")
+            ],
+        );
+        assert_eq!(
+            error.message(),
+            "File operation 'add' for path part was specified several times.\n\
+             It conflicts with ./part. \n\
+             It is not valid for multiple file operations with the same path to exist in a \
+             single commit."
+        );
     }
 
     #[rstest]
