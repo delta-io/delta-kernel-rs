@@ -343,10 +343,13 @@ class BenchmarkScriptTests(unittest.TestCase):
     def test_java_only_selection_still_reports_both_jdks(self):
         # GIVEN: Java matches cases while Criterion has no matching measurements.
         from test_unified_benchmarks import MOCK_TOOL as JAVA_TOOL
+        from test_unified_benchmarks import POM
 
         module = self.repository / "unified-kernel"
         (module / "benchmarks").mkdir(parents=True)
-        (module / "benchmarks" / "pom.xml").touch()
+        (module / "benchmarks" / "pom.xml").write_text(
+            POM.format(artifact="unified-kernel-benchmarks")
+        )
         (module / "rust-kernel-revision").write_text(self.base_sha)
         (module / "build-native.sh").write_text("exit 0\n")
         self.git("add", ".")

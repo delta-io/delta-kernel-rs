@@ -33,7 +33,22 @@ run_unified_benchmarks() {
     mvn --batch-mode --no-transfer-progress -f unified-kernel/benchmarks/pom.xml clean package
   ) > "$output/build.log" 2>&1 || { cat "$output/build.log"; return 1; }
 
-  local jar="$PWD/unified-kernel/benchmarks/target/unified-kernel-benchmarks-0.0.1-SNAPSHOT.jar"
+  # Resolve each revision's coordinates so older bases can retain their artifact name.
+  local jar
+  jar=$(python3 - <<'PYJAR'
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+module = Path("unified-kernel/benchmarks")
+pom = ET.parse(module / "pom.xml").getroot()
+namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+artifact = pom.findtext("m:artifactId", namespaces=namespace)
+version = pom.findtext("m:version", namespaces=namespace)
+if not artifact or not version:
+    raise ValueError("Benchmark POM must declare artifactId and version")
+print((module / "target" / f"{artifact}-{version}.jar").resolve())
+PYJAR
+  )
   # --list is supported by the original suite. Select exact JMH parameters
   # here rather than requiring a newer launcher option on the base revision.
   "$BENCH_JAVA17_HOME/bin/java" -jar "$jar" --list > "$output/cases.txt"

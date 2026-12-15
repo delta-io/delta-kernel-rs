@@ -11,6 +11,15 @@ import unittest
 
 import parse_jmh
 
+POM = """\
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>delta.io</groupId>
+  <artifactId>{artifact}</artifactId>
+  <version>0.0.1-SNAPSHOT</version>
+</project>
+"""
+
 MOCK_TOOL = """\
 import json
 import os
@@ -74,7 +83,8 @@ class UnifiedBenchmarkTests(unittest.TestCase):
         ).strip()
         module = self.repository / "unified-kernel"
         (module / "benchmarks").mkdir(parents=True)
-        (module / "benchmarks" / "pom.xml").touch()
+        self.pom = module / "benchmarks" / "pom.xml"
+        self.pom.write_text(POM.format(artifact="delta-unified-kernel-benchmarks"))
         (module / "rust-kernel-revision").write_text(self.native_revision)
         (module / "build-native.sh").write_text("exit 0\n")
         self.calls = self.root / "calls.jsonl"
@@ -120,11 +130,23 @@ class UnifiedBenchmarkTests(unittest.TestCase):
 
     def test_original_launcher_regex_selection_and_both_jdks_are_isolated(self):
         # WHEN: both revisions run with a regex and the original launcher API.
-        for phase in ("changes", "base"):
+        for phase, artifact in (
+            ("changes", "delta-unified-kernel-benchmarks"),
+            ("base", "unified-kernel-benchmarks"),
+        ):
+            self.pom.write_text(POM.format(artifact=artifact))
             completed = self.run_phase(phase, "snapshotLatest|readMetadata")
             self.assertEqual(completed.returncode, 0, completed.stderr)
         # THEN: exact case parameters, runtimes, flags and phase output remain separate.
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        listed = [call for call in calls if call["tool"] == "java" and "--list" in call["args"]]
+        self.assertEqual(
+            [Path(call["args"][call["args"].index("-jar") + 1]).name for call in listed],
+            [
+                "delta-unified-kernel-benchmarks-0.0.1-SNAPSHOT.jar",
+                "unified-kernel-benchmarks-0.0.1-SNAPSHOT.jar",
+            ],
+        )
         measured = [call for call in calls if call["tool"] == "java" and "-rff" in call["args"]]
         self.assertEqual(len(measured), 4)
         self.assertEqual(
@@ -154,7 +176,7 @@ class UnifiedBenchmarkTests(unittest.TestCase):
         self.assertIn("unavailable", completed.stdout)
         self.assertFalse(self.calls.exists())
         (self.repository / "unified-kernel" / "benchmarks").mkdir(parents=True)
-        (self.repository / "unified-kernel" / "benchmarks" / "pom.xml").touch()
+        self.pom.write_text(POM.format(artifact="delta-unified-kernel-benchmarks"))
         (self.repository / "unified-kernel" / "rust-kernel-revision").write_text(
             self.native_revision
         )
