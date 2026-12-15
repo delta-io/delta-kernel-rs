@@ -93,6 +93,7 @@ pub enum FFIKernelError {
     UnsupportedReferencedFilePathError = 58,
     OriginalCommitsUnavailable = 59,
     StatsValidationError = 60,
+    CommitVersionGap = 61,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -130,6 +131,7 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::MissingData(_) => FFIKernelError::MissingDataError,
             KernelError::EmptyLog => FFIKernelError::EmptyLogError,
             KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
+            KernelError::CommitVersionGap { .. } => FFIKernelError::CommitVersionGap,
             KernelError::OriginalCommitsUnavailable { .. } => {
                 FFIKernelError::OriginalCommitsUnavailable
             }
@@ -417,6 +419,7 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::MissingVersionError
             | FFIKernelError::OriginalCommitsUnavailable
             | FFIKernelError::UnpublishedVersionError
+            | FFIKernelError::CommitVersionGap
             | FFIKernelError::StartVersionNotFound) => {
                 KernelError::generic(format!("engine execution error ({code:?}): {message}"))
             }

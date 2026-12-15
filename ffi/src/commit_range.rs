@@ -1470,7 +1470,7 @@ mod tests {
         None,
         true,
         &[0, 1],
-        Some("Table version 2 is missing or unavailable for this log operation.")
+        Some("Expected commit version 2, but the next available commit is 3.")
     )]
     #[case::fail_on_data_loss_ends_without_proven_gap(vec![0, 1], Some(2), true, &[0, 1], None)]
     #[case::fail_on_data_loss_reports_proven_missing_end_version(
@@ -1478,7 +1478,7 @@ mod tests {
         Some(2),
         true,
         &[0, 1],
-        Some("Table version 2 is missing or unavailable for this log operation.")
+        Some("Expected commit version 2, but the next available commit is 3.")
     )]
     #[tokio::test]
     async fn test_commit_range_commit_files_relaxed_range_with_gap(
@@ -1537,7 +1537,7 @@ mod tests {
         match expected_error {
             Some(message) => assert_extern_result_error_with_message(
                 last,
-                FFIKernelError::MissingVersionError,
+                FFIKernelError::CommitVersionGap,
                 Some(message),
             ),
             None => assert!(!ok_or_panic(last)),

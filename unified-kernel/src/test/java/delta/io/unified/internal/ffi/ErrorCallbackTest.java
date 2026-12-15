@@ -29,7 +29,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import delta.io.unified.exceptions.CommitVersionGapException;
+import delta.io.unified.exceptions.KernelError;
 import delta.io.unified.exceptions.RustKernelException;
+import delta.io.unified.internal.ffi.bindings.CommitVersionGapErrorInfo;
 import delta.io.unified.internal.ffi.bindings.ExternResultUsize;
 import delta.io.unified.internal.ffi.bindings.FfiScope;
 import delta.io.unified.internal.ffi.bindings.KernelErrorInfo;
@@ -73,6 +76,25 @@ class ErrorCallbackTest {
             assertEquals(0, error.etype());
             assertEquals("kernel_visit_field_primitive: unknown kind", error.getMessage());
             assertFalse(callback.hadError());
+        }
+    }
+
+    @Test
+    void commitVersionGapCopiesBothVersionsBeforeTheCallbackReturns() {
+        try (FfiScope owner = FfiScope.confined()) {
+            ErrorCallback callback = new ErrorCallback(owner, FfiRuntime.runtime());
+            try (FfiScope input = FfiScope.confined()) {
+                CommitVersionGapErrorInfo gap = new CommitVersionGapErrorInfo(FfiRuntime.runtime());
+                gap.useMemory(input.alloc(Struct.size(gap)).pointer());
+                gap.base.code.set(KernelError.CommitVersionGap.discriminant());
+                gap.expected_version.set(2);
+                gap.observed_version.set(5);
+                assertNotNull(callback.captureKernel(Struct.getMemory(gap)));
+            }
+            CommitVersionGapException error = assertInstanceOf(
+                CommitVersionGapException.class, callback.toException("commit_files_next"));
+            assertEquals(2, error.getExpectedVersion());
+            assertEquals(5, error.getObservedVersion());
         }
     }
 

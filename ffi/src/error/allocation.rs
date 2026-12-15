@@ -18,7 +18,9 @@ use crate::{FfiSlice, KernelStringSlice, OptionalValue, kernel_string_slice};
 /// Kernel error code and diagnostic details.
 ///
 /// Use the code to classify the error. Diagnostic text is unredacted and may contain user data.
-/// All strings and arrays are borrowed for the allocation callback.
+/// All strings and arrays are borrowed for the allocation callback. When the code is
+/// [`FFIKernelError::CommitVersionGap`], the callback may cast the pointer to
+/// [`CommitVersionGapErrorInfo`] to read the expected and observed commit versions.
 #[repr(C)]
 pub struct KernelErrorInfo {
     /// Numeric code identifying the kind of Kernel error.
@@ -32,6 +34,17 @@ pub struct KernelErrorInfo {
     /// Each entry uses the source's `Display` output. A [`KernelError::Backtraced`] source
     /// includes its own backtrace and is followed by its inner error, so messages can repeat.
     pub sources: FfiSlice<KernelStringSlice>,
+}
+
+/// Kernel error descriptor passed to the allocation callback for a proven commit version gap.
+#[repr(C)]
+pub struct CommitVersionGapErrorInfo {
+    /// Common descriptor at offset zero.
+    pub base: KernelErrorInfo,
+    /// First expected commit version that was missing.
+    pub expected_version: u64,
+    /// First later commit observed in the listing.
+    pub observed_version: u64,
 }
 
 /// Delta catalog condition and diagnostic details.
@@ -112,11 +125,20 @@ impl ErrorAllocators {
             .map(|source| kernel_string_slice!(source))
             .collect();
         let descriptor = KernelErrorInfo {
-            code: error.into(),
+            code: (&error).into(),
             message: kernel_string_slice!(message),
             sources: unsafe { FfiSlice::new_unsafe(&source_slices) },
         };
-        unsafe { (self.allocate_kernel_error)(self.context, &descriptor) }
+        if let KernelError::CommitVersionGap { expected, observed } = error.without_backtrace() {
+            let gap = CommitVersionGapErrorInfo {
+                base: descriptor,
+                expected_version: *expected,
+                observed_version: *observed,
+            };
+            unsafe { (self.allocate_kernel_error)(self.context, std::ptr::from_ref(&gap).cast()) }
+        } else {
+            unsafe { (self.allocate_kernel_error)(self.context, &descriptor) }
+        }
     }
 
     /// Calls the callback for `error` and returns its pointer unchanged, including NULL.
@@ -191,7 +213,9 @@ mod tests {
     use delta_kernel::{BoxedError, DeltaError, DeltaErrorCondition, Engine, Error, KernelError};
     use rstest::rstest;
 
-    use super::{DeltaErrorInfo, ErrorAllocators, KernelErrorInfo};
+    use super::{
+        CommitVersionGapErrorInfo, DeltaErrorInfo, ErrorAllocators, FFIKernelError, KernelErrorInfo,
+    };
     use crate::error::{AllocateError, ExternResult, IntoExternResult};
     use crate::{
         ExternEngine, KernelStringSlice, OptionalValue, allocate_kernel_string, kernel_string_slice,
@@ -201,6 +225,7 @@ mod tests {
 
     #[derive(Default)]
     struct Capture {
+        gap_versions: Option<(u64, u64)>,
         fields: Vec<(String, String)>,
         backtrace: Option<String>,
         sources: Vec<String>,
@@ -223,8 +248,13 @@ mod tests {
         context: *mut c_void,
         error: *const KernelErrorInfo,
     ) -> *mut c_void {
-        let error = unsafe { &*error };
         let output = unsafe { &mut *context.cast::<Capture>() };
+        if unsafe { (*error).code } == FFIKernelError::CommitVersionGap {
+            // SAFETY: the error code identifies the extended descriptor.
+            let gap = unsafe { &*error.cast::<CommitVersionGapErrorInfo>() };
+            output.gap_versions = Some((gap.expected_version, gap.observed_version));
+        }
+        let error = unsafe { &*error };
         output.sources = unsafe { error.sources.try_as_slice().unwrap() }
             .iter()
             .map(|source| unsafe { source.try_to_string().unwrap() })
@@ -275,6 +305,23 @@ mod tests {
             .map(|source| unsafe { source.try_to_string().unwrap() })
             .collect();
         unsafe { capture(context, fields) }
+    }
+
+    #[test]
+    fn commit_version_gap_callback_receives_both_versions() {
+        let mut output = Capture::default();
+        let allocators = ErrorAllocators {
+            context: std::ptr::from_mut(&mut output).cast(),
+            allocate_kernel_error: kernel,
+            allocate_delta_error: delta,
+        };
+        let error = KernelError::CommitVersionGap {
+            expected: 2,
+            observed: 5,
+        }
+        .with_backtrace();
+        unsafe { allocators.allocate_kernel_error(error) };
+        assert_eq!(output.gap_versions, Some((2, 5)));
     }
 
     struct AllocationOnlyEngine {
