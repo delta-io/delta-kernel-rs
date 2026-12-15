@@ -14,6 +14,8 @@ use super::ConditionMetadata;
 pub enum DeltaErrorCondition {
     /// `DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE` (SQLSTATE `42000`).
     DeltaAdaptiveMetadataRequiresColumnMappingIdMode,
+    /// `DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN` (SQLSTATE `429BQ`).
+    DeltaCannotChangeDataTypeAddNonNullableColumn,
     /// `DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS` (SQLSTATE `428GU`).
     DeltaCannotWriteEmptySchemaTableNoColumns,
     /// `DELTA_CHANGELOG_ROW_TRACKING_DISABLED_IN_RANGE` (SQLSTATE `0AKDE`).
@@ -92,6 +94,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("42000"),
                 parameter_names: &["feature", "prop", "mode"],
                 message_template: "The table feature '<feature>' requires column mapping mode 'id', but the table property '<prop>' is set to '<mode>'. Recreate the table with '<prop>' = 'id', or omit the property to have it set automatically.",
+            },
+            Self::DeltaCannotChangeDataTypeAddNonNullableColumn => ConditionMetadata {
+                name: "DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN",
+                sql_state: Some("429BQ"),
+                parameter_names: &["columnName"],
+                message_template: "Cannot change the table schema. Adding non-nullable column <columnName> is not supported.",
             },
             Self::DeltaCannotWriteEmptySchemaTableNoColumns => ConditionMetadata {
                 name: "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS",
