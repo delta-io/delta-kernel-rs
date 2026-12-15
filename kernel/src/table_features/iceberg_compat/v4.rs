@@ -23,12 +23,8 @@ fn is_v4_supported_type(dt: &DataType) -> bool {
     !matches!(dt, DataType::Primitive(Byte | Short)) && is_v3_supported_type(dt)
 }
 
-fn check_v4_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
-    check_only_supported_types(
-        tc,
-        is_v4_supported_type,
-        IcebergCompatVersion::NativeV4.as_table_feature().as_ref(),
-    )
+fn check_v4_supported_types(tc: &TableConfiguration) -> crate::Result<()> {
+    check_only_supported_types(tc, is_v4_supported_type, &IcebergCompatVersion::NativeV4)
 }
 
 #[cfg(test)]

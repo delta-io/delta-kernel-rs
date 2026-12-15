@@ -48,12 +48,8 @@ pub(super) fn is_v3_supported_type(dt: &DataType) -> bool {
     }
 }
 
-fn check_v3_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
-    check_only_supported_types(
-        tc,
-        is_v3_supported_type,
-        IcebergCompatVersion::V3.as_table_feature().as_ref(),
-    )
+fn check_v3_supported_types(tc: &TableConfiguration) -> crate::Result<()> {
+    check_only_supported_types(tc, is_v3_supported_type, &IcebergCompatVersion::V3)
 }
 
 /// Validates that historical type changes on an IcebergCompatV3 table are compatible with Iceberg

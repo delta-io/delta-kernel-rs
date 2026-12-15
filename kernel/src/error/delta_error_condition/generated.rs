@@ -42,6 +42,8 @@ pub enum DeltaErrorCondition {
     DeltaDuplicateDomainMetadataInternalError,
     /// `DELTA_FAILED_CAST_PARTITION_VALUE` (SQLSTATE `22018`).
     DeltaFailedCastPartitionValue,
+    /// `DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE` (SQLSTATE `KD00E`).
+    DeltaIcebergCompatViolationUnsupportedDataType,
     /// `DELTA_INVALID_CDC_RANGE` (SQLSTATE `22003`).
     DeltaInvalidCdcRange,
     /// `DELTA_INVALID_PARTITION_COLUMN_TYPE` (SQLSTATE `42996`).
@@ -166,6 +168,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("22018"),
                 parameter_names: &["value", "dataType"],
                 message_template: "Failed to cast partition value `<value>` to <dataType>",
+            },
+            Self::DeltaIcebergCompatViolationUnsupportedDataType => ConditionMetadata {
+                name: "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE",
+                sql_state: Some("KD00E"),
+                parameter_names: &["version", "dataType", "schema"],
+                message_template: "The validation of IcebergCompatV<version> has failed. IcebergCompatV<version> does not support the data type <dataType> in your schema. Your schema:\n<schema>",
             },
             Self::DeltaInvalidCdcRange => ConditionMetadata {
                 name: "DELTA_INVALID_CDC_RANGE",
