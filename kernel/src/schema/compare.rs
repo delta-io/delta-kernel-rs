@@ -281,8 +281,9 @@ fn structs_equal_ignoring_metadata(left: &StructType, right: &StructType) -> boo
 mod tests {
     use rstest::rstest;
 
-    use crate::schema::compare::schemas_identical;
-    use crate::schema::compare::{Error, SchemaComparison, SchemaComparisonResult};
+    use crate::schema::compare::{
+        Error, SchemaComparison, SchemaComparisonResult, schemas_identical,
+    };
     use crate::schema::{
         ArrayType, CheckpointFieldKind, DataType, MapType, PrimitiveType, StructField, schema,
     };
