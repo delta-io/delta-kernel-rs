@@ -623,6 +623,8 @@ class ReviewScopeTest(unittest.TestCase):
         full = (temp / "pr_diff.txt").read_text()
         selected = (temp / "review_diff.txt").read_text()
         tasks = {"orchestrator": (temp / "orchestrator_task.md").read_text()}
+        for standing_rule in ("Disprove never counts", "Retry failed reviewers", "a verdict per submitted ID"):
+            self.assertNotIn(standing_rule, tasks["orchestrator"])
 
         # WHEN: Try every configured role, including roles restricted in metadata-only reviews.
         for role in config["tools"]["agents"]:

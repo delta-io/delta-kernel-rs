@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -16,6 +18,7 @@ MAINTAINERS = ["maintainer-claude-reviewer", "maintainer-codex-reviewer"]
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
     import child_task
+    import review_metrics as metrics
 finally:
     sys.path.pop(0)
 
@@ -142,6 +145,48 @@ class ReviewTaskTest(unittest.TestCase):
                 result = self.evaluate(event)
                 self.assertEqual(result["result"], "ALLOW")
                 self.assertEqual(result["data"]["args"]["input"], "Check this candidate again")
+
+    def test_summary_measures_docs_dispatch_and_continuation_in_each_mode(self):
+        # GIVEN: The same Unicode patch is code in full mode and supplemental in metadata mode.
+        events, output = self.root / "events", self.root / "summary"
+        self.full_diff_path.write_text("+界")
+        for mode, kind, code, extra in (
+            ("full", "full", 2, 0), ("metadata_only", "none", 0, 2),
+        ):
+            with self.subTest(mode=mode), patch.dict(
+                os.environ, REVIEW_METRICS=str(events), GITHUB_STEP_SUMMARY=str(output)
+            ):
+                output.write_text("")
+                self.scope_path.write_text(json.dumps({"mode": mode}))
+                self.pr_data_path.write_text(child_task.build_pr_data(
+                    **self.pr_inputs, diff="+界" if code else None,
+                ))
+                metrics.record(
+                    "scope", mode=mode, code=metrics.size("+界" if code else ""),
+                    history=metrics.size(self.pr_inputs["review_history"]),
+                )
+                metrics.record("instructions", role="docs-reviewer", length=[42, 42])
+
+                # WHEN: Send a named assignment and continue its session by ID.
+                docs = self.evaluate(_dispatch("Check", "docs-reviewer"))["data"]["args"]["input"]
+                followup = _dispatch("Again", "docs-reviewer")
+                followup["data"]["arguments"]["session_id"] = "existing"
+                self.evaluate(followup)
+                sends = [json.loads(line) for line in events.read_text().splitlines()]
+                metrics.write_summary()
+
+                # THEN: Only the initial message contributes a patch or history.
+                summary = output.read_text()
+                self.assertIn(f"docs-reviewer | 1 | {kind} | {code} | {extra}", summary)
+                totals = [event["total"] for event in sends if event["event"] == "task"]
+                self.assertEqual(totals, [[len(docs), len(docs.encode())], [5, 5]])
+                self.assertIn("unknown | 1 (continuation) | none | 0 | 0 | 0", summary)
+                self.assertIn(f"Observed full code copies {int(mode == 'full')}", summary)
+                self.assertIn(
+                    "Extra full copies 1 (4 UTF-8 bytes)" if extra else "Extra full copies 0",
+                    summary,
+                )
+                self.assertIn("Docs attempts 1", summary)
 
     def test_only_named_docs_gets_the_extra_patch_even_on_retry(self) -> None:
         # GIVEN: The earlier work includes a long Unicode tail absent from the update.

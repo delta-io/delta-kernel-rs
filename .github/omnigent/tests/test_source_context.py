@@ -113,11 +113,25 @@ class SourceContextTest(unittest.TestCase):
             self.assertEqual(search("patch", "parent"), "")
             self.assertEqual(self.source_context.list_source_files("patch"), "pr_diff.txt")
 
+    def test_patch_lookup_beyond_the_source_file_limit(self):
+        effective = self.root / "pr_diff.txt"
+        effective.write_bytes((b"+" + b"x" * 999 + b"\n") * 2000 + b"-earlier deletion\n+new\n")
+        with patch.dict(os.environ, {"PR_PATCH_FILE": str(effective)}):
+            search = self.source_context.search_source_code
+            read = self.source_context.read_source_file
+            self.assertEqual(search("patch", "-earlier"), "pr_diff.txt:2001: -earlier deletion")
+            self.assertEqual(read("patch", "pr_diff.txt", 2001, 1),
+                             "2001\t-earlier deletion\nNext line: 2002")
+            self.assertEqual(read("patch", "pr_diff.txt", 2002), "2002\t+new\nEnd of file.")
+            with patch.object(self.source_context, "_MAX_SCANNED_BYTES", 2_000_000):
+                for result in (search("patch", "-earlier"), read("patch", "pr_diff.txt")):
+                    self.assertIn("Error: patch exceeds", result)
+
     def test_patch_must_be_a_configured_regular_file(self):
         path = self.root / "pr_diff.txt"
         path.symlink_to(self.root / "github_pr_diff.txt")
         (self.root / "github_pr_diff.txt").write_text("inherited", encoding="utf-8")
-        for value in ("", str(self.root), str(path)):
+        for value in ("", str(self.root), str(path), str(self.root / "github_pr_diff.txt")):
             with self.subTest(value=value), patch.dict(os.environ, {"PR_PATCH_FILE": value}):
                 result = self.source_context.read_source_file("patch", "pr_diff.txt")
                 self.assertTrue(result.startswith("Error:"))

@@ -134,6 +134,31 @@ class ReviewPromptTest(unittest.TestCase):
             self.assertNotIn("DO-NOT-PRINT", summary)
             self.assertNotIn("\x1b", summary)
 
+    def test_summary_warns_and_stops_at_line_and_event_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events, output = Path(directory) / "events", Path(directory) / "summary"
+            for limit, padding in (("bytes", b" " * 16_384), ("events", b"{}\n" * 2045)):
+                with self.subTest(limit=limit), patch.dict(
+                    os.environ, REVIEW_METRICS=str(events), GITHUB_STEP_SUMMARY=str(output)
+                ):
+                    # GIVEN: A complete set of signals followed by a send beyond a reader limit.
+                    output.write_text("")
+                    metrics.record("scope", mode="full")
+                    metrics.record("instructions", role="docs-reviewer", length=[42, 42])
+                    metrics.record_task("docs-reviewer", task="First", assignment="First")
+                    with events.open("ab") as stream:
+                        stream.write(padding)
+                    metrics.record_task("docs-reviewer", task="Second", assignment="Second")
+
+                    # WHEN: The summary reader reaches either limit.
+                    with patch("builtins.print") as warning:
+                        metrics.write_summary()
+
+                    # THEN: The summary keeps the observed send and reports incomplete coverage.
+                    self.assertIn("::warning::", warning.call_args.args[0])
+                    self.assertIn("Docs attempts 1", output.read_text())
+                    self.assertFalse(events.exists())
+
     def test_missing_metrics_do_not_fail_the_workflow(self):
         workflow = yaml.safe_load(
             (Path(__file__).parents[2] / "workflows/ai-review.yml").read_text()

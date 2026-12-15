@@ -94,6 +94,7 @@ class IncrementalReviewTest(unittest.TestCase):
         self.assertEqual(selection.diff, "complete PR diff")
         self.assertEqual(selection.mode, "full")
         self.assertIn("Full PR review", selection.scope)
+        return selection
 
     def test_verified_ancestor_uses_incremental_range(self):
         selection = self.select()
@@ -154,19 +155,20 @@ class IncrementalReviewTest(unittest.TestCase):
         self.assertIsNone(latest_reviewed_revision(document))
 
     def test_rebase_and_malformed_comparisons_require_full_review(self):
-        for update in (
-            {"status": "diverged"},
-            {"merge_base_commit": {"sha": BASE}},
-            {"merge_base_commit": None},
-            {"base_commit": "bad"},
-            {"files": None},
-            {"files": [{}] * 300},
-            {"files": [{}] * 101},
+        for update, reason in (
+            ({"status": "diverged"}, "unverified_ancestry"),
+            ({"merge_base_commit": {"sha": BASE}}, "unverified_ancestry"),
+            ({"merge_base_commit": None}, "unverified_ancestry"),
+            ({"base_commit": "bad"}, "comparison_unavailable"),
+            ({"files": None}, "incomplete_files"),
+            ({"files": [{}] * 300}, "incomplete_files"),
+            ({"files": [{}] * 101}, "missing_metadata"),
+            ({"files": [{"status": "modified"}]}, "missing_metadata"),
         ):
             with self.subTest(update=update):
                 previous = self.comparison.copy()
                 self.comparison.update(update)
-                self.assertFull()
+                self.assertEqual(self.assertFull().reason, reason)
                 self.comparison = previous
 
     def test_api_failure_and_empty_diff_require_full_review(self):
@@ -174,9 +176,9 @@ class IncrementalReviewTest(unittest.TestCase):
             raise OSError("unavailable")
 
         self.compare = unavailable
-        self.assertFull()
+        self.assertEqual(self.assertFull().reason, "comparison_unavailable")
         self.compare = lambda *args: "" if args[-1] else self.comparison
-        self.assertFull()
+        self.assertEqual(self.assertFull().reason, "missing_diff")
 
     def test_previous_head_deleted_lines_cannot_be_published_inline(self):
         findings = [{"id": "Blocker1", "side": "LEFT"}, {"id": "Blocker2", "side": "RIGHT"}]
@@ -200,17 +202,17 @@ class IncrementalReviewTest(unittest.TestCase):
     def test_major_rework_requires_full_review(self):
         from review_incremental import major_change_reason
 
-        for files, diff in [
-            ([{"filename": "Cargo.toml"}], "+dependency = '2'"),
-            ([{"filename": "kernel/api.rs"}], "+pub fn changed() {}"),
-            ([{"filename": "kernel/api.rs"}], "+    value: Option<i64>,"),
-            ([{"filename": "kernel/api.rs"}], "+) -> Result<i64> {"),
-            ([{"filename": "kernel/api.rs", "status": "renamed"}], "+code"),
-            ([{"filename": "a.rs"}], "\n".join(["+changed"] * 201)),
-            ([{"filename": f"{i}.rs"} for i in range(21)], "+code"),
+        for files, diff, reason in [
+            ([{"filename": "Cargo.toml"}], "+dependency = '2'", "structural_change"),
+            ([{"filename": "kernel/api.rs"}], "+pub fn changed() {}", "rust_declaration"),
+            ([{"filename": "kernel/api.rs"}], "+    value: Option<i64>,", "rust_declaration"),
+            ([{"filename": "kernel/api.rs"}], "+) -> Result<i64> {", "rust_declaration"),
+            ([{"filename": "kernel/api.rs", "status": "renamed"}], "+code", "structural_change"),
+            ([{"filename": "a.rs"}], "\n".join(["+changed"] * 201), "line_limit"),
+            ([{"filename": f"{i}.rs"} for i in range(21)], "+code", "file_limit"),
         ]:
             with self.subTest(files=files):
-                self.assertIsNotNone(major_change_reason(files, diff))
+                self.assertEqual(major_change_reason(files, diff), reason)
         self.assertIsNone(major_change_reason([{"filename": "a.rs"}], "+    return Err(error);"))
         self.compare = lambda *args: "+pub fn changed() {}" if args[-1] else self.comparison
         self.assertFull()
@@ -371,7 +373,7 @@ class IncrementalReviewTest(unittest.TestCase):
             with self.subTest(update=update):
                 previous = self.comparison.copy()
                 self.comparison.update(update)
-                self.assertFull()
+                self.assertEqual(self.assertFull().reason, "nonlinear_history")
                 self.comparison = previous
 
     def test_stamping_replaces_model_supplied_revision(self):

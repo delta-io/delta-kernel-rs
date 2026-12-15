@@ -148,7 +148,8 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 
 To check a deleted line outside the update, search `repository="patch"` for the old text and
 read the hunk at `path="pr_diff.txt"`. Line numbers in this file refer to the effective PR patch.
-The lookup excludes inherited changes and the runner's other files. Disprove checks current
+The lookup excludes inherited changes and the runner's other files. The tools stream the
+patch up to the 64,000,000-byte scan limit. Larger patches return an explicit error. Disprove checks current
 source first and returns `CONTESTED` if independent evidence remains inconclusive.
 
 ### Reviewer roles
@@ -575,7 +576,7 @@ An update can undo earlier work and include lines absent from the full patch.
 | Claude maintainer | Full once and root guidance | Update and root guidance | Skip |
 | Codex maintainer | Full once and root guidance | Update and root guidance | Skip |
 | Protocol, Architecture, Tests, Errors | Full once | Update only | Skip |
-| Disprove when required | Full once and candidates | Update and candidates | Candidate evidence only |
+| Disprove when required | Full once and candidates | Update and candidates | Candidates and PR data, no patch |
 | Publisher outside model sessions | Both placement patches | Both placement patches | Both placement patches as needed |
 
 

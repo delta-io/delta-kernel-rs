@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Literal
 
@@ -87,6 +88,17 @@ def _lines(text: str) -> list[str]:
     return [line.removesuffix("\r") for line in lines]
 
 
+def _patch_lines(path: Path) -> Iterator[str]:
+    """Stream the effective diff, which can combine many individually small files."""
+    if path.stat().st_size > _MAX_SCANNED_BYTES:
+        raise ValueError(f"patch exceeds the {_MAX_SCANNED_BYTES}-byte scan limit")
+    with path.open("rb") as patch:
+        for line in patch:
+            if b"\x00" in line:
+                raise ValueError("binary files are not supported")
+            yield line.removesuffix(b"\n").removesuffix(b"\r").decode("utf-8", errors="replace")
+
+
 def _iter_files(root: Path, target: Path) -> Iterator[Path]:
     candidates = [target] if target.is_file() else target.rglob("*")
     for candidate in candidates:
@@ -125,13 +137,16 @@ def read_source_file(
         _, target = _resolve(repository, path)
         if not target.is_file():
             raise ValueError("path is not a file")
-        lines = _lines(_read_text(target))
+        lines = _patch_lines(target) if repository == "patch" else iter(_lines(_read_text(target)))
+        # One line of lookahead distinguishes EOF from the end of the requested range.
+        page = list(islice(lines, start_line - 1, start_line + line_count))
         numbered = []
         body_chars = 0
         next_line = start_line
-        for index in range(start_line - 1, min(start_line - 1 + line_count, len(lines))):
-            line = f"{index + 1}\t{lines[index]}"
-            footer = "End of file." if index + 1 == len(lines) else f"Next line: {index + 2}"
+        for offset, text in enumerate(page[:line_count]):
+            index = start_line - 1 + offset
+            line = f"{index + 1}\t{text}"
+            footer = "End of file." if offset + 1 == len(page) else f"Next line: {index + 2}"
             if body_chars + len(line) + 1 + len(footer) > _MAX_OUTPUT_CHARS:
                 if not numbered:
                     raise ValueError(
@@ -142,7 +157,7 @@ def read_source_file(
             numbered.append(line)
             body_chars += len(line) + 1
             next_line = index + 2
-        footer = "End of file." if next_line > len(lines) else f"Next line: {next_line}"
+        footer = "End of file." if len(numbered) == len(page) else f"Next line: {next_line}"
         return "\n".join([*numbered, footer])
     except (OSError, TypeError, ValueError) as exc:
         return f"Error: {exc}"
@@ -205,13 +220,16 @@ def search_source_code(
             size = candidate.stat().st_size
             scanned_files += 1
             scanned_bytes += size
-            if size > _MAX_FILE_BYTES:
-                continue
-            data = candidate.read_bytes()
-            if b"\x00" in data:
-                continue
             relative = candidate.relative_to(root).as_posix()
-            lines = _lines(data.decode("utf-8", errors="replace"))
+            if repository == "patch":
+                lines = _patch_lines(candidate)
+            else:
+                if size > _MAX_FILE_BYTES:
+                    continue
+                data = candidate.read_bytes()
+                if b"\x00" in data:
+                    continue
+                lines = _lines(data.decode("utf-8", errors="replace"))
             for line_number, line in enumerate(lines, 1):
                 if query in line:
                     results.append(f"{relative}:{line_number}: {line[:500]}")
