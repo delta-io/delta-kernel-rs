@@ -1257,11 +1257,18 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// This method does not introspect into staged file-actions (see validate_file_actions
     /// instead).
     fn validate_commit(&self) -> Result<()> {
-        // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
-        // that accompany copied or updated rows, so both require the preservation acknowledgment.
-        if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
+        let has_removes_or_dv_updates =
+            self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates();
+        if has_removes_or_dv_updates {
             self.effective_table_config
                 .validate_feature_support_for_remove()?;
+        }
+
+        // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
+        // that accompany copied or updated rows, so both require the preservation acknowledgment.
+        if has_removes_or_dv_updates
+            || (!self.is_create_table() && self.staged_data_changes.has_adds())
+        {
             self.ensure_row_tracking_preservation_acknowledged()?;
         }
 
