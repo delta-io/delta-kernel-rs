@@ -301,9 +301,11 @@ impl LogSegment {
         acc.process_commit_file_end();
 
         let delta = acc.into_crc_delta();
+        // Only the newest commit's pointer is checked: an older commit's pointer only makes file
+        // stats unknown, and it can be stray on a table without adaptiveMetadata.
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if let (Some(newest), Some(pointer)) =
-            (ascending_commits.last(), &delta.newest_manifest_commit)
+            (ascending_commits.last(), &delta.last_manifest_commit)
         {
             pointer.ensure_at_or_before(newest.version)?;
         }
@@ -591,9 +593,14 @@ impl CrcReplayAccumulator {
         // Only the feature names of a superseded protocol matter, so it is not validated: a
         // malformed old protocol must not fail the replay.
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        if newest_protocol_found && !self.delta.older_protocol_has_adaptive_metadata {
-            self.delta.older_protocol_has_adaptive_metadata =
-                writer_features_name_adaptive_metadata(i, protocol_leaves)?;
+        if newest_protocol_found
+            && !(self.delta.older_protocol_has_adaptive_metadata
+                && self.delta.older_protocol_lacks_adaptive_metadata)
+            && let Some(has_adaptive_metadata) =
+                protocol_row_has_adaptive_metadata(i, protocol_leaves)?
+        {
+            self.delta.older_protocol_has_adaptive_metadata |= has_adaptive_metadata;
+            self.delta.older_protocol_lacks_adaptive_metadata |= !has_adaptive_metadata;
         }
         if self.delta.metadata.is_none() {
             self.delta.metadata = visit_metadata_at(i, &leaves[n_protocol_leaves..])?;
@@ -606,24 +613,35 @@ impl CrcReplayAccumulator {
     }
 }
 
-/// Whether the protocol in row `i`, if any, lists adaptiveMetadata in its writer features, which
-/// list every reader-writer feature. `protocol_leaves` are the [`PROTOCOL_LEAVES`] getters, whose
-/// last leaf is `writerFeatures`.
+/// Whether the protocol in row `i` lists adaptiveMetadata in its writer features, which list every
+/// reader-writer feature, or `None` when the row has no protocol. The protocol is not validated.
+/// `protocol_leaves` are the [`PROTOCOL_LEAVES`] getters: `minReaderVersion` first and
+/// `writerFeatures` last.
 #[cfg(feature = "adaptive-metadata-in-dev")]
-fn writer_features_name_adaptive_metadata<'a>(
+fn protocol_row_has_adaptive_metadata<'a>(
     i: usize,
     protocol_leaves: &[&'a dyn GetData<'a>],
-) -> KernelResult<bool> {
-    let writer_features = protocol_leaves.last().ok_or_else(|| {
-        KernelError::internal_error("CRC replay visitor has no protocol leaf getters")
-    })?;
+) -> KernelResult<Option<bool>> {
+    let (Some(min_reader_version), Some(writer_features)) =
+        (protocol_leaves.first(), protocol_leaves.last())
+    else {
+        return Err(KernelError::internal_error(
+            "CRC replay visitor has no protocol leaf getters",
+        ));
+    };
+    // `minReaderVersion` is required, so it marks a protocol row.
+    let min_reader_version: Option<i32> =
+        min_reader_version.get_opt(i, "protocol.minReaderVersion")?;
+    if min_reader_version.is_none() {
+        return Ok(None);
+    }
     let writer_features: Option<Vec<String>> =
         writer_features.get_opt(i, "protocol.writerFeatures")?;
-    Ok(writer_features.is_some_and(|features| {
+    Ok(Some(writer_features.is_some_and(|features| {
         features
             .iter()
             .any(|feature| feature == TableFeature::AdaptiveMetadataPreview.as_ref())
-    }))
+    })))
 }
 
 // ===== Shared column indices =====

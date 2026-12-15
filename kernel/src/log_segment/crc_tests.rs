@@ -36,7 +36,9 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::unit_test_utils::TestCancellationToken;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::unit_test_utils::adaptive_metadata_fixtures::last_manifest_commit_info;
+use crate::unit_test_utils::adaptive_metadata_fixtures::{
+    adaptive_metadata_protocol_and_metadata, last_manifest_commit_info,
+};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
@@ -332,6 +334,15 @@ impl CrcReadTest {
         let actions: Vec<serde_json::Value> = actions.into_iter().collect();
         self.ops.push(Op::Commit { version, actions });
         self
+    }
+
+    /// Write `commits` as consecutive commit files starting at `first_version`.
+    fn commits(self, first_version: u64, commits: impl IntoIterator<Item = Vec<Value>>) -> Self {
+        (first_version..)
+            .zip(commits)
+            .fold(self, |test, (version, actions)| {
+                test.commit(version, actions)
+            })
     }
 
     /// Write a manifest commit: a `commitInfo` whose `lastManifestCommit` names this commit and
@@ -1205,11 +1216,13 @@ async fn test_p_m_propagation(
         metadata: metadata_a(),
         ..crc_complete_empty_dm_set_txn()
     };
-    let mut test = CrcReadTest::new().commit(0, create_table_actions());
-    for (version, commit) in (1..).zip(commits) {
-        test = test.commit(version, commit);
-    }
-    let crc = test.build().await.incrementally_build_crc(&base).unwrap();
+    let crc = CrcReadTest::new()
+        .commit(0, create_table_actions())
+        .commits(1, commits)
+        .build()
+        .await
+        .incrementally_build_crc(&base)
+        .unwrap();
     assert_eq!(crc.protocol, expected_p);
     assert_eq!(crc.metadata, expected_m);
 }
@@ -1509,6 +1522,14 @@ async fn test_replay_rejects_last_manifest_commit_newer_than_newest_commit() {
     ],
     None
 )]
+#[case::stray_future_pointer_in_older_commit_is_ignored(
+    protocol_a(),
+    vec![
+        vec![write_with_last_manifest_commit(5, 5), add("a", 100)],
+        vec![commit_info("WRITE", None)],
+    ],
+    Some(1)
+)]
 #[case::adaptive_metadata_removed_after_manifest_commit_at_base_counts_later_adds(
     amt_protocol(),
     vec![
@@ -1524,10 +1545,9 @@ async fn test_manifest_commit_file_stats(
     #[case] commits: Vec<Vec<Value>>,
     #[case] expected_num_files: Option<i64>,
 ) {
-    let mut test = CrcReadTest::new().commit(0, create_table_actions());
-    for (version, commit) in (1..).zip(commits) {
-        test = test.commit(version, commit);
-    }
+    let test = CrcReadTest::new()
+        .commit(0, create_table_actions())
+        .commits(1, commits);
     let base = Crc {
         protocol: base_protocol,
         ..crc_complete_empty_dm_set_txn()
@@ -1554,7 +1574,7 @@ async fn test_full_replay_from_version_zero_manifest_commit_file_stats(
     #[case] later_commits: Vec<Vec<Value>>,
     #[case] expected_num_files: Option<i64>,
 ) {
-    let mut test = CrcReadTest::new()
+    let crc = CrcReadTest::new()
         .commit(
             0,
             [
@@ -1570,11 +1590,8 @@ async fn test_full_replay_from_version_zero_manifest_commit_file_stats(
                 add("a", 100),
                 amt_checkpoint_action(1, table_protocol, metadata_a()),
             ],
-        );
-    for (version, commit) in (2..).zip(later_commits) {
-        test = test.commit(version, commit);
-    }
-    let crc = test
+        )
+        .commits(2, later_commits)
         .build()
         .await
         .build_crc_from_version_zero()
@@ -1618,11 +1635,7 @@ fn adaptive_metadata_removal() -> Vec<Value> {
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn amt_protocol() -> Protocol {
-    Protocol::try_new_modern(
-        ["v2Checkpoint", "adaptiveMetadata-preview"],
-        ["v2Checkpoint", "adaptiveMetadata-preview"],
-    )
-    .unwrap()
+    adaptive_metadata_protocol_and_metadata().0
 }
 
 // A WRITE commitInfo carrying `lastManifestCommit`. WRITE is incremental-safe, so only the pointer

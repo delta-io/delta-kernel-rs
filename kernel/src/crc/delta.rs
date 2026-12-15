@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use tracing::debug;
 use tracing::warn;
 
 use super::file_stats::FileStatsDelta;
@@ -47,6 +49,9 @@ pub(crate) struct CrcDelta {
     /// Whether a protocol action in `(X, Y]` that `protocol` supersedes has adaptiveMetadata.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     pub(crate) older_protocol_has_adaptive_metadata: bool,
+    /// Whether a protocol action in `(X, Y]` that `protocol` supersedes lacks adaptiveMetadata.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) older_protocol_lacks_adaptive_metadata: bool,
     /// Whether the file-stats portion of this delta can be applied incrementally. When `false`,
     /// [`Crc::apply`] transitions [`FileStatsState`] to `Indeterminate`. Producers set this to
     /// `false` when file-stat changes cannot be tracked safely or their policy excludes
@@ -138,6 +143,16 @@ impl CrcDelta {
             .filter(|_| had_adaptive_metadata)
     }
 
+    /// Whether a protocol in this delta, `protocol` or one it supersedes, lacks adaptiveMetadata.
+    /// On top of a base with the feature, this means a commit in the delta removed it.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn has_protocol_without_adaptive_metadata(&self) -> bool {
+        self.older_protocol_lacks_adaptive_metadata
+            || self.protocol.as_ref().is_some_and(|protocol| {
+                !protocol.has_table_feature(&TableFeature::AdaptiveMetadataPreview)
+            })
+    }
+
     /// Whether this delta's file stats can be counted on top of `base` (its version and
     /// protocol), or on their own when `base` is `None`.
     ///
@@ -146,14 +161,19 @@ impl CrcDelta {
     /// counts. See [`Self::manifest_commit`] for when a pointer is ignored.
     fn is_incremental_safe_over(&self, base: Option<(Version, &Protocol)>) -> bool {
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        if self
+        if let Some(pointer) = self
             .manifest_commit(base.map(|(_, protocol)| protocol))
-            .is_some_and(|pointer| {
+            .filter(|pointer| {
                 base.is_none_or(|(version, _)| {
                     pointer.may_have_tree_only_file_actions_after(version)
                 })
             })
         {
+            debug!(
+                manifest_commit = pointer.version,
+                base_version = ?base.map(|(version, _)| version),
+                "file stats are unknown after an adaptiveMetadata manifest commit"
+            );
             return false;
         }
         #[cfg(not(feature = "adaptive-metadata-in-dev"))]
@@ -312,6 +332,8 @@ mod tests {
         DeletedRecordCountsHistogram, FileSizeHistogram, SetTransactionState,
         is_incremental_safe_operation,
     };
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils::adaptive_metadata_fixtures::adaptive_metadata_protocol_and_metadata;
 
     fn base_crc() -> Crc {
         Crc {
@@ -608,11 +630,7 @@ mod tests {
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
     fn amt_protocol() -> Protocol {
-        Protocol::try_new_modern(
-            ["v2Checkpoint", "adaptiveMetadata-preview"],
-            ["v2Checkpoint", "adaptiveMetadata-preview"],
-        )
-        .unwrap()
+        adaptive_metadata_protocol_and_metadata().0
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]

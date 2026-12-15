@@ -1500,6 +1500,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             // One commit has no protocol that `protocol` supersedes.
             #[cfg(feature = "adaptive-metadata-in-dev")]
             older_protocol_has_adaptive_metadata: false,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            older_protocol_lacks_adaptive_metadata: false,
             is_incremental_safe,
             unsupported_operation: (!is_incremental_safe)
                 .then(|| self.operation.as_str().to_string()),

@@ -1868,6 +1868,35 @@ async fn snapshot_with_crc_at_version_serves_last_manifest_commit_from_crc(
     false,
     None
 )]
+#[case::adaptive_metadata_removed_and_added_back_after_checkpoint(
+    vec![
+        checkpoint_commit(0, &[], one_column_schema()),
+        commit_info(Some(pointer(0, 0))),
+        adaptive_metadata_removal_commit(),
+        pointerless_pm_commit(),
+    ],
+    1,
+    true,
+    Some("checkpoint 1 has adaptiveMetadata, which a later commit removes")
+)]
+#[case::adaptive_metadata_removed_added_back_and_kept_after_checkpoint(
+    vec![
+        checkpoint_commit(0, &[], one_column_schema()),
+        commit_info(Some(pointer(0, 0))),
+        adaptive_metadata_removal_commit(),
+        pointerless_pm_commit(),
+        pointerless_pm_commit(),
+    ],
+    1,
+    true,
+    Some("checkpoint 1 has adaptiveMetadata, which a later commit removes")
+)]
+#[case::tail_protocol_keeps_adaptive_metadata(
+    vec![pointerless_pm_commit(), pointerless_pm_commit()],
+    0,
+    true,
+    None
+)]
 #[case::adaptive_metadata_enabled_and_removed_after_checkpoint(
     vec![
         pm_commit_without_adaptive_metadata(),
