@@ -2,7 +2,9 @@ id: test-error-substring
 language: Rust
 severity: warning
 message: Use assert_result_error_with_message for test assertions on error substrings.
-note: Apply to Result values.
+note: >-
+  Apply to Result values. Flags multiline assertions or assertions immediately after a plain
+  is_err() assertion on the same result.
 files:
   - '{acceptance,default-engine,delta-kernel-unity-catalog,ffi,kernel}/{src,tests}/**/*.rs'
 rule:
