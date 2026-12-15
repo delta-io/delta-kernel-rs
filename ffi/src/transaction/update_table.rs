@@ -362,7 +362,8 @@ pub unsafe extern "C" fn update_table_txn_builder_add_column_at(
     unsafe { result.into_extern_result(&engine) }
 }
 
-/// Changes the field at a possibly nested path from non-nullable to nullable.
+/// Changes the field at a possibly nested path from non-nullable to nullable. With kernel's
+/// `concurrent-identity-columns-in-dev` feature, fails for an identity column.
 ///
 /// # Safety
 ///
