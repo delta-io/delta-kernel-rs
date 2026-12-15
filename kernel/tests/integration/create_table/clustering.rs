@@ -376,7 +376,7 @@ async fn test_clustering_stats_columns_beyond_limit() -> delta_kernel::Result<()
 #[rstest]
 #[case::not_in_schema(vec!["nonexistent"], "not found in schema")]
 #[case::nested_not_found(vec!["l1", "l2", "l3", "l4", "missing"], "not found in schema")]
-#[case::struct_as_leaf(vec!["address"], "unsupported type")]
+#[case::struct_as_leaf(vec!["address"], "don't support data skipping")]
 #[tokio::test]
 async fn test_clustering_column_error(
     #[case] col_path: Vec<&str>,

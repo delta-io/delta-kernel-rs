@@ -239,7 +239,7 @@ mod tests {
         // Clustering on an entire struct (not a leaf primitive) should fail
         let columns = vec![column_name!("parent")];
         let result = validate_clustering_columns(&schema, &columns);
-        test_utils::assert_result_error_with_message(result, "unsupported type");
+        test_utils::assert_result_error_with_message(result, "don't support data skipping");
     }
 
     #[test]
@@ -333,7 +333,12 @@ mod tests {
                 "Type {} should NOT be supported for clustering",
                 field.data_type()
             );
-            assert!(result.unwrap_err().to_string().contains("unsupported type"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("don't support data skipping")
+            );
         }
     }
 
@@ -348,12 +353,7 @@ mod tests {
         for field in schema.fields() {
             let columns = vec![ColumnName::new([field.name()])];
             let result = validate_clustering_columns(&schema, &columns);
-            assert!(
-                result.is_err(),
-                "Complex type {} should NOT be supported for clustering",
-                field.data_type()
-            );
-            assert!(result.unwrap_err().to_string().contains("unsupported type"));
+            test_utils::assert_result_error_with_message(result, "don't support data skipping");
         }
     }
 
@@ -366,7 +366,7 @@ mod tests {
     #[case::content_type("f.content_type", None)]
     #[case::checksum("f.checksum", Some("without min/max statistics"))]
     #[case::inline("f.inline", Some("without min/max statistics"))]
-    #[case::whole_column("f", Some("unsupported type"))]
+    #[case::whole_column("f", Some("don't support data skipping"))]
     #[case::nested("s.f.size", None)]
     fn test_validate_clustering_columns_file_sub_fields(
         #[case] column: &str,
