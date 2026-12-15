@@ -46,6 +46,8 @@ pub enum DeltaErrorCondition {
     DeltaIcebergCompatViolationUnsupportedDataType,
     /// `DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING` (SQLSTATE `KD00E`).
     DeltaIcebergCompatViolationUnsupportedTypeWidening,
+    /// `DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE` (SQLSTATE `KD00E`).
+    DeltaIcebergCompatViolationVersionMutualExclusive,
     /// `DELTA_INVALID_CDC_RANGE` (SQLSTATE `22003`).
     DeltaInvalidCdcRange,
     /// `DELTA_INVALID_PARTITION_COLUMN_TYPE` (SQLSTATE `42996`).
@@ -182,6 +184,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("KD00E"),
                 parameter_names: &["version", "fieldPath", "prevType", "newType"],
                 message_template: "The validation of IcebergCompatV<version> has failed. IcebergCompatV<version> is incompatible with a type change applied to this table:\nField <fieldPath> was changed from <prevType> to <newType>.",
+            },
+            Self::DeltaIcebergCompatViolationVersionMutualExclusive => ConditionMetadata {
+                name: "DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE",
+                sql_state: Some("KD00E"),
+                parameter_names: &["version"],
+                message_template: "The validation of IcebergCompatV<version> has failed. Only one IcebergCompat version can be enabled, please explicitly disable all other IcebergCompat versions that are not needed.",
             },
             Self::DeltaInvalidCdcRange => ConditionMetadata {
                 name: "DELTA_INVALID_CDC_RANGE",
