@@ -1,413 +1,262 @@
 # Table feature and operation support
 
-Use this reference when deciding which Delta tables a connector can read, write, or maintain with
-Rust Kernel. It describes the code in this revision; consult the same tag or commit as the Kernel
-version your connector uses. Recognizing a feature name does not mean every operation is available.
+Rust Kernel support by table feature. Use the revision matching your connector's Kernel version.
 
-This page owns the compatibility overview. Its notes summarize restrictions needed to interpret the
-cells; the linked user-guide pages explain connector workflows, and Rustdoc owns API contracts.
+✅ Supported · ⚠️ Conditional (follow the link) · ❌ Unsupported · ⛔ Prohibited by protocol
 
-## Reading the matrices
+## Reads
 
-- **🟢 Supported**: available, subject to the common requirements and feature notes below.
-- **🟡 Conditional**: available with the conditions linked from that cell. Cells with the same
-  condition share a note; conditions that differ by operation have separate targets.
-- **🔴 Unsupported**: unavailable through the operation described by the column.
-- **⛔ Prohibited**: forbidden by the Delta protocol when the feature is active, rather than a
-  missing Kernel capability.
-
-The tables describe valid schemas and protocols with required feature dependencies satisfied.
-Combining features combines their restrictions: a supported cell for one feature does not override a
-restriction imposed by another. An engine must also support the data types, storage, expressions,
-and execution capabilities needed by the operation.
-
-A feature listed in the protocol can be inactive. For example, `appendOnly` restricts data changes
-only when `delta.appendOnly=true`. Where a feature has an enablement property, its feature-specific
-restrictions below describe the active state unless the note says otherwise. Legacy protocol
-versions can imply features without explicit feature lists.
-
-The main tables exclude the experimental `check-constraints-in-dev`, `geo-type-in-dev`, and
-`adaptive-metadata-in-dev` build flags. Their additional capabilities are described under
-[experimental builds](operation-support.md#experimental-builds). APIs exposed through `internal-api`
-are experimental interfaces even when an operation is listed as available. `declarative-plans`
-requires a compatible plan executor; support through one execution path does not establish support
-through every engine or language binding.
-
-## Read operations
-
-### Snapshot operations
-
-- **Snapshot construction** builds a snapshot and exposes its schema, protocol, and properties.
-- **Snapshot file discovery** returns paths for the data files to read from that snapshot, with
-  partition values, statistics, deletion-vector descriptors, and per-file transforms. The connector
-  reads the data files and applies the required transforms and deletion vectors itself.
-- **Kernel row reads** use Kernel's all-in-one scan execution to read the discovered files through
-  the supplied Engine, apply row transforms and deletion vectors, and return logical row batches.
-
-File discovery reads transaction-log/checkpoint metadata, not data-file rows. It can succeed when
-Kernel row reads are unavailable; see the [row-reading requirements][read-rows]. The discovery and
-row-read columns use the ordinary scan path. Cached and declarative file discovery have the separate
-limitations described below.
-
-| Feature | Snapshot construction | Snapshot file discovery | Kernel row reads |
+| Feature | Snapshot construction | Scan metadata | CDF reads |
 |---|---|---|---|
-| `appendOnly` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `invariants` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `checkConstraints` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `checkpointProtection` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `changeDataFeed` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `generatedColumns` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `identityColumns` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `inCommitTimestamp` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `rowTracking` | 🟢 Supported | [🟡 Conditional][rt-d] | [🟡 Conditional][rt-r] |
-| `domainMetadata` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `icebergCompatV1` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `icebergCompatV2` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `icebergCompatV3` | 🟢 Supported | [🟡 Conditional][ib3-d] | [🟡 Conditional][ib3-k] |
-| `icebergNativeV4` | 🟢 Supported | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergNativeV4-preview` | 🟢 Supported | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergNativeV4-dev` | 🟢 Supported | 🔴 Unsupported | 🔴 Unsupported |
-| `clustering` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `materializePartitionColumns` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `allowColumnDefaults` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `collations` | 🟢 Supported | [🟡 Conditional][co] | [🟡 Conditional][co] |
-| `collations-preview` | 🟢 Supported | [🟡 Conditional][co] | [🟡 Conditional][co] |
-| `catalogManaged` | 🟢 Supported | [🟡 Conditional][cat-r] | [🟡 Conditional][cat-r] |
-| `catalogOwned-preview` | 🟢 Supported | [🟡 Conditional][cat-r] | [🟡 Conditional][cat-r] |
-| `columnMapping` | 🟢 Supported | [🟡 Conditional][cm-d] | [🟢 Supported][cm-r] |
-| `deletionVectors` | 🟢 Supported | [🟢 Supported][dv-d] | [🟢 Supported][dv-r] |
-| `timestampNtz` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `typeWidening` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `typeWidening-preview` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `v2Checkpoint` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `vacuumProtocolCheck` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantType` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantType-preview` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantShredding` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantShredding-preview` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `fileType` | 🟢 Supported | 🟢 Supported | [🟡 Conditional][ft] |
-| `fileType-preview` | 🟢 Supported | 🟢 Supported | [🟡 Conditional][ft] |
-| `adaptiveMetadata` | 🟢 Supported | 🔴 Unsupported | 🔴 Unsupported |
-| `adaptiveMetadata-preview` | 🟢 Supported | 🔴 Unsupported | 🔴 Unsupported |
-| `adaptiveMetadata-dev` | 🟢 Supported | 🔴 Unsupported | 🔴 Unsupported |
-| `geospatial` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
+| `appendOnly` | ✅ | ✅ | ✅ |
+| `invariants` | ✅ | ✅ | ✅ |
+| `checkConstraints` | ✅ | ✅ | ✅ |
+| `checkpointProtection` | ✅ | ✅ | ✅ |
+| `changeDataFeed` | ✅ | ✅ | ✅ |
+| `generatedColumns` | ✅ | ✅ | ✅ |
+| `identityColumns` | ✅ | ✅ | ✅ |
+| `inCommitTimestamp` | ✅ | ✅ | ✅ |
+| `rowTracking` | ✅ | [⚠️][rt-s] | [⚠️][rt-c] |
+| `domainMetadata` | ✅ | ✅ | ✅ |
+| `icebergCompatV1` | ✅ | ✅ | ✅ |
+| `icebergCompatV2` | ✅ | ✅ | ✅ |
+| `icebergCompatV3` | ✅ | [⚠️][ib3-s] | [⚠️][ib3-c] |
+| `icebergNativeV4` | ✅ | ❌ | ❌ |
+| `icebergNativeV4-preview` | ✅ | ❌ | ❌ |
+| `icebergNativeV4-dev` | ✅ | ❌ | ❌ |
+| `clustering` | ✅ | ✅ | ✅ |
+| `materializePartitionColumns` | ✅ | ✅ | ✅ |
+| `allowColumnDefaults` | ✅ | ✅ | ✅ |
+| `collations` | ✅ | [⚠️][co] | [⚠️][co] |
+| `collations-preview` | ✅ | [⚠️][co] | [⚠️][co] |
+| `catalogManaged` | ✅ | [⚠️][cat-r] | ❌ |
+| `catalogOwned-preview` | ✅ | [⚠️][cat-r] | ❌ |
+| `columnMapping` | ✅ | [⚠️][cm-s] | [⚠️][cm-c] |
+| `deletionVectors` | ✅ | [✅][dv-s] | [✅][dv-c] |
+| `timestampNtz` | ✅ | ✅ | ✅ |
+| `typeWidening` | ✅ | ✅ | [⚠️][tw-c] |
+| `typeWidening-preview` | ✅ | ✅ | [⚠️][tw-c] |
+| `v2Checkpoint` | ✅ | ✅ | ✅ |
+| `vacuumProtocolCheck` | ✅ | ✅ | ✅ |
+| `variantType` | ✅ | ✅ | ✅ |
+| `variantType-preview` | ✅ | ✅ | ✅ |
+| `variantShredding` | ✅ | ✅ | ✅ |
+| `variantShredding-preview` | ✅ | ✅ | ✅ |
+| `fileType` | ✅ | ✅ | [⚠️][ft] |
+| `fileType-preview` | ✅ | ✅ | [⚠️][ft] |
+| `adaptiveMetadata` | ✅ | ❌ | ❌ |
+| `adaptiveMetadata-preview` | ✅ | ❌ | ❌ |
+| `adaptiveMetadata-dev` | ✅ | ❌ | ❌ |
+| `geospatial` | ❌ | ❌ | ❌ |
 
-#### Kernel row-reading requirements
+## Writes
 
-Kernel row reads require row transforms to remain enabled. Disabling them, or supplying a timezone
-for `TIMESTAMP` partition columns, leaves ordinary file discovery available but rejects Kernel's
-all-in-one row reads. The connector must then use its own reader and reconstruct logical rows,
-including partition values, mapped column names, and requested row-tracking metadata. Deletion
-vectors are still returned with discovered files and must also be applied.
+| Feature | CREATE TABLE | Append files | Remove files / update DVs | Schema changes |
+|---|---|---|---|---|
+| `appendOnly` | ✅ | ✅ | ⛔ | ✅ |
+| `invariants` | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] |
+| `checkConstraints` | ❌ | ❌ | ❌ | ❌ |
+| `checkpointProtection` | ❌ | ✅ | ✅ | ✅ |
+| `changeDataFeed` | ✅ | ✅ | [⚠️][cdf-d] | [⚠️][cdf-s] |
+| `generatedColumns` | ❌ | [⚠️][gen-w] | [⚠️][gen-w] | [⚠️][gen-s] |
+| `identityColumns` | ❌ | ❌ | ❌ | ❌ |
+| `inCommitTimestamp` | ✅ | ✅ | ✅ | ✅ |
+| `rowTracking` | [⚠️][rt-n] | [⚠️][rt-w] | [⚠️][rt-w] | ✅ |
+| `domainMetadata` | ✅ | ✅ | ✅ | ✅ |
+| `icebergCompatV1` | ❌ | ❌ | ❌ | ❌ |
+| `icebergCompatV2` | [⚠️][ib2] | [⚠️][ib2] | [⚠️][ib2] | ❌ |
+| `icebergCompatV3` | [⚠️][ib3-w] | [⚠️][ib3-w] | ❌ | ❌ |
+| `icebergNativeV4` | ❌ | ❌ | ❌ | ❌ |
+| `icebergNativeV4-preview` | ❌ | ❌ | ❌ | ❌ |
+| `icebergNativeV4-dev` | ❌ | ❌ | ❌ | ❌ |
+| `clustering` | [⚠️][cl-n] | [⚠️][cl-w] | [⚠️][cl-w] | ✅ |
+| `materializePartitionColumns` | ✅ | ✅ | ✅ | ✅ |
+| `allowColumnDefaults` | ❌ | [⚠️][def] | [⚠️][def] | ❌ |
+| `collations` | [⚠️][co-n] | [⚠️][co] | [⚠️][co] | [⚠️][co] |
+| `collations-preview` | ❌ | [⚠️][co] | [⚠️][co] | [⚠️][co] |
+| `catalogManaged` | [⚠️][cw] | [⚠️][cw] | [⚠️][cw] | [⚠️][cw] |
+| `catalogOwned-preview` | ❌ | [⚠️][cw] | [⚠️][cw] | [⚠️][cw] |
+| `columnMapping` | [⚠️][cm] | [⚠️][cm] | [⚠️][cm] | [⚠️][cm] |
+| `deletionVectors` | ✅ | ✅ | [⚠️][dv-w] | ✅ |
+| `timestampNtz` | [⚠️][ntz] | ✅ | ✅ | ✅ |
+| `typeWidening` | ✅ | ✅ | ✅ | [⚠️][tw] |
+| `typeWidening-preview` | ❌ | ✅ | ✅ | [⚠️][tw] |
+| `v2Checkpoint` | ✅ | ✅ | ✅ | ✅ |
+| `vacuumProtocolCheck` | ✅ | ✅ | ✅ | ✅ |
+| `variantType` | ✅ | ✅ | ✅ | ✅ |
+| `variantType-preview` | ❌ | ✅ | ✅ | ✅ |
+| `variantShredding` | [⚠️][vs] | [⚠️][vs] | ✅ | ✅ |
+| `variantShredding-preview` | ❌ | [⚠️][vs] | ✅ | ✅ |
+| `fileType` | ❌ | [⚠️][ft] | [⚠️][ft] | ✅ |
+| `fileType-preview` | [⚠️][ft-n] | [⚠️][ft] | [⚠️][ft] | ✅ |
+| `adaptiveMetadata` | ❌ | ❌ | ❌ | ❌ |
+| `adaptiveMetadata-preview` | ❌ | ❌ | ❌ | ❌ |
+| `adaptiveMetadata-dev` | ❌ | ❌ | ❌ | ❌ |
+| `geospatial` | ❌ | ❌ | ❌ | ❌ |
 
-### Change Data Feed reads
+## Maintenance
 
-**CDF reads** return changed rows over an inclusive version range, with `_change_type`,
-`_commit_version`, and `_commit_timestamp`. CDF must be enabled throughout the requested range. This
-column describes the ordinary CDF row-reading path, not the separate row-tracking file listing.
+| Feature | OPTIMIZE | Checkpoint | CRC | Log compaction |
+|---|---|---|---|---|
+| `appendOnly` | ✅ | ✅ | ✅ | ✅ |
+| `invariants` | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] |
+| `checkConstraints` | ❌ | ❌ | ❌ | ❌ |
+| `checkpointProtection` | ✅ | ✅ | ✅ | ✅ |
+| `changeDataFeed` | ✅ | ✅ | ✅ | ✅ |
+| `generatedColumns` | [⚠️][gen-w] | ✅ | ✅ | ✅ |
+| `identityColumns` | ❌ | ❌ | ❌ | ❌ |
+| `inCommitTimestamp` | ✅ | ✅ | [⚠️][ict] | ✅ |
+| `rowTracking` | [⚠️][rt-w] | ✅ | ✅ | ✅ |
+| `domainMetadata` | ✅ | ✅ | ✅ | ✅ |
+| `icebergCompatV1` | ❌ | ❌ | ❌ | ❌ |
+| `icebergCompatV2` | [⚠️][ib2] | ✅ | ✅ | ✅ |
+| `icebergCompatV3` | ❌ | ✅ | ✅ | ✅ |
+| `icebergNativeV4` | ❌ | ❌ | ❌ | ❌ |
+| `icebergNativeV4-preview` | ❌ | ❌ | ❌ | ❌ |
+| `icebergNativeV4-dev` | ❌ | ❌ | ❌ | ❌ |
+| `clustering` | [⚠️][cl-w] | ✅ | ✅ | ✅ |
+| `materializePartitionColumns` | ✅ | ✅ | ✅ | ✅ |
+| `allowColumnDefaults` | [⚠️][def] | ✅ | ✅ | ✅ |
+| `collations` | [⚠️][co] | ✅ | ✅ | ✅ |
+| `collations-preview` | [⚠️][co] | ✅ | ✅ | ✅ |
+| `catalogManaged` | [⚠️][cat-o] | [⚠️][cat-p] | [⚠️][cat-c] | [⚠️][cl] |
+| `catalogOwned-preview` | [⚠️][cat-o] | [⚠️][cat-p] | [⚠️][cat-c] | [⚠️][cl] |
+| `columnMapping` | [⚠️][cm] | ✅ | ✅ | ✅ |
+| `deletionVectors` | [⚠️][dv-w] | ✅ | ✅ | ✅ |
+| `timestampNtz` | ✅ | ✅ | ✅ | ✅ |
+| `typeWidening` | ✅ | ✅ | ✅ | ✅ |
+| `typeWidening-preview` | ✅ | ✅ | ✅ | ✅ |
+| `v2Checkpoint` | ✅ | [⚠️][v2] | ✅ | ✅ |
+| `vacuumProtocolCheck` | ✅ | ✅ | ✅ | ✅ |
+| `variantType` | ✅ | ✅ | ✅ | ✅ |
+| `variantType-preview` | ✅ | ✅ | ✅ | ✅ |
+| `variantShredding` | [⚠️][vs] | ✅ | ✅ | ✅ |
+| `variantShredding-preview` | [⚠️][vs] | ✅ | ✅ | ✅ |
+| `fileType` | [⚠️][ft] | ✅ | ✅ | ✅ |
+| `fileType-preview` | [⚠️][ft] | ✅ | ✅ | ✅ |
+| `adaptiveMetadata` | ❌ | ❌ | ❌ | ❌ |
+| `adaptiveMetadata-preview` | ❌ | ❌ | ❌ | ❌ |
+| `adaptiveMetadata-dev` | ❌ | ❌ | ❌ | ❌ |
+| `geospatial` | ❌ | ❌ | ❌ | ❌ |
 
-| Feature | CDF reads |
-|---|---|
-| `appendOnly` | 🟢 Supported |
-| `invariants` | 🟢 Supported |
-| `checkConstraints` | 🟢 Supported |
-| `checkpointProtection` | 🟢 Supported |
-| `changeDataFeed` | 🟢 Supported |
-| `generatedColumns` | 🟢 Supported |
-| `identityColumns` | 🟢 Supported |
-| `inCommitTimestamp` | 🟢 Supported |
-| `rowTracking` | [🟡 Conditional][rt-c] |
-| `domainMetadata` | 🟢 Supported |
-| `icebergCompatV1` | 🟢 Supported |
-| `icebergCompatV2` | 🟢 Supported |
-| `icebergCompatV3` | [🟡 Conditional][ib3-c] |
-| `icebergNativeV4` | 🔴 Unsupported |
-| `icebergNativeV4-preview` | 🔴 Unsupported |
-| `icebergNativeV4-dev` | 🔴 Unsupported |
-| `clustering` | 🟢 Supported |
-| `materializePartitionColumns` | 🟢 Supported |
-| `allowColumnDefaults` | 🟢 Supported |
-| `collations` | [🟡 Conditional][co] |
-| `collations-preview` | [🟡 Conditional][co] |
-| `catalogManaged` | 🔴 Unsupported |
-| `catalogOwned-preview` | 🔴 Unsupported |
-| `columnMapping` | [🟡 Conditional][cm-c] |
-| `deletionVectors` | [🟢 Supported][dv-r] |
-| `timestampNtz` | 🟢 Supported |
-| `typeWidening` | [🟡 Conditional][tw-c] |
-| `typeWidening-preview` | [🟡 Conditional][tw-c] |
-| `v2Checkpoint` | 🟢 Supported |
-| `vacuumProtocolCheck` | 🟢 Supported |
-| `variantType` | 🟢 Supported |
-| `variantType-preview` | 🟢 Supported |
-| `variantShredding` | 🟢 Supported |
-| `variantShredding-preview` | 🟢 Supported |
-| `fileType` | [🟡 Conditional][ft] |
-| `fileType-preview` | [🟡 Conditional][ft] |
-| `adaptiveMetadata` | 🔴 Unsupported |
-| `adaptiveMetadata-preview` | 🔴 Unsupported |
-| `adaptiveMetadata-dev` | 🔴 Unsupported |
-| `geospatial` | 🔴 Unsupported |
+## Scope
 
-### Read requirements and related operations
+Supported operations still require valid schemas, protocols, feature dependencies, and a compatible
+engine. Conditional cells link to additional requirements. Prohibited means the Delta protocol
+forbids the operation while the feature is active. Combining features combines their restrictions.
 
-- Snapshot loading and updating support a specified version or the latest discoverable version.
-  A loaded snapshot does not imply that row scans, metadata lookups involving log replay, or writes
-  are supported. This distinction matters for the load-only adaptive-metadata and Iceberg V4 names.
-- Both snapshot file discovery and Kernel row reads need a nonempty table schema. Projection,
-  data skipping, and metadata-column selection have their own input requirements. File skipping
-  is conservative; connectors still apply the query's original row filter after reading.
-- The snapshot columns describe ordinary file discovery and row reads. Reusing cached discovery
-  metadata rejects connector-supplied timezones on `TIMESTAMP` partition columns. Declarative
-  discovery requires `declarative-plans` and a plan executor, and rejects adaptive-metadata
-  checkpoint actions and those timezone requests.
-- [Incremental scans][incremental] return file changes or summaries, not a row-level change feed.
-  They need the original commits after the base version. When the required history is unavailable,
-  the connector must fall back to a full scan. Typed partition-value output is unsupported. A
-  supported final table schema does not mean changes within the interval can be ignored.
-- [Ordinary CDF][cdf] requires compatible history, CDF enablement throughout the range, and exact
-  logical schema equality across the checked versions. Type widening or other schema evolution
-  within the range can therefore make a CDF read unavailable even when ordinary snapshot reads work.
-- Row-tracking change listings require row tracking throughout the range and materialized row ID
-  and row commit version column names. They offer per-commit or net file actions. The connector
-  reads files, applies deletion vectors, and reconciles rows by stable row identity/version. This
-  listing cannot be used as an ordinary CDF row scan; it allows additive nullable fields and relaxed
-  nullability, but not datatype changes. It also respects CDF reader-feature restrictions, including
-  the catalog-managed table restriction.
-- Commit/action inspection and commit summaries operate on available original commit history.
-  Inspecting a raw change-data action does not materialize a CDF. Timestamp-to-version and history
-  queries depend on the retained history and timestamp information.
-- Schema/protocol/property inspection, cached file statistics, and lookups of application IDs,
-  domain metadata, or row-tracking state are separate tasks. A missing cached statistic does not
-  mean zero. Replay-backed metadata lookups reject load-only table features. System-controlled
-  `delta.*` domains cannot be read through the user-domain metadata operation.
+A listed feature can be inactive: `appendOnly` restricts changes only when `delta.appendOnly=true`.
+Feature notes describe the active state unless stated otherwise; legacy protocols can imply features
+without listing them.
 
-## Write operations
+The tables assume the [experimental build flags](operation-support.md#experimental-builds) are off.
+`internal-api` interfaces are experimental; `declarative-plans` requires a compatible plan executor.
+Availability through one execution path does not establish support in every engine or language
+binding.
 
-Kernel commits file actions and table metadata; the connector supplies SQL row processing and the
-required file contents. Each column below describes a specific kind of change, not a SQL execution
-engine or an automatic maintenance job.
+This page owns the compatibility overview. Rustdoc owns API contracts; the linked user-guide pages
+explain connector workflows. The matrix is not a performance guarantee.
 
-### Table creation and data changes
+## Operation definitions
 
-- **CREATE TABLE** creates an empty table or a table with initial data, including the requested
-  schema, table features, properties, and partitioned or clustered layout where available.
-- **Append files** adds new data files to an existing table without removing existing files or
-  updating their deletion vectors. The caller supplies the files and required per-file metadata.
+### Read operations
+
+- **Snapshot construction** loads a table version's schema, protocol, and properties.
+- **Scan metadata** lists the snapshot's data files, partition values, statistics, DV descriptors,
+  and row transforms. The connector reads the files and applies transforms and deletion vectors.
+- **CDF reads** return changed rows over an inclusive version range, with `_change_type`,
+  `_commit_version`, and `_commit_timestamp`. CDF must be enabled throughout that range.
+
+### Write operations
+
+Kernel commits file actions and metadata; connectors supply row processing and file contents.
+
+- **CREATE TABLE** creates an empty table or one with initial data, schema, features, and
+  properties.
+- **Append files** adds files without removing existing files or updating their deletion vectors.
 - **Remove files / update DVs** records data-changing file removals or deletion-vector updates,
-  optionally with replacement files, using `dataChange=true`. A deletion vector (DV) marks rows
-  deleted within a file. These are building blocks for DELETE, UPDATE, or MERGE after the connector
-  determines which rows to change; Kernel does not execute those SQL statements. Removing a file
-  from the table does not physically delete it from storage.
+  optionally with replacement files (`dataChange=true`). A DV marks deleted rows within a file.
+  These are building blocks for connector-side DELETE, UPDATE, and MERGE.
+- **Schema changes** add nullable fields or relax nullability. Drops, renames, type changes, tighter
+  nullability, and partitioning/clustering changes are unsupported. Property-only updates are
+  separate. See [schema changes][alter-table].
 
-| Feature | CREATE TABLE | Append files | Remove files / update DVs |
-|---|---|---|---|
-| `appendOnly` | 🟢 Supported | 🟢 Supported | ⛔ Prohibited |
-| `invariants` | [🟡 Conditional][inv] | [🟡 Conditional][inv] | [🟡 Conditional][inv] |
-| `checkConstraints` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `checkpointProtection` | 🔴 Unsupported | 🟢 Supported | 🟢 Supported |
-| `changeDataFeed` | 🟢 Supported | 🟢 Supported | [🟡 Conditional][cdf-d] |
-| `generatedColumns` | 🔴 Unsupported | [🟡 Conditional][gen-w] | [🟡 Conditional][gen-w] |
-| `identityColumns` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `inCommitTimestamp` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `rowTracking` | [🟡 Conditional][rt-n] | [🟡 Conditional][rt-w] | [🟡 Conditional][rt-w] |
-| `domainMetadata` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `icebergCompatV1` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergCompatV2` | [🟡 Conditional][ib2] | [🟡 Conditional][ib2] | [🟡 Conditional][ib2] |
-| `icebergCompatV3` | [🟡 Conditional][ib3-w] | [🟡 Conditional][ib3-w] | 🔴 Unsupported |
-| `icebergNativeV4` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergNativeV4-preview` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergNativeV4-dev` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `clustering` | [🟡 Conditional][cl-n] | [🟡 Conditional][cl-w] | [🟡 Conditional][cl-w] |
-| `materializePartitionColumns` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `allowColumnDefaults` | 🔴 Unsupported | [🟡 Conditional][def] | [🟡 Conditional][def] |
-| `collations` | [🟡 Conditional][co-n] | [🟡 Conditional][co] | [🟡 Conditional][co] |
-| `collations-preview` | 🔴 Unsupported | [🟡 Conditional][co] | [🟡 Conditional][co] |
-| `catalogManaged` | [🟡 Conditional][cw] | [🟡 Conditional][cw] | [🟡 Conditional][cw] |
-| `catalogOwned-preview` | 🔴 Unsupported | [🟡 Conditional][cw] | [🟡 Conditional][cw] |
-| `columnMapping` | [🟡 Conditional][cm] | [🟡 Conditional][cm] | [🟡 Conditional][cm] |
-| `deletionVectors` | 🟢 Supported | 🟢 Supported | [🟡 Conditional][dv-w] |
-| `timestampNtz` | [🟡 Conditional][ntz] | 🟢 Supported | 🟢 Supported |
-| `typeWidening` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `typeWidening-preview` | 🔴 Unsupported | 🟢 Supported | 🟢 Supported |
-| `v2Checkpoint` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `vacuumProtocolCheck` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantType` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantType-preview` | 🔴 Unsupported | 🟢 Supported | 🟢 Supported |
-| `variantShredding` | [🟡 Conditional][vs] | [🟡 Conditional][vs] | 🟢 Supported |
-| `variantShredding-preview` | 🔴 Unsupported | [🟡 Conditional][vs] | 🟢 Supported |
-| `fileType` | 🔴 Unsupported | [🟡 Conditional][ft] | [🟡 Conditional][ft] |
-| `fileType-preview` | [🟡 Conditional][ft-n] | [🟡 Conditional][ft] | [🟡 Conditional][ft] |
-| `adaptiveMetadata` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `adaptiveMetadata-preview` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `adaptiveMetadata-dev` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `geospatial` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
+### Maintenance operations
 
-### OPTIMIZE and schema changes
+- **OPTIMIZE** replaces data files while preserving logical rows (`dataChange=false`). The connector
+  chooses and writes replacement files; Kernel commits them. Kernel does not supply an optimizer.
+- **Checkpoint** writes table state at a version, reducing earlier commit replay.
+- **CRC** writes a version checksum with table-state summaries for loading and validation;
+  it does not checksum data-file contents.
+- **Log compaction** summarizes transaction-log commits to reduce log replay. It neither rewrites
+  data files nor deletes original commits.
 
-- **OPTIMIZE** replaces existing table data files while preserving the logical rows, using
-  `dataChange=false`. Combining small data files into larger ones or reorganizing their layout
-  are examples. The connector chooses and writes the replacement files; Kernel commits the file
-  changes. This column does not imply that Kernel executes the SQL command or supplies an optimizer.
-- **Schema changes** add nullable columns/fields or relax nullability on an existing table.
-  They do not cover dropping or renaming columns, changing their types, tightening nullability,
-  or changing partitioning/clustering. Feature-specific restrictions still apply. Property-only
-  updates are a separate operation.
+File removal actions do not physically delete files. Kernel does not run VACUUM, clean up log
+history, or schedule maintenance.
 
-| Feature | OPTIMIZE | Schema changes |
-|---|---|---|
-| `appendOnly` | 🟢 Supported | 🟢 Supported |
-| `invariants` | [🟡 Conditional][inv] | [🟡 Conditional][inv] |
-| `checkConstraints` | 🔴 Unsupported | 🔴 Unsupported |
-| `checkpointProtection` | 🟢 Supported | 🟢 Supported |
-| `changeDataFeed` | 🟢 Supported | [🟡 Conditional][cdf-s] |
-| `generatedColumns` | [🟡 Conditional][gen-w] | [🟡 Conditional][gen-s] |
-| `identityColumns` | 🔴 Unsupported | 🔴 Unsupported |
-| `inCommitTimestamp` | 🟢 Supported | 🟢 Supported |
-| `rowTracking` | [🟡 Conditional][rt-w] | 🟢 Supported |
-| `domainMetadata` | 🟢 Supported | 🟢 Supported |
-| `icebergCompatV1` | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergCompatV2` | [🟡 Conditional][ib2] | 🔴 Unsupported |
-| `icebergCompatV3` | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergNativeV4` | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergNativeV4-preview` | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergNativeV4-dev` | 🔴 Unsupported | 🔴 Unsupported |
-| `clustering` | [🟡 Conditional][cl-w] | 🟢 Supported |
-| `materializePartitionColumns` | 🟢 Supported | 🟢 Supported |
-| `allowColumnDefaults` | [🟡 Conditional][def] | 🔴 Unsupported |
-| `collations` | [🟡 Conditional][co] | [🟡 Conditional][co] |
-| `collations-preview` | [🟡 Conditional][co] | [🟡 Conditional][co] |
-| `catalogManaged` | [🟡 Conditional][cat-o] | [🟡 Conditional][cw] |
-| `catalogOwned-preview` | [🟡 Conditional][cat-o] | [🟡 Conditional][cw] |
-| `columnMapping` | [🟡 Conditional][cm] | [🟡 Conditional][cm] |
-| `deletionVectors` | [🟡 Conditional][dv-w] | 🟢 Supported |
-| `timestampNtz` | 🟢 Supported | 🟢 Supported |
-| `typeWidening` | 🟢 Supported | [🟡 Conditional][tw] |
-| `typeWidening-preview` | 🟢 Supported | [🟡 Conditional][tw] |
-| `v2Checkpoint` | 🟢 Supported | 🟢 Supported |
-| `vacuumProtocolCheck` | 🟢 Supported | 🟢 Supported |
-| `variantType` | 🟢 Supported | 🟢 Supported |
-| `variantType-preview` | 🟢 Supported | 🟢 Supported |
-| `variantShredding` | [🟡 Conditional][vs] | 🟢 Supported |
-| `variantShredding-preview` | [🟡 Conditional][vs] | 🟢 Supported |
-| `fileType` | [🟡 Conditional][ft] | 🟢 Supported |
-| `fileType-preview` | [🟡 Conditional][ft] | 🟢 Supported |
-| `adaptiveMetadata` | 🔴 Unsupported | 🔴 Unsupported |
-| `adaptiveMetadata-preview` | 🔴 Unsupported | 🔴 Unsupported |
-| `adaptiveMetadata-dev` | 🔴 Unsupported | 🔴 Unsupported |
-| `geospatial` | 🔴 Unsupported | 🔴 Unsupported |
+## Common requirements
 
-### Log writes
+### Read requirements
 
-These columns write files under `_delta_log`; they do not compact or reorganize table data files.
+- Snapshot construction/update can target a specified or latest discoverable version. Successful
+  construction does not imply scan, replay-backed metadata, or write support.
+- Scan metadata requires a nonempty schema. File skipping is conservative: apply the original row
+  filter after reading. Projection and metadata-column requests have their own input requirements.
+- The scan column covers ordinary scan metadata. Reusing cached scan metadata rejects supplied
+  timezones on `TIMESTAMP` partition columns. Declarative scans require `declarative-plans` and a
+  plan executor, and reject adaptive-metadata checkpoint actions and those timezone requests.
+- [Incremental scans][incremental] return file changes/summaries, not row changes. They require
+  original commits after the base version; unavailable history requires a full-scan fallback.
+  Typed partition-value output is unsupported. Schema changes within the interval still matter.
+- [CDF][cdf] requires retained compatible history and identical logical schemas across the checked
+  versions. Schema evolution within the range can prevent CDF reads even when snapshot scans work.
+- Row-tracking change listings are separate from CDF row reads. They require row tracking throughout
+  the range and materialized row ID/commit-version column names. The connector reads files, applies
+  DVs, and reconciles rows by stable ID/version. Additive nullable fields and relaxed nullability
+  are allowed; datatype changes are not. CDF reader-feature restrictions still apply.
+- Commit inspection/summaries require original history; inspecting a CDC action does not read its
+  rows. Timestamp/history queries depend on retained history and timestamp information.
+- Missing cached statistics do not mean zero. Replay-backed metadata lookups reject load-only
+  features. User-domain metadata reads cannot access system-controlled `delta.*` domains.
 
-- **Checkpoint** writes a checkpoint containing the table state at a version, so readers
-  can reconstruct that state without replaying every earlier commit.
-- **CRC** writes a version checksum containing table-state summaries used for faster
-  snapshot loading and validation. This is not a checksum of the contents of every data file.
-- **Log compaction** writes a reconciled summary of a range of transaction-log commit
-  files. It reduces the files needed for log replay, not the number of table data files, and does
-  not delete the original commits.
+### Write requirements
 
-These log writes are separate from OPTIMIZE. None of them runs VACUUM, physically deletes data
-files, or cleans up transaction-log history. Read the [common log-write requirements][log-req]
-before using any of these cells.
-
-| Feature | Checkpoint | CRC | Log compaction |
-|---|---|---|---|
-| `appendOnly` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `invariants` | [🟡 Conditional][inv] | [🟡 Conditional][inv] | [🟡 Conditional][inv] |
-| `checkConstraints` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `checkpointProtection` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `changeDataFeed` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `generatedColumns` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `identityColumns` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `inCommitTimestamp` | 🟢 Supported | [🟡 Conditional][ict] | 🟢 Supported |
-| `rowTracking` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `domainMetadata` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `icebergCompatV1` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergCompatV2` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `icebergCompatV3` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `icebergNativeV4` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergNativeV4-preview` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `icebergNativeV4-dev` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `clustering` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `materializePartitionColumns` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `allowColumnDefaults` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `collations` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `collations-preview` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `catalogManaged` | [🟡 Conditional][cat-p] | [🟡 Conditional][cat-c] | [🟡 Conditional][cl] |
-| `catalogOwned-preview` | [🟡 Conditional][cat-p] | [🟡 Conditional][cat-c] | [🟡 Conditional][cl] |
-| `columnMapping` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `deletionVectors` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `timestampNtz` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `typeWidening` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `typeWidening-preview` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `v2Checkpoint` | [🟡 Conditional][v2] | 🟢 Supported | 🟢 Supported |
-| `vacuumProtocolCheck` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantType` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantType-preview` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantShredding` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `variantShredding-preview` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `fileType` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `fileType-preview` | 🟢 Supported | 🟢 Supported | 🟢 Supported |
-| `adaptiveMetadata` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `adaptiveMetadata-preview` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `adaptiveMetadata-dev` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-| `geospatial` | 🔴 Unsupported | 🔴 Unsupported | 🔴 Unsupported |
-
-### Common write requirements and related operations
-
-- Create supports an empty table or initial data, with unpartitioned, partitioned, or clustered
-  layout. Partitioning and clustering are mutually exclusive. Replace-table operations are not
-  supported. Creating a table that merely lists a feature is different from creating one that uses
-  the feature's schema annotations or active properties.
-- Write support does not imply automatic protocol upgrades. Schema additions cannot introduce a
-  feature that the existing protocol does not support. Changing column types, dropping/renaming
-  columns, tightening nullability, and changing partitioning/clustering are outside the supported
-  schema-change operations. See [schema changes][alter-table] for the workflow and restrictions.
-- File additions need valid physical data, partition values, and required per-file statistics.
-  Empty or all-void data schemas and unsupported void placements cannot be written. File removal
-  and DV updates operate on selected existing files; callers supply correct matching metadata.
-- A rewrite must preserve logical rows. Setting `dataChange=false` does not make an arbitrary
-  delete or update a valid rewrite. Preserve row tracking and all other active-feature obligations.
-- Column defaults, generated expressions, and CHECK constraints can require connector evaluation
-  and acknowledgment. An acknowledgment records the connector's responsibility; it does not make
-  Kernel evaluate arbitrary SQL expressions or verify rewritten row values.
-- Property-only, domain-metadata, and application-transaction commits still require write support
-  for the table. They do not bypass features that reject all writes. Metadata-only schema changes
-  must use `dataChange=false` and cannot stage data-file actions.
-- [Domain metadata][domains] changes require `domainMetadata`; user-controlled operations cannot
-  modify `delta.*` domains. Setting and removing the same domain, or repeating a domain, in one
-  transaction is rejected. Removing a nonexistent user domain is a no-op.
-- Application transaction IDs support [idempotent writes][idempotent], with retention affecting
-  lookups. The connector checks the recorded application version before writing and supplies a
-  consistent ID; recording one alone does not replace the connector's retry/idempotency logic.
+- CREATE TABLE supports unpartitioned, partitioned, or clustered layouts. Partitioning and
+  clustering are mutually exclusive; replace-table operations are unsupported. Listing a feature
+  differs from using its schema annotations or active properties.
+- Writes do not automatically upgrade protocols. Schema additions cannot introduce an unsupported
+  feature. Metadata-only schema changes require `dataChange=false` and cannot stage file actions.
+- Added files need valid physical schemas/data, partition values, and required statistics. Empty,
+  all-void, or unsupported void-containing data schemas cannot be written. Removals/DV updates need
+  correct matching metadata for existing files.
+- `dataChange=false` rewrites must preserve logical rows and active-feature obligations. Kernel does
+  not verify rewritten values. Defaults, generated columns, and CHECK constraints can require
+  connector evaluation and acknowledgment.
+- Property, domain-metadata, and application-transaction commits still require table write support.
+- [User-domain metadata][domains] requires `domainMetadata` and cannot modify `delta.*` domains.
+  Repeated domains or setting/removing the same domain in one transaction are rejected. Removing
+  a nonexistent user domain is a no-op.
+- [Idempotent writes][idempotent] require the connector to check the recorded application version
+  and supply a consistent ID. Retention affects lookups; recording an ID alone is insufficient.
 
 ### Common log-write requirements
 
-- Checkpoint, checksum, and declarative log-compaction writes require read and write support for
-  the table. A table that allows reads may still reject log-file writes because of a writer-only
-  feature. These operations do not need data-write acknowledgments simply to copy table state.
-- [Checkpoints][checkpointing] need complete table state and a published snapshot. Catalog commits
-  must be published before checkpointing. V2 can use sidecars or a single checkpoint file. Selecting
-  V2 on a table without `v2Checkpoint`, or V1 on a table with it, is rejected; the latter is a
-  Kernel limitation even though the Delta protocol permits it. The engine must implement the
-  required checkpoint reads, Parquet writes, and metadata lookups. Declarative checkpoint writing
-  supports V1 only; use the imperative writer for V2.
-- [Checksum writing][checksums] needs reconstructible table statistics and required commit
-  timestamps. A non-incremental operation or incomplete counted-file metadata can leave statistics
-  indeterminate and make checksum writing unavailable. An existing checksum is not overwritten.
-- [Declarative minor log compaction][log-compaction] requires `declarative-plans`, a plan executor,
-  a fresh latest snapshot built with checkpoint discovery, and published original commits after the
-  selected checkpoint. Adaptive-metadata tables and staged commit paths are unsupported. The legacy
-  log-compaction writer returns an unsupported error.
+- Checkpoint, CRC, and declarative log compaction require both read and write support. Writer-only
+  features can prevent them. Copying table state does not require data-write acknowledgments.
+- [Checkpoints][checkpointing] need complete state, a published snapshot, and engine support for
+  checkpoint reads, Parquet writes, and metadata lookups. V2 supports sidecars or a single file.
+  Selecting V2 without `v2Checkpoint`, or V1 with it, is rejected; the latter is a Kernel
+  limitation. Declarative checkpoint writing supports V1 only; use the imperative writer for V2.
+- [CRC writing][checksums] needs reconstructible statistics and required commit timestamps.
+  Non-incremental operations or incomplete counted-file metadata can leave statistics indeterminate
+  and prevent writing. Existing CRC files are not overwritten.
+- [Log compaction][log-compaction] requires `declarative-plans`, a plan executor, a fresh latest
+  snapshot built with checkpoint discovery, and published original commits after the checkpoint.
+  Adaptive-metadata tables and staged commit paths are unsupported. The legacy writer is
+  unavailable.
 - Publication copies catalog-ratified commits into the published log. Use the returned published
-  snapshot for subsequent work. It is a no-op for ordinary filesystem tables without catalog
-  commits, and it rejects load-only features. Publication is distinct from checkpointing.
-- Physical data-file deletion/VACUUM, transaction-log cleanup, automatic optimization, and automatic
-  maintenance scheduling are not supplied by these operations. `vacuumProtocolCheck` and retention
-  properties do not imply that Kernel performs cleanup.
+  snapshot. It is a no-op without catalog commits, rejects load-only features, and is separate from
+  checkpointing.
 
 ## Feature notes
 
@@ -484,16 +333,11 @@ updates on enabled tables require explicit acknowledgment of stable-row preserva
 data-preserving rewrites. Copied/updated rows preserve stable IDs; copied rows preserve stable
 commit versions. Kernel does not verify the connector's materialized values.
 
-#### Row tracking: snapshot file discovery
+#### Row tracking: scan metadata
 
-Requesting row ID or row commit-version metadata in a scan's schema requires row tracking to be
-enabled and its materialized column names to be configured. File discovery returns the metadata and
-transforms needed to reconstruct those values; the connector must apply them when reading.
-
-#### Row tracking: Kernel row reads
-
-The [same metadata-column requirements][rt-d] apply. Kernel's row reader reconstructs requested row
-IDs and row commit versions through the supplied Engine, with row transforms enabled.
+Requesting row ID or row commit-version metadata requires enabled row tracking and configured
+materialized column names. Scan metadata supplies the values and transforms the connector must apply
+when reading.
 
 #### Row tracking: CDF
 
@@ -528,15 +372,10 @@ requires compatible schemas and `numRecords` statistics. Creation fills compatib
 defaults. File removals, DV updates, rewrites that remove files, and schema changes are unsupported.
 Append support does not imply support for arbitrary rearrangement/backfill operations.
 
-#### Iceberg V3: snapshot file discovery
+#### Iceberg V3: scan metadata
 
-Discovery uses the feature's column-mapping and row-tracking dependencies. The [column-mapping
-discovery obligations][cm-d] and [row-tracking metadata requirements][rt-d] apply.
-
-#### Iceberg V3: Kernel row reads
-
-Kernel reads rows through the feature's dependencies. Requests for row-tracking metadata have [the
-same row-reading requirements][rt-r].
+Scan metadata uses the feature's column-mapping and row-tracking dependencies. The [column-mapping
+scan obligations][cm-s] and [row-tracking metadata requirements][rt-s] apply.
 
 #### Iceberg V3: CDF
 
@@ -544,16 +383,11 @@ CDF reads inherit the [row-tracking CDF restriction][rt-c].
 
 ### Column mapping, types, and layout
 
-#### Column mapping: snapshot file discovery
+#### Column mapping: scan metadata
 
-Name and ID modes are supported with valid field annotations. A connector reading the discovered
-files must use the physical schema and the mode's column identity, then apply the mapping back to
-logical column names. Discovery supplies per-file transforms unless row transforms were disabled.
-
-#### Column mapping: Kernel row reads
-
-Kernel's row reader uses the physical schema and the supplied Engine to resolve file columns and
-return logical names. The connector does not need to reapply Kernel's column-mapping transforms.
+Name and ID modes require valid field annotations. Connectors must read with the physical schema
+and column identities, then map back to logical names. Scan metadata supplies per-file transforms
+unless they were disabled.
 
 #### Column mapping: CDF
 
@@ -566,16 +400,15 @@ enabling column mapping.
 New mapped fields need fresh IDs/physical names. A property value alone does not establish valid
 protocol support. Writers must use valid mapping annotations and physical schemas.
 
-#### Deletion vectors: snapshot file discovery
+#### Deletion vectors: scan metadata
 
-Discovery returns each file's deletion-vector descriptor; it does not filter the file's data rows. A
-connector that reads the files itself must read and apply the vector's deleted-row mask.
+Scan metadata returns each file's DV descriptor. The connector must read and apply its deleted-row
+mask.
 
-#### Deletion vectors: Kernel row reads and CDF
+#### Deletion vectors: CDF
 
-Kernel's snapshot row reader reads the deletion vector and removes masked rows. The CDF row reader
-also resolves changes between paired deletion vectors when deriving inserted and deleted rows. These
-paths apply the vector processing through the supplied Engine.
+CDF reads apply deletion-vector masks, including differences between paired vectors when deriving
+inserted and deleted rows, through the supplied Engine.
 
 #### Deletion vectors: file changes and rewrites
 
@@ -797,7 +630,7 @@ within those requirements; it is not a substitute for the protocol or a performa
 [ib2]: operation-support.md#iceberg-v2
 [ib3-w]: operation-support.md#iceberg-v3-create-table-and-append-files
 [cm]: operation-support.md#column-mapping-writes
-[dv-r]: operation-support.md#deletion-vectors-kernel-row-reads-and-cdf
+[dv-c]: operation-support.md#deletion-vectors-cdf
 [dv-w]: operation-support.md#deletion-vectors-file-changes-and-rewrites
 [tw]: operation-support.md#type-widening-schema-changes
 [tw-c]: operation-support.md#type-widening-cdf
@@ -815,16 +648,12 @@ within those requirements; it is not a substitute for the protocol or a performa
 [cl]: operation-support.md#catalog-managed-tables-log-compaction-writes
 [ict]: operation-support.md#in-commit-timestamps-crc-writes
 [v2]: operation-support.md#v2-checkpoints-checkpoint-writes
-[rt-d]: operation-support.md#row-tracking-snapshot-file-discovery
-[rt-r]: operation-support.md#row-tracking-kernel-row-reads
-[ib3-d]: operation-support.md#iceberg-v3-snapshot-file-discovery
-[ib3-k]: operation-support.md#iceberg-v3-kernel-row-reads
+[rt-s]: operation-support.md#row-tracking-scan-metadata
+[ib3-s]: operation-support.md#iceberg-v3-scan-metadata
 [ib3-c]: operation-support.md#iceberg-v3-cdf
-[cm-d]: operation-support.md#column-mapping-snapshot-file-discovery
+[cm-s]: operation-support.md#column-mapping-scan-metadata
 [cm-c]: operation-support.md#column-mapping-cdf
-[read-rows]: operation-support.md#kernel-row-reading-requirements
 [log-req]: operation-support.md#common-log-write-requirements
 [cat-p]: operation-support.md#catalog-managed-tables-checkpoint-writes
 [cat-c]: operation-support.md#catalog-managed-tables-crc-writes
-[cm-r]: operation-support.md#column-mapping-kernel-row-reads
-[dv-d]: operation-support.md#deletion-vectors-snapshot-file-discovery
+[dv-s]: operation-support.md#deletion-vectors-scan-metadata
