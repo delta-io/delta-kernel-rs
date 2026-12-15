@@ -90,25 +90,37 @@ class IncrementalReviewTest(unittest.TestCase):
         )
 
     def assertFull(self, document=None):
-        diff, reason, incremental = self.select(document)
-        self.assertEqual(diff, "complete PR diff")
-        self.assertFalse(incremental)
-        self.assertIn("Full PR review", reason)
+        selection = self.select(document)
+        self.assertEqual(selection.diff, "complete PR diff")
+        self.assertEqual(selection.mode, "full")
+        self.assertIn("Full PR review", selection.scope)
 
     def test_verified_ancestor_uses_incremental_range(self):
-        diff, scope, incremental = self.select()
-        self.assertTrue(incremental)
-        self.assertEqual(diff, "incremental diff")
-        self.assertIn(OLD + ".." + HEAD, scope)
+        selection = self.select()
+        self.assertEqual(selection.mode, "incremental")
+        self.assertEqual(selection.diff, "incremental diff")
+        self.assertIn(OLD + ".." + HEAD, selection.scope)
         self.assertEqual([c[1:] for c in self.calls], [(OLD, HEAD, False), (OLD, HEAD, True)])
 
     def test_same_head_reviews_description_without_comparison(self):
         self.metadata["head"]["sha"] = OLD
-        diff, scope, incremental = self.select()
-        self.assertEqual(diff, "")
-        self.assertTrue(incremental)
-        self.assertIn("description", scope)
+        selection = self.select()
+        self.assertEqual(selection.diff, "")
+        self.assertEqual(selection.mode, "metadata_only")
+        self.assertIn("description", selection.scope)
         self.assertEqual(self.calls, [])
+
+    def test_empty_update_on_new_head_still_requires_code_review(self):
+        self.comparison["files"] = []
+        self.compare = lambda *args: "" if args[-1] else self.comparison
+        self.assertEqual(self.select().mode, "incremental")
+
+    def test_declaration_matches_in_small_updates(self):
+        for path, line in (("README.md", "+Note: small"), ("code.rs", "-Self::run();")):
+            with self.subTest(path=path):
+                self.comparison["files"] = [{"filename": path}]
+                self.compare = lambda *args: line if args[-1] else self.comparison
+                self.assertEqual(self.select().reason, "rust_declaration")
 
     def test_base_change_requires_full_review(self):
         self.metadata["base"]["sha"] = "d" * 40
@@ -168,18 +180,18 @@ class IncrementalReviewTest(unittest.TestCase):
 
     def test_previous_head_deleted_lines_cannot_be_published_inline(self):
         findings = [{"id": "Blocker1", "side": "LEFT"}, {"id": "Blocker2", "side": "RIGHT"}]
-        converted = publication_findings(findings, True)
+        converted = publication_findings(findings, "incremental")
         self.assertEqual(len(converted), 2)
         self.assertEqual(converted[0], {
             "id": "Blocker1", "path": None, "line": None, "side": None,
         })
         self.assertEqual(converted[1], findings[1])
         github = FakeGitHub()
-        record = publish(github, publication_findings([{**finding(), "side": "LEFT"}], True))
+        record = publish(github, publication_findings([{**finding(), "side": "LEFT"}], "incremental"))
         self.assertTrue(record["complete"], record["errors"])
         self.assertEqual(record["findings"][0]["placement"], "conversation")
         self.assertIn("A retained claim.", github.issues[1]["body"])
-        self.assertEqual(publication_findings(findings, False), findings)
+        self.assertEqual(publication_findings(findings, "full"), findings)
 
     def test_workflow_marker_does_not_change_duplicate_body(self):
         body = BOT_MARKER + "\nReview text\n\n" + revision_marker(BASE, HEAD)
@@ -205,16 +217,16 @@ class IncrementalReviewTest(unittest.TestCase):
 
     def test_explicit_full_review_overrides_even_unchanged_head(self):
         self.metadata["head"]["sha"] = OLD
-        diff, reason, incremental = select_review_diff(
+        selection = select_review_diff(
             metadata=self.metadata,
             history=history(),
             full_diff="whole PR",
             force_full=True,
             compare=self.compare,
         )
-        self.assertEqual(diff, "whole PR")
-        self.assertFalse(incremental)
-        self.assertIn("explicit", reason)
+        self.assertEqual(selection.diff, "whole PR")
+        self.assertEqual(selection.mode, "full")
+        self.assertIn("explicit", selection.scope)
         self.assertEqual(self.calls, [])
 
     def test_clean_main_comments_advance_baseline_for_each_revision(self):
@@ -281,12 +293,12 @@ class IncrementalReviewTest(unittest.TestCase):
 
     def test_effective_stack_base_controls_incremental_selection(self):
         self.metadata["base"]["sha"] = "d" * 40
-        diff, _, incremental = select_review_diff(
+        selection = select_review_diff(
             metadata=self.metadata, history=history(), full_diff="complete PR diff",
             review_base_sha=BASE, compare=self.compare,
         )
-        self.assertTrue(incremental)
-        self.assertEqual(diff, "incremental diff")
+        self.assertEqual(selection.mode, "incremental")
+        self.assertEqual(selection.diff, "incremental diff")
         self.assertEqual(self.metadata["base"]["sha"], "d" * 40)
 
     def test_workflow_passes_authorized_override_to_context_builder(self):
@@ -307,7 +319,7 @@ class IncrementalReviewTest(unittest.TestCase):
             context["env"]["FORCE_FULL_REVIEW"], "${{ needs.authorize.outputs.full_review }}"
         )
         self.assertIn('force_full=os.environ.get("FORCE_FULL_REVIEW") == "true"', context["run"])
-        self.assertIn("Complete PR diff for title and description verification", context["run"])
+        self.assertNotIn("description_context", context["run"])
 
     def test_review_command_options_match_documented_defaults_and_full_override(self):
         import yaml

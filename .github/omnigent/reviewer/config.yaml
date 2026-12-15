@@ -67,6 +67,9 @@ guardrails:
         arguments:
           pr_data_path: /tmp/child_task_pr_data.md
           root_guidance_path: /tmp/child_task_root_guidance.md
+          scope_path: /tmp/review_scope.json
+          full_diff_path: /tmp/pr_diff.txt
+          title_verification_agent: docs-reviewer
           root_guidance_agents:
             - maintainer-claude-reviewer
             - maintainer-codex-reviewer

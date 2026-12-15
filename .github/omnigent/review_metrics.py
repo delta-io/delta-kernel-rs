@@ -1,0 +1,204 @@
+"""Record sizes at review preparation and dispatch without capturing message content.
+
+Only real review steps opt in. A failed observation must never reject an assignment or make
+a review publishable. The final Actions step renders only known labels, revisions and counts.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections import Counter
+from pathlib import Path
+
+import yaml
+
+from review_incremental import FULL_REASONS
+
+REVIEWER = Path(__file__).parent / "reviewer"
+PATCH_KIND = {"full": "full", "incremental": "update", "metadata_only": "none"}
+TRIGGERS = {"pull_request_target", "issue_comment", "workflow_dispatch"}
+REASONS = {*FULL_REASONS, "eligible_update", "unchanged_revision"}
+UNKNOWN = "unknown"
+
+
+def size(text: str) -> list[int]:
+    return [len(text), len(text.encode("utf-8"))]
+
+
+def record(kind: str, **fields) -> None:
+    """Append one event in a single write, including when several reviewers run concurrently."""
+    path = os.getenv("REVIEW_METRICS")
+    if not path:
+        return
+    try:
+        line = json.dumps({"event": kind, **fields}, separators=(",", ":")) + "\n"
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError):
+        # Never print inside a policy. The summary step warns about missing observations.
+        return
+
+
+def roles() -> list[str]:
+    return yaml.safe_load((REVIEWER / "config.yaml").read_text())["tools"]["agents"]
+
+
+def record_preparation(selection, *, base, head, github_base, full, description, history, root):
+    if not os.getenv("REVIEW_METRICS"):
+        return
+    record(
+        "scope", trigger=os.getenv("GITHUB_EVENT_NAME"),
+        forced=os.getenv("FORCE_FULL_REVIEW") == "true",
+        mode=selection.mode, reason=selection.reason, base=base, head=head,
+        previous=selection.previous_head, stacked=base != github_base, full=size(full),
+        code=size(selection.diff), description=size(description), history=size(history),
+        root=size(root),
+    )
+    try:
+        for role in ["orchestrator", *roles()]:
+            folder = REVIEWER if role == "orchestrator" else REVIEWER / "agents" / role
+            record("instructions", role=role, length=size((folder / "REVIEW.md").read_text()))
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        record("warning")
+
+
+def record_task(role, *, task, assignment, guidance="", extra=None, continuation=False):
+    """Measure the final join, including its separators, separately from role instructions."""
+    if not os.getenv("REVIEW_METRICS"):
+        return
+    try:
+        if role != "orchestrator" and role not in roles():
+            role = UNKNOWN
+        record("task", role=role, total=size(task), assignment=size(assignment),
+               guidance=size(guidance), extra=size(extra or ""), supplement=extra is not None,
+               continuation=continuation)
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        record("warning")
+
+
+def count(event, field, unit=0):
+    pair = event.get(field)
+    if isinstance(pair, list) and len(pair) == 2:
+        value = pair[unit]
+        if type(value) is int and 0 <= value <= 10**12:
+            return value
+    return UNKNOWN
+
+
+def label(value, allowed):
+    return value if isinstance(value, str) and value in allowed else UNKNOWN
+
+
+def revision(value):
+    return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) else UNKNOWN
+
+
+def summary(events):
+    roster = ["orchestrator", *roles()]
+    scope = next((e for e in events if e.get("event") == "scope"), {})
+    mode = label(scope.get("mode"), PATCH_KIND)
+    kind = PATCH_KIND.get(mode, UNKNOWN)
+    base, previous, head = (revision(scope.get(k)) for k in ("base", "previous", "head"))
+    start = previous if mode == "incremental" else base
+    code_range = "none" if mode == "metadata_only" else f"{start}...{head}"
+    instructions = {
+        label(e.get("role"), roster): count(e, "length")
+        for e in events if e.get("event") == "instructions"
+    }
+    lines = [
+        "## AI review inputs",
+        f"Trigger `{label(scope.get('trigger'), TRIGGERS)}` | "
+        f"Full override {flag(scope, 'forced')} | Mode `{mode}` | "
+        f"Reason `{label(scope.get('reason'), REASONS)}`",
+        "",
+        f"Effective base `{base}` | GitHub base differs {flag(scope, 'stacked')} | "
+        f"Previous head `{previous}` | Head `{head}`",
+        "",
+        f"Code range `{code_range}` | Selected patch `{kind}`",
+        "",
+        "Characters per input (task totals include labels and separators)",
+        "",
+        " | ".join(f"{key} {count(scope, key)}"
+                   for key in ("full", "code", "description", "history", "root")),
+        "",
+        "Role | Attempt | Code kind | Code | Extra full | History | Guidance | Assignment | Task",
+        "---|---|---|---:|---:|---:|---:|---:|---:",
+    ]
+    attempts = Counter()
+    copies = extra = volume = 0
+    for event in events:
+        if event.get("event") != "task":
+            continue
+        role = label(event.get("role"), roster)
+        attempts[role] += 1
+        attempt = "prepared" if role == "orchestrator" else str(attempts[role])
+        continued = event.get("continuation") is True
+        if continued:
+            attempt += " (continuation)"
+        elif kind == "full":
+            copies += 1
+        if event.get("supplement") is True:
+            extra += 1
+            volume += count(event, "extra", 1)
+        lines.append(" | ".join(map(str, (
+            role, attempt, "none" if continued else kind,
+            0 if continued else count(scope, "code"), count(event, "extra"),
+            0 if continued else count(scope, "history"), count(event, "guidance"),
+            count(event, "assignment"), count(event, "total"),
+        ))))
+    if attempts:
+        lines += ["", f"Observed full code copies {copies} | Extra full copies {extra} "
+                  f"({volume} UTF-8 bytes) | Docs attempts {attempts['docs-reviewer']}"]
+    else:
+        lines += ["", "Task preparation and dispatch attempts unknown."]
+    lines += ["", "Expanded instructions (characters) | Size", "---|---:"]
+    lines.extend(f"{role} | {instructions.get(role, UNKNOWN)}" for role in roster)
+    lines += ["", "Allowed sends may fail before startup. Completion and quorum are unknown."]
+    for event in events:
+        if event.get("event") == "incomplete":
+            missing = [role for role in roster if role in event.get("agents", [])]
+            lines.append("Orchestrator reported incomplete review. Failed roles " +
+                         (", ".join(missing) or UNKNOWN))
+    return "\n".join(lines) + "\n"
+
+
+def flag(event, key):
+    value = event.get(key)
+    return str(value).lower() if isinstance(value, bool) else UNKNOWN
+
+
+def write_summary():
+    path = Path(os.environ["REVIEW_METRICS"])
+    events = []
+    try:
+        if path.exists():
+            with path.open("rb") as stream:
+                for index in range(2048):
+                    line = stream.readline(16385)
+                    if not line:
+                        break
+                    if len(line) > 16384:
+                        events.append({"event": "warning"})
+                        break
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, RecursionError):
+                        event = None
+                    events.append(event if isinstance(event, dict) else {"event": "warning"})
+                else:
+                    events.append({"event": "warning"})
+        if not events or any(e.get("event") == "warning" for e in events):
+            print("::warning::AI review measurements unavailable or incomplete.")
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as output:
+            output.write(summary(events))
+    finally:
+        path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    write_summary()

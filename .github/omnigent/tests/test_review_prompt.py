@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -10,7 +11,13 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from unittest.mock import patch
+
 import yaml
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+import review_metrics as metrics
+from review_incremental import ReviewSelection
 
 
 class ReviewPromptTest(unittest.TestCase):
@@ -88,6 +95,60 @@ class ReviewPromptTest(unittest.TestCase):
                         (root / "review_stderr.log").read_text(), "review diagnostics\n"
                     )
                     self.assertFalse((root / "should-not-exist").exists())
+
+
+    def test_summary_counts_attempts_without_echoing_untrusted_content(self):
+        # GIVEN: a real run opts in after preflight, then retries Docs.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events"
+            output = Path(directory) / "summary"
+            secret = "DO-NOT-PRINT\x1b[0m"
+            selection = ReviewSelection("incremental", "eligible_update", "+界", "", "b"*40)
+            with patch.dict(os.environ, REVIEW_METRICS="", GITHUB_STEP_SUMMARY=str(output)):
+                metrics.record_task("test-coverage-reviewer", task="probe", assignment="probe")
+                os.environ["REVIEW_METRICS"] = str(path)
+                metrics.record_preparation(
+                    selection, base="a"*40, head="c"*40, github_base="d"*40,
+                    full="界", description=secret, history=secret, root=secret,
+                )
+                metrics.record_task("orchestrator", task=secret, assignment=secret)
+                for role in ("docs-reviewer", "docs-reviewer", secret):
+                    metrics.record_task(role, task=secret, assignment=secret,
+                                        extra="界" if role == "docs-reviewer" else None)
+                metrics.record("incomplete", agents=["docs-reviewer"])
+                self.assertNotIn("DO-NOT-PRINT", path.read_text())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                with path.open("a") as sink:
+                    sink.write(json.dumps({"event": "task", "role": secret, "total": secret}))
+                # WHEN: the summary step runs after an incomplete review.
+                metrics.write_summary()
+
+            # THEN: actual deliveries count even without a successful completion signal.
+            summary = output.read_text()
+            self.assertFalse(path.exists())
+            self.assertIn("Extra full copies 2 (6 UTF-8 bytes)", summary)
+            self.assertIn("docs-reviewer | 2 | update | 2 | 1", summary)
+            self.assertIn("Failed roles docs-reviewer", summary)
+            self.assertNotIn("test-coverage-reviewer | 1 |", summary)
+            self.assertNotIn("DO-NOT-PRINT", summary)
+            self.assertNotIn("\x1b", summary)
+
+    def test_missing_metrics_do_not_fail_the_workflow(self):
+        workflow = yaml.safe_load(
+            (Path(__file__).parents[2] / "workflows/ai-review.yml").read_text()
+        )
+        step = workflow["jobs"]["review"]["steps"][-1]
+        self.assertIn("always()", step["if"])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "summary"
+            result = subprocess.run(
+                ["bash", "-euc", step["run"]], capture_output=True, text=True,
+                env={**os.environ, "REVIEW_METRICS": str(output.with_suffix(".missing")),
+                     "GITHUB_STEP_SUMMARY": str(output)},
+                cwd=Path(__file__).parents[3], check=True,
+            )
+            self.assertIn("::warning::", result.stdout)
+            self.assertIn("dispatch attempts unknown", output.read_text())
 
 
 if __name__ == "__main__":
