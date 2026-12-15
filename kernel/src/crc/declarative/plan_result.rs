@@ -1,13 +1,20 @@
-//! Typed rows decoded by [`PlanExecutorExt::execute_plan_into`].
-//!
-//! [`PlanExecutorExt::execute_plan_into`]: crate::plans::PlanExecutorExt::execute_plan_into
+//! Decoding and folding the CRC aggregate's scalar rows and bounded action lists.
+
+use std::sync::LazyLock;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
+use super::common::{DOMAINS, KIND, TXNS, kind};
+use crate::action_reconciliation::plan::VERSION;
+use crate::actions::{DomainMetadata, SetTransaction, fields};
 use crate::crc::{DeletionVectorStatsDelta, FileSizeHistogram, FileStatsDelta};
+use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
+use crate::expressions::TryFromStructRows;
+use crate::plans::{Plan, PlanExecutor};
+use crate::schema::{ArrayType, ColumnName, ColumnNamesAndTypes, DataType, ToSchema as _, schema};
 use crate::{KernelError, KernelResult, Version};
 
-/// One group of file actions or one commit's `commitInfo` operation.
+/// Scalar columns of one aggregate group.
 #[derive(ToSchema, TryFromStructData)]
 pub(super) struct DeclarativeCrcPlanResult {
     pub(super) kind: Option<i64>,
@@ -25,8 +32,7 @@ impl DeclarativeCrcPlanResult {
         let version = self
             .version
             .ok_or_else(|| KernelError::missing_data("Missing CRC commit version"))?;
-        Version::try_from(version)
-            .map_err(|_| KernelError::internal_error("negative commit version"))
+        to_version(version)
     }
 
     pub(super) fn invalid_file_stats(&self) -> Option<&'static str> {
@@ -38,6 +44,147 @@ impl DeclarativeCrcPlanResult {
             None
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct PlanRows {
+    pub(super) rows: Vec<DeclarativeCrcPlanResult>,
+    pub(super) txns: Entries<SetTransaction>,
+    pub(super) domains: Entries<DomainMetadata>,
+}
+
+pub(super) struct Entries<T> {
+    pub(super) entries: Vec<(Option<Version>, T)>,
+    pub(super) dropped: bool,
+}
+
+impl<T> Default for Entries<T> {
+    fn default() -> Self {
+        Self {
+            entries: vec![],
+            dropped: false,
+        }
+    }
+}
+
+pub(super) fn execute(executor: &dyn PlanExecutor, plan: Plan) -> KernelResult<PlanRows> {
+    let mut result = PlanRows::default();
+    // The typed decoder handles scalar columns. Struct lists need a nested visitor on the
+    // same batch, before ownership passes to the decoder.
+    let batches = executor.execute_plan(plan)?.into_data()?.map(|batch| {
+        let batch = batch?;
+        result.visit_rows_of(batch.as_ref())?;
+        Ok(batch)
+    });
+    result.rows = Vec::collect_batches(batches)?;
+    Ok(result)
+}
+
+impl RowVisitor for PlanRows {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static COLUMNS: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            schema! {
+                nullable KIND: LONG,
+                nullable VERSION: LONG,
+                not_null "files": LONG,
+                not_null TXNS: (ArrayType::new(SetTransaction::to_schema(), false)),
+                not_null DOMAINS: (ArrayType::new(DomainMetadata::to_schema(), false)),
+            }
+            .leaves(None)
+        });
+        COLUMNS.as_ref()
+    }
+
+    fn visit<'a>(&mut self, count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        let [kind, version, files, txns, domains] = getters else {
+            return Err(KernelError::internal_error("Wrong CRC list getter count"));
+        };
+        for row in 0..count {
+            let version = version.get_opt(row, VERSION)?.map(to_version).transpose()?;
+            let count: i64 = files.get(row, "files")?;
+            match kind.get_opt(row, KIND)? {
+                Some(kind::TXN) => self.txns.read(*txns, row, TXNS, version, count)?,
+                Some(kind::DOMAIN) => self.domains.read(*domains, row, DOMAINS, version, count)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T> Entries<T> {
+    fn read<'a>(
+        &mut self,
+        getter: &'a dyn GetData<'a>,
+        row: usize,
+        name: &str,
+        version: Option<Version>,
+        count: i64,
+    ) -> KernelResult<()>
+    where
+        List<T>: RowVisitor,
+    {
+        let mut list = List(vec![]);
+        if let Some(values) = getter.get_struct_list(row, name)? {
+            values.visit_with(&mut list)?;
+        }
+        // Count(*) includes the actions omitted by the aggregate's cap.
+        self.dropped |= usize::try_from(count).ok() != Some(list.0.len());
+        self.entries
+            .extend(list.0.into_iter().map(|value| (version, value)));
+        Ok(())
+    }
+}
+
+struct List<T>(Vec<T>);
+
+impl RowVisitor for List<SetTransaction> {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        SetTransaction::leaf_columns().as_ref()
+    }
+
+    fn visit<'a>(&mut self, count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        let [id, version, updated] = getters else {
+            return Err(KernelError::internal_error(
+                "Wrong transaction getter count",
+            ));
+        };
+        for row in 0..count {
+            self.0.push(SetTransaction::new(
+                id.get(row, fields::APP_ID)?,
+                version.get(row, fields::VERSION)?,
+                updated.get_opt(row, fields::LAST_UPDATED)?,
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl RowVisitor for List<DomainMetadata> {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        DomainMetadata::leaf_columns().as_ref()
+    }
+
+    fn visit<'a>(&mut self, count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        let [domain, configuration, removed] = getters else {
+            return Err(KernelError::internal_error("Wrong domain getter count"));
+        };
+        for row in 0..count {
+            let domain: String = domain.get(row, fields::DOMAIN)?;
+            let configuration: String = configuration.get(row, fields::CONFIGURATION)?;
+            self.0
+                .push(if removed.get_opt(row, fields::REMOVED)?.unwrap_or(false) {
+                    DomainMetadata::remove(domain, configuration)
+                } else {
+                    DomainMetadata::new(domain, configuration)
+                });
+        }
+        Ok(())
+    }
+}
+
+fn to_version(version: i64) -> KernelResult<Version> {
+    Version::try_from(version).map_err(|_| KernelError::internal_error("negative commit version"))
 }
 
 /// Folds the size and DV buckets into independent histograms. A full plan has only adds.

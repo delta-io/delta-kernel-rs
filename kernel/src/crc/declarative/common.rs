@@ -1,8 +1,10 @@
 //! Helpers shared by the full and incremental CRC plans.
 
-use crate::action_reconciliation::plan::MetadataPlanner;
+use super::CrcLimits;
+use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
 use crate::action_reconciliation::plan::action_set::ActionSet;
-use crate::actions::fields;
+use crate::action_reconciliation::plan::{MetadataPlanner, non_content_retention_predicate};
+use crate::actions::{DOMAIN_METADATA_NAME, SET_TRANSACTION_NAME, fields};
 use crate::crc::DeletedRecordCountsHistogram;
 use crate::expressions::{Expression as Expr, col, column_name, lit, null_lit};
 use crate::plans::PlanBuilder;
@@ -17,6 +19,8 @@ pub(super) const KIND: &str = "kind";
 pub(super) const DV_CARDINALITY: &str = "dvCardinality";
 pub(super) const SIZE_BUCKET: &str = "sizeBucket";
 pub(super) const DV_BUCKET: &str = "dvBucket";
+pub(super) const TXNS: &str = "txns";
+pub(super) const DOMAINS: &str = "domains";
 
 /// The `add` fields the CRC reads: file identity, size and DV cardinality.
 const FILE_FIELDS: [&str; 3] = [fields::PATH, fields::SIZE, fields::DELETION_VECTOR];
@@ -29,13 +33,17 @@ pub(crate) mod kind {
     pub(crate) const COMMIT: i64 = 3;
     /// A `commitInfo` whose operation has no known file statistics policy.
     pub(crate) const UNKNOWN_COMMIT: i64 = 4;
+    pub(crate) const TXN: i64 = 5;
+    pub(crate) const DOMAIN: i64 = 6;
 }
 
-/// The live adds at `snapshot`'s version, with their identity, size and DV, reconstructed by the
-/// newest-action-wins replay that the scan and checkpoint plans share.
-pub(crate) fn live_adds(snapshot: &Snapshot, engine: &dyn Engine) -> KernelResult<PlanBuilder> {
+/// Reconcile before filtering expired transactions and removed domains, as checkpoints do.
+pub(super) fn live_actions(snapshot: &Snapshot, engine: &dyn Engine) -> KernelResult<PlanBuilder> {
+    let txn_cutoff = calculate_transaction_expiration_timestamp(snapshot.table_properties())?;
     let actions = ActionSet {
         live_adds: true,
+        transactions: true,
+        domain_metadata: true,
         ..Default::default()
     };
     MetadataPlanner::new(
@@ -46,7 +54,8 @@ pub(crate) fn live_adds(snapshot: &Snapshot, engine: &dyn Engine) -> KernelResul
     .with_add_fields(&FILE_FIELDS)
     .with_stats(StatsOptions::none())
     .with_checkpoint_info(snapshot.checkpoint_info(engine)?)
-    .replay()
+    .replay()?
+    .filter(non_content_retention_predicate(txn_cutoff))
 }
 
 pub(super) fn append_buckets<'a>(
@@ -73,6 +82,29 @@ pub(super) fn file_aggregates(aggregate: AggregateBuilder) -> AggregateBuilder {
         .aggregate_as(Agg::sum(column_name!(fields::SIZE)), "bytes")
         .aggregate_as(Agg::sum(column_name!(DV_CARDINALITY)), "deletedRows")
         .first_non_null(column_name!(fields::OPERATION))
+}
+
+pub(super) fn crc_aggregates(aggregate: AggregateBuilder, limits: &CrcLimits) -> AggregateBuilder {
+    file_aggregates(aggregate)
+        .aggregate_as(
+            Agg::collect_list(
+                column_name!(SET_TRANSACTION_NAME),
+                cap(limits.set_transactions),
+            ),
+            TXNS,
+        )
+        .aggregate_as(
+            Agg::collect_list(
+                column_name!(DOMAIN_METADATA_NAME),
+                cap(limits.domain_metadata),
+            ),
+            DOMAINS,
+        )
+}
+
+// One extra entry distinguishes an exact fit from an over-limit list.
+fn cap(limit: usize) -> u32 {
+    u32::try_from(limit.saturating_add(1)).unwrap_or(u32::MAX)
 }
 
 /// Binary search using nested CASE WHENs. Returns the largest `i` with `boundaries[i] <= value`,

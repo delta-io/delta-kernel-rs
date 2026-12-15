@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use url::Url;
 
-use super::full;
+use super::{CrcLimits, full};
 use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::crc::{Crc, FileStatsState};
 use crate::engine::sync::SyncEngine;
@@ -91,7 +91,16 @@ pub(super) fn remove_with_dv(path: &str, size: i64, cardinality: i64) -> String 
 }
 
 pub(super) fn txn(app_id: &str, version: i64) -> String {
-    format!(r#"{{"txn":{{"appId":"{app_id}","version":{version},"lastUpdated":1700000001000}}}}"#)
+    txn_updated_at(app_id, version, Some(1_700_000_001_000))
+}
+
+fn txn_updated_at(app_id: &str, version: i64, last_updated: Option<i64>) -> String {
+    match last_updated {
+        Some(last_updated) => format!(
+            r#"{{"txn":{{"appId":"{app_id}","version":{version},"lastUpdated":{last_updated}}}}}"#
+        ),
+        None => format!(r#"{{"txn":{{"appId":"{app_id}","version":{version}}}}}"#),
+    }
 }
 
 fn domain(name: &str, configuration: &str, removed: bool) -> String {
@@ -207,18 +216,13 @@ fn normalize(value: Value) -> Value {
     }
 }
 
-/// `crc` without `setTransactions` and `domainMetadata`, which the declarative plans don't compute
-/// and Kernel's log replay writes.
-fn file_fields(mut crc: Value) -> Value {
-    let object = crc.as_object_mut().unwrap();
-    object.remove("setTransactions");
-    object.remove("domainMetadata");
-    crc
-}
-
 /// Writes the full CRC at the snapshot's version.
 pub(super) fn write_full_crc(snapshot: &SnapshotRef, engine: &dyn Engine) -> crate::Result<()> {
-    let result = super::write_crc(snapshot, engine, &full::build_crc(snapshot, engine)?)?;
+    let result = super::write_crc(
+        snapshot,
+        engine,
+        &full::build_crc(snapshot, engine, &CrcLimits::default())?,
+    )?;
     assert_eq!(result, ChecksumWriteResult::Written);
     Ok(())
 }
@@ -256,7 +260,7 @@ fn assert_full_crc(table: &Table) -> Value {
 fn assert_matches_log_replay(table: &Table) -> Value {
     let crc = assert_full_crc(table);
     let log_replay = log_replay_crc(table).expect("log replay should write the CRC");
-    assert_eq!(crc, file_fields(log_replay));
+    assert_eq!(crc, log_replay);
     crc
 }
 
@@ -317,7 +321,13 @@ fn sized_table(protocol: &str) -> Table {
 
 fn assert_sized_table_stats(crc: &Value) {
     assert_eq!(file_stats(crc), (2, 9030, vec![(0, 1), (8192, 1)]));
-    assert_eq!(crc.get("setTransactions"), None);
+    assert_eq!(
+        crc["setTransactions"],
+        json!([
+            {"appId": "app-1", "version": 4, "lastUpdated": 1_700_000_001_000i64},
+            {"appId": "app-2", "version": 1, "lastUpdated": 1_700_000_001_000i64},
+        ])
+    );
 }
 
 #[test]
@@ -345,7 +355,13 @@ fn over_sidecar_checkpoint() {
     );
     let crc = assert_matches_log_replay(&table);
     assert_eq!(file_stats(&crc), (3, 9031, vec![(0, 2), (8192, 1)]));
-    assert_eq!(crc.get("domainMetadata"), None);
+    assert_eq!(
+        crc["domainMetadata"],
+        json!([
+            {"domain": "d1", "configuration": "{}", "removed": false},
+            {"domain": "d2", "configuration": "{}", "removed": false},
+        ])
+    );
 }
 
 #[test]
@@ -452,7 +468,7 @@ fn at_checkpoint_version_log_replay_matches_with_dv_stats() {
         crc["deletedRecordCountsHistogramOpt"]["deletedRecordCounts"],
         json!([2, 1, 1, 0, 0, 0, 0, 0, 0, 0])
     );
-    assert_eq!(file_fields(log_replay_crc(&table).unwrap()), crc);
+    assert_eq!(log_replay_crc(&table).unwrap(), crc);
 }
 
 /// A table that supports deletion vectors but does not enable them gets no DV statistics from
@@ -465,7 +481,7 @@ fn dv_stats_require_deletion_vectors_enabled() {
     )]);
     let crc = assert_full_crc(&table);
     assert_eq!(crc.get("numDeletionVectorsOpt"), None);
-    assert_eq!(file_fields(log_replay_crc(&table).unwrap()), crc);
+    assert_eq!(log_replay_crc(&table).unwrap(), crc);
 }
 
 #[rstest]
@@ -535,6 +551,50 @@ fn change_data_is_not_counted() {
         file_stats(&assert_matches_log_replay(&table)),
         (1, 10, vec![(0, 1)])
     );
+}
+
+/// Removed domains are dropped unless added again (ES-1719150, ES-825335).
+#[test]
+fn domain_metadata_keeps_live_domains() {
+    let table = Table::new(
+        PROTOCOL_V2,
+        &[
+            domain("delta.rowTracking", r#"{\"rowIdHighWaterMark\":5}"#, false),
+            domain("dropped", "{}", false),
+            domain("readded", "{}", false),
+        ],
+    );
+    table.checkpoint(None);
+    table.commit(
+        1,
+        &commit(
+            "WRITE",
+            &[domain("dropped", "{}", true), domain("readded", "{}", true)],
+        ),
+    );
+    table.commit(
+        2,
+        &commit("WRITE", &[domain("readded", "{\\\"v\\\":2}", false)]),
+    );
+    let crc = assert_matches_log_replay(&table);
+    assert_eq!(
+        crc["domainMetadata"],
+        json!([
+            {"domain": "delta.rowTracking", "configuration": "{\"rowIdHighWaterMark\":5}", "removed": false},
+            {"domain": "readded", "configuration": "{\"v\":2}", "removed": false},
+        ])
+    );
+}
+
+/// The newest transaction per application wins over the previous checkpoint (SC-102478).
+#[test]
+fn newest_transaction_wins_over_previous_checkpoint() {
+    let table = Table::new(PROTOCOL_V1, &[txn("app-1", 3), txn("app-2", 7)]);
+    table.checkpoint(None);
+    table.commit(1, &commit("STREAMING UPDATE", &[txn("app-1", 4)]));
+    let crc = assert_matches_log_replay(&table);
+    assert_eq!(crc["setTransactions"][0]["version"], json!(4));
+    assert_eq!(crc["setTransactions"][1]["version"], json!(7));
 }
 
 #[test]
@@ -641,7 +701,7 @@ fn negative_dv_cardinality_writes_no_crc() {
 #[test]
 fn invalid_file_makes_file_stats_indeterminate() {
     let table = Table::new(PROTOCOL_DV, &[add("b", 20), add_with_dv("a", 10, -3)]);
-    let crc = super::full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    let crc = super::full_crc(&table.snapshot(), engine().as_ref(), &CrcLimits::default()).unwrap();
     assert_eq!(
         crc.file_stats_state,
         FileStatsState::Indeterminate {
@@ -746,7 +806,7 @@ fn assert_incremental_matches_log_replay(table: &Table, base_version: Version) -
             .expect("a successful write leaves a CRC file")
     });
     let incremental = incremental_crc(table, base_version).ok();
-    assert_eq!(incremental, log_replay.map(file_fields));
+    assert_eq!(incremental, log_replay);
     table.take_crc(base_version);
     incremental
 }
@@ -759,7 +819,7 @@ fn incremental_crc(table: &Table, base_version: Version) -> crate::Result<Value>
         base_version,
     )?;
     let snapshot = table.snapshot();
-    let crc = super::incremental_crc(&snapshot, engine.as_ref(), &base)?;
+    let crc = super::incremental_crc(&snapshot, engine.as_ref(), &base, &CrcLimits::default())?;
     let result = super::write_crc(&snapshot, engine.as_ref(), &crc)?;
     assert_eq!(result, ChecksumWriteResult::Written);
     Ok(table.take_crc(snapshot.version()).unwrap())
@@ -945,10 +1005,16 @@ fn incremental_overflow_writes_no_crc(
 fn incremental_base_at_or_after_snapshot() {
     let engine = engine();
     let table = sized_table(PROTOCOL_V1);
-    let base = full::build_crc(&table.snapshot(), engine.as_ref()).unwrap();
-    let advanced = super::incremental_crc(&table.snapshot(), engine.as_ref(), &base).unwrap();
+    let base = full::build_crc(&table.snapshot(), engine.as_ref(), &CrcLimits::default()).unwrap();
+    let advanced = super::incremental_crc(
+        &table.snapshot(),
+        engine.as_ref(),
+        &base,
+        &CrcLimits::default(),
+    )
+    .unwrap();
     assert_eq!(advanced, base);
-    let error = super::incremental_crc_plan(&table.snapshot_at(1), &base)
+    let error = super::incremental_crc_plan(&table.snapshot_at(1), &base, &CrcLimits::default())
         .unwrap_err()
         .to_string();
     assert!(
@@ -964,7 +1030,7 @@ fn write_crc_never_replaces_a_crc() {
     let engine = engine();
     let table = sized_table(PROTOCOL_V1);
     let snapshot = table.snapshot();
-    let crc = full::build_crc(&snapshot, engine.as_ref()).unwrap();
+    let crc = full::build_crc(&snapshot, engine.as_ref(), &CrcLimits::default()).unwrap();
     let write = |snapshot: &SnapshotRef| super::write_crc(snapshot, engine.as_ref(), &crc).unwrap();
     assert_eq!(write(&snapshot), ChecksumWriteResult::Written);
     let written = fs::read(table.crc_path(2)).unwrap();
@@ -1073,8 +1139,14 @@ fn incremental_plan_groups_files_and_commit_info_by_version() {
         );
     }
     let engine = engine();
-    let base = full::build_crc(&table.snapshot_at(0), engine.as_ref()).unwrap();
-    let plan = super::incremental_crc_plan(&table.snapshot(), &base).unwrap();
+    let base = full::build_crc(
+        &table.snapshot_at(0),
+        engine.as_ref(),
+        &CrcLimits::default(),
+    )
+    .unwrap();
+    let plan =
+        super::incremental_crc_plan(&table.snapshot(), &base, &CrcLimits::default()).unwrap();
     let rows: usize = engine
         .require_plan_executor()
         .unwrap()
@@ -1086,4 +1158,214 @@ fn incremental_plan_groups_files_and_commit_info_by_version() {
         .sum();
     // One add group and one `commitInfo` row per commit.
     assert_eq!(rows, 40);
+}
+
+// Transactions and domains: retention and limits
+
+const RETAIN_TXNS_ONE_DAY: &str = r#"{"delta.setTransactionRetentionDuration":"interval 1 days"}"#;
+const EXPIRED: Option<i64> = Some(1_700_000_001_000);
+
+fn fresh() -> Option<i64> {
+    Some(crate::utils::current_time_ms().unwrap() - 1000)
+}
+
+fn app_ids(crc: &Value) -> Vec<&str> {
+    crc["setTransactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|txn| txn["appId"].as_str().unwrap())
+        .collect()
+}
+
+/// A table whose transactions expire after a day: one fresh, one expired, one without
+/// `lastUpdated`, and one fresh one that version 1 replaces with an expired one.
+fn expiring_txns_table() -> Table {
+    Table::from_commits(&[
+        &format!(
+            "{PROTOCOL_V1}\n{}",
+            commit(
+                "WRITE",
+                &[
+                    metadata(RETAIN_TXNS_ONE_DAY),
+                    add("a", 10),
+                    txn_updated_at("fresh", 1, fresh()),
+                    txn_updated_at("expired", 1, EXPIRED),
+                    txn_updated_at("no-timestamp", 1, None),
+                    txn_updated_at("expired-newest", 1, fresh()),
+                ],
+            )
+        ),
+        &commit("WRITE", &[txn_updated_at("expired-newest", 2, EXPIRED)]),
+    ])
+}
+
+/// The full CRC drops transactions expired by `delta.setTransactionRetentionDuration` after
+/// reconciliation, as checkpoints do, so an expired newest transaction still hides an older one.
+/// As in Delta, a transaction without `lastUpdated` expires too. Log replay keeps them all.
+#[test]
+fn full_crc_drops_expired_transactions() {
+    let table = expiring_txns_table();
+    assert_eq!(app_ids(&assert_full_crc(&table)), ["fresh"]);
+    let log_replay = log_replay_crc(&table).unwrap();
+    assert_eq!(
+        app_ids(&log_replay),
+        ["expired", "expired-newest", "fresh", "no-timestamp"]
+    );
+}
+
+/// As in Delta, the incremental CRC omits `setTransactions` when the table sets a transaction
+/// retention duration, since a later change of the duration would make the expiry-filtered list
+/// wrong. Domains are still advanced.
+#[test]
+fn incremental_omits_transactions_with_retention() {
+    let table = expiring_txns_table();
+    table
+        .snapshot_at(1)
+        .write_checksum(engine().as_ref())
+        .unwrap();
+    table.commit(
+        2,
+        &commit(
+            "WRITE",
+            &[txn_updated_at("new", 1, fresh()), domain("d1", "{}", false)],
+        ),
+    );
+    let crc = incremental_crc(&table, 1).unwrap();
+    assert_eq!(crc.get("setTransactions"), None);
+    assert_eq!(
+        crc["domainMetadata"],
+        json!([{"domain": "d1", "configuration": "{}", "removed": false}])
+    );
+    assert_eq!(crc["numFiles"], json!(1));
+}
+
+/// The newest action per key wins over the tail and the base: a domain added then removed is gone,
+/// one removed then added is back, and a transaction keeps its newest version.
+#[test]
+fn incremental_keeps_newest_transaction_and_domain() {
+    let table = Table::new(
+        PROTOCOL_V2,
+        &[domain("d2", "{}", false), txn("app-1", 1), add("a", 10)],
+    );
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(
+        1,
+        &commit("WRITE", &[domain("d1", "{}", false), txn("app-1", 2)]),
+    );
+    table.commit(
+        2,
+        &commit(
+            "WRITE",
+            &[domain("d1", "{}", true), domain("d2", "{}", true)],
+        ),
+    );
+    table.commit(
+        3,
+        &commit("WRITE", &[domain("d2", "x", false), txn("app-1", 3)]),
+    );
+    let crc = incremental_crc(&table, 0).unwrap();
+    table.take_crc(0);
+    assert_eq!(
+        crc["domainMetadata"],
+        json!([{"domain": "d2", "configuration": "x", "removed": false}])
+    );
+    assert_eq!(crc["setTransactions"][0]["version"], json!(3));
+    assert_eq!(crc, full_crc(&table).unwrap());
+}
+
+/// Two actions for one key in one commit can't be ordered, so the CRC omits that field.
+#[test]
+fn incremental_omits_a_field_with_two_actions_for_one_key_in_one_commit() {
+    let table = sized_table(PROTOCOL_V1);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(3, &commit("WRITE", &[txn("app-1", 5), txn("app-1", 6)]));
+    let crc = incremental_crc(&table, 2).unwrap();
+    assert_eq!(crc.get("setTransactions"), None);
+    assert_eq!(crc["numFiles"], json!(2));
+}
+
+fn txns(count: usize) -> Vec<String> {
+    (0..count).map(|i| txn(&format!("app-{i:03}"), 1)).collect()
+}
+
+fn domains(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| domain(&format!("d{i:02}"), "{}", false))
+        .collect()
+}
+
+/// The full CRC writes `setTransactions` and `domainMetadata` only within the limits, 100 and 10
+/// by default as in Delta.
+#[rstest]
+#[case::at_limits(100, 10, true, true)]
+#[case::over_txn_limit(101, 10, false, true)]
+#[case::over_domain_limit(100, 11, true, false)]
+#[case::far_over_both(300, 40, false, false)]
+fn full_crc_bounds_transactions_and_domains(
+    #[case] num_txns: usize,
+    #[case] num_domains: usize,
+    #[case] has_txns: bool,
+    #[case] has_domains: bool,
+) {
+    let mut actions = txns(num_txns);
+    actions.extend(domains(num_domains));
+    let table = Table::new(PROTOCOL_V2, &actions);
+    let crc = full_crc(&table).unwrap();
+    assert_eq!(crc.get("setTransactions").is_some(), has_txns);
+    assert_eq!(crc.get("domainMetadata").is_some(), has_domains);
+    if has_txns {
+        assert_eq!(crc["setTransactions"].as_array().unwrap().len(), num_txns);
+    }
+}
+
+/// The limits are configurable.
+#[test]
+fn full_crc_with_custom_limits() {
+    let table = Table::new(PROTOCOL_V2, &txns(3));
+    let limits = CrcLimits {
+        set_transactions: 2,
+        domain_metadata: 10,
+    };
+    let crc = super::full_crc(&table.snapshot(), engine().as_ref(), &limits).unwrap();
+    assert!(matches!(
+        crc.set_transaction_state,
+        crate::crc::SetTransactionState::Partial(_)
+    ));
+    assert!(matches!(
+        crc.domain_metadata_state,
+        crate::crc::DomainMetadataState::Complete(_)
+    ));
+}
+
+/// After the merge, the incremental CRC omits a field over its limit, and a commit with more
+/// entries than the collect cap leaves the field unknown.
+#[rstest]
+#[case::updates_within_limit(txns(100), vec![txn("app-000", 2)], true)]
+#[case::new_app_over_limit(txns(100), vec![txn("new", 1)], false)]
+#[case::commit_over_cap(vec![], txns(150), false)]
+fn incremental_bounds_transactions(
+    #[case] base: Vec<String>,
+    #[case] tail: Vec<String>,
+    #[case] has_txns: bool,
+) {
+    let table = Table::new(PROTOCOL_V2, &base);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(1, &commit("WRITE", &tail));
+    let crc = incremental_crc(&table, 0).unwrap();
+    table.take_crc(0);
+    assert_eq!(crc.get("setTransactions").is_some(), has_txns);
+}
+
+/// The aggregate collects one more entry than the limit, so a group over the cap is detected
+/// from its row count even though the array is full.
+#[test]
+fn collected_entries_stop_at_the_cap() {
+    let table = Table::new(PROTOCOL_V2, &txns(150));
+    let engine = engine();
+    let limits = CrcLimits::default();
+    let rows = full::execute(&table.snapshot(), engine.as_ref(), &limits).unwrap();
+    assert_eq!(rows.txns.entries.len(), 101);
+    assert!(rows.txns.dropped);
+    assert!(!rows.domains.dropped);
 }

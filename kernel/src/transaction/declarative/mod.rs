@@ -918,7 +918,11 @@ mod tests {
         assert_eq!((stats.num_files, stats.table_size_bytes), (2, 9010));
         let reloaded =
             crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
-        let full = crate::crc::declarative::full_crc(&reloaded, &engine)?;
+        let full = crate::crc::declarative::full_crc(
+            &reloaded,
+            &engine,
+            &crate::crc::declarative::CrcLimits::default(),
+        )?;
         assert_eq!(crc.file_stats(), full.file_stats());
         Ok(())
     }

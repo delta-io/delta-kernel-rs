@@ -8,8 +8,8 @@
 //! Like log replay, it trusts that every remove names a live file with its size.
 //!
 //! A commit with file actions and an operation without a known file statistics policy, or without
-//! a `commitInfo`, makes the file statistics indeterminate, as in log replay. The plan doesn't
-//! read transactions or domains, so the CRC omits them.
+//! a `commitInfo`, makes the file statistics indeterminate, as in log replay. Transactions and
+//! domains are merged by commit version, including tombstones.
 //!
 //! [`commit_file_stats`] aggregates a declarative commit's own file actions the same way.
 
@@ -17,14 +17,18 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use super::common::{
-    DV_BUCKET, DV_CARDINALITY, KIND, SIZE_BUCKET, append_buckets, file_aggregates, kind,
+    DV_BUCKET, DV_CARDINALITY, KIND, SIZE_BUCKET, append_buckets, crc_aggregates, file_aggregates,
+    kind,
 };
-use super::plan_result::{DeclarativeCrcPlanResult, file_stats_delta};
-use super::{CrcTarget, default_size_boundaries};
+use super::plan_result::{self, DeclarativeCrcPlanResult, Entries, PlanRows, file_stats_delta};
+use super::{CrcLimits, CrcTarget, default_size_boundaries};
 use crate::action_reconciliation::plan::VERSION;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::actions::fields::{CARDINALITY, DELETION_VECTOR, OPERATION, PATH, SIZE};
-use crate::actions::{ADD_NAME, COMMIT_INFO_NAME, REMOVE_NAME};
+use crate::actions::fields::{APP_ID, CARDINALITY, DELETION_VECTOR, DOMAIN, OPERATION, PATH, SIZE};
+use crate::actions::{
+    ADD_NAME, COMMIT_INFO_NAME, DOMAIN_METADATA_FIELD, DOMAIN_METADATA_NAME, REMOVE_NAME,
+    SET_TRANSACTION_FIELD, SET_TRANSACTION_NAME,
+};
 use crate::crc::file_stats::{
     APPLY_ALL_OPERATIONS, FileStatsPolicy, IGNORE_ADDS_OPERATIONS, IGNORE_REMOVES_OPERATIONS,
 };
@@ -33,21 +37,25 @@ use crate::expressions::{Expression as Expr, Predicate, Scalar, col, column_name
 use crate::path::ParsedLogPath;
 use crate::plans::ir::nodes::{RelationRef, ScanFile};
 use crate::plans::{Plan, PlanBuilder, PlanExecutor, PlanExecutorExt};
-use crate::schema::{
-    DataType, SchemaRef, StructField, ToSchema as _, lazy_schema_ref, schema, schema_ref,
-};
+use crate::schema::{DataType, SchemaRef, StructField, ToSchema as _, lazy_schema_ref, schema};
 use crate::{KernelError, KernelResult, Version};
 
 static TAIL_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     (file_action_field(ADD_NAME)),
     (file_action_field(REMOVE_NAME)),
+    (&SET_TRANSACTION_FIELD),
+    (&DOMAIN_METADATA_FIELD),
     nullable COMMIT_INFO_NAME: { nullable OPERATION: STRING },
     nullable VERSION: LONG,
 };
 
 /// The plan that aggregates `commits`, the commit files right after `base`, in ascending order
 /// without gaps.
-pub(crate) fn plan(base: &Crc, commits: &[ParsedLogPath]) -> KernelResult<Plan> {
+pub(crate) fn plan(
+    base: &Crc,
+    commits: &[ParsedLogPath],
+    limits: &CrcLimits,
+) -> KernelResult<Plan> {
     validate_commits(base.version, commits)?;
     let files = commits
         .iter()
@@ -64,38 +72,51 @@ pub(crate) fn plan(base: &Crc, commits: &[ParsedLogPath]) -> KernelResult<Plan> 
     // output stays bounded. Skip a cached commit's file when nothing in it counts.
     aggregate_actions(
         PlanBuilder::scan_json(files, &[VERSION], TAIL_SCHEMA.clone())?,
-        col!(COMMIT_INFO_NAME, OPERATION),
-        col!(VERSION),
         &size_boundaries(base),
+        Some(limits),
     )
 }
 
 fn aggregate_actions(
     actions: PlanBuilder,
-    operation: Expr,
-    version: Expr,
     boundaries: &[i64],
+    limits: Option<&CrcLimits>,
 ) -> KernelResult<Plan> {
+    let operation = match limits {
+        Some(_) => col!(COMMIT_INFO_NAME, OPERATION),
+        None => null_lit(DataType::STRING),
+    };
     actions
-        .project(
-            Expr::struct_from([
-                action_kind(&operation),
-                Expr::coalesce([col!(ADD_NAME, SIZE), col!(REMOVE_NAME, SIZE)]),
-                Expr::coalesce([
-                    col!(ADD_NAME, DELETION_VECTOR, CARDINALITY),
-                    col!(REMOVE_NAME, DELETION_VECTOR, CARDINALITY),
-                ]),
-                operation,
-                version,
-            ]),
-            schema_ref! {
-                nullable KIND: LONG,
-                nullable SIZE: LONG,
-                nullable DV_CARDINALITY: LONG,
-                nullable OPERATION: STRING,
-                nullable VERSION: LONG,
-            },
-        )?
+        .project_patch(|patch| {
+            let patch = patch
+                .append(
+                    StructField::nullable(KIND, DataType::LONG),
+                    action_kind(&operation, limits.is_some()),
+                )
+                .append(
+                    StructField::nullable(SIZE, DataType::LONG),
+                    Expr::coalesce([col!(ADD_NAME, SIZE), col!(REMOVE_NAME, SIZE)]),
+                )
+                .append(
+                    StructField::nullable(DV_CARDINALITY, DataType::LONG),
+                    Expr::coalesce([
+                        col!(ADD_NAME, DELETION_VECTOR, CARDINALITY),
+                        col!(REMOVE_NAME, DELETION_VECTOR, CARDINALITY),
+                    ]),
+                )
+                .append(
+                    StructField::nullable(OPERATION, DataType::STRING),
+                    operation,
+                );
+            if limits.is_some() {
+                patch
+            } else {
+                patch.append(
+                    StructField::nullable(VERSION, DataType::LONG),
+                    null_lit(DataType::LONG),
+                )
+            }
+        })?
         .filter(col!(KIND).is_not_null())?
         .project_patch(|patch| append_buckets(patch, boundaries))?
         .aggregate_by(
@@ -105,7 +126,10 @@ fn aggregate_actions(
                 column_name!(DV_BUCKET),
                 column_name!(VERSION),
             ],
-            file_aggregates,
+            |aggregate| match limits {
+                Some(limits) => crc_aggregates(aggregate, limits),
+                None => file_aggregates(aggregate),
+            },
         )?
         .build()
 }
@@ -117,6 +141,7 @@ pub(crate) fn build_crc(
     base: &Crc,
     target: CrcTarget,
     commits: &[ParsedLogPath],
+    limits: &CrcLimits,
 ) -> KernelResult<Crc> {
     if commits.last().map(|commit| commit.version) != Some(target.version) {
         return Err(KernelError::internal_error(format!(
@@ -124,10 +149,12 @@ pub(crate) fn build_crc(
             target.version
         )));
     }
-    let rows = executor.execute_plan_into(plan(base, commits)?)?;
+    let rows = plan_result::execute(executor, plan(base, commits, limits)?)?;
     let version = target.version;
     let delta = into_crc_delta(rows, base, target)?;
-    Ok(base.clone().apply(delta, version))
+    let mut crc = base.clone().apply(delta, version);
+    limits.apply(&mut crc);
+    Ok(crc)
 }
 
 /// The [`CrcDelta`] of the commits after `base`, ending at `target`.
@@ -136,7 +163,11 @@ pub(crate) fn build_crc(
 /// remove without a size, or an operation without a known policy, makes the delta not
 /// incremental-safe.
 fn into_crc_delta(
-    rows: Vec<DeclarativeCrcPlanResult>,
+    PlanRows {
+        rows,
+        txns,
+        domains,
+    }: PlanRows,
     base: &Crc,
     target: CrcTarget,
 ) -> KernelResult<CrcDelta> {
@@ -194,8 +225,19 @@ fn into_crc_delta(
     if !tracks_base_dv_stats(base, &target) {
         file_stats.deletion_vector_stats = None;
     }
+    let retains_txns = target
+        .metadata
+        .parse_table_properties()
+        .set_transaction_retention_duration
+        .is_some();
+    let set_transactions = newest_per_key(txns, |txn| txn.app_id.clone()).filter(|_| !retains_txns);
+    let domain_metadata = newest_per_key(domains, |domain| domain.domain().to_owned());
     Ok(CrcDelta {
         file_stats,
+        set_transactions_unknown: set_transactions.is_none(),
+        set_transactions: set_transactions.unwrap_or_default(),
+        domain_metadata_unknown: domain_metadata.is_none(),
+        domain_metadata: domain_metadata.unwrap_or_default(),
         is_incremental_safe: safe,
         unsupported_operation,
         invalid_file_stats,
@@ -218,9 +260,8 @@ pub(crate) fn commit_file_stats(
     let boundaries = bin_boundaries.map_or_else(default_size_boundaries, <[i64]>::to_vec);
     let plan = aggregate_actions(
         PlanBuilder::relation_source(actions.clone()),
-        null_lit(DataType::STRING),
-        null_lit(DataType::LONG),
         &boundaries,
+        None,
     )?;
     let rows: Vec<DeclarativeCrcPlanResult> = executor.execute_plan_into(plan)?;
     let (mut added, mut removed) = (vec![], vec![]);
@@ -267,20 +308,60 @@ fn file_action_field(name: &str) -> StructField {
     )
 }
 
-fn action_kind(operation: &Expr) -> Expr {
+fn action_kind(operation: &Expr, collect_metadata: bool) -> Expr {
     let known = [
         IGNORE_ADDS_OPERATIONS,
         IGNORE_REMOVES_OPERATIONS,
         APPLY_ALL_OPERATIONS,
     ]
     .concat();
-    let cases = [
+    let mut cases = vec![
         (col!(ADD_NAME, PATH).is_not_null(), lit(kind::ADD)),
         (col!(REMOVE_NAME, PATH).is_not_null(), lit(kind::REMOVE)),
         (is_one_of(operation, &known), lit(kind::COMMIT)),
         (operation.clone().is_not_null(), lit(kind::UNKNOWN_COMMIT)),
     ];
+    if collect_metadata {
+        cases.push((
+            col!(SET_TRANSACTION_NAME, APP_ID).is_not_null(),
+            lit(kind::TXN),
+        ));
+        cases.push((
+            col!(DOMAIN_METADATA_NAME, DOMAIN).is_not_null(),
+            lit(kind::DOMAIN),
+        ));
+    }
     Expr::case_when(cases, null_lit(DataType::LONG))
+}
+
+/// A truncated group or two actions for a key in the same commit leaves the field unknown.
+fn newest_per_key<T>(
+    entries: Entries<T>,
+    key: impl Fn(&T) -> String,
+) -> Option<HashMap<String, T>> {
+    if entries.dropped {
+        return None;
+    }
+    let mut newest = HashMap::new();
+    for (version, action) in entries.entries {
+        let version = version?;
+        let key = key(&action);
+        if let Some((prior, _)) = newest.get(&key) {
+            if *prior == version {
+                return None;
+            }
+            if *prior > version {
+                continue;
+            }
+        }
+        newest.insert(key, (version, action));
+    }
+    Some(
+        newest
+            .into_iter()
+            .map(|(key, (_, action))| (key, action))
+            .collect(),
+    )
 }
 
 /// Each commit's file statistics policy and operation, from its `commitInfo` row. A commit

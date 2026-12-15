@@ -1,19 +1,23 @@
 //! CRC computation with declarative plans.
 //!
 //! Both plans group file actions by kind, file-size bin and deleted-record bin. Kernel folds
-//! these groups into separate histograms and totals.
+//! these groups into separate histograms and totals. The same aggregate collects transactions
+//! and domain metadata into bounded lists.
 //!
-//! - [`full_crc`] computes the CRC at a snapshot's version from the live adds of the
-//!   newest-action-wins replay that the scan and checkpoint plans share.
+//! - [`full_crc`] computes the CRC at a snapshot's version from the live actions of the
+//!   newest-action-wins replay that the scan and checkpoint plans share. Expired transactions and
+//!   removed domains are dropped, as in checkpoints.
 //! - [`incremental_crc`] advances a CRC over the commit files after it. The rows are also grouped
-//!   by commit version, so no join is needed to apply each commit's file statistics policy.
+//!   by commit version, so no join is needed to apply each commit's file statistics policy, and
+//!   Kernel keeps the newest `txn` and `domainMetadata` per key. As in Delta, the incremental CRC
+//!   omits `setTransactions` when the table sets `delta.setTransactionRetentionDuration`, since a
+//!   later change of the duration would make an expiry-filtered list wrong.
 //! - A declarative commit computes its own file statistics with the same aggregate
 //!   (`commit_file_stats`), and the post-commit snapshot advances the read snapshot's CRC with
 //!   them, as for an imperative commit.
 //!
-//! The plans don't read transactions or domains, so the CRCs omit `setTransactions` and
-//! `domainMetadata`. [`full_crc_plan`] and [`incremental_crc_plan`] return the plans without
-//! running them.
+//! `setTransactions` and `domainMetadata` are written only within [`CrcLimits`], as Delta does.
+//! [`full_crc_plan`] and [`incremental_crc_plan`] return the plans without running them.
 //!
 //! The plans sum file sizes and DV cardinalities with `Sum`, so the plan executor's `Sum` must fail
 //! on LONG overflow. Kernel checks every total it adds up from the plan's rows, but cannot detect a
@@ -29,11 +33,47 @@ mod tests;
 pub(crate) use incremental::commit_file_stats;
 
 use crate::actions::{Metadata, Protocol};
-use crate::crc::{Crc, CrcDelta, FileSizeHistogram};
+use crate::crc::{Crc, CrcDelta, DomainMetadataState, FileSizeHistogram, SetTransactionState};
 use crate::path::ParsedLogPath;
 use crate::plans::Plan;
 use crate::snapshot::{ChecksumWriteResult, Snapshot};
 use crate::{Engine, KernelError, KernelResult, Result, Version};
+
+/// The most `setTransactions` and `domainMetadata` entries a CRC holds. A CRC with more omits the
+/// field, so readers replay the log for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrcLimits {
+    /// Delta's `spark.databricks.delta.setTransactionsInCrc.maxAllowed`, 100 by default.
+    pub set_transactions: usize,
+    /// Delta's `spark.databricks.delta.domainMetadatasInCrc.maxAllowed`, 10 by default.
+    pub domain_metadata: usize,
+}
+
+impl Default for CrcLimits {
+    fn default() -> Self {
+        Self {
+            set_transactions: 100,
+            domain_metadata: 10,
+        }
+    }
+}
+
+impl CrcLimits {
+    /// Marks `crc`'s transactions or domains partial, so the CRC file omits them, when there are
+    /// more than the limit.
+    pub(crate) fn apply(&self, crc: &mut Crc) {
+        if let SetTransactionState::Complete(map) = &mut crc.set_transaction_state
+            && map.len() > self.set_transactions
+        {
+            crc.set_transaction_state = SetTransactionState::Partial(std::mem::take(map));
+        }
+        if let DomainMetadataState::Complete(map) = &mut crc.domain_metadata_state
+            && map.len() > self.domain_metadata
+        {
+            crc.domain_metadata_state = DomainMetadataState::Partial(std::mem::take(map));
+        }
+    }
+}
 
 /// The table version a CRC describes.
 #[derive(Debug, Clone)]
@@ -68,30 +108,43 @@ impl CrcTarget {
     }
 }
 
-/// The plan that groups live files by size and deleted-record bin at `snapshot`'s version.
-pub fn full_crc_plan(snapshot: &Snapshot, engine: &dyn Engine) -> KernelResult<Plan> {
-    full::plan(snapshot, engine)?.build()
+/// The plan that aggregates live actions at `snapshot`'s version.
+pub fn full_crc_plan(
+    snapshot: &Snapshot,
+    engine: &dyn Engine,
+    limits: &CrcLimits,
+) -> KernelResult<Plan> {
+    full::plan(snapshot, engine, limits)?.build()
 }
 
 /// The full CRC at `snapshot`'s version: runs [`full_crc_plan`] on the engine's plan executor and
 /// sums its bins. A live file with a missing or negative size or cardinality makes the file stats
 /// [`Indeterminate`](crate::crc::FileStatsState::Indeterminate) with the reason. Fails when a total
 /// overflows.
-pub fn full_crc(snapshot: &Snapshot, engine: &dyn Engine) -> KernelResult<Crc> {
-    full::build_crc(snapshot, engine)
+pub fn full_crc(snapshot: &Snapshot, engine: &dyn Engine, limits: &CrcLimits) -> KernelResult<Crc> {
+    full::build_crc(snapshot, engine, limits)
 }
 
 /// The plan that aggregates the commit files after `base`'s version up to `snapshot`'s.
-pub fn incremental_crc_plan(snapshot: &Snapshot, base: &Crc) -> KernelResult<Plan> {
+pub fn incremental_crc_plan(
+    snapshot: &Snapshot,
+    base: &Crc,
+    limits: &CrcLimits,
+) -> KernelResult<Plan> {
     if base.version >= snapshot.version() {
         return Err(base_not_older(base.version, snapshot.version()));
     }
-    incremental::plan(base, &commits_after(snapshot, base.version)?)
+    incremental::plan(base, &commits_after(snapshot, base.version)?, limits)
 }
 
 /// Advances `base` to `snapshot`'s version over the commit files after it. Returns `base`
 /// unchanged when it is already at `snapshot`'s version, and fails when a total overflows.
-pub fn incremental_crc(snapshot: &Snapshot, engine: &dyn Engine, base: &Crc) -> KernelResult<Crc> {
+pub fn incremental_crc(
+    snapshot: &Snapshot,
+    engine: &dyn Engine,
+    base: &Crc,
+    limits: &CrcLimits,
+) -> KernelResult<Crc> {
     if base.version == snapshot.version() {
         return Ok(base.clone());
     }
@@ -103,6 +156,7 @@ pub fn incremental_crc(snapshot: &Snapshot, engine: &dyn Engine, base: &Crc) -> 
         base,
         CrcTarget::from_snapshot(snapshot, engine)?,
         &commits_after(snapshot, base.version)?,
+        limits,
     )
 }
 
