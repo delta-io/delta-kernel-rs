@@ -34,6 +34,8 @@ pub enum DeltaErrorCondition {
     DeltaDuplicateColumnsFoundExistingSchema,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS` (SQLSTATE `42711`).
     DeltaDuplicateColumnsFoundPartitionColumns,
+    /// `DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR` (SQLSTATE `42601`).
+    DeltaDuplicateDomainMetadataInternalError,
     /// `DELTA_FAILED_CAST_PARTITION_VALUE` (SQLSTATE `22018`).
     DeltaFailedCastPartitionValue,
     /// `DELTA_INVALID_CDC_RANGE` (SQLSTATE `22003`).
@@ -136,6 +138,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("42711"),
                 parameter_names: &["duplicateCols"],
                 message_template: "Found duplicate column(s): <duplicateCols>. The duplicate was found in the partition columns.",
+            },
+            Self::DeltaDuplicateDomainMetadataInternalError => ConditionMetadata {
+                name: "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR",
+                sql_state: Some("42601"),
+                parameter_names: &["domainName"],
+                message_template: "Internal error: two DomainMetadata actions within the same transaction have the same domain <domainName>",
             },
             Self::DeltaFailedCastPartitionValue => ConditionMetadata {
                 name: "DELTA_FAILED_CAST_PARTITION_VALUE",

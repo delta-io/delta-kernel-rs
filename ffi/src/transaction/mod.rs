@@ -1632,12 +1632,10 @@ mod tests {
         });
 
         let result = unsafe { update_table_txn_commit(txn, engine.shallow_copy()) };
-        assert_extern_result_error_with_message(
+        assert_extern_result_delta_error(
             result,
-            FFIKernelError::GenericError,
-            Some(
-                "Generic delta kernel error: Metadata for domain dup already specified in this transaction",
-            ),
+            "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR",
+            "Internal error: two DomainMetadata actions within the same transaction have the same domain dup",
         );
 
         unsafe { free_engine(engine) };

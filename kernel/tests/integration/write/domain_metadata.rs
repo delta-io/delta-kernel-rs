@@ -1,10 +1,10 @@
 //! Integration tests for domain metadata set/remove flows.
 
-use delta_kernel::Snapshot;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::transaction::UpdateTableOperation;
+use delta_kernel::{KernelError, Snapshot};
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::Deserializer;
@@ -135,9 +135,23 @@ async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Err
         .with_domain_metadata("app.config".to_string(), "v1".to_string())
         .with_domain_metadata("app.config".to_string(), "v2".to_string())
         .commit(&engine);
-    assert_result_error_with_message(
-        res,
-        "Metadata for domain app.config already specified in this transaction",
+    let delta_kernel::Error::Delta(error) = res.unwrap_err() else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(
+        error.name(),
+        "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR"
+    );
+    assert_eq!(error.parameters()[0].value(), "app.config");
+    let source = error.try_into_kernel_error().unwrap();
+    assert!(matches!(
+        source.without_backtrace(),
+        KernelError::Generic(_)
+    ));
+    assert!(
+        source
+            .to_string()
+            .contains("Metadata for domain app.config already specified")
     );
 
     Ok(())

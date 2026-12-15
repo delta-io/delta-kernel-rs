@@ -201,6 +201,15 @@ impl DeltaError {
         )
     }
 
+    /// Reports two domain metadata actions with the same domain in one transaction.
+    pub fn duplicate_domain_metadata(domain: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDuplicateDomainMetadataInternalError,
+            vec![DeltaErrorParameter::new("domainName", domain)],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
@@ -844,6 +853,29 @@ mod tests {
     }
 
     #[rstest]
+    #[case::duplicate_domain(|source| DeltaError::duplicate_domain_metadata("app.config", source), "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR", "42601", &[("domainName", "app.config")], "Internal error: two DomainMetadata actions within the same transaction have the same domain app.config")]
+    fn transaction_constructors_report_catalog_metadata(
+        #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
+        #[case] name: &str,
+        #[case] sql_state: &str,
+        #[case] parameters: &[(&str, &str)],
+        #[case] message: &str,
+    ) {
+        let error = make_error(None);
+        assert_eq!(error.name(), name);
+        assert_eq!(error.sql_state(), Some(sql_state));
+        assert_eq!(
+            error
+                .parameters()
+                .iter()
+                .map(|p| (p.name(), p.value()))
+                .collect::<Vec<_>>(),
+            parameters
+        );
+        assert_eq!(error.message(), message);
+    }
+
+    #[rstest]
     #[case::missing_path(|source| DeltaError::path_does_not_exist("table", source))]
     #[case::version_gap(|source| DeltaError::versions_not_contiguous([0, 2], 0, 2, 2, source))]
     #[case::missing_log(|source| DeltaError::log_file_not_found(2, 0, "table/_delta_log", source))]
@@ -863,6 +895,7 @@ mod tests {
     ))]
     #[case::duplicate_schema_field(|source| DeltaError::duplicate_schema_field("a", source))]
     #[case::unsupported_type(|source| DeltaError::unsupported_schema_type("unknown", source))]
+    #[case::duplicate_domain(|source| DeltaError::duplicate_domain_metadata("app.config", source))]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,
