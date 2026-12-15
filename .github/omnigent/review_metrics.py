@@ -15,6 +15,7 @@ from pathlib import Path
 
 import yaml
 
+from review_history import MAX_HISTORY_CHARS
 from review_incremental import FULL_REASONS
 
 REVIEWER = Path(__file__).parent / "reviewer"
@@ -102,6 +103,39 @@ def revision(value):
     return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) else UNKNOWN
 
 
+def number(event, field):
+    value = event.get(field)
+    return value if type(value) is int and 0 <= value <= 10**12 else UNKNOWN
+
+
+def history_summary(history, copies):
+    fetch = label(history.get("fetch"), {"ok", "failed"})
+    pages = label(history.get("upstream_more"), {"yes", "no", "possible"})
+    lines = [
+        "", "### Previous findings", "",
+        f"Fetch {fetch} | More pages {pages} | Copies observed {copies}",
+    ]
+    if fetch != "ok":
+        return lines + ["", "Previous findings unknown."]
+    lines += [
+        "",
+        f"Runs {number(history, 'prior_runs')} | Raw characters {number(history, 'raw')} | "
+        f"After cleanup {number(history, 'cleaned_needed')} | "
+        f"Sent per task {number(history, 'sent')} of {MAX_HISTORY_CHARS}",
+        "",
+        f"Over total budget {flag(history, 'total_exceeded')} | "
+        f"Item limit reached {number(history, 'item_clips')} | "
+        f"Shortened {number(history, 'shortened')} | Omitted {number(history, 'omitted')}",
+        "",
+        "Fetched history | Available | Selected | Omitted",
+        "---|---:|---:|---:",
+    ]
+    for group in ("blocker", "should_fix", "nit", "unclassified"):
+        counts = [number(history, f"{key}_{group}") for key in ("available", "selected", "omitted")]
+        lines.append(" | ".join([group.replace("_", " ").title(), *map(str, counts)]))
+    return lines
+
+
 def summary(events):
     roster = ["orchestrator", *roles()]
     scope = next((e for e in events if e.get("event") == "scope"), {})
@@ -134,14 +168,15 @@ def summary(events):
         "---|---|---|---:|---:|---:|---:|---:|---:",
     ]
     attempts = Counter()
-    copies = extra = volume = 0
+    copies = extra = volume = history_copies = 0
     for event in events:
-        if event.get("event") != "task":
+        if event.get("event") != "task" or count(event, "total") == UNKNOWN:
             continue
         role = label(event.get("role"), roster)
         attempts[role] += 1
         attempt = "prepared" if role == "orchestrator" else str(attempts[role])
         continued = event.get("continuation") is True
+        history_copies += int(not continued)
         if continued:
             attempt += " (continuation)"
         elif kind == "full":
@@ -170,6 +205,8 @@ def summary(events):
             missing = [role for role in roster if isinstance(agents, list) and role in agents]
             lines.append("Orchestrator reported incomplete review. Failed roles " +
                          (", ".join(missing) or UNKNOWN))
+    history = next((e for e in events if e.get("event") == "history"), {})
+    lines.extend(history_summary(history, history_copies if attempts else UNKNOWN))
     return "\n".join(lines) + "\n"
 
 
