@@ -16,7 +16,7 @@ import yaml
 
 from review_events import CHECKER_ROLE, REVIEWER, guide_key, record, roles
 from review_history import MAX_HISTORY_CHARS
-from review_incremental import FULL_REASONS
+from review_incremental import DECLARATIONS, FULL_REASONS
 from source_context import REPOSITORIES, SOURCE_TOOLS
 
 PATCH_KIND = {"full": "full", "incremental": "update", "metadata_only": "none"}
@@ -36,6 +36,7 @@ def record_preparation(selection, *, base, head, github_base, full, description,
         "scope", trigger=os.getenv("GITHUB_EVENT_NAME"),
         forced=os.getenv("FORCE_FULL_REVIEW") == "true",
         mode=selection.mode, reason=selection.reason, base=base, head=head,
+        files=selection.file_count, changed=selection.line_count, declaration=selection.declaration,
         previous=selection.previous_head, stacked=base != github_base, full=size(full),
         code=size(selection.diff), description=size(description), history=size(history),
         root=size(root),
@@ -250,6 +251,8 @@ def summary(events):
     scope = next((e for e in events if e.get("event") == "scope"), {})
     mode = label(scope.get("mode"), PATCH_KIND)
     kind = PATCH_KIND.get(mode, UNKNOWN)
+    reason = label(scope.get("reason"), REASONS)
+    category = label(scope.get("declaration"), DECLARATIONS) if reason == "rust_declaration" else "n/a"
     base, previous, head = (revision(scope.get(k)) for k in ("base", "previous", "head"))
     start = previous if mode == "incremental" else base
     code_range = "none" if mode == "metadata_only" else f"{start}...{head}"
@@ -261,7 +264,10 @@ def summary(events):
         "## AI review inputs",
         f"Trigger `{label(scope.get('trigger'), TRIGGERS)}` | "
         f"Full override {flag(scope, 'forced')} | Mode `{mode}` | "
-        f"Reason `{label(scope.get('reason'), REASONS)}`",
+        f"Reason `{reason}`",
+        "",
+        f"Update files {number(scope, 'files')} | Added and removed lines {number(scope, 'changed')} | "
+        f"Rust match `{category}`",
         "",
         f"Effective base `{base}` | GitHub base differs {flag(scope, 'stacked')} | "
         f"Previous head `{previous}` | Head `{head}`",

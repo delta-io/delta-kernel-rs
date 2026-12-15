@@ -21,6 +21,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any
 
+from review_guidance import section_paths
 from review_history import (
     DEFAULT_TRUSTED_BOT_LOGINS,
     _is_marked_bot_entry,
@@ -93,6 +94,9 @@ class ReviewSelection:
     scope: str
     previous_head: str | None
     files: list[dict[str, Any]] | None = None
+    file_count: int | None = None
+    line_count: int | None = None
+    declaration: str | None = None
 
 
 FULL_REASONS = {
@@ -106,7 +110,9 @@ FULL_REASONS = {
     "comparison_unavailable": "the comparison could not be retrieved",
     "missing_metadata": "the comparison file metadata is incomplete",
     "file_limit": "the update spans more than 20 files",
-    "structural_change": "the update changes dependencies, wire contracts, or file structure",
+    "dependency_or_wire": "the update changes dependencies or wire contracts",
+    "move_or_deletion": "the update moves or removes a file",
+    "ambiguous_diff": "the comparison patch is incomplete or inconsistent with its file list",
     "line_limit": "the update changes more than 200 lines",
     "rust_declaration": "changed text matches a Rust declaration",
 }
@@ -140,9 +146,14 @@ def select_review_diff(
     previous = latest_reviewed_revision(history, trusted_bot_logins)
     previous_head = previous[1] if previous else None
 
+    file_count = line_count = declaration = None
+
     def full(reason: str) -> ReviewSelection:
         scope = f"Full PR review ({base}...{head}): {FULL_REASONS[reason]}."
-        return ReviewSelection("full", reason, full_diff, scope, previous_head)
+        return ReviewSelection(
+            "full", reason, full_diff, scope, previous_head,
+            file_count=file_count, line_count=line_count, declaration=declaration,
+        )
 
     if force_full:
         return full("explicit_full")
@@ -184,12 +195,13 @@ def select_review_diff(
         files = comparison.get("files")
         if not isinstance(files, list) or len(files) >= 300:
             return full("incomplete_files")
+        file_count = len(files)
         diff = fetch(repository, previous_head, head, True)
         if not isinstance(diff, str) or (files and not diff.strip()):
             return full("missing_diff")
     except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
         return full("comparison_unavailable")
-    risk = major_change_reason(files, diff)
+    risk, line_count, declaration = major_change_reason(files, diff)
     if risk:
         return full(risk)
     return ReviewSelection(
@@ -205,7 +217,7 @@ def select_review_diff(
             "that also belong to the complete PR diff can be posted inline."
         ),
         previous_head,
-        files,
+        files, file_count, line_count,
     )
 
 
@@ -246,35 +258,90 @@ def _compare(repository: str, base: str, head: str, diff: bool) -> Any:
     return result.stdout if diff else json.loads(result.stdout)
 
 
-def major_change_reason(files: list[dict[str, Any]], diff: str) -> str | None:
-    """Conservatively send broad or contract-changing updates through a full review.
+# Match only changed Rust lines. A single colon may introduce a type even when the type
+# itself starts with a qualified path. A double colon after the identifier is a path separator.
+_DECLARATION = re.compile(
+    r"\b(?P<visibility>pub(?:\([^)]*\))?(?=\s|$))"
+    r"|\b(?P<trait>trait\s)"
+    r"|\b(?P<implementation>impl(?:\s|<))"
+    r"|\b(?P<function>fn\s)"
+    r"|^\s*(?P<field_or_parameter>(?:r#)?[A-Za-z_]\w*\s*:(?!:))"
+    r"|^\s*(?P<return_type>(?:\)\s*)?->)"
+)
+DECLARATIONS = frozenset(_DECLARATION.groupindex)
 
-    These signals cannot identify every redesign; callers must also expose a full-review override.
-    """
+
+def major_change_reason(
+    files: list[dict[str, Any]], diff: str
+) -> tuple[str | None, int | None, str | None]:
+    """Return the first full-review reason, changed line count and Rust category when known."""
     if any(
-        not isinstance(file, dict) or not isinstance(file.get("filename"), str) for file in files
+        not isinstance(file, dict) or not isinstance(file.get("filename"), str)
+        or not file["filename"] for file in files
     ):
-        return "missing_metadata"
+        return "missing_metadata", None, None
     if len(files) > 20:
-        return "file_limit"
-    if any(
-        file["filename"].endswith(("Cargo.toml", "Cargo.lock", ".proto"))
-        or file.get("status") in {"renamed", "removed"}
-        for file in files
-    ):
-        return "structural_change"
-    changed = [
-        line[1:]
-        for line in diff.splitlines()
-        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
-    ]
-    if len(changed) > 200:
-        return "line_limit"
-    if any(
-        re.search(r"\b(pub(?:\([^)]*\))?\s+|trait\s+|impl(?:\s|<)|(?:async\s+)?fn\s)", line)
-        for line in changed
-    ):
-        return "rust_declaration"
-    if any(re.match(r"\s*(?:[A-Za-z_]\w*\s*:|\)\s*->)", line) for line in changed):
-        return "rust_declaration"
-    return None
+        return "file_limit", None, None
+    if any(file["filename"].endswith(("Cargo.toml", "Cargo.lock", ".proto")) for file in files):
+        return "dependency_or_wire", None, None
+    if any(file.get("status") in ("renamed", "removed") for file in files):
+        return "move_or_deletion", None, None
+
+    remaining = {file["filename"]: file for file in files}
+    if len(remaining) != len(files):
+        return "ambiguous_diff", None, None
+    count = 0
+    declaration = None
+    for section in re.split(r"(?=^diff --git )", diff, flags=re.M):
+        if not section:
+            continue
+        old, path = section_paths(section)
+        # Cross-check the diff header independently of ---/+++ and GitHub's comparison.
+        header = section.partition("\n")[0]
+        if not path or old not in (None, path) or section_paths(header) != (path, path):
+            return "ambiguous_diff", None, None
+        file = remaining.pop(path, None)
+        if file is None:
+            return "ambiguous_diff", None, None
+        lines = _changed_lines(section)
+        if lines is None or file.get("changes", len(lines)) != len(lines):
+            return "ambiguous_diff", None, None
+        count += len(lines)
+        if path.endswith(".rs") and declaration is None:
+            for line in lines:
+                if match := _DECLARATION.search(line):
+                    declaration = match.lastgroup
+                    break
+    if remaining:
+        return "ambiguous_diff", None, None
+    if count > 200:
+        return "line_limit", count, None
+    if declaration:
+        return "rust_declaration", count, declaration
+    return None, count, None
+
+
+def _changed_lines(section: str) -> list[str] | None:
+    """Read one file's additions and removals, rejecting truncated or unrecognized hunks."""
+    header, *hunks = re.split(r"(?=^@@ )", section, flags=re.M)
+    if not hunks or header.count("\n--- ") != 1 or header.count("\n+++ ") != 1:
+        return None
+    changed = []
+    for hunk in hunks:
+        title, *lines = hunk.removesuffix("\n").split("\n")
+        match = re.match(r"@@ -\d+(?:,(\d{1,10}))? \+\d+(?:,(\d{1,10}))? @@", title)
+        if not match:
+            return None
+        old, new = (int(value or 1) for value in match.groups())
+        for line in lines:
+            if line == r"\ No newline at end of file":
+                continue
+            if line.startswith(("+", "-")):
+                changed.append(line[1:])
+            elif not line.startswith(" "):
+                return None
+            old -= not line.startswith("+")
+            new -= not line.startswith("-")
+        if old or new:
+            return None
+    return changed
