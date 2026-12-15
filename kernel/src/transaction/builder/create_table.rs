@@ -2057,13 +2057,7 @@ mod tests {
             &mut writer_features,
         );
 
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("not found in schema")
-        );
+        assert_result_error_with_message(result, "not found in schema");
     }
 
     #[test]
