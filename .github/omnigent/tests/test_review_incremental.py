@@ -138,6 +138,8 @@ class IncrementalReviewTest(unittest.TestCase):
         # GIVEN: Each update adds or removes one line in a single file.
         for path, line, declaration in (
             ("README.md", "Note: updates are small.", None),
+            (".github/workflows/ai-review.yml", "    name: Verify", None),
+            (".github/omnigent/helper.py", "def helper():", None),
             ("README.md", "pub fn example() {}", None),
             ("code.rs", "    Self::do_work()?;", None),
             ("code.rs", "    Type::method();", None),
@@ -198,6 +200,42 @@ class IncrementalReviewTest(unittest.TestCase):
                 # THEN: Only the changed lines count. The context cannot force full review.
                 self.assertEqual(selection.reason, "eligible_update")
                 self.assertEqual((selection.file_count, selection.line_count), (2, 6))
+
+    def test_quoted_git_header_must_match_both_file_headers(self):
+        # GIVEN: Git quotes the UTF-8 bytes in a path that also contains a space.
+        self.comparison["files"] = [{"filename": "café file.rs", "status": "modified"}]
+        old = r'"a/caf\303\251 file.rs"'
+        new = r'"b/caf\303\251 file.rs"'
+        self.diff = self.diff.replace("a/a.rs", old).replace("b/a.rs", new)
+
+        # WHEN: Only the first line of the patch disagrees with the comparison.
+        valid = self.select()
+        self.diff = self.diff.replace(new, '"b/other file.rs"', 1)
+
+        # THEN: An unambiguous path permits incremental review. A mismatch requires full review.
+        self.assertEqual(valid.reason, "eligible_update")
+        self.assertEqual(self.assertFull().reason, "ambiguous_diff")
+
+    def test_declaration_in_later_rust_file_or_hunk_requires_full_review(self):
+        # GIVEN: A small update starts with a call, followed by a declaration.
+        first = patch_section("a.rs", "+work();")
+        for paths, later, category in (
+            (["a.rs", "b.rs"], patch_section("b.rs", "+pub fn added() {}"), "visibility"),
+            (["a.rs"], "@@ -20,1 +21,0 @@\n-    field: Option<T>,\n", "field_or_parameter"),
+        ):
+            with self.subTest(category=category):
+                self.comparison["files"] = [
+                    {"filename": path, "status": "modified"} for path in paths
+                ]
+                self.diff = first + later
+
+                # WHEN: The selector checks every changed Rust line.
+                selection = self.assertFull()
+
+                # THEN: The declaration alone forces full review below the size thresholds.
+                self.assertEqual(selection.reason, "rust_declaration")
+                self.assertEqual(selection.declaration, category)
+                self.assertEqual(selection.line_count, 2)
 
     def test_new_test_function_still_requires_full_review(self):
         self.comparison["files"] = [{"filename": "tests/new.rs", "status": "added"}]
@@ -382,6 +420,7 @@ class IncrementalReviewTest(unittest.TestCase):
             valid.replace("@@ -1,1 +1,2 @@", "@@ malformed @@"),
             valid.replace("+1,2 @@", "+1,3 @@"),
             valid.replace("@@ -1", "+fn outside_hunk() {}\n@@ -1"),
+            valid.replace("@@ -1", "+pub fn hidden() {}\n--- a/a.rs\n+++ b/a.rs\n@@ -1"),
             valid + "+extra line\n",
             valid + valid,
             valid + patch_section("unexpected.md", "+Note: extra"),

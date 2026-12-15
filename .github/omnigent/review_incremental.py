@@ -21,8 +21,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any
 
-from inline_review import HUNK_HEADER
-from review_guidance import section_paths
+from review_diff import HUNK_HEADER, file_sections, same_path_header, section_paths
 from review_history import (
     DEFAULT_TRUSTED_BOT_LOGINS,
     _is_marked_bot_entry,
@@ -293,13 +292,11 @@ def major_change_reason(
         return "ambiguous_diff", None, None
     count = 0
     declaration = None
-    for section in re.split(r"(?=^diff --git )", diff, flags=re.M):
-        if not section:
-            continue
+    for section in file_sections(diff):
         old, path = section_paths(section)
         # Cross-check the diff header independently of ---/+++ and GitHub's comparison.
         header = section.partition("\n")[0]
-        if not path or old not in (None, path) or section_paths(header) != (path, path):
+        if not path or old not in (None, path) or same_path_header(header) != path:
             return "ambiguous_diff", None, None
         file = remaining.pop(path, None)
         status = "added" if old is None else "modified"

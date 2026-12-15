@@ -7,11 +7,11 @@ import re
 from collections import Counter
 from typing import Any
 
+from review_diff import HUNK_HEADER, file_sections
 from review_publish import parse_finding_id
 from reviewer_result import decode_json, validate_coordinates
 
 RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
-HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FORBIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]|<!--\s*ai[-_]review[-_]", re.I)
 _MAX_REPORT_CHARS = 60_000
 _MAX_BODY_CHARS = 10_000
@@ -165,7 +165,7 @@ def diff_positions(diff: str) -> set[tuple[str, int, str]]:
 def diff_sections(diff: str) -> dict[str, str]:
     """Return each file's unified diff section, keyed by its review path."""
     sections = {}
-    for section in re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE):
+    for section in file_sections(diff):
         old = re.search(r"^--- (.+)$", section, re.MULTILINE)
         new = re.search(r"^\+\+\+ (.+)$", section, re.MULTILINE)
         path = _diff_path(new[1]) if new else None
