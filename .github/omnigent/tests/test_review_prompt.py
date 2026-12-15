@@ -188,12 +188,54 @@ class ReviewPromptTest(unittest.TestCase):
             report = metrics.summary(records)
 
             # THEN: The last page cannot establish a complete read by either maintainer.
-            self.assertEqual(report.count("| 4 | 4 | 1 | unknown | unknown"), 2)
+            self.assertEqual(report.count("| 4 | 4 | 1 | unknown"), 2)
             self.assertIn("pages 2, single reads from start through EOF 0", report)
             self.assertIn(guide, report)
             self.assertIn("(1 more)", report)
             self.assertLess(max(map(len, events_text.splitlines())), 16384)
             self.assertNotIn(key, report)
+
+    def test_result_redelivery_does_not_count_as_a_fresh_retry(self):
+        failed = dict(event="result", role="docs-reviewer", valid=False,
+                      attempt="first", full=20_000, preview=12_000)
+        retry = dict(failed, attempt="second", valid=True, gaps=2)
+        report = metrics.result_summary([failed, failed, retry, retry])
+        self.assertIn("docs-reviewer | 1 | invalid | unknown | 20000 | 12000", report)
+        self.assertIn("docs-reviewer | 2 | valid | 2 | 20000 | 12000", report)
+        self.assertEqual(sum(line.startswith("docs-reviewer") for line in report), 2)
+
+    def test_incomplete_docs_or_checker_result_cannot_establish_a_baseline(self):
+        workflow = yaml.safe_load(
+            (Path(__file__).parents[2] / "workflows/ai-review.yml").read_text()
+        )
+        step = next(s for s in workflow["jobs"]["review"]["steps"] if s.get("id") == "review")
+        for code, role in (("disprove_failed", "disprove-reviewer"),
+                           ("reviewer_failed", "docs-reviewer")):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as directory:
+                # GIVEN: A required reviewer or checker is unavailable after the allowed attempts.
+                root = Path(directory)
+                raw = root / "review_raw_output.txt"
+                raw.write_text(f"<!-- AI_REVIEW_INCOMPLETE -->\nFailure code: {code}\n"
+                               f"Failed agents: {role}\n")
+                output = root / "output"
+                output.touch()
+
+                # WHEN: The actual workflow validator receives a successful process exit.
+                result = subprocess.run(
+                    ["bash", "-c", step["run"].replace("/tmp/", f"{root}/")],
+                    env={**os.environ, "REVIEW_MARKER": "a" * 32, "LLM_API_KEY": "",
+                         "REVIEW_STATUS": "0", "REVIEW_METRICS": str(root / "events"),
+                         "GITHUB_OUTPUT": str(output)},
+                    cwd=Path(__file__).parents[3], text=True, capture_output=True,
+                )
+
+                # THEN: Validation reports the missing role without creating a publishable review.
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"agents={role}", result.stdout)
+                self.assertEqual(output.read_text(), "")
+                self.assertFalse((root / "review_output.txt").exists())
+                self.assertFalse(raw.exists())
+                self.assertEqual(json.loads((root / "events").read_text())["agents"], [role])
 
     def test_missing_metrics_do_not_fail_the_workflow(self):
         workflow = yaml.safe_load(
