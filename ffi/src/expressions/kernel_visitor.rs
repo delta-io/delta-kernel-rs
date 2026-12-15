@@ -9,6 +9,8 @@ use delta_kernel::expressions::{
     BinaryExpressionOp, BinaryPredicateOp, ColumnName, Expression, JunctionPredicateOp, Predicate,
     Scalar, UnaryPredicateOp, lit, null_lit,
 };
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 
 #[cfg(feature = "default-engine-base")]
 use crate::expressions::FfiOpaquePredicateOp;
@@ -345,6 +347,42 @@ pub extern "C" fn visit_expression_literal_byte(
     value: i8,
 ) -> usize {
     wrap_expression(state, lit(value))
+}
+
+/// Visit a float16 literal expression. `value` holds the raw IEEE 754 binary16 bits.
+///
+/// Returns an error if kernel was not built with the `float16-in-dev` feature.
+///
+/// # Safety
+///
+/// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
+/// and callbacks must remain valid for the call and support concurrency when shared.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn visit_expression_literal_float16(
+    state: &mut KernelExpressionVisitorState,
+    value: u16,
+    error_allocators: *const ErrorAllocators,
+) -> ExternResult<usize> {
+    let result = catch_panic(|| visit_expression_literal_float16_impl(state, value));
+    unsafe { result.into_extern_result(&*error_allocators) }
+}
+
+#[cfg(feature = "float16-in-dev")]
+fn visit_expression_literal_float16_impl(
+    state: &mut KernelExpressionVisitorState,
+    value: u16,
+) -> KernelResult<usize> {
+    Ok(wrap_expression(state, lit(f16::from_bits(value))))
+}
+
+#[cfg(not(feature = "float16-in-dev"))]
+fn visit_expression_literal_float16_impl(
+    _state: &mut KernelExpressionVisitorState,
+    _value: u16,
+) -> KernelResult<usize> {
+    Err(delta_kernel::KernelError::unsupported(
+        "`float16-in-dev` feature not enabled in delta-kernel",
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -761,6 +799,8 @@ mod tests {
 
     use super::*;
     use crate::expressions::FfiMapToStructOptions;
+    #[cfg(not(feature = "float16-in-dev"))]
+    use crate::ffi_test_utils::assert_extern_result_error_contains;
 
     #[rstest]
     #[case::default(None)]
@@ -816,6 +856,10 @@ mod tests {
     #[case(DataType::SHORT, FfiTypeDescriptor::Short)]
     #[case(DataType::INTEGER, FfiTypeDescriptor::Integer)]
     #[case(DataType::LONG, FfiTypeDescriptor::Long)]
+    #[cfg_attr(
+        feature = "float16-in-dev",
+        case(DataType::FLOAT16, FfiTypeDescriptor::Float16)
+    )]
     #[case(DataType::FLOAT, FfiTypeDescriptor::Float)]
     #[case(DataType::DOUBLE, FfiTypeDescriptor::Double)]
     #[case(DataType::STRING, FfiTypeDescriptor::String)]
@@ -886,6 +930,45 @@ mod tests {
         assert_eq!(
             unwrap_kernel_expression(&mut state, id).unwrap(),
             null_lit(reconstructed_type)
+        );
+    }
+
+    #[cfg(not(feature = "float16-in-dev"))]
+    #[test]
+    fn ffi_type_descriptor_float16_requires_feature() {
+        let error = FfiTypeDescriptor::Float16.to_data_type().unwrap_err();
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                delta_kernel::KernelError::Unsupported(_)
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("float16-in-dev"), "{error}");
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[rstest]
+    #[case(f16::ZERO)]
+    #[case(f16::from_f32(-2.25))]
+    #[case(f16::MAX)]
+    fn float16_literal_visitor_builds_float16_scalar(#[case] value: f16) {
+        let mut state = KernelExpressionVisitorState::default();
+        let id = ok_or_panic(unsafe {
+            visit_expression_literal_float16(&mut state, value.to_bits(), &TEST_ERROR_ALLOCATORS)
+        });
+        let expr = unwrap_kernel_expression(&mut state, id).unwrap();
+        assert_eq!(expr, lit(Scalar::Float16(value)));
+    }
+
+    #[cfg(not(feature = "float16-in-dev"))]
+    #[test]
+    fn float16_literal_visitor_requires_feature() {
+        let mut state = KernelExpressionVisitorState::default();
+        assert_extern_result_error_contains(
+            unsafe { visit_expression_literal_float16(&mut state, 0x3e00, &TEST_ERROR_ALLOCATORS) },
+            FFIKernelError::UnsupportedError,
+            "float16-in-dev",
         );
     }
 

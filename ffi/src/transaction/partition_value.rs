@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use delta_kernel::KernelResult;
 use delta_kernel::expressions::Scalar;
 use delta_kernel_ffi_macros::handle_descriptor;
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 
 use crate::error::{ExternResult, IntoExternResult};
 use crate::handle::Handle;
@@ -180,6 +182,49 @@ pub unsafe extern "C" fn partition_value_map_insert_byte(
         partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
     });
     unsafe { result.into_extern_result(&engine) }
+}
+
+/// Insert a `float16` (16-bit IEEE 754, passed as raw `u16` bits) partition value under `name`.
+///
+/// Returns an error if kernel was not built with the `float16-in-dev` feature.
+///
+/// # Safety
+///
+/// Caller must pass valid handles and a valid `name` slice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn partition_value_map_insert_float16(
+    mut map: Handle<ExclusivePartitionValueMap>,
+    name: KernelStringSlice,
+    value: u16,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<bool> {
+    let engine = unsafe { engine.as_ref() };
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_float16_impl(map, name, value)
+    });
+    unsafe { result.into_extern_result(&engine) }
+}
+
+#[cfg(feature = "float16-in-dev")]
+fn partition_value_map_insert_float16_impl(
+    map: &mut PartitionValueMap,
+    name: KernelResult<&str>,
+    value: u16,
+) -> KernelResult<bool> {
+    partition_value_map_insert_impl(map, name, Ok(Scalar::from(f16::from_bits(value))))
+}
+
+#[cfg(not(feature = "float16-in-dev"))]
+fn partition_value_map_insert_float16_impl(
+    _map: &mut PartitionValueMap,
+    _name: KernelResult<&str>,
+    _value: u16,
+) -> KernelResult<bool> {
+    Err(delta_kernel::KernelError::unsupported(
+        "`float16-in-dev` feature not enabled in delta-kernel",
+    ))
 }
 
 /// Insert a `float` (32-bit) partition value under `name`.
@@ -473,6 +518,8 @@ mod tests {
 
         use super::*;
         use crate::error::{ExternResult, FFIKernelError};
+        #[cfg(not(feature = "float16-in-dev"))]
+        use crate::ffi_test_utils::assert_extern_result_error_contains;
         use crate::ffi_test_utils::{ok_or_panic, recover_error};
         use crate::kernel_string_slice;
         use crate::tests::get_default_engine;
@@ -514,6 +561,16 @@ mod tests {
                     12,
                     engine.shallow_copy(),
                 ));
+                #[cfg(feature = "float16-in-dev")]
+                {
+                    let n = "f16";
+                    ok_or_panic(partition_value_map_insert_float16(
+                        map.shallow_copy(),
+                        kernel_string_slice!(n),
+                        f16::from_f32(1.5).to_bits(),
+                        engine.shallow_copy(),
+                    ));
+                }
                 let n = "f";
                 ok_or_panic(partition_value_map_insert_float(
                     map.shallow_copy(),
@@ -598,6 +655,8 @@ mod tests {
             assert_eq!(inner.get("l"), Some(&Scalar::Long(10)));
             assert_eq!(inner.get("sh"), Some(&Scalar::Short(11)));
             assert_eq!(inner.get("by"), Some(&Scalar::Byte(12)));
+            #[cfg(feature = "float16-in-dev")]
+            assert_eq!(inner.get("f16"), Some(&Scalar::Float16(f16::from_f32(1.5))));
             assert_eq!(inner.get("f"), Some(&Scalar::Float(1.5)));
             assert_eq!(inner.get("d"), Some(&Scalar::Double(2.5)));
             assert_eq!(inner.get("b"), Some(&Scalar::Boolean(true)));
@@ -672,6 +731,33 @@ mod tests {
             assert_eq!(err, FFIKernelError::InvalidDecimalError);
             // Failed inserts did not add the "bad" key.
             assert!(!unsafe { map.as_ref() }.inner.contains_key("bad"));
+
+            unsafe {
+                free_partition_value_map(map);
+                crate::free_engine(engine);
+            }
+        }
+
+        #[cfg(not(feature = "float16-in-dev"))]
+        #[test]
+        fn float16_wrapper_requires_feature() {
+            let engine = get_default_engine("memory:///partition_value_float16_test/");
+            let map = partition_value_map_new();
+            let n = "f16";
+            let result = unsafe {
+                partition_value_map_insert_float16(
+                    map.shallow_copy(),
+                    kernel_string_slice!(n),
+                    0x3e00,
+                    engine.shallow_copy(),
+                )
+            };
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::UnsupportedError,
+                "float16-in-dev",
+            );
+            assert!(unsafe { map.as_ref() }.inner.is_empty());
 
             unsafe {
                 free_partition_value_map(map);

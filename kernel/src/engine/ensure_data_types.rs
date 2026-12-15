@@ -297,6 +297,9 @@ fn check_cast_compat(
         (ArrowDataType::Int32, ArrowDataType::Int64 | ArrowDataType::Float64) => {
             Ok(DataTypeCompat::NeedsCast(target_type))
         }
+        (ArrowDataType::Float16, ArrowDataType::Float32 | ArrowDataType::Float64) => {
+            Ok(DataTypeCompat::NeedsCast(target_type))
+        }
         (ArrowDataType::Float32, ArrowDataType::Float64) => {
             Ok(DataTypeCompat::NeedsCast(target_type))
         }

@@ -339,6 +339,7 @@ DEFINE_VISIT_SIMPLE_TYPE(integer)
 DEFINE_VISIT_SIMPLE_TYPE(short)
 DEFINE_VISIT_SIMPLE_TYPE(byte)
 DEFINE_VISIT_SIMPLE_TYPE(long)
+DEFINE_VISIT_SIMPLE_TYPE(float16)
 DEFINE_VISIT_SIMPLE_TYPE(float)
 DEFINE_VISIT_SIMPLE_TYPE(double)
 DEFINE_VISIT_SIMPLE_TYPE(boolean)
@@ -464,6 +465,7 @@ CSchema* build_cschema(SharedSchema* schema, SharedExternEngine* engine)
     .visit_integer = visit_integer,
     .visit_short = visit_short,
     .visit_byte = visit_byte,
+    .visit_float16 = visit_float16,
     .visit_float = visit_float,
     .visit_double = visit_double,
     .visit_boolean = visit_boolean,

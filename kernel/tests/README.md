@@ -133,10 +133,11 @@ The golden V2 checkpoint tables have a different protocol (v1/v2, no table featu
 | `data-reader-timestamp_ntz-id-mode` | golden_data/ | `id: int, tsNtz: timestamp_ntz, tsNtzPartition: timestamp_ntz` partitioned by `tsNtzPartition` | v3/v7 | r:`timestampNtz,columnMapping` w:`timestampNtz,columnMapping`, `columnMapping.mode=id` | Timestamp NTZ with CM id mode | `golden_tables.rs::golden_test!` |
 | `data-reader-timestamp_ntz-name-mode` | golden_data/ | `id: int, tsNtz: timestamp_ntz, tsNtzPartition: timestamp_ntz` partitioned by `tsNtzPartition` | v3/v7 | r:`timestampNtz,columnMapping` w:`timestampNtz,columnMapping`, `columnMapping.mode=name` | Timestamp NTZ with CM name mode | `golden_tables.rs::golden_test!` |
 
-### Type Widening & Variant
+### Type Widening, Variant & Float16
 
 | Table | Location | Schema | Protocol (R/W) | Description | Tests |
 |-------|----------|--------|----------|-------------|-------|
+| `float16` | data/ | `id: long, f16: float16` | v3/v7, r/w:`float16-dev` | 5 rows (`1.5`, `-2.25`, `0.125`, `NaN`, and `null`) with JSON min stat `-2.25` and absent max stat (due to `NaN`) | `read.rs::float16/float16_stats_skipping_scan_file_count` |
 | `type-widening` | data/ | 13 columns named by widening path (e.g. `byte_long`, `float_double`, `date_timestamp_ntz`) | v1/v2 (at v0) | Commit 0 = narrow types, commit 1 = enables type widening, commit 2 = widened | `read.rs::type_widening_basic/type_widening_decimal/type_widening_decimal_predicate_keeps_older_scale_file` |
 | `unshredded-variant` | data/unshredded-variant.tar.zst | `id: long, v: variant, array_of_variants: array<variant>, struct_of_variants: struct{v: variant}, map_of_variants: map<string,variant>, array_of_struct_of_variants: array<struct{v: variant}>, struct_of_array_of_variants: struct{v: array<variant>}` | v3/v7 | r:`variantType-preview` w:`variantType-preview,appendOnly,invariants`, `checkpointInterval=2` | Unshredded variant type column | `read.rs::unshredded_variant_table` |
 

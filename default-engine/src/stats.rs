@@ -15,10 +15,10 @@ use delta_kernel::arrow::compute::kernels::aggregate::{
     bool_and, max, max_string, min, min_string, sum_checked,
 };
 use delta_kernel::arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type, Field, Float32Type,
-    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, SchemaRef as ArrowSchemaRef, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type, Field, Float16Type,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    SchemaRef as ArrowSchemaRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use delta_kernel::column_trie::ColumnTrie;
 use delta_kernel::engine::arrow_utils::fix_nested_null_masks;
@@ -256,6 +256,7 @@ fn compute_leaf_agg(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef
         DataType::UInt64 => agg_primitive::<UInt64Type>(column, agg),
 
         // Float types
+        DataType::Float16 => agg_primitive::<Float16Type>(column, agg),
         DataType::Float32 => agg_primitive::<Float32Type>(column, agg),
         DataType::Float64 => agg_primitive::<Float64Type>(column, agg),
 
@@ -933,8 +934,8 @@ fn null_count_only_column_names(
 #[cfg(test)]
 mod tests {
     use delta_kernel::arrow::array::{
-        Array, AsArray, BinaryArray, Decimal128Array, DictionaryArray, Float64Array, Int32Array,
-        Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
+        Array, AsArray, BinaryArray, Decimal128Array, DictionaryArray, Float16Array, Float64Array,
+        Int32Array, Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
     };
     use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
     use delta_kernel::arrow::compute::concat_batches;
@@ -945,6 +946,7 @@ mod tests {
     use delta_kernel::expressions::column_name;
     use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use delta_kernel::schema::{StructField, schema};
+    use half::f16;
     use test_utils::{assert_batches_sorted_eq, assert_result_error_with_message};
 
     use super::*;
@@ -1102,6 +1104,23 @@ mod tests {
 
         let name_max = test_utils::get_column!(max_values, "name", StringArray);
         assert_eq!(name_max.value(0), "cherry");
+    }
+
+    // Min/max for float16 must not depend on the engine's feature flags: the kernel can treat
+    // it as skipping-eligible while the engine feature is off.
+    #[test]
+    fn test_compute_leaf_agg_float16_min_max_without_engine_features() {
+        let column: ArrayRef = Arc::new(Float16Array::from(vec![
+            Some(f16::from_f32(1.5)),
+            None,
+            Some(f16::from_f32(-2.0)),
+        ]));
+        let expected_min: ArrayRef = Arc::new(Float16Array::from(vec![f16::from_f32(-2.0)]));
+        let expected_max: ArrayRef = Arc::new(Float16Array::from(vec![f16::from_f32(1.5)]));
+        let min = compute_leaf_agg(&column, Agg::Min).unwrap().unwrap();
+        let max = compute_leaf_agg(&column, Agg::Max).unwrap().unwrap();
+        assert_eq!(&min, &expected_min);
+        assert_eq!(&max, &expected_max);
     }
 
     #[test]

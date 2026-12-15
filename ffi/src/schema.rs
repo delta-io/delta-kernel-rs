@@ -291,6 +291,14 @@ pub struct EngineSchemaVisitor {
         child_list_id: usize,
         annotation: FfiNullableStringMap,
     ),
+    /// Visit a `float16` belonging to the list identified by `sibling_list_id`.
+    pub visit_float16: extern "C" fn(
+        data: *mut c_void,
+        sibling_list_id: usize,
+        name: KernelStringSlice,
+        is_nullable: bool,
+        metadata: &CMetadataMap,
+    ),
 }
 
 /// Visit the given `schema` using the provided `visitor`. See the documentation of
@@ -451,6 +459,8 @@ fn visit_schema_impl(schema: &StructType, visitor: &mut EngineSchemaVisitor) -> 
             &DataType::INTEGER => call!(visit_integer),
             &DataType::SHORT => call!(visit_short),
             &DataType::BYTE => call!(visit_byte),
+            #[cfg(feature = "float16-in-dev")]
+            &DataType::FLOAT16 => call!(visit_float16),
             &DataType::FLOAT => call!(visit_float),
             &DataType::DOUBLE => call!(visit_double),
             &DataType::BOOLEAN => call!(visit_boolean),
@@ -671,6 +681,7 @@ mod tests {
     visit_simple_type!(visit_date, "date");
     visit_simple_type!(visit_timestamp, "timestamp");
     visit_simple_type!(visit_timestamp_ntz, "timestamp_ntz");
+    visit_simple_type!(visit_float16, "float16");
     visit_simple_type!(visit_interval_year_month, "interval year to month");
     visit_simple_type!(visit_interval_day_time, "interval day to second");
     visit_simple_type!(visit_void, "void");
@@ -745,6 +756,7 @@ mod tests {
             visit_variant,
             visit_geometry,
             visit_geography,
+            visit_float16,
         }
     }
 
@@ -894,6 +906,28 @@ mod tests {
                 .as_ref()
                 .and_then(|geo| geo.algorithm.as_deref()),
             Some(expected)
+        );
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn visit_schema_preserves_float16_field() {
+        let schema = schema! {
+            nullable "f16_nullable": FLOAT16,
+            not_null "f16_not_null": FLOAT16,
+        };
+
+        let mut builder = TestSchemaBuilder::default();
+        let mut visitor = test_visitor(&mut builder);
+        let top_level_id = visit_schema_impl(&schema, &mut visitor);
+
+        assert_eq!(top_level_id, 0);
+        assert_eq!(
+            builder.lists[0],
+            vec![
+                VisitedField::new("f16_nullable", "float16", true, None),
+                VisitedField::new("f16_not_null", "float16", false, None),
+            ]
         );
     }
 }

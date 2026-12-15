@@ -351,6 +351,8 @@ impl TryFromKernel<&DataType> for ArrowDataType {
                     PrimitiveType::Integer => Ok(ArrowDataType::Int32),
                     PrimitiveType::Short => Ok(ArrowDataType::Int16),
                     PrimitiveType::Byte => Ok(ArrowDataType::Int8),
+                    #[cfg(feature = "float16-in-dev")]
+                    PrimitiveType::Float16 => Ok(ArrowDataType::Float16),
                     PrimitiveType::Float => Ok(ArrowDataType::Float32),
                     PrimitiveType::Double => Ok(ArrowDataType::Float64),
                     PrimitiveType::Boolean => Ok(ArrowDataType::Boolean),
@@ -584,6 +586,8 @@ impl TryFromArrow<&ArrowDataType> for DataType {
             ArrowDataType::UInt32 => Ok(DataType::INTEGER),
             ArrowDataType::UInt16 => Ok(DataType::SHORT),
             ArrowDataType::UInt8 => Ok(DataType::BYTE),
+            #[cfg(feature = "float16-in-dev")]
+            ArrowDataType::Float16 => Ok(DataType::FLOAT16),
             ArrowDataType::Null => Ok(DataType::VOID),
             ArrowDataType::Float32 => Ok(DataType::FLOAT),
             ArrowDataType::Float64 => Ok(DataType::DOUBLE),
@@ -815,6 +819,30 @@ mod tests {
         assert_eq!(ntz, DataType::TIMESTAMP_NTZ);
 
         Ok(())
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_float16_arrow_conversion_round_trip() -> KernelResult<()> {
+        assert_eq!(
+            ArrowDataType::try_from_kernel(&DataType::FLOAT16)?,
+            ArrowDataType::Float16
+        );
+        assert_eq!(
+            DataType::try_from_arrow(&ArrowDataType::Float16)?,
+            DataType::FLOAT16
+        );
+        Ok(())
+    }
+
+    #[cfg(not(feature = "float16-in-dev"))]
+    #[test]
+    fn test_float16_arrow_conversion_rejected_without_feature() {
+        let err = DataType::try_from_arrow(&ArrowDataType::Float16).unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid data type for Delta Lake"),
+            "{err}"
+        );
     }
 
     // void is inherently always-null, so nullable=false is semantically contradictory.

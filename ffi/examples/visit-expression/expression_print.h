@@ -80,6 +80,8 @@ static const char* nullable_type_name(
       return "IntervalDayTime";
     case FfiTypeDescriptorNonPrimitive:
       return "NonPrimitive";
+    case FfiTypeDescriptorFloat16:
+      return "Float16";
   }
   return "Unknown";
 }
@@ -209,6 +211,9 @@ void print_tree_helper(ExpressionItem ref, int depth) {
           break;
         case Byte:
           printf("Byte(%hhd)\n", lit->value.byte_data);
+          break;
+        case Float16:
+          printf("Float16(0x%04x)\n", (unsigned)lit->value.float16_bits);
           break;
         case Float:
           printf("Float(%f)\n", (float)lit->value.float_data);

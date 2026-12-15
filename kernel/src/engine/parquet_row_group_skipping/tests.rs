@@ -4,9 +4,13 @@ use std::fs::File;
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 use rstest::rstest;
 
 use super::*;
+#[cfg(feature = "float16-in-dev")]
+use crate::arrow::array::Float16Array;
 use crate::arrow::array::{
     ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, StringArray, StructArray,
 };
@@ -33,7 +37,9 @@ use crate::parquet::data_type::{ByteArray, FixedLenByteArray};
 use crate::parquet::file::properties::WriterProperties;
 use crate::parquet::file::reader::{ChunkReader, FileReader};
 use crate::parquet::file::serialized_reader::SerializedFileReader;
-use crate::parquet::schema::types::{ColumnPath, Type};
+#[cfg(all(feature = "float16-in-dev", feature = "arrow-60"))]
+use crate::parquet::file::statistics::ValueStatistics;
+use crate::parquet::schema::types::{ColumnDescriptor, ColumnPath, Type};
 use crate::scan::data_skipping::as_checkpoint_skipping_predicate;
 use crate::schema::PrimitiveType;
 use crate::{KernelResult, Predicate};
@@ -2235,4 +2241,155 @@ fn checkpoint_filter_nested_struct_column_stats() {
         &predicate,
         &NO_PARTITIONS
     ));
+}
+#[cfg(feature = "float16-in-dev")]
+#[test]
+fn test_get_float16_stat_values() {
+    let values = Float16Array::from(vec![
+        f16::from_f32(1.5),
+        f16::from_f32(-2.25),
+        f16::from_f32(0.125),
+        f16::from_f32(3.5),
+    ]);
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "f16",
+        ArrowDataType::Float16,
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let file = tmp.as_file().try_clone().unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let file = File::open(tmp.path()).unwrap();
+    let metadata = ArrowReaderMetadata::load(&file, Default::default()).unwrap();
+    let row_group = metadata.metadata().row_group(0);
+    let columns = Predicate::and_from(vec![column_pred!("f16")]);
+    let filter = RowGroupFilter::new(row_group, &columns);
+
+    let has_nan_count = cfg!(feature = "arrow-60");
+    assert_eq!(
+        filter.get_min_stat(&column_name!("f16"), &DataType::FLOAT16),
+        has_nan_count.then_some(Scalar::Float16(f16::from_f32(-2.25)))
+    );
+    assert_eq!(
+        filter.get_max_stat(&column_name!("f16"), &DataType::FLOAT16),
+        has_nan_count.then_some(Scalar::Float16(f16::from_f32(3.5)))
+    );
+
+    assert_eq!(
+        RowGroupFilter::apply(
+            row_group,
+            &Predicate::gt(col!("f16"), lit(Scalar::Float16(f16::from_f32(3.5))))
+        ),
+        !has_nan_count
+    );
+    assert_eq!(
+        RowGroupFilter::apply(
+            row_group,
+            &Predicate::lt(col!("f16"), lit(Scalar::Float16(f16::from_f32(-2.25))))
+        ),
+        !has_nan_count
+    );
+    assert!(RowGroupFilter::apply(
+        row_group,
+        &Predicate::gt(col!("f16"), lit(Scalar::Float16(f16::from_f32(1.0))))
+    ));
+}
+
+#[cfg(feature = "float16-in-dev")]
+#[test]
+fn test_float16_from_bytes() {
+    // Valid float16 bytes
+    assert_eq!(
+        float16_from_bytes(Some(&[0x00, 0x3E])),
+        Some(Scalar::Float16(f16::from_f32(1.5)))
+    );
+    // Absent bytes -> None
+    assert_eq!(float16_from_bytes(None), None);
+    // Wrong length -> None
+    assert_eq!(float16_from_bytes(Some(&[0x00])), None);
+    assert_eq!(float16_from_bytes(Some(&[0x00, 0x3E, 0x00])), None);
+}
+
+/// Float16 footer stats are only usable from the non-deprecated min/max fields of a column
+/// annotated as FLOAT16 whose footer proves zero NaNs.
+#[cfg(all(feature = "float16-in-dev", feature = "arrow-60"))]
+#[rstest::rstest]
+#[case::annotated_zero_nans(Some(LogicalType::Float16), false, Some(0), true)]
+#[case::deprecated(Some(LogicalType::Float16), true, Some(0), false)]
+#[case::unannotated(None, false, Some(0), false)]
+#[case::has_nans(Some(LogicalType::Float16), false, Some(1), false)]
+#[case::unknown_nan_count(Some(LogicalType::Float16), false, None, false)]
+fn float16_footer_stats_require_annotation_current_fields_and_zero_nans(
+    #[case] logical_type: Option<LogicalType>,
+    #[case] is_deprecated: bool,
+    #[case] nan_count: Option<u64>,
+    #[case] usable: bool,
+) {
+    let column_type = Type::primitive_type_builder("f", PhysicalType::FIXED_LEN_BYTE_ARRAY)
+        .with_length(2)
+        .with_logical_type(logical_type)
+        .build()
+        .unwrap();
+    let column = ColumnDescriptor::new(Arc::new(column_type), 0, 0, ColumnPath::from("f"));
+    let min = f16::from_f32(-2.25);
+    let max = f16::from_f32(3.5);
+    let stats = Statistics::FixedLenByteArray(
+        ValueStatistics::new(
+            Some(min.to_le_bytes().to_vec().into()),
+            Some(max.to_le_bytes().to_vec().into()),
+            None,
+            Some(0),
+            is_deprecated,
+        )
+        .with_nan_count(nan_count),
+    );
+    let column = ColumnChunkMetaData::builder(Arc::new(column))
+        .set_statistics(stats)
+        .build()
+        .unwrap();
+    let (expected_min, expected_max) = if usable {
+        (Some(Scalar::Float16(min)), Some(Scalar::Float16(max)))
+    } else {
+        (None, None)
+    };
+    assert_eq!(
+        extract_min_scalar(&DataType::FLOAT16, &column),
+        expected_min
+    );
+    assert_eq!(
+        extract_max_scalar(&DataType::FLOAT16, &column),
+        expected_max
+    );
+}
+
+#[cfg(feature = "float16-in-dev")]
+#[rstest::rstest]
+#[case::positive_nan(f16::NAN)]
+#[case::negative_nan(-f16::NAN)]
+#[case::finite_only(f16::from_f32(1.5))]
+fn float16_row_group_skipping_keeps_nans(
+    #[case] second_value: f16,
+    #[values(
+        Predicate::gt(col!("f16"), lit(Scalar::Float16(f16::from_f32(2.0)))),
+        Predicate::lt(col!("f16"), lit(Scalar::Float16(f16::from_f32(1.0)))),
+        Predicate::ne(col!("f16"), lit(Scalar::Float16(f16::from_f32(1.5)))),
+    )]
+    predicate: Predicate,
+) {
+    let bytes = write_row_groups(
+        &["f16"],
+        [Arc::new(Float16Array::from(vec![f16::from_f32(1.5), second_value])) as ArrayRef],
+    );
+    let rows = count_rows(parquet_reader(bytes).with_row_group_filter(&predicate, None));
+    let expected_rows = if second_value.is_nan() || !cfg!(feature = "arrow-60") {
+        2
+    } else {
+        0
+    };
+    assert_eq!(rows, expected_rows);
 }

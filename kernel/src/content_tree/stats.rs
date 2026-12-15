@@ -287,7 +287,7 @@ impl StatCategories {
 /// - offset 3: `value_count` (long)
 /// - offset 4: `null_value_count` (long) - emitted regardless of the column's nullability, since a
 ///   required leaf is null wherever an optional ancestor is null
-/// - offset 5: `nan_value_count` (long) - only for float/double `bounds_type`
+/// - offset 5: `nan_value_count` (long) - only for floating-point `bounds_type`
 /// - offset 6: `total_bytes` (long) - total uncompressed size of the column's values; for
 ///   string/binary `bounds_type`, or any variant
 ///
@@ -304,7 +304,7 @@ fn build_stats_struct(
 ) -> StructType {
     let (has_nan_count, has_size_stats) = match bounds_type {
         DataType::Primitive(ptype) => (
-            matches!(ptype, PrimitiveType::Float | PrimitiveType::Double),
+            is_floating_point(bounds_type),
             matches!(ptype, PrimitiveType::String | PrimitiveType::Binary),
         ),
         DataType::Variant(_) => (false, true),
@@ -937,12 +937,14 @@ fn combine_children<'a>(
     Ok(exprs)
 }
 
-/// Whether `data_type` is FLOAT or DOUBLE, whose AMT bounds exclude NaN.
+/// Whether `data_type` is a floating-point type whose AMT bounds exclude NaN.
 fn is_floating_point(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Primitive(PrimitiveType::Float | PrimitiveType::Double)
-    )
+    match data_type {
+        &DataType::FLOAT | &DataType::DOUBLE => true,
+        #[cfg(feature = "float16-in-dev")]
+        &DataType::FLOAT16 => true,
+        _ => false,
+    }
 }
 
 /// Unwraps projection-derived visitor input, which the parsed stats walk always supplies.
@@ -1127,7 +1129,7 @@ mod tests {
         };
         assert_offset(VALUE_COUNT, STATS_OFFSET_VALUE_COUNT);
         assert_offset(NULL_VALUE_COUNT, STATS_OFFSET_NULL_VALUE_COUNT);
-        if field.data_type() == &DataType::FLOAT || field.data_type() == &DataType::DOUBLE {
+        if is_floating_point(field.data_type()) {
             assert_offset(NAN_VALUE_COUNT, STATS_OFFSET_NAN_VALUE_COUNT);
         }
         if is_variant
@@ -1146,6 +1148,10 @@ mod tests {
     #[case(DataType::STRING, true, 2, 10_400, 5)] // size stats
     #[case(DataType::DOUBLE, true, 5, 11_000, 5)] // nan count
     #[case(DataType::FLOAT, false, 100, 30_000, 5)] // nan count
+    #[cfg_attr(
+        feature = "float16-in-dev",
+        case(DataType::FLOAT16, true, 6, 11_200, 5)
+    )] // nan count
     #[case(DataType::LONG, true, 42, 18_400, 4)] // fixed-length
     #[case(DataType::BINARY, true, 3, 10_600, 5)] // size stats
     #[case(DataType::BINARY, false, 4, 10_800, 5)] // size stats
@@ -1857,11 +1863,27 @@ mod tests {
         delta_stats(None, None, Some(stat_cols(["c"]))),
         &[UPPER_BOUND, NAN_VALUE_COUNT],
     )]
+    #[cfg_attr(
+        feature = "float16-in-dev",
+        case::float16_max_keeps_nan(
+            DataType::FLOAT16,
+            delta_stats(None, None, Some(stat_cols(["c"]))),
+            &[UPPER_BOUND, NAN_VALUE_COUNT],
+        )
+    )]
     // ... but is pruned when the leaf carries no bounds (nullCount only).
     #[case::double_null_count_drops_nan(
         DataType::DOUBLE,
         delta_stats(Some(stat_cols(["c"])), None, None),
         &[VALUE_COUNT, NULL_VALUE_COUNT],
+    )]
+    #[cfg_attr(
+        feature = "float16-in-dev",
+        case::float16_null_count_drops_nan(
+            DataType::FLOAT16,
+            delta_stats(Some(stat_cols(["c"])), None, None),
+            &[VALUE_COUNT, NULL_VALUE_COUNT],
+        )
     )]
     // String/variant: total_bytes has no backing category, so it is dropped under the
     // projection even when the leaf is in every category.
@@ -2606,6 +2628,49 @@ mod tests {
             vec![
                 struct_scalar(&bounds, vec![double(1.5)]),
                 struct_scalar(&bounds, vec![double(9.5)]),
+            ],
+        );
+
+        assert_parsed_stats(&table, &delta, content_stats, 10, expected);
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[rstest]
+    #[case::no_nan(Some(0), true)]
+    #[case::some_nan(Some(2), false)]
+    #[case::unknown_nan_count(None, false)]
+    fn parsed_stats_float16_bounds_require_zero_nan_count(
+        #[case] nan_value_count: Option<i64>,
+        #[case] has_bounds: bool,
+    ) {
+        let table = StructType::new_unchecked([field_with_id("h", DataType::FLOAT16, true, 0)]);
+        let bounds = StructType::new_unchecked([StructField::nullable("h", DataType::FLOAT16)]);
+        let delta = StructType::new_unchecked([
+            StructField::nullable(MIN_VALUES, bounds.clone()),
+            StructField::nullable(MAX_VALUES, bounds.clone()),
+        ]);
+        let content_stats_schema = projected_stats_schema(&table, &delta).unwrap();
+        let f16_scalar = |value: f32| match has_bounds {
+            true => Scalar::Float16(half::f16::from_f32(value)),
+            false => Scalar::Null(DataType::FLOAT16),
+        };
+        let content_stats = struct_scalar(
+            &content_stats_schema,
+            vec![leaf_scalar(
+                &content_stats_schema,
+                "h",
+                vec![
+                    Scalar::Float16(half::f16::from_f32(1.5)),
+                    Scalar::Float16(half::f16::from_f32(9.5)),
+                    nan_value_count.map_or(Scalar::Null(DataType::LONG), Scalar::Long),
+                ],
+            )],
+        );
+        let expected = struct_scalar(
+            &delta,
+            vec![
+                struct_scalar(&bounds, vec![f16_scalar(1.5)]),
+                struct_scalar(&bounds, vec![f16_scalar(9.5)]),
             ],
         );
 
