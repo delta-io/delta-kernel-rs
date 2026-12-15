@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 
-use crate::error::KernelError;
+use crate::error::{DeltaError, KernelError};
 use crate::expressions::ColumnName;
 use crate::schema::validation::validate_schema;
 use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructType};
@@ -55,17 +55,19 @@ impl SchemaOperation {
     }
 }
 
-fn add_field(parent: &mut StructType, field: StructField, parent_path: String) -> KernelResult<()> {
+fn add_field(parent: &mut StructType, field: StructField, parent_path: ColumnName) -> Result<()> {
     let lowered = field.name().to_lowercase();
     if parent
         .fields()
         .any(|existing| existing.name().to_lowercase() == lowered)
     {
-        return Err(KernelError::schema(format!(
+        let source = KernelError::schema(format!(
             "Cannot add column '{}' under {}: a column with that name already exists",
             field.name(),
             parent_path,
-        )));
+        ));
+        let column = parent_path.join(&ColumnName::new([field.name()]));
+        return Err(DeltaError::duplicate_added_column(&column, Some(Box::new(source))).into());
     }
     parent
         .field_map_mut()
@@ -211,7 +213,7 @@ pub(crate) fn apply_schema_operations(
                 add_field(
                     root.struct_at_path(parent_path)?,
                     field,
-                    ColumnName::new(parent_path).to_string(),
+                    ColumnName::new(parent_path),
                 )?;
             }
             SchemaOperation::SetNullable { column } => {

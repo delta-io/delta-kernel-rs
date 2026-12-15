@@ -306,6 +306,15 @@ impl DeltaError {
         )
     }
 
+    /// Reports an added column whose logical name duplicates an existing sibling.
+    pub fn duplicate_added_column(column: &ColumnName, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDuplicateColumnsFoundAddingColumns,
+            vec![DeltaErrorParameter::new("duplicateCols", column)],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
@@ -957,6 +966,7 @@ mod tests {
     #[case::iceberg_widening(|source| DeltaError::iceberg_compat_unsupported_type_widening(3, "user.id", &DataType::LONG, &DataType::DOUBLE, source), "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING", "KD00E", &[("version", "3"), ("fieldPath", "user.id"), ("prevType", "long"), ("newType", "double")], "The validation of IcebergCompatV3 has failed. IcebergCompatV3 is incompatible with a type change applied to this table:\nField user.id was changed from long to double.")]
     #[case::iceberg_versions(|source| DeltaError::iceberg_compat_versions_mutually_exclusive(2, source), "DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE", "KD00E", &[("version", "2")], "The validation of IcebergCompatV2 has failed. Only one IcebergCompat version can be enabled, please explicitly disable all other IcebergCompat versions that are not needed.")]
     #[case::iceberg_property(|source| DeltaError::iceberg_compat_wrong_required_table_property(3, "delta.enableRowTracking", "true", "false", source), "DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY", "KD00E", &[("version", "3"), ("key", "delta.enableRowTracking"), ("requiredValue", "true"), ("actualValue", "false")], "The validation of IcebergCompatV3 has failed. IcebergCompatV3 requires table property 'delta.enableRowTracking' to be set to 'true'. Current value: 'false'.")]
+    #[case::duplicate_added(|source| DeltaError::duplicate_added_column(&column_name!("address.city"), source), "DELTA_DUPLICATE_COLUMNS_FOUND.ADDING_COLUMNS", "42711", &[("duplicateCols", "address.city")], "Found duplicate column(s): address.city. The duplicate was found while adding columns.")]
     fn transaction_constructors_report_catalog_metadata(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[case] name: &str,
@@ -1005,6 +1015,7 @@ mod tests {
     #[case::iceberg_widening(|source| DeltaError::iceberg_compat_unsupported_type_widening(3, "user.id", &DataType::LONG, &DataType::DOUBLE, source))]
     #[case::iceberg_versions(|source| DeltaError::iceberg_compat_versions_mutually_exclusive(2, source))]
     #[case::iceberg_property(|source| DeltaError::iceberg_compat_wrong_required_table_property(3, "delta.enableRowTracking", "true", "false", source))]
+    #[case::duplicate_added(|source| DeltaError::duplicate_added_column(&column_name!("address.city"), source))]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,
