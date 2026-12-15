@@ -136,7 +136,7 @@ pub(crate) fn apply_schema_operations(
     column_mapping_mode: ColumnMappingMode,
     current_max_column_id: Option<i64>,
     cdf_enabled: bool,
-) -> KernelResult<SchemaEvolutionResult> {
+) -> Result<SchemaEvolutionResult> {
     let cm_enabled = column_mapping_mode != ColumnMappingMode::None;
 
     // Reject a persisted seed that already violates the protocol's 32-bit non-negative bound
@@ -175,7 +175,7 @@ pub(crate) fn apply_schema_operations(
                     return Err(KernelError::schema(format!(
                         "Cannot add column '{}': metadata columns are not allowed in a table schema",
                         field.name()
-                    )));
+                    )).into());
                 }
                 if !matches!(field.data_type, DataType::Primitive(_)) {
                     StructType::ensure_no_metadata_columns_in_field(&field)?;
@@ -188,7 +188,8 @@ pub(crate) fn apply_schema_operations(
                         "Cannot add non-nullable column '{}'. Added columns must be nullable \
                          because existing data files do not contain this column.",
                         field.name()
-                    )));
+                    ))
+                    .into());
                 }
                 // TODO: Reject caller-supplied column mapping IDs and physical names recursively.
                 // Preserving them can reuse a dropped column's historical identity.
@@ -230,7 +231,8 @@ pub(crate) fn apply_schema_operations(
         let DataType::Struct(updated_schema) = root else {
             return Err(KernelError::internal_error(
                 "schema root changed type during schema evolution",
-            ));
+            )
+            .into());
         };
         schema = *updated_schema;
     }
@@ -245,7 +247,8 @@ pub(crate) fn apply_schema_operations(
         Ordering::Less => {
             return Err(KernelError::internal_error(
                 "max column ID went backwards during schema evolution",
-            ));
+            )
+            .into());
         }
     };
     Ok(SchemaEvolutionResult {
@@ -329,6 +332,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::Error;
     use crate::expressions::{ColumnName, column_name};
     use crate::schema::{
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue,
@@ -402,15 +406,53 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::case_insensitive(simple_schema(), None, "NAME", "NAME")]
+    #[case::nested(nested_schema(), Some(column_name!("address")), "CITY", "address.CITY")]
+    #[case::quoted(
+        schema! { nullable "parent": { nullable "with.dot": STRING } },
+        Some(column_name!("parent")), "with.dot", "parent.`with.dot`",
+    )]
+    fn duplicate_added_column_preserves_logical_path_and_schema_source(
+        #[case] schema: StructType,
+        #[case] parent: Option<ColumnName>,
+        #[case] name: &str,
+        #[case] expected_path: &str,
+    ) {
+        let error = apply_schema_operations(
+            schema,
+            vec![SchemaOperation::add_column(
+                parent,
+                StructField::nullable(name, DataType::STRING),
+            )],
+            ColumnMappingMode::None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DUPLICATE_COLUMNS_FOUND.ADDING_COLUMNS");
+        assert_eq!(error.parameters()[0].value(), expected_path);
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(matches!(source.without_backtrace(), KernelError::Schema(_)));
+        assert!(
+            source
+                .to_string()
+                .contains("a column with that name already exists")
+        );
+    }
+
     // === apply_schema_operations tests ===
 
     #[rstest]
-    #[case::dup_exact(simple_schema(), vec![add_col("name", true)], "already exists")]
-    #[case::dup_case_insensitive(simple_schema(), vec![add_col("Name", true)], "already exists")]
+    #[case::dup_exact(simple_schema(), vec![add_col("name", true)], "Found duplicate column(s)")]
+    #[case::dup_case_insensitive(simple_schema(), vec![add_col("Name", true)], "Found duplicate column(s)")]
     #[case::dup_within_batch(
         simple_schema(),
         vec![add_col("email", true), add_col("email", true)],
-        "already exists"
+        "Found duplicate column(s)"
     )]
     #[case::dup_nested_sibling(
         nested_schema(),
@@ -418,7 +460,7 @@ mod tests {
             column_name!("address"),
             StructField::nullable("city", DataType::STRING),
         )],
-        "already exists"
+        "Found duplicate column(s)"
     )]
     #[case::non_nullable(simple_schema(), vec![add_col("age", false)], "non-nullable")]
     #[case::invalid_parquet_char(
@@ -902,7 +944,10 @@ mod tests {
             false, /* cdf_enabled */
         )
         .unwrap_err();
-        assert!(matches!(err, KernelError::InvalidProtocol(_)));
+        assert!(matches!(
+            err,
+            crate::Error::Kernel(KernelError::InvalidProtocol(_))
+        ));
         assert!(err.to_string().contains("maxColumnId"));
     }
 
