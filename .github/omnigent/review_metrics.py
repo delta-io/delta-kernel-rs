@@ -62,7 +62,10 @@ def record_guidance(revision, root, guides):
     record("guidance", revision=revision, root=size(root.rstrip()), listing=size(guides.text),
            selected=len(guides.guides), gaps=len(guides.gaps))
     for name, scopes in list(guides.guides.items())[:20]:
-        record("guide", name=name, scopes=scopes[:5], omitted=max(0, len(scopes) - 5))
+        # Bound the event before appending. An oversized line would hide subsequent sends.
+        visible = [scope for scope in scopes[:5] if len(scope) <= 160]
+        if len(name) <= 240:
+            record("guide", name=name, scopes=visible, omitted=len(scopes) - len(visible))
 
 
 def record_task(role=None, *, task, assignment, guidance="", extra=None, continuation=False):
@@ -155,7 +158,9 @@ def guidance_summary(events, mode):
         role = event.get("role")
         if event.get("event") != "task" or role not in (
             "maintainer-claude-reviewer", "maintainer-codex-reviewer"
-        ) or not isinstance(count(event, "guidance"), int) or not count(event, "guidance"):
+        ):
+            continue
+        if count(event, "guidance") in (0, UNKNOWN):
             continue
         attempts[role] += 1
         lines.append(f"{role} | {attempts[role]} | {count(info, 'root')} | "

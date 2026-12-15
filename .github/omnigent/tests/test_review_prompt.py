@@ -172,7 +172,7 @@ class ReviewPromptTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             events = Path(directory) / "events"
             with patch.dict(os.environ, REVIEW_METRICS=str(events)):
-                metrics.record_guidance("a" * 40, "Root", Guidance({guide: ["ffi"]}, [], "List"))
+                metrics.record_guidance("a" * 40, "Root", Guidance({guide: ["ffi", "x" * 20_000]}, [], "List"))
                 for role in ("maintainer-claude-reviewer", "maintainer-codex-reviewer"):
                     metrics.record_task(role, task="Task", assignment="Work", guidance="Root + List")
                 for first, status in ((1, "cursor"), (3, "eof")):
@@ -180,13 +180,16 @@ class ReviewPromptTest(unittest.TestCase):
                                    guide=key, start=first, end=first, status=status)
 
             # WHEN: Render the actual selection, delivery and read observations together.
-            records = list(map(json.loads, events.read_text().splitlines()))
+            events_text = events.read_text()
+            records = list(map(json.loads, events_text.splitlines()))
             report = metrics.summary(records)
 
             # THEN: The last page cannot establish a complete read by either maintainer.
             self.assertEqual(report.count("| 4 | 4 | 1 | unknown | unknown"), 2)
             self.assertIn("pages 2, single reads from start through EOF 0", report)
             self.assertIn(guide, report)
+            self.assertIn("(1 more)", report)
+            self.assertLess(max(map(len, events_text.splitlines())), 16384)
             self.assertNotIn(key, report)
 
     def test_missing_metrics_do_not_fail_the_workflow(self):
