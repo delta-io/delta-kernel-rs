@@ -17,6 +17,7 @@ import yaml
 from review_events import CHECKER_ROLE, REVIEWER, guide_key, record, roles
 from review_history import MAX_HISTORY_CHARS
 from review_incremental import FULL_REASONS
+from source_context import REPOSITORIES, SOURCE_TOOLS
 
 PATCH_KIND = {"full": "full", "incremental": "update", "metadata_only": "none"}
 TRIGGERS = {"pull_request_target", "issue_comment", "workflow_dispatch"}
@@ -183,12 +184,11 @@ def guidance_summary(events, mode):
 
 def source_summary(events):
     """Aggregate returned text by tool and repository across all reviewer sessions."""
-    tools = {"read_source_file", "search_source_code", "list_source_files"}
     groups = defaultdict(list)
     observed = [event for event in events if event.get("event") == "source"]
     for event in observed:
-        tool = label(event.get("tool"), tools)
-        repository = label(event.get("repository"), {"pr", "delta", "guidance", "patch"})
+        tool = label(event.get("tool"), SOURCE_TOOLS)
+        repository = label(event.get("repository"), REPOSITORIES)
         groups[tool, repository].append(event)
 
     lines = ["", "### Source tool results", ""]

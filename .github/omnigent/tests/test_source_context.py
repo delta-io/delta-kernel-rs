@@ -238,7 +238,7 @@ class SourceContextTest(unittest.TestCase):
         # GIVEN: A file whose second line cannot fit in a read, and enough files to stop a scan.
         (self.roots["pr"] / "wide").write_text("hit\nhit" + "x" * 40_000)
         (self.roots["pr"] / "second").write_text("hit\n")
-        (self.roots["pr"] / "large").write_bytes(b"x" * 2_000_001)
+        (self.roots["pr"] / "large").write_bytes(b"hit" + b"x" * 2_000_000)
         events = self.root / "events"
 
         # WHEN: Hit line, file, result, scan and output bounds at their respective call sites.
@@ -247,6 +247,7 @@ class SourceContextTest(unittest.TestCase):
             search = source_context.search_source_code
             results = [
                 read("pr", "wide"), read("pr", "wide", 2), read("pr", "large"),
+                search("pr", "hit", "large"),
                 search("pr", "hit", "wide", 1), search("pr", "hit", "wide"),
                 source_context.list_source_files("pr", max_entries=1),
             ]
@@ -257,12 +258,13 @@ class SourceContextTest(unittest.TestCase):
 
         # THEN: A partial page retains its cursor and a rejected read remains an error.
         self.assertEqual(results[0], "1\thit\nNext line: 2")
+        self.assertEqual(results[3], "")
         self.assertIn("Search limit reached", results[-2])
         self.assertIn("Output truncated", results[-1])
         observed = [json.loads(line) for line in events.read_text().splitlines()]
         self.assertEqual([e["chars"] for e in observed], list(map(len, results)))
         self.assertTrue(all(e["limited"] for e in observed))
-        self.assertEqual([e["status"] for e in observed], ["cursor", "error", "error"] + ["ok"] * 5)
+        self.assertEqual([e["status"] for e in observed], ["cursor", "error", "error"] + ["ok"] * 6)
 
     def test_failed_telemetry_does_not_break_a_guidance_read(self):
         (self.roots["guidance"] / "AGENTS.md").write_text("rule\n", encoding="utf-8")
