@@ -809,8 +809,59 @@ mod tests {
     }
 
     #[rstest]
-    #[case::nonexistent_column(column_name!("nonexistent"), "does not exist")]
+    #[case::top_level(column_name!("missing"), "missing", false)]
+    #[case::nested(column_name!("added.missing"), "added.missing", false)]
+    #[case::quoted(ColumnName::new(["added", "with.dot"]), "added.`with.dot`", false)]
+    #[case::missing_parent(column_name!("added.missing.child"), "added.missing.child", true)]
+    fn set_nullable_missing_column_reports_evolving_schema(
+        #[case] column: ColumnName,
+        #[case] expected_path: &str,
+        #[case] missing_parent: bool,
+    ) {
+        // GIVEN: an added struct changes the schema before SetNullable is applied.
+        let added = StructField::nullable("added", schema! { nullable "child": STRING });
+        let mut expected = simple_schema();
+        add_field(
+            &mut expected,
+            added.clone(),
+            ColumnName::new(Vec::<String>::new()),
+        )
+        .unwrap();
+        // WHEN: the next operation targets a missing column in that evolving schema.
+        let error = apply_schema_operations(
+            simple_schema(),
+            vec![
+                SchemaOperation::add_column(None, added),
+                SchemaOperation::SetNullable { column },
+            ],
+            ColumnMappingMode::None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        // THEN: diagnostics include the full path, evolved schema, and original source.
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA");
+        assert_eq!(error.parameters()[0].value(), expected_path);
+        assert_eq!(error.parameters()[1].value(), expected.to_string());
+        let source = error.try_into_kernel_error().unwrap();
+        if missing_parent {
+            assert!(matches!(source.without_backtrace(), KernelError::Schema(_)));
+        } else {
+            assert!(matches!(
+                source.without_backtrace(),
+                KernelError::Generic(_)
+            ));
+            assert!(source.to_string().contains("Cannot set nullable on column"));
+        }
+        assert!(source.to_string().contains("does not exist"));
+    }
+
+    #[rstest]
     #[case::through_non_struct(column_name!("name.inner"), "not a struct")]
+    #[case::invalid_segment(column_name!("name.inner.child"), "does not match")]
     #[case::empty_path(ColumnName::new(Vec::<String>::new()), "empty column path")]
     fn set_nullable_fails(#[case] column: ColumnName, #[case] error_contains: &str) {
         let ops = vec![SchemaOperation::SetNullable { column }];
@@ -822,6 +873,7 @@ mod tests {
             false, /* cdf_enabled */
         )
         .unwrap_err();
+        assert!(matches!(&err, Error::Kernel(_)), "{err}");
         assert!(
             err.to_string().contains(error_contains),
             "expected error to contain '{error_contains}', got: {err}"

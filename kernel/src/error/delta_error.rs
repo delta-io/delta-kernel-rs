@@ -884,7 +884,9 @@ mod tests {
     #[rstest]
     #[case::no_source(None)]
     #[case::foreign_source(Some(Box::new(io::Error::other("foreign cause")) as BoxedError))]
-    #[case::opaque_kernel(Some(Box::new(OpaqueContext(Box::new(KernelError::EmptyLog))) as BoxedError))]
+    #[case::opaque_kernel(
+        Some(Box::new(OpaqueContext(Box::new(KernelError::EmptyLog))) as BoxedError),
+    )]
     #[case::empty_nested_delta(Some(Box::new(DeltaError::invalid_version(-1, None)) as BoxedError))]
     fn failed_extraction_preserves_original_error(
         #[case] source: Option<BoxedError>,
@@ -933,8 +935,22 @@ mod tests {
         1, 3, &StructType::try_new([]).unwrap(), 3, 2, s))]
     #[case::row_tracking(|s| DeltaError::row_tracking_disabled_in_range(2, s))]
     #[case::partition(|s| DeltaError::failed_cast_partition_value("bad", &DataType::LONG, s))]
-    #[case::missing_column(|s| DeltaError::column_not_found_in_schema("missing", &StructType::try_new([]).unwrap(), s))]
-    #[case::non_struct(|s| DeltaError::column_path_not_nested("a", &DataType::LONG, "a.b", &StructType::try_new([]).unwrap(), s))]
+    #[case::missing_column(
+        |s| DeltaError::column_not_found_in_schema(
+            "missing",
+            &StructType::try_new([]).unwrap(),
+            s,
+        ),
+    )]
+    #[case::non_struct(
+        |s| DeltaError::column_path_not_nested(
+            "a",
+            &DataType::LONG,
+            "a.b",
+            &StructType::try_new([]).unwrap(),
+            s,
+        ),
+    )]
     fn scan_constructors_preserve_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values(0, 1, 2)] source_kind: u8,
@@ -980,16 +996,130 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duplicate_domain(|source| DeltaError::duplicate_domain_metadata("app.config", source), "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR", "42601", &[("domainName", "app.config")], "Internal error: two DomainMetadata actions within the same transaction have the same domain app.config")]
-    #[case::duplicate_clustering(|source| DeltaError::duplicate_clustering_column(&column_name!("user.id"), source), "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY", "42711", &[("duplicateCols", "user.id")], "Found duplicate column(s): user.id. The duplicate was found in CLUSTER BY.")]
-    #[case::clustering_type(|source| DeltaError::clustering_column_data_type_not_supported(&column_name!("user.active"), &DataType::BOOLEAN, source), "DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED", "0A000", &[("columnsWithDataTypes", "user.active : boolean")], "CLUSTER BY is not supported because the following column(s): user.active : boolean don't support data skipping.")]
-    #[case::iceberg_type(|source| DeltaError::iceberg_compat_unsupported_data_type(2, &DataType::BOOLEAN, &StructType::try_new([]).unwrap(), source), "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE", "KD00E", &[("version", "2"), ("dataType", "boolean"), ("schema", "struct:\n")], "The validation of IcebergCompatV2 has failed. IcebergCompatV2 does not support the data type boolean in your schema. Your schema:\nstruct:\n")]
-    #[case::iceberg_widening(|source| DeltaError::iceberg_compat_unsupported_type_widening(3, "user.id", &DataType::LONG, &DataType::DOUBLE, source), "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING", "KD00E", &[("version", "3"), ("fieldPath", "user.id"), ("prevType", "long"), ("newType", "double")], "The validation of IcebergCompatV3 has failed. IcebergCompatV3 is incompatible with a type change applied to this table:\nField user.id was changed from long to double.")]
-    #[case::iceberg_versions(|source| DeltaError::iceberg_compat_versions_mutually_exclusive(2, source), "DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE", "KD00E", &[("version", "2")], "The validation of IcebergCompatV2 has failed. Only one IcebergCompat version can be enabled, please explicitly disable all other IcebergCompat versions that are not needed.")]
-    #[case::iceberg_property(|source| DeltaError::iceberg_compat_wrong_required_table_property(3, "delta.enableRowTracking", "true", "false", source), "DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY", "KD00E", &[("version", "3"), ("key", "delta.enableRowTracking"), ("requiredValue", "true"), ("actualValue", "false")], "The validation of IcebergCompatV3 has failed. IcebergCompatV3 requires table property 'delta.enableRowTracking' to be set to 'true'. Current value: 'false'.")]
-    #[case::duplicate_added(|source| DeltaError::duplicate_added_column(&column_name!("address.city"), source), "DELTA_DUPLICATE_COLUMNS_FOUND.ADDING_COLUMNS", "42711", &[("duplicateCols", "address.city")], "Found duplicate column(s): address.city. The duplicate was found while adding columns.")]
-    #[case::non_nullable_added(|source| DeltaError::cannot_add_non_nullable_column(&column_name!("address.city"), source), "DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN", "429BQ", &[("columnName", "address.city")], "Cannot change the table schema. Adding non-nullable column address.city is not supported.")]
-    #[case::missing_max_column_id(|source| DeltaError::column_mapping_max_column_id_not_set(source), "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET", "42703", &[("prop", "delta.columnMapping.maxColumnId")], "The max column id property (delta.columnMapping.maxColumnId) is not set on a column mapping enabled table.")]
+    #[case::duplicate_domain(
+        |source| DeltaError::duplicate_domain_metadata("app.config", source),
+        "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR",
+        "42601",
+        &[("domainName", "app.config")],
+        concat!(
+            "Internal error: two DomainMetadata actions within the same ",
+            "transaction have the same domain app.config",
+        ),
+    )]
+    #[case::duplicate_clustering(
+        |source| DeltaError::duplicate_clustering_column(&column_name!("user.id"), source),
+        "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY",
+        "42711",
+        &[("duplicateCols", "user.id")],
+        "Found duplicate column(s): user.id. The duplicate was found in CLUSTER BY.",
+    )]
+    #[case::clustering_type(
+        |source| DeltaError::clustering_column_data_type_not_supported(
+            &column_name!("user.active"),
+            &DataType::BOOLEAN,
+            source,
+        ),
+        "DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED",
+        "0A000",
+        &[("columnsWithDataTypes", "user.active : boolean")],
+        concat!(
+            "CLUSTER BY is not supported because the following column(s): ",
+            "user.active : boolean don't support data skipping.",
+        ),
+    )]
+    #[case::iceberg_type(
+        |source| DeltaError::iceberg_compat_unsupported_data_type(
+            2,
+            &DataType::BOOLEAN,
+            &StructType::try_new([]).unwrap(),
+            source,
+        ),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE",
+        "KD00E",
+        &[("version", "2"), ("dataType", "boolean"), ("schema", "struct:\n")],
+        concat!(
+            "The validation of IcebergCompatV2 has failed. IcebergCompatV2 does ",
+            "not support the data type boolean in your schema. Your schema:\n",
+            "struct:\n",
+        ),
+    )]
+    #[case::iceberg_widening(
+        |source| DeltaError::iceberg_compat_unsupported_type_widening(
+            3,
+            "user.id",
+            &DataType::LONG,
+            &DataType::DOUBLE,
+            source,
+        ),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING",
+        "KD00E",
+        &[("version", "3"), ("fieldPath", "user.id"), ("prevType", "long"), ("newType", "double")],
+        concat!(
+            "The validation of IcebergCompatV3 has failed. IcebergCompatV3 is ",
+            "incompatible with a type change applied to this table:\nField user.id",
+            " was changed from long to double.",
+        ),
+    )]
+    #[case::iceberg_versions(
+        |source| DeltaError::iceberg_compat_versions_mutually_exclusive(2, source),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE",
+        "KD00E",
+        &[("version", "2")],
+        concat!(
+            "The validation of IcebergCompatV2 has failed. Only one IcebergCompat",
+            " version can be enabled, please explicitly disable all other ",
+            "IcebergCompat versions that are not needed.",
+        ),
+    )]
+    #[case::iceberg_property(
+        |source| DeltaError::iceberg_compat_wrong_required_table_property(
+            3,
+            "delta.enableRowTracking",
+            "true",
+            "false",
+            source,
+        ),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY",
+        "KD00E",
+        &[
+            ("version", "3"),
+            ("key", "delta.enableRowTracking"),
+            ("requiredValue", "true"),
+            ("actualValue", "false"),
+        ],
+        concat!(
+            "The validation of IcebergCompatV3 has failed. IcebergCompatV3 ",
+            "requires table property 'delta.enableRowTracking' to be set to ",
+            "'true'. Current value: 'false'.",
+        ),
+    )]
+    #[case::duplicate_added(
+        |source| DeltaError::duplicate_added_column(&column_name!("address.city"), source),
+        "DELTA_DUPLICATE_COLUMNS_FOUND.ADDING_COLUMNS",
+        "42711",
+        &[("duplicateCols", "address.city")],
+        "Found duplicate column(s): address.city. The duplicate was found while adding columns.",
+    )]
+    #[case::non_nullable_added(
+        |source| DeltaError::cannot_add_non_nullable_column(&column_name!("address.city"), source),
+        "DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN",
+        "429BQ",
+        &[("columnName", "address.city")],
+        concat!(
+            "Cannot change the table schema. Adding non-nullable column ",
+            "address.city is not supported.",
+        ),
+    )]
+    #[case::missing_max_column_id(
+        |source| DeltaError::column_mapping_max_column_id_not_set(source),
+        "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET",
+        "42703",
+        &[("prop", "delta.columnMapping.maxColumnId")],
+        concat!(
+            "The max column id property (delta.columnMapping.maxColumnId) is not ",
+            "set on a column mapping enabled table.",
+        ),
+    )]
     fn transaction_constructors_report_catalog_metadata(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[case] name: &str,
@@ -1032,15 +1162,54 @@ mod tests {
     #[case::duplicate_schema_field(|source| DeltaError::duplicate_schema_field("a", source))]
     #[case::unsupported_type(|source| DeltaError::unsupported_schema_type("unknown", source))]
     #[case::duplicate_domain(|source| DeltaError::duplicate_domain_metadata("app.config", source))]
-    #[case::duplicate_clustering(|source| DeltaError::duplicate_clustering_column(&column_name!("user.id"), source))]
-    #[case::clustering_type(|source| DeltaError::clustering_column_data_type_not_supported(&column_name!("user.active"), &DataType::BOOLEAN, source))]
-    #[case::iceberg_type(|source| DeltaError::iceberg_compat_unsupported_data_type(2, &DataType::BOOLEAN, &StructType::try_new([]).unwrap(), source))]
-    #[case::iceberg_widening(|source| DeltaError::iceberg_compat_unsupported_type_widening(3, "user.id", &DataType::LONG, &DataType::DOUBLE, source))]
-    #[case::iceberg_versions(|source| DeltaError::iceberg_compat_versions_mutually_exclusive(2, source))]
-    #[case::iceberg_property(|source| DeltaError::iceberg_compat_wrong_required_table_property(3, "delta.enableRowTracking", "true", "false", source))]
-    #[case::duplicate_added(|source| DeltaError::duplicate_added_column(&column_name!("address.city"), source))]
-    #[case::non_nullable_added(|source| DeltaError::cannot_add_non_nullable_column(&column_name!("address.city"), source))]
-    #[case::missing_max_column_id(|source| DeltaError::column_mapping_max_column_id_not_set(source))]
+    #[case::duplicate_clustering(
+        |source| DeltaError::duplicate_clustering_column(&column_name!("user.id"), source),
+    )]
+    #[case::clustering_type(
+        |source| DeltaError::clustering_column_data_type_not_supported(
+            &column_name!("user.active"),
+            &DataType::BOOLEAN,
+            source,
+        ),
+    )]
+    #[case::iceberg_type(
+        |source| DeltaError::iceberg_compat_unsupported_data_type(
+            2,
+            &DataType::BOOLEAN,
+            &StructType::try_new([]).unwrap(),
+            source,
+        ),
+    )]
+    #[case::iceberg_widening(
+        |source| DeltaError::iceberg_compat_unsupported_type_widening(
+            3,
+            "user.id",
+            &DataType::LONG,
+            &DataType::DOUBLE,
+            source,
+        ),
+    )]
+    #[case::iceberg_versions(
+        |source| DeltaError::iceberg_compat_versions_mutually_exclusive(2, source),
+    )]
+    #[case::iceberg_property(
+        |source| DeltaError::iceberg_compat_wrong_required_table_property(
+            3,
+            "delta.enableRowTracking",
+            "true",
+            "false",
+            source,
+        ),
+    )]
+    #[case::duplicate_added(
+        |source| DeltaError::duplicate_added_column(&column_name!("address.city"), source),
+    )]
+    #[case::non_nullable_added(
+        |source| DeltaError::cannot_add_non_nullable_column(&column_name!("address.city"), source),
+    )]
+    #[case::missing_max_column_id(
+        |source| DeltaError::column_mapping_max_column_id_not_set(source),
+    )]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,

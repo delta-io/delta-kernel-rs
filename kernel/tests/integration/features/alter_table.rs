@@ -1446,11 +1446,17 @@ async fn set_nullable_nonexistent_column_fails() -> delta_kernel::Result<()> {
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
 
+    let expected_schema = snapshot.schema().to_string();
     let err = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .set_nullable(column_name!("nonexistent"))
         .build(engine.as_ref());
-    assert_result_error_with_message(err, "does not exist");
+    let Error::Delta(error) = err.unwrap_err() else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(error.name(), "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA");
+    assert_eq!(error.parameters()[0].value(), "nonexistent");
+    assert_eq!(error.parameters()[1].value(), expected_schema);
 
     Ok(())
 }
