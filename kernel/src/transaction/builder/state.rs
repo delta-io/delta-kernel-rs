@@ -55,6 +55,7 @@ impl TransactionBuilderState {
                 KernelError::invalid_transaction_state(
                     "Connector commit info must contain exactly one row"
                 )
+                .into()
             );
         }
 

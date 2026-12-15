@@ -347,10 +347,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 }
 
 /// Returns the unique domains, or the caller's error for the first duplicate.
-pub(super) fn validate_unique_domains<'a>(
+pub(super) fn validate_unique_domains<'a, E>(
     domains: impl IntoIterator<Item = &'a str>,
-    duplicate_error: impl FnOnce(&str) -> KernelError,
-) -> KernelResult<HashSet<&'a str>> {
+    duplicate_error: impl FnOnce(&str) -> E,
+) -> std::result::Result<HashSet<&'a str>, E> {
     let domains = domains.into_iter();
     let mut seen = HashSet::with_capacity(domains.size_hint().0);
     for domain in domains {
