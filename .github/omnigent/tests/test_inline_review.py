@@ -368,6 +368,14 @@ class InlineReviewTest(unittest.TestCase):
                 self.assertNotIn("cannot be satisfied", guidance)
                 self.assertNotIn("`Result<T>` cannot satisfy", guidance)
 
+    def test_all_reviewer_roles_disable_unused_tool_groups(self):
+        reviewer = Path(__file__).parents[1] / "reviewer"
+        for path in reviewer.rglob("config.yaml"):
+            config = yaml.safe_load(path.read_text())
+            for group in ("projects", "scheduled_tasks", "agent_discovery", "comments", "policies"):
+                with self.subTest(role=path.parent.name, group=group):
+                    self.assertIs(config["tool_groups"].get(group), False)
+
     def test_every_reviewer_config_sets_reasoning_effort_valid_for_its_harness(
         self,
     ) -> None:
