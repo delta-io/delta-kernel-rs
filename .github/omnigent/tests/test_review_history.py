@@ -444,7 +444,7 @@ class ReviewHistoryTest(unittest.TestCase):
             publish(
                 github, [finding("Blocker1", body, line=900)],
                 run_url=f"https://github.com/example/project/actions/runs/{run}",
-                review=f"## Summary\nAssessment {run}.\n" + revision_marker("b" * 40, HEAD_SHA),
+                assessment=f"Assessment {run}.",
             )
         document = _comments(
             *(item["body"].removeprefix(BOT_MARKER).lstrip() for item in github.issues)

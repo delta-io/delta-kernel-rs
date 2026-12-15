@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,8 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
-    from child_task import append_child_task_body
+    from child_task import append_child_task_body, build_root_guidance
+    from review_guidance import discover_guidance
 finally:
     sys.path.pop(0)
 
@@ -73,6 +75,31 @@ def _stack_body(parent: str | None = None, boundary: str | None = None) -> str:
 
 def _comparison(base: str, status: str = "ahead") -> dict:
     return {"status": status, "merge_base_commit": {"sha": base}}
+
+
+def _dispatch_children(temp: Path):
+    """Dispatch to every configured child using the fixture's task files."""
+    reviewer = Path(__file__).parents[1] / "reviewer"
+    config = yaml.safe_load((reviewer / "config.yaml").read_text())
+    policy = config["guardrails"]["policies"]["append_child_task_body"]
+    arguments = policy["function"]["arguments"]
+    for key, value in arguments.items():
+        if key.endswith("_path"):
+            arguments[key] = str(temp / Path(value).name)
+    evaluate = append_child_task_body(**arguments)
+    for role in config["tools"]["agents"]:
+        result = evaluate({
+            "type": "tool_call",
+            "data": {
+                "name": "sys_session_send",
+                "arguments": {
+                    "agent": role,
+                    "title": "Fixture",
+                    "args": {"input": "Check the contract.", "purpose": "review"},
+                },
+            },
+        })
+        yield role, result
 
 
 class ReviewScopeTest(unittest.TestCase):
@@ -357,18 +384,13 @@ class ReviewScopeTest(unittest.TestCase):
         )
         script = validate_step["run"].rsplit("python3 - <<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
         marker = "1" * 32
-        review = "## Summary\nA child finding needs attention."
+        review = {"assessment": "No issues found.", "findings": [], "out_of_scope": []}
         for review_base in (GITHUB_BASE, PARENT):
             with self.subTest(review_base=review_base):
                 with tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
-                    inline = (
-                        f"\n<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
-                        '{"findings":[]}\n'
-                        f"<!-- AI_REVIEW_INLINE_END_{marker} -->"
-                    )
                     (root / "review_raw_output.txt").write_text(
-                        f"<!-- AI_REVIEW_START_{marker} -->\n{review}{inline}\n"
+                        f"<!-- AI_REVIEW_START_{marker} -->\n{json.dumps(review)}\n"
                         f"<!-- AI_REVIEW_END_{marker} -->\n"
                     )
                     (root / "review_scope.json").write_text(json.dumps({
@@ -396,9 +418,8 @@ class ReviewScopeTest(unittest.TestCase):
                         else ""
                     )
                     self.assertEqual(
-                        (root / "review_output.txt").read_text(),
-                        prefix + review + "\n\n"
-                        + f"<!-- ai-review-revision base={review_base} head={HEAD} -->\n",
+                        json.loads((root / "review_report.json").read_text()),
+                        dict(review, assessment=prefix + review["assessment"]),
                     )
 
     def test_workflow_distinguishes_empty_partial_and_failed_history(self) -> None:
@@ -712,32 +733,13 @@ class ReviewScopeTest(unittest.TestCase):
     def assert_routing(
         self, temp: Path, mode: str, full: str, selected: str, *, stacked: bool, prior: bool
     ) -> None:
-        # GIVEN: Redirect the configured hook to the files produced by the workflow fixture.
-        reviewer = Path(__file__).parents[1] / "reviewer"
-        config = yaml.safe_load((reviewer / "config.yaml").read_text())
-        policy = config["guardrails"]["policies"]["append_child_task_body"]
-        arguments = policy["function"]["arguments"]
-        for key, value in arguments.items():
-            if key.endswith("_path"):
-                arguments[key] = str(temp / Path(value).name)
-        evaluate = append_child_task_body(**arguments)
+        # GIVEN: The fake GitHub responses identify the patches each role should receive.
         tasks = {"orchestrator": (temp / "orchestrator_task.md").read_text()}
         for standing_rule in ("Disprove never counts", "Retry failed reviewers", "a verdict per submitted ID"):
             self.assertNotIn(standing_rule, tasks["orchestrator"])
 
         # WHEN: Try every configured role, including roles restricted in metadata-only reviews.
-        for role in config["tools"]["agents"]:
-            result = evaluate({
-                "type": "tool_call",
-                "data": {
-                    "name": "sys_session_send",
-                    "arguments": {
-                        "agent": role,
-                        "title": "Fixture",
-                        "args": {"input": "Check the contract.", "purpose": "review"},
-                    },
-                },
-            })
+        for role, result in _dispatch_children(temp):
             if mode == "metadata_only" and role not in ("docs-reviewer", "disprove-reviewer"):
                 self.assertEqual(result["result"], "DENY", role)
             else:
@@ -837,6 +839,8 @@ class GitReviewScopeTest(unittest.TestCase):
         validate = "import pathlib, sys\nguidance_root = pathlib.Path(sys.argv[1])\n" + checks
         reviewer = ".github/omnigent"
         guide = self.root / reviewer / "AGENTS.md"
+        repo_root = Path(__file__).parents[3]
+        pointer = ".agents/AGENTS.md"
         for path in (
             "AGENTS.md", "CHANGELOG.md", ".github/CLAUDE.md", "docs/user-guide/src/index.md",
             ".agents/skills/delta-kernel-review/SKILL.md", ".agents/rules/rule_01.md",
@@ -845,12 +849,13 @@ class GitReviewScopeTest(unittest.TestCase):
             file = self.root / path
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("Trusted.\n")
+        (self.root / pointer).write_bytes((repo_root / pointer).read_bytes())
         self.git("add", ".")
 
         for kind in ("missing", "regular", "symlink"):
             with self.subTest(kind=kind):
                 if kind == "regular":
-                    guide.write_text("Trusted reviewer guide.\n")
+                    guide.write_bytes((repo_root / reviewer / "AGENTS.md").read_bytes())
                     self.git("add", str(guide))
                 elif kind == "symlink":
                     guide.unlink()
@@ -881,11 +886,14 @@ class GitReviewScopeTest(unittest.TestCase):
                 snapshot = Path(env_file.read_text().strip().split("=", 1)[1])
                 validate_command = [sys.executable, "-c", validate, str(snapshot)]
                 subprocess.run(validate_command, check=True)
-                expected = {"AGENTS.md", ".github/CLAUDE.md"}
+                expected = {"AGENTS.md", ".github/CLAUDE.md", pointer}
                 if kind == "regular":
                     expected.add(f"{reviewer}/AGENTS.md")
                     staged = snapshot / reviewer / "AGENTS.md"
-                    self.assertEqual(staged.read_text(), "Trusted reviewer guide.\n")
+                    self.assertEqual(
+                        staged.read_bytes(), (repo_root / reviewer / "AGENTS.md").read_bytes()
+                    )
+                    self.assert_authoring_guidance(snapshot, sha)
                 self.assertEqual(
                     {str(path.relative_to(snapshot)) for path in snapshot.rglob("*.md")}, expected
                 )
@@ -898,6 +906,42 @@ class GitReviewScopeTest(unittest.TestCase):
                     check = subprocess.run(validate_command, capture_output=True, text=True)
                     self.assertNotEqual(check.returncode, 0)
                     self.assertIn(reviewer, check.stdout)
+
+    def assert_authoring_guidance(self, snapshot: Path, sha: str) -> None:
+        # GIVEN: The trusted pointer has a conditional link outside both excluded prompt trees.
+        guide = ".github/omnigent/AGENTS.md"
+        pointer = ".agents/AGENTS.md"
+        rules = ".agents/rules/"
+        skill = ".agents/skills/delta-kernel-review/"
+        text = (snapshot / pointer).read_text()
+        self.assertIn(f"(../{guide})", text)
+        self.assertEqual(re.findall(r"`(\.agents/[^`]+/)`", text), [rules, skill])
+        root = build_root_guidance(guidance_root=snapshot, revision=sha)
+        (self.root / "review_scope.json").write_text('{"mode":"full"}')
+        (self.root / "child_task_pr_data.md").write_text(f"## PR data (untrusted)\n+{guide}")
+        reviewer = ".github/omnigent/child_task.py"
+        rule = rules + "rule_01.md"
+        for files, expected in (
+            ([reviewer], [guide]),
+            ([rule], [pointer]),
+            ([skill + "SKILL.md"], [pointer]),
+            ([reviewer, rule], [guide, pointer]),
+            ([".agents/other.md"], [pointer]),
+            (["kernel/src/lib.rs"], []),
+        ):
+            # WHEN: Route the guide paths for this effective patch through the configured hook.
+            diff = "".join(f"diff --git a/{file} b/{file}\n" for file in files)
+            selection = discover_guidance(snapshot, diff, None)
+            (self.root / "child_task_root_guidance.md").write_text(root + selection.text)
+            for role, result in _dispatch_children(self.root):
+                with self.subTest(files=files, role=role):
+                    # THEN: Only maintainer assignments carry scoped paths above the PR data.
+                    task = result["data"]["args"]["input"]
+                    trusted, untrusted = task.split("## PR data (untrusted)")
+                    self.assertIn(guide, untrusted)
+                    for path in (guide, pointer):
+                        sent = role.startswith("maintainer-") and path in expected
+                        self.assertEqual(trusted.count(path), int(sent))
 
     def test_amended_parent_never_reintroduces_inherited_changes(self) -> None:
         for inherited_commits in (1, 2):

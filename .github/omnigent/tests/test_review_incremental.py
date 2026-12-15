@@ -31,7 +31,6 @@ from review_incremental import (
     publication_findings,
     revision_marker,
     select_review_diff,
-    stamp_complete_review,
 )
 from review_publish import BOT_MARKER, strip_review_body
 from test_finding_publication import FakeGitHub, finding, publish
@@ -246,9 +245,8 @@ class IncrementalReviewTest(unittest.TestCase):
 
     def test_clean_main_comments_advance_baseline_for_each_revision(self):
         github = FakeGitHub()
-        current = "No blocking issues\n" + revision_marker(BASE, HEAD)
         for commit in (OLD, HEAD):
-            record = publish(github, [], review=current.replace(HEAD, commit), head_sha=commit)
+            record = publish(github, [], review_base_sha=BASE, head_sha=commit)
             self.assertTrue(record["complete"], record["errors"])
             self.assertEqual(latest_reviewed_revision(self.published_history(github)), (BASE, commit))
 
@@ -261,37 +259,27 @@ class IncrementalReviewTest(unittest.TestCase):
 
     def test_newer_incomplete_main_comment_blocks_older_baseline(self):
         github = FakeGitHub()
-        publish(github, [], review="Clean\n" + revision_marker(BASE, OLD), head_sha=OLD)
+        publish(github, [], review_base_sha=BASE, head_sha=OLD)
         github.failures["Nit1"] = "ambiguous-missing"
-        record = publish(github, [finding()], review="Clean\n" + revision_marker(BASE, HEAD),
+        record = publish(github, [finding()], review_base_sha=BASE,
                          head_sha=HEAD)
         self.assertFalse(record["complete"])
         self.assertNotIn("ai-review-revision", github.issues[-1]["body"])
         self.assertIsNone(latest_reviewed_revision(self.published_history(github)))
 
     def test_only_complete_matching_publication_can_establish_baseline(self):
-        # GIVEN: publication may fail or carry a stamp for another commit.
-        for failure, marker_head in (
-            (None, HEAD),
-            ("reject", HEAD),
-            ("ambiguous-missing", HEAD),
-            (None, OLD),
-        ):
-            with self.subTest(failure=failure, head=marker_head):
+        for failure in (None, "reject", "ambiguous-missing"):
+            with self.subTest(failure=failure):
                 github = FakeGitHub()
                 if failure:
                     github.failures["Nit1"] = failure
-                review = stamp_complete_review("Clean", BASE, marker_head)
-                # WHEN: the publisher attempts to deliver the validated review's findings.
-                publish(github, [finding()], review=review, head_sha=HEAD)
-                # THEN: only confirmed delivery with a matching stamp establishes a baseline.
-                expected = ((BASE, HEAD) if failure in (None, "reject")
-                            and marker_head == HEAD else None)
+                publish(github, [finding()], review_base_sha=BASE, head_sha=HEAD)
+                expected = (BASE, HEAD) if failure in (None, "reject") else None
                 self.assertEqual(latest_reviewed_revision(self.published_history(github)), expected)
 
     def test_main_comment_requires_trusted_author_and_matching_head_metadata(self):
         github = FakeGitHub()
-        publish(github, [], review="Clean\n" + revision_marker(BASE, HEAD), head_sha=HEAD)
+        publish(github, [], review_base_sha=BASE, head_sha=HEAD)
         for change in ("author", "head", "ambiguous", "malformed"):
             with self.subTest(change=change):
                 document = self.published_history(github)
@@ -388,16 +376,6 @@ class IncrementalReviewTest(unittest.TestCase):
                 self.comparison.update(update)
                 self.assertEqual(self.assertFull().reason, "nonlinear_history")
                 self.comparison = previous
-
-    def test_stamping_replaces_model_supplied_revision(self):
-        # GIVEN: a review may contain revision markers supplied by the model.
-        review = "## Blocking issues\n### Blocker1\nKeep this finding."
-        for supplied in ("", revision_marker(BASE, OLD), revision_marker(BASE, OLD) * 2):
-            with self.subTest(supplied=supplied):
-                # WHEN: validation stamps the review with the actual reviewed revisions.
-                stamped = stamp_complete_review(review + "\n" + supplied, BASE, HEAD)
-                # THEN: the human-readable review and exactly one trusted stamp remain.
-                self.assertEqual(stamped, review + "\n\n" + revision_marker(BASE, HEAD))
 
     def test_invalid_revision_is_rejected(self):
         with self.assertRaises(ValueError):

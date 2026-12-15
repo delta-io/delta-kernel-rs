@@ -16,31 +16,16 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import review_events
 from inline_review import diff_positions, diff_sections
-from markdown_utils import markdown_lines
 from review_history import canonical_finding_body
+from review_incremental import revision_marker
 from review_publish import (
-    BOT_MARKER, REVISION_MARKER, finding_label, format_finding, format_review_summary,
+    BOT_MARKER, finding_label, format_finding, format_out_of_scope, format_review_summary,
 )
 
-_ID = re.compile(r"\[?(Blocker|Should\s*Fix|Nit)\s*([1-9][0-9]*)\]?", re.I)
-_HEADING = re.compile(r"^#{2,4}\s+(\[?(?:Blocker|Should\s*Fix|Nit)\s*[1-9][0-9]*\]?)(.*)$", re.I)
-_FINDING_LIKE_HEADING = re.compile(
-    r"^#{2,4}\s+\[?(?:Blocker|Should\s*Fix|Nit)(?=$|[^A-Za-z])", re.I
-)
 _FINDING_MARKER = re.compile(r"<!-- ai-review-finding (\{[^\n]*\}) -->")
 _MAIN_MARKER = re.compile(r"<!-- ai-review-main (\{[^\n]*\}) -->")
-_OUT_OF_SCOPE_HEADING = re.compile(
-    r"^(?:#{1,2}\s+|\d+\.\s+\*\*)Out of scope / existing issues(?:\*\*)?\s*:?\s*$",
-    re.I,
-)
-_OUT_OF_SCOPE_ID = re.compile(r"OutOfScope\s*[1-9][0-9]*", re.I)
-_OUT_OF_SCOPE_FINDING_HEADING = re.compile(r"^#{2,4}\s+\[?OutOfScope\s*[1-9][0-9]*\b", re.I)
-_SUMMARY_HEADING = re.compile(
-    r"(?:#{1,4}\s+|\d+\.\s+\*\*)(?:Overall assessment|(?:(?:PR|Assessment) )?Summary)"
-    r"(?:\*\*)?\s*:?\s*",
-    re.I,
-)
 
 
 class PublicationError(RuntimeError):
@@ -85,150 +70,42 @@ class GitHub:
             raise PublicationError("GitHub returned an unreadable response") from error
 
 
-def collect_findings(review: str, structured: Any) -> tuple[list[dict[str, Any]], list[str]]:
-    """Read final findings from the orchestrator report's JSON and Markdown, including PR-wide findings.
-
-    The structured finding body takes precedence for a matching ID. Invalid file/line coordinates
-    require a Conversation comment; an invalid finding ID or body produces an explicit error.
-    """
-    errors: list[str] = []
-    entries: dict[str, dict[str, Any]] = {}
-    boundaries = _review_sections(review)
-    out_of_scope_sections = _out_of_scope_sections(review)
-    out_of_scope_ids: set[str] = set()
-    for index, (offset, line) in enumerate(boundaries):
-        match = _HEADING.match(line)
-        if any(start <= offset < end for start, end in out_of_scope_sections):
-            if match:
-                out_of_scope_ids.add(_identity(match[1])[0])
-            continue
-        if match is None:
-            if _FINDING_LIKE_HEADING.match(line):
-                errors.append(f"Invalid final finding heading: {line.strip()}.")
-            continue
-        finding_id, severity = _identity(match[1])
-        end = boundaries[index + 1][0] if index + 1 < len(boundaries) else len(review)
-        title = match[2].strip().lstrip(":.- ")
-        detail = review[offset + len(line):end].strip()
-        body = "\n\n".join(part for part in (title, detail) if part)
-        if finding_id in entries:
-            errors.append(f"Duplicate final finding ID {finding_id}.")
-            continue
-        entries[finding_id] = {"id": finding_id, "severity": severity, "body": body}
-    if not isinstance(structured, list):
-        errors.append("Final finding metadata is unavailable.")
-        structured = []
-    seen: set[str] = set()
-    for index, entry in enumerate(structured, start=1):
-        try:
-            if not isinstance(entry, dict):
-                raise ValueError("entry must be an object")
-            if isinstance(entry.get("id"), str) and _OUT_OF_SCOPE_ID.fullmatch(entry["id"].strip()):
-                continue
-            finding_id, severity = _identity(entry.get("id"))
-            if finding_id in out_of_scope_ids:
-                continue
-            if finding_id in seen:
-                raise ValueError(f"duplicate ID {finding_id}")
-            seen.add(finding_id)
-            if entry.get("severity", severity) != severity:
-                raise ValueError(f"severity disagrees with {finding_id}")
-            body = entry.get("body")
-            if not _valid_body(body):
-                raise ValueError(f"invalid body for {finding_id}")
-            entries[finding_id] = {
-                "id": finding_id, "severity": severity, "body": body.strip(),
-                "path": entry.get("path"), "line": entry.get("line"),
-                "side": entry.get("side"),
-            }
-        except ValueError as error:
-            errors.append(f"Final finding entry {index}: {error}.")
-    valid = []
-    fingerprints: dict[str, dict[str, Any]] = {}
-    for finding in entries.values():
-        if not _valid_body(finding["body"]):
-            errors.append(f"Invalid body for {finding['id']}.")
-            continue
-        path, line, side = finding.get("path"), finding.get("line"), finding.get("side")
-        if not (
-            isinstance(path, str) and path and len(path) <= 500 and not path.startswith("/")
-            and ".." not in Path(path).parts and "\x00" not in path
-            and isinstance(line, int) and not isinstance(line, bool) and line > 0
-            and isinstance(side, str) and side in {"LEFT", "RIGHT"}
-        ):
-            path, line, side = None, None, None
-        finding.update(path=path, line=line, side=side)
+def collect_findings(report: dict) -> list[dict[str, Any]]:
+    """Deduplicate the validated in-scope findings using the published discussion identity."""
+    fingerprints = {}
+    for entry in report["findings"]:
+        category = entry["id"].rstrip("0123456789")
+        severity = "Should Fix" if category == "ShouldFix" else category
+        body = entry["body"].strip()
         fingerprint_text = json.dumps(
-            [finding["severity"], path, line, side, canonical_finding_body(finding["body"])],
+            [severity, entry["path"], entry["line"], entry["side"], canonical_finding_body(body)],
             ensure_ascii=True,
         )
-        finding["fingerprint"] = hashlib.sha256(fingerprint_text.encode()).hexdigest()
-        if existing := fingerprints.get(finding["fingerprint"]):
-            existing.setdefault("aliases", []).append(finding["id"])
+        fingerprint = hashlib.sha256(fingerprint_text.encode()).hexdigest()
+        if existing := fingerprints.get(fingerprint):
+            existing.setdefault("aliases", []).append(entry["id"])
             continue
-        fingerprints[finding["fingerprint"]] = finding
-        valid.append(finding)
-    return valid, errors
+        fingerprints[fingerprint] = {
+            **entry, "severity": severity, "body": body, "fingerprint": fingerprint,
+        }
+    return list(fingerprints.values())
 
 
-def review_overview(review: str) -> str:
-    """Extract the assessment summary, ignoring fenced example headings."""
-    boundaries = _review_sections(review)
-    for index, (offset, line) in enumerate(boundaries):
-        if _SUMMARY_HEADING.fullmatch(line):
-            end = boundaries[index + 1][0] if index + 1 < len(boundaries) else len(review)
-            return review[offset + len(line):end].strip()
-    end = next((offset for offset, line in boundaries if _HEADING.match(line)
-                or re.search(r"Blocking issues|Non-blocking notes", line)
-                or _OUT_OF_SCOPE_HEADING.match(line)), len(review))
-    return re.sub(r"(?im)^#{1,4}\s+(?:AI Review|Summary)\s*$", "", review[:end]).strip()
-
-
-def complete_review(review: str, findings: list[dict[str, Any]]) -> str:
-    """Build the full Check Run review text from the assessment and final findings."""
-    overview = review_overview(review)
-    parts = [f"## Overall assessment\n\n{overview}"] if overview else []
+def complete_review(report: dict) -> str:
+    """Render the Check from the validated report even when comment delivery fails."""
+    parts = [f"## Overall assessment\n\n{report['assessment']}"]
     parts.extend(
-        f"### {finding_label(finding['id'])[1:-1]}\n\n{finding['body']}" for finding in findings
+        f"### {finding_label(finding['id'])[1:-1]}\n\n{finding['body']}"
+        for finding in collect_findings(report)
     )
-    parts.extend(review[start:end].strip() for start, end in _out_of_scope_sections(review))
-    return "\n\n".join(parts).strip()
-
-
-def _review_sections(review: str) -> list[tuple[int, str]]:
-    return [
-        (offset, line) for offset, line, fence in markdown_lines(review)
-        if fence is None and re.match(
-            r"^(?:#{1,4}\s+|\d+\.\s+\*\*(?:Blocking issues|Non-blocking notes|"
-            r"Out of scope / existing issues|"
-            r"Overall assessment|(?:(?:PR|Assessment) )?Summary))",
-            line, re.I,
-        )
-    ]
-
-
-def _out_of_scope_sections(review: str) -> list[tuple[int, int]]:
-    """Locate out-of-scope sections without treating fenced examples as headings."""
-    sections = []
-    start: int | None = None
-    for offset, line in _review_sections(review):
-        if _HEADING.match(line) or _OUT_OF_SCOPE_FINDING_HEADING.match(line):
-            continue
-        if (re.match(r"^(?:#{1,2}\s+|\d+\.\s+\*\*)", line)
-                or _SUMMARY_HEADING.fullmatch(line)):
-            if start is not None:
-                sections.append((start, offset))
-                start = None
-            if _OUT_OF_SCOPE_HEADING.match(line):
-                start = offset
-    if start is not None:
-        sections.append((start, len(review)))
-    return sections
+    if report["out_of_scope"]:
+        parts.append(format_out_of_scope(report["out_of_scope"]))
+    return "\n\n".join(parts)
 
 
 def publish_findings(
     *, github: Any, repository: str, pr_number: int, head_sha: str, run_url: str,
-    review: str, structured: Any, github_pr_patch: str, pr_change_patch: str | None,
+    review_base_sha: str, report: dict, github_pr_patch: str, pr_change_patch: str | None,
     trusted_bot_logins: list[str],
 ) -> dict[str, Any]:
     """Post or reuse finding comments and update the main AI review comment for one commit.
@@ -236,16 +113,13 @@ def publish_findings(
     Return final findings with confirmed comment URLs and posting errors. An unobserved write
     remains unconfirmed without an automatic retry.
     """
-    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
-        raise ValueError("invalid head SHA")
+    revision = revision_marker(review_base_sha, head_sha)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or pr_number < 1:
         raise ValueError("invalid PR destination")
     if not run_url.startswith(f"https://github.com/{repository}/actions/runs/"):
         raise ValueError("invalid workflow run URL")
-    revisions = list(REVISION_MARKER.finditer(review))
-    revision = revisions[0] if len(revisions) == 1 else None
-    review = REVISION_MARKER.sub("", review).strip()
-    findings, errors = collect_findings(review, structured)
+    findings = collect_findings(report)
+    errors = []
     record: dict[str, Any] = {
         "head_sha": head_sha, "run_url": run_url, "findings": findings,
         "errors": errors, "complete": False, "main_url": None,
@@ -360,43 +234,20 @@ def publish_findings(
         )
         (inline if can_inline else issues).append(destination)
     summary = format_review_summary(
-        overview=review_overview(review), head_sha=head_sha, findings=findings,
+        overview=report["assessment"], head_sha=head_sha, findings=findings,
         run_url=run_url, errors=errors, counts_available=not errors,
         checks_url=f"https://github.com/{repository}/pull/{pr_number}/checks",
-        out_of_scope="\n\n".join(
-            review[start:end].strip() for start, end in _out_of_scope_sections(review)
-        ),
+        out_of_scope=format_out_of_scope(report["out_of_scope"]),
     )
     final_body = summary.replace(BOT_MARKER, f"{BOT_MARKER}\n{main_marker}", 1)
-    if (
-        not errors and all(finding.get("url") for finding in findings)
-        and revision is not None and revision[2] == head_sha
-    ):
-        final_body += "\n\n" + revision[0]
+    if not errors and all(finding.get("url") for finding in findings):
+        final_body += "\n\n" + revision
     try:
         github.write("PATCH", f"{prefix}/issues/comments/{main['id']}", {"body": final_body})
     except PublicationError:
         errors.append("The final main comment could not be confirmed.")
     record["complete"] = not errors and all(finding.get("url") for finding in findings)
     return record
-
-
-def publication_check(review: str, record: dict[str, Any]) -> str:
-    """Build the AI Review Summary Check Run report from all final findings."""
-    return complete_review(review, record["findings"]) + "\n"
-
-
-def _identity(value: Any) -> tuple[str, str]:
-    if not isinstance(value, str) or (match := _ID.fullmatch(value.strip())) is None:
-        raise ValueError("invalid final finding ID")
-    category = re.sub(r"\s+", "", match[1]).casefold()
-    severity = {"blocker": "Blocker", "shouldfix": "Should Fix", "nit": "Nit"}[category]
-    return severity.replace(" ", "") + match[2], severity
-
-
-def _valid_body(body: Any) -> bool:
-    return (isinstance(body, str) and bool(body.strip()) and len(body) <= 10_000
-            and not any(ord(char) < 32 and char not in "\n\t" for char in body))
 
 
 def _pages(github: Any, path: str) -> list[dict[str, Any]]:
@@ -459,20 +310,20 @@ def main() -> None:
     """Publish final findings from the orchestrator report and save publication records."""
     parser = argparse.ArgumentParser(description=__doc__)
     for name in (
-        "review", "findings", "github-pr-patch", "trusted-bot-logins", "output",
+        "report", "github-pr-patch", "trusted-bot-logins", "output",
         "check-output",
     ):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--pr-change-patch", type=Path)
-    for name in ("head-sha", "run-url", "repository"):
+    for name in ("head-sha", "review-base-sha", "run-url", "repository"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--pr-number", type=int, required=True)
     args = parser.parse_args()
-    review = args.review.read_text()
+    report = json.loads(args.report.read_text())
     record = publish_findings(
         github=GitHub(), repository=args.repository, pr_number=args.pr_number,
-        head_sha=args.head_sha, run_url=args.run_url, review=review,
-        structured=json.loads(args.findings.read_text()),
+        head_sha=args.head_sha, run_url=args.run_url, review_base_sha=args.review_base_sha,
+        report=report,
         github_pr_patch=args.github_pr_patch.read_bytes().decode("utf-8", errors="replace"),
         pr_change_patch=(
             args.pr_change_patch.read_bytes().decode("utf-8", errors="replace")
@@ -480,10 +331,11 @@ def main() -> None:
         ),
         trusted_bot_logins=json.loads(args.trusted_bot_logins.read_text()),
     )
+    review_events.record("publication", complete=record["complete"])
     args.output.write_text(json.dumps(record, indent=2) + "\n")
     for error in record["errors"]:
         print(f"::warning::{error}")
-    args.check_output.write_text(publication_check(review, record))
+    args.check_output.write_text(complete_review(report) + "\n")
 
 
 if __name__ == "__main__":

@@ -7,8 +7,8 @@ missing evidence, changed bases, rewritten history and broad or contract-changin
 complete patch. Callers can also force a full review after a redesign.
 
 Selection returns a patch and scope instructions without replacing the complete publication
-patch. The workflow stamps validated output; the publisher copies that stamp to a
-main Conversation comment only after delivering all findings. Incremental deleted-line findings
+patch. The publisher stamps the main Conversation comment with the workflow revisions
+only after delivering all findings. Incremental deleted-line findings
 lose their coordinates so they remain visible without anchoring to the wrong PR-base line.
 """
 
@@ -207,12 +207,6 @@ def select_review_diff(
         previous_head,
         files,
     )
-
-
-def stamp_complete_review(review: str, base: str, head: str) -> str:
-    """Replace supplied revision markers with the validated review's base and head."""
-    review = REVISION_MARKER.sub("", review).strip()
-    return review + "\n\n" + revision_marker(base, head)
 
 
 def publication_findings(findings: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
