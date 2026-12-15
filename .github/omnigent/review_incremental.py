@@ -92,6 +92,7 @@ class ReviewSelection:
     diff: str
     scope: str
     previous_head: str | None
+    files: list[dict[str, Any]] | None = None
 
 
 FULL_REASONS = {
@@ -204,6 +205,7 @@ def select_review_diff(
             "that also belong to the complete PR diff can be posted inline."
         ),
         previous_head,
+        files,
     )
 
 

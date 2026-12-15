@@ -141,7 +141,7 @@ task message.
 | Shared PR task text | Text appended to each subagent assignment: optional review-range instructions, earlier AI review text, PR metadata, description after GitStack cleanup and the selected code patch, if any. | Python writes it to `/tmp/child_task_pr_data.md`. |
 | Child task body (implementation term) | Text appended after an assignment: shared PR task text, plus the role-specific sections in the [recipient table](#how-a-subagent-task-message-is-assembled). | The `append_child_task_body()` hook and its error messages use this term. |
 | Response format instructions | Requirements for the response's run-specific start/end markers and final-finding JSON with optional locations. | The workflow's `output_contract` variable contains these instructions. |
-| Trusted project guidance | Project rules selected from the trusted workflow revision. | Root `AGENTS.md`, appended inside the two maintainer task messages. |
+| Trusted project guidance | Project rules selected from the trusted workflow revision. | Root `AGENTS.md` and scoped guide paths, appended inside the two maintainer task messages. |
 | Tool definition | A callable tool's name, parameters and usage description supplied to a model. | `read_source_file(repository, path, start_line=1, line_count=400)`. |
 | Tool call | A model's request to execute a tool with particular arguments. | Read line 6 of `integration-tests/Cargo.toml` from `repository="pr"`. |
 | Tool result | The content or error returned by executing one tool call. | A numbered source line followed by `Next line: 7`, or `Error: ...`. |
@@ -262,7 +262,7 @@ source first and returns `CONTESTED` if independent evidence remains inconclusiv
 | Orchestrator role instructions | [`REVIEW.md`](REVIEW.md) with shared blocks expanded | Checked in; [`config.yaml`](config.yaml) selects `instructions`. |
 | Orchestrator task message | Run-specific assignment and response format instructions, then the shared PR task text | The "Collect PR data and build reviewer tasks" step in [`ai-review.yml`](../../workflows/ai-review.yml). The "Run AI review" step loads the text from disk and invokes Omnigent in-process. |
 | Subagent role instructions | `agents/<role>/REVIEW.md` with shared blocks expanded | Checked in; that role's `config.yaml` selects `instructions`. |
-| Reviewer subagent task message | Orchestrator assignment; trusted root `AGENTS.md` for the two maintainer roles; shared PR task text; supplementary patch for Docs when needed | The orchestrator writes the assignment; [`child_task.py`](../child_task.py) appends the remaining text. |
+| Reviewer subagent task message | Orchestrator assignment; trusted root `AGENTS.md` and scoped guide paths for the two maintainer roles; shared PR task text; supplementary patch for Docs when needed | The orchestrator writes the assignment; [`child_task.py`](../child_task.py) appends the remaining text. |
 | Checker subagent task message | Orchestrator assignment containing candidate findings; shared PR task text | The same dispatch hook appends the shared PR task text to the checker assignment. |
 
 Changing `REVIEW.md` or a shared block changes model instructions. A task message also contains
@@ -534,7 +534,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/review_scope.json` | Task builder | Dispatch and publication read the review mode. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
-| `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds trusted root guidance for the two maintainer roles. |
+| `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds root text and the scoped list for the two maintainer roles. |
 | `/tmp/review_raw_output.txt` | Model-run step | Validation step extracts the marked orchestrator report. |
 | `/tmp/review_output.txt` | Validation step | Publication reads the extracted orchestrator report; the Check Run uses it if the prepared check summary is unavailable. |
 | `/tmp/inline_findings.json` | Validation step | Publication code reads final findings and optional locations. |
@@ -639,8 +639,8 @@ with review rules in [`.agents/rules/`](../../../.agents/rules/). The CI `REVIEW
 editing through either path changes the same instructions used by the skill.
 `prepare_reviewer.py` dereferences the links when copying the bundle, then expands only the copy.
 The workflow excludes `.agents/skills/delta-kernel-review`, `.agents/rules` and
-`.github/omnigent` from its project-guidance snapshot so review policy is not injected again
-as repository guidance.
+`.github/omnigent` from its project-guidance snapshot, with one exception. It includes a
+regular `.github/omnigent/AGENTS.md` when the trusted commit contains one.
 
 Each `REVIEW.md` contains that role's instructions in reading order, including placeholders for
 shared instruction blocks. Text that several roles share is reached through [`shared/`](shared),
@@ -728,7 +728,7 @@ E...D to check the PR title and description.
        | append_child_task_body() builds the first message in this order.              |
        |                                                                               |
        | 1. Assignment       Written by the orchestrator                               |
-       | 2. Guidance         Maintainers only, trusted root AGENTS.md                  |
+       | 2. Guidance         Maintainers only, root AGENTS.md and scoped guide paths   |
        | 3. Shared PR text   Scope, history, PR metadata, description and update B...D |
        | 4. Full patch       Docs only, E...D for the title and description check      |
        +-------------------------------------------------------------------------------+
@@ -750,8 +750,8 @@ An update can undo earlier work and include lines absent from the full patch.
 |---|---|---|---|
 | Orchestrator | Full once | Update only | No patch |
 | Docs | Full once | Update and separately labeled full patch | Full patch for PR text only |
-| Claude maintainer | Full once and root guidance | Update and root guidance | Skip |
-| Codex maintainer | Full once and root guidance | Update and root guidance | Skip |
+| Claude maintainer | Full once, root and full-range guides | Update, root and update guides | Skip |
+| Codex maintainer | Full once, root and full-range guides | Update, root and update guides | Skip |
 | Protocol, Architecture, Tests, Errors | Full once | Update only | Skip |
 | Disprove when required | Full once and candidates | Update and candidates | Candidates and PR data, no patch |
 | Publisher outside model sessions | Both placement patches | Both placement patches | Both placement patches as needed |
@@ -760,7 +760,8 @@ An update can undo earlier work and include lines absent from the full patch.
 1. The "Stage trusted project guidance" step copies the guidance `.md` files committed at the
    trusted workflow revision into a new directory and exports its path as `GUIDANCE_SOURCE_ROOT`.
 2. The "Collect PR data and build reviewer tasks" step calls `build_root_guidance()` and
-   `build_pr_data()` in `child_task.py`. It writes their results to
+   `build_pr_data()` in `child_task.py`. It adds the [directory list](#project-guidance)
+   after the root text for code reviews. The two files are
    `/tmp/child_task_root_guidance.md` and `/tmp/child_task_pr_data.md`. The same step writes the
    orchestrator task.
 3. The "Run AI review" step starts the orchestrator with its instructions and its task.
@@ -783,7 +784,7 @@ The source tools expose these repositories:
 
 | Repository | Contents | Reviewers treat it as |
 |---|---|---|
-| `guidance` | The `.md` files committed at the trusted workflow revision, without changelogs, user guide pages, and this reviewer's own files | Project rules |
+| `guidance` | The `.md` files committed at the trusted workflow revision, without changelogs, user guide pages, and reviewer runtime files | Project rules |
 | `pr` | The pull request's head | Untrusted data |
 | `patch` | Only `pr_diff.txt`, the effective PR patch | Untrusted data |
 | `delta` | `delta-io/delta` at `master` | Untrusted data |
@@ -795,14 +796,25 @@ trusted workflow revision, which the pull request cannot change. A pull request'
 guidance are therefore review data, not policy for its own review. `delta` is another project's
 branch and is reference data for the same reason.
 
-The two maintainer reviewers check general project conventions, so the workflow puts root
-`AGENTS.md` in their task. The other reviewers work within one focus and do not receive it. Any
-reviewer can read guidance with `read_source_file`, `list_source_files`, and `search_source_code`
-and `repository: guidance`, and `${project_guidance}` tells each one to read a project rule before
-relying on it. A file read returns complete lines and ends with a `Next line: N` cursor or
-`End of file.`; a line too long to return produces an error that names the line to continue from.
-Root `AGENTS.md` must be nonempty UTF-8; `tests/test_child_task.py` checks the repository's copy.
-The workflow sends the whole file, whatever its size.
+Each maintainer gets the complete root `AGENTS.md` once, followed by a list of guide paths
+and the directories they govern. [Discovery](../review_guidance.py) checks `AGENTS.md` and
+`CLAUDE.md` from the root through each changed file's parent. A move can select both subtrees.
+Symlinks and standalone `@AGENTS.md` redirects share the target's text and retain each scope.
+The root must be nonempty UTF-8. A broken nested guide produces a coverage gap.
+
+Only the selected code range determines this list. For example, if a PR changes both `ffi/`
+and `unified-kernel/native-ffi/` but the update changes only the latter, each maintainer gets
+the Unified Kernel and native FFI guides. A full review also includes `ffi/AGENTS.md`.
+An incremental revert can select a guide even when the file disappears from the full PR patch.
+Metadata-only reviews skip discovery and both maintainers.
+
+Maintainers read every listed guide and each relevant reference using `repository: guidance`,
+from the first line through `End of file.` They reuse text already supplied or read. Other
+roles can read applicable rules as needed. The Actions summary separates discovery, task
+delivery and observed read requests. The reader has no reliable session identifier. A single
+request covering a whole guide establishes delivery to some caller. Pages from different
+calls cannot establish that one maintainer read the whole guide. Check the review assessment
+for reported gaps.
 
 The dispatch hook controls which task messages automatically include root `AGENTS.md`. Codex
 would otherwise add `AGENTS.md` files between its working directory and the repository root to
@@ -821,13 +833,13 @@ directly.
 Run `prepare_reviewer.py` with a destination directory that does not exist yet. Install source
 tools in the expanded copy as the workflow's "Materialize read-only source tools" step does,
 then set `PR_SOURCE_ROOT`, `DELTA_SOURCE_ROOT` and `GUIDANCE_SOURCE_ROOT`. Point `PR_PATCH_FILE`
-at the effective PR patch.
+at the effective PR patch. Put the absolute path to `.github/omnigent` on `PYTHONPATH` so the
+source tools and dispatch policies can import the shared helpers.
 
 To run one subagent, load its `config.yaml` from the copy and send it a task: an assignment followed
 by the output of `build_pr_data()`. For a maintainer reviewer, put the output of
-`build_root_guidance()` between them. For Docs outside `full`, append the labeled full patch.
-To run the orchestrator, put `.github/omnigent` on `PYTHONPATH` so Omnigent can import `child_task`.
-Prepare the files named under `append_child_task_body` in `config.yaml`, including the mode in
+`build_root_guidance()` and the list from `discover_guidance()` between them. For Docs outside
+`full`, append the labeled full patch. To run the orchestrator, prepare the files named under `append_child_task_body` in `config.yaml`, including the mode in
 `review_scope.json`.
 
 The unit tests and the workflow's runtime probes check that instructions expand and load, tasks
