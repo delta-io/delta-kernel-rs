@@ -7,6 +7,9 @@
 # to /tmp/bench-comment.md; the companion benchmark-post-comment.yml workflow
 # downloads it as an artifact and posts the PR comment in base-branch context.
 #
+# BENCH_JAVA17_HOME and BENCH_JAVA25_HOME optionally override hosted JAVA_HOME_17_X64
+# and JAVA_HOME_25_X64.
+#
 # Expects the following environment variables:
 #
 #   BASE_REF   - base branch ref (e.g. "main")
@@ -29,6 +32,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/run-unified-benchmarks.sh"
 # ---------------------------------------------------------------------------
 # 1. Parse the /bench comment
 #    Syntax: /bench [--suite <all|rust|unified>] [--tags <csv>] [--filter <regex>] [--archive]
+#      --suite   selects all (default), rust, or unified
 #      --tags    sets BENCH_TAGS (comma-separated tag list); defaults to "base"
 #                when the comment is just /bench (or COMMENT is unset, i.e.
 #                the auto-trigger path)
@@ -74,11 +78,13 @@ case "$SUITE" in
   all|rust|unified) ;;
   *) echo "Invalid suite: '$SUITE' (expected all, rust, or unified)" >&2; exit 1 ;;
 esac
+if [[ "$SUITE" != rust ]]; then
 python3 - "$FILTER" <<'PYREGEX'
 import re
 import sys
 re.compile(sys.argv[1])
 PYREGEX
+fi
 
 echo "Parsed suite:  $SUITE"
 
@@ -163,8 +169,7 @@ git checkout "$MERGE_SHA"
 # Use `critcmp` to compare the Criterion output for `base` and `changes`, so its parser handles the
 # output format rather than duplicating that parsing here.
 #
-# parse_critcmp.py records whether any benchmark regressed past its fail
-# threshold in this file; benchmark.yml's gate step reads it to fail the job.
+# This flag combines regressions from both suites for the workflow gate.
 export BENCH_REGRESSION_FILE=/tmp/bench-regression.txt
 RUST_COMPARISON=false
 if python3 - "$BENCH_RESULTS_DIR" <<'PY'

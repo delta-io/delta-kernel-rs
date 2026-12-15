@@ -67,6 +67,6 @@ unavailable, and an empty Java selection skips measurement explicitly.
 The `unified-bench-results` artifact is uploaded for every run that produces Java
 output, including partial failures, and retained for seven days. Its `base/` and
 `changes/` trees contain per-JDK JMH JSON and logs (including untimed I/O profiles),
-build logs, and the measured source/native revisions. The Rust `--archive` policy
-is unchanged. The `/bench` workflow changes take effect after they reach the
-default branch, because GitHub serves comment-triggered workflows from that branch.
+build logs, and the measured source/native revisions. A regression in either suite forces
+the `bench-results` archive, which includes `unified/` when present. GitHub serves
+comment-triggered workflow YAML from the default branch.

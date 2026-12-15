@@ -120,7 +120,7 @@ comment is still posted so you can see which benchmark regressed. To merge anywa
 expected or noise-driven regression), add the `ignore-benchmark-failure` label to the PR.
 
 A `bench-results` artifact is uploaded automatically when a benchmark reaches the existing failure
-band (a displayed slowdown of at least `1.15x`), including when `ignore-benchmark-failure` overrides
+band in either suite (a displayed slowdown of at least `1.15x`), including when `ignore-benchmark-failure` overrides
 the gate. This policy applies to both automatic PR runs and `/bench` comments. Successful faster,
 unchanged, and warning-band runs do not upload it unless `/bench --archive` requests archival.
 
@@ -158,7 +158,7 @@ To trigger benchmarks on a pull request manually, post a comment using the follo
 
 - `--suite` selects `rust`, `unified`, or `all` (default). Unselected suites are not measured.
 - `--tags` sets `BENCH_TAGS` (comma-separated), controlling which table groupings run.
-- `--filter` is a single-token Criterion regex matched against benchmark names.
+- `--filter` is a single-token regex matched against benchmark names. For `--suite all`, use syntax shared by Rust regex and Python `re`.
 - `--archive` forces a `bench-results` upload regardless of the regression band.
 - All flags are optional and can be given in any order.
 - When tags and filter are specified, they apply as AND: only benchmarks from tables that match the
@@ -192,8 +192,7 @@ Use `--filter .` to select every workload across tags; omitting tags and filter 
 
 Comment-triggered runs use the workflow YAML from the default branch while executing the PR's
 benchmark runner. The runner can also use hosted `JAVA_HOME_17_X64`/`JAVA_HOME_25_X64` installations.
-Until the new workflow YAML lands, `--archive` retains JMH data inside `bench-results`; the separate
-`unified-bench-results` upload becomes available when that workflow is on the default branch.
+The `bench-results` archive includes the `unified/` tree when present.
 
 ## Registry (`bench-registry.json`)
 

@@ -359,6 +359,18 @@ class BenchmarkScriptTests(unittest.TestCase):
                 self.assertNotEqual(completed.returncode, 0)
                 self.assertEqual(self.calls_file.read_text(), "")
 
+    def test_rust_only_accepts_rust_regex_and_empty_rust_is_reported(self):
+        # GIVEN: a Rust-valid regex unsupported by Python and no Criterion output.
+        result = self.run_benchmarks(COMMENT="/bench --suite rust --filter (?U).*snapshotLatest",
+                                     EMPTY_RUST_SELECTION="true")
+        # THEN: it reaches Criterion and reports no comparison without calling critcmp.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in self.calls_file.read_text().splitlines()]
+        self.assertFalse(any(call["tool"] == "critcmp" for call in calls))
+        self.assertIn("No matching Rust measurements", self.comment_file.read_text())
+        self.assertIn("No comparable benchmarks", self.comment_file.read_text())
+        self.assertEqual(self.regression_file.read_text(), "false")
+
     def install_java_suite(self):
         from test_unified_benchmarks import MOCK_TOOL as JAVA_TOOL
         from test_unified_benchmarks import POM

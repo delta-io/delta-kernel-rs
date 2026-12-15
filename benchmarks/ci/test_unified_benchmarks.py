@@ -30,10 +30,16 @@ tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["CALLS"], "a") as calls:
     calls.write(json.dumps({"tool": tool, "args": args, "java_home": os.environ.get("JAVA_HOME"), "tags": os.environ.get("BENCH_TAGS")}) + "\\n")
+if tool == "mvn" and os.environ.get("FAIL_INSTALL") == "true" and "install" in args:
+    print("install failed")
+    sys.exit(17)
 if tool == "java":
     if "--list" in args:
         # The original launcher supports only substring --filter and --list.
         assert args[-1] == "--list" and "--filter-regex" not in args
+        if os.environ.get("EMPTY_TAGS") == "true":
+            print('Exception in thread "main" java.lang.IllegalArgumentException: No workloads matched', file=sys.stderr)
+            sys.exit(1)
         print("table/snapshotLatest\\ntable/readMetadata/serial")
     else:
         if os.environ.get("FAIL_JDK") == Path(sys.argv[0]).parent.parent.name:
@@ -190,6 +196,29 @@ class UnifiedBenchmarkTests(unittest.TestCase):
         self.assertIn("suite unavailable", summary)
         self.assertIn("no matching workloads", summary)
 
+    def test_build_failures_stop_base_measurement_and_retain_log(self):
+        # GIVEN: a successful changes phase followed by failed base builds.
+        self.assertEqual(self.run_phase("changes").returncode, 0)
+        for failure in ("native", "install"):
+            with self.subTest(failure=failure):
+                (self.repository / "unified-kernel" / "build-native.sh").write_text(
+                    "echo native failed; exit 17\n" if failure == "native" else "exit 0\n"
+                )
+                self.calls.unlink(missing_ok=True)
+                # WHEN: the base build fails before packaging.
+                result = self.run_phase("base", FAIL_INSTALL=str(failure == "install").lower())
+                # THEN: no Java measurement runs, and the build log retains the error.
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("failed", (self.results / "unified/base/build.log").read_text())
+                calls = self.calls.read_text() if self.calls.exists() else ""
+                self.assertNotIn('"tool": "java"', calls)
+
+    def test_empty_tag_selection_is_reported_without_measurement(self):
+        result = self.run_phase(EMPTY_TAGS="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.results / "unified/changes/no-matches.txt").exists())
+        self.assertFalse(list(self.results.rglob("jmh.json")))
+
     def test_hosted_jdk_defaults_work_with_default_branch_workflow(self):
         # WHEN: issue_comment YAML supplies only the hosted image's existing JDK variables.
         completed = self.run_phase(
@@ -210,12 +239,14 @@ class UnifiedBenchmarkTests(unittest.TestCase):
         self.assertTrue((self.results / "unified" / "changes" / "jdk25" / "run.log").exists())
 
     def test_formatter_rejects_wrong_runtime_and_escapes_workload_names(self):
+        # GIVEN: a result with a workload name requiring Markdown escaping.
         completed = self.run_phase()
         self.assertEqual(completed.returncode, 0, completed.stderr)
         result = self.results / "unified" / "changes" / "jdk17" / "jmh.json"
         rows = json.loads(result.read_text())
         rows[0]["params"]["caseName"] = "<table>|`bad`"
         result.write_text(json.dumps(rows))
+        # WHEN / THEN: rendering escapes the name and rejects an incorrect runtime.
         self.assertIn(
             "&lt;table&gt;&#124;&#96;bad&#96;", parse_jmh.format_results(self.results / "unified")
         )
@@ -246,6 +277,7 @@ class UnifiedBenchmarkTests(unittest.TestCase):
                     self.assertIn("❌ 1.15x", report)
 
     def test_missing_baseline_and_bad_results_are_not_treated_as_passes(self):
+        # GIVEN: head measurements with no baseline.
         completed = self.run_phase("changes")
         self.assertEqual(completed.returncode, 0, completed.stderr)
         root = self.results / "unified"
@@ -254,6 +286,7 @@ class UnifiedBenchmarkTests(unittest.TestCase):
         self.assertFalse(regressions)
         path = root / "changes" / "jdk17" / "jmh.json"
         rows = json.loads(path.read_text())
+        # WHEN / THEN: invalid or missing measurements fail rather than passing the gate.
         for value, unit in ((float("nan"), "ms/op"), (10, "ops/s")):
             with self.subTest(value=value, unit=unit):
                 rows[0]["primaryMetric"].update(score=value, scoreUnit=unit)

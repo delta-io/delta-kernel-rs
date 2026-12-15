@@ -33,11 +33,11 @@ run_unified_benchmarks() {
     export PATH="$JAVA_HOME/bin:$PATH"
     if [[ "${SUITE:-all}" == unified && -z "${KERNEL_BENCH_WORKLOAD_DIR:-}" ]]; then
       # Reuse the canonical checksum-verified DAT provisioning without Criterion measurement.
-      cargo build --locked -p delta_kernel_benchmarks
+      cargo build --locked -p delta_kernel_benchmarks || exit $?
     fi
-    bash unified-kernel/build-native.sh
-    mvn --batch-mode --no-transfer-progress -f unified-kernel/pom.xml -DskipTests install
-    mvn --batch-mode --no-transfer-progress -f unified-kernel/benchmarks/pom.xml clean package
+    bash unified-kernel/build-native.sh &&
+      mvn --batch-mode --no-transfer-progress -f unified-kernel/pom.xml -DskipTests install &&
+      mvn --batch-mode --no-transfer-progress -f unified-kernel/benchmarks/pom.xml clean package
   ) > "$output/build.log" 2>&1 || { cat "$output/build.log"; return 1; }
 
   # Resolve each revision's coordinates so older bases can retain their artifact name.
@@ -58,7 +58,15 @@ PYJAR
   )
   # --list is supported by the original suite. Select exact JMH parameters
   # here rather than requiring a newer launcher option on the base revision.
-  "$BENCH_JAVA17_HOME/bin/java" -jar "$jar" --list > "$output/cases.txt"
+  if ! "$BENCH_JAVA17_HOME/bin/java" -jar "$jar" --list > "$output/cases.txt" 2> "$output/list-error.log"; then
+    # Older launchers throw on an empty tag selection. Preserve other discovery failures.
+    if grep -q '^Exception in thread "main" java.lang.IllegalArgumentException: No workloads matched$' "$output/list-error.log"; then
+      touch "$output/no-matches.txt"
+      return
+    fi
+    cat "$output/list-error.log" >&2
+    return 1
+  fi
   local selected
   selected=$(python3 - "$FILTER" "$output/cases.txt" <<'PY'
 from pathlib import Path
@@ -80,9 +88,12 @@ PY
 
   local workloads="${KERNEL_BENCH_WORKLOAD_DIR:-$PWD/benchmarks/workloads/benchmarks}"
   local registry="${KERNEL_BENCH_REGISTRY:-$PWD/benchmarks/bench-registry.json}"
+  local tags="${BENCH_TAGS:-}"
+  [[ -n "${KERNEL_BENCH_WORKLOAD_DIR:-}" ]] && tags=""
   local fork_args="--add-opens=java.base/java.nio=ALL-UNNAMED"
   fork_args+=" --enable-native-access=ALL-UNNAMED"
   fork_args+=" -Dkernel.bench.workloads=\"$workloads\" -Dkernel.bench.registry=\"$registry\""
+  fork_args+=" -Dkernel.bench.tags=\"$tags\""
   local jdk java_home
   for jdk in 17 25; do
     if [[ "$jdk" == 17 ]]; then
