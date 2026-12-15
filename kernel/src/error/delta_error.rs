@@ -323,6 +323,18 @@ impl DeltaError {
         )
     }
 
+    /// Reports missing max-column-ID metadata required for column-mapped schema evolution.
+    pub fn column_mapping_max_column_id_not_set(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaColumnMappingMaxColumnIdNotSet,
+            vec![DeltaErrorParameter::new(
+                "prop",
+                crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID,
+            )],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
@@ -975,6 +987,7 @@ mod tests {
     #[case::iceberg_property(|source| DeltaError::iceberg_compat_wrong_required_table_property(3, "delta.enableRowTracking", "true", "false", source), "DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY", "KD00E", &[("version", "3"), ("key", "delta.enableRowTracking"), ("requiredValue", "true"), ("actualValue", "false")], "The validation of IcebergCompatV3 has failed. IcebergCompatV3 requires table property 'delta.enableRowTracking' to be set to 'true'. Current value: 'false'.")]
     #[case::duplicate_added(|source| DeltaError::duplicate_added_column("address.city", source), "DELTA_DUPLICATE_COLUMNS_FOUND.ADDING_COLUMNS", "42711", &[("duplicateCols", "address.city")], "Found duplicate column(s): address.city. The duplicate was found while adding columns.")]
     #[case::non_nullable_added(|source| DeltaError::cannot_add_non_nullable_column("address.city", source), "DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN", "429BQ", &[("columnName", "address.city")], "Cannot change the table schema. Adding non-nullable column address.city is not supported.")]
+    #[case::missing_max_column_id(|source| DeltaError::column_mapping_max_column_id_not_set(source), "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET", "42703", &[("prop", "delta.columnMapping.maxColumnId")], "The max column id property (delta.columnMapping.maxColumnId) is not set on a column mapping enabled table.")]
     fn transaction_constructors_report_catalog_metadata(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[case] name: &str,
@@ -1025,6 +1038,7 @@ mod tests {
     #[case::iceberg_property(|source| DeltaError::iceberg_compat_wrong_required_table_property(3, "delta.enableRowTracking", "true", "false", source))]
     #[case::duplicate_added(|source| DeltaError::duplicate_added_column("address.city", source))]
     #[case::non_nullable_added(|source| DeltaError::cannot_add_non_nullable_column("address.city", source))]
+    #[case::missing_max_column_id(|source| DeltaError::column_mapping_max_column_id_not_set(source))]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,

@@ -203,10 +203,11 @@ pub(crate) fn apply_schema_operations(
                 // Preserving them can reuse a dropped column's historical identity.
                 let field = if cm_enabled {
                     let id = max_id.as_mut().ok_or_else(|| {
-                        KernelError::invalid_protocol(
+                        let source = KernelError::invalid_protocol(
                             "Column mapping is enabled but delta.columnMapping.maxColumnId \
                              is not set in table properties",
-                        )
+                        );
+                        DeltaError::column_mapping_max_column_id_not_set(Some(Box::new(source)))
                     })?;
                     // ALTER TABLE doesn't support icebergCompatV3 yet, so the new field never
                     // gets `delta.columnMapping.nested.ids` here. Tracking issue:
