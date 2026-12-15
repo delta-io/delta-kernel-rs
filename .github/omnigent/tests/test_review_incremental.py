@@ -146,6 +146,8 @@ class IncrementalReviewTest(unittest.TestCase):
             ("code.rs", "    field: crate::types::Value,", "field_or_parameter"),
             ("code.rs", "    r#type: ::std::string::String,", "field_or_parameter"),
             ("code.rs", "    arg: &str,", "field_or_parameter"),
+            ("code.rs", "    mut arg: crate::Input,", "field_or_parameter"),
+            ("code.rs", "    -> crate::Output {", "return_type"),
             ("code.rs", ") -> Result<i64> {", "return_type"),
             ("code.rs", "    -> Result<i64>", "return_type"),
             ("code.rs", "pub fn changed() {}", "visibility"),
@@ -343,11 +345,11 @@ class IncrementalReviewTest(unittest.TestCase):
             with self.subTest(count=count):
                 paths = [f"src/file_{index}.rs" for index in range(count)]
                 self.comparison["files"] = [
-                    {"filename": path, "status": "modified"} for path in paths
+                    {"filename": path, "status": "modified", "changes": 1} for path in paths
                 ]
                 self.diff = "".join(patch_section(path, "+work();") for path in paths)
                 selection = self.select()
-                self.assertEqual(selection.file_count, count)
+                self.assertEqual((selection.file_count, selection.line_count), (count, count))
                 self.assertEqual(selection.reason, reason)
                 self.assertEqual(selection.mode, "incremental" if count == 20 else "full")
 
@@ -379,6 +381,7 @@ class IncrementalReviewTest(unittest.TestCase):
             valid.replace("--- a/a.rs\n", ""),
             valid.replace("@@ -1,1 +1,2 @@", "@@ malformed @@"),
             valid.replace("+1,2 @@", "+1,3 @@"),
+            valid.replace("@@ -1", "+fn outside_hunk() {}\n@@ -1"),
             valid + "+extra line\n",
             valid + valid,
             valid + patch_section("unexpected.md", "+Note: extra"),
@@ -395,6 +398,8 @@ class IncrementalReviewTest(unittest.TestCase):
             [changed, changed],
             [changed, {**changed, "filename": "missing.rs"}],
             [{**changed, "changes": 2}],
+            [{**changed, "status": "added"}],
+            [{"filename": "a.rs"}],
         ):
             with self.subTest(files=files):
                 self.comparison["files"] = files

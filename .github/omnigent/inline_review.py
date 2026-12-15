@@ -11,7 +11,7 @@ from review_publish import parse_finding_id
 from reviewer_result import decode_json, validate_coordinates
 
 RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
-_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FORBIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]|<!--\s*ai[-_]review[-_]", re.I)
 _MAX_REPORT_CHARS = 60_000
 _MAX_BODY_CHARS = 10_000
@@ -134,7 +134,7 @@ def diff_positions(diff: str) -> set[tuple[str, int, str]]:
             new_path = _diff_path(raw_line[4:])
             continue
 
-        hunk = _HUNK_HEADER.match(raw_line)
+        hunk = HUNK_HEADER.match(raw_line)
         if hunk:
             old_line = int(hunk.group(1))
             new_line = int(hunk.group(3))

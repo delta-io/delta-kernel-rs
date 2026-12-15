@@ -21,6 +21,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any
 
+from inline_review import HUNK_HEADER
 from review_guidance import section_paths
 from review_history import (
     DEFAULT_TRUSTED_BOT_LOGINS,
@@ -146,9 +147,7 @@ def select_review_diff(
     previous = latest_reviewed_revision(history, trusted_bot_logins)
     previous_head = previous[1] if previous else None
 
-    file_count = line_count = declaration = None
-
-    def full(reason: str) -> ReviewSelection:
+    def full(reason: str, file_count=None, line_count=None, declaration=None) -> ReviewSelection:
         scope = f"Full PR review ({base}...{head}): {FULL_REASONS[reason]}."
         return ReviewSelection(
             "full", reason, full_diff, scope, previous_head,
@@ -195,15 +194,14 @@ def select_review_diff(
         files = comparison.get("files")
         if not isinstance(files, list) or len(files) >= 300:
             return full("incomplete_files")
-        file_count = len(files)
         diff = fetch(repository, previous_head, head, True)
         if not isinstance(diff, str) or (files and not diff.strip()):
-            return full("missing_diff")
+            return full("missing_diff", len(files))
     except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
         return full("comparison_unavailable")
     risk, line_count, declaration = major_change_reason(files, diff)
     if risk:
-        return full(risk)
+        return full(risk, len(files), line_count, declaration)
     return ReviewSelection(
         "incremental", "eligible_update", diff,
         (
@@ -217,7 +215,7 @@ def select_review_diff(
             "that also belong to the complete PR diff can be posted inline."
         ),
         previous_head,
-        files, file_count, line_count,
+        files=files, file_count=len(files), line_count=line_count,
     )
 
 
@@ -265,7 +263,7 @@ _DECLARATION = re.compile(
     r"|\b(?P<trait>trait\s)"
     r"|\b(?P<implementation>impl(?:\s|<))"
     r"|\b(?P<function>fn\s)"
-    r"|^\s*(?P<field_or_parameter>(?:r#)?[A-Za-z_]\w*\s*:(?!:))"
+    r"|^\s*(?P<field_or_parameter>(?:mut\s+)?(?:r#)?[A-Za-z_]\w*\s*:(?!:))"
     r"|^\s*(?P<return_type>(?:\)\s*)?->)"
 )
 DECLARATIONS = frozenset(_DECLARATION.groupindex)
@@ -280,12 +278,15 @@ def major_change_reason(
         or not file["filename"] for file in files
     ):
         return "missing_metadata", None, None
+    # GitHub supplies counts even when an earlier decision makes hunk parsing unnecessary.
+    changes = [file.get("changes") for file in files]
+    reported = sum(changes) if all(type(n) is int and n >= 0 for n in changes) else None
     if len(files) > 20:
-        return "file_limit", None, None
+        return "file_limit", reported, None
     if any(file["filename"].endswith(("Cargo.toml", "Cargo.lock", ".proto")) for file in files):
-        return "dependency_or_wire", None, None
+        return "dependency_or_wire", reported, None
     if any(file.get("status") in ("renamed", "removed") for file in files):
-        return "move_or_deletion", None, None
+        return "move_or_deletion", reported, None
 
     remaining = {file["filename"]: file for file in files}
     if len(remaining) != len(files):
@@ -301,10 +302,11 @@ def major_change_reason(
         if not path or old not in (None, path) or section_paths(header) != (path, path):
             return "ambiguous_diff", None, None
         file = remaining.pop(path, None)
-        if file is None:
+        status = "added" if old is None else "modified"
+        if file is None or file.get("status") != status:
             return "ambiguous_diff", None, None
         lines = _changed_lines(section)
-        if lines is None or file.get("changes", len(lines)) != len(lines):
+        if not lines or file.get("changes", len(lines)) != len(lines):
             return "ambiguous_diff", None, None
         count += len(lines)
         if path.endswith(".rs") and declaration is None:
@@ -324,24 +326,31 @@ def major_change_reason(
 def _changed_lines(section: str) -> list[str] | None:
     """Read one file's additions and removals, rejecting truncated or unrecognized hunks."""
     header, *hunks = re.split(r"(?=^@@ )", section, flags=re.M)
-    if not hunks or header.count("\n--- ") != 1 or header.count("\n+++ ") != 1:
+    if not hunks or not re.search(r"\n--- [^\n]+\n\+\+\+ [^\n]+\n\Z", header):
+        return None
+    if header.count("\n--- ") != 1 or header.count("\n+++ ") != 1:
         return None
     changed = []
     for hunk in hunks:
         title, *lines = hunk.removesuffix("\n").split("\n")
-        match = re.match(r"@@ -\d+(?:,(\d{1,10}))? \+\d+(?:,(\d{1,10}))? @@", title)
+        match = HUNK_HEADER.match(title)
         if not match:
             return None
-        old, new = (int(value or 1) for value in match.groups())
+        old = new = 0
         for line in lines:
             if line == r"\ No newline at end of file":
                 continue
-            if line.startswith(("+", "-")):
-                changed.append(line[1:])
-            elif not line.startswith(" "):
+            if line.startswith("+"):
+                new += 1
+            elif line.startswith("-"):
+                old += 1
+            elif line.startswith(" "):
+                old += 1
+                new += 1
+                continue
+            else:
                 return None
-            old -= not line.startswith("+")
-            new -= not line.startswith("-")
-        if old or new:
+            changed.append(line[1:])
+        if str(old) != (match[2] or "1") or str(new) != (match[4] or "1"):
             return None
     return changed
