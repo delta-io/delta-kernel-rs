@@ -46,7 +46,7 @@ through every engine or language binding.
 
 File discovery reads transaction-log/checkpoint metadata, not data-file rows. It can succeed when
 Kernel row reads are unavailable; see the [row-reading requirements][read-rows]. The discovery and
-row-read columns use the serial scan path. Parallel and declarative file discovery have the separate
+row-read columns use the ordinary scan path. Cached and declarative file discovery have the separate
 limitations described below.
 
 | Feature | Snapshot construction | Snapshot file discovery | Kernel row reads |
@@ -95,7 +95,7 @@ limitations described below.
 #### Kernel row-reading requirements
 
 Kernel row reads require row transforms to remain enabled. Disabling them, or supplying a timezone
-for `TIMESTAMP` partition columns, leaves serial file discovery available but rejects Kernel's
+for `TIMESTAMP` partition columns, leaves ordinary file discovery available but rejects Kernel's
 all-in-one row reads. The connector must then use its own reader and reconstruct logical rows,
 including partition values, mapped column names, and requested row-tracking metadata. Deletion
 vectors are still returned with discovered files and must also be applied.
@@ -157,11 +157,10 @@ column describes the ordinary CDF row-reading path, not the separate row-trackin
 - Both snapshot file discovery and Kernel row reads need a nonempty table schema. Projection,
   data skipping, and metadata-column selection have their own input requirements. File skipping
   is conservative; connectors still apply the query's original row filter after reading.
-- The snapshot columns describe serial discovery and row reads. Parallel discovery cannot
-  traverse adaptive-metadata checkpoint actions and does not support cancellation tokens or
-  connector-supplied timezones on `TIMESTAMP` partition columns. Declarative discovery requires
-  `declarative-plans` and a plan executor, and rejects those checkpoint actions and timezone
-  requests.
+- The snapshot columns describe ordinary file discovery and row reads. Reusing cached discovery
+  metadata rejects connector-supplied timezones on `TIMESTAMP` partition columns. Declarative
+  discovery requires `declarative-plans` and a plan executor, and rejects adaptive-metadata
+  checkpoint actions and those timezone requests.
 - [Incremental scans][incremental] return file changes or summaries, not a row-level change feed.
   They need the original commits after the base version. When the required history is unavailable,
   the connector must fall back to a full scan. Typed partition-value output is unsupported. A
@@ -278,8 +277,8 @@ engine or an automatic maintenance job.
 | `allowColumnDefaults` | [🟡 Conditional][def] | 🔴 Unsupported |
 | `collations` | [🟡 Conditional][co] | [🟡 Conditional][co] |
 | `collations-preview` | [🟡 Conditional][co] | [🟡 Conditional][co] |
-| `catalogManaged` | [🟡 Conditional][cw] | [🟡 Conditional][cw] |
-| `catalogOwned-preview` | [🟡 Conditional][cw] | [🟡 Conditional][cw] |
+| `catalogManaged` | [🟡 Conditional][cat-o] | [🟡 Conditional][cw] |
+| `catalogOwned-preview` | [🟡 Conditional][cat-o] | [🟡 Conditional][cw] |
 | `columnMapping` | [🟡 Conditional][cm] | [🟡 Conditional][cm] |
 | `deletionVectors` | [🟡 Conditional][dv-w] | 🟢 Supported |
 | `timestampNtz` | 🟢 Supported | 🟢 Supported |
@@ -366,7 +365,7 @@ before using any of these cells.
 - Write support does not imply automatic protocol upgrades. Schema additions cannot introduce a
   feature that the existing protocol does not support. Changing column types, dropping/renaming
   columns, tightening nullability, and changing partitioning/clustering are outside the supported
-  schema-change operations.
+  schema-change operations. See [schema changes][alter-table] for the workflow and restrictions.
 - File additions need valid physical data, partition values, and required per-file statistics.
   Empty or all-void data schemas and unsupported void placements cannot be written. File removal
   and DV updates operate on selected existing files; callers supply correct matching metadata.
@@ -599,20 +598,20 @@ CDF cannot span datatype changes.
 
 `timestampNtz` is inferred from timestamp-without-timezone columns at creation. An explicit create
 feature signal is not the enablement route. The legacy name `timestampWithoutTimezone` is accepted
-when reading; writers use `timestampNtz`.
+when reading; writers use `timestampNtz`. See [auto-enabled features][create-features].
 
 #### Variant types
 
 For `variantType` / `variantType-preview`, existing-table reads/writes are available with a
 compatible engine representation. Creation infers or accepts the stable variant feature, not the
-preview feature signal.
+preview feature signal; see [auto-enabled features][create-features].
 
 #### Variant shredding
 
 For `variantShredding` / `variantShredding-preview`, support for reading shredded data does not mean
 Kernel automatically chooses or produces a shredding layout. The connector/engine supplies a
 protocol-compatible representation. Creation accepts the stable feature signal and adds its variant
-dependency; it does not enable the preview name.
+dependency; it does not enable the preview name. See [creation feature signals][create-signals].
 
 #### File references: reading and writing values
 
@@ -623,13 +622,13 @@ not fetch the referenced content.
 #### File references: CREATE TABLE
 
 Creation with file-typed schema fields infers `fileType-preview`; it does not write the stable
-`fileType` name.
+`fileType` name. See [auto-enabled features][create-features].
 
 #### Clustering: CREATE TABLE
 
 Create with a clustered layout, rather than an explicit `clustering` feature signal. The
 clustering-column list may be empty. Depends on `domainMetadata` and cannot be combined with
-partitioned layout.
+partitioned layout. See [auto-enabled features][create-features].
 
 #### Clustering: data writes
 
@@ -656,7 +655,8 @@ pushdown][filters] for the workflow.
 #### Collations: CREATE TABLE
 
 Creation infers or accepts the stable `collations` name, not the preview feature signal. Its
-[dependency and comparison requirements][co] still apply.
+[dependency and comparison requirements][co] still apply; see
+[auto-enabled features][create-features].
 
 ### Catalogs and log features
 
@@ -670,6 +670,12 @@ catalog commit discovery. Ordinary CDF is unsupported.
 
 Writes need a compatible catalog committer and active in-commit timestamps. Creation uses
 `catalogManaged`, not `catalogOwned-preview`.
+
+#### Catalog-managed tables: OPTIMIZE
+
+The connector must obtain the managing catalog's explicit permission before performing OPTIMIZE,
+in addition to meeting the [write requirements][cw]. The protocol prohibits this maintenance
+operation by default.
 
 #### Catalog-managed tables: checkpoint writes
 
@@ -728,9 +734,9 @@ above. It does not make every system domain user-editable.
 - **`adaptiveMetadata-preview`** and **`icebergNativeV4-preview`** gain in-development paths with
   `adaptive-metadata-in-dev`. Preview adaptive metadata requires ID column mapping, active row
   tracking, domain metadata, DVs, and in-commit timestamps; it excludes `v2Checkpoint`. Standalone
-  checkpoints and declarative log compaction remain unavailable. Parallel/declarative discovery
-  cannot traverse checkpoint actions. Incremental scans can require full-scan fallback for changes
-  held only in manifests. Supplying a root manifest is distinct from having Kernel build/commit a
+  checkpoints and declarative log compaction remain unavailable. Declarative discovery cannot
+  traverse checkpoint actions. Incremental scans can require full-scan fallback for changes held
+  only in manifests. Supplying a root manifest is distinct from having Kernel build/commit a
   manifest tree: committing the latter is unsupported.
   Active Iceberg V4 preview rejects ordinary data-file actions; enabling the build flag does not
   establish normal append or file-change support for those tables.
@@ -767,7 +773,8 @@ within those requirements; it is not a substitute for the protocol or a performa
 
 [incremental]: user-guide/src/reading/incremental_scan.md
 [cdf]: user-guide/src/reading/change_data_feed.md
-[create-table]: user-guide/src/writing/create_table.md
+[create-features]: user-guide/src/writing/create_table.md#auto-enabled-features
+[create-signals]: user-guide/src/writing/create_table.md#feature-signal-only
 [alter-table]: user-guide/src/writing/alter_table.md
 [domains]: user-guide/src/writing/domain_metadata.md
 [idempotent]: user-guide/src/writing/idempotent_writes.md
@@ -805,6 +812,7 @@ within those requirements; it is not a substitute for the protocol or a performa
 [co-n]: operation-support.md#collations-create-table
 [cat-r]: operation-support.md#catalog-managed-tables-snapshot-reads
 [cw]: operation-support.md#catalog-managed-tables-writes
+[cat-o]: operation-support.md#catalog-managed-tables-optimize
 [cl]: operation-support.md#catalog-managed-tables-log-compaction-writes
 [ict]: operation-support.md#in-commit-timestamps-crc-writes
 [v2]: operation-support.md#v2-checkpoints-checkpoint-writes
