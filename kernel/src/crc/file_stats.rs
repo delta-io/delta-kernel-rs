@@ -13,6 +13,7 @@ use std::borrow::Borrow;
 use std::sync::LazyLock;
 
 use delta_kernel_derive::internal_api;
+use tracing::warn;
 
 use super::{DeletedRecordCountsHistogram, FileSizeHistogram};
 use crate::engine_data::{
@@ -404,16 +405,18 @@ impl FileStatsDelta {
         delta.deletion_vector_stats = delta
             .deletion_vector_stats
             .and_then(|stats| stats.checked_with_files_without_deletion_vector(gross_add_files));
-        delta.record_removed_deletion_vectors(remove_files_metadata, false)?;
-        delta.record_removed_deletion_vectors(dv_update_files_metadata, true)?;
+        delta.record_removed_deletion_vectors(remove_files_metadata, false);
+        delta.record_removed_deletion_vectors(dv_update_files_metadata, true);
         Ok(delta)
     }
 
+    /// Records the deletion vectors of removed and DV-updated files. This runs after the commit
+    /// is written, so a read failure makes the totals unknown instead of failing the commit.
     fn record_removed_deletion_vectors(
         &mut self,
         batches: &[impl Borrow<FilteredEngineData>],
         is_dv_update: bool,
-    ) -> KernelResult<()> {
+    ) {
         for batch in batches {
             let batch = batch.borrow();
             // Removed files are only known to lack a deletion vector when the column exists.
@@ -421,13 +424,16 @@ impl FileStatsDelta {
                 self.deletion_vector_stats = None;
                 continue;
             }
-            DeletionVectorStatsVisitor {
+            let visited = DeletionVectorStatsVisitor {
                 is_dv_update,
                 delta: self,
             }
-            .visit_rows_of(batch)?;
+            .visit_rows_of(batch);
+            if let Err(e) = visited {
+                warn!("Dropping deletion-vector totals: {e}");
+                self.deletion_vector_stats = None;
+            }
         }
-        Ok(())
     }
 }
 
@@ -575,13 +581,17 @@ impl FilteredRowVisitor for DeletionVectorStatsVisitor<'_> {
             ))
         );
         // The first descriptor is removed; a DV update's second descriptor is added.
+        const DESCRIPTORS: [(&str, &str, bool); 2] = [
+            ("deletionVector.storageType", "deletionVector.cardinality", true),
+            ("newDeletionVector.storageType", "newDeletionVector.cardinality", false),
+        ];
         let (descriptors, _) = getters.as_chunks::<2>();
         for row in rows {
-            for ([storage_type, cardinality], is_remove) in descriptors.iter().zip([true, false]) {
-                let storage_type: Option<&str> =
-                    storage_type.get_opt(row, "deletionVector.storageType")?;
-                let cardinality: Option<i64> =
-                    cardinality.get_opt(row, "deletionVector.cardinality")?;
+            for (descriptor, labels) in descriptors.iter().zip(DESCRIPTORS) {
+                let [storage_type, cardinality] = descriptor;
+                let (storage_type_name, cardinality_name, is_remove) = labels;
+                let storage_type: Option<&str> = storage_type.get_opt(row, storage_type_name)?;
+                let cardinality: Option<i64> = cardinality.get_opt(row, cardinality_name)?;
                 self.delta.record_deletion_vector(
                     FileDeletionVector::from_descriptor_leaves(storage_type, cardinality),
                     is_remove,
@@ -795,6 +805,30 @@ mod tests {
         assert_eq!(stats.deletion_vector_stats, expected);
     }
 
+    #[test]
+    fn try_compute_mistyped_deletion_vector_cardinality_makes_totals_unknown() {
+        // GIVEN: a remove whose DV cardinality is an INTEGER rather than the LONG the visitor reads
+        let schema = schema_ref! {
+            nullable "size": LONG,
+            nullable "deletionVector": { nullable "storageType": STRING, nullable "cardinality": INTEGER },
+        };
+        let row = json!({"size": 10, "deletionVector": dv(3)});
+        let json: StringArray = [Some(row.to_string())].into_iter().collect();
+        let data = SyncEngine::new()
+            .json_handler()
+            .parse_json(string_array_to_engine_data(json), schema)
+            .unwrap();
+        let removes = vec![FilteredEngineData::with_all_rows_selected(data)];
+
+        // WHEN: computing the transaction's file stats
+        let stats =
+            FileStatsDelta::try_compute_for_txn(&NO_ADDS, &removes, &NO_DV_UPDATES, None).unwrap();
+
+        // THEN: the file stats are computed and only the deletion-vector totals are unknown
+        assert_eq!(stats.net_files(), -1);
+        assert_eq!(stats.deletion_vector_stats, None);
+    }
+
     #[rstest]
     #[case::absent(FileDeletionVector::Absent, Some(dv_stats(0, 0, &[(0, -1)])))]
     #[case::present(
@@ -830,18 +864,23 @@ mod tests {
 
     #[test]
     fn unknown_deletion_vector_change_propagates_through_accumulate_until_clear() {
+        // GIVEN: a delta that replaces a 3-row DV with a 5-row DV
         let mut total = FileStatsDelta::empty(None);
         total.record_deletion_vector(FileDeletionVector::Present { cardinality: 3 }, true);
         total.record_deletion_vector(FileDeletionVector::Present { cardinality: 5 }, false);
         assert_eq!(total.deletion_vector_stats, Some(dv_stats(0, 2, &[])));
 
+        // WHEN: accumulating a delta with an unknown DV change
         let mut unknown = FileStatsDelta::empty(None);
         unknown.record_deletion_vector(FileDeletionVector::Unknown, true);
         total.accumulate(&unknown);
+
+        // THEN: the totals are unknown, and later known changes keep them unknown
         assert_eq!(total.deletion_vector_stats, None);
         total.record_deletion_vector(FileDeletionVector::Absent, false);
         assert_eq!(total.deletion_vector_stats, None);
 
+        // WHEN/THEN: clearing restarts the totals at a known zero
         total.clear();
         assert_eq!(total.deletion_vector_stats, Some(dv_stats(0, 0, &[])));
     }

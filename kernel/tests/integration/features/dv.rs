@@ -375,6 +375,19 @@ fn deletion_vector_totals(snapshot: &SnapshotRef) -> (Option<i64>, Option<i64>) 
     (crc.num_deletion_vectors(), crc.num_deleted_records())
 }
 
+/// Asserts that the snapshot CRC's deleted-record histogram starts with `bins` and is zero in the
+/// remaining bins.
+fn assert_deleted_record_bins(snapshot: &SnapshotRef, bins: &[i64]) {
+    let mut expected = vec![0; 10];
+    expected[..bins.len()].copy_from_slice(bins);
+    let histogram = snapshot
+        .crc_at_version()
+        .expect("snapshot should hold a CRC")
+        .deleted_record_counts_histogram()
+        .expect("CRC should hold a deleted-record histogram");
+    assert_eq!(histogram.deleted_record_counts(), expected);
+}
+
 #[tokio::test]
 async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel::Result<()> {
     // GIVEN: a DV-enabled table with two 10-row files and a v1 CRC resolved from table state.
@@ -418,23 +431,28 @@ async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel
         .unwrap_post_commit_snapshot()
         .write_checksum(&engine)?;
     assert_eq!(deletion_vector_totals(&snapshot), (Some(0), Some(0)));
+    assert_deleted_record_bins(&snapshot, &[2]);
 
-    // WHEN: v2 deletes 3 rows of file 1.
-    let snapshot =
-        commit_deletion_vectors(&store, &engine, &snapshot, &[(&path_1, &[2, 5, 7])]).await?;
-    // THEN: the post-commit CRC counts file 1's DV.
-    assert_eq!(deletion_vector_totals(&snapshot), (Some(1), Some(3)));
+    // WHEN: v2 deletes 9 rows of file 1.
+    let rows: Vec<u64> = (0..9).collect();
+    let snapshot = commit_deletion_vectors(&store, &engine, &snapshot, &[(&path_1, &rows)]).await?;
+    // THEN: the post-commit CRC counts file 1's DV, which moves file 1 from bin 0 to bin 1.
+    assert_eq!(deletion_vector_totals(&snapshot), (Some(1), Some(9)));
+    assert_deleted_record_bins(&snapshot, &[1, 1]);
 
-    // WHEN: v3 replaces file 1's DV with a 4-row DV and gives file 2 a 2-row DV.
+    // WHEN: v3 replaces file 1's DV with a 10-row DV and gives file 2 a 2-row DV.
+    let all_rows: Vec<u64> = (0..10).collect();
     let snapshot = commit_deletion_vectors(
         &store,
         &engine,
         &snapshot,
-        &[(&path_1, &[1, 2, 5, 7]), (&path_2, &[2, 5])],
+        &[(&path_1, &all_rows), (&path_2, &[2, 5])],
     )
     .await?;
-    // THEN: the replaced DV is subtracted before the new one is added.
-    assert_eq!(deletion_vector_totals(&snapshot), (Some(2), Some(6)));
+    // THEN: the replaced DV is subtracted before the new one is added, so file 1 moves from bin 1
+    // to bin 2 and file 2 from bin 0 to bin 1.
+    assert_eq!(deletion_vector_totals(&snapshot), (Some(2), Some(12)));
+    assert_deleted_record_bins(&snapshot, &[0, 1, 1]);
 
     // WHEN: v4 adds a file without a DV.
     let (path_3, len_3) = write_parquet_file(&store, &table_url, "3", &data).await?;
@@ -443,8 +461,9 @@ async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
     txn.add_files(new_files(&txn, &[(&path_3, len_3)])?);
     let snapshot = txn.commit(&engine)?.unwrap_post_commit_snapshot();
-    // THEN: the totals are unchanged.
-    assert_eq!(deletion_vector_totals(&snapshot), (Some(2), Some(6)));
+    // THEN: the totals are unchanged and the new file counts in bin 0.
+    assert_eq!(deletion_vector_totals(&snapshot), (Some(2), Some(12)));
+    assert_deleted_record_bins(&snapshot, &[1, 1, 1]);
 
     // WHEN: v5 removes every file.
     let mut txn = snapshot
@@ -457,6 +476,7 @@ async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel
     let snapshot = txn.commit(&engine)?.unwrap_post_commit_snapshot();
     // THEN: the removed files' DVs are subtracted, leaving known zeros.
     assert_eq!(deletion_vector_totals(&snapshot), (Some(0), Some(0)));
+    assert_deleted_record_bins(&snapshot, &[]);
     Ok(())
 }
 

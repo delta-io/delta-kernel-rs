@@ -48,6 +48,7 @@ pub(crate) use writer::try_write_crc_file;
 use crate::actions::LastManifestCommit;
 use crate::actions::{Add, DomainMetadata, Metadata, Protocol, SetTransaction};
 use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
+use crate::utils::require;
 use crate::{KernelError, KernelResult, Version};
 
 // ============================================================================
@@ -259,8 +260,9 @@ impl Serialize for Crc {
 
 /// The on-disk JSON shape of a CRC file. Serves as the serde intermediate for [`Crc`].
 ///
-/// Fields marked `skip_serializing` are read for validation but omitted because incremental replay
-/// does not reconstruct them for the resulting table version.
+/// Fields marked `skip_serializing` are read but not written. Incremental replay does not rebuild
+/// `txnId` and `allFiles` for the resulting table version. The deletion-vector stats are rebuilt
+/// but not serialized yet.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CrcRaw {
@@ -706,9 +708,17 @@ impl DeletedRecordCountsHistogram {
         file_size_histogram::bin_index(&Self::BIN_BOUNDARIES, cardinality)
     }
 
-    /// Applies a per-bin delta, which may be negative. Returns an error if a bin overflows or
-    /// becomes negative.
+    /// Applies a per-bin delta, which may be negative. Returns an error if the delta does not have
+    /// one entry per bin, or if a bin overflows or becomes negative.
     pub(crate) fn try_apply_delta(&self, delta: &[i64]) -> KernelResult<Self> {
+        require!(
+            delta.len() == self.deleted_record_counts.len(),
+            KernelError::internal_error(format!(
+                "deleted-record-count histogram delta has {} bins, expected {}",
+                delta.len(),
+                self.deleted_record_counts.len()
+            ))
+        );
         let counts = self
             .deleted_record_counts
             .iter()
@@ -1692,6 +1702,8 @@ mod tests {
     ) {
         let mut crc: serde_json::Value =
             serde_json::from_str(&crc_json_with_counts(10, 2, 1, 1)).unwrap();
+        // GIVEN: a CRC whose `allFiles` has one file with a 7-row DV and one without, and with
+        // only the given DV totals present
         crc["allFiles"] = serde_json::json!([
             {
                 "path": "a.parquet", "partitionValues": {}, "size": 5,
@@ -1713,7 +1725,10 @@ mod tests {
             crc["numDeletionVectorsOpt"] = value.into();
         }
 
+        // WHEN: parsing the CRC
         let crc = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
+
+        // THEN: missing totals are computed from `allFiles` and agree with the present ones
         assert_eq!(crc.num_deleted_records(), Some(7));
         assert_eq!(crc.num_deletion_vectors(), Some(1));
     }

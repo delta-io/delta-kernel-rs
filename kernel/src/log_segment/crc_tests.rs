@@ -1515,6 +1515,22 @@ fn deletion_vector_totals(crc: &Crc) -> (Option<i64>, Option<i64>) {
     vec![commit_info("DELETE", None), remove("a", Some(100))],
     (None, None)
 )]
+#[case::remove_with_extended_file_metadata_false(
+    vec![commit_info("DELETE", None), {
+        let mut action = remove("a", Some(100));
+        action["remove"]["extendedFileMetadata"] = json!(false);
+        action
+    }],
+    (None, None)
+)]
+#[case::remove_with_dv_without_extended_file_metadata(
+    vec![commit_info("DELETE", None), {
+        let mut action = remove("a", Some(100));
+        action["remove"]["deletionVector"] = deletion_vector(5);
+        action
+    }],
+    (Some(0), Some(0))
+)]
 #[case::malformed_dv(
     vec![commit_info("WRITE", None), json!({"add": {
         "path": "b", "size": 100, "partitionValues": {}, "modificationTime": 0,
@@ -1605,16 +1621,18 @@ async fn test_write_checksum_from_table_state_derives_deletion_vector_totals(
     let snapshot = built.snapshot_latest_with_replay(IncrementalReplay::Unlimited);
     let (_, snapshot) = snapshot.write_checksum(&built.engine).unwrap();
 
-    // THEN: the resolved CRC carries the totals of the live files.
-    let expected = if with_tail {
-        (Some(2), Some(7))
+    // THEN: the resolved CRC carries the totals and deleted-record bins of the live files.
+    let (expected_totals, expected_bins) = if with_tail {
+        ((Some(2), Some(7)), [0, 2])
     } else {
-        (Some(1), Some(5))
+        ((Some(1), Some(5)), [1, 1])
     };
-    assert_eq!(
-        deletion_vector_totals(snapshot.crc_at_version().unwrap()),
-        expected
-    );
+    let crc = snapshot.crc_at_version().unwrap();
+    assert_eq!(deletion_vector_totals(crc), expected_totals);
+    let mut bins = vec![0; 10];
+    bins[..2].copy_from_slice(&expected_bins);
+    let histogram = crc.deleted_record_counts_histogram().unwrap();
+    assert_eq!(histogram.deleted_record_counts(), bins);
 }
 
 #[cfg(feature = "adaptive-metadata-in-dev")]

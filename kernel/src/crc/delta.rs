@@ -59,7 +59,8 @@ impl CrcDelta {
     /// Because the delta covers the whole table, the resulting domain-metadata and
     /// set-transaction states are [`Complete`](DomainMetadataState::Complete) (authoritative).
     /// If the file-stats portion is not incremental-safe, file stats are
-    /// [`Indeterminate`](FileStatsState::Indeterminate).
+    /// [`Indeterminate`](FileStatsState::Indeterminate). Deletion-vector stats are computed only
+    /// when the table supports and enables deletion vectors, and are unknown otherwise.
     ///
     /// Returns `None` if protocol or metadata are missing (both are required for a valid CRC).
     pub(crate) fn into_complete_crc(self, version: Version) -> Option<Crc> {
@@ -569,12 +570,15 @@ mod tests {
         #[case] is_incremental_safe: bool,
         #[case] expected: Option<&[i64]>,
     ) {
+        // GIVEN: a delta whose histogram change is `change`, and a CRC with `base` bins
         let mut delta = deletion_vector_delta(change.map(|_| (0, 0)), is_incremental_safe);
         if let (Some(stats), Some(change)) =
             (delta.file_stats.deletion_vector_stats.as_mut(), change)
         {
             stats.net_histogram[..change.len()].copy_from_slice(change);
         }
+
+        // WHEN: applying the delta
         let crc = Crc {
             num_deletion_vectors_opt: Some(1),
             num_deleted_records_opt: Some(1),
@@ -582,6 +586,8 @@ mod tests {
             ..base_crc()
         }
         .apply(delta, 1);
+
+        // THEN: the bins advance by the change, or are unknown
         assert_eq!(
             crc.deleted_record_counts_histogram_opt,
             expected.map(histogram)
@@ -606,7 +612,7 @@ mod tests {
             "delta.enableDeletionVectors".to_string(),
             deletion_vectors_enabled.to_string(),
         )]);
-        let delta = CrcDelta {
+        let mut delta = CrcDelta {
             protocol: Some(Protocol::new_unchecked(3, 7, Some(dv.clone()), Some(dv))),
             metadata: Some(Metadata::new_unchecked(
                 "id",
@@ -620,12 +626,17 @@ mod tests {
             )),
             ..deletion_vector_delta(change, is_incremental_safe)
         };
+        // One file without a DV, so the derived histogram has a nonzero bin.
+        if let Some(stats) = delta.file_stats.deletion_vector_stats.as_mut() {
+            stats.net_histogram[0] = 1;
+        }
         let crc = delta.into_complete_crc(0).unwrap();
         assert_eq!(deletion_vector_totals(&crc), expected);
-        // The histogram is checked separately from the totals; a zero change leaves it empty.
+        // The histogram is checked separately from the totals.
+        let histogram_known = change.is_some() && is_incremental_safe && deletion_vectors_enabled;
         assert_eq!(
-            crc.deleted_record_counts_histogram_opt.is_some(),
-            change.is_some() && is_incremental_safe && deletion_vectors_enabled
+            crc.deleted_record_counts_histogram_opt,
+            histogram_known.then(|| histogram(&[1]))
         );
     }
 

@@ -807,7 +807,8 @@ impl RowVisitor for CommitCrcVisitor<'_> {
 
 /// Classifies the deletion vector of the Remove in row `i`. Writers may omit file details from a
 /// Remove unless it sets `extendedFileMetadata`, so a Remove without a descriptor is known to have
-/// no deletion vector only when that flag is true.
+/// no deletion vector only when that flag is true. Delta Spark's `Checksum.scala` uses the same
+/// rule for incremental CRCs.
 fn remove_deletion_vector<'a>(
     i: usize,
     getters: &[&'a dyn GetData<'a>],
