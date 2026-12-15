@@ -882,7 +882,10 @@ mod tests {
     use test_utils::{LoggingTest, add_commit, assert_result_error_with_message};
 
     use super::*;
-    use crate::crc::{DomainMetadataState, FileStats, FileStatsState, SetTransactionState};
+    use crate::crc::{
+        DeletedRecordCountsHistogram, DeletionVectorStatsDelta, DomainMetadataState, FileStats,
+        FileStatsState, SetTransactionState,
+    };
     use crate::engine::sync::SyncEngine;
     use crate::object_store::memory::InMemory;
     use crate::table_features::TableFeature;
@@ -1307,6 +1310,60 @@ mod tests {
         assert_eq!(
             delta.file_stats.net_histogram,
             Some(FileSizeHistogram::create_default())
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::ignore_adds("LIQUID TAGGING", true, (0, -15, -1))]
+    #[case::ignore_removes("Deletion Vector Tombstones", false, (2, 25, 1))]
+    fn operation_exclusions_apply_to_deletion_vector_stats(
+        #[case] operation: &str,
+        #[case] ignores_adds: bool,
+        #[case] (net_deletion_vectors, net_deleted_records, net_bin_2): (i64, i64, i64),
+    ) {
+        // GIVEN: v2 has an ignored action whose deletion vector would change the stats (a re-add
+        // with a 50-row DV, or a tombstone remove with an unknown DV) and a counted action of the
+        // other type with a 20-row DV. v1 adds a file with a 5-row DV.
+        let mut acc = CrcReplayAccumulator::new(None);
+        acc.process_batch_start("v2.json");
+        acc.on_commit_info_without_lmc(Some(operation), None);
+        let (add_dv, remove_dv) = if ignores_adds {
+            (
+                FileDeletionVector::Present { cardinality: 50 },
+                FileDeletionVector::Present { cardinality: 20 },
+            )
+        } else {
+            (
+                FileDeletionVector::Present { cardinality: 20 },
+                FileDeletionVector::Unknown,
+            )
+        };
+        acc.on_add(100).unwrap();
+        acc.on_add_deletion_vector(add_dv);
+        acc.on_remove("a", Some(100)).unwrap();
+        acc.on_remove_deletion_vector(remove_dv);
+        acc.process_batch_start("v1.json");
+        acc.on_commit_info_without_lmc(Some("WRITE"), None);
+        acc.on_add(100).unwrap();
+        acc.on_add_deletion_vector(FileDeletionVector::Present { cardinality: 5 });
+
+        // WHEN: replay finishes
+        acc.process_commit_file_end();
+        let delta = acc.into_crc_delta();
+
+        // THEN: only v1's add and v2's counted action contribute. v1's DV lands in bin 1
+        // (1-9 rows) and v2's counted 20-row DV in bin 2 (10-99 rows).
+        assert!(delta.is_incremental_safe);
+        let mut net_histogram = [0; DeletedRecordCountsHistogram::BIN_BOUNDARIES.len()];
+        net_histogram[1] = 1;
+        net_histogram[2] = net_bin_2;
+        assert_eq!(
+            delta.file_stats.deletion_vector_stats,
+            Some(DeletionVectorStatsDelta {
+                net_deletion_vectors,
+                net_deleted_records,
+                net_histogram,
+            })
         );
     }
 

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use tracing::warn;
 
-use super::file_stats::{DeletionVectorStatsDelta, FileStatsDelta};
+use super::file_stats::FileStatsDelta;
 use super::{
     Crc, DeletedRecordCountsHistogram, DomainMetadataState, FileSizeHistogram, FileStats,
     FileStatsState, SetTransactionState,
@@ -63,11 +63,14 @@ impl CrcDelta {
     ///
     /// Returns `None` if protocol or metadata are missing (both are required for a valid CRC).
     pub(crate) fn into_complete_crc(self, version: Version) -> Option<Crc> {
-        let deletion_vector_stats = self.deletion_vector_stats();
         let protocol = self.protocol?;
         let metadata = self.metadata?;
-        let deletion_vector_stats =
-            DeletionVectorStats::compute_complete(&protocol, &metadata, deletion_vector_stats);
+        let deletion_vector_stats = DeletionVectorStats::compute_complete(
+            &protocol,
+            &metadata,
+            &self.file_stats,
+            self.is_incremental_safe,
+        );
         // Drop tombstones (a from-scratch state has no prior domains to remove).
         let domain_metadata_state = DomainMetadataState::Complete(
             self.domain_metadata
@@ -114,15 +117,6 @@ impl CrcDelta {
             ..Default::default()
         })
     }
-
-    /// The net deletion-vector change, or `None` when it is unknown. A delta that is not
-    /// incremental-safe may count file actions wrongly (for example, re-adds of existing files),
-    /// so its deletion-vector change is unknown too.
-    fn deletion_vector_stats(&self) -> Option<DeletionVectorStatsDelta> {
-        self.is_incremental_safe
-            .then_some(self.file_stats.deletion_vector_stats)
-            .flatten()
-    }
 }
 
 /// Commit delta application for [`Crc`]. See the [module-level docs](self) for details.
@@ -146,7 +140,6 @@ impl Crc {
             self.version,
             new_version
         );
-        let deletion_vector_stats = delta.deletion_vector_stats();
         // Protocol and metadata: replace if present.
         if let Some(p) = delta.protocol {
             self.protocol = p;
@@ -179,12 +172,17 @@ impl Crc {
             self.last_manifest_commit_opt = delta.last_manifest_commit;
         }
 
-        let deletion_vector_stats = DeletionVectorStats {
-            num_deleted_records_opt: self.num_deleted_records_opt,
-            num_deletion_vectors_opt: self.num_deletion_vectors_opt,
-            deleted_record_counts_histogram_opt: self.deleted_record_counts_histogram_opt.take(),
-        }
-        .apply(deletion_vector_stats);
+        let deletion_vector_stats = transition_deletion_vector_stats(
+            DeletionVectorStats {
+                num_deleted_records_opt: self.num_deleted_records_opt,
+                num_deletion_vectors_opt: self.num_deletion_vectors_opt,
+                deleted_record_counts_histogram_opt: self
+                    .deleted_record_counts_histogram_opt
+                    .take(),
+            },
+            &delta.file_stats,
+            delta.is_incremental_safe,
+        );
         self.num_deleted_records_opt = deletion_vector_stats.num_deleted_records_opt;
         self.num_deletion_vectors_opt = deletion_vector_stats.num_deletion_vectors_opt;
         self.deleted_record_counts_histogram_opt =
@@ -222,8 +220,8 @@ pub(crate) fn merge_domain_metadata(
     }
 }
 
-/// The CRC deletion-vector stats. `None` means unknown.
-#[derive(Debug)]
+/// The CRC deletion-vector stats. `None` means unknown; the default has every stat unknown.
+#[derive(Debug, Default)]
 struct DeletionVectorStats {
     num_deleted_records_opt: Option<i64>,
     num_deletion_vectors_opt: Option<i64>,
@@ -236,10 +234,14 @@ impl DeletionVectorStats {
     fn compute_complete(
         protocol: &Protocol,
         metadata: &Metadata,
-        delta: Option<DeletionVectorStatsDelta>,
+        delta: &FileStatsDelta,
+        is_incremental_safe: bool,
     ) -> Self {
         let table_has_dvs = protocol.has_table_feature(&TableFeature::DeletionVectors)
             && metadata.parse_table_properties().enable_deletion_vectors == Some(true);
+        if !table_has_dvs {
+            return Self::default();
+        }
         let empty = Self {
             num_deleted_records_opt: Some(0),
             num_deletion_vectors_opt: Some(0),
@@ -247,32 +249,7 @@ impl DeletionVectorStats {
                 DeletedRecordCountsHistogram::create_default(),
             ),
         };
-        empty.apply(delta.filter(|_| table_has_dvs))
-    }
-
-    /// Advances each known stat by `delta`. A stat becomes unknown when it or `delta` is unknown,
-    /// or when the result is invalid.
-    fn apply(self, delta: Option<DeletionVectorStatsDelta>) -> Self {
-        Self {
-            num_deleted_records_opt: apply_stat_delta(
-                "numDeletedRecordsOpt",
-                self.num_deleted_records_opt,
-                delta.map(|delta| delta.net_deleted_records),
-                add_to_total,
-            ),
-            num_deletion_vectors_opt: apply_stat_delta(
-                "numDeletionVectorsOpt",
-                self.num_deletion_vectors_opt,
-                delta.map(|delta| delta.net_deletion_vectors),
-                add_to_total,
-            ),
-            deleted_record_counts_histogram_opt: apply_stat_delta(
-                "deletedRecordCountsHistogramOpt",
-                self.deleted_record_counts_histogram_opt,
-                delta.map(|delta| delta.net_histogram),
-                |base, delta| base.try_apply_delta(&delta),
-            ),
-        }
+        transition_deletion_vector_stats(empty, delta, is_incremental_safe)
     }
 }
 
@@ -335,6 +312,39 @@ fn transition_file_stats(
     }
 }
 
+/// Compute the next [`DeletionVectorStats`] given the current stats and an incoming delta.
+///
+/// Each known stat advances by the delta's net change. A stat becomes unknown when it or its
+/// change is unknown, or when the result is invalid. A delta that is not incremental-safe may
+/// count file actions wrongly (for example, re-adds of existing files), so its change is unknown.
+fn transition_deletion_vector_stats(
+    current: DeletionVectorStats,
+    delta: &FileStatsDelta,
+    is_incremental_safe: bool,
+) -> DeletionVectorStats {
+    let delta = delta.deletion_vector_stats.filter(|_| is_incremental_safe);
+    DeletionVectorStats {
+        num_deleted_records_opt: apply_stat_delta(
+            "numDeletedRecordsOpt",
+            current.num_deleted_records_opt,
+            delta.map(|delta| delta.net_deleted_records),
+            add_to_total,
+        ),
+        num_deletion_vectors_opt: apply_stat_delta(
+            "numDeletionVectorsOpt",
+            current.num_deletion_vectors_opt,
+            delta.map(|delta| delta.net_deletion_vectors),
+            add_to_total,
+        ),
+        deleted_record_counts_histogram_opt: apply_stat_delta(
+            "deletedRecordCountsHistogramOpt",
+            current.deleted_record_counts_histogram_opt,
+            delta.map(|delta| delta.net_histogram),
+            |base, delta| base.try_apply_delta(&delta),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -344,8 +354,8 @@ mod tests {
     use super::*;
     use crate::actions::{Add, DomainMetadata, Metadata, Protocol};
     use crate::crc::{
-        DeletedRecordCountsHistogram, FileSizeHistogram, SetTransactionState,
-        is_incremental_safe_operation,
+        DeletedRecordCountsHistogram, DeletionVectorStatsDelta, FileSizeHistogram,
+        SetTransactionState, is_incremental_safe_operation,
     };
     use crate::table_features::TableFeature;
 
