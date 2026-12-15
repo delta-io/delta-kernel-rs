@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import yaml
@@ -162,13 +162,7 @@ def guidance_summary(events, mode):
     # reviewers could create apparent coverage that neither reviewer actually received.
     reads = [e for e in events if e.get("event") == "source"
              and e.get("repository") == "guidance" and e.get("tool") == "read_source_file"]
-    errors = sum(e.get("status") == "error" for e in reads)
-    lines += [
-        "",
-        "Reader observations span all sessions. Pages cannot establish who read a guide.",
-        "",
-        f"Observed calls {len(reads)} | Errors {errors}",
-    ]
+    lines += ["", "Reader observations span all sessions. Pages cannot establish who read a guide."]
     guides = [e for e in events if e.get("event") == "guide"]
     for guide in guides:
         name, scopes = guide.get("name"), guide.get("scopes")
@@ -184,6 +178,36 @@ def guidance_summary(events, mode):
                      f"single reads from start through EOF {whole}")
     if isinstance(selected, int) and selected > len(guides):
         lines.append(f"- {selected - len(guides)} more guides omitted from this list.")
+    return lines
+
+
+def source_summary(events):
+    """Aggregate returned text by tool and repository across all reviewer sessions."""
+    tools = {"read_source_file", "search_source_code", "list_source_files"}
+    groups = defaultdict(list)
+    observed = [event for event in events if event.get("event") == "source"]
+    for event in observed:
+        tool = label(event.get("tool"), tools)
+        repository = label(event.get("repository"), {"pr", "delta", "guidance", "patch"})
+        groups[tool, repository].append(event)
+
+    lines = ["", "### Source tool results", ""]
+    if not groups:
+        return lines + ["No calls observed. Source volume unknown."]
+    lines += [
+        "Run totals include retries. Session identity and repeated reads are unknown.",
+        "A cursor means more lines are available. A limit can also produce a cursor or error.", "",
+        "Tool | Repository | Calls | Returned chars | Errors | Cursors | Limits reached",
+        "---|---|---:|---:|---:|---:|---:",
+    ]
+    for (tool, repository), calls in [*sorted(groups.items()), (("All tools", "All"), observed)]:
+        lengths = [number(call, "chars") for call in calls]
+        chars = UNKNOWN if UNKNOWN in lengths else sum(lengths)
+        errors = sum(call.get("status") == "error" for call in calls)
+        cursors = sum(call.get("status") == "cursor" for call in calls)
+        limits = sum(call.get("limited") is True for call in calls)
+        lines.append(f"{tool} | {repository} | {len(calls)} | {chars} | "
+                     f"{errors} | {cursors} | {limits}")
     return lines
 
 
@@ -303,6 +327,7 @@ def summary(events):
         f"Check summary chars {number(check, 'length')} | "
         f"Comment publication complete {flag(publication, 'complete')}",
     ]
+    lines.extend(source_summary(events))
     lines.extend(result_summary(events))
     lines.extend(history_summary(history, history_copies if attempts else UNKNOWN))
     lines.extend(guidance_summary(events, mode))

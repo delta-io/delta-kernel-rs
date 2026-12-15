@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from itertools import islice
 from pathlib import Path, PurePosixPath
-from typing import Iterator, Literal
+from typing import Iterator, Literal, get_args
 
 from review_events import guide_key, record
 
@@ -62,16 +62,32 @@ def _resolve(repository: Repository, path: str, *, allow_root: bool = False) -> 
     return root, target
 
 
-def _bounded(text: str) -> str:
-    if len(text) <= _MAX_OUTPUT_CHARS:
-        return text
-    return text[:_MAX_OUTPUT_CHARS] + "\n[Output truncated by the source reader.]"
+def _result(
+    tool: str, repository: Repository, text: str, status: str, limited: bool = False, **guide
+) -> str:
+    """Count returned characters without capturing the request or response text."""
+    label = repository if repository in get_args(Repository) else "unknown"
+    record("source", tool=tool, repository=label, status=status, chars=len(text),
+           limited=limited, **guide)
+    return text
+
+
+def _bounded(tool: str, repository: Repository, lines: list[str], limited: bool) -> str:
+    text = "\n".join(lines)
+    if len(text) > _MAX_OUTPUT_CHARS:
+        text = text[:_MAX_OUTPUT_CHARS] + "\n[Output truncated by the source reader.]"
+        limited = True
+    return _result(tool, repository, text, "ok", limited)
+
+
+class _ReadLimit(ValueError):
+    """A file or a single line exceeds a reader bound."""
 
 
 def _read_text(path: Path) -> str:
     size = path.stat().st_size
     if size > _MAX_FILE_BYTES:
-        raise ValueError(f"file exceeds the {_MAX_FILE_BYTES}-byte read limit")
+        raise _ReadLimit(f"file exceeds the {_MAX_FILE_BYTES}-byte read limit")
     data = path.read_bytes()
     if b"\x00" in data:
         raise ValueError("binary files are not supported")
@@ -93,7 +109,7 @@ def _lines(text: str) -> list[str]:
 def _patch_lines(path: Path) -> Iterator[str]:
     """Stream the effective diff, which can combine many individually small files."""
     if path.stat().st_size > _MAX_SCANNED_BYTES:
-        raise ValueError(f"patch exceeds the {_MAX_SCANNED_BYTES}-byte scan limit")
+        raise _ReadLimit(f"patch exceeds the {_MAX_SCANNED_BYTES}-byte scan limit")
     with path.open("rb") as patch:
         for line in patch:
             if b"\x00" in line:
@@ -122,10 +138,12 @@ def read_source_file(
     start_line: int = 1,
     line_count: int = 400,
 ) -> str:
-    """Read complete, numbered lines within the output limit.
+    """Read a numbered range of lines.
 
-    Continue from the returned "Next line" cursor until "End of file". A line too long to return
-    produces an error that names the line to continue from.
+    Search for the symbol or heading first and request the smallest useful range. "Next line"
+    means more lines are available. Follow the cursor if the evidence continues onto the next
+    page. Stop when you have the evidence. For required full reads, continue to "End of file"
+    and report missing lines. An oversized line error names the next line you can request.
 
     Args:
         repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
@@ -144,6 +162,7 @@ def read_source_file(
         page = list(islice(lines, start_line - 1, start_line + line_count))
         numbered = []
         body_chars = 0
+        limited = False
         next_line = start_line
         for offset, text in enumerate(page[:line_count]):
             index = start_line - 1 + offset
@@ -151,10 +170,11 @@ def read_source_file(
             footer = "End of file." if offset + 1 == len(page) else f"Next line: {index + 2}"
             if body_chars + len(line) + 1 + len(footer) > _MAX_OUTPUT_CHARS:
                 if not numbered:
-                    raise ValueError(
+                    raise _ReadLimit(
                         f"source line {index + 1} exceeds the {_MAX_OUTPUT_CHARS}-character "
                         f"output limit; continue from line {index + 2}"
                     )
+                limited = True
                 break
             numbered.append(line)
             body_chars += len(line) + 1
@@ -163,20 +183,18 @@ def read_source_file(
         footer = "End of file." if eof else f"Next line: {next_line}"
         result = "\n".join([*numbered, footer])
     except (OSError, TypeError, ValueError) as exc:
-        result = f"Error: {exc}"
-        if repository == "guidance":
-            record("source", tool="read_source_file", repository="guidance",
-                   status="error", chars=len(result))
-        return result
+        return _result("read_source_file", repository, f"Error: {exc}", "error",
+                       isinstance(exc, _ReadLimit))
 
+    guide = {}
     if repository == "guidance":
-        # The subprocess sees a shared workdir, so these ranges cannot identify a maintainer.
         canonical = target.relative_to(root).as_posix()
-        record("source", tool="read_source_file", repository="guidance",
-               status="eof" if eof else "cursor", chars=len(result),
-               guide=guide_key(canonical),
-               start=start_line, end=next_line - 1)
-    return result
+        guide = {
+            "guide": guide_key(canonical),
+            "start": start_line, "end": next_line - 1,
+        }
+    return _result("read_source_file", repository, result, "eof" if eof else "cursor",
+                   limited, **guide)
 
 
 def read_source_lines(
@@ -234,9 +252,9 @@ def list_source_files(
             entries.append(candidate.relative_to(root).as_posix())
             if len(entries) >= max_entries:
                 break
-        return _bounded("\n".join(entries))
+        return _bounded("list_source_files", repository, entries, len(entries) >= max_entries)
     except (OSError, TypeError, ValueError) as exc:
-        return f"Error: {exc}"
+        return _result("list_source_files", repository, f"Error: {exc}", "error")
 
 
 def search_source_code(
@@ -253,6 +271,7 @@ def search_source_code(
         path: Optional repository-relative file or directory. Patch exposes only pr_diff.txt.
         max_results: Maximum matching lines to return, from 1 through 500.
     """
+    limited = False
     try:
         if not query or len(query) > 200:
             raise ValueError("query must contain 1 through 200 characters")
@@ -266,6 +285,7 @@ def search_source_code(
         for candidate in _iter_files(root, target):
             if scanned_files >= _MAX_SCANNED_FILES or scanned_bytes >= _MAX_SCANNED_BYTES:
                 results.append("[Search limit reached. Narrow the path and retry.]")
+                limited = True
                 break
             size = candidate.stat().st_size
             scanned_files += 1
@@ -275,6 +295,7 @@ def search_source_code(
                 lines = _patch_lines(candidate)
             else:
                 if size > _MAX_FILE_BYTES:
+                    limited = True
                     continue
                 data = candidate.read_bytes()
                 if b"\x00" in data:
@@ -282,9 +303,11 @@ def search_source_code(
                 lines = _lines(data.decode("utf-8", errors="replace"))
             for line_number, line in enumerate(lines, 1):
                 if query in line:
-                    results.append(f"{relative}:{line_number}: {line[:500]}")
+                    excerpt = line[:500]
+                    results.append(f"{relative}:{line_number}: {excerpt}")
+                    limited = limited or excerpt != line
                     if len(results) >= max_results:
-                        return _bounded("\n".join(results))
-        return _bounded("\n".join(results))
+                        return _bounded("search_source_code", repository, results, limited=True)
+        return _bounded("search_source_code", repository, results, limited)
     except (OSError, TypeError, ValueError) as exc:
-        return f"Error: {exc}"
+        return _result("search_source_code", repository, f"Error: {exc}", "error", limited or isinstance(exc, _ReadLimit))

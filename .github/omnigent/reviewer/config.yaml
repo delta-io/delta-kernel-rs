@@ -10,6 +10,10 @@ description: >-
 skills: none
 tool_groups:
   projects: false
+  scheduled_tasks: false
+  agent_discovery: false
+  comments: false
+  policies: false
 
 # The orchestrator brain runs on the claude-sdk harness against the configured
 # gateway (see ~/.omnigent/config.yaml written by the workflow). It only plans,
