@@ -250,7 +250,7 @@ fn v2_create_table_rejects_unsupported_type_change() -> KernelResult<()> {
     let err = result.expect_err("V2 CREATE should reject the type change");
     assert!(
         err.to_string()
-            .contains("icebergCompatV2 does not support type change"),
+            .contains("IcebergCompatV2 is incompatible with a type change"),
         "unexpected error: {err}",
     );
     Ok(())

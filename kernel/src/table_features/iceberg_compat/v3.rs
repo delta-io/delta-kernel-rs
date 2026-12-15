@@ -28,9 +28,7 @@ pub(crate) const V3_VALIDATOR: IcebergCompatValidator = IcebergCompatValidator {
 const V3_CHECKS: &[IcebergCompatCheck] = &[
     IcebergCompatCheck::always(check_v3_supported_types),
     IcebergCompatCheck::always(|tc| check_no_legacy_nested_ids(tc).map_err(Error::Kernel)),
-    IcebergCompatCheck::write_only(|tc| {
-        iceberg_compat_v3_type_changes_validation(tc).map_err(Error::Kernel)
-    }),
+    IcebergCompatCheck::write_only(iceberg_compat_v3_type_changes_validation),
     IcebergCompatCheck::write_only(|tc| {
         iceberg_compat_v3_column_defaults_validation(tc).map_err(Error::Kernel)
     }),
@@ -66,7 +64,7 @@ fn check_v3_supported_types(tc: &TableConfiguration) -> Result<()> {
 ///
 /// Returns an error if `delta.typeChanges` metadata is malformed, or if any recorded type change
 /// is outside Iceberg V3's allowed widening list.
-fn iceberg_compat_v3_type_changes_validation(tc: &TableConfiguration) -> KernelResult<()> {
+fn iceberg_compat_v3_type_changes_validation(tc: &TableConfiguration) -> Result<()> {
     if !tc.is_feature_supported(&TableFeature::TypeWidening)
         && !tc.is_feature_supported(&TableFeature::TypeWideningPreview)
     {
@@ -366,6 +364,7 @@ mod type_change_tests {
     use crate::table_features::{ColumnMappingMode, TableFeature};
     use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V3, ENABLE_ROW_TRACKING};
     use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
+    use crate::{Error, KernelError};
 
     fn table_config_with_schema_and_features(
         schema: StructType,
@@ -447,15 +446,24 @@ mod type_change_tests {
             (field_with_type_change("a", from_type, to_type)),
         });
 
-        let err = iceberg_compat_v3_type_changes_validation(&table_configuration)
-            .unwrap_err()
-            .to_string();
+        let error = iceberg_compat_v3_type_changes_validation(&table_configuration).unwrap_err();
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING"
+        );
+        assert_eq!(error.parameters()[0].value(), "3");
+        assert_eq!(error.parameters()[1].value(), "a");
+        assert_eq!(error.parameters()[2].value(), from_type);
+        assert_eq!(error.parameters()[3].value(), to_type);
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(matches!(source.without_backtrace(), KernelError::Schema(_)));
         assert!(
-            err.contains("icebergCompatV3 does not support type change")
-                && err.contains("a")
-                && err.contains(from_type)
-                && err.contains(to_type),
-            "unexpected error: {err}"
+            source
+                .to_string()
+                .contains("does not support type change on field 'a'")
         );
     }
 
@@ -555,7 +563,7 @@ mod type_change_tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("icebergCompatV3 does not support type change"),
+            err.contains("IcebergCompatV3 is incompatible with a type change"),
             "unexpected error: {err}"
         );
     }
