@@ -2963,14 +2963,24 @@ mod tests {
     #[case::row_tracking_false(
         &[(ENABLE_ROW_TRACKING, "false")],
         "delta.enableRowTracking",
-        None,
-        &[],
+        Some("DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY"),
+        &[
+            ("version", "3"),
+            ("key", ENABLE_ROW_TRACKING),
+            ("requiredValue", "true"),
+            ("actualValue", "false"),
+        ],
     )]
     #[case::row_tracking_suspended(
         &[("delta.rowTrackingSuspended", "true")],
         "delta.rowTrackingSuspended",
-        None,
-        &[],
+        Some("DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY"),
+        &[
+            ("version", "3"),
+            ("key", ROW_TRACKING_SUSPENDED),
+            ("requiredValue", "false"),
+            ("actualValue", "true"),
+        ],
     )]
     #[case::v1_concurrent(
         &[(ENABLE_ICEBERG_COMPAT_V1, "true")],
