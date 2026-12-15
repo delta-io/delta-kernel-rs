@@ -221,6 +221,18 @@ impl TableChangesScan {
     /// Perform an "all in one" scan to get the change data feed. This will use the provided
     /// `engine` to read and process all the data for the query. Each [`EngineData`] in the
     /// resultant iterator is a portion of the final set of data.
+    ///
+    /// # Performance
+    ///
+    /// Advancing the iterator reads each commit's actions in a preparation pass and a scan pass,
+    /// then reads the selected change-data or ordinary data files and resolves deletion vectors.
+    /// Per-commit file-action bookkeeping grows with the commit's actions, so even a short version
+    /// range can require substantial memory before yielding rows. Use explicit version ranges to
+    /// limit the commits whose changes are requested; this does not bound an individual commit's
+    /// size or the cost of constructing the boundary snapshots.
+    ///
+    /// Data files are requested one at a time without passing the row predicate to the Parquet
+    /// reader. Projection and file skipping do not guarantee cheap reads of the remaining files.
     pub fn execute(
         &self,
         engine: Arc<dyn Engine>,
