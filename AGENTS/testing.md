@@ -119,6 +119,13 @@ This list is non-exhaustive: when in doubt, browse the source files directly
 - `test_read`: full-scan read of a table; use for round-trip assertions.
 - `into_record_batch`: convert `Box<dyn EngineData>` to Arrow `RecordBatch`.
 
+**Log-path fixtures (from `delta_kernel::test_support`, also re-exported by `test_utils`)**
+
+- `delta_path_for_version`, `staged_commit_path_for_version`, `create_log_path`: construct
+  published/staged paths and log descriptors without I/O. Enable Kernel's `test-utils` feature
+  and a supported Arrow feature for the matching object-store path type. See the helpers' rustdoc
+  for metadata defaults and examples.
+
 **Assertion helpers (from `test_utils`)**
 
 - `assert_schema_has_field(schema, &["a".into(), "b".into()])`: assert a (possibly nested)

@@ -123,6 +123,11 @@ pub mod table_changes;
 pub mod table_configuration;
 pub mod table_features;
 pub mod table_properties;
+#[cfg(all(
+    feature = "test-utils",
+    any(feature = "arrow-59", feature = "arrow-60")
+))]
+pub mod test_support;
 pub mod transaction;
 pub mod transforms;
 pub(crate) mod uri_reference;
