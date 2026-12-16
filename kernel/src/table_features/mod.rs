@@ -351,9 +351,8 @@ pub(crate) struct FeatureInfo {
     pub kernel_support: KernelSupport,
     /// How to check if this feature is enabled in a table
     pub enablement_check: EnablementCheck,
-    /// Whether a `delta.feature.<name>=supported` signal may add this feature to the protocol on
-    /// CREATE TABLE or UPDATE TABLE. On CREATE TABLE, the feature's enablement property may then
-    /// add it too.
+    /// Whether `delta.feature.<name>=supported` may add this feature to the protocol. Table
+    /// creation also auto-enables only these features from their enablement properties.
     pub accepts_feature_signal: bool,
 }
 
@@ -378,8 +377,8 @@ static INVARIANTS_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIfSchema(schema_has_invariants),
-    // Added automatically when the schema has non-null fields. The signal lets an all-nullable
-    // table take a later ADD COLUMN NOT NULL without a protocol upgrade.
+    // Added automatically when the schema has non-nullable fields. The signal lets a table with
+    // only nullable fields add a non-nullable field later without a protocol upgrade.
     accepts_feature_signal: true,
 };
 
@@ -546,7 +545,7 @@ static ICEBERG_COMPAT_V2_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_iceberg_compat_v2 == Some(true)
     }),
-    // CREATE TABLE adds the required columnMapping feature.
+    // Table creation also adds the required columnMapping feature.
     accepts_feature_signal: true,
 };
 
@@ -587,7 +586,8 @@ static ICEBERG_COMPAT_V3_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_iceberg_compat_v3 == Some(true)
     }),
-    // CREATE TABLE adds the required columnMapping, rowTracking, and domainMetadata features.
+    // Table creation also adds the required columnMapping, rowTracking, and domainMetadata
+    // features.
     accepts_feature_signal: true,
 };
 
@@ -1217,9 +1217,6 @@ pub(crate) fn format_features(features: &[TableFeature]) -> String {
 impl Protocol {
     /// Returns the reader features this protocol supports: the explicit `readerFeatures` list for
     /// `minReaderVersion == 3`, or the features implied by a legacy `1..=2` version.
-    ///
-    /// Reports only what the protocol lists or implies. It does not add missing dependencies or
-    /// reconcile the reader list with the writer list.
     pub(crate) fn supported_reader_features(&self) -> Vec<TableFeature> {
         match self.min_reader_version() {
             TABLE_FEATURES_MIN_READER_VERSION => self
@@ -1237,9 +1234,6 @@ impl Protocol {
 
     /// Returns the writer features this protocol supports: the explicit `writerFeatures` list for
     /// `minWriterVersion == 7`, or the features implied by a legacy `1..=6` version.
-    ///
-    /// Reports only what the protocol lists or implies. It does not add missing dependencies or
-    /// reconcile the writer list with the reader list.
     pub(crate) fn supported_writer_features(&self) -> Vec<TableFeature> {
         match self.min_writer_version() {
             TABLE_FEATURES_MIN_WRITER_VERSION => self
