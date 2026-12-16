@@ -93,6 +93,7 @@ class IncrementalReviewTest(unittest.TestCase):
         selection = self.select(document)
         self.assertEqual(selection.diff, "complete PR diff")
         self.assertEqual(selection.mode, "full")
+        self.assertIsNone(selection.files)
         self.assertIn("Full PR review", selection.scope)
         return selection
 
@@ -100,6 +101,7 @@ class IncrementalReviewTest(unittest.TestCase):
         selection = self.select()
         self.assertEqual(selection.mode, "incremental")
         self.assertEqual(selection.diff, "incremental diff")
+        self.assertEqual(selection.files, self.comparison["files"])
         self.assertIn(OLD + ".." + HEAD, selection.scope)
         self.assertEqual([c[1:] for c in self.calls], [(OLD, HEAD, False), (OLD, HEAD, True)])
 

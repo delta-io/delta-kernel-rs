@@ -15,6 +15,7 @@ from pathlib import Path
 
 import yaml
 
+from review_events import guide_key, record
 from review_history import MAX_HISTORY_CHARS
 from review_incremental import FULL_REASONS
 
@@ -27,23 +28,6 @@ UNKNOWN = "unknown"
 
 def size(text: str) -> list[int]:
     return [len(text), len(text.encode("utf-8"))]
-
-
-def record(kind: str, **fields) -> None:
-    """Append one event in a single write, including when several reviewers run concurrently."""
-    path = os.getenv("REVIEW_METRICS")
-    if not path:
-        return
-    try:
-        line = json.dumps({"event": kind, **fields}, separators=(",", ":")) + "\n"
-        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-        try:
-            os.write(fd, line.encode())
-        finally:
-            os.close(fd)
-    except (OSError, ValueError, TypeError):
-        # Never print inside a policy. The summary step warns about missing observations.
-        return
 
 
 @cache
@@ -68,6 +52,19 @@ def record_preparation(selection, *, base, head, github_base, full, description,
             record("instructions", role=role, length=size((folder / "REVIEW.md").read_text()))
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
         record("warning")
+
+
+def record_guidance(revision, root, guides):
+    """Only the resolver can supply file names for the summary."""
+    if guides is None:
+        return
+    record("guidance", revision=revision, root=size(root.rstrip()), listing=size(guides.text),
+           selected=len(guides.guides), gaps=len(guides.gaps))
+    for name, scopes in list(guides.guides.items())[:20]:
+        # Bound the event before appending. An oversized line would hide subsequent sends.
+        visible = [scope for scope in scopes[:5] if len(scope) <= 160]
+        if len(name) <= 240:
+            record("guide", name=name, scopes=visible, omitted=len(scopes) - len(visible))
 
 
 def record_task(role=None, *, task, assignment, guidance="", extra=None, continuation=False):
@@ -133,6 +130,68 @@ def history_summary(history, copies):
     for group in ("blocker", "should_fix", "nit", "unclassified"):
         counts = [number(history, f"{key}_{group}") for key in ("available", "selected", "omitted")]
         lines.append(" | ".join([group.replace("_", " ").title(), *map(str, counts)]))
+    return lines
+
+
+def _guide_name(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./+ -]{1,240}", value):
+        return f"`{value}`"
+    return "(name omitted)"
+
+
+def guidance_summary(events, mode):
+    lines = ["", "### Trusted guidance", ""]
+    if mode == "metadata_only":
+        return lines + ["No code assignment. Directory guidance does not apply."]
+    info = next((e for e in events if e.get("event") == "guidance"), {})
+    selected = number(info, "selected")
+    lines += [
+        f"Revision `{revision(info.get('revision'))}` | Selected guides {selected} | "
+        f"Discovery gaps {number(info, 'gaps')}",
+        "",
+        "Maintainer | Attempt | Root chars | Guide list chars | "
+        "Guides sent | Full reads | Reported gaps",
+        "---|---:|---:|---:|---:|---|---",
+    ]
+    attempts = Counter()
+    for event in events:
+        role = event.get("role")
+        if event.get("event") != "task" or role not in (
+            "maintainer-claude-reviewer", "maintainer-codex-reviewer"
+        ):
+            continue
+        if count(event, "guidance") in (0, UNKNOWN):
+            continue
+        attempts[role] += 1
+        lines.append(f"{role} | {attempts[role]} | {count(info, 'root')} | "
+                     f"{count(info, 'listing')} | {selected} | unknown | unknown")
+
+    # The tool subprocess receives no session identifier. Joining pages across independent
+    # reviewers could create apparent coverage that neither reviewer actually received.
+    reads = [e for e in events if e.get("event") == "source"
+             and e.get("repository") == "guidance" and e.get("tool") == "read_source_file"]
+    errors = sum(e.get("status") == "error" for e in reads)
+    lines += [
+        "",
+        "Reader observations span all sessions. Pages cannot establish who read a guide.",
+        "",
+        f"Observed calls {len(reads)} | Errors {errors}",
+    ]
+    guides = [e for e in events if e.get("event") == "guide"]
+    for guide in guides:
+        name, scopes = guide.get("name"), guide.get("scopes")
+        if not isinstance(name, str) or not isinstance(scopes, list):
+            continue
+        digest = guide_key(name)
+        pages = [e for e in reads if e.get("guide") == digest]
+        whole = sum(e.get("start") == 1 and e.get("status") == "eof" for e in pages)
+        scope = ", ".join(_guide_name(d) for d in scopes[:5])
+        if omitted := number(guide, "omitted"):
+            scope += f" ({omitted} more)"
+        lines.append(f"- {_guide_name(name)} in {scope}, pages {len(pages)}, "
+                     f"single reads from start through EOF {whole}")
+    if isinstance(selected, int) and selected > len(guides):
+        lines.append(f"- {selected - len(guides)} more guides omitted from this list.")
     return lines
 
 
@@ -207,6 +266,7 @@ def summary(events):
                          (", ".join(missing) or UNKNOWN))
     history = next((e for e in events if e.get("event") == "history"), {})
     lines.extend(history_summary(history, history_copies if attempts else UNKNOWN))
+    lines.extend(guidance_summary(events, mode))
     return "\n".join(lines) + "\n"
 
 
