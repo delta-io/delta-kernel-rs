@@ -125,6 +125,7 @@ mod tests {
                         0,
                     ), // gap: version 2 missing
                 ],
+                ..Default::default()
             },
         );
         let resp = client
@@ -169,6 +170,7 @@ mod tests {
             TableData {
                 max_ratified_version: version,
                 catalog_commits: vec![],
+                ..Default::default()
             },
         );
         client.load_table_response("test_table", location).unwrap()
