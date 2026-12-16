@@ -58,7 +58,11 @@ Beyond just existence, evaluate test quality:
 - Are tests **independent**? (no ordering dependencies between tests)
 - Is **rstest** used for parameterized cases instead of copy-pasted tests?
 - Do integration tests use **realistic table fixtures** or synthetic minimal ones?
-- Do negative tests identify the **specific error** (code, variant, or stable message substring), not just that some error occurred?
+- Do negative tests identify the **specific error** (code, variant, or stable message substring that cannot match unrelated sibling errors), not just that some error occurred?
+- **Boundary-contract pinning**:
+  - **FFI C entry points**: when a PR adds or modifies an FFI export under `ffi/src/`, verify a test invokes the actual C entry point (not only the underlying Rust helper) and asserts distinct field values/callbacks rather than merely checking `Ok` or non-null.
+  - **Wire and serialization formats**: when a PR introduces or changes a cross-boundary `serde`/JSON, protobuf, or checkpoint-hint wire format, verify golden encode/decode round-trip tests pin the exact serialized shape.
+  - **Non-vacuous integration tests**: for write-path, schema-evolution, or table-feature integration tests, verify tests exercise real data writes/reads (`write_state` and Parquet I/O) rather than committing empty transactions that only emit metadata.
 - Are there **flaky patterns**? Anything depending on timing we don't fully control is a red flag:
   - Timestamp comparisons that assume ordering
   - `sleep` calls of various forms
