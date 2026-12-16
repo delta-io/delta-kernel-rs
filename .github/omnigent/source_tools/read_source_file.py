@@ -8,7 +8,7 @@ from typing import Literal
 
 from omnigent_client import tool
 
-Repository = Literal["pr", "delta", "guidance"]
+Repository = Literal["pr", "delta", "guidance", "patch"]
 
 
 def _implementation():
@@ -34,8 +34,8 @@ def read_source_file(
     produces an error that names the line to continue from.
 
     Args:
-        repository: Read from the PR checkout, Delta reference, or trusted guidance snapshot.
-        path: Repository-relative POSIX path to a text file.
+        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        path: Repository-relative POSIX path to a text file. For patch, use pr_diff.txt.
         start_line: First line to return, using one-based numbering.
         line_count: Number of lines to return, from 1 through 1000.
     """
