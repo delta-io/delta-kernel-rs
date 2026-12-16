@@ -6471,15 +6471,9 @@ fn test_commit_phase_processes_commits() -> Result<()> {
         assert!(is_log_batch);
 
         let record_batch = actions.try_into_record_batch()?;
-        let add = record_batch.column_by_name("add").unwrap();
-        let add_struct = add.as_any().downcast_ref::<StructArray>().unwrap();
+        let add_struct = test_utils::get_column!(record_batch, "add", StructArray);
 
-        let path = add_struct
-            .column_by_name("path")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let path = test_utils::get_column!(add_struct, "path", StringArray);
 
         let batch_paths = path.iter().flatten().map(ToString::to_string).collect_vec();
         file_paths.extend(batch_paths);

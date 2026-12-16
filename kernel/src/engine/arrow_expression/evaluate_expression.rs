@@ -1725,12 +1725,7 @@ mod tests {
         .unwrap();
 
         // Extract the original nested struct for comparison
-        let original_nested = nested_batch
-            .column_by_name("nested")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let original_nested = test_utils::get_column!(nested_batch, "nested", StructArray);
         let nested_result = result_nested
             .as_any()
             .downcast_ref::<StructArray>()
@@ -1848,12 +1843,7 @@ mod tests {
 
         // Verify the copy is identical to original nested struct
         let copy_result = result_copy.as_any().downcast_ref::<StructArray>().unwrap();
-        let original_nested = nested_batch
-            .column_by_name("nested")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let original_nested = test_utils::get_column!(nested_batch, "nested", StructArray);
 
         for i in 0..2 {
             assert_eq!(
