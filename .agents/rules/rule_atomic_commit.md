@@ -1,31 +1,26 @@
 ### ATOMIC_COMMIT
 
-**Applies when:** Reviewing transaction commit publication or concurrent-commit conflict handling.
+**Applies when:** A change publishes commits or resolves concurrent conflicts.
 
-**Question:** Does a commit become visible as one complete version, preserving existing log entries
-and the transaction's and committer's applicable conflict contracts? Check conflicts between the
-transactions' changes as well as competing attempts to publish one version. For a filesystem
-commit, the protocol forbids overwriting an existing log entry. `FileSystemCommitter` returns
-`CommitResponse::Conflict` when the target version is occupied. Catalog-managed commits must follow
-their catalog's atomic commitment semantics.
+**Question:** Does each version become visible atomically without overwriting existing entries?
+Check conflicts between transaction changes separately from races for one version.
+`FileSystemCommitter` must return `CommitResponse::Conflict` for an occupied version.
+Catalog-managed commits follow the catalog's atomic commitment semantics.
 
-**A finding must show:** A reachable write sequence or concurrent history, the changed publication
-or conflict decision, and a partial visible commit, overwritten version, or violation of the
-applicable conflict contract. Identify the responsible Kernel, Engine, or committer operation.
+**A finding must show:** Reachable writes, the changed Kernel, Engine or committer decision
+and a partial visible commit, overwritten version or breach of a transaction or committer
+conflict contract.
 
-**Do not flag:** Delegating atomic I/O to `JsonHandler` or a `Committer`, using a catalog to ratify
-commits, or returning a conflict without an automatic retry. A valid implementation need not use
-one particular storage primitive. Concurrent changes permitted by the transaction's contract need
-not conflict. Filesystem commit rules do not prescribe catalog internals.
+**Do not flag:** Delegating atomic I/O to `JsonHandler` or a `Committer`, catalog ratification,
+returning conflict without retry or concurrent changes the transaction permits. No particular
+storage primitive is required. Filesystem rules do not dictate catalog internals.
 
-**Example input (illustrative):** Two filesystem writers both attempt version 11. Writer A's
-complete commit becomes visible before writer B publishes its different actions.
+**Example input (illustrative):** Filesystem writers A and B target version 11 with different
+actions. A's complete commit becomes visible first.
 
-**Incorrect:** Writer B overwrites version 11, replacing A's committed actions and changing the
-history already visible to readers.
+**Incorrect:** B overwrites version 11, changing history visible to readers.
 
-**Correct:** A's version 11 remains intact. When B attempts that occupied version,
-`FileSystemCommitter` returns `CommitResponse::Conflict`; B leaves A's actions unchanged.
+**Correct:** Leave A's actions intact and return `CommitResponse::Conflict` to B.
 
 **Basis:** Delta protocol,
 [Overview](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#overview)

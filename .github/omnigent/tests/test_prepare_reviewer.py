@@ -244,6 +244,18 @@ class PrepareReviewerTest(unittest.TestCase):
                 ):
                     self.assertNotIn(competing, prompt)
 
+    def test_protocol_checks_extend_beyond_named_rules(self):
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        path = destination / "agents/delta-protocol-reviewer/REVIEW.md"
+        prompt = " ".join(path.read_text().split())
+        self.assertIn("Report other evidenced violations", prompt)
+        self.assertIn("read-only PR sources", prompt)
+        self.assertIn("read-only Delta checkout", prompt)
+        self.assertIn("Compare the corresponding Delta Spark behavior", prompt)
+        self.assertIn("establish violations from the protocol", prompt)
+        self.assertIn("Cite the section and applicable condition", prompt)
+
     def test_first_pass_and_orchestrator_share_one_severity_rubric(self):
         destination = self.root / "prepared"
         self.prepare_reviewer.prepare_bundle(destination)

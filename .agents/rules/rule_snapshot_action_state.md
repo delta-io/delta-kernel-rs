@@ -1,32 +1,29 @@
 ### SNAPSHOT_ACTION_STATE
 
-**Applies when:** Reviewing non-file action handling or reconstructing snapshot state.
+**Applies when:** A change processes non-file actions or reconstructs snapshot state.
 
-**Question:** Does the snapshot retain only the newest Metadata and Protocol actions by commit
-version, the most recent transaction action per `appId`, and, when retained, the newest domain
-metadata per domain with removed domains suppressed? A Metadata action replaces the whole prior
-action. Apply documented transaction retention after selecting the newest action; expiration must
-not restore an older transaction. Any `commitInfo` used for the snapshot must come from the selected
-snapshot version.
+**Question:** Does the newest commit win for each state key?
 
-**A finding must show:** A legal action history, the selected version, the changed reconciliation
-or action-handling decision, and the incorrect metadata, protocol, transaction, domain, or
-commit-provenance result.
+- Keep the latest Protocol and replace Metadata in full.
+- Select the latest transaction per `appId` before applying documented retention. Expiration
+  must never revive an older transaction.
+- When retaining domains, use the latest metadata per domain and suppress removed domains.
+  Readers may opt out. Writers must preserve even unknown domains.
+- Take `commitInfo` only from the selected snapshot version.
 
-**Do not flag:** An application transaction version decreasing in a later commit; choose the
-most recent action, not the largest application version. Readers may opt out of domain metadata;
-writers must preserve all domains, including domains they do not understand. Optional `commitInfo`
-may be absent unless an applicable feature requires it. Protocol and feature-transition validation
-still follows TABLE_FEATURE_REQUIREMENTS.
+**A finding must show:** Legal history, selected version, changed decision and incorrect state
+or commit provenance.
 
-**Example input (illustrative):** Version 1 has Metadata with
-`configuration = {"custom.key": "old"}`. Version 2 replaces it with otherwise valid Metadata whose
-`configuration` is empty.
+**Do not flag:** Decreasing application transaction versions. The latest action wins even then.
+Allow absent `commitInfo` unless a feature requires it. Check protocol transitions under
+`TABLE_FEATURE_REQUIREMENTS`.
 
-**Incorrect:** Merge the configuration maps and retain `custom.key` in the version-2 snapshot.
+**Example input (illustrative):** Version 1 Metadata has `configuration = {"custom.key": "old"}`.
+Version 2 replaces it with valid Metadata containing an empty configuration.
 
-**Correct:** Use version 2's complete Metadata action, including its empty configuration. The
-snapshot contains no `custom.key` entry.
+**Incorrect:** Merge the maps, retaining `custom.key`.
+
+**Correct:** Use version 2's complete Metadata with no `custom.key`.
 
 **Basis:** Delta protocol,
 [Action Reconciliation](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#action-reconciliation),

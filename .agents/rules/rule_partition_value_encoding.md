@@ -1,31 +1,25 @@
 ### PARTITION_VALUE_ENCODING
 
-**Applies when:** Reviewing serialization or parsing of `partitionValues` in the Delta log.
+**Applies when:** A change serializes or parses log `partitionValues`.
 
-**Question:** Does the column's Delta type determine its partition-value representation and
-interpretation, including nulls and the distinction between timestamps with and without time zones?
-Check the operation's documented parsing contract when assessing compatibility inputs.
+**Question:** Does conversion follow the Delta type and the operation's parsing contract?
+The protocol maps empty strings of every type to null. Preserve `TIMESTAMP_NTZ` wall time
+and fractions independently of process or reader time zone.
 
-**A finding must show:** The column type, input value or serialized string, changed conversion,
-actual value or error, and the value or accepted representation required by the applicable contract.
+**A finding must show:** Type, input, changed conversion, actual value or error and the value
+or representation the contract requires.
 
-**Do not flag:** Permitted legacy timestamp encodings, equivalent representations allowed by the
-protocol, or preserving Kernel's documented scan compatibility behavior. The protocol maps empty
-strings of every type to null. Kernel documents a Spark-compatible exception for scan: empty
-string/binary values remain empty; `PrimitiveType::parse_scalar` maps them to null. This exception
-does not change the protocol's write encoding or prescribe the behavior of other readers.
-TIMESTAMP_NTZ has no time zone; ignoring a reader time zone for that type is correct.
-For timestamps with time zones, write-side and checkpoint reconstruction may use their
-documented UTC convention.
+**Do not flag:** Equivalent permitted encodings, including legacy timestamps. For timestamps
+with time zones, writes and checkpoint reconstruction may follow their documented UTC convention.
+Kernel scans preserve empty string and binary values for Spark compatibility.
+`PrimitiveType::parse_scalar` returns null. The scan exception changes neither protocol writes
+nor other readers' obligations.
 
-**Example input (illustrative):** A TIMESTAMP_NTZ partition value is
-`2026-01-02 12:00:00.123456`.
+**Example input (illustrative):** A `TIMESTAMP_NTZ` partition holds `2026-01-02 12:00:00.123456`.
 
-**Incorrect:** Apply a local-to-UTC adjustment and serialize the partition value as
-`2026-01-02 20:00:00.123456`, changing the stored local timestamp.
+**Incorrect:** Shift to UTC and write `2026-01-02 20:00:00.123456`.
 
-**Correct:** Preserve `2026-01-02 12:00:00.123456` as a timestamp without time zone, including its
-fractional seconds, independently of the process or reader time zone.
+**Correct:** Write `2026-01-02 12:00:00.123456` unchanged.
 
 **Basis:** Delta protocol,
 [Partition Value Serialization](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization)

@@ -1,31 +1,25 @@
 ### REMOVE_ACTION_SEMANTICS
 
-**Applies when:** Reviewing Remove action fields, tombstone retention, or `dataChange` handling.
+**Applies when:** A change affects Removes, tombstone retention or `dataChange`.
 
-**Question:** Does replay apply Removes even when `dataChange` is false?
-For a Remove with `dataChange = false` in a commit, the removed records must also appear in
-Add actions in that same commit. Use `deletionTimestamp` as the deletion time for applicable
-retention rules, not replay precedence. Honor the field-presence promise made by
-`extendedFileMetadata` and any additional requirements of the table's features.
+**Question:** Does snapshot replay apply every Remove? With `dataChange = false`, Adds in the
+same commit must preserve the removed records. Use `deletionTimestamp` for applicable retention,
+never for replay order. Check feature requirements and extended metadata.
 
-**A finding must show:** A legal Remove and its surrounding commit or retention state, the
-misinterpreted field, and the resulting wrong live-file set, invalid tombstone retention, or
-protocol-invalid serialized action.
+**A finding must show:** Legal Remove and commit or retention context, the misread field and
+resulting wrong live files, incorrect retention or invalid serialized action.
 
-**Do not flag:** A streaming consumer skipping a data-preserving rearrangement under its change
-processing contract. Remove timestamps and extended metadata are optional unless an applicable
-feature requires them. When `extendedFileMetadata` is true, `partitionValues` and `size` must be
-present; otherwise their absence alone is not a defect. Checkpoint Remove actions omit `stats`
-and `tags`. Logical-file identity and replay ordering follow LATEST_ACTION_PER_LOGICAL_FILE.
+**Do not flag:** Streaming consumers skipping permitted rearrangements. Timestamps and extended
+metadata are optional unless required by a feature. Require `partitionValues` and `size` when
+`extendedFileMetadata` is true. Otherwise absence alone is fine. Checkpoint Removes omit
+`stats` and `tags`. For identity and order see `LATEST_ACTION_PER_LOGICAL_FILE`.
 
-**Example input (illustrative):** A table contains file P. A commit compacts the data by removing P
-and adding Q with the same records, setting `dataChange = false` on both actions.
+**Example input (illustrative):** Compaction removes P and adds Q with the same records in
+one commit. Both actions set `dataChange = false`.
 
-**Incorrect:** Ignore the Remove during snapshot reconstruction because its flag is false. Both
-P and Q remain live, duplicating their records.
+**Incorrect:** Skip the Remove, leaving P and Q live and duplicating rows.
 
-**Correct:** Apply the Remove and Add to snapshot membership. Only Q remains live; the flag
-identifies the commit as a data-preserving rearrangement.
+**Correct:** Apply both actions. Only Q remains live.
 
 **Basis:** Delta protocol,
 [Add File and Remove File](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#add-file-and-remove-file)

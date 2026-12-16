@@ -722,7 +722,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 | Block | Contents | Included by |
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
-| `${review_rules}` | Finding scope, known issues and review history | All roles |
+| `${review_rules}` | Finding scope, severity, known issues and review history | All roles |
 | `${applying_rules}` | Rule interpretation and citations | Protocol and both maintainer reviewers |
 | `${reviewer_result}` | Final JSON response with findings and coverage gaps | Every first-pass reviewer |
 | `${pr_description}` | PR description accuracy | `docs-reviewer` |

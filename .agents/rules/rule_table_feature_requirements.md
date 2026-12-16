@@ -1,36 +1,31 @@
 ### TABLE_FEATURE_REQUIREMENTS
 
-**Applies when:** Reviewing protocol versions, feature declarations, feature-dependent behavior,
-or feature transitions.
+**Applies when:** A change affects protocol versions, feature declarations, use or transitions.
 
-**Question:** Are `readerFeatures` and `writerFeatures` present only at reader version 3 and
-writer version 7 respectively, and required at those versions? At reader version 3, are
-reader+writer features in both lists and writer-only features only in `writerFeatures`?
-At reader versions 1-2 with writer version 7, only `writerFeatures` is present; reader support
-follows the legacy reader version's requirements.
-Does feature-dependent content have the required versions and feature declarations in that
-same table version? Do readers implement every declared reader feature and writers every reader
-and writer feature? Apply each requirement under its actual support, enablement, suspension,
-and transition conditions. Removing a feature from either list is prohibited unless its protocol
-section permits removal and the transition satisfies its requirements. Feature-removal permission
-does not imply a protocol-version downgrade.
-For example, row-tracking fresh-ID requirements depend on support and suspension even when
-`delta.enableRowTracking` is false.
+**Question:** Does each table version declare the versions and features its content requires?
 
-**A finding must show:** A legal table state or proposed transition, the affected feature and
-protocol clause, the changed declaration or condition, and the incorrect read, write, or rejection.
+- Require `readerFeatures` exactly at reader 3 and `writerFeatures` exactly at writer 7. At
+  reader 3, list reader-writer features in both and writer-only features only in `writerFeatures`.
+  With reader 1 or 2 and writer 7, only `writerFeatures` is present. Legacy reader rules apply.
+- Readers must implement every declared reader feature. Writers must implement both sets.
+  Distinguish support, enablement and suspension. Supported, unsuspended row tracking requires
+  fresh IDs even when `delta.enableRowTracking` is false.
+- For removal from either list, require explicit feature-specific permission and all transition
+  conditions. Permission to remove a feature does not authorize a version downgrade.
 
-**Do not flag:** A supported feature merely being inactive, or feature-specific removal that
-satisfies its stated requirements. Type Widening permits removal once its metadata-removal
-requirements are met, `delta.typeChanges` is absent, and `delta.enableTypeWidening` is unset.
+**A finding must show:** Legal state or proposed transition, feature clause, changed declaration
+or condition and incorrect read, write or rejection.
 
-**Example input (illustrative):** A table declares `deletionVectors` in both feature lists and has
-an Add carrying a DV. `delta.enableDeletionVectors` is false.
+**Do not flag:** Inactive supported features or permitted removals. Type Widening permits removal
+with `delta.enableTypeWidening` unset and `delta.typeChanges` absent. Removing that metadata
+requires all data files to match the schema's field types.
 
-**Incorrect:** Gate DV reads on that property and return rows deleted by the existing DV.
+**Example input (illustrative):** Both lists declare `deletionVectors`. An Add has a DV and
+`delta.enableDeletionVectors` is false.
 
-**Correct:** Apply the existing DV while reading. Use the property to decide whether a writer may
-create new DVs, as required by the feature's writer condition.
+**Incorrect:** Return deleted rows because the property is false.
+
+**Correct:** Apply the existing DV. The property gates creation of new DVs.
 
 **Basis:** Delta protocol,
 [Table Features](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#table-features),

@@ -1,38 +1,31 @@
 ### LOG_ARTIFACT_FORMAT
 
-**Applies when:** Reviewing discovery, parsing, or writing of commits, checkpoints, sidecars,
-log compactions, version checksum files, or `_last_checkpoint`.
+**Applies when:** A change discovers, reads or writes log artifacts.
 
-**Question:** Do artifact names, encodings, versions/ranges, and action placement follow the
-applicable format? Distinguish newline-delimited commit JSON from a CRC's single JSON
-object. Distinguish V1/V2 checkpoint content from classic, multipart, and UUID naming.
-For V1/V2 formats, keep `sidecar` and `checkpointMetadata` actions in V2 checkpoints, with only
-Add/Remove actions in sidecars. Check that `checkpointMetadata.version` equals the checkpoint
-version and sidecar references resolve under the table's `_delta_log/_sidecars/` directory.
-Other checkpoint formats follow their feature-specific requirements.
-A consumed compaction represents its declared commit range; a CRC describes its named version
-under the checksum-file schema. Do written `_last_checkpoint` fields describe the checkpoint
-identified by the hint?
+**Question:** Do names, encodings, versions or ranges and action placement match the format?
 
-**A finding must show:** A valid artifact the changed reader misinterprets, or an invalid artifact
-the changed writer produces, the applicable protocol clause, and the incorrect read or output.
+- Commit JSON is newline-delimited. A version checksum (CRC) is one JSON object for the named
+  version under the checksum schema. A consumed compaction represents its declared commit range.
+- Distinguish classic, multipart and UUID naming from V1/V2 content. Of these two specs, only
+  V2 permits `sidecar` and `checkpointMetadata` actions. Match `checkpointMetadata.version` to the
+  checkpoint version. Resolve sidecars under `_delta_log/_sidecars/` with only Adds and Removes
+  inside. Apply feature-specific requirements to other formats.
+- Written `_last_checkpoint` fields must describe the identified checkpoint.
 
-**Do not flag:** A classic-named checkpoint following either V1 or V2; a classic V1 checkpoint
-remains permitted on a V2-enabled table. Readers can choose among complete checkpoints for a
-version. Consuming log compactions and validating CRCs are optional; missing CRC files must not
-prevent reading an otherwise readable table. Ignoring unrecognized optional fields is legitimate.
-A rejection permitted by the existing API's documented feature or format support contract is
-legitimate. Hint applicability follows CHECKPOINT_HINT_IDENTITY; checkpoint-state completeness follows CHECKPOINT_COMPLETENESS.
+**A finding must show:** Valid input misread or invalid output produced by the change, the
+governing clause and the wrong result.
 
-**Example input (illustrative):** A V2-enabled table has a classic-named
-`00000000000000000010.checkpoint.parquet` containing `checkpointMetadata` and sidecar references.
-The reader supports V2 checkpoints.
+**Do not flag:** Classic V1 even on V2-enabled tables, choosing among complete checkpoints for a
+version, skipping optional compactions or CRC validation, ignoring unknown optional fields, or
+documented feature or format rejections. Missing CRCs must not prevent reads. Check hint use under
+`CHECKPOINT_HINT_IDENTITY` and required state under `CHECKPOINT_COMPLETENESS`.
 
-**Incorrect:** Treat the classic filename as proof of V1 content and skip the sidecars, losing
-the checkpoint's live files.
+**Example input (illustrative):** A V2-capable reader encounters a V2-enabled table's
+`00000000000000000010.checkpoint.parquet` with `checkpointMetadata` and sidecar references.
 
-**Correct:** Interpret the checkpoint content as V2 and read its referenced sidecars. The classic
-filename does not require Add/Remove actions to be inline.
+**Incorrect:** Infer V1 from the classic name and lose the live files in sidecars.
+
+**Correct:** Recognize V2 content and read the referenced sidecars.
 
 **Basis:** Delta protocol,
 [Delta Log Entries](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#delta-log-entries),

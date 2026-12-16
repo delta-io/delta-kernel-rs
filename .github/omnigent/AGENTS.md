@@ -13,6 +13,9 @@ from the trusted guidance snapshot.
   maintainers share ownership. Keep reviewer identity, common procedure, tool use and output
   instructions outside the rule. Cite only an assigned rule that produced the finding. Python
   links corroborated names to the reviewer revision.
+- Put recurring decisions in rules. Use the [shared severity criteria][severity] and explain
+  any domain-specific threshold alongside the evidence that changes the rating. Put mechanical
+  checks in code or a lint.
 - Edit the [canonical role instructions](../../.agents/skills/delta-kernel-review/references/).
   Keep role-specific investigation and handoffs there. Share an instruction only when it applies
   to every role that includes it. Keep shared blocks free of nested includes.
@@ -26,24 +29,36 @@ from the trusted guidance snapshot.
 ## Before merging a change
 
 These checks are for authors. Start with a defect the reviewer missed and a similar legitimate
-case. Explain where existing coverage falls short and remove any instructions the change replaces.
+case. Identify the instruction being replaced or the gap in existing coverage. Remove redundant
+instructions and explain any deliberate overlap between reviewers.
+
+For example, a path-only replay key can hide a live file when a commit replaces a deletion vector.
+A path-only key is correct for the final live files. The [replay rule][replay] asks for a legal
+history and the wrong result, so a reviewer can distinguish those cases.
+
+Compare the same inputs before and after a rewrite, including a defect outside the named rules.
+Check the initial findings and the ones retained after Disprove. Investigate missed defects and
+new false alarms. Report the expanded word and character counts separately from task sizes and
+retries.
 
 | Change | What to verify |
 |---|---|
-| Rule | Show the trigger, required evidence, exceptions, paired examples and public basis. |
+| Rule | Keep the trigger, evidence, exceptions, paired outcomes and public Basis links. |
 | Role | Define the responsibility, exclusions and evidence an existing role cannot supply. |
-| Input | Identify its source, trust, recipients, missing-input behavior and on-demand access. |
-| Result field | Name its consumer. Update the shared contract, validator and round-trip tests. |
+| Input | Check source, trust, recipients, modes, limits, fallback and on-demand access. |
+| Result field | Check its consumer, validation, missing-field behavior and rendering. |
 | GitHub display | Test Python rendering, location fallback, reuse and publication failure. |
 
-Inspect the expanded role and the delivered task together. Check which decisions Python makes
-and which the reviewer makes in `full`, `incremental` and `metadata_only` reviews. Verify both
-presence and absence, including clean reviews, missing inputs and retries. Use the Actions
-summary to measure each extra copy and explain any deliberate overlap.
+Inspect the expanded role and the delivered task together. Verify who received each input.
+Check which decisions Python makes and which the reviewer makes in `full`, `incremental` and
+`metadata_only` reviews. Verify both presence and absence, including clean reviews, missing inputs
+and retries. Use the Actions summary to measure each extra copy and explain any deliberate overlap.
 
 Before adding a session, check registration, dispatch capacity, quorum, retries, source
 permissions, cost and the placement of verified findings. Follow the [pre-merge tests](TESTING.md)
 for the affected paths.
 
+[severity]: ../../.agents/rules/review_rules.md#finding-severity
+[replay]: ../../.agents/rules/rule_latest_action_per_logical_file.md
 [inputs]: reviewer/README.md#how-a-subagent-task-message-is-assembled
 [result]: ../../.agents/skills/delta-kernel-review/references/shared/reviewer_result.md
