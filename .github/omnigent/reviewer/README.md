@@ -21,29 +21,94 @@ options fail the run.
 
 ## From request to publication
 
-```text
-GitHub event, /review, /review full or manual request
-    |
-    v
-[1] Python chooses a range using history, ancestry, size, paths and changed lines.
-    | full / incremental / metadata_only
-    v
-[2] Python builds each task. Only Docs can get a supplementary full patch.
-    | scope, PR data and role-specific inputs
-    v
-[3] One Omnigent orchestrator <--> selected reviewers, including Docs
-                             <--> Disprove for claims that require checking
-    | report if required reviews and checks succeed
-    v
-[4] Python validates the report, publishes findings and attempts a neutral Check.
-    |
-    +--> Confirmed publication records the baseline for the next [1].
-```
+A GitHub event, a review command or a manual request starts the workflow. GitHub Actions
+runs the Python helpers. Omnigent starts model sessions, supplies their tools and carries
+messages between them. The orchestrator assigns work and combines the results. Both
+orchestrator boxes below represent that same session.
 
-[1. Why a full review?](#repeat-reviews) ·
-[2. Who received each patch?](#how-a-subagent-task-message-is-assembled) ·
-[3. Who checked the findings?](#review-flow) ·
-[4. Which publication counts?](#github-comments-and-checks)
+[1. Review range](#repeat-reviews) ·
+[2. Task assembly](#how-a-subagent-task-message-is-assembled) ·
+[3. Reviewer sessions](#review-flow) ·
+[4. GitHub publication](#github-comments-and-checks)
+
+```text
++-------------------------------------------+     +-------------------------------------------+
+| TRUSTED WORKFLOW REVISION                 |     | GITHUB AND REFERENCE DATA                 |
++-------------------------------------------+     +-------------------------------------------+
+| Workflow, Python helpers, config.yaml,    |     | PR title, description, diff, past reviews |
+| REVIEW.md, shared rules and AGENTS.md     |     | and source from the PR and Delta          |
++-------------------------------------------+     +-------------------------------------------+
+                      | instructions and tools                          | review data
+                      +------------------------+------------------------+
+                                               v
+             +-------------------------------------------------------------------+
+             | [1] GITHUB ACTIONS WORKFLOW  /  Select the review range           |
+             +-------------------------------------------------------------------+
+             | Resolve the base and head. Check the last completed review.       |
+             | Choose a full, incremental or metadata-only review.               |
+             +-------------------------------------------------------------------+
+                                               | mode, revisions and selected changes
+                                               v
+             +-------------------------------------------------------------------+
+             | [2] GITHUB ACTIONS WORKFLOW  /  Prepare the tasks                 |
+             +-------------------------------------------------------------------+
+             | prepare_reviewer.py expands the instructions for each role.       |
+             | Python saves the PR data and patches on the Actions runner        |
+             | and starts Omnigent with the orchestrator's task.                 |
+             +-------------------------------------------------------------------+
+                                               | role instructions and initial task
+                                               v
+             +-------------------------------------------------------------------+
+             | ORCHESTRATOR MODEL SESSION                                        |
+             +-------------------------------------------------------------------+
+             | Select reviewers and write an assignment for each one.            |
+             +-------------------------------------------------------------------+
+                                               | sys_session_send with role and assignment
+                                               v
+             +-------------------------------------------------------------------+
+             | OMNIGENT DISPATCH  /  child_task.py                               |
+             +-------------------------------------------------------------------+
+             | Append shared PR data and any inputs specific to the role.        |
+             | Only Docs gets an extra full patch, and only outside full mode.   |
+             +-------------------------------------------------------------------+
+                                               | one task per selected reviewer
+                                               v
+             +-------------------------------------------------------------------+
+             | [3] REVIEWER SUBAGENTS  /  Separate model sessions                |
+             +-------------------------------------------------------------------+
+             | All modes       Docs checks the PR title and description.         |
+             | Code reviews    Claude maintainer and Codex maintainer            |
+             |                 Specialists as needed for architecture, tests,    |
+             |                 Delta protocol and error validity                 |
+             +-------------------------------------------------------------------+
+                                               | findings and coverage gaps
+                                               v
++-----------------------------------------------------+     +---------------------------------+
+| ORCHESTRATOR MODEL SESSION                          |     | CHECKER SUBAGENT                |
++-----------------------------------------------------+     +---------------------------------+
+| Merge duplicates and keep all reporters.            |     | disprove-reviewer               |
+| Send one batch of claims that need checking.        |---->| Check evidence and scope.       |
+| Apply the verdicts and write the final report.      |<----| Return a verdict per claim.     |
++-----------------------------------------------------+     +---------------------------------+
+                                               | report if required checks pass
+                                               v
+             +-------------------------------------------------------------------+
+             | [4] GITHUB ACTIONS WORKFLOW  /  Validate and publish              |
+             +-------------------------------------------------------------------+
+             | Validate the report. Post or reuse finding comments and update    |
+             | the main comment. Attempt a neutral AI Review Summary Check.      |
+             +-------------------------------------------------------------------+
+                                               |
+                      +------------------------+------------------------+
+                      v                                                 v
++-------------------------------------------+     +-------------------------------------------+
+| GITHUB  /  Conversation and Files changed |     | GITHUB  /  Checks                         |
++-------------------------------------------+     +-------------------------------------------+
+| The main comment links to discussions.    |     | The Check shows the review or explains    |
+| Its completion stamp lets the next review |     | why it was unavailable. The Check alone   |
+| reuse the base and head in step [1].      |     | cannot establish a review baseline.       |
++-------------------------------------------+     +-------------------------------------------+
+```
 
 Open the **AI PR Review** Actions run summary for the mode, deciding reason, revisions and input
 sizes. Compare the prepared orchestrator task with actual child send attempts. Role instructions
@@ -92,23 +157,48 @@ Omnigent can deliver a Reviewer result or Checker result inside a tool-result me
 
 ## Review flow
 
-The orchestrator stays in one session. Each [reviewer](#reviewer-roles) and the Checker runs in
-a separate session. The orchestrator decides whether each assignment was performed.
+In [step 3](#from-request-to-publication), Omnigent gives each [reviewer](#reviewer-roles)
+and the Checker a separate session. The orchestrator decides whether each reviewer completed its
+assignment and whether the results meet the requirements for the selected mode.
 
 ```text
-Orchestrator dispatches first-pass reviewers
-    +-- full or incremental --> Docs, both maintainers and relevant specialists
-    |                           Require a maintainer and one other distinct role.
-    +-- metadata_only --------> Require Docs to check the title and description.
-    v
-Wait for all results. Retry failed roles one at a time, once each with a fresh title.
-    +-- Required coverage missing? --------------------> INCOMPLETE
-    v
-Merge duplicates and preserve all reporters.
-    +-- Checking required? --> One batch to Disprove
-    |                          Missing verdict? -------> INCOMPLETE
-    v
-Apply verdicts and scope, assign severity and return one report for publication.
+                                Which review mode did Python select?
+                      +------------------------+------------------------+
+                      v                                                 v
++-------------------------------------------+     +-------------------------------------------+
+| FULL OR INCREMENTAL  /  Code review       |     | METADATA_ONLY  /  PR text review          |
++-------------------------------------------+     +-------------------------------------------+
+| Send Docs, both maintainers and relevant  |     | Ask Docs to check the title and           |
+| specialists their assignments.            |     | description against the full PR patch.    |
+|                                           |     |                                           |
+| Require a maintainer and one other role.  |     | Require a completed Docs review.          |
++-------------------------------------------+     +-------------------------------------------+
+                      |                                                 |
+                      +------------------------+------------------------+
+                                               v
+             +-------------------------------------------------------------------+
+             | ORCHESTRATOR  /  Count completed reviews                          |
+             +-------------------------------------------------------------------+
+             | Wait for all results. Retry failed roles one at a time, once      |
+             | each with a fresh title. Count only usable results.               |
+             +-------------------------------------------------------------------+
+                                               |
+                                               +--- Too few reviewers ----> INCOMPLETE
+                                               v
+             +-------------------------------------------------------------------+
+             | ORCHESTRATOR  /  Check the findings                               |
+             +-------------------------------------------------------------------+
+             | Merge duplicates and keep all reporters. If any claim requires    |
+             | checking, send one batch to Disprove and wait for its verdicts.   |
+             +-------------------------------------------------------------------+
+                                               |
+                                               +--- Missing verdict ------> INCOMPLETE
+                                               v
+             +-------------------------------------------------------------------+
+             | ORCHESTRATOR  /  Write the report                                 |
+             +-------------------------------------------------------------------+
+             | Apply verdicts, decide scope and severity, and disclose any gaps. |
+             +-------------------------------------------------------------------+
 ```
 
 Code reviews involving errors or public fallible APIs include
@@ -134,16 +224,16 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 ```text
 +--------------------------------+                    +---------------------------------------+
 | REVIEWER OR CHECKER SUBAGENT   | -- tool call ----> | READ-ONLY PYTHON SOURCE TOOLS         |
-| Choose file and line range.    |                    | Read from selected source tree.       |
+| Choose file and line range.    |                    | Read from the selected repository.    |
 | Read returned numbered lines.  | <-- tool result -- | Return numbered text or an error.     |
 +--------------------------------+                    +---------------------------------------+
-                                                                          | repository selector
-              +--------------------------------+--------------------------+-----+
-              v                                v                                v
-+---------------------------+    +---------------------------+    +---------------------------+
-| repository: pr            |    | repository: delta         |    | repository: guidance      |
-| Reviewed PR head          |    | Delta reference source    |    | Trusted workflow revision |
-+---------------------------+    +---------------------------+    +---------------------------+
+                                                                          | repository
+           +-----------------------+-----------------------+--------------+--------+
+           v                       v                       v                       v
++---------------------+ +---------------------+ +---------------------+ +---------------------+
+| pr                  | | delta               | | guidance            | | patch               |
+| Reviewed PR head    | | Delta source        | | Trusted Markdown    | | PR change patch     |
++---------------------+ +---------------------+ +---------------------+ +---------------------+
 ```
 
 To check a deleted line outside the update, search `repository="patch"` for the old text and
@@ -270,24 +360,38 @@ workflow with the effective review base and head. Legacy GitHub reviews need the
 matching commit metadata. Individual finding comments and ordinary issue comments are ignored.
 A newer incomplete main comment prevents reuse of an older baseline.
 
-Once [the effective base](#pr-change-patch-and-stacked-prs) is known,
-[`select_review_diff()`](../review_incremental.py) takes the first matching exit.
+In [step 1](#from-request-to-publication), the workflow first resolves the
+[effective base](#pr-change-patch-and-stacked-prs). Then
+[`select_review_diff()`](../review_incremental.py) checks the conditions below in order.
+The first match determines the review mode.
 
 ```text
-Effective PR base and current head
-  +-- /review full or manual full override? -------------> full (explicit_full)
-  +-- No trusted completed baseline? --------------------> full (no_baseline)
-  +-- Effective base changed? ---------------------------> full (base_changed)
-  +-- Same reviewed head? -------------------------------> metadata_only (unchanged_revision)
-  v
-Compare previous reviewed head to current head
-  +-- Unverified ancestry, merge, incomplete compare? ---> full
-  +-- Missing file metadata or more than 20 files? ------> full
-  +-- Dependency, wire format, rename or removal? -------> full
-  +-- More than 200 added and removed lines combined? ---> full
-  +-- Changed text looks like a Rust declaration? -------> full (rust_declaration)
-  v
-incremental (eligible_update)
++---------------------------------------------------------------------------------------------+
+| BASELINE  /  Check the effective PR base and head against the last completed review         |
++---------------------------------------------------------------------------------------------+
+| /review full or manual full override? ----------------> full (explicit_full)                |
+| No trusted completed review? -------------------------> full (no_baseline)                  |
+| Different base? --------------------------------------> full (base_changed)                 |
+| Same head? -------------------------------------------> metadata_only (unchanged_revision)  |
++---------------------------------------------------------------------------------------------+
+                                               | same base, new head
+                                               v
++---------------------------------------------------------------------------------------------+
+| UPDATE  /  Compare the last reviewed head with the current head                             |
++---------------------------------------------------------------------------------------------+
+| Unverified ancestry, merge or incomplete comparison? -> full                                |
+| Missing file metadata or more than 20 files? ---------> full                                |
+| Dependency, wire format, rename or removal? ----------> full                                |
+| More than 200 additions and deletions combined? ------> full                                |
+| Changed text looks like a Rust declaration? ----------> full (rust_declaration)             |
++---------------------------------------------------------------------------------------------+
+                                               | no full-review condition matched
+                                               v
+                       +-----------------------------------------------+
+                       | INCREMENTAL  /  eligible_update               |
+                       +-----------------------------------------------+
+                       | Review the update since the last review.      |
+                       +-----------------------------------------------+
 ```
 
 A comparison at GitHub's 300-file limit or missing a patch for changed files is incomplete.
@@ -323,24 +427,50 @@ preserved. Review-range selection uses the complete original description before 
 
 ## GitHub comments and Checks
 
+In [step 4](#from-request-to-publication), the workflow publishes the review on GitHub.
+The main Conversation comment records which revision the next review can use. The workflow
+can still post a neutral Check if comment publication fails.
+
 ```text
-Python validates the orchestrator report
-    +-- Missing or invalid? ---------> Review unavailable, no baseline
-    v
-For each retained in-scope finding
-    +-- Matching discussion? --------> Reuse its confirmed URL
-    +-- Valid inline location? ------> Post on the changed line
-    +-- Otherwise -------------------> Post in Conversation
-    v
-Update the main comment with confirmed links
-    +-- Unconfirmed delivery? -------> No new completion stamp
-    +-- All deliveries confirmed? ---> Record the reviewed base and head
+             +-------------------------------------------------------------------+
+             | GITHUB ACTIONS  /  Validate the orchestrator report               |
+             +-------------------------------------------------------------------+
+             | Check the run markers and the structure of the JSON payload.      |
+             +-------------------------------------------------------------------+
+                                               |
+                                               +--- Invalid or missing report ---> UNAVAILABLE
+                                               v
+        +-----------------------------------------------------------------------------+
+        | PUBLISHER  /  finding_publication.py                                        |
+        +-----------------------------------------------------------------------------+
+        | Create or reuse the main comment. Process in-scope findings.                |
+        |                                                                             |
+        | Matching bot discussion? --------------> Reuse its confirmed URL.           |
+        | Valid inline location? ----------------> Post on the changed line.          |
+        | No location or explicit rejection? ----> Post in Conversation.              |
+        | Write outcome unknown? ----------------> Leave delivery unconfirmed.        |
+        +-----------------------------------------------------------------------------+
+                                               | confirmed links and any posting errors
+                                               v
+        +-----------------------------------------------------------------------------+
+        | PUBLISHER  /  Update the main Conversation comment                          |
+        +-----------------------------------------------------------------------------+
+        | Add the completion stamp only after confirming every finding.               |
+        | A clean review with no findings also gets a stamp.                          |
+        +-----------------------------------------------------------------------------+
+                                               |
+                      +------------------------+------------------------+
+                      v                                                 v
++-------------------------------------------+     +-------------------------------------------+
+| COMPLETED REVIEW                          |     | INCOMPLETE REVIEW                         |
++-------------------------------------------+     +-------------------------------------------+
+| The next run can use the stamped base     |     | A main comment without a stamp blocks     |
+| and head to select the update.            |     | reuse of an older review.                 |
++-------------------------------------------+     +-------------------------------------------+
 ```
 
-Only a successfully published main comment with the workflow's revision stamp can establish
-the next baseline. A clean review can advance it. A `metadata_only` review reuses the verified
-base and head. The neutral Check alone cannot establish publication.
-
+A `metadata_only` review reuses the verified base and head. See [Repeat reviews](#repeat-reviews)
+for how the workflow uses that stamp.
 
 | Term | GitHub object and visible location |
 | --- | --- |
@@ -557,12 +687,39 @@ check rule identity, required sections, unique assignment, and complete expansio
 
 ## How a subagent task message is assembled
 
+In [step 2](#from-request-to-publication), Python prepares the inputs for each role.
+In the [incremental review example](#repeat-reviews), E is the PR base, B is the last reviewed
+head and D is the current head. Every reviewer gets the update B...D. Only Docs also gets
+E...D to check the PR title and description.
+
 ```text
-Incremental assignment + scope, history, PR metadata and B...D
-    +-- Docs -------------> add full E...D for title and description verification
-    +-- Each maintainer --> include trusted root AGENTS.md before shared data
-    +-- Other reviewers --> update only
-    +-- Disprove ---------> assignment includes candidate evidence
++-------------------------------------------+     +-------------------------------------------+
+| ORCHESTRATOR  /  sys_session_send         |     | ACTIONS RUNNER  /  Files on disk          |
++-------------------------------------------+     +-------------------------------------------+
+| Select a role and write its assignment.   |     | Shared PR text, maintainer guidance,      |
+| For Disprove, include the claims.         |     | review mode and the full PR patch.        |
++-------------------------------------------+     +-------------------------------------------+
+                      | role and assignment                             | task inputs
+                      +------------------------+------------------------+
+                                               v
+       +-------------------------------------------------------------------------------+
+       | DISPATCH HOOK  /  child_task.py                                               |
+       +-------------------------------------------------------------------------------+
+       | append_child_task_body() builds the first message in this order.              |
+       |                                                                               |
+       | 1. Assignment       Written by the orchestrator                               |
+       | 2. Guidance         Maintainers only, trusted root AGENTS.md                  |
+       | 3. Shared PR text   Scope, history, PR metadata, description and update B...D |
+       | 4. Full patch       Docs only, E...D for the title and description check      |
+       +-------------------------------------------------------------------------------+
+                                               | assembled task message
+                                               v
+       +-------------------------------------------------------------------------------+
+       | OMNIGENT  /  One session per reviewer                                         |
+       +-------------------------------------------------------------------------------+
+       | Load the role's expanded REVIEW.md as instructions.                           |
+       | Deliver the assembled task as the first message.                              |
+       +-------------------------------------------------------------------------------+
 ```
 
 Each session gets its own expanded role instructions. This table shows automatic inputs for
