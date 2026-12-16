@@ -8,9 +8,9 @@ and the [writing standards](CLAUDE.md) when editing guide pages.
 
 Update a guide page in the same PR as a user-visible change to the workflow it teaches. Fix examples
 affected by API changes in that PR. Before a release, review the changes since the commit recorded
-in [LAST_VALIDATED.md](LAST_VALIDATED.md) and update affected guide pages and the
-[operation support matrix](../operation-support.md), including changed conditions behind unchanged
-support cells. Advance that record only after reviewing the full range.
+in [LAST_VALIDATED.md](LAST_VALIDATED.md) and update affected guide pages and the [operation support
+matrix](src/reference/operation-support.md), including changed conditions behind unchanged support
+cells. Advance that record only after reviewing the full range.
 
 ## prerequisites
 

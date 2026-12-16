@@ -82,7 +82,8 @@ Kernel commits file actions and metadata; connectors supply row processing and f
 - **CREATE TABLE** creates an empty table or one with initial data, schema, features, and
   properties.
 - **INSERT** adds new data files without removing existing files or updating deletion vectors.
-  The connector produces the data; Kernel commits the file additions.
+  The connector produces the data; Kernel commits the file additions. Overwriting inserts
+  (`INSERT OVERWRITE`, `replaceWhere`) remove files and follow the Remove files / update DVs column.
 - **Remove files / update DVs** records data-changing file removals or deletion-vector updates,
   optionally with replacement files (`dataChange=true`). A DV marks deleted rows within a file.
   These are building blocks for connector-side DELETE, UPDATE, and MERGE.
@@ -109,9 +110,10 @@ history, or schedule maintenance.
 
 - Snapshot construction does not imply scan, replay-backed metadata, or write support.
 - Apply the original row filter after reading; see [filter pushdown][filters].
-- The scan column covers ordinary scan metadata. Reusing cached scan metadata rejects supplied
-  timezones on `TIMESTAMP` partition columns. Declarative scans require `declarative-plans` and a
-  plan executor, and reject adaptive-metadata checkpoint actions and those timezone requests.
+- For `TIMESTAMP` partitions, a supplied timezone makes ordinary scans omit per-file row transforms;
+  your connector must reconstruct logical rows. Cached and declarative scans reject that timezone
+  option; declarative scans also reject adaptive-metadata checkpoint actions and require
+  `declarative-plans` and a plan executor. See [scan metadata][scan-metadata].
 - [Incremental scans][incremental] require original commits; follow the guide's fallback rules.
 - [CDF][cdf] requires retained compatible history and identical logical schemas across the checked
   versions. Schema evolution within the range can prevent CDF reads even when snapshot scans work.
@@ -267,7 +269,7 @@ CDF reads inherit the [row-tracking CDF restriction][rt-c].
 
 Name and ID modes require valid field annotations. Connectors must read with the physical schema
 and column identities, then map back to logical names. Scan metadata supplies per-file transforms
-unless they were disabled.
+unless they were disabled or omitted; see [scan metadata][scan-metadata].
 
 #### Column mapping: CDF
 
@@ -477,23 +479,30 @@ The [Delta protocol](https://github.com/delta-io/delta/blob/master/PROTOCOL.md) 
 feature combinations and connector obligations. This page describes Kernel's available operations
 within those requirements; it is not a substitute for the protocol or a performance guarantee.
 
-[incremental]: user-guide/src/reading/incremental_scan.md
-[cdf]: user-guide/src/reading/change_data_feed.md
-[create-table]: user-guide/src/writing/create_table.md
-[create-features]: user-guide/src/writing/create_table.md#auto-enabled-features
-[alter-table]: user-guide/src/writing/alter_table.md
-[properties]: user-guide/src/writing/alter_table.md#setting-table-properties
-[append]: user-guide/src/writing/append.md
-[remove-files]: user-guide/src/writing/removing_files.md
-[domains]: user-guide/src/writing/domain_metadata.md
-[idempotent]: user-guide/src/writing/idempotent_writes.md
-[checkpointing]: user-guide/src/maintenance/checkpointing.md
-[checksums]: user-guide/src/maintenance/version_checksums.md
-[log-compaction]: user-guide/src/maintenance/checkpointing.md#log-compaction
-[constraints]: user-guide/src/writing/check_constraints.md
-[defaults]: user-guide/src/writing/column_defaults.md
-[generated]: user-guide/src/writing/generated_columns.md
-[filters]: user-guide/src/reading/filter_pushdown.md
+## What's next
+
+- [Read files with scan metadata][scan-metadata].
+- [Write data files][append].
+- [Create checkpoints][checkpointing].
+
+[scan-metadata]: ../reading/scan_metadata.md
+[incremental]: ../reading/incremental_scan.md
+[cdf]: ../reading/change_data_feed.md
+[create-table]: ../writing/create_table.md
+[create-features]: ../writing/create_table.md#auto-enabled-features
+[alter-table]: ../writing/alter_table.md
+[properties]: ../writing/alter_table.md#setting-table-properties
+[append]: ../writing/append.md
+[remove-files]: ../writing/removing_files.md
+[domains]: ../writing/domain_metadata.md
+[idempotent]: ../writing/idempotent_writes.md
+[checkpointing]: ../maintenance/checkpointing.md
+[checksums]: ../maintenance/version_checksums.md
+[log-compaction]: ../maintenance/checkpointing.md#log-compaction
+[constraints]: ../writing/check_constraints.md
+[defaults]: ../writing/column_defaults.md
+[generated]: ../writing/generated_columns.md
+[filters]: ../reading/filter_pushdown.md
 
 [inv]: operation-support.md#invariants
 [def]: operation-support.md#column-defaults

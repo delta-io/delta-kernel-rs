@@ -14,6 +14,7 @@
 - [The Engine Trait](./concepts/engine_trait.md)
 - [Schemas and Data Types](./concepts/schema_and_types.md)
 - [Feature Flags](./concepts/feature_flags.md)
+- [Table feature and operation support](./reference/operation-support.md)
 
 # Reading Tables
 

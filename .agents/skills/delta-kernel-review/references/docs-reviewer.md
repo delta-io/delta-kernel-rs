@@ -44,8 +44,8 @@ Review all documentation touched by or relevant to recent code changes in the PR
 
 5. **Check operation support changes**: When code changes add or remove a table feature, or change
    feature support, operation restrictions, or connector obligations, read
-   `docs/operation-support.md` at the reviewed PR revision, even when the Markdown file is
-   unchanged in the diff.
+   `docs/user-guide/src/reference/operation-support.md` at the reviewed PR revision, even when the
+   Markdown file is unchanged in the diff.
    - Trace the affected operation's validation and execution paths, not just generic feature
      registry support markers.
    - Compare the changed behavior with the affected cells and caveats, including relevant table
