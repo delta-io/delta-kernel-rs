@@ -59,9 +59,9 @@ pub(crate) fn evolve_to_target_schema(
     table_config: &TableConfiguration,
     target: &StructType,
 ) -> Result<TableConfiguration> {
-    let current = table_config.logical_schema();
-    let context = EvolutionContext::try_new(table_config, &current)?;
-    let (evolved_schema, new_max_column_id) = evolve_schema(&current, target, &context)?;
+    let current_schema = table_config.logical_schema_ref();
+    let context = EvolutionContext::try_new(table_config)?;
+    let (evolved_schema, new_max_column_id) = evolve_schema(current_schema, target, &context)?;
     let evolved = build_evolved_table_config(table_config, evolved_schema, new_max_column_id)?;
     evolved.ensure_operation_supported(Operation::Write)?;
     Ok(evolved)
@@ -81,7 +81,8 @@ struct EvolutionContext<'a> {
 }
 
 impl<'a> EvolutionContext<'a> {
-    fn try_new(table_config: &'a TableConfiguration, current: &'a StructType) -> Result<Self> {
+    fn try_new(table_config: &'a TableConfiguration) -> Result<Self> {
+        let current_schema = table_config.logical_schema_ref();
         let column_mapping_mode = table_config.column_mapping_mode();
         require!(
             column_mapping_mode != ColumnMappingMode::None,
@@ -105,9 +106,9 @@ impl<'a> EvolutionContext<'a> {
         // A writer that does not obey the protocol can leave the property lower than an ID in
         // the schema. Use the larger value.
         let current_max_column_id =
-            stored_max_column_id.max(find_max_column_id_in_schema(current).unwrap_or(0));
+            stored_max_column_id.max(find_max_column_id_in_schema(current_schema).unwrap_or(0));
         let mut current_physical_names = HashSet::new();
-        try_for_each_schema_field(current, &mut |field| {
+        try_for_each_schema_field(current_schema, &mut |field| {
             current_physical_names.insert(field.physical_name(column_mapping_mode));
             Ok(())
         })?;
@@ -132,10 +133,10 @@ impl<'a> EvolutionContext<'a> {
     }
 }
 
-/// Validates the change from `current` to `target`. Returns the new schema, and the new
+/// Validates the change from `current_schema` to `target`. Returns the new schema, and the new
 /// `maxColumnId` if it changes.
 fn evolve_schema(
-    current: &StructType,
+    current_schema: &StructType,
     target: &StructType,
     context: &EvolutionContext<'_>,
 ) -> Result<(SchemaRef, Option<i64>)> {
@@ -149,10 +150,10 @@ fn evolve_schema(
         );
         Ok(())
     })?;
-    let diff = SchemaDiff::try_new(current, target)
+    let diff = SchemaDiff::try_new(current_schema, target)
         .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
     validate_schema_diff(context, &diff)?;
-    validate_unchanged_metadata(current, target)?;
+    validate_unchanged_metadata(current_schema, target)?;
 
     let evolved_schema = Arc::new(target.clone());
     validate_schema(
