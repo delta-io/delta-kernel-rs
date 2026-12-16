@@ -8,7 +8,9 @@ use std::borrow::Cow;
 use url::Url;
 
 use crate::path_encoding::{uri_encode_path, with_trailing_slash};
-use crate::uri_reference::{scheme_len, uri_decode_location, uri_encode_location};
+use crate::uri_reference::{
+    has_uri_safe_prefix, scheme_len, uri_decode_location, uri_encode_location,
+};
 use crate::utils::{require, to_file_size};
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -55,6 +57,11 @@ pub(crate) fn raw_amt_location_from_uri(uri: &str) -> KernelResult<String> {
     let invalid =
         |reason: &str| KernelError::generic(format!("Invalid absolute URI {uri:?}: {reason}"));
     require!(scheme_len(uri).is_some(), invalid("no URI scheme"));
+    // The prefix is stored as written, so reject one the read path would not accept back.
+    require!(
+        has_uri_safe_prefix(uri),
+        invalid("its scheme or authority has characters a URI does not allow there")
+    );
     let url = Url::parse(uri).map_err(|e| invalid(&e.to_string()))?;
     require!(
         url.query().is_none() && url.fragment().is_none(),
@@ -164,6 +171,15 @@ fn encode_and_join(path: &str, table_root: &Url) -> KernelResult<Url> {
             "Failed to resolve relative AMT location {path:?} against table root {base}: {e}"
         ))
     })
+}
+
+/// Rejects an AMT location that is neither absolute nor table-relative (see
+/// [`validate_table_relative`]) or that has a `.` or `..` segment (see [`reject_dot_segments`]).
+pub(crate) fn validate_amt_location(location: &str) -> KernelResult<()> {
+    if scheme_len(location).is_none() {
+        validate_table_relative(location)?;
+    }
+    reject_dot_segments(location)
 }
 
 /// Rejects a `path` containing a `.` or `..` segment: the Iceberg V4 path spec does not support
@@ -359,6 +375,10 @@ mod tests {
     #[case::query("s3://bucket/dv.bin?x=1", "query or fragment")]
     #[case::fragment("s3://bucket/dv.bin#x", "query or fragment")]
     #[case::invalid_utf8("s3://bucket/%FF.bin", "not valid UTF-8")]
+    #[case::space_in_userinfo(
+        "abfss://my container@acct.dfs.core.windows.net/dv.bin",
+        "characters a URI does not allow"
+    )]
     fn test_raw_amt_location_from_uri_errors(#[case] uri: &str, #[case] message: &str) {
         assert_result_error_with_message(raw_amt_location_from_uri(uri), message);
     }
