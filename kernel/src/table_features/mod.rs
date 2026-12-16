@@ -1055,50 +1055,9 @@ impl TableFeature {
     #[cfg(test)]
     pub(crate) const EMPTY_LIST: Vec<TableFeature> = vec![];
 
+    /// Returns whether the feature is reader-writer, writer-only, or unknown to Kernel.
     pub(crate) fn feature_type(&self) -> FeatureType {
-        match self {
-            TableFeature::CatalogManaged
-            | TableFeature::CatalogOwnedPreview
-            | TableFeature::ColumnMapping
-            | TableFeature::DeletionVectors
-            | TableFeature::TimestampWithoutTimezone
-            | TableFeature::TypeWidening
-            | TableFeature::TypeWideningPreview
-            | TableFeature::V2Checkpoint
-            | TableFeature::VacuumProtocolCheck
-            | TableFeature::VariantType
-            | TableFeature::VariantTypePreview
-            | TableFeature::VariantShredding
-            | TableFeature::VariantShreddingPreview
-            | TableFeature::FileType
-            | TableFeature::FileTypePreview
-            | TableFeature::AdaptiveMetadataPreview
-            | TableFeature::AdaptiveMetadata
-            | TableFeature::AdaptiveMetadataDev
-            | TableFeature::GeospatialType => FeatureType::ReaderWriter,
-            TableFeature::AppendOnly
-            | TableFeature::DomainMetadata
-            | TableFeature::Invariants
-            | TableFeature::RowTracking
-            | TableFeature::CheckConstraints
-            | TableFeature::CheckpointProtection
-            | TableFeature::ChangeDataFeed
-            | TableFeature::GeneratedColumns
-            | TableFeature::IdentityColumns
-            | TableFeature::InCommitTimestamp
-            | TableFeature::IcebergCompatV1
-            | TableFeature::IcebergCompatV2
-            | TableFeature::IcebergCompatV3
-            | TableFeature::IcebergNativeV4Preview
-            | TableFeature::IcebergNativeV4
-            | TableFeature::IcebergNativeV4Dev
-            | TableFeature::ClusteredTable
-            | TableFeature::MaterializePartitionColumns => FeatureType::WriterOnly,
-            TableFeature::AllowColumnDefaults
-            | TableFeature::Collations
-            | TableFeature::CollationsPreview => FeatureType::WriterOnly,
-            TableFeature::Unknown(_) => FeatureType::Unknown,
-        }
+        self.info().feature_type
     }
 
     /// Returns true if this feature can be inferred from a legacy reader protocol version.
@@ -1700,16 +1659,5 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(feature.is_load_only(), expected, "{feature}");
-    }
-
-    #[test]
-    fn feature_type_matches_info() {
-        for feature in TableFeature::iter() {
-            assert_eq!(
-                feature.feature_type(),
-                feature.info().feature_type,
-                "{feature}"
-            );
-        }
     }
 }
