@@ -746,6 +746,7 @@ mod tests {
         SET_TABLE_FEATURE_SUPPORTED_VALUE,
         "during UPDATE TABLE"
     )]
+    #[case::not_a_signal(ENABLE_DELETION_VECTORS, "true", "is not a feature signal")]
     fn feature_signal_resolution_rejects_invalid_inputs(
         #[case] key: &str,
         #[case] value: &str,
@@ -899,6 +900,28 @@ mod tests {
             prepare(&before, after, &[]),
             "reserved for Change Data Feed",
         );
+    }
+
+    #[test]
+    fn validate_universal_format_accepts_iceberg_with_one_compat_version() {
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_flat_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_properties([
+                (UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg"),
+                (ENABLE_ICEBERG_COMPAT_V2, "true"),
+            ])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_reader_features([TableFeature::ColumnMapping])
+                    .with_writer_features([
+                        TableFeature::IcebergCompatV2,
+                        TableFeature::ColumnMapping,
+                    ])
+                    .build(),
+            )
+            .build();
+        validate_universal_format(&config).unwrap();
     }
 
     #[test]
@@ -1183,6 +1206,15 @@ mod tests {
         ],
         "cannot be enabled while 'delta.rowTrackingSuspended' is 'true'"
     )]
+    #[case::v3_with_v1(
+        &[
+            (ENABLE_ICEBERG_COMPAT_V3, "true"),
+            (COLUMN_MAPPING_MODE, "name"),
+            (ENABLE_ROW_TRACKING, "true"),
+            (ENABLE_ICEBERG_COMPAT_V1, "true"),
+        ],
+        "IcebergCompatV3 cannot be enabled together with 'delta.enableIcebergCompatV1'"
+    )]
     fn validate_iceberg_compat_property_dependencies_rejects_invalid_metadata(
         #[case] props: &[(&str, &str)],
         #[case] expected: &str,
@@ -1193,6 +1225,23 @@ mod tests {
             validate_iceberg_compat_property_dependencies(&table_config, &metadata),
             expected,
         );
+    }
+
+    #[rstest]
+    #[case::v2(&[(ENABLE_ICEBERG_COMPAT_V2, "true"), (COLUMN_MAPPING_MODE, "name")])]
+    #[case::v3(
+        &[
+            (ENABLE_ICEBERG_COMPAT_V3, "true"),
+            (COLUMN_MAPPING_MODE, "id"),
+            (ENABLE_ROW_TRACKING, "true"),
+        ]
+    )]
+    fn validate_iceberg_compat_property_dependencies_accepts_valid_metadata(
+        #[case] props: &[(&str, &str)],
+    ) {
+        let table_config = iceberg_compat_config_with(props);
+        validate_iceberg_compat_property_dependencies(&table_config, &metadata_with(props))
+            .unwrap();
     }
 
     #[rstest]
