@@ -769,6 +769,11 @@ fn test_create_table_with_iceberg_compat_v2_signal_alone_supports_it_without_ena
     let table_config = snapshot.table_configuration();
     assert!(table_config.is_feature_supported(&TableFeature::IcebergCompatV2));
     assert!(table_config.is_feature_supported(&TableFeature::ColumnMapping));
+    // Readers must see column mapping too, so it is listed on both sides.
+    let protocol = table_config.protocol();
+    for features in [protocol.reader_features(), protocol.writer_features()] {
+        assert!(features.is_some_and(|f| f.contains(&TableFeature::ColumnMapping)));
+    }
     assert!(!table_config.is_feature_enabled(&TableFeature::IcebergCompatV2));
     assert_eq!(table_config.column_mapping_mode(), ColumnMappingMode::None);
     assert!(
