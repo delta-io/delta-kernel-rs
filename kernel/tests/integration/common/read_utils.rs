@@ -6,6 +6,8 @@ use std::sync::Arc;
 use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use delta_kernel::scan::Scan;
+use delta_kernel::scan::state::ScanFile;
 use delta_kernel::schema::MetadataColumnSpec;
 use delta_kernel::{Engine, Result, Snapshot};
 use test_utils::read_scan;
@@ -37,4 +39,20 @@ pub fn read_parquet_file(path: &std::path::Path) -> RecordBatch {
         .expect("failed to build parquet reader");
     let batches: Vec<RecordBatch> = reader.map(|b| b.unwrap()).collect();
     concat_batches(&batches[0].schema(), &batches).expect("failed to concat batches")
+}
+
+/// Collects scan-file paths in replay order.
+pub fn collect_scan_paths(
+    scan: &Scan,
+    engine: &dyn Engine,
+) -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
+    fn push_path(paths: &mut Vec<String>, scan_file: ScanFile) {
+        paths.push(scan_file.path);
+    }
+
+    let mut paths: Vec<String> = Vec::new();
+    for sm in scan.scan_metadata(engine)? {
+        paths = sm?.visit_scan_files(paths, push_path)?;
+    }
+    Ok(paths)
 }

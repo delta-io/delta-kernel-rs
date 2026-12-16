@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Literal
 
-Repository = Literal["pr", "delta", "guidance"]
+Repository = Literal["pr", "delta", "guidance", "patch"]
 
 _ROOT_ENV = {
     "pr": "PR_SOURCE_ROOT",
@@ -22,7 +23,7 @@ _MAX_SCANNED_FILES = 20_000
 def _source_root(repository: Repository) -> Path:
     env_name = _ROOT_ENV.get(repository)
     if env_name is None:
-        raise ValueError("repository must be 'pr', 'delta', or 'guidance'")
+        raise ValueError("repository must be 'pr', 'delta', 'guidance', or 'patch'")
     raw_root = os.environ.get(env_name)
     if not raw_root:
         raise ValueError(f"{env_name} is not configured")
@@ -33,6 +34,17 @@ def _source_root(repository: Repository) -> Path:
 
 
 def _resolve(repository: Repository, path: str, *, allow_root: bool = False) -> tuple[Path, Path]:
+    # The placement patch beside pr_diff.txt can include inherited changes. Even a recursive
+    # search with no path must start at the effective patch file, never its parent directory.
+    if repository == "patch":
+        if path != "pr_diff.txt" and not (allow_root and path == ""):
+            raise ValueError("patch exposes only pr_diff.txt")
+        target = Path(os.environ.get("PR_PATCH_FILE", ""))
+        if target.name != "pr_diff.txt" or target.is_symlink() or not target.is_file():
+            raise ValueError("effective PR patch is unavailable")
+        target = target.resolve(strict=True)
+        return target.parent, target
+
     root = _source_root(repository)
     relative = PurePosixPath(path)
     if relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts:
@@ -76,6 +88,17 @@ def _lines(text: str) -> list[str]:
     return [line.removesuffix("\r") for line in lines]
 
 
+def _patch_lines(path: Path) -> Iterator[str]:
+    """Stream the effective diff, which can combine many individually small files."""
+    if path.stat().st_size > _MAX_SCANNED_BYTES:
+        raise ValueError(f"patch exceeds the {_MAX_SCANNED_BYTES}-byte scan limit")
+    with path.open("rb") as patch:
+        for line in patch:
+            if b"\x00" in line:
+                raise ValueError("binary files are not supported")
+            yield line.removesuffix(b"\n").removesuffix(b"\r").decode("utf-8", errors="replace")
+
+
 def _iter_files(root: Path, target: Path) -> Iterator[Path]:
     candidates = [target] if target.is_file() else target.rglob("*")
     for candidate in candidates:
@@ -103,8 +126,8 @@ def read_source_file(
     produces an error that names the line to continue from.
 
     Args:
-        repository: Read from the PR checkout, Delta reference, or trusted guidance snapshot.
-        path: Repository-relative POSIX path to a text file.
+        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        path: Repository-relative POSIX path to a text file. For patch, use pr_diff.txt.
         start_line: First line to return, using one-based numbering.
         line_count: Number of lines to return, from 1 through 1000.
     """
@@ -114,13 +137,16 @@ def read_source_file(
         _, target = _resolve(repository, path)
         if not target.is_file():
             raise ValueError("path is not a file")
-        lines = _lines(_read_text(target))
+        lines = _patch_lines(target) if repository == "patch" else iter(_lines(_read_text(target)))
+        # One line of lookahead distinguishes EOF from the end of the requested range.
+        page = list(islice(lines, start_line - 1, start_line + line_count))
         numbered = []
         body_chars = 0
         next_line = start_line
-        for index in range(start_line - 1, min(start_line - 1 + line_count, len(lines))):
-            line = f"{index + 1}\t{lines[index]}"
-            footer = "End of file." if index + 1 == len(lines) else f"Next line: {index + 2}"
+        for offset, text in enumerate(page[:line_count]):
+            index = start_line - 1 + offset
+            line = f"{index + 1}\t{text}"
+            footer = "End of file." if offset + 1 == len(page) else f"Next line: {index + 2}"
             if body_chars + len(line) + 1 + len(footer) > _MAX_OUTPUT_CHARS:
                 if not numbered:
                     raise ValueError(
@@ -131,7 +157,7 @@ def read_source_file(
             numbered.append(line)
             body_chars += len(line) + 1
             next_line = index + 2
-        footer = "End of file." if next_line > len(lines) else f"Next line: {next_line}"
+        footer = "End of file." if len(numbered) == len(page) else f"Next line: {next_line}"
         return "\n".join([*numbered, footer])
     except (OSError, TypeError, ValueError) as exc:
         return f"Error: {exc}"
@@ -145,8 +171,8 @@ def list_source_files(
     """List files recursively below a source-tree path.
 
     Args:
-        repository: List the PR checkout, Delta reference, or trusted guidance snapshot.
-        path: Optional repository-relative file or directory path.
+        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        path: Optional repository-relative file or directory. Patch exposes only pr_diff.txt.
         max_entries: Maximum paths to return, from 1 through 1000.
     """
     try:
@@ -172,9 +198,9 @@ def search_source_code(
     """Search source text for a fixed, case-sensitive string.
 
     Args:
-        repository: Search the PR checkout, Delta reference, or trusted guidance snapshot.
+        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
         query: Fixed text to find; regular expressions are not accepted.
-        path: Optional repository-relative file or directory path.
+        path: Optional repository-relative file or directory. Patch exposes only pr_diff.txt.
         max_results: Maximum matching lines to return, from 1 through 500.
     """
     try:
@@ -194,13 +220,16 @@ def search_source_code(
             size = candidate.stat().st_size
             scanned_files += 1
             scanned_bytes += size
-            if size > _MAX_FILE_BYTES:
-                continue
-            data = candidate.read_bytes()
-            if b"\x00" in data:
-                continue
             relative = candidate.relative_to(root).as_posix()
-            lines = _lines(data.decode("utf-8", errors="replace"))
+            if repository == "patch":
+                lines = _patch_lines(candidate)
+            else:
+                if size > _MAX_FILE_BYTES:
+                    continue
+                data = candidate.read_bytes()
+                if b"\x00" in data:
+                    continue
+                lines = _lines(data.decode("utf-8", errors="replace"))
             for line_number, line in enumerate(lines, 1):
                 if query in line:
                     results.append(f"{relative}:{line_number}: {line[:500]}")

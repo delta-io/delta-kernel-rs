@@ -320,8 +320,6 @@ pub unsafe extern "C" fn scan_builder(
 ///
 /// Copies the identifier before returning. Repeated calls replace the previous value; an empty
 /// value clears it. Invalid UTF-8 or a null pointer with nonzero length returns an error.
-/// Like [`ScanBuilder::with_correlation_id`], this identifier does not survive serialization of
-/// parallel scan state.
 ///
 /// # Safety
 ///
@@ -2165,12 +2163,7 @@ mod scan_metadata_arrow_tests {
         );
 
         // Verify stats JSON is present if requested.
-        let stats_json = batch
-            .column_by_name("stats")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let stats_json = test_utils::get_column!(batch, "stats", StringArray);
         assert_eq!(!stats_json.is_null(row), expect_json);
 
         // Verify stats_parsed is present if requested.
@@ -2180,36 +2173,11 @@ mod scan_metadata_arrow_tests {
             let stats = stats.as_any().downcast_ref::<StructArray>().unwrap();
             assert!(!stats.is_null(row));
 
-            let num_records = stats
-                .column_by_name("numRecords")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let min_values = stats
-                .column_by_name("minValues")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .unwrap();
-            let max_values = stats
-                .column_by_name("maxValues")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .unwrap();
-            let min_id = min_values
-                .column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            let max_id = max_values
-                .column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
+            let num_records = test_utils::get_column!(stats, "numRecords", Int64Array);
+            let min_values = test_utils::get_column!(stats, "minValues", StructArray);
+            let max_values = test_utils::get_column!(stats, "maxValues", StructArray);
+            let min_id = test_utils::get_column!(min_values, "id", Int32Array);
+            let max_id = test_utils::get_column!(max_values, "id", Int32Array);
 
             assert_eq!(num_records.value(row), 2);
             assert_eq!(min_id.value(row), 1);
@@ -2270,12 +2238,7 @@ mod scan_metadata_arrow_tests {
                 .downcast_ref::<StructArray>()
                 .unwrap();
             assert!(!partition_values.is_null(row));
-            let val = partition_values
-                .column_by_name("val")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
+            let val = test_utils::get_column!(partition_values, "val", StringArray);
             assert_eq!(val.value(row), "a");
         }
 

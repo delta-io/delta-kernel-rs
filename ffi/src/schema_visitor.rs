@@ -34,6 +34,7 @@ use delta_kernel::{KernelError, KernelResult};
 use tracing::warn;
 
 use crate::delta_types::FfiNullableStringMap;
+use crate::panic::catch_panic;
 use crate::scan::{CMetadataMap, CMetadataValueKind};
 use crate::{
     ErrorAllocators, ExternResult, IntoExternResult, KernelStringSlice, ReferenceSet,
@@ -93,9 +94,11 @@ pub unsafe extern "C" fn visit_metadata_value(
     value: KernelStringSlice,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<bool> {
-    let key = unsafe { TryFromStringSlice::try_from_slice(&key) };
-    let value = unsafe { TryFromStringSlice::try_from_slice(&value) };
-    let result = visit_metadata_value_impl(state, key, kind, value).map(|()| true);
+    let result = catch_panic(|| {
+        let key = unsafe { TryFromStringSlice::try_from_slice(&key) };
+        let value = unsafe { TryFromStringSlice::try_from_slice(&value) };
+        visit_metadata_value_impl(state, key, kind, value).map(|()| true)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -211,10 +214,11 @@ pub unsafe extern "C" fn visit_field_string(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::String, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::String, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -236,10 +240,11 @@ pub unsafe extern "C" fn visit_field_long(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Long, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Long, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -261,10 +266,11 @@ pub unsafe extern "C" fn visit_field_integer(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Integer, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Integer, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -286,10 +292,11 @@ pub unsafe extern "C" fn visit_field_short(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Short, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Short, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -311,10 +318,11 @@ pub unsafe extern "C" fn visit_field_byte(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Byte, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Byte, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -336,10 +344,11 @@ pub unsafe extern "C" fn visit_field_float(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Float, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Float, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -361,10 +370,11 @@ pub unsafe extern "C" fn visit_field_double(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Double, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Double, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -386,10 +396,11 @@ pub unsafe extern "C" fn visit_field_boolean(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Boolean, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Boolean, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -411,10 +422,11 @@ pub unsafe extern "C" fn visit_field_binary(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Binary, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Binary, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -436,10 +448,11 @@ pub unsafe extern "C" fn visit_field_date(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Date, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Date, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -461,15 +474,17 @@ pub unsafe extern "C" fn visit_field_timestamp(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_primitive_impl(
-        state,
-        name_str,
-        PrimitiveType::Timestamp,
-        nullable,
-        metadata,
-    );
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(
+            state,
+            name_str,
+            PrimitiveType::Timestamp,
+            nullable,
+            metadata,
+        )
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -491,15 +506,17 @@ pub unsafe extern "C" fn visit_field_timestamp_ntz(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_primitive_impl(
-        state,
-        name_str,
-        PrimitiveType::TimestampNtz,
-        nullable,
-        metadata,
-    );
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(
+            state,
+            name_str,
+            PrimitiveType::TimestampNtz,
+            nullable,
+            metadata,
+        )
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -521,15 +538,17 @@ pub unsafe extern "C" fn visit_field_interval_year_month(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_primitive_impl(
-        state,
-        name_str,
-        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth),
-        nullable,
-        metadata,
-    );
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(
+            state,
+            name_str,
+            PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth),
+            nullable,
+            metadata,
+        )
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -551,15 +570,17 @@ pub unsafe extern "C" fn visit_field_interval_day_time(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_primitive_impl(
-        state,
-        name_str,
-        PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond),
-        nullable,
-        metadata,
-    );
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(
+            state,
+            name_str,
+            PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond),
+            nullable,
+            metadata,
+        )
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -581,10 +602,11 @@ pub unsafe extern "C" fn visit_field_void(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result =
-        visit_field_primitive_impl(state, name_str, PrimitiveType::Void, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Void, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -611,10 +633,12 @@ pub unsafe extern "C" fn visit_field_geometry(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let crs = unsafe { TryFromStringSlice::try_from_slice(&crs) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_geometry_impl(state, name_str, crs, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let crs = unsafe { TryFromStringSlice::try_from_slice(&crs) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_geometry_impl(state, name_str, crs, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -661,11 +685,13 @@ pub unsafe extern "C" fn visit_field_geography(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let crs = unsafe { TryFromStringSlice::try_from_slice(&crs) };
-    let algorithm = unsafe { TryFromStringSlice::try_from_slice(&algorithm) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_geography_impl(state, name_str, crs, algorithm, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let crs = unsafe { TryFromStringSlice::try_from_slice(&crs) };
+        let algorithm = unsafe { TryFromStringSlice::try_from_slice(&algorithm) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_geography_impl(state, name_str, crs, algorithm, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -716,9 +742,11 @@ pub unsafe extern "C" fn visit_field_decimal(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_decimal_impl(state, name_str, precision, scale, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_decimal_impl(state, name_str, precision, scale, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -774,11 +802,13 @@ pub unsafe extern "C" fn visit_field_struct(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str: KernelResult<&str> = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let field_ids = unsafe { std::slice::from_raw_parts(field_ids, field_count) };
+    let result = catch_panic(|| {
+        let name_str: KernelResult<&str> = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        let field_ids = unsafe { std::slice::from_raw_parts(field_ids, field_count) };
 
-    let result = visit_field_struct_impl(state, name_str, field_ids, nullable, metadata);
+        visit_field_struct_impl(state, name_str, field_ids, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -836,9 +866,11 @@ pub unsafe extern "C" fn visit_field_array(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_array_impl(state, name_str, element_type_id, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_array_impl(state, name_str, element_type_id, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -888,16 +920,18 @@ pub unsafe extern "C" fn visit_field_map(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_map_impl(
-        state,
-        name_str,
-        key_type_id,
-        value_type_id,
-        nullable,
-        metadata,
-    );
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_map_impl(
+            state,
+            name_str,
+            key_type_id,
+            value_type_id,
+            nullable,
+            metadata,
+        )
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -962,27 +996,30 @@ pub unsafe extern "C" fn visit_field_user_defined(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    #[cfg(feature = "udt-in-dev")]
-    let result = (|| -> KernelResult<usize> {
-        let name = unsafe { name.try_to_string() }?;
-        let annotation = unsafe { annotation.try_to_hash_map() }?;
-        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() })?;
-        let physical = unwrap_field(state, sql_type_id).ok_or_else(|| {
-            KernelError::schema(format!("Invalid UDT physical type ID {sql_type_id}"))
-        })?;
-        let udt = delta_kernel::schema::UserDefinedType::try_new(physical.data_type, annotation)?;
-        Ok(wrap_field(
-            state,
-            StructField::new(name, udt, nullable).with_metadata(metadata),
-        ))
-    })();
-    #[cfg(not(feature = "udt-in-dev"))]
-    let result: KernelResult<usize> = {
-        let _ = (state, name, sql_type_id, annotation, nullable, metadata);
-        Err(KernelError::unsupported(
-            "UDT schema construction requires udt-in-dev",
-        ))
-    };
+    let result = catch_panic(|| -> KernelResult<usize> {
+        #[cfg(feature = "udt-in-dev")]
+        {
+            let name = unsafe { name.try_to_string() }?;
+            let annotation = unsafe { annotation.try_to_hash_map() }?;
+            let metadata = visit_engine_metadata(unsafe { metadata.as_ref() })?;
+            let physical = unwrap_field(state, sql_type_id).ok_or_else(|| {
+                KernelError::schema(format!("Invalid UDT physical type ID {sql_type_id}"))
+            })?;
+            let udt =
+                delta_kernel::schema::UserDefinedType::try_new(physical.data_type, annotation)?;
+            Ok(wrap_field(
+                state,
+                StructField::new(name, udt, nullable).with_metadata(metadata),
+            ))
+        }
+        #[cfg(not(feature = "udt-in-dev"))]
+        {
+            let _ = (state, name, sql_type_id, annotation, nullable, metadata);
+            Err(KernelError::unsupported(
+                "UDT schema construction requires udt-in-dev",
+            ))
+        }
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
@@ -1009,9 +1046,11 @@ pub unsafe extern "C" fn visit_field_variant(
     metadata: *const EngineMetadata,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
-    let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    let result = visit_field_variant_impl(state, name_str, variant_struct_id, nullable, metadata);
+    let result = catch_panic(|| {
+        let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
+        visit_field_variant_impl(state, name_str, variant_struct_id, nullable, metadata)
+    });
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 

@@ -14,6 +14,7 @@ use delta_kernel_ffi_macros::handle_descriptor;
 use super::ExclusiveUpdateTableTransaction;
 use crate::error::{ExternResult, IntoExternResult};
 use crate::handle::Handle;
+use crate::panic::catch_panic;
 use crate::scan::SharedScanMetadataIterator;
 use crate::{KernelStringSlice, SharedExternEngine, TryFromStringSlice};
 
@@ -140,16 +141,18 @@ pub unsafe extern "C" fn dv_descriptor_new(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveDvDescriptor>> {
     let engine = unsafe { engine.as_ref() };
-    let path = unsafe { TryFromStringSlice::try_from_slice(&path_or_inline_dv) };
-    let result = KernelDvStorageType::try_from(storage_type).and_then(|storage_type| {
-        dv_descriptor_new_impl(
-            storage_type,
-            path,
-            has_offset,
-            offset,
-            size_in_bytes,
-            cardinality,
-        )
+    let result = catch_panic(|| {
+        let path = unsafe { TryFromStringSlice::try_from_slice(&path_or_inline_dv) };
+        KernelDvStorageType::try_from(storage_type).and_then(|storage_type| {
+            dv_descriptor_new_impl(
+                storage_type,
+                path,
+                has_offset,
+                offset,
+                size_in_bytes,
+                cardinality,
+            )
+        })
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -193,11 +196,13 @@ pub unsafe extern "C" fn dv_descriptor_map_insert(
     descriptor: Handle<ExclusiveDvDescriptor>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map_ref = unsafe { map.as_mut() };
     let engine_ref = unsafe { engine.as_ref() };
-    let descriptor = unsafe { descriptor.into_inner() };
-    let path_result = unsafe { TryFromStringSlice::try_from_slice(&data_file_path) };
-    let result = dv_descriptor_map_insert_impl(map_ref, path_result, *descriptor).map(|_| true);
+    let result = catch_panic(|| {
+        let descriptor = unsafe { descriptor.into_inner() };
+        let map_ref = unsafe { map.as_mut() };
+        let path_result = unsafe { TryFromStringSlice::try_from_slice(&data_file_path) };
+        dv_descriptor_map_insert_impl(map_ref, path_result, *descriptor).map(|_| true)
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 
@@ -244,12 +249,13 @@ pub unsafe extern "C" fn update_table_txn_update_deletion_vectors(
     scan_iter: Handle<SharedScanMetadataIterator>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let txn_ref = unsafe { txn.as_mut() };
-    let dv_map = unsafe { dv_map.into_inner() };
-    let scan_iter = unsafe { scan_iter.into_inner() };
     let engine_ref = unsafe { engine.as_ref() };
-    let result =
-        update_table_txn_update_deletion_vectors_impl(txn_ref, *dv_map, &scan_iter).map(|_| true);
+    let result = catch_panic(|| {
+        let dv_map = unsafe { dv_map.into_inner() };
+        let scan_iter = unsafe { scan_iter.into_inner() };
+        let txn_ref = unsafe { txn.as_mut() };
+        update_table_txn_update_deletion_vectors_impl(txn_ref, *dv_map, &scan_iter).map(|_| true)
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 

@@ -85,6 +85,57 @@ class SourceContextTest(unittest.TestCase):
                     "",
                 )
 
+    def test_checker_can_verify_a_deletion_outside_the_update(self):
+        # GIVEN: The PR removed a line before the last reviewed head. Only the placement
+        # patch includes the parent's changes.
+        effective = self.root / "pr_diff.txt"
+        effective.write_text(
+            "diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-old()\n+new()\n", encoding="utf-8"
+        )
+        (self.root / "github_pr_diff.txt").write_text("-parent()\n", encoding="utf-8")
+        (self.root / "review_diff.txt").write_text("+unrelated()\n", encoding="utf-8")
+        with patch.dict(os.environ, {"PR_PATCH_FILE": str(effective)}):
+            # WHEN: Locate the deletion and request the containing hunk by patch line.
+            search = self.source_context.search_source_code
+            read = self.source_context.read_source_file
+            match = search("patch", "-old()", "pr_diff.txt")
+            hunk = read("patch", "pr_diff.txt", 2, 3)
+
+            # THEN: Only the effective patch is accessible, with the usual pagination limits.
+            self.assertEqual(match, "pr_diff.txt:3: -old()")
+            self.assertEqual(hunk, "2\t@@ -1 +1 @@\n3\t-old()\n4\t+new()\nEnd of file.")
+            self.assertEqual(read("patch", "pr_diff.txt", 3, 1), "3\t-old()\nNext line: 4")
+            self.assertTrue(read("patch", "pr_diff.txt", 1, 1001).startswith("Error:"))
+            for path in ("github_pr_diff.txt", "review_diff.txt", "../pr_diff.txt", str(effective)):
+                with self.subTest(path=path):
+                    self.assertTrue(read("patch", path).startswith("Error:"))
+                    self.assertTrue(search("patch", "parent", path).startswith("Error:"))
+            self.assertEqual(search("patch", "parent"), "")
+            self.assertEqual(self.source_context.list_source_files("patch"), "pr_diff.txt")
+
+    def test_patch_lookup_beyond_the_source_file_limit(self):
+        effective = self.root / "pr_diff.txt"
+        effective.write_bytes((b"+" + b"x" * 999 + b"\n") * 2000 + b"-earlier deletion\n+new\n")
+        with patch.dict(os.environ, {"PR_PATCH_FILE": str(effective)}):
+            search = self.source_context.search_source_code
+            read = self.source_context.read_source_file
+            self.assertEqual(search("patch", "-earlier"), "pr_diff.txt:2001: -earlier deletion")
+            self.assertEqual(read("patch", "pr_diff.txt", 2001, 1),
+                             "2001\t-earlier deletion\nNext line: 2002")
+            self.assertEqual(read("patch", "pr_diff.txt", 2002), "2002\t+new\nEnd of file.")
+            with patch.object(self.source_context, "_MAX_SCANNED_BYTES", 2_000_000):
+                for result in (search("patch", "-earlier"), read("patch", "pr_diff.txt")):
+                    self.assertIn("Error: patch exceeds", result)
+
+    def test_patch_must_be_a_configured_regular_file(self):
+        path = self.root / "pr_diff.txt"
+        path.symlink_to(self.root / "github_pr_diff.txt")
+        (self.root / "github_pr_diff.txt").write_text("inherited", encoding="utf-8")
+        for value in ("", str(self.root), str(path), str(self.root / "github_pr_diff.txt")):
+            with self.subTest(value=value), patch.dict(os.environ, {"PR_PATCH_FILE": value}):
+                result = self.source_context.read_source_file("patch", "pr_diff.txt")
+                self.assertTrue(result.startswith("Error:"))
+
     def test_pages_reconstruct_complete_text_at_character_and_line_limits(self):
         lines = [f"{index}: " + "reference\ttext " * 20 for index in range(450)]
         lines[17] = ""

@@ -165,6 +165,24 @@ class PrepareReviewerTest(unittest.TestCase):
                 self.assertTrue(text.strip())
                 self.assertNotRegex(text, r"(?m)^\$\{")
 
+    def test_expanded_roles_agree_on_metadata_only_review_and_required_evidence(self) -> None:
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        orchestrator = " ".join((destination / "REVIEW.md").read_text().split())
+        self.assertIn("two distinct first-pass roles", orchestrator)
+        self.assertIn("metadata_only`, require Docs", orchestrator)
+        self.assertIn("missing PR text check", orchestrator)
+        self.assertIn("one verdict for each submitted ID", orchestrator)
+        self.assertIn("fresh title", orchestrator)
+        agents = destination / "agents"
+        docs = " ".join((agents / "docs-reviewer/REVIEW.md").read_text().split())
+        self.assertIn("metadata_only`, check only the title and description", docs)
+        self.assertIn("exact old and new lines", docs)
+        checker = (agents / "disprove-reviewer/REVIEW.md").read_text()
+        self.assertIn('repository="patch"', checker)
+        self.assertIn('path="pr_diff.txt"', checker)
+        self.assertIn("CONTESTED", checker)
+
     def test_every_shared_block_is_used_by_an_instruction_file(self) -> None:
         instructions = "".join(
             path.read_text(encoding="utf-8") for path in REVIEWER_DIR.rglob("REVIEW.md")

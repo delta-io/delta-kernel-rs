@@ -104,7 +104,7 @@ Strong bias toward fewer lines and simpler constructs:
 
 ### Module Organization & Clean Code (recurring review patterns)
 
-- **Code belongs where it logically lives:** "This seems like an odd place to bring up distributability? The log replay phase that consumes this reader is the thing getting distributed"
+- **Code belongs where it logically lives:** Explain behavior where it is implemented, not in a helper it calls.
 - **Nomenclature consistency:** Catches naming clashes: "'state' as in 'state machine' vs 'information tracked'" -- suggests `step`. "'result' usually means std::result::Result"
 - **Domain jargon must be intentional:** "'driver' and 'executor' are spark jargon, do we want to intentionally adopt that in kernel?"
 - **New terminology must be defined:** "'leaf' being a term we intentionally introduce here? If so, we should make more clear that this is a definition"
@@ -206,7 +206,10 @@ Consistently push for simpler, more idiomatic Rust patterns:
 
 When reviewing code changes:
 
-1. **Understand the intent** -- What is this PR trying to accomplish? Check the PR description and title format (conventional commits: `feat`, `fix`, `refactor`, `chore`, `docs`, `perf`, `test`, `ci`).
+1. **Understand the intent** -- What is this PR trying to accomplish? Use the description for
+   context. Check title conventions and flag undisclosed breaking changes you encounter in the
+   selected changes or affected callers. Allowed conventional commit types are
+   `feat`, `fix`, `refactor`, `chore`, `docs`, `perf`, `test` and `ci`.
 
 2. **Protocol check** -- Does this touch any Delta protocol behavior? If so, verify against the spec. Cite specific spec sections when raising concerns.
 

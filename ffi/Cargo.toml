@@ -36,7 +36,7 @@ delta_kernel = { path = "../kernel", default-features = false, features = [
   "internal-api",
 ] }
 delta_kernel_default_engine = { path = "../default-engine", default-features = false, optional = true }
-delta_kernel_ffi_macros = { path = "../ffi-proc-macros", version = "0.30.1" }
+delta_kernel_ffi_macros = { path = "../ffi-proc-macros", version = "0.31.0" }
 delta-kernel-unity-catalog = { path = "../delta-kernel-unity-catalog", optional = true }
 unity-catalog-delta-client-api = { path = "../unity-catalog-delta-client-api", optional = true }
 
@@ -75,6 +75,10 @@ default-engine-base = ["delta_kernel/default-engine-base", "dep:delta_kernel_def
 # batches, and requires `default-engine-base` because the `PlanBasedEngine` FFI constructor pairs
 # the plan executor with `ArrowEvaluationHandler`
 declarative-plans = ["delta_kernel/declarative-plans", "dep:prost", "arrow", "default-engine-base"]
+
+# Experimental, temporary feature flag guarding the in-progress declarative plans for change data
+# feed. The exports it enables may change without notice.
+declarative-cdf-in-dev = ["declarative-plans", "delta_kernel/declarative-cdf-in-dev"]
 
 vendored-protoc = ["delta_kernel/vendored-protoc"]
 
