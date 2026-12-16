@@ -108,8 +108,11 @@ impl RootManifestFile {
 /// A set transaction or domain metadata entry, which a checkpoint action stores inline or in
 /// sidecars.
 trait CheckpointActionEntry: Clone {
+    /// Returns the txn app id or the domain name.
     fn key(&self) -> &str;
+    /// Returns the entries of this type stored inline in `checkpoint`.
     fn inline(checkpoint: &CheckpointAction) -> &[Self];
+    /// Returns the sidecars of `checkpoint` that hold entries of this type.
     fn sidecars(checkpoint: &CheckpointAction) -> &[Sidecar];
     /// Whether `crc` holds every active entry of this type.
     fn complete_in_crc(crc: &Crc) -> bool;
@@ -770,19 +773,25 @@ mod tests {
     }
 
     /// A set transaction or domain metadata entry that a test can build, log and spill to a
-    /// sidecar. An entry's value is the txn version or the domain configuration. [`SidecarRow`]
-    /// uses it to build and check the entries of one kind.
+    /// sidecar. [`SidecarRow`] uses it to build and check the entries of one kind.
     trait TestEntry: CheckpointActionEntry {
+        /// The prefix of this type's sidecar file names.
         const NAME: &'static str;
+        /// Builds the entry for `key` whose txn version or domain configuration is `value`.
         fn at(key: &str, value: i64) -> Self;
+        /// Returns the txn version, or the domain configuration parsed as an integer.
         fn value(&self) -> i64;
+        /// Returns a commit line that holds this entry.
         fn line(&self) -> String;
+        /// Writes `entries` as the sidecar `name` of the table at `table_root`, and returns the
+        /// sidecar action that refers to it.
         fn write_sidecar(
             engine: &SyncEngine,
             table_root: &Url,
             name: &str,
             entries: Vec<Self>,
         ) -> Sidecar;
+        /// Replaces the inline entries and the sidecars of this type in `checkpoint`.
         fn set(checkpoint: &mut CheckpointAction, inline: Vec<Self>, sidecars: Vec<Sidecar>);
     }
 
