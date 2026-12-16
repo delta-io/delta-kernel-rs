@@ -70,6 +70,12 @@ Keep cost and scheduling guidance in a separate `# Performance` section. Update 
 in the same PR when those limitations change; do not add empty sections or copy a support matrix
 into each API's docs.
 
+When adding or changing Kernel calls, including examples, follow the
+[connector guide](docs/user-guide/src/connector/overview.md#compatibility-and-performance).
+Read the called API's Rustdoc and any shared type or module sections before relying on feature
+support, cached state, or bounded latency. In latency-sensitive paths, check synchronous I/O,
+log replay, and maintenance work that can delay acknowledgement.
+
 ## Build & Test Commands
 
 > **`integration-tests` is a separate workspace.** Root `--workspace` commands do not

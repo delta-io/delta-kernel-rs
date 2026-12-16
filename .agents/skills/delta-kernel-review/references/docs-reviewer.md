@@ -70,7 +70,19 @@ For code reviews, check documentation touched by or relevant to the selected cha
    - Architecture docs
    - Any doc that references renamed/removed/changed items
 
-5. **Cross-reference consistency**: Ensure documentation is consistent across locations. If a concept is documented in multiple places, all instances should agree.
+5. **Check API limitations and performance**: When changes affect API feature or property
+   restrictions, protocol modes, Cargo feature gates, log replay, eager or deferred I/O, cache
+   reuse, memory growth, or scheduling, apply the Documentation Ownership rules in `AGENTS.md`.
+   - Read the owning `Feature Limitations` and `Performance` sections at the reviewed PR revision,
+     even when those docs are unchanged in the diff. Flag changed facts that need a same-PR
+     documentation update, with changed-code evidence; do not require an edit when the docs remain
+     accurate.
+   - Check changed call sites and examples against those API contracts, including documented
+     scheduling requirements on latency-sensitive paths. Use
+     `docs/user-guide/src/connector/overview.md#compatibility-and-performance` as the entry point.
+
+6. **Cross-reference consistency**: Check that documentation agrees across locations. If a concept
+   is documented in multiple places, all instances should agree.
 
 ## Project-Specific Style Rules (MUST enforce)
 
