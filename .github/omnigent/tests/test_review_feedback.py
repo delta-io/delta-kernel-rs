@@ -15,31 +15,33 @@ try:
         format_feedback_report,
         is_ai_inline_finding,
     )
-    from review_publish import BOT_MARKER
+    from review_publish import BOT_MARKER, format_finding
 finally:
     sys.path.pop(0)
 
+HEAD_SHA = "1" * 40
+MAIN_URL = "https://github.com/delta-io/delta-kernel-rs/pull/1#issuecomment-1"
 
-def _ai_comment(
+
+def _published_finding(
     comment_id: int,
+    body_text: str,
     *,
-    agents: str = "maintainer-claude-reviewer",
-    rule: str | None = None,
+    login: str = "github-actions[bot]",
     up: int = 0,
     down: int = 0,
     eyes: int = 0,
 ) -> dict:
-    rule_line = f"\n\nRule: {rule}" if rule else ""
-    body = (
-        f"{BOT_MARKER}\n"
-        f"**[Should Fix 1]** Claim.{rule_line}\n\n---\n"
-        f"<sub>Raised by: {agents} · Reviewed `12345678` · [AI Review](https://example.com)</sub>"
+    formatted = format_finding(
+        {"id": "ShouldFix1", "body": body_text},
+        head_sha=HEAD_SHA,
+        main_url=MAIN_URL,
     )
     return {
         "id": comment_id,
         "in_reply_to_id": None,
-        "user": {"login": "github-actions[bot]", "type": "Bot"},
-        "body": body,
+        "user": {"login": login, "type": "Bot"},
+        "body": f"{BOT_MARKER}\n<!-- ai-review-finding {{\"id\":\"ShouldFix1\"}} -->\n{formatted}",
         "reactions": {"+1": up, "-1": down, "eyes": eyes},
     }
 
@@ -54,34 +56,55 @@ def _reply(comment_id: int, parent_id: int, body: str, *, user_type: str = "User
 
 
 class ReviewFeedbackTest(unittest.TestCase):
-    def test_extracts_multiple_agents_and_rules(self) -> None:
-        comment = _ai_comment(
+    def test_extracts_agents_from_footer_and_ignores_fenced_examples(self) -> None:
+        # GIVEN: a published finding containing a fenced `Raised by:` example before its real footer.
+        comment = _published_finding(
             1,
-            agents="delta-protocol-reviewer, maintainer-codex-reviewer",
-            rule="rule_03",
+            "Claim.\n\n```markdown\nRaised by: example-fake-agent\n```\n\n"
+            "Raised by: delta-protocol-reviewer, maintainer-codex-reviewer\n\nRule: rule_03",
         )
+
+        # WHEN: extracting agents and cited rules.
+        agents = extract_agents(comment["body"])
+        rules = extract_rules(comment["body"])
+
+        # THEN: attribution comes only from the publication footer and the trailing rule is extracted.
         self.assertTrue(is_ai_inline_finding(comment))
-        self.assertEqual(
-            extract_agents(comment["body"]),
-            ["delta-protocol-reviewer", "maintainer-codex-reviewer"],
+        self.assertEqual(agents, ["delta-protocol-reviewer", "maintainer-codex-reviewer"])
+        self.assertEqual(rules, ["rule_03"])
+
+    def test_extract_rules_ignores_prose_and_fenced_mentions(self) -> None:
+        # GIVEN: findings mentioning rules in prose/fences with and without a standalone trailing rule.
+        with_trailing = _published_finding(
+            1,
+            "See Rule: rule_02 for context.\n\n```text\nRule: rule_04\n```\n\n"
+            "Raised by: docs-reviewer\n\nRule: rule_01",
         )
-        self.assertEqual(extract_rules(comment["body"]), ["rule_03"])
+        without_trailing = _published_finding(
+            2,
+            "See Rule: rule_02 for context.\n\n```text\nRule: rule_04\n```\n\n"
+            "Raised by: docs-reviewer",
+        )
+
+        # WHEN / THEN: only a standalone unfenced trailing Rule line counts as a citation.
+        self.assertEqual(extract_rules(with_trailing["body"]), ["rule_01"])
+        self.assertEqual(extract_rules(without_trailing["body"]), [])
 
     def test_aggregates_reactions_and_non_bot_replies_by_agent_and_rule(self) -> None:
+        # GIVEN: two trusted AI findings, non-bot and bot replies, and an unrelated human thread.
         comments = [
-            _ai_comment(10, agents="docs-reviewer", up=2, down=0, eyes=0),
-            _ai_comment(
+            _published_finding(10, "Claim A.\n\nRaised by: docs-reviewer", up=2, down=0, eyes=0),
+            _published_finding(
                 11,
-                agents="delta-protocol-reviewer, maintainer-claude-reviewer",
-                rule="rule_05",
+                "Claim B.\n\nRaised by: delta-protocol-reviewer, maintainer-claude-reviewer\n\n"
+                "Rule: rule_05",
                 up=1,
                 down=1,
                 eyes=1,
             ),
-            _reply(20, 10, "[🤖 + 🧑] Fixed in abc1234."),
+            _reply(20, 10, "Fixed in abc1234."),
             _reply(21, 10, "Bot echo should be ignored.", user_type="Bot"),
             _reply(22, 11, "Prefer not to change this."),
-            # Unrelated human root thread must be ignored.
             {
                 "id": 30,
                 "in_reply_to_id": None,
@@ -90,7 +113,12 @@ class ReviewFeedbackTest(unittest.TestCase):
                 "reactions": {"+1": 5},
             },
         ]
+
+        # WHEN: aggregating feedback and rendering the Markdown report.
         summary = aggregate_feedback(comments)
+        report = format_feedback_report(summary)
+
+        # THEN: totals, per-agent, and per-rule counts match only trusted AI inline findings.
         self.assertEqual(
             summary["totals"],
             {
@@ -100,27 +128,23 @@ class ReviewFeedbackTest(unittest.TestCase):
                 "eyes": 1,
                 "threads_with_replies": 2,
                 "replies": 2,
-                "ai_attributed_replies": 1,
             },
         )
-        self.assertEqual(summary["by_agent"]["docs-reviewer"]["ai_attributed_replies"], 1)
+        self.assertEqual(summary["by_agent"]["docs-reviewer"]["replies"], 1)
         self.assertEqual(summary["by_agent"]["delta-protocol-reviewer"]["thumbs_down"], 1)
         self.assertEqual(summary["by_rule"]["rule_05"]["findings"], 1)
-
-        report = format_feedback_report(summary)
         self.assertIn("## AI Review Feedback Summary", report)
         self.assertIn("`docs-reviewer`", report)
         self.assertIn("`rule_05`", report)
 
-    def test_ignores_non_ai_bot_comments(self) -> None:
-        unrelated_bot = {
-            "id": 99,
-            "in_reply_to_id": None,
-            "user": {"login": "codecov[bot]", "type": "Bot"},
-            "body": "Coverage report",
-        }
+    def test_ignores_untrusted_bots_even_when_quoting_markers(self) -> None:
+        # GIVEN: an untrusted bot comment that quotes both the bot marker and finding marker.
+        unrelated_bot = _published_finding(99, "Quoted.\n\nRaised by: docs-reviewer", login="codecov[bot]")
+
+        # WHEN / THEN: untrusted bot logins are excluded by default, and accepted only when trusted.
         self.assertFalse(is_ai_inline_finding(unrelated_bot))
         self.assertEqual(aggregate_feedback([unrelated_bot])["totals"]["findings"], 0)
+        self.assertTrue(is_ai_inline_finding(unrelated_bot, trusted_logins=["codecov"]))
 
 
 if __name__ == "__main__":

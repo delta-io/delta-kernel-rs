@@ -6,48 +6,79 @@ import argparse
 import json
 import re
 from collections import defaultdict
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 from inline_review import RULE_CITATION_RE
-from review_publish import BOT_MARKER
+from markdown_utils import markdown_lines
+from review_history import DEFAULT_TRUSTED_BOT_LOGINS
+from review_publish import BOT_MARKER, FINDING_FEEDBACK_PROMPT
 
-_RAISED_BY_RE = re.compile(r"Raised by:\s*([^·\n<]+)")
-_AI_ATTR_PREFIX_RE = re.compile(r"^\s*(?:\[(?:🤖|AI)[^\]]*\]|🤖)")
+_FINDING_FOOTER_RE = re.compile(
+    r"\n+---\n+<sub>"
+    r"(?:Raised by:\s*(?P<agents>[^·\n<]+?)\s*·\s*)?"
+    r"Reviewed `[0-9a-f]+` · \[AI Review\]\([^\n]+\)</sub>"
+    rf"(?:\n+<sub>{re.escape(FINDING_FEEDBACK_PROMPT)}</sub>)?\s*$"
+)
+_FINDING_METADATA_RE = re.compile(r"^<!-- ai-review-finding \{[^\n]*\} -->\s*")
 
 
-def is_ai_inline_finding(comment: dict[str, Any]) -> bool:
-    """Return True if a PR review comment is a root AI review inline finding."""
+def _normalize_login(login: Any) -> str:
+    return login.casefold().removesuffix("[bot]") if isinstance(login, str) else ""
+
+
+def is_ai_inline_finding(
+    comment: dict[str, Any],
+    trusted_logins: Collection[str] = DEFAULT_TRUSTED_BOT_LOGINS,
+) -> bool:
+    """Return True if a PR review comment is a root AI review inline finding from a trusted bot."""
     if comment.get("in_reply_to_id") is not None:
         return False
     user = comment.get("user") or {}
     if user.get("type") != "Bot":
         return False
+    normalized_trusted = {_normalize_login(login) for login in trusted_logins}
+    if _normalize_login(user.get("login")) not in normalized_trusted:
+        return False
     body = comment.get("body") or ""
-    return body.lstrip().startswith(BOT_MARKER) or "<!-- ai-review-finding " in body
+    return body.lstrip().startswith(BOT_MARKER)
 
 
 def extract_agents(body: str) -> list[str]:
-    """Extract reviewer agent names from a formatted finding footer or body."""
-    match = _RAISED_BY_RE.search(body)
-    if match is None:
+    """Extract reviewer agent names from the trailing publication footer."""
+    match = _FINDING_FOOTER_RE.search(body)
+    if match is None or not match.group("agents"):
         return ["unknown"]
-    agents = [part.strip() for part in match.group(1).split(",") if part.strip()]
+    agents = [part.strip() for part in match.group("agents").split(",") if part.strip()]
     return agents or ["unknown"]
 
 
 def extract_rules(body: str) -> list[str]:
-    """Extract cited numbered rule IDs (e.g., ``rule_01``) from a finding body."""
-    return [match.group(0).split(":", 1)[1].strip() for match in RULE_CITATION_RE.finditer(body)]
+    """Extract a standalone trailing rule citation (outside fenced code) from a finding body."""
+    stripped = _FINDING_FOOTER_RE.sub("", body)
+    stripped = stripped.lstrip().removeprefix(BOT_MARKER).lstrip()
+    stripped = _FINDING_METADATA_RE.sub("", stripped)
+    trailing_rule: str | None = None
+    for _, line, fence in markdown_lines(stripped):
+        if line.strip():
+            if fence is None and RULE_CITATION_RE.fullmatch(line.rstrip("\r\n")):
+                trailing_rule = line.rstrip("\r\n").split(":", 1)[1].strip()
+            else:
+                trailing_rule = None
+    return [trailing_rule] if trailing_rule else []
 
 
-def aggregate_feedback(comments: list[dict[str, Any]]) -> dict[str, Any]:
+def aggregate_feedback(
+    comments: list[dict[str, Any]],
+    trusted_logins: Collection[str] = DEFAULT_TRUSTED_BOT_LOGINS,
+) -> dict[str, Any]:
     """Aggregate reactions and non-bot replies across AI-rooted inline review threads."""
     ai_roots: dict[int, dict[str, Any]] = {}
     replies_by_root: dict[int, list[dict[str, Any]]] = defaultdict(list)
 
     for comment in comments:
-        if is_ai_inline_finding(comment) and isinstance(comment.get("id"), int):
+        if is_ai_inline_finding(comment, trusted_logins) and isinstance(comment.get("id"), int):
             ai_roots[comment["id"]] = comment
 
     for comment in comments:
@@ -65,14 +96,19 @@ def aggregate_feedback(comments: list[dict[str, Any]]) -> dict[str, Any]:
             "eyes": 0,
             "threads_with_replies": 0,
             "replies": 0,
-            "ai_attributed_replies": 0,
         }
 
     totals = empty_bucket()
     by_agent: dict[str, dict[str, int]] = defaultdict(empty_bucket)
     by_rule: dict[str, dict[str, int]] = defaultdict(empty_bucket)
 
-    def add_to(bucket: dict[str, int], up: int, down: int, eyes: int, replies: list[dict[str, Any]]) -> None:
+    def add_to(
+        bucket: dict[str, int],
+        up: int,
+        down: int,
+        eyes: int,
+        replies: list[dict[str, Any]],
+    ) -> None:
         bucket["findings"] += 1
         bucket["thumbs_up"] += up
         bucket["thumbs_down"] += down
@@ -80,9 +116,6 @@ def aggregate_feedback(comments: list[dict[str, Any]]) -> dict[str, Any]:
         if replies:
             bucket["threads_with_replies"] += 1
             bucket["replies"] += len(replies)
-            bucket["ai_attributed_replies"] += sum(
-                1 for reply in replies if _AI_ATTR_PREFIX_RE.match(reply.get("body") or "")
-            )
 
     for root_id, root in ai_roots.items():
         reactions = root.get("reactions") or {}
@@ -116,7 +149,7 @@ def format_feedback_report(summary: dict[str, Any]) -> str:
             f"+1: {totals['thumbs_up']} | -1: {totals['thumbs_down']} | "
             f"eyes: {totals['eyes']} | "
             f"Threads with replies: {totals['threads_with_replies']} "
-            f"({totals['replies']} replies, {totals['ai_attributed_replies']} AI-attributed)"
+            f"({totals['replies']} replies)"
         ),
     ]
 
@@ -148,14 +181,21 @@ def _main() -> None:
         "--input",
         type=Path,
         required=True,
-        help="Path to a JSON list of GitHub PR review comment objects.",
+        help="Path to a single flattened JSON list of GitHub PR review comment objects.",
+    )
+    parser.add_argument(
+        "--trusted-login",
+        action="append",
+        dest="trusted_logins",
+        help="Trusted bot login (repeatable; defaults to DEFAULT_TRUSTED_BOT_LOGINS).",
     )
     parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args()
     comments = json.loads(args.input.read_text(encoding="utf-8"))
     if not isinstance(comments, list):
         raise SystemExit("Input JSON must be a list of PR review comment objects.")
-    summary = aggregate_feedback(comments)
+    trusted = args.trusted_logins or list(DEFAULT_TRUSTED_BOT_LOGINS)
+    summary = aggregate_feedback(comments, trusted_logins=trusted)
     if args.as_json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
