@@ -8,9 +8,27 @@ and the [writing standards](CLAUDE.md) when editing guide pages.
 
 Update a guide page in the same PR as a user-visible change to the workflow it teaches. Fix examples
 affected by API changes in that PR. Before a release, review the changes since the commit recorded
-in [LAST_VALIDATED.md](LAST_VALIDATED.md) and update affected guide pages and the [operation support
-matrix](src/concepts/operation-support.md), including changed conditions behind unchanged support
-cells. Advance that record only after reviewing the full range.
+in [LAST_VALIDATED.md](LAST_VALIDATED.md), update affected guide pages, and apply the
+[matrix maintenance policy](#operation-support-matrix). Advance that record only after reviewing
+the full range.
+
+### Operation support matrix
+
+The [operation support matrix](src/concepts/operation-support.md) is the single connector-facing
+compatibility overview. Link to it rather than maintaining another compatibility inventory.
+
+When a PR adds or removes a table feature, or changes feature support, operation restrictions, or
+connector obligations:
+
+- Read the affected cells and caveats at the reviewed PR revision, even when the matrix is unchanged
+  in the diff.
+- Trace operation-specific validation and execution as well as the feature registry. Include
+  dependencies, table properties, build flags, and connector responsibilities.
+- Update affected cells and caveats in the same PR when their documented facts change, including
+  changed conditions behind unchanged support statuses.
+- Report a concrete omission or contradiction with changed-code evidence and the affected cell or
+  caveat. Limit this check to changes introduced or worsened by the PR; do not require unrelated
+  cleanup or an edit when the matrix remains accurate.
 
 ## prerequisites
 

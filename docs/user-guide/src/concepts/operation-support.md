@@ -206,7 +206,8 @@ logical schemas.
 #### Row tracking: CREATE TABLE
 
 `rowTracking` depends on `domainMetadata`. Creation initializes required tracking metadata when
-enabled. Enabled and suspended row tracking cannot coexist in one valid configuration.
+enabled. Kernel rejects enabling row tracking while `delta.rowTrackingSuspended=true`; the protocol
+recommends against combining the two properties.
 
 #### Row tracking: data writes
 
