@@ -73,10 +73,10 @@ pub type UpdateTableTransactionBuilder<MODE = Imperative> = TransactionBuilder<U
 pub struct UpdateTableBuilderState {
     snapshot: SnapshotRef,
     operation: UpdateTableOperation,
-    /// Incremental schema changes, such as from `add_column`, in call order.
+    /// Incremental schema changes, such as from `add_column`, in call order. Mutually exclusive
+    /// with `target_schema`.
     schema_changes: Option<Vec<SchemaOperation>>,
-    /// The complete target schema from `with_schema`. It cannot be combined with
-    /// `schema_changes`.
+    /// The complete target schema from `with_schema`. Mutually exclusive with `schema_changes`.
     target_schema: Option<SchemaRef>,
     /// Property-add batches in call order. Each inner vec is one
     /// [`with_table_properties_added`](UpdateTableTransactionBuilder::with_table_properties_added)
