@@ -5,7 +5,8 @@
 **Question:** Does `storageType` select the correct interpretation of `pathOrInlineDv`? Does
 `cardinality` count deleted rows?
 
-- Inline DVs have no path or offset. Count raw bytes before base85 encoding, excluding padding.
+- Inline DVs have no path or offset. Measure `sizeInBytes` before base85 encoding,
+  excluding padding.
 - Resolve UUID-relative paths from the table root and use absolute paths directly. Select
   the DV by offset and `sizeInBytes`. Count magic and serialized bitmap bytes, excluding the
   file-version byte, per-DV size prefix and CRC.

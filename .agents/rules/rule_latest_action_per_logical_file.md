@@ -3,8 +3,8 @@
 **Applies when:** A change reconciles file actions or alters their keys or order.
 
 **Question:** Does the newest action by commit version win per `(path, deletionVector.uniqueId)`,
-using null without a DV? Ignore file modification and deletion timestamps. In the final snapshot,
-live Adds have unique paths and Remove tombstones use the full pair.
+using null without a DV? File modification and deletion timestamps never decide replay order.
+In the final snapshot, live Adds have unique paths and Remove tombstones use the full pair.
 
 **A finding must show:** Legal commits, the changed key or ordering decision and the wrong live
 file or tombstone. Losing a live file warrants a Blocker.

@@ -46,7 +46,7 @@ retries.
 | Rule | Keep the trigger, evidence, exceptions, paired outcomes and public Basis links. |
 | Role | Define the responsibility, exclusions and evidence an existing role cannot supply. |
 | Input | Check source, trust, recipients, modes, limits, fallback and on-demand access. |
-| Result field | Check its consumer, validation, missing-field behavior and rendering. |
+| Result field | Test its contract, consumer, validation, missing-field behavior and rendering. |
 | GitHub display | Test Python rendering, location fallback, reuse and publication failure. |
 
 Inspect the expanded role and the delivered task together. Verify who received each input.

@@ -10,11 +10,11 @@ newer than the requested version.
 **A finding must show:** Legal history and selected version, the state or component the change
 omits or misapplies and how the result differs from replay.
 
-**Do not flag:** Missing or infrequent checkpoints when retained logs suffice. Exclude
-`commitInfo`, CDC actions and removed domains. Expired state, unreconciled history and columns
-optional under the protocol and table properties need not appear. V2 file actions may be all
-inline or all in sidecars. Readers needing only non-file actions may skip
-those sidecars.
+**Do not flag:** Missing or infrequent checkpoints when retained logs suffice, or an older
+complete checkpoint followed by sufficient replay. Exclude `commitInfo`, CDC actions and
+removed domains. Expired state, unreconciled history and columns optional under the protocol
+and table properties need not appear. V2 file actions may be all inline or all in sidecars.
+Readers needing only non-file actions may skip those sidecars.
 
 **Example input (illustrative):** Part 2 of a three-part version 10 checkpoint is missing.
 Checkpoint 8 is complete and commits 9 and 10 remain available.

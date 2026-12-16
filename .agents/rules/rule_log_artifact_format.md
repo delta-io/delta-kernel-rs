@@ -15,10 +15,11 @@
 **A finding must show:** Valid input misread or invalid output produced by the change, the
 governing clause and the wrong result.
 
-**Do not flag:** Classic V1 even on V2-enabled tables, choosing among complete checkpoints for a
-version, skipping optional compactions or CRC validation, ignoring unknown optional fields, or
-documented feature or format rejections. Missing CRCs must not prevent reads. Check hint use under
-`CHECKPOINT_HINT_IDENTITY` and required state under `CHECKPOINT_COMPLETENESS`.
+**Do not flag:** Classic names for V1 or V2 content, including V1 on V2-enabled tables. Readers may
+choose any complete checkpoint for a version, skip compactions or CRC validation, ignore unknown
+optional fields or reject formats and features outside documented support. Missing CRCs must not
+prevent reads. Check hint use under `CHECKPOINT_HINT_IDENTITY` and required state under
+`CHECKPOINT_COMPLETENESS`.
 
 **Example input (illustrative):** A V2-capable reader encounters a V2-enabled table's
 `00000000000000000010.checkpoint.parquet` with `checkpointMetadata` and sidecar references.

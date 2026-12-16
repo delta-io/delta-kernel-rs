@@ -2,15 +2,17 @@
 
 **Applies when:** A change serializes or deserializes Delta schemas or types as JSON.
 
-**Question:** Does the Delta representation preserve field names and `fields` array order,
-primitive parameters such as precision, nested structs, arrays and maps, nullability and metadata?
+**Question:** Does the round trip use each type's required Delta representation and preserve
+field names, `fields` array order, primitive parameters such as precision, nested structs, arrays
+and maps, nullability and metadata?
 
 **A finding must show:** Valid schema or supported JSON, the changed conversion and which
 field, type, nullability or metadata it loses, changes or rejects.
 
-**Do not flag:** Whitespace or object-key order changes, intentional schema evolution or
-rejection of unsupported types under the declared contract. Kernel may normalize omitted
-metadata and, when metadata is also absent, omitted `nullable` to documented defaults.
+**Do not flag:** JSON whitespace or object-key order changes that preserve the schema,
+intentional schema evolution or rejection of types outside the declared support contract.
+Kernel can apply documented defaults for absent metadata and for absent `nullable` when
+metadata is also absent.
 
 **Example input (illustrative):** On a valid name-mapped table, integer field `id` has
 `nullable = false` and metadata

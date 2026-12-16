@@ -9,10 +9,10 @@ it for files with DVs and check other feature-specific requirements.
 **A finding must show:** Schema, file contents, statistics and how the change produces invalid
 values, misinterprets them or prunes unsafely. An invalid bound alone suffices without a query.
 
-**Do not flag:** Missing optional statistics, valid wide bounds or declining to prune with
-insufficient evidence. For wide bounds, `nullCount = 0` proves all valid rows non-null and
-`nullCount = numRecords` proves all valid rows null. Treat other counts as absent. Checkpoint
-Removes omit statistics (see `REMOVE_ACTION_SEMANTICS`).
+**Do not flag:** Missing optional statistics, valid wide bounds or skipping an optimization
+when statistics are insufficient. With wide bounds, `nullCount = 0` proves all valid rows
+non-null and `nullCount = numRecords` proves all valid rows null. Treat any other wide-bound
+`nullCount` as absent. Checkpoint Removes omit statistics (see `REMOVE_ACTION_SEMANTICS`).
 
 **Example input (illustrative):** Nested integer column `s.x` contains 1 and 9.
 
