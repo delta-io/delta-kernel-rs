@@ -1388,6 +1388,32 @@ mod tests {
     use crate::unit_test_utils::MockProtocolBuilder;
 
     #[rstest]
+    #[case::reader_version_above_table_features(4, 2)]
+    #[case::writer_version_above_table_features(1, 8)]
+    fn supported_feature_lists_are_empty_for_unknown_versions(
+        #[case] reader_version: i32,
+        #[case] writer_version: i32,
+    ) {
+        let protocol = Protocol::try_new(
+            reader_version,
+            writer_version,
+            None::<Vec<TableFeature>>,
+            None::<Vec<TableFeature>>,
+        )
+        .unwrap();
+        let (reader, writer) = (
+            protocol.supported_reader_features(),
+            protocol.supported_writer_features(),
+        );
+        if reader_version > TABLE_FEATURES_MIN_READER_VERSION {
+            assert!(reader.is_empty());
+        }
+        if writer_version > TABLE_FEATURES_MIN_WRITER_VERSION {
+            assert!(writer.is_empty());
+        }
+    }
+
+    #[rstest]
     #[case::writer_v2_without_list(
         Protocol::try_new(1, 2, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap(),
         true

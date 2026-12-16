@@ -77,6 +77,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::table_properties::ENABLE_DELETION_VECTORS;
     use crate::unit_test_utils::assert_result_error_with_message;
 
     #[test]
@@ -127,6 +128,7 @@ mod tests {
         SET_TABLE_FEATURE_SUPPORTED_VALUE,
         "during UPDATE TABLE"
     )]
+    #[case::not_a_signal(ENABLE_DELETION_VECTORS, "true", "is not a feature signal")]
     fn feature_signal_resolution_rejects_invalid_inputs(
         #[case] key: &str,
         #[case] value: &str,
