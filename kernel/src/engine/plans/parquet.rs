@@ -94,12 +94,13 @@ mod tests {
 
     use rstest::rstest;
     use tempfile::tempdir;
+    use test_utils::get_column;
     use url::Url;
 
     use super::PlanBasedParquetHandler;
     use crate::arrow::array::{Array, Int64Array, RecordBatch};
     use crate::engine::arrow_conversion::TryIntoKernel as _;
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
     use crate::expressions::{col, lit};
@@ -126,6 +127,7 @@ mod tests {
 
     #[rstest]
     fn exact_read_uses_fallback_or_returns_unsupported(#[values(false, true)] with_fallback: bool) {
+        // GIVEN: Only the fallback handler can execute exact reads.
         let dir = tempdir().unwrap();
         let (file, schema) =
             make_test_parquet_file(&dir.path().join("data.parquet"), &single_column_batch());
@@ -137,7 +139,10 @@ mod tests {
             .with_row_filter(Arc::new(col!("value").gt(lit(1i64))))
             .with_result_offset(1)
             .with_result_limit(1);
+        // WHEN: Filter and skip one matching row.
         let result = handler.read_parquet_file_with_options(&file, schema, options);
+
+        // THEN: Forward the complete request or reject it before returning rows.
         if !with_fallback {
             let error = result.err().unwrap();
             assert!(matches!(
@@ -149,16 +154,8 @@ mod tests {
         let values: Vec<_> = result
             .unwrap()
             .flat_map(|batch| {
-                let batch: RecordBatch = ArrowEngineData::try_from_engine_data(batch.unwrap())
-                    .unwrap()
-                    .into();
-                batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .values()
-                    .to_vec()
+                let batch = batch.try_into_record_batch().unwrap();
+                get_column!(batch, "value", Int64Array).values().to_vec()
             })
             .collect();
         assert_eq!(values, vec![3]);

@@ -4,9 +4,10 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use delta_kernel_derive::internal_api;
 
-use crate::arrow::array::{Array, BooleanArray, Int64Array, RecordBatch};
+use crate::arrow::array::{Array, Int64Array, RecordBatch};
 use crate::arrow::buffer::{BooleanBuffer, Buffer};
 use crate::arrow::datatypes::{DataType, Field};
 use crate::arrow::error::ArrowError;
@@ -14,36 +15,24 @@ use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_expression::evaluate_expression::evaluate_predicate;
 use crate::engine::arrow_utils::{
-    ParquetSchemaBinding, ReorderIndex, fixup_parquet_read, ordering_needs_row_indexes,
+    ReorderIndex, fixup_parquet_batch, ordering_needs_row_indexes, parquet_projection,
 };
 use crate::engine::reader_options;
 use crate::expressions::ColumnName;
 use crate::parquet::arrow::arrow_reader::{
-    ArrowPredicateFn, ArrowReaderBuilder, ArrowReaderMetadata, RowFilter, RowSelection,
+    ArrowPredicateFn, ArrowReaderBuilder, ArrowReaderMetadata, ParquetRecordBatchReaderBuilder,
+    RowFilter, RowSelection,
 };
 use crate::parquet::arrow::{ProjectionMask, RowNumber};
 use crate::schema::{DataType as KernelDataType, SchemaRef, StructField, StructType};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::FoldWithOption as _;
-use crate::{KernelError, KernelResult, ParquetReadOptions, PredicateRef};
-
-/// A decoder configuration and schema reconciliation plan for one exact file read.
-#[internal_api]
-pub(crate) struct ParquetReadPlan {
-    metadata: ArrowReaderMetadata,
-    output_schema: SchemaRef,
-    output_ordering: Vec<ReorderIndex>,
-    projection: ProjectionMask,
-    filter: Option<RowFilter>,
-    selection: Option<RowSelection>,
-    offset: usize,
-    limit: Option<usize>,
-    virtual_row_indexes: bool,
-    file_location: String,
-}
+use crate::{
+    EngineData, FileDataReadResultIterator, FileRowSelection, KernelError, KernelResult,
+    ParquetReadOptions, PredicateRef,
+};
 
 /// An exact read whose projection and predicate references have been checked against its schema.
-#[derive(Clone)]
 #[internal_api]
 pub(crate) struct ParquetReadRequest {
     read_schema: SchemaRef,
@@ -64,29 +53,48 @@ impl ParquetReadRequest {
         })
     }
 
-    /// Returns the schema of the batches produced by this request.
+    /// Decodes an in-memory file, including files downloaded from presigned URLs.
     #[internal_api]
-    pub(crate) fn output_schema(&self) -> &SchemaRef {
-        self.options.output_schema().unwrap_or(&self.read_schema)
+    pub(crate) fn read_bytes(
+        self,
+        bytes: Bytes,
+        file_location: String,
+        batch_size: Option<usize>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        let metadata = ArrowReaderMetadata::load(&bytes, reader_options())?;
+        let (builder, finish) = self.configure(metadata, file_location, |metadata| {
+            ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata)
+        })?;
+        let reader = builder
+            .fold_with(batch_size, ParquetRecordBatchReaderBuilder::with_batch_size)
+            .build()?;
+        Ok(Box::new(reader.map(move |batch| {
+            Ok(Box::new(finish(batch?)?) as Box<dyn EngineData>)
+        })))
     }
 
-    /// Plans this read against the file footer, checking row bounds and decoder compatibility.
+    /// Configures a reader from the file footer and returns the function that reconciles
+    /// each decoded batch with the output schema.
     #[internal_api]
-    pub(crate) fn plan(
+    pub(crate) fn configure<T>(
         self,
         metadata: ArrowReaderMetadata,
         file_location: String,
-    ) -> KernelResult<ParquetReadPlan> {
-        let output_schema = self.output_schema().clone();
+        make_builder: impl FnOnce(ArrowReaderMetadata) -> ArrowReaderBuilder<T>,
+    ) -> KernelResult<(
+        ArrowReaderBuilder<T>,
+        impl Fn(RecordBatch) -> KernelResult<ArrowEngineData> + 'static,
+    )> {
         let Self {
             read_schema,
             options,
         } = self;
+        let output_schema = options.output_schema().unwrap_or(&read_schema).clone();
         for field in output_schema.fields() {
             NonEmptyStructs.transform_struct_field(field)?;
         }
-        let binding = ParquetSchemaBinding::new(&read_schema, &metadata);
-        let (output_ordering, projection) = binding.project(&output_schema)?;
+        let (output_ordering, projection) =
+            parquet_projection(&read_schema, &output_schema, &metadata)?;
         let total_rows = validated_row_count(
             metadata.metadata().file_metadata().num_rows(),
             metadata
@@ -95,32 +103,16 @@ impl ParquetReadRequest {
                 .iter()
                 .map(|group| group.num_rows()),
         )?;
-        let row_count = total_rows as u64;
-        // TODO: Keep scattered range/exclusion selections compact during decoder planning.
         let selection = options
             .row_selection()
-            .map(|selection| {
-                if let Some((bytes, _)) = selection.as_keep_mask() {
-                    selection.validate(row_count)?;
-                    return Ok(RowSelection::from_boolean_buffer(BooleanBuffer::new(
-                        Buffer::from_slice_ref(bytes),
-                        0,
-                        total_rows,
-                    )));
-                }
-                let ranges = selection.ranges(row_count)?;
-                Ok::<_, KernelError>(RowSelection::from_consecutive_ranges(
-                    ranges.map(|range| range.start as usize..range.end as usize),
-                    total_rows,
-                ))
-            })
+            .map(|selection| plan_selection(selection, total_rows))
             .transpose()?;
 
         let output_needs_indexes = ordering_needs_row_indexes(&output_ordering);
         let (filter, virtual_row_indexes) = match options.row_filter() {
             Some(predicate) => {
                 let (filter, needs_indexes) = plan_row_filter(
-                    &binding,
+                    &metadata,
                     &read_schema,
                     predicate.clone(),
                     output_needs_indexes,
@@ -135,56 +127,47 @@ impl ParquetReadRequest {
         } else {
             metadata
         };
-        Ok(ParquetReadPlan {
-            metadata,
-            output_schema,
-            output_ordering,
-            projection: projection.unwrap_or_else(ProjectionMask::all),
-            filter,
-            selection,
-            offset: usize::try_from(options.result_offset()).map_err(KernelError::generic_err)?,
-            limit: options
-                .result_limit()
-                .map(usize::try_from)
-                .transpose()
-                .map_err(KernelError::generic_err)?,
-            virtual_row_indexes,
-            file_location,
-        })
+        let offset = usize::try_from(options.result_offset()).map_err(KernelError::generic_err)?;
+        let limit = options
+            .result_limit()
+            .map(usize::try_from)
+            .transpose()
+            .map_err(KernelError::generic_err)?;
+        let builder = make_builder(metadata)
+            .fold_with(selection, ArrowReaderBuilder::with_row_selection)
+            .fold_with(filter, ArrowReaderBuilder::with_row_filter)
+            .with_offset(offset)
+            .fold_with(limit, ArrowReaderBuilder::with_limit)
+            .fold_with(projection, ArrowReaderBuilder::with_projection);
+        Ok((builder, move |batch| {
+            reconcile(
+                batch,
+                &output_ordering,
+                &output_schema,
+                virtual_row_indexes,
+                &file_location,
+            )
+        }))
     }
 }
 
-impl ParquetReadPlan {
-    /// Constructs and configures a reader with this plan's metadata, returning the reconciliation
-    /// function to apply to each decoded batch.
-    #[internal_api]
-    pub(crate) fn configure<T>(
-        self,
-        make_builder: impl FnOnce(ArrowReaderMetadata) -> ArrowReaderBuilder<T>,
-    ) -> (
-        ArrowReaderBuilder<T>,
-        impl Fn(RecordBatch) -> KernelResult<ArrowEngineData> + 'static,
-    ) {
-        let builder = make_builder(self.metadata)
-            .with_projection(self.projection)
-            .with_offset(self.offset)
-            .fold_with(self.limit, ArrowReaderBuilder::with_limit)
-            .fold_with(self.selection, ArrowReaderBuilder::with_row_selection)
-            .fold_with(self.filter, ArrowReaderBuilder::with_row_filter);
-        (builder, move |batch| {
-            reconcile(
-                batch,
-                &self.output_ordering,
-                &self.output_schema,
-                self.virtual_row_indexes,
-                &self.file_location,
-            )
-        })
+fn plan_selection(selection: &FileRowSelection, rows: usize) -> KernelResult<RowSelection> {
+    if let Some((bytes, _)) = selection.as_keep_mask() {
+        selection.validate(rows as u64)?;
+        let bits = BooleanBuffer::new(Buffer::from_slice_ref(bytes), 0, rows);
+        return Ok(RowSelection::from_boolean_buffer(bits));
     }
+
+    // Validating against the footer bounds both endpoints by a representable usize.
+    let ranges = selection.ranges(rows as u64)?;
+    Ok(RowSelection::from_consecutive_ranges(
+        ranges.map(|range| range.start as usize..range.end as usize),
+        rows,
+    ))
 }
 
 fn plan_row_filter(
-    binding: &ParquetSchemaBinding<'_>,
+    metadata: &ArrowReaderMetadata,
     read_schema: &StructType,
     predicate: PredicateRef,
     output_needs_indexes: bool,
@@ -202,26 +185,16 @@ fn plan_row_filter(
         NonEmptyStructs.transform_struct_field(field)?;
     }
     let empty = RecordBatch::new_empty(Arc::new(predicate_schema.as_ref().try_into_arrow()?));
-    // TODO: Validate skipped conditional branches and fix IN/JSON evaluator edge cases
-    // before Scan::execute adopts exact filtering.
+    // Catch unsupported predicates before reading pages. Conditional branches can still fail
+    // when evaluated on actual rows.
     evaluate_predicate(&predicate, &empty, false)?;
-    let (ordering, mask) = binding.project(&predicate_schema)?;
+    let (ordering, mask) = parquet_projection(read_schema, &predicate_schema, metadata)?;
     let row_indexes = output_needs_indexes || ordering_needs_row_indexes(&ordering);
 
-    // TODO: Add conservative footer pruning for exact predicates.
     let callback = ArrowPredicateFn::new(mask.unwrap_or_else(ProjectionMask::all), move |batch| {
-        let evaluate = || -> KernelResult<BooleanArray> {
-            let batch = reconcile(batch, &ordering, &predicate_schema, row_indexes, &location)?;
-            let keep = evaluate_predicate(&predicate, batch.record_batch(), false)?;
-            if keep.len() == 1 {
-                return Ok(BooleanArray::from_iter(std::iter::repeat_n(
-                    Some(keep.value(0) && keep.is_valid(0)),
-                    batch.record_batch().num_rows(),
-                )));
-            }
-            Ok(keep)
-        };
-        evaluate().map_err(|error| ArrowError::ExternalError(Box::new(error)))
+        reconcile(batch, &ordering, &predicate_schema, row_indexes, &location)
+            .and_then(|batch| evaluate_predicate(&predicate, batch.record_batch(), false))
+            .map_err(|error| ArrowError::ExternalError(Box::new(error)))
     });
     Ok((RowFilter::new(vec![Box::new(callback)]), row_indexes))
 }
@@ -361,7 +334,7 @@ fn reconcile(
     } else {
         None
     };
-    fixup_parquet_read(
+    fixup_parquet_batch(
         batch,
         ordering,
         row_numbers,

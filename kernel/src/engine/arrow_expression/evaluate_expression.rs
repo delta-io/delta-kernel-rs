@@ -1014,6 +1014,8 @@ pub fn evaluate_predicate(
 
                     let right = evaluate_expression(right, batch, None)?;
                     let right = arrow_convert_to_non_view_type(right)?;
+                    // Arrow's in_list downcasts each list to the needle type and panics on a
+                    // mismatch. Check the schema even when evaluating an empty batch.
                     if let ArrowDataType::List(element) = right.data_type()
                         && element.data_type() != left.data_type()
                     {

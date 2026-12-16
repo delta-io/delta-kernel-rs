@@ -134,7 +134,7 @@ mod tests {
 
     use super::*;
     use crate::KernelError;
-    use crate::expressions::{col, lit};
+    use crate::expressions::col;
     use crate::metrics::MetricEvent;
     use crate::schema::schema_ref;
     use crate::unit_test_utils::{
@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::filter(ParquetReadOptions::default().with_row_filter(Arc::new(col!("x").gt(lit(0i32)))))]
+    #[case::filter(ParquetReadOptions::default().with_row_filter(Arc::new(col!("x").is_null())))]
     #[case::projection(ParquetReadOptions::default().with_output_schema(schema_ref! {}))]
     #[case::explicit_schema(ParquetReadOptions::default().with_output_schema(delta_schema()))]
     #[case::offset(ParquetReadOptions::default().with_result_offset(1))]
@@ -220,9 +220,11 @@ mod tests {
             delta_schema(),
             options,
         );
-        assert!(
-            matches!(result, Err(error) if matches!(error.without_backtrace(), KernelError::Unsupported(_)))
-        );
+        let error = result.err().unwrap();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
         assert!(
             !stub
                 .cancellation_read_called

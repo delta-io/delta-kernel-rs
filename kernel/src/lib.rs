@@ -1163,24 +1163,21 @@ pub trait ParquetHandler: AsAny {
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
     }
 
-    /// Reads one file with exact filtering, physical selection, and a window over matching rows.
+    /// Reads one Parquet file and returns only rows that match the requested filter.
     ///
-    /// `read_schema` uses the physical names, field IDs, and requested Delta types described by
-    /// [`Self::read_parquet_files`], including every predicate and output column. Callers resolve
-    /// logical names and partition values before calling this method. Predicate columns undergo
-    /// the same schema reconciliation as output columns, including widening and missing NULLs.
+    /// [`Self::read_parquet_files`] accepts a pruning hint. This method must apply the predicate
+    /// to individual rows. Supply a physical `read_schema` that includes both filter and output
+    /// columns, with logical names and partition values already resolved. The same widening and
+    /// missing-column rules apply to both.
     ///
-    /// Apply physical selection, then the exact filter, then result offset and limit. Rows and
-    /// batches retain file order, and generated row indexes retain original physical positions.
-    /// Unsupported options and invalid selection bounds must fail before any batch is emitted.
-    /// Predicate support and type errors may be reported during iteration, including after
-    /// earlier batches have been returned.
-    /// Options must never be silently ignored. Cancellation follows the engine operation contract.
+    /// Apply physical selection, the predicate, then the result offset and limit, in that order.
+    /// Preserve file order and original row indexes. Reject unsupported options and invalid row
+    /// bounds before emitting any batches. Predicate evaluation can still fail during iteration.
     ///
-    /// The default implementation supports cancellation and reads with no output schema supplied;
-    /// other options return an unsupported error. Engines override this method to provide
-    /// projection, exact filtering, and selection. See [`ParquetReadOptions`] for the built-in
-    /// engines' current expression and schema reconciliation limitations.
+    /// The default implementation forwards plain reads and cancellation to
+    /// [`Self::read_parquet_files_with_cancellation`]. It returns [`KernelError::Unsupported`]
+    /// for other options, including an explicit output schema. See [`ParquetReadOptions`] for
+    /// built-in engine limitations.
     fn read_parquet_file_with_options(
         &self,
         file: &FileMeta,

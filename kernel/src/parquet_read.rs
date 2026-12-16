@@ -42,7 +42,7 @@ impl FileRowSelection {
 
     /// Selects set bits in a packed mask, with the least significant bit first in each byte.
     ///
-    /// The mask must cover exactly `row_count` rows; unused bits in the last byte must be zero.
+    /// The mask must cover exactly `row_count` rows. Unused bits in the last byte must be zero.
     /// The declared count must equal the file's row count when read.
     pub fn from_keep_mask(bytes: Vec<u8>, row_count: u64) -> KernelResult<Self> {
         if bytes.len() as u64 != row_count.div_ceil(8)
@@ -121,21 +121,14 @@ impl FileRowSelection {
                 })))
             }
             Selection::Exclusions(exclusions) => {
-                let mut excluded = exclusions.iter();
-                let mut position = 0;
-                Ok(Box::new(std::iter::from_fn(move || {
-                    loop {
-                        let end = excluded.next().unwrap_or(row_count);
-                        let start = position;
-                        position = end.saturating_add(1);
-                        if start < end {
-                            return Some(start..end);
-                        }
-                        if end == row_count {
-                            return None;
-                        }
-                    }
-                })))
+                // Treat the end of the file as a final exclusion so we also yield the live tail.
+                let mut start = 0;
+                let ranges = exclusions.iter().chain([row_count]).filter_map(move |end| {
+                    let range = start..end;
+                    start = end.saturating_add(1);
+                    (!range.is_empty()).then_some(range)
+                });
+                Ok(Box::new(ranges))
             }
         }
     }
@@ -153,15 +146,14 @@ impl FileRowSelection {
 
 /// Configures an exact read through [`crate::ParquetHandler::read_parquet_file_with_options`].
 ///
-/// Physical selection precedes exact filtering, then result offset and limit. Output columns are
-/// materialized for surviving rows. Defaults select all rows and all columns in the read schema.
-/// Built-in Arrow engines reject empty nested structs in output or predicate values; a
-/// zero-column output schema remains valid.
+/// The reader selects physical rows, keeps rows where the predicate is true, skips the
+/// requested offset and returns up to the limit. By default it returns every row and every
+/// column in the read schema. [`crate::scan::Scan::execute`] does not use these options.
 ///
-/// Built-in Arrow engines inherit limitations in conditional/IN/JSON expression evaluation and
-/// schema reconciliation. Field-ID name fallback can reject differing IDs, even without output
-/// projection. Other limitations include nested collection reconciliation and reordered FILE
-/// fields. This API is not used by [`crate::scan::Scan::execute`].
+/// Built-in Arrow engines support zero output columns but reject empty nested structs.
+/// They share the Arrow evaluator's limitations for conditionals, IN and JSON expressions.
+/// Schema reconciliation can fail for mismatched field IDs, nested collections or reordered
+/// FILE fields.
 ///
 /// With Arrow 59, built-in engines return [`KernelError::Unsupported`] before emitting batches
 /// if a file has more than 32,768 row groups and the output or predicate needs row indexes.
@@ -177,35 +169,32 @@ pub struct ParquetReadOptions {
 }
 
 impl ParquetReadOptions {
-    /// Returns only this projection of the read schema, in its specified order.
-    /// Retained fields must preserve nullability and metadata. Struct fields may be recursively
-    /// projected; other types must match apart from nested field order.
-    /// An empty top-level schema returns batches with no columns and the correct row count.
-    /// Built-in Arrow engines do not support empty nested structs.
+    /// Returns a projection of the read schema in the specified field order.
     ///
-    /// Clone parent fields when projecting nested children to preserve their metadata and
-    /// nullability:
+    /// Retain each field's nullability and metadata. Structs can be projected recursively.
+    /// Other types must match apart from nested field order. An empty top-level schema
+    /// returns batches with no columns and the correct row count.
+    ///
+    /// To project a nested struct, copy its parent field and replace only its children.
     ///
     /// ```
     /// use std::sync::Arc;
     /// use delta_kernel::ParquetReadOptions;
-    /// use delta_kernel::schema::{DataType, MetadataValue, StructField, StructType, schema_ref};
+    /// use delta_kernel::schema::{DataType, StructField, StructType};
     ///
-    /// let children = schema_ref! { nullable "payload": STRING, nullable "unused": INTEGER };
-    /// let parent = StructField::not_null("s", children)
-    ///     .with_metadata([("annotation", MetadataValue::String("preserve".into()))]);
-    /// let read_schema = Arc::new(StructType::try_new([parent.clone()])?);
-    /// let DataType::Struct(children) = parent.data_type() else { unreachable!() };
-    /// let projected_parent = StructField {
+    /// let children = StructType::try_new([
+    ///     StructField::nullable("payload", DataType::STRING),
+    ///     StructField::nullable("unused", DataType::INTEGER),
+    /// ])?;
+    /// let parent = StructField::not_null("s", children.clone());
+    /// let read_schema = StructType::try_new([parent.clone()])?;
+    /// let output = StructType::try_new([StructField {
     ///     data_type: children.project_as_struct(&["payload"])?.into(),
-    ///     ..parent.clone()
-    /// };
-    /// let output = Arc::new(StructType::try_new([projected_parent])?);
-    /// let options = ParquetReadOptions::default().with_output_schema(output);
+    ///     ..parent
+    /// }])?;
+    /// assert!(!output.field("s").unwrap().is_nullable());
+    /// let options = ParquetReadOptions::default().with_output_schema(Arc::new(output));
     /// options.validate(&read_schema)?;
-    /// let projected_parent = options.output_schema().unwrap().field("s").unwrap();
-    /// assert_eq!(projected_parent.metadata(), parent.metadata());
-    /// assert!(!projected_parent.is_nullable());
     /// # Ok::<(), delta_kernel::KernelError>(())
     /// ```
     pub fn with_output_schema(mut self, schema: SchemaRef) -> Self {
@@ -213,10 +202,9 @@ impl ParquetReadOptions {
         self
     }
 
-    /// Keeps only rows for which the predicate evaluates to true; false and NULL exclude a row.
-    /// References and literal types must agree with the physical read schema. FILE leaf predicates
-    /// validate their parent locator; the built-in Arrow engines read the complete FILE value
-    /// for this validation.
+    /// Keeps only rows for which the predicate evaluates to true. False and NULL exclude a row.
+    /// References and literal types must agree with the physical read schema. For predicates
+    /// on a FILE leaf, built-in Arrow engines read the complete FILE value to validate its locator.
     pub fn with_row_filter(mut self, predicate: PredicateRef) -> Self {
         self.row_filter = Some(predicate);
         self
@@ -308,7 +296,7 @@ fn validate_projection(read_schema: &StructType, output_schema: &StructType) -> 
             || read.is_nullable() != output.is_nullable()
             || read.metadata() != output.metadata()
         {
-            return Err(KernelError::generic(format!(
+            return Err(KernelError::schema(format!(
                 "Output field {} is not a compatible read-schema projection",
                 output.name()
             )));
@@ -329,48 +317,34 @@ mod tests {
     };
 
     #[rstest]
+    #[case::identity(true, 1, "a", true)]
+    #[case::nullability(false, 1, "a", false)]
+    #[case::field_id(true, 2, "a", false)]
+    #[case::metadata(true, 1, "b", false)]
     fn output_projection_preserves_field_attributes(
+        #[case] nullable: bool,
+        #[case] id: i64,
+        #[case] annotation: &str,
+        #[case] valid: bool,
         #[values(false, true)] nested: bool,
-        #[values("identity", "nullability", "field_id", "metadata")] change: &str,
     ) {
-        let make_schema = |changed: bool| {
-            let field = StructField::new(
-                "x",
-                DataType::INTEGER,
-                !(changed && change == "nullability"),
-            )
-            .with_metadata([
+        let schema = |nullable, id, annotation: &str| {
+            let field = StructField::new("x", DataType::INTEGER, nullable).with_metadata([
                 (
                     ColumnMetadataKey::ParquetFieldId.as_ref(),
-                    MetadataValue::Number(if changed && change == "field_id" {
-                        2
-                    } else {
-                        1
-                    }),
+                    MetadataValue::Number(id),
                 ),
-                (
-                    "annotation",
-                    MetadataValue::String(
-                        if changed && change == "metadata" {
-                            "b"
-                        } else {
-                            "a"
-                        }
-                        .into(),
-                    ),
-                ),
+                ("annotation", MetadataValue::String(annotation.into())),
             ]);
-            let schema = StructType::try_new([field]).unwrap();
-            Arc::new(if nested {
-                StructType::try_new([StructField::nullable("s", schema)]).unwrap()
+            if nested {
+                schema_ref! { nullable "s": { (field) } }
             } else {
-                schema
-            })
+                schema_ref! { (field) }
+            }
         };
-        let result = ParquetReadOptions::default()
-            .with_output_schema(make_schema(true))
-            .validate(&make_schema(false));
-        assert_eq!(result.is_ok(), change == "identity");
+        let options =
+            ParquetReadOptions::default().with_output_schema(schema(nullable, id, annotation));
+        assert_eq!(options.validate(&schema(true, 1, "a")).is_ok(), valid);
     }
 
     #[rstest]
@@ -387,6 +361,7 @@ mod tests {
         container: &str,
         #[values("identity", "subset", "reorder")] projection: &str,
     ) {
+        // GIVEN: The same pair of fields appears directly in a struct or inside a collection.
         let children = schema_ref! { nullable "a": INTEGER, nullable "b": STRING };
         let projected = match projection {
             "subset" => children.project(&["b"]).unwrap(),
@@ -415,9 +390,11 @@ mod tests {
             };
             Arc::new(StructType::try_new([StructField::nullable("value", data_type)]).unwrap())
         };
+        // WHEN: Validate a projection that may reorder or drop a field.
         let result = ParquetReadOptions::default()
             .with_output_schema(wrap(&projected))
             .validate(&wrap(&children));
+        // THEN: Only direct struct children may be dropped.
         assert_eq!(
             result.is_ok(),
             container == "struct" || projection != "subset"

@@ -50,14 +50,10 @@ pub(super) fn try_create_from_parquet(
     let mut row_indexes = row_indexes.map(|rb| rb.build()).transpose()?;
     let stream = builder.build()?;
     Ok(stream.map(move |rbr| {
-        let batch = rbr?;
-        let indexes = row_indexes
-            .as_mut()
-            .map(|rows| rows.take(batch.num_rows()).collect());
         fixup_parquet_read(
-            batch,
+            rbr?,
             &requested_ordering,
-            indexes,
+            row_indexes.as_mut(),
             Some(&file_location),
             Some(&schema),
         )
@@ -91,13 +87,7 @@ impl ParquetHandler for SyncParquetHandler {
         check_cancelled(token.as_ref())?;
         let request = ParquetReadRequest::try_new(read_schema, options)?;
         let bytes = get_bytes(self.store.as_ref(), &file.location)?;
-        let metadata = ArrowReaderMetadata::load(&bytes, reader_options())?;
-        let plan = request.plan(metadata, file.location.to_string())?;
-        let (builder, finish) = plan.configure(|metadata| {
-            ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata)
-        });
-        let reader = builder.build()?;
-        let iter = reader.map(move |batch| Ok(Box::new(finish(batch?)?) as Box<dyn EngineData>));
+        let iter = request.read_bytes(bytes, file.location.to_string(), None)?;
         Ok(Box::new(CancellableIterator::new(iter, token)))
     }
 

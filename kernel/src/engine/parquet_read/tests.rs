@@ -3,24 +3,23 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use roaring::RoaringTreemap;
 use rstest::rstest;
-use test_utils::{record_batch_to_bytes, record_batch_to_bytes_with_props};
+use test_utils::{get_column, record_batch_to_bytes, record_batch_to_bytes_with_props};
 
 use super::*;
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
-use crate::arrow::array::{Int32Array, StringArray, StructArray};
+use crate::arrow::array::{AsArray, Int32Array, StringArray, StructArray};
 use crate::arrow::compute::concat_batches;
-use crate::engine::CancellableEngine;
 use crate::engine::sync::SyncEngine;
+use crate::engine::{CancellableEngine, CountingEngine};
 use crate::expressions::{Predicate, col, lit};
 use crate::metrics::MeteredParquetHandler;
-use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::parquet::file::metadata::{FileMetaData, ParquetMetaData, RowGroupMetaData};
 use crate::parquet::file::properties::WriterProperties;
 use crate::parquet::file::reader::{ChunkReader, Length};
 use crate::scan::state::DvInfo;
 use crate::schema::{MetadataColumnSpec, schema_ref};
 use crate::unit_test_utils::TestCancellationToken;
-use crate::{Engine, FileMeta, FileRowSelection, ParquetHandler};
+use crate::{Engine, FileMeta, KernelResultIterator, ParquetHandler};
 
 #[rstest]
 #[case::empty(0, vec![], true)]
@@ -43,30 +42,11 @@ fn exact_read_validates_row_group_counts(
 }
 
 fn file_bytes() -> Bytes {
-    let batch = RecordBatch::try_from_iter(vec![
-        (
-            "x",
-            Arc::new(Int32Array::from(vec![
-                Some(0),
-                None,
-                Some(2),
-                Some(3),
-                Some(4),
-                None,
-                Some(6),
-                Some(7),
-                Some(8),
-                Some(9),
-                Some(10),
-                Some(11),
-            ])) as Arc<dyn Array>,
-        ),
-        (
-            "payload",
-            Arc::new(StringArray::from_iter_values(
-                (0..12).map(|row| format!("row-{row}")),
-            )) as Arc<dyn Array>,
-        ),
+    let x = Int32Array::from_iter((0..12).map(|i| (i != 1 && i != 5).then_some(i)));
+    let payload = StringArray::from_iter_values((0..12).map(|i| format!("row-{i}")));
+    let batch = RecordBatch::try_from_iter([
+        ("x", Arc::new(x) as Arc<dyn Array>),
+        ("payload", Arc::new(payload)),
     ])
     .unwrap();
     let properties = WriterProperties::builder()
@@ -75,43 +55,34 @@ fn file_bytes() -> Bytes {
     record_batch_to_bytes_with_props(&batch, properties).into()
 }
 
-fn read_plan(
-    metadata: ArrowReaderMetadata,
-    schema: SchemaRef,
-    options: ParquetReadOptions,
-    location: String,
-) -> KernelResult<ParquetReadPlan> {
-    ParquetReadRequest::try_new(schema, options)?.plan(metadata, location)
-}
-
 fn read_options(
     schema: SchemaRef,
     options: ParquetReadOptions,
     batch_size: usize,
 ) -> KernelResult<Vec<RecordBatch>> {
-    read_bytes(file_bytes(), schema, options, batch_size)
+    let bytes = file_bytes();
+    let metadata = ArrowReaderMetadata::load(&bytes, reader_options())?;
+    reader_for(bytes, metadata, schema, options, batch_size)?.collect()
 }
 
-fn read_bytes(
-    bytes: Bytes,
+fn reader_for(
+    reader: impl ChunkReader + 'static,
+    metadata: ArrowReaderMetadata,
     schema: SchemaRef,
     options: ParquetReadOptions,
     batch_size: usize,
-) -> KernelResult<Vec<RecordBatch>> {
-    let metadata = ArrowReaderMetadata::load(&bytes, reader_options())?;
-    let plan = read_plan(metadata, schema, options, "memory:///data.parquet".into())?;
-    let (builder, finish) = plan.configure(|metadata| {
-        ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata)
-            .with_batch_size(batch_size)
-    });
-    builder
-        .build()?
-        .map(|batch| finish(batch?).map(Into::into))
-        .collect()
+) -> KernelResult<impl KernelResultIterator<RecordBatch>> {
+    let request = ParquetReadRequest::try_new(schema, options)?;
+    let (builder, finish) = request.configure(metadata, "file".into(), |metadata| {
+        ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata)
+    })?;
+    let batches = builder.with_batch_size(batch_size).build()?;
+    Ok(batches.map(move |batch| finish(batch?).map(Into::into)))
 }
 
 #[rstest]
 fn predicate_projection_keeps_complete_file_values(#[values(false, true)] nested: bool) {
+    // GIVEN: A FILE locator has siblings the predicate does not reference.
     let file = StructField::nullable("file", KernelDataType::file_type());
     let fields = StructType::try_new([
         file.clone(),
@@ -131,64 +102,60 @@ fn predicate_projection_keeps_complete_file_values(#[values(false, true)] nested
             Arc::new(StructType::try_new([file]).unwrap()),
         )
     };
+    // WHEN: Project the schema for a predicate on just the size.
     let mut projection = PredicateProjection {
         references: predicate.references(),
         path: Vec::new(),
     };
     let actual = projection.transform_struct(&schema).unwrap();
+    // THEN: Keep the full locator for validation and omit unrelated columns.
     assert_eq!(actual.as_ref(), expected.as_ref());
 }
 
 #[rstest]
+#[case::ranges(FileRowSelection::from_ranges([2..7, 8..10]).unwrap())]
+#[case::mask(FileRowSelection::from_keep_mask(vec![0x7c, 0x03], 12).unwrap())]
+#[case::exclusions(FileRowSelection::from_exclusions(RoaringTreemap::from_iter([0, 1, 7, 10, 11])))]
 fn exact_read_selection_filter_window_preserves_row_indexes(
+    #[case] selection: FileRowSelection,
     #[values(1, 2, 32)] batch_size: usize,
-    #[values("ranges", "mask", "exclusions")] representation: &str,
     #[values(false, true)] empty_output: bool,
 ) {
+    // GIVEN: Row 5 is NULL and selection excludes row 7, which would pass the filter.
     let schema = Arc::new(
         schema_ref! { nullable "x": INTEGER, nullable "payload": STRING }
             .add_metadata_column("position", MetadataColumnSpec::RowIndex)
             .unwrap(),
     );
-    let selection = match representation {
-        "ranges" => FileRowSelection::from_ranges(std::iter::once(2..10)).unwrap(),
-        "mask" => FileRowSelection::from_keep_mask(vec![0xfc, 0x03], 12).unwrap(),
-        _ => FileRowSelection::from_exclusions(RoaringTreemap::from_iter([0, 1, 10, 11])),
+    let output = if empty_output {
+        schema_ref! {}
+    } else {
+        schema.project(&["payload", "position"]).unwrap()
     };
-    let output = schema
-        .project(if empty_output {
-            &[]
-        } else {
-            &["payload", "position"][..]
-        })
-        .unwrap();
     let options = ParquetReadOptions::default()
-        .with_output_schema(output.clone())
+        .with_output_schema(output)
         .with_row_selection(selection)
         .with_row_filter(Arc::new(col!("x").gt(lit(3i32))))
         .with_result_offset(1)
         .with_result_limit(3);
+
+    // WHEN: Filter on a column omitted from the output and skip the first match.
     let batches = read_options(schema, options, batch_size).unwrap();
+
+    // THEN: Row 4 consumed the offset. The remaining matches keep their original positions.
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     assert!(batches.iter().all(|batch| batch.num_rows() <= batch_size));
     if empty_output {
         assert!(batches.iter().all(|batch| batch.num_columns() == 0));
     } else {
         let result = concat_batches(&batches[0].schema(), &batches).unwrap();
-        let positions = result
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        assert_eq!(positions.values(), &[6, 7, 8]);
-        let payload = result
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
         assert_eq!(
-            payload.iter().collect::<Vec<_>>(),
-            vec![Some("row-6"), Some("row-7"), Some("row-8")]
+            get_column!(result, "position", Int64Array),
+            &Int64Array::from(vec![6, 8, 9])
+        );
+        assert_eq!(
+            get_column!(result, "payload", StringArray),
+            &StringArray::from(vec!["row-6", "row-8", "row-9"])
         );
     }
 }
@@ -196,7 +163,10 @@ fn exact_read_selection_filter_window_preserves_row_indexes(
 #[rstest]
 #[case::zero_limit(ParquetReadOptions::default().with_result_limit(0), 0)]
 #[case::past_end(ParquetReadOptions::default().with_result_offset(99), 0)]
-#[case::empty_selection(ParquetReadOptions::default().with_row_selection(FileRowSelection::from_ranges(vec![]).unwrap()), 0)]
+#[case::empty_selection(
+    ParquetReadOptions::default().with_row_selection(FileRowSelection::from_ranges([]).unwrap()),
+    0
+)]
 #[case::null_filter(ParquetReadOptions::default().with_row_filter(Arc::new(Predicate::NULL)), 0)]
 #[case::false_filter(ParquetReadOptions::default().with_row_filter(Arc::new(Predicate::FALSE)), 0)]
 #[case::true_filter(ParquetReadOptions::default().with_row_filter(Arc::new(Predicate::TRUE)), 12)]
@@ -213,23 +183,28 @@ fn exact_read_empty_and_unfiltered_results(
 }
 
 #[rstest]
-#[case::unknown(ParquetReadOptions::default().with_row_filter(Arc::new(Predicate::Unknown("unsupported".into()))))]
-#[case::missing_reference(ParquetReadOptions::default().with_row_filter(Arc::new(col!("absent").eq(lit(1i32)))))]
-#[case::invalid_projection(ParquetReadOptions::default().with_output_schema(schema_ref! { nullable "x": LONG }))]
-#[case::out_of_bounds(ParquetReadOptions::default().with_row_selection(FileRowSelection::from_ranges(std::iter::once(0..13)).unwrap()))]
-#[case::short_mask(ParquetReadOptions::default().with_row_selection(FileRowSelection::from_keep_mask(vec![255], 8).unwrap()))]
+#[case::unknown(
+    ParquetReadOptions::default().with_row_filter(Arc::new(Predicate::Unknown("unsupported".into())))
+)]
+#[case::missing_reference(
+    ParquetReadOptions::default().with_row_filter(Arc::new(col!("absent").is_null()))
+)]
+#[case::invalid_projection(
+    ParquetReadOptions::default().with_output_schema(schema_ref! { nullable "x": LONG })
+)]
+#[case::out_of_bounds(
+    ParquetReadOptions::default()
+        .with_row_selection(FileRowSelection::from_ranges(std::iter::once(0..13)).unwrap())
+)]
+#[case::short_mask(
+    ParquetReadOptions::default()
+        .with_row_selection(FileRowSelection::from_keep_mask(vec![255], 8).unwrap())
+)]
 fn exact_read_rejects_invalid_options_before_decoding(#[case] options: ParquetReadOptions) {
     let bytes = file_bytes();
     let metadata = ArrowReaderMetadata::load(&bytes, reader_options()).unwrap();
-    assert!(
-        read_plan(
-            metadata,
-            schema_ref! { nullable "x": INTEGER },
-            options,
-            "file".into()
-        )
-        .is_err()
-    );
+    let schema = schema_ref! { nullable "x": INTEGER };
+    assert!(reader_for(bytes, metadata, schema, options, 2).is_err());
 }
 
 #[test]
@@ -244,13 +219,8 @@ fn exact_read_reconciles_widening_and_missing_predicate_columns() {
     .unwrap();
     let result = concat_batches(&batches[0].schema(), &batches).unwrap();
     assert_eq!(
-        result
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .values(),
-        &[9, 10, 11]
+        get_column!(result, "x", Int64Array),
+        &Int64Array::from(vec![9, 10, 11])
     );
     assert_eq!(result.column(1).null_count(), 3);
 }
@@ -259,6 +229,7 @@ fn exact_read_reconciles_widening_and_missing_predicate_columns() {
 fn exact_read_filters_generated_row_indexes(
     #[values("default", "payload", "empty")] projection: &str,
 ) {
+    // GIVEN: A generated row index is the only filter input.
     let schema = Arc::new(
         schema_ref! { nullable "payload": STRING }
             .add_metadata_column("position", MetadataColumnSpec::RowIndex)
@@ -274,7 +245,10 @@ fn exact_read_filters_generated_row_indexes(
     if projection != "default" {
         options = options.with_output_schema(output.clone());
     }
+    // WHEN: Read with the index included, projected out, or with no output columns.
     let batches = read_options(schema, options, 1).unwrap();
+
+    // THEN: The index filters all projections without leaking into the output.
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     let expected_schema: crate::arrow::datatypes::Schema =
         output.as_ref().try_into_arrow().unwrap();
@@ -285,24 +259,14 @@ fn exact_read_filters_generated_row_indexes(
         return;
     }
     let result = concat_batches(&batches[0].schema(), &batches).unwrap();
-    let payload = result
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
     assert_eq!(
-        payload.iter().collect::<Vec<_>>(),
-        vec![Some("row-10"), Some("row-11")]
+        get_column!(result, "payload", StringArray),
+        &StringArray::from(vec!["row-10", "row-11"])
     );
     if projection == "default" {
         assert_eq!(
-            result
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .values(),
-            &[10, 11]
+            get_column!(result, "position", Int64Array),
+            &Int64Array::from(vec![10, 11])
         );
     }
 }
@@ -339,6 +303,7 @@ fn exact_read_nested_filter_materializes_output_only_for_survivors(
     #[case] lower_bound: i64,
     #[case] expected: Vec<&str>,
 ) {
+    // GIVEN: The filter and output use different leaf columns in the same struct.
     let nested = StructArray::from(vec![
         (
             Arc::new(Field::new("key", DataType::Int32, true)),
@@ -350,8 +315,7 @@ fn exact_read_nested_filter_materializes_output_only_for_survivors(
         ),
     ]);
     let batch = RecordBatch::try_from_iter([("s", Arc::new(nested) as Arc<dyn Array>)]).unwrap();
-    let bytes = record_batch_to_bytes(&batch);
-    let bytes = Bytes::from(bytes);
+    let bytes = Bytes::from(record_batch_to_bytes(&batch));
     let metadata = ArrowReaderMetadata::load(&bytes, reader_options()).unwrap();
     let (payload_start, payload_length) = metadata.metadata().row_group(0).column(1).byte_range();
     let reads = Arc::new(Mutex::new(Vec::new()));
@@ -364,29 +328,19 @@ fn exact_read_nested_filter_materializes_output_only_for_survivors(
     let options = ParquetReadOptions::default()
         .with_output_schema(output.clone())
         .with_row_filter(Arc::new(col!("s.key").gt(lit(lower_bound))));
-    let plan = read_plan(metadata, schema, options, "file".into()).unwrap();
-    let (builder, finish) = plan
-        .configure(|metadata| ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata));
-    let batches: Vec<RecordBatch> = builder
-        .build()
+    // WHEN: Record which column chunks the decoder opens.
+    let batches = reader_for(reader, metadata, schema, options, 2)
         .unwrap()
-        .map(|batch| finish(batch.unwrap()).unwrap().into())
-        .collect();
+        .collect::<KernelResult<Vec<_>>>()
+        .unwrap();
+
+    // THEN: Read the payload only if at least one row survives.
     let expected_schema: crate::arrow::datatypes::Schema =
         output.as_ref().try_into_arrow().unwrap();
     let mut payloads = Vec::new();
     for batch in &batches {
         assert_eq!(batch.schema().as_ref(), &expected_schema);
-        let nested = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        let payload = nested
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let payload = batch.column(0).as_struct().column(0).as_string::<i32>();
         payloads.extend(payload.iter().map(Option::unwrap));
     }
     assert_eq!(payloads, expected);
@@ -410,18 +364,22 @@ fn exact_read_row_indexes_reuse_footer_with_ordered_ordinals() {
     assert!(Arc::ptr_eq(&footer, with_indexes.metadata()));
 }
 
-#[test]
-fn exact_read_row_indexes_use_footer_order_with_missing_ordinal() {
-    let bytes = file_bytes();
-    let metadata = ArrowReaderMetadata::load(&bytes, reader_options()).unwrap();
-    let mut row_groups = metadata.metadata().row_groups().to_vec();
-    let group = &row_groups[1];
-    row_groups[1] = RowGroupMetaData::builder(group.schema_descr_ptr())
+fn without_ordinal(group: &RowGroupMetaData) -> RowGroupMetaData {
+    RowGroupMetaData::builder(group.schema_descr_ptr())
         .set_num_rows(group.num_rows())
         .set_total_byte_size(group.total_byte_size())
         .set_column_metadata(group.columns().to_vec())
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn exact_read_row_indexes_use_footer_order_with_missing_ordinal() {
+    // GIVEN: A writer omitted the ordinal of the second row group.
+    let bytes = file_bytes();
+    let metadata = ArrowReaderMetadata::load(&bytes, reader_options()).unwrap();
+    let mut row_groups = metadata.metadata().row_groups().to_vec();
+    row_groups[1] = without_ordinal(&row_groups[1]);
     let metadata = metadata
         .metadata()
         .as_ref()
@@ -442,25 +400,18 @@ fn exact_read_row_indexes_use_footer_order_with_missing_ordinal() {
         ))
         .with_result_offset(1)
         .with_result_limit(3);
-    let plan = read_plan(metadata, schema, options, "file".into()).unwrap();
-    let (builder, finish) = plan.configure(|metadata| {
-        ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata).with_batch_size(2)
-    });
-    let batches = builder
-        .build()
+
+    // WHEN: Both the filter and the output use physical row indexes.
+    let batches = reader_for(bytes, metadata, schema, options, 2)
         .unwrap()
-        .map(|batch| finish(batch.unwrap()).map(Into::into))
-        .collect::<KernelResult<Vec<RecordBatch>>>()
+        .collect::<KernelResult<Vec<_>>>()
         .unwrap();
+
+    // THEN: The indexes span row groups in footer order, with gaps for excluded rows.
     let result = concat_batches(&batches[0].schema(), &batches).unwrap();
     assert_eq!(
-        result
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .values(),
-        &[6, 7, 9]
+        get_column!(result, "position", Int64Array),
+        &Int64Array::from(vec![6, 7, 9])
     );
 }
 
@@ -470,16 +421,10 @@ fn exact_read_row_group_limit_depends_on_arrow_version_and_row_indexes(
     #[values(false, true)] project_row_index: bool,
     #[values(false, true)] filter_row_index: bool,
 ) {
+    // GIVEN: Reuse one physical chunk to reach the Arrow 59 ordinal boundary in a small file.
     let bytes = file_bytes();
     let metadata = ArrowReaderMetadata::load(&bytes, reader_options()).unwrap();
-    let group = metadata.metadata().row_group(0);
-    // Reuse real column chunks to keep the boundary fixture small. Omit the optional ordinals.
-    let group = RowGroupMetaData::builder(group.schema_descr_ptr())
-        .set_num_rows(group.num_rows())
-        .set_total_byte_size(group.total_byte_size())
-        .set_column_metadata(group.columns().to_vec())
-        .build()
-        .unwrap();
+    let group = without_ordinal(metadata.metadata().row_group(0));
     let total_rows = row_group_count as i64 * group.num_rows();
     let file_metadata =
         FileMetaData::new(1, total_rows, None, None, group.schema_descr_ptr(), None);
@@ -496,32 +441,27 @@ fn exact_read_row_group_limit_depends_on_arrow_version_and_row_indexes(
             .add_metadata_column("position", MetadataColumnSpec::RowIndex)
             .unwrap(),
     );
-    let output = schema
-        .project(if project_row_index {
-            &["x", "position"][..]
-        } else {
-            &["x"][..]
-        })
-        .unwrap();
+    let tail = (total_rows - 4) as u64..total_rows as u64;
     let mut options = ParquetReadOptions::default()
-        .with_output_schema(output)
-        .with_row_selection(
-            FileRowSelection::from_ranges(std::iter::once(
-                (total_rows - 4) as u64..total_rows as u64,
-            ))
-            .unwrap(),
-        )
+        .with_row_selection(FileRowSelection::from_ranges(std::iter::once(tail)).unwrap())
         .with_result_offset(1)
         .with_result_limit(1);
+    if !project_row_index {
+        options = options.with_output_schema(schema.project(&["x"]).unwrap());
+    }
     if filter_row_index {
         options = options.with_row_filter(Arc::new(col!("position").ge(lit(total_rows - 3))));
     }
-    let plan = read_plan(metadata, schema, options, "file".into());
+
+    // WHEN: Request a window at the end of the file.
+    let reader = reader_for(bytes, metadata, schema, options, 2);
+
+    // THEN: Only Arrow 59 reads needing row indexes fail beyond the boundary.
     if cfg!(all(feature = "arrow-59", not(feature = "arrow-60")))
         && row_group_count > 32_768
         && (project_row_index || filter_row_index)
     {
-        let Err(error) = plan else {
+        let Err(error) = reader else {
             panic!("Arrow 59 must reject unsupported row indexes before decoding");
         };
         let KernelError::Unsupported(message) = error.without_backtrace() else {
@@ -531,34 +471,18 @@ fn exact_read_row_group_limit_depends_on_arrow_version_and_row_indexes(
         assert!(message.contains("32,768 row groups"));
         return;
     }
-    let (builder, finish) = plan.unwrap().configure(|metadata| {
-        ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata).with_batch_size(2)
-    });
-    let batches = builder
-        .build()
-        .unwrap()
-        .map(|batch| finish(batch.unwrap()).map(Into::into))
-        .collect::<KernelResult<Vec<RecordBatch>>>()
-        .unwrap();
+    let batches = reader.unwrap().collect::<KernelResult<Vec<_>>>().unwrap();
     let result = concat_batches(&batches[0].schema(), &batches).unwrap();
-    let values = result
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .unwrap();
+    let expected = if filter_row_index { None } else { Some(0) };
     assert_eq!(
-        values.iter().collect::<Vec<_>>(),
-        vec![if filter_row_index { None } else { Some(0) }]
+        get_column!(result, "x", Int32Array),
+        &Int32Array::from(vec![expected])
     );
     if project_row_index {
-        let positions = result
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let position = total_rows - if filter_row_index { 2 } else { 3 };
         assert_eq!(
-            positions.values(),
-            &[total_rows - if filter_row_index { 2 } else { 3 }]
+            get_column!(result, "position", Int64Array),
+            &Int64Array::from(vec![position])
         );
     }
 }
@@ -592,6 +516,7 @@ fn exact_read_dv_selection_preserves_live_tail() {
 
 #[test]
 fn exact_read_sync_wrappers_forward_options_and_cancellation() {
+    // GIVEN: A sync reader wrapped with counting, cancellation and metering.
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("data.parquet");
     let bytes = file_bytes();
@@ -602,18 +527,22 @@ fn exact_read_sync_wrappers_forward_options_and_cancellation() {
         bytes.len() as u64,
     );
     let token = Arc::new(TestCancellationToken::default());
-    let engine = CancellableEngine::new(&SyncEngine::new(), token.clone());
+    let counted = CountingEngine::new(Arc::new(SyncEngine::new()));
+    let engine = CancellableEngine::new(&counted, token.clone());
     let handler = MeteredParquetHandler::new(engine.parquet_handler());
     let schema = schema_ref! { nullable "x": INTEGER };
     let options = ParquetReadOptions::default().with_row_filter(Arc::new(col!("x").gt(lit(8i32))));
+    // WHEN: Cancel after reading the first filtered batch.
     let mut batches = handler
         .read_parquet_file_with_options(&file, schema.clone(), options.clone())
         .unwrap();
     assert_eq!(batches.next().unwrap().unwrap().len(), 3);
+    assert_eq!(counted.parquet.op_count(), 1);
     token.cancel();
-    assert!(
-        matches!(batches.next(), Some(Err(error)) if matches!(error.without_backtrace(), KernelError::Cancelled))
-    );
+
+    // THEN: Both iteration and a new read observe cancellation unless the caller overrides it.
+    let error = batches.next().unwrap().err().unwrap();
+    assert!(matches!(error.without_backtrace(), KernelError::Cancelled));
     assert!(
         handler
             .read_parquet_file_with_options(&file, schema.clone(), options.clone())
