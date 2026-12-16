@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -273,48 +274,67 @@ class PrepareReviewerTest(unittest.TestCase):
         self.assertTrue(rules, "no rule files found")
         for rule in rules:
             with self.subTest(rule=rule.name):
-                self.assertRegex(rule.stem, r"^rule_[0-9]{2,}$")
+                name = rule.stem.removeprefix("rule_").upper()
+                self.assertRegex(name, self.prepare_reviewer.RULE_NAME)
                 text = rule.read_text(encoding="utf-8")
-                headings = re.findall(r"(?m)^### (rule_[0-9]{2,}): .+$", text)
-                self.assertEqual(headings, [rule.stem])
-                self.assertTrue(text.startswith(f"### {rule.stem}: "))
+                self.assertEqual(re.findall(r"(?m)^### (.+)$", text), [name])
+                self.assertTrue(text.startswith(f"### {name}\n"))
                 for section in (
                     "Applies when", "Question", "A finding must show", "Do not flag",
                     "Example input (illustrative)", "Incorrect", "Correct", "Basis",
                 ):
                     self.assertIn(f"**{section}:**", text)
 
-    def test_rules_have_one_logical_owner_and_shared_application_instructions(self) -> None:
-        # GIVEN: Both Maintainer entrypoints represent the same logical owner.
-        config = yaml.safe_load((REVIEWER_DIR / "config.yaml").read_text())
-        reviewers = set(config["tools"]["agents"]) - {"disprove-reviewer"}
-        maintainers = {"maintainer-claude-reviewer", "maintainer-codex-reviewer"}
-        owners = {
-            rule.stem: set() for rule in (REVIEWER_DIR / "shared").glob("rule_*.md")
-        }
-        # WHEN: Collect the rule assignments from each reviewer entrypoint.
-        for path in sorted(REVIEWER_DIR.rglob("REVIEW.md")):
-            with self.subTest(instructions=str(path.relative_to(REVIEWER_DIR))):
-                text = path.read_text(encoding="utf-8")
-                includes = re.findall(
-                    r"(?m)^\$\{(rule_[^}\n]+)\}$", text
-                )
-                self.assertEqual(len(includes), len(set(includes)), "duplicate rule include")
-                if includes:
-                    self.assertIn(path.parent.name, reviewers)
-                    lines = text.splitlines()
-                    self.assertEqual(lines.count("${applying_rules}"), 1)
-                    self.assertLess(
-                        lines.index("${applying_rules}"), lines.index(f"${{{includes[0]}}}")
-                    )
-                for rule_id in includes:
-                    self.assertIn(rule_id, owners)
-                    role = path.parent.name
-                    owners[rule_id].add("maintainer" if role in maintainers else role)
-        # THEN: Every rule belongs to exactly one logical owner.
-        for rule_id, assigned in owners.items():
-            with self.subTest(rule=rule_id):
-                self.assertEqual(len(assigned), 1, assigned)
+    def test_installed_skill_has_the_same_assignments_as_ci(self):
+        # GIVEN: The local installation keeps rules alongside skills and preserves relative links.
+        agents = REVIEWER_DIR.parents[2] / ".agents"
+        for directory in ("skills/delta-kernel-review", "rules"):
+            shutil.copytree(agents / directory, self.root / directory, symlinks=True)
+        references = self.root / "skills/delta-kernel-review/references"
+
+        # WHEN: Discover rule paths without relying on the expanded CI bundle.
+        rules = self.prepare_reviewer.rule_assignments(references)
+
+        # THEN: Paths refer to canonical files in the reviewer revision.
+        self.assertEqual(rules, self.prepare_reviewer.rule_assignments())
+        self.assertEqual(rules["delta-protocol-reviewer"]["ATOMIC_COMMIT"],
+                         ".agents/rules/rule_atomic_commit.md")
+        self.assertEqual(rules["docs-reviewer"], {})
+        self.assertNotIn(CHECKER_ROLE, rules)
+        self.assertNotIn("orchestrator", rules)
+
+    def test_invalid_rule_assignments_fail_preparation(self):
+        assignments = self.prepare_reviewer.rule_assignments
+        agents = REVIEWER_DIR.parents[2] / ".agents"
+        for problem in ("duplicate", "owner", "order", "orphan", "stale", "heading", "checker",
+                        "orchestrator", "maintainer"):
+            with self.subTest(problem=problem):
+                root = self.root / problem
+                for directory in ("skills/delta-kernel-review", "rules"):
+                    shutil.copytree(agents / directory, root / directory, symlinks=True)
+                refs = root / "skills/delta-kernel-review/references"
+                role = refs / "delta-protocol-reviewer.md"
+                rule = refs / "shared/rule_atomic_commit.md"
+                include = "${rule_atomic_commit}\n"
+                if problem == "duplicate":
+                    role.write_text(role.read_text() + include)
+                elif problem == "order":
+                    role.write_text(include + role.read_text().replace(include, ""))
+                elif problem == "orphan":
+                    (root / "rules/rule_unused_check.md").write_text("### UNUSED_CHECK")
+                elif problem == "stale":
+                    rule.unlink()
+                    rule.symlink_to("rule_file_statistics.md")
+                elif problem == "heading":
+                    rule.write_text("### OTHER_NAME")
+                elif problem == "maintainer":
+                    (refs / "maintainer-codex-reviewer.md").write_text("")
+                else:
+                    name = {"owner": "docs-reviewer", "checker": CHECKER_ROLE,
+                            "orchestrator": "orchestrator"}[problem]
+                    (refs / f"{name}.md").write_text("${applying_rules}\n" + include)
+                with self.assertRaises(ValueError):
+                    assignments(refs)
 
     def test_maintainer_reviewers_share_one_instruction_text(self) -> None:
         claude, codex = (

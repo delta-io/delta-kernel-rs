@@ -1,4 +1,4 @@
-### rule_14: fix confirmed lint findings
+### CONFIRMED_LINT_FIX
 
 **Applies when:** A change has applicable lints or supplied lint output.
 

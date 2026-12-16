@@ -1,0 +1,1 @@
+../../../../rules/rule_latest_action_per_logical_file.md

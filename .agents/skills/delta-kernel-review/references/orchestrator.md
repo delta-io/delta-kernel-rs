@@ -148,11 +148,11 @@ file and line, diff hunk or PR title or description section. Include these suppo
 - `Suggested fix:` gives a concrete correction from the proposed `fix`. Include a short code
   snippet only when it makes the correction clearer.
 
-When a reviewer supplies an applicable `rule_id`, end the body with one `Rule: rule_<id>` line.
-Keep the cited rule's numeric ID including leading zeros. This citation does not set severity,
-replace evidence or bypass the disprove gate. General findings need no citation.
+When a reviewer supplies an applicable `rule_id`, end the body with one `Rule: <NAME>` line.
+Preserve its exact name. This citation does not set severity, replace evidence or bypass the
+disprove gate. General findings need no citation.
 
-Numbered review rules come from reviewer role instructions loaded from the trusted workflow
+Named review rules come from reviewer role instructions loaded from the trusted workflow
 revision. The `repository: guidance` snapshot excludes reviewer policy files. Do not reject a
 cited rule ID solely because it is absent from that snapshot.
 

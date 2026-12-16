@@ -1,4 +1,4 @@
-### rule_13: commits remain atomic under concurrent publication
+### ATOMIC_COMMIT
 
 **Applies when:** Reviewing transaction commit publication or concurrent-commit conflict handling.
 

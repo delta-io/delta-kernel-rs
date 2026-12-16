@@ -6,7 +6,7 @@ ${maintainer}
 
 ${applying_rules}
 
-${rule_14}
+${rule_confirmed_lint_fix}
 
 ${ci_environment}
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 from pathlib import PureWindowsPath
 import re
 from typing import Any
 
+from prepare_reviewer import RULE_NAME, rule_assignments
 from review_events import CHECKER_ROLE, record, roles
 
 _FINDING_FIELDS = {
@@ -63,7 +65,7 @@ def validate_result(text: str) -> dict:
             raise ValueError("Expected nonempty issue, evidence and fix")
         rule = finding["rule_id"]
         if rule is not None and not (
-            isinstance(rule, str) and re.fullmatch(r"rule_[0-9]{2,}", rule)
+            isinstance(rule, str) and RULE_NAME.fullmatch(rule)
         ):
             raise ValueError("Invalid rule ID")
     return reply
@@ -93,11 +95,30 @@ def validate_reviewer_result(event: dict) -> dict:
         record("checker", attempt=attempt, full=full, preview=preview)
         return {"result": "ALLOW"}
 
+    rules = Counter()
+    unassigned = 0
     try:
-        gaps = len(validate_result(text)["coverage_gaps"])
+        reply = validate_result(text)
+        gaps = len(reply["coverage_gaps"])
     except ValueError:
         gaps = None
+    else:
+        allowed = rule_assignments()[role]
+        # Store counts for trusted names only. Repeating a candidate adds no evidence.
+        seen = set()
+        for finding in reply["findings"]:
+            rule = finding["rule_id"]
+            if rule is None:
+                continue
+            if rule not in allowed:
+                unassigned += 1
+                continue
+            key = (rule, finding["path"], finding["line"], finding["side"], finding["issue"])
+            if key not in seen:
+                seen.add(key)
+                rules[rule] += 1
     record("result", role=role, attempt=attempt, valid=gaps is not None,
+           rules=rules, unassigned=unassigned,
            gaps=gaps, full=full, preview=preview)
     if gaps is None:
         return {"result": "DENY", "reason": "invalid_result"}

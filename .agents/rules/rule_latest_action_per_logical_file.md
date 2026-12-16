@@ -1,4 +1,4 @@
-### rule_01: newest action per logical file
+### LATEST_ACTION_PER_LOGICAL_FILE
 
 **Applies when:** Reviewing file-action reconciliation or its keys and ordering.
 

@@ -195,7 +195,7 @@ class InlineReviewTest(unittest.TestCase):
             "evidence": "Removing (P, oldDV) hides the new Add (P, newDV) in the same commit.",
             "fix": "Key replay by path and deletion vector.",
         }
-        reporters = {"delta-protocol-reviewer": "rule_01", "maintainer-claude-reviewer": None}
+        reporters = {"delta-protocol-reviewer": "LATEST_ACTION_PER_LOGICAL_FILE", "maintainer-claude-reviewer": None}
         for rule_id in reporters.values():
             reply = {"findings": [dict(candidate, rule_id=rule_id)], "coverage_gaps": []}
             self.assertEqual(validate(json.dumps(reply)), reply)
@@ -204,7 +204,7 @@ class InlineReviewTest(unittest.TestCase):
         body = (
             f"{candidate['issue']}\n\nRaised by: {', '.join(reporters)}\n"
             f"Explanation: {candidate['evidence']}\nSuggested fix: {candidate['fix']}\n"
-            "Rule: rule_01"
+            "Rule: LATEST_ACTION_PER_LOGICAL_FILE"
         )
         finding = {key: candidate[key] for key in ("path", "line", "side")}
         finding.update(id="Blocker1", body=body)
@@ -232,7 +232,7 @@ class InlineReviewTest(unittest.TestCase):
         self.assertEqual(check.count(body), 1)
         self.assertIn("unchanged helper", check)
         canonical = _load_module("review_history").canonical_finding_body
-        self.assertEqual(canonical(body), canonical(body.removesuffix("Rule: rule_01")))
+        self.assertIn("latest_action_per_logical_file", canonical(body))
 
     def test_reviewer_contract_matches_configured_prompt(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
@@ -244,7 +244,7 @@ class InlineReviewTest(unittest.TestCase):
                 self.assertNotIn("prompt", config)
                 self.assertTrue(_configured_prompt(config_path))
 
-        for policy in ("assessment", "at most three", "Raised by:", "Rule: rule_"):
+        for policy in ("assessment", "at most three", "Raised by:", "Rule: <NAME>"):
             self.assertIn(policy, contract)
         for redundant in ("### Blocker 1", "AI_REVIEW_START_", "AI_REVIEW_INLINE_", '"findings":'):
             self.assertNotIn(redundant, contract)

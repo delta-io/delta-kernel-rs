@@ -1,4 +1,4 @@
-### rule_04: mapped user-data identity
+### MAPPED_COLUMN_IDENTITY
 
 **Applies when:** Reviewing mapped user-data fields, partition-value lookup, or column statistics.
 

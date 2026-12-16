@@ -1,0 +1,1 @@
+../../../../rules/rule_mapped_column_identity.md

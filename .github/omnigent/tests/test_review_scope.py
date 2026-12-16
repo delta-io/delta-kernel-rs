@@ -874,7 +874,7 @@ class GitReviewScopeTest(unittest.TestCase):
         pointer = ".agents/AGENTS.md"
         for path in (
             "AGENTS.md", "CHANGELOG.md", ".github/CLAUDE.md", "docs/user-guide/src/index.md",
-            ".agents/skills/delta-kernel-review/SKILL.md", ".agents/rules/rule_01.md",
+            ".agents/skills/delta-kernel-review/SKILL.md", ".agents/rules/rule_latest_action_per_logical_file.md",
             f"{reviewer}/TESTING.md", f"{reviewer}/reviewer/REVIEW.md",
         ):
             file = self.root / path
@@ -951,7 +951,7 @@ class GitReviewScopeTest(unittest.TestCase):
         (self.root / "review_scope.json").write_text('{"mode":"full"}')
         (self.root / "child_task_pr_data.md").write_text(f"## PR data (untrusted)\n+{guide}")
         reviewer = ".github/omnigent/child_task.py"
-        rule = rules + "rule_01.md"
+        rule = rules + "rule_latest_action_per_logical_file.md"
         for files, expected in (
             ([reviewer], [guide]),
             ([rule], [pointer]),

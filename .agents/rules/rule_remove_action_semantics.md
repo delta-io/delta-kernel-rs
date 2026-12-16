@@ -1,4 +1,4 @@
-### rule_06: remove metadata preserves its protocol meaning
+### REMOVE_ACTION_SEMANTICS
 
 **Applies when:** Reviewing Remove action fields, tombstone retention, or `dataChange` handling.
 
@@ -16,7 +16,7 @@ protocol-invalid serialized action.
 processing contract. Remove timestamps and extended metadata are optional unless an applicable
 feature requires them. When `extendedFileMetadata` is true, `partitionValues` and `size` must be
 present; otherwise their absence alone is not a defect. Checkpoint Remove actions omit `stats`
-and `tags`. Logical-file identity and replay ordering follow rule_01.
+and `tags`. Logical-file identity and replay ordering follow LATEST_ACTION_PER_LOGICAL_FILE.
 
 **Example input (illustrative):** A table contains file P. A commit compacts the data by removing P
 and adding Q with the same records, setting `dataChange = false` on both actions.

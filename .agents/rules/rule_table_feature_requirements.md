@@ -1,4 +1,4 @@
-### rule_03: feature declarations and requirement applicability
+### TABLE_FEATURE_REQUIREMENTS
 
 **Applies when:** Reviewing protocol versions, feature declarations, feature-dependent behavior,
 or feature transitions.

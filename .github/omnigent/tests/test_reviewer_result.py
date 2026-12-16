@@ -22,7 +22,7 @@ ALLOW = {"result": "ALLOW"}
 DENY = {"result": "DENY", "reason": "invalid_result"}
 CANDIDATE = {
     "path": "kernel/src/example.rs", "line": 8, "side": "RIGHT",
-    "severity": "Should Fix", "scope": "in_scope", "rule_id": "rule_01",
+    "severity": "Should Fix", "scope": "in_scope", "rule_id": "LATEST_ACTION_PER_LOGICAL_FILE",
     "issue": "Ignores empty files.", "evidence": "Empty file paths disappear.",
     "fix": "Keep the empty files.",
 }
@@ -47,7 +47,7 @@ class ReviewerResultTest(unittest.TestCase):
             ([CANDIDATE, dict(CANDIDATE, issue="Rows get duplicated.", rule_id=None)], []),
             ([dict(CANDIDATE, path=None, line=None, side=None, evidence="PR title.")], []),
             ([dict(CANDIDATE, side="LEFT", severity="Blocker", scope="uncertain")], ["No docs."]),
-            ([dict(CANDIDATE, severity="Nit", scope="out_of_scope", rule_id="rule_123")], []),
+            ([dict(CANDIDATE, severity="Nit", scope="out_of_scope", rule_id="ATOMIC_COMMIT")], []),
         ):
             with self.subTest(findings=findings, gaps=gaps):
                 reply = {"coverage_gaps": gaps, "findings": findings}
@@ -66,7 +66,7 @@ class ReviewerResultTest(unittest.TestCase):
                     "side": (None, "left", []),
                     "severity": ("ShouldFix", "Low", None),
                     "scope": ("", "maybe", {}),
-                    "rule_id": ("rule_1", "rule_0x", "rule_01 ", 12),
+                    "rule_id": ("rule_01", "A__B", "WORD", "BAD_ID ", "A_é", 12),
                     "issue": ("  ", 23), "fix": (None, ""), "evidence": ({}, "\n"),
                 }.items()
                 for value in values
@@ -110,6 +110,30 @@ class ReviewerResultTest(unittest.TestCase):
             dict(event("source"), target="read_source_file"), {"type": "request"},
         ):
             self.assertEqual(validate_reviewer_result(other), ALLOW)
+
+    def test_only_assigned_rules_contribute_to_observed_counts(self):
+        # GIVEN: A repeated candidate, a general observation quoting a rule and an invented ID.
+        for role, rule in (
+            ("delta-protocol-reviewer", "ATOMIC_COMMIT"),
+            ("maintainer-claude-reviewer", "CONFIRMED_LINT_FIX"),
+            ("maintainer-codex-reviewer", "CONFIRMED_LINT_FIX"),
+        ):
+            valid = dict(CANDIDATE, rule_id=rule)
+            reply = json.dumps({"coverage_gaps": [], "findings": [
+                valid, valid, dict(valid, issue="Different defect."),
+                dict(valid, rule_id=None, issue=f"Typo in {rule}."),
+                dict(valid, rule_id="UNKNOWN_RULE"),
+                dict(valid, rule_id="CONFIRMED_LINT_FIX" if rule == "ATOMIC_COMMIT"
+                     else "ATOMIC_COMMIT"),
+            ]})
+            # WHEN: The trusted sender supplies a structurally valid reply.
+            with self.subTest(role=role), patch("reviewer_result.record") as record:
+                self.assertEqual(validate_reviewer_result(event(reply, role)), ALLOW)
+
+                # THEN: Unsupported assignments lose credit without suppressing the findings.
+                self.assertEqual(record.call_args.kwargs["rules"], {rule: 2})
+                self.assertEqual(record.call_args.kwargs["unassigned"], 2)
+                self.assertNotIn("UNKNOWN_RULE", str(record.call_args))
 
     def test_validate_before_preview_and_identify_redelivery_separately_from_retry(self):
         # GIVEN: The preview ends in a string before the only serious finding.

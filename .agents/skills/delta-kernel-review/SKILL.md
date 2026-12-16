@@ -20,4 +20,5 @@ when dispatching reviewers:
 - [Disprove reviewer](references/disprove-reviewer.md)
 
 `${name}` placeholders refer to the matching files in [shared](references/shared/),
-including links to the [review rules](../../rules/).
+including links to the [review rules](../../rules/). A role's `${rule_name}` includes assign
+its rules. Use the uppercase heading as the rule ID.

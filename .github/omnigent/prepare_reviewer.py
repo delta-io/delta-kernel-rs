@@ -13,11 +13,58 @@ from __future__ import annotations
 import argparse
 import re
 import shutil
+from functools import cache
 from pathlib import Path
 
+from review_events import CHECKER_ROLE, roles
+
 REVIEWER_DIR = Path(__file__).parent / "reviewer"
+REFERENCES = REVIEWER_DIR.parents[2] / ".agents/skills/delta-kernel-review/references"
+RULE_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
 _PLACEHOLDER_LINE = re.compile(r"^\$\{([a-z][a-z0-9_]*)\}$", re.MULTILINE)
 _MALFORMED_PLACEHOLDER_LINE = re.compile(r"^[ \t]*\$\{[^}\n]*\}[ \t]*$", re.MULTILINE)
+
+
+@cache
+def rule_assignments(references: Path = REFERENCES) -> dict[str, dict[str, str]]:
+    """Map first-pass roles to rule names and repository paths in the trusted checkout.
+
+    CI replaces reviewer/ with expanded instructions. The skill keeps the original includes
+    available to the result hook and publisher.
+    """
+    rules = references.parents[2] / "rules"
+    assignments = {}
+    owners = {}
+    for role in [*roles(), "orchestrator"]:
+        text = (references / f"{role}.md").read_text(encoding="utf-8")
+        blocks = _PLACEHOLDER_LINE.findall(text)
+        includes = [block for block in blocks if block.startswith("rule_")]
+        if role in (CHECKER_ROLE, "orchestrator"):
+            if includes:
+                raise ValueError(f"{role} cannot own rules")
+            continue
+        if includes and (blocks.count("applying_rules") != 1
+                         or blocks.index("applying_rules") > blocks.index(includes[0])):
+            raise ValueError(f"{role} must include applying_rules before its rules")
+        assigned = assignments[role] = {}
+        for block in includes:
+            name = block.removeprefix("rule_").upper()
+            path = rules / f"{block}.md"
+            link = references / "shared" / path.name
+            if not path.is_file() or link.resolve() != path.resolve():
+                raise ValueError(f"Invalid rule link: {link}")
+            headings = re.findall(r"(?m)^### (.*)$", path.read_text(encoding="utf-8"))
+            if not RULE_NAME.fullmatch(name) or headings != [name]:
+                raise ValueError(f"Invalid rule heading in {path}")
+            owner = "maintainer" if role.startswith("maintainer-") else role
+            if name in assigned or owners.setdefault(name, owner) != owner:
+                raise ValueError(f"Duplicate assignment of {name}")
+            assigned[name] = f".agents/rules/{path.name}"
+    if assignments["maintainer-claude-reviewer"] != assignments["maintainer-codex-reviewer"]:
+        raise ValueError("Maintainer assignments must match")
+    if len(owners) != len(list(rules.glob("rule_*.md"))):
+        raise ValueError("Unassigned rule file")
+    return assignments
 
 
 def expand_instructions(text: str, shared_dir: Path) -> str:
@@ -49,6 +96,8 @@ def prepare_bundle(destination: Path, source: Path = REVIEWER_DIR) -> None:
 
     Every `REVIEW.md` in the copy is complete, so each `config.yaml` beside one loads it unchanged.
     """
+    if source == REVIEWER_DIR:
+        rule_assignments()
     shutil.copytree(source, destination)
     for instructions in destination.rglob("REVIEW.md"):
         text = instructions.read_text(encoding="utf-8")

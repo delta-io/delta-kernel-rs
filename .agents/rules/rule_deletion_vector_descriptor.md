@@ -1,4 +1,4 @@
-### rule_12: deletion-vector descriptors locate the intended bitmap
+### DELETION_VECTOR_DESCRIPTOR
 
 **Applies when:** Reviewing DV descriptor serialization, locator resolution, or bitmap loading.
 

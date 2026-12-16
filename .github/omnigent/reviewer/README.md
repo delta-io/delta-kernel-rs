@@ -679,15 +679,14 @@ labels such as `[Should Fix 1]`.
 
 **Suggested fix:** <the proposed correction>
 
-Rule: rule_01
+Rule: LATEST_ACTION_PER_LOGICAL_FILE
 
 ---
 <sub>Raised by: <reviewer names> · Reviewed `<short SHA>` · [AI Review](<main URL>)</sub>
 <sub>Feedback: react 👍 if helpful, 👎 if unhelpful or incorrect, or 👀 if out of scope.</sub>
 ```
 
-Rule-based findings end with one citation such as `Rule: rule_01`, identifying the primary applicable
-rule. General findings omit it. Python preserves the citation from the finding `body` when rendering
+Rule-based findings cite the primary applicable rule by name. General findings omit it. Python preserves the citation from the finding `body` when rendering
 Markdown. Citations do not set severity, bypass checking, or establish
 that other rules passed. They are model-supplied references, without validation against a rule
 or its revision. Finding comparison ignores one trailing `Rule: rule_NN` line outside fenced
@@ -755,24 +754,20 @@ The "Expand reviewer instructions" step in `ai-review.yml` runs the same command
 in place of the checked-out directory. To inspect a role's expanded instructions, read its
 `REVIEW.md` in the prepared copy.
 
-### Numbered rules
+### Named rules
 
-Files named [`.agents/rules/rule_NN.md`](../../../.agents/rules/) contain focused review criteria
-with applicability, an evidence standard, legitimate cases, paired incorrect/correct examples,
-and links to public authority.
-The `shared/rule_NN.md` paths link to these files.
-Each rule uses the same `rule_` ID with at least two digits in its filename, heading, include,
-and any finding citation. IDs stay stable when a rule's title or owner changes.
+Use a stable upper snake case name for the invariant or failure. Omit reviewer names, model,
+priority and severity. For example, the heading `### ATOMIC_COMMIT` in
+[`rule_atomic_commit.md`](../../../.agents/rules/rule_atomic_commit.md) supplies the exact
+`rule_id`. Keep the trigger, question, proof, exceptions, paired example and public Basis together.
 
-The owning role's `REVIEW.md` includes `${applying_rules}` before its numbered rules, then each rule
-once with a whole-line placeholder such as `${rule_01}`. The
-[Protocol reviewer](../../../.agents/skills/delta-kernel-review/references/delta-protocol-reviewer.md#rules) shows its
-assigned rules in reading order. Rules use the existing shared-block expansion and remain
-alongside general expert review and reporting policy. Omnigent receives the expanded Markdown as
-role instructions; it does not parse the rule sections into executable checks.
-The include list defines assignment; rules have no runtime ownership metadata. Keep placeholders
-out of shared blocks because expansion does not support nested includes. The preparation tests
-check rule identity, required sections, unique assignment, and complete expansion.
+Link the file from the skill's `shared/` directory. In the
+[owning role](../../../.agents/skills/delta-kernel-review/references/delta-protocol-reviewer.md#rules),
+put `${rule_atomic_commit}` on its own line after `${applying_rules}`. Assign each rule once.
+The two maintainer sessions share one set of rules. Neither Disprove nor the orchestrator owns any.
+Keep placeholders out of shared blocks. The [preparer](../prepare_reviewer.py) reads assignments
+from the unexpanded skill files, which remain available after CI expands the reviewer bundle.
+Reviewers apply these checks alongside general review. Python verifies names and ownership.
 
 ## How a subagent task message is assembled
 
@@ -901,7 +896,7 @@ most three, as non-blocking notes.
 ## Running a reviewer locally
 
 Running the CI bundle locally keeps its read-only restrictions. In a separate local session
-with permission to run tools or edit files, use the [lint triage rule](../../../.agents/rules/rule_14.md)
+with permission to run tools or edit files, use the [lint triage rule](../../../.agents/rules/rule_confirmed_lint_fix.md)
 directly.
 
 Run `prepare_reviewer.py` with a destination directory that does not exist yet. Install source

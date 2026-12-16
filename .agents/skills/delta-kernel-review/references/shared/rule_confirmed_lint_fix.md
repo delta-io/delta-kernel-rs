@@ -1,0 +1,1 @@
+../../../../rules/rule_confirmed_lint_fix.md

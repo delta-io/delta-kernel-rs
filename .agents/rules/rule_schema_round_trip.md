@@ -1,4 +1,4 @@
-### rule_11: schema serialization preserves Delta schema meaning
+### SCHEMA_ROUND_TRIP
 
 **Applies when:** Reviewing JSON serialization or deserialization of Delta schemas and data types.
 

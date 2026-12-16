@@ -1,0 +1,1 @@
+../../../../rules/rule_atomic_commit.md

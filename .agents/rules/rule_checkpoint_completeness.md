@@ -1,4 +1,4 @@
-### rule_08: checkpoints contain the complete state at their version
+### CHECKPOINT_COMPLETENESS
 
 **Applies when:** Reviewing checkpoint selection, checkpoint generation, or reconstruction from
 checkpoint parts and sidecars.

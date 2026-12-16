@@ -42,5 +42,5 @@ Here is a candidate with a separate limitation on the review.
 - Provide nonempty strings for `issue`, `evidence` and `fix`. Describe the failure, trigger,
   causal change and scope rationale, including uncertainty and relevant issue references.
   Suggest a specific correction.
-- Use the primary assigned rule's full ID matching `rule_[0-9]{2,}` for `rule_id`, preserving
-  leading zeros. Otherwise use null.
+- For `rule_id`, copy the name from the primary assigned rule's heading. Use null for other
+  findings, including defects in the rule text itself.

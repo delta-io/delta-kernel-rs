@@ -1,4 +1,4 @@
-### rule_02: hints describe the selected checkpoint
+### CHECKPOINT_HINT_IDENTITY
 
 **Applies when:** Reviewing use of `_last_checkpoint` schema, sidecars, or other checkpoint-specific
 metadata.

@@ -1,4 +1,4 @@
-### rule_07: log artifacts follow their declared format
+### LOG_ARTIFACT_FORMAT
 
 **Applies when:** Reviewing discovery, parsing, or writing of commits, checkpoints, sidecars,
 log compactions, version checksum files, or `_last_checkpoint`.
@@ -22,7 +22,7 @@ remains permitted on a V2-enabled table. Readers can choose among complete check
 version. Consuming log compactions and validating CRCs are optional; missing CRC files must not
 prevent reading an otherwise readable table. Ignoring unrecognized optional fields is legitimate.
 A rejection permitted by the existing API's documented feature or format support contract is
-legitimate. Hint applicability follows rule_02; checkpoint-state completeness follows rule_08.
+legitimate. Hint applicability follows CHECKPOINT_HINT_IDENTITY; checkpoint-state completeness follows CHECKPOINT_COMPLETENESS.
 
 **Example input (illustrative):** A V2-enabled table has a classic-named
 `00000000000000000010.checkpoint.parquet` containing `checkpointMetadata` and sidecar references.

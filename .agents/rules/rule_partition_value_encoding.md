@@ -1,4 +1,4 @@
-### rule_10: partition values use the protocol's type-specific encoding
+### PARTITION_VALUE_ENCODING
 
 **Applies when:** Reviewing serialization or parsing of `partitionValues` in the Delta log.
 

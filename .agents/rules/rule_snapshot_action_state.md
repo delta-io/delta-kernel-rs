@@ -1,4 +1,4 @@
-### rule_05: snapshot state follows each action's contract
+### SNAPSHOT_ACTION_STATE
 
 **Applies when:** Reviewing non-file action handling or reconstructing snapshot state.
 
@@ -17,7 +17,7 @@ commit-provenance result.
 most recent action, not the largest application version. Readers may opt out of domain metadata;
 writers must preserve all domains, including domains they do not understand. Optional `commitInfo`
 may be absent unless an applicable feature requires it. Protocol and feature-transition validation
-still follows rule_03.
+still follows TABLE_FEATURE_REQUIREMENTS.
 
 **Example input (illustrative):** Version 1 has Metadata with
 `configuration = {"custom.key": "old"}`. Version 2 replaces it with otherwise valid Metadata whose

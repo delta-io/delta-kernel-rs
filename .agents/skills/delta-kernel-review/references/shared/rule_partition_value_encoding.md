@@ -1,0 +1,1 @@
+../../../../rules/rule_partition_value_encoding.md

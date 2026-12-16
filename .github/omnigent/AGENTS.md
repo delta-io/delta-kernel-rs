@@ -7,9 +7,11 @@ from the trusted guidance snapshot.
 
 ## Review conventions
 
-- Give each [numbered rule](reviewer/README.md#numbered-rules) one logical owner. The independent
-  Claude and Codex maintainers share ownership. Include the rule once per owning role. Keep
-  reviewer identity, common procedure, tool use and output instructions outside the rule.
+- Name each [rule](reviewer/README.md#named-rules) for the invariant or failure in upper snake
+  case. Link its lowercase `rule_<name>.md` file from the skill's `shared/` directory and include
+  it once after `${applying_rules}` in the owning role. The independent Claude and Codex
+  maintainers share ownership. Keep reviewer identity, common procedure, tool use and output
+  instructions outside the rule.
 - Edit the [canonical role instructions](../../.agents/skills/delta-kernel-review/references/).
   Keep role-specific investigation and handoffs there. Share an instruction only when it applies
   to every role that includes it. Keep shared blocks free of nested includes.
