@@ -122,5 +122,25 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('--ffi-changed "$FFI_CHANGED"', guard['run'])
 
 
+class BenchmarkCommentWorkflowTests(unittest.TestCase):
+    def test_result_and_failure_comments_are_created_for_each_run(self):
+        # GIVEN: a completed benchmark run with or without a result artifact.
+        workflow = Path(__file__).resolve().parents[2] / "workflows/benchmark-post-comment.yml"
+        jobs = yaml.safe_load(workflow.read_text())["jobs"]
+        for job_name, artifact_step, artifact_outcome in (
+            ("post-comment", "download-body", "== 'success'"),
+            ("post-failure-comment", "probe-body", "!= 'success'"),
+        ):
+            with self.subTest(job=job_name):
+                # WHEN: that job posts its result or its early-failure note.
+                steps = jobs[job_name]["steps"]
+                post = next(step for step in steps if "create-or-update-comment@" in step.get("uses", ""))
+                # THEN: it targets the trusted resolved PR and creates a fresh comment.
+                self.assertEqual(post["with"]["issue-number"], "${{ steps.pr.outputs.number }}")
+                self.assertNotIn("comment-id", post["with"])
+                self.assertIn("steps.pr.outputs.skip != 'true'", post["if"])
+                self.assertIn(f"steps.{artifact_step}.outcome {artifact_outcome}", post["if"])
+
+
 if __name__ == '__main__':
     unittest.main()
