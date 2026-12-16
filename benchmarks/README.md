@@ -151,8 +151,7 @@ not require installing critcmp. Run them locally with:
 python3 -m unittest discover --start-directory benchmarks/ci --pattern 'test_*.py'
 ```
 
-To trigger benchmarks on a pull request manually, a repository writer, maintainer, or admin posts
-a comment using the following syntax (fork PRs are supported):
+To trigger benchmarks on a pull request manually, post a comment using the following syntax:
 
 ```
 /bench [--suite <all|rust|unified>] [--tags <comma separated list of tags>] [--filter <regex>] [--archive]
