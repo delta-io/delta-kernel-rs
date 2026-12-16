@@ -59,7 +59,7 @@ def _install_fake_github(root: Path) -> Path:
 
 
 class PublicationWorkflowTest(unittest.TestCase):
-    def test_validated_report_survives_inline_rejection_and_check_fallback(self):
+    def test_check_uses_validation_output_with_or_without_comment_publication(self):
         repository = Path(__file__).resolve().parents[3]
         workflow = yaml.safe_load((repository / ".github/workflows/ai-review.yml").read_text())
         steps = {step.get("name"): step for step in workflow["jobs"]["review"]["steps"]}
@@ -124,38 +124,42 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertFalse((root / "review_report.json").exists())
             raw.write_text(start + report[:40] + start + report + end)
-            for name in ("Validate review output", "Publish review findings and summary"):
-                result = run_step(name)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = run_step("Validate review output")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(output.read_text(), "ready=true\n")
+
+            # THEN: The Check can publish before any comment step has run.
+            result = run_step(check)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            summary = json.loads(state.read_text())[-1]["output"]["summary"]
+            self.assertIn(note, summary)
+
+            # WHEN: GitHub rejects the inline comment and the publisher retries in Conversation.
+            result = run_step("Publish review findings and summary")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             record = json.loads((root / "publication_record.json").read_text())
             self.assertTrue(record["complete"], record["errors"])
             self.assertEqual(record["findings"][0]["placement"], "conversation")
 
-            # THEN: GitHub rejected inline placement. One discussion and both Check paths retain
-            # the same finding. Only the main comment and Check include the out-of-scope note.
-            main, finding = json.loads(state.read_text())
+            # THEN: The Check is unchanged and both views identify the rejected inline location.
+            result = run_step(check)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            _, main, finding, repeated = json.loads(state.read_text())
+            self.assertEqual(repeated["output"]["summary"], summary)
             self.assertIn(note, main["body"])
             self.assertIn(claim, main["body"])
             self.assertIn(finding["html_url"], main["body"])
             self.assertIn("ai-review-revision", main["body"])
             self.assertNotIn(note, finding["body"])
-            for fallback in (False, True):
-                if fallback:
-                    (root / "check-summary.txt").unlink()
-                result = run_step(check)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                summary = json.loads(state.read_text())[-1]["output"]["summary"]
-                self.assertIn(note, summary)
-                for body in (summary, finding["body"]):
-                    for value in (claim, "Rule: rule_01", attribution):
-                        self.assertIn(value, body)
-                    self.assertNotIn(marker, body)
-                    self.assertNotIn('"findings":', body)
+            for body in (summary, finding["body"]):
+                for value in (claim, "Rule: rule_01", attribution, "`file.rs:1` (head)"):
+                    self.assertIn(value, body)
+                self.assertNotIn(marker, body)
+                self.assertNotIn('"findings":', body)
             observed = list(map(json.loads, events.read_text().splitlines()))
             self.assertEqual(observed[0], dict(event="report", length=len(report), replays=1,
                                                findings=1, notes=1))
-            self.assertEqual(observed[1], dict(event="publication", complete=True))
+            self.assertEqual(observed[2], dict(event="publication", complete=True))
             self.assertEqual(observed[-1], dict(event="check", length=len(summary)))
             self.assertNotIn(claim, events.read_text())
             metrics = review_metrics.summary(observed)
@@ -186,6 +190,7 @@ class PublicationWorkflowTest(unittest.TestCase):
             state = _install_fake_github(root)
             reason = "AI review could not start: review scope preparation failed."
             (root / "check-summary.txt").write_text(reason + "\n")
+            (root / "review_output.txt").write_text("Validated assessment.\n")
             env = {
                 **os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_STATE": str(state),
                 "HEAD_SHA": "a" * 40, "PR_NUMBER": "1", "REPO": "example/project",
@@ -210,12 +215,13 @@ class PublicationWorkflowTest(unittest.TestCase):
                             "REVIEW_READY": ready, "JOB_CANCELLED": cancelled,
                         },
                     )
-                    # THEN: the check retains the reason, with a comment only for failed runs.
+                    # THEN: Only unavailable reviews use the diagnostic file.
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     rows = json.loads(state.read_text())
                     report = next(row for row in rows if row.get("name") == "AI Review Summary")
                     self.assertEqual(report["conclusion"], "neutral")
-                    self.assertIn(reason, report["output"]["summary"])
+                    expected = "Validated assessment." if ready == "true" else reason
+                    self.assertIn(expected, report["output"]["summary"])
                     comments = [row for row in rows if "body" in row]
                     self.assertEqual(len(comments), expected_comments)
                     if comments:

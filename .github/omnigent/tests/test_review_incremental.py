@@ -33,7 +33,7 @@ from review_incremental import (
     select_review_diff,
 )
 from review_publish import BOT_MARKER, strip_review_body
-from test_finding_publication import FakeGitHub, finding, publish
+from test_finding_publication import FakeGitHub, complete_review, finding, publish, report
 
 BASE, OLD, HEAD = "a" * 40, "b" * 40, "c" * 40
 
@@ -182,19 +182,43 @@ class IncrementalReviewTest(unittest.TestCase):
         self.assertEqual(self.assertFull().reason, "missing_diff")
 
     def test_previous_head_deleted_lines_cannot_be_published_inline(self):
-        findings = [{"id": "Blocker1", "side": "LEFT"}, {"id": "Blocker2", "side": "RIGHT"}]
+        findings = [dict(finding("Blocker1"), side="LEFT"), finding("Blocker2")]
         converted = publication_findings(findings, "incremental")
-        self.assertEqual(len(converted), 2)
         self.assertEqual(converted[0], {
-            "id": "Blocker1", "path": None, "line": None, "side": None,
+            **findings[0], "previous_location": ["file.rs", 1],
+            "path": None, "line": None, "side": None,
         })
         self.assertEqual(converted[1], findings[1])
         github = FakeGitHub()
-        record = publish(github, publication_findings([{**finding(), "side": "LEFT"}], "incremental"))
+        record = publish(github, converted[:1])
         self.assertTrue(record["complete"], record["errors"])
         self.assertEqual(record["findings"][0]["placement"], "conversation")
         self.assertIn("A retained claim.", github.issues[1]["body"])
         self.assertEqual(publication_findings(findings, "full"), findings)
+
+    def test_identical_deletions_keep_separate_locations_and_discussions(self):
+        # GIVEN: Both deletions have the same claim and neither can use GitHub's PR base.
+        github = FakeGitHub()
+        entries = publication_findings([
+            dict(finding("Blocker1", line=77), side="LEFT"),
+            dict(finding("Blocker2", line=98), side="LEFT"),
+        ], "incremental")
+
+        # WHEN: Publish the same update twice.
+        first = publish(github, entries)
+        second = publish(github, entries)
+        check = complete_review(report(entries))
+
+        # THEN: Each location has its own discussion, reused on the second run.
+        self.assertEqual(len(first["findings"]), 2)
+        self.assertEqual(len(github.issues), 3)
+        self.assertFalse(github.inline)
+        for i, line in enumerate((77, 98)):
+            location = f"`file.rs:{line}` (previous reviewed head)"
+            self.assertIn(location, check)
+            self.assertIn(location, github.issues[i + 1]["body"])
+            self.assertEqual(second["findings"][i]["delivery"], "reused")
+            self.assertEqual(second["findings"][i]["url"], first["findings"][i]["url"])
 
     def test_pr_text_findings_stay_in_conversation_even_on_changed_lines(self):
         # Both placement patches replace file.rs:1, so either side would accept an inline comment.

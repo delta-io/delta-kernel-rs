@@ -655,9 +655,9 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds root text and the scoped list for the two maintainer roles. |
 | `/tmp/review_raw_output.txt` | Model-run step | Validation step extracts the marked orchestrator report. |
 | `/tmp/review_report.json` | Validation step | Publication reads the validated report with any distinct stack range and adjusted deletion coordinates. |
-| `/tmp/review_output.txt` | Validation step | The Check uses this Markdown if publication could not prepare its summary. |
+| `/tmp/review_output.txt` | Validation step | The Check reads the validated Markdown even if comment publication fails. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
-| `/tmp/check-summary.txt` | Publication step or range resolver; Check step supplies a generic fallback | Check Run and, for unavailable reviews, the Conversation comment read the review or failure reason. |
+| `/tmp/check-summary.txt` | Range resolver or Check step | The unavailable Check and Conversation comment use the failure reason or a generic fallback. |
 
 ### Finding comments and confirmed comment URLs
 
@@ -667,7 +667,10 @@ Each other finding gets a separate PR Conversation comment, including PR-wide co
 locations GitHub rejects. In `metadata_only`, even a finding that cites a changed line concerns
 the PR text and goes in Conversation. LEFT-side findings use Conversation when the file's two diff
 sections differ. An incremental LEFT line is relative to the previous reviewed head, so it
-always goes in Conversation. The workflow does not limit the number of inline finding comments.
+always goes in Conversation. The publisher keeps the previous path and line in the discussion
+fingerprint so identical claims on different deleted lines stay distinct. The Check and
+Conversation comments label the evidence location when available. Inline comments use GitHub's
+own location. The workflow does not limit the number of inline finding comments.
 
 `finding_publication.py` checks earlier bot comments before posting another copy of a finding.
 An explicitly rejected inline write can fall back to a Conversation comment. A write whose

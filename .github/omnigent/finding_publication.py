@@ -117,9 +117,11 @@ def collect_findings(report: dict) -> list[dict[str, Any]]:
             entry = dict(entry, path=None, line=None, side=None)
         severity, _ = parse_finding_id(entry["id"])
         body = entry["body"].strip()
+        location = [entry["path"], entry["line"], entry["side"]]
+        if previous := entry.get("previous_location"):
+            location = [*previous, "previous_head"]
         fingerprint_text = json.dumps(
-            [severity, entry["path"], entry["line"], entry["side"], canonical_finding_body(body)],
-            ensure_ascii=True,
+            [severity, *location, canonical_finding_body(body)], ensure_ascii=True,
         )
         fingerprint = hashlib.sha256(fingerprint_text.encode()).hexdigest()
         if existing := fingerprints.get(fingerprint):
@@ -131,11 +133,26 @@ def collect_findings(report: dict) -> list[dict[str, Any]]:
     return list(fingerprints.values())
 
 
+def _location(finding: dict) -> str:
+    """Label evidence when GitHub supplies no inline context."""
+    if previous := finding.get("previous_location"):
+        path, line = previous
+        revision = "previous reviewed head"
+    elif finding["path"]:
+        path, line = finding["path"], finding["line"]
+        revision = "head" if finding["side"] == "RIGHT" else "old side"
+    else:
+        return ""
+    # Keep the path inside a single Markdown code span even for unusual filenames.
+    path = path.replace("`", "'").replace("\n", "\\n")
+    return f"Location: `{path}:{line}` ({revision})\n\n"
+
+
 def complete_review(report: dict) -> str:
     """Render the Check from the validated report even when comment delivery fails."""
     parts = [f"## Overall assessment\n\n{report['assessment']}"]
     parts.extend(
-        f"### {finding_label(finding['id'])[1:-1]}\n\n{finding['body']}"
+        f"### {finding_label(finding['id'])[1:-1]}\n\n{_location(finding)}{finding['body']}"
         for finding in collect_findings(report)
     )
     if report["out_of_scope"]:
@@ -282,12 +299,13 @@ def publish_findings(
             )
         )
         metadata = {**source, "id": finding["id"], "fingerprint": finding["fingerprint"]}
-        body = (
+        marker = (
             f"{BOT_MARKER}\n<!-- ai-review-finding {json.dumps(metadata, sort_keys=True)} -->\n"
-            + format_finding(finding, head_sha=head_sha, main_url=record["main_url"])
         )
+        body = format_finding(finding, head_sha=head_sha, main_url=record["main_url"])
+        conversation = {"body": marker + _location(finding) + body}
         path = inline_path if can_inline else issue_path
-        payload = {"body": body}
+        payload = {"body": marker + body} if can_inline else conversation
         if can_inline:
             payload.update(
                 commit_id=head_sha, path=finding["path"],
@@ -301,7 +319,7 @@ def publish_findings(
             destination = None
             if can_inline and not error.ambiguous:
                 try:
-                    destination = github.write("POST", issue_path, {"body": body})
+                    destination = github.write("POST", issue_path, conversation)
                     can_inline = False
                     if not _url(destination):
                         raise PublicationError("Fallback URL was not returned")
@@ -395,10 +413,7 @@ def _existing(
 def main() -> None:
     """Publish final findings from the orchestrator report and save publication records."""
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in (
-        "report", "github-pr-patch", "trusted-bot-logins", "output",
-        "check-output",
-    ):
+    for name in ("report", "github-pr-patch", "trusted-bot-logins", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--pr-change-patch", type=Path)
     for name in ("head-sha", "review-base-sha", "run-url", "repository"):
@@ -423,7 +438,6 @@ def main() -> None:
     args.output.write_text(json.dumps(record, indent=2) + "\n")
     for error in record["errors"]:
         print(f"::warning::{error}")
-    args.check_output.write_text(complete_review(report) + "\n")
 
 
 if __name__ == "__main__":

@@ -275,6 +275,10 @@ class FindingPublicationTest(unittest.TestCase):
                 self.assertTrue(record["complete"], record["errors"])
                 self.assertEqual(record["findings"][0]["placement"], expected)
                 self.assertEqual(bool(github.inline), expected == "inline")
+                if expected == "inline":
+                    self.assertNotIn("Location:", github.inline[0]["body"])
+                else:
+                    self.assertIn("`file.rs:1` (old side)", github.issues[1]["body"])
 
     def test_publisher_cli_preserves_embedded_carriage_returns_in_both_diff_inputs(self):
         raw_diff = DIFF.replace("+new\n", "+first\rstill first\n").encode()
@@ -286,7 +290,7 @@ class FindingPublicationTest(unittest.TestCase):
                     name: root / name
                     for name in (
                         "report", "github-pr-patch", "pr-change-patch", "trusted-bot-logins",
-                        "output", "check-output",
+                        "output",
                     )
                 }
                 payload = report([finding(line=3)])
@@ -308,7 +312,6 @@ class FindingPublicationTest(unittest.TestCase):
                 ):
                     finding_publication.main()
 
-                self.assertEqual(paths["check-output"].read_text().strip(), complete_review(payload))
                 record = json.loads(paths["output"].read_text())
                 self.assertTrue(record["complete"], record["errors"])
                 self.assertEqual(github.inline, [])
@@ -549,7 +552,9 @@ class FindingPublicationTest(unittest.TestCase):
                 self.assertEqual([item["id"] for item in entries], [finding_id])
                 check = complete_review(payload)
                 self.assertIn("## Overall assessment\n\nAssessment.", check)
-                self.assertIn(f"### {heading}\n\nA retained claim.", check)
+                self.assertIn(
+                    f"### {heading}\n\nLocation: `file.rs:1` (head)\n\nA retained claim.", check
+                )
 
     def test_legacy_unknown_severity_split_does_not_fabricate_zeroes(self):
         body = format_review_summary(

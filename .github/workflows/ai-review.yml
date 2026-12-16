@@ -1389,8 +1389,7 @@ jobs:
             --repository "$REPO" \
             --pr-number "$PR_NUMBER" \
             --trusted-bot-logins /tmp/trusted_bot_logins.json \
-            --output /tmp/publication_record.json \
-            --check-output /tmp/check-summary.txt
+            --output /tmp/publication_record.json
 
       - name: Publish non-blocking PR check
         continue-on-error: true
@@ -1413,10 +1412,7 @@ jobs:
 
           if [ "$REVIEW_READY" = "true" ]; then
             title="AI review completed"
-            summary_file=/tmp/check-summary.txt
-            if [ ! -s "$summary_file" ]; then
-              summary_file=/tmp/review_output.txt
-            fi
+            summary_file=/tmp/review_output.txt
           else
             title="AI review unavailable"
             summary_file=/tmp/check-summary.txt
