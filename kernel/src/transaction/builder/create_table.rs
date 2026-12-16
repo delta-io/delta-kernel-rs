@@ -882,8 +882,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// Custom application properties (those not starting with `delta.`) are always allowed.
     /// Delta properties (`delta.*`) are validated during [`build()`] by the shared table-property
     /// registry: keys match case-insensitively and are stored in their canonical spelling, and
-    /// values must be valid for the property. Feature flags (`delta.feature.*=supported`) are
-    /// supported for features whose `FeatureInfo::accepts_feature_signal` is set.
+    /// values must be valid for the property. Feature signals (`delta.feature.<name>=supported`)
+    /// are accepted only for features that Kernel can enable when it creates a table.
     ///
     /// This method can be called multiple times. If a property key already exists from a
     /// previous call, the new value will overwrite the old one. For `delta.*` keys this holds

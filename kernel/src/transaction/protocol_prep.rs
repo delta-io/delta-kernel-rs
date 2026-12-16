@@ -1,8 +1,5 @@
-//! Computes the protocol changes a transaction's feature signals (`delta.feature.<name>=supported`)
-//! request.
-//!
-//! CREATE TABLE resolves feature signals with [`resolve_feature_signal_batch`] and checks their
-//! values with [`validate_feature_signal_values`]. Each feature's `FeatureInfo` says whether it
+//! Parses feature signals (`delta.feature.<name>=supported`) into the [`TableFeature`]s they
+//! name and checks that each value is `supported`. Each feature's `FeatureInfo` says whether it
 //! accepts a signal.
 
 use std::collections::HashMap;
@@ -13,14 +10,12 @@ use crate::table_features::{
 use crate::table_properties::strip_table_feature_signal_prefix;
 use crate::{DeltaError, KernelError, KernelResult, Result};
 
-/// Maps the `delta.feature.*` entries of one property batch (one `with_table_properties` call) to
-/// the [`TableFeature`]s they name, keeping each entry's original key and value for error messages.
+/// Maps the `delta.feature.*` entries of one property batch to the [`TableFeature`]s they name,
+/// keeping each key and value for error messages.
 ///
-/// Prefix and feature name match case-insensitively, so `DELTA.FEATURE.DeletionVectors` and
-/// `delta.feature.deletionVectors` both map to [`TableFeature::DeletionVectors`]. Two entries that
-/// map to the same feature in one batch are rejected, as are features outside
-/// [`signal_accepting_features`]. `operation` names the caller in rejection messages. Callers
-/// merge batches in call order so a later batch wins, then check the merged values with
+/// Names match case-insensitively. Fails if a name is not a feature that accepts signals, or if
+/// two entries in the batch name the same feature. `operation` appears in error messages.
+/// Callers merge batches so a later batch wins, then check values with
 /// [`validate_feature_signal_values`].
 pub(crate) fn resolve_feature_signal_batch(
     signals: impl IntoIterator<Item = (String, String)>,
