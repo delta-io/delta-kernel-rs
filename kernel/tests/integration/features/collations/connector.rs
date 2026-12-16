@@ -494,6 +494,7 @@ async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_los
     #[values(
         StatsOptions::json_only(),
         StatsOptions::all_struct(),
+        StatsOptions::struct_columns(vec![column_name!("name")]),
         StatsOptions::all()
     )]
     stats: StatsOptions,

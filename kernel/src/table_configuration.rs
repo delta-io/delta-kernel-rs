@@ -3703,6 +3703,158 @@ mod test {
         assert_eq!(stats_schema.as_ref(), &expected);
     }
 
+    #[rstest]
+    #[case::name_mapped(
+        test_schema_flat_with_column_mapping(),
+        ColumnMappingMode::Name,
+        vec![column_name!("name"), column_name!("missing"), column_name!("id")],
+        vec![column_name!("phys_name"), column_name!("phys_id")]
+    )]
+    #[case::nested_name_mapped(
+        test_schema_nested_with_column_mapping(),
+        ColumnMappingMode::Name,
+        vec![column_name!("info.age"), column_name!("info.missing")],
+        vec![column_name!("phys_info.phys_age")]
+    )]
+    #[case::no_column_mapping(
+        test_schema_flat(),
+        ColumnMappingMode::None,
+        vec![column_name!("id"), column_name!("missing")],
+        vec![column_name!("id")]
+    )]
+    fn resolve_physical_columns_translates_logical_names_and_drops_unresolvable_columns(
+        #[case] schema: SchemaRef,
+        #[case] mode: ColumnMappingMode,
+        #[case] logical: Vec<ColumnName>,
+        #[case] expected: Vec<ColumnName>,
+        #[values(false, true)] warn_on_error: bool,
+    ) {
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(schema)
+            .with_column_mapping(mode)
+            .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
+            .build();
+
+        let physical = config.resolve_physical_columns(&logical, warn_on_error);
+        assert_eq!(physical, expected);
+    }
+
+    #[rstest]
+    fn physical_collation_stats_resolves_columns_per_collation(
+        #[values(false, true)] warn_on_error: bool,
+    ) {
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_flat_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
+            .build();
+
+        let requested = BTreeMap::from([
+            (
+                "test.ASCII_CI.1".to_string(),
+                vec![column_name!("name"), column_name!("missing")],
+            ),
+            ("test.ASCII_CI.2".to_string(), vec![column_name!("id")]),
+        ]);
+        let resolved = config.physical_collation_stats(&requested, warn_on_error);
+        assert_eq!(
+            resolved,
+            BTreeMap::from([
+                (
+                    "test.ASCII_CI.1".to_string(),
+                    vec![column_name!("phys_name")]
+                ),
+                ("test.ASCII_CI.2".to_string(), vec![column_name!("phys_id")]),
+            ])
+        );
+    }
+
+    #[test]
+    fn add_collation_stats_output_appends_bounds_to_logical_and_physical_schemas() {
+        // GIVEN: a column-mapped table whose stats schemas cover the LONG column.
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_flat_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
+            .build();
+        let schemas = config
+            .build_selected_stats_output_schemas(
+                &[column_name!("id")],
+                false,
+                #[cfg(feature = "geo-type-in-dev")]
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        // WHEN: bounds are requested for the STRING column under one collation.
+        let stats = BTreeMap::from([("test.ASCII_CI.1".to_string(), vec![column_name!("name")])]);
+        let output = config
+            .add_collation_stats_output(schemas.clone(), &stats)
+            .unwrap();
+
+        // THEN: both schemas gain the bounds under the requested collation, named logically in
+        // the logical schema and physically in the physical schema.
+        let logical_bounds = schema! {
+            nullable "test.ASCII_CI.1": {
+                nullable MIN_VALUES: { nullable "name": STRING },
+                nullable MAX_VALUES: { nullable "name": STRING },
+            },
+        };
+        let physical_bounds = schema! {
+            nullable "test.ASCII_CI.1": {
+                nullable MIN_VALUES: { nullable "phys_name": STRING },
+                nullable MAX_VALUES: { nullable "phys_name": STRING },
+            },
+        };
+        let expected_logical = schemas
+            .logical
+            .add([StructField::nullable(COLLATION_STATS, logical_bounds)])
+            .unwrap();
+        let expected_physical = schemas
+            .physical
+            .add([StructField::nullable(COLLATION_STATS, physical_bounds)])
+            .unwrap();
+        assert_eq!(output.logical.as_ref(), &expected_logical);
+        assert_eq!(output.physical.as_ref(), &expected_physical);
+    }
+
+    #[rstest]
+    #[case::empty_request(BTreeMap::new())]
+    #[case::unresolvable_and_non_string_columns(BTreeMap::from([(
+        "test.ASCII_CI.1".to_string(),
+        vec![column_name!("missing"), column_name!("data_col")],
+    )]))]
+    #[case::string_partition_column(BTreeMap::from([(
+        "test.ASCII_CI.1".to_string(),
+        vec![column_name!("part_a")],
+    )]))]
+    fn add_collation_stats_output_adds_nothing_without_requested_string_data_columns(
+        #[case] collation_stats: BTreeMap<String, Vec<ColumnName>>,
+    ) {
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(partitioned_schema_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_partition_columns(["part_a", "part_b"])
+            .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
+            .build();
+        let schemas = config
+            .build_selected_stats_output_schemas(
+                &[column_name!("data_col")],
+                false,
+                #[cfg(feature = "geo-type-in-dev")]
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        let output = config
+            .add_collation_stats_output(schemas.clone(), &collation_stats)
+            .unwrap();
+        assert_eq!(output.logical, schemas.logical);
+        assert_eq!(output.physical, schemas.physical);
+    }
+
     #[test]
     fn test_partition_columns_are_logical_under_column_mapping() {
         let config = MockTableConfigurationBuilder::new()
