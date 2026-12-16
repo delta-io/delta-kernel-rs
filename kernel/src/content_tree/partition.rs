@@ -54,8 +54,8 @@ pub(crate) struct PartitionColumn {
 /// Built from table metadata and protocol with [`Self::try_new`]. Unpartitioned tables yield an
 /// empty layout: [`Self::is_empty`] is true, [`Self::partition_field`] is `None`, and readers
 /// must treat the `partition` struct as null (the spec leaves it optional for unpartitioned
-/// files).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// files). The default layout is empty, representing an unpartitioned table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PartitionLayout {
     columns: Vec<PartitionColumn>,
 }
@@ -179,6 +179,15 @@ mod tests {
         MockProtocolBuilder, assert_result_error_with_message, test_schema_flat,
         test_schema_flat_with_column_mapping, test_schema_nested,
     };
+    use crate::{DeltaErrorCondition, Error};
+
+    #[track_caller]
+    fn assert_delta_condition<T>(result: &Result<T>, condition: DeltaErrorCondition) {
+        let Err(Error::Delta(error)) = result else {
+            panic!("expected a Delta error");
+        };
+        assert_eq!(error.condition(), condition);
+    }
 
     /// Protocol and metadata of a table with `schema`, `partition_columns`, and the column
     /// mapping property `mode` (no property and no feature when `mode` is `None`).
@@ -292,6 +301,7 @@ mod tests {
         let (protocol, metadata) = pm(test_schema_flat(), &[], None);
         let layout = PartitionLayout::try_new(&metadata, &protocol).unwrap();
 
+        assert_eq!(layout, PartitionLayout::default());
         assert!(layout.is_empty());
         assert!(layout.columns().is_empty());
         assert_eq!(layout.tuple_type().num_fields(), 0);
@@ -302,16 +312,20 @@ mod tests {
     #[test]
     fn missing_partition_column_errors() {
         let (protocol, metadata) = pm(test_schema_flat(), &["dne"], None);
-        assert_result_error_with_message(PartitionLayout::try_new(&metadata, &protocol), "dne");
+        let result = PartitionLayout::try_new(&metadata, &protocol);
+        assert_delta_condition(&result, DeltaErrorCondition::DeltaPartitionColumnNotFound);
+        assert_result_error_with_message(result, "dne");
     }
 
     #[test]
     fn duplicate_partition_column_errors() {
         let (protocol, metadata) = pm(test_schema_flat(), &["id", "id"], None);
-        assert_result_error_with_message(
-            PartitionLayout::try_new(&metadata, &protocol),
-            "duplicate column",
+        let result = PartitionLayout::try_new(&metadata, &protocol);
+        assert_delta_condition(
+            &result,
+            DeltaErrorCondition::DeltaDuplicateColumnsFoundPartitionColumns,
         );
+        assert_result_error_with_message(result, "duplicate column");
     }
 
     #[rstest]
@@ -374,7 +388,11 @@ mod tests {
         // WHEN: resolving the partition layout
         let result = PartitionLayout::try_new(&metadata, &protocol);
 
-        // THEN: the error identifies the shared name and both logical columns
+        // THEN: the schema error identifies the shared name and both logical columns
+        assert!(matches!(
+            &result,
+            Err(Error::Kernel(error)) if matches!(error.without_backtrace(), KernelError::Schema(_))
+        ));
         assert_result_error_with_message(
             result,
             "Duplicate `delta.columnMapping.physicalName` 'shared' assigned to both 'first' \
@@ -385,10 +403,12 @@ mod tests {
     #[test]
     fn non_primitive_partition_column_errors() {
         let (protocol, metadata) = pm(test_schema_nested(), &["info"], None);
-        assert_result_error_with_message(
-            PartitionLayout::try_new(&metadata, &protocol),
-            "partition column is not supported",
+        let result = PartitionLayout::try_new(&metadata, &protocol);
+        assert_delta_condition(
+            &result,
+            DeltaErrorCondition::DeltaInvalidPartitionColumnType,
         );
+        assert_result_error_with_message(result, "partition column is not supported");
     }
 
     #[test]
@@ -436,7 +456,13 @@ mod tests {
     fn tuple_field_id_overflow_errors() {
         let max_index = (i32::MAX - FIRST_TUPLE_FIELD_ID) as usize;
         assert_eq!(tuple_field_id(max_index).unwrap(), i32::MAX);
-        assert_result_error_with_message(tuple_field_id(max_index + 1), "overflows");
-        assert_result_error_with_message(tuple_field_id(usize::MAX), "overflows");
+        for index in [max_index + 1, usize::MAX] {
+            let result = tuple_field_id(index);
+            assert!(matches!(
+                &result,
+                Err(error) if matches!(error.without_backtrace(), KernelError::Schema(_))
+            ));
+            assert_result_error_with_message(result, "overflows");
+        }
     }
 }

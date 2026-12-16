@@ -162,10 +162,7 @@ pub(crate) fn write_manifest_with_partition(
     let column_type = ArrayType::new(partition_field.data_type().clone(), true);
     let column = ArrayData::try_new(column_type, partitions).unwrap();
     let data = entries
-        .append_columns(
-            Arc::new(StructType::new_unchecked([partition_field])),
-            vec![column],
-        )
+        .append_columns(schema_ref! { (partition_field), }, vec![column])
         .unwrap();
     write_batch(engine, location, data)
 }

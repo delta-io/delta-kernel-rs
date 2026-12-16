@@ -120,7 +120,8 @@ fn read_tree_adds(
     stats_request: Option<&AmtStatsRequest<'_>>,
 ) -> Result<Box<dyn KernelResultIterator<ActionsBatch>>> {
     let layout = PartitionLayout::try_new(checkpoint.metadata(), checkpoint.protocol())?;
-    // Reading partitioned trees requires converting partition tuples to `partitionValues`.
+    // TODO(#4533): reading partitioned trees requires converting partition tuples to
+    // `partitionValues`.
     let partition_columns = checkpoint.metadata().partition_columns();
     require!(
         layout.is_empty(),
@@ -135,7 +136,7 @@ fn read_tree_adds(
         // TODO(#2866): inherit each file's commit timestamp instead of a non-zero constant.
         modification_time: 1,
         data_change: false,
-        partition_field: layout.partition_field(),
+        partition: layout,
         stats: stats_request
             .map(|request| StatsRead::try_new(checkpoint, request))
             .transpose()?,
@@ -226,7 +227,7 @@ mod tests {
         Action, TestCancellationToken, assert_result_error_with_message,
         test_schema_flat_with_column_mapping,
     };
-    use crate::{CancellationTokenRef, Error, Version};
+    use crate::{CancellationTokenRef, DeltaErrorCondition, Error, Version};
 
     const TABLE_ROOT: &str = "memory:///";
     const ROOT_PATH: &str = "metadata/root.parquet";
@@ -624,7 +625,13 @@ mod tests {
         );
 
         // THEN: the layout error is returned instead of the generic partitioned read rejection.
-        assert!(matches!(&result, Err(Error::Delta(_))));
+        let Err(Error::Delta(error)) = &result else {
+            panic!("expected a Delta error");
+        };
+        assert_eq!(
+            error.condition(),
+            DeltaErrorCondition::DeltaPartitionColumnNotFound
+        );
         assert_result_error_with_message(result, "missing");
     }
 

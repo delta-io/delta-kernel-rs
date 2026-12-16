@@ -28,6 +28,7 @@ use crate::content_tree::dv_conversion::{
     ADD_DV_HELPER_SCHEMA, AddDeletionVectorColumns, add_deletion_vector_expression,
 };
 use crate::content_tree::file_metadata::{CLUSTERING_PROVIDER_TYPE, FileMetadataFieldIds};
+use crate::content_tree::partition::PartitionLayout;
 use crate::content_tree::stats::{
     file_metadata_stats_field, parsed_stats_expression, projected_stats_schema,
 };
@@ -93,7 +94,7 @@ pub(crate) fn read_add_actions_from_amt(
 ) -> Result<Box<dyn KernelResultIterator<FilteredEngineData>>> {
     let table_root = &ctx.table_root;
     let root = checkpoint.root_filemeta(table_root)?;
-    let kind = ManifestKind::root(ctx.content_stats(), ctx.partition_field.clone());
+    let kind = ManifestKind::root(ctx.content_stats(), ctx.partition_field());
     let converter = make_root_entry_converter(engine, ctx, &kind)?;
     let leaf_filter = ctx
         .stats
@@ -138,8 +139,8 @@ pub(crate) struct ReadContext {
     pub(crate) modification_time: i64,
     /// Emitted as `Add.dataChange`.
     pub(crate) data_change: bool,
-    /// The partition tuple field derived from the checkpoint's table metadata, if partitioned.
-    pub(crate) partition_field: Option<StructField>,
+    /// The checkpoint's partition layout, empty when the table is unpartitioned.
+    pub(crate) partition: PartitionLayout,
     /// The Delta stats to emit as `Add.stats_parsed`, or `None` to emit no `stats_parsed`. Must
     /// be built for the checkpoint being read.
     pub(crate) stats: Option<StatsRead>,
@@ -166,6 +167,11 @@ impl ReadContext {
             .as_ref()
             .map(|stats| StructField::nullable(STATS_PARSED, stats.schema.clone()));
         StructType::new_unchecked(ADD_SCHEMA.fields().cloned().chain(stats_parsed))
+    }
+
+    /// The partition tuple field to read from the manifests, or `None` when unpartitioned.
+    fn partition_field(&self) -> Option<StructField> {
+        self.partition.partition_field()
     }
 
     /// The `content_stats` to read from the manifests, or `None` to read none: the Delta stats
@@ -332,7 +338,7 @@ impl StatsRead {
             Some(skipping.predicate.clone()),
             Some(&self.schema),
             self.expression.clone(),
-            // TODO(#3320): pass partition values once the content tree carries them.
+            // TODO(#4533): pass partition values to the leaf filter.
             None,
             Arc::new(null_lit(DataType::BOOLEAN)),
             // No root entry is a Remove whose partition predicate needs guarding.
@@ -771,7 +777,7 @@ impl LeafToAddActions {
             )));
         }
         let mut converter: Option<EntryConverter> = None;
-        let kind = ManifestKind::leaf(ctx.content_stats(), ctx.partition_field.clone());
+        let kind = ManifestKind::leaf(ctx.content_stats(), ctx.partition_field());
         let (pending, files): (HashMap<_, _>, Vec<_>) = leaves
             .into_iter()
             .filter(|leaf| !leaf.skipped)
@@ -990,10 +996,8 @@ fn build_entry_to_add_expression(
     base_row_id: &Expression,
     default_row_commit_version: &Expression,
 ) -> KernelResult<Expression> {
-    // TODO(#3320): read partition values from the entry's `partition` tuple once the read path
-    // carries a partition spec; the AMT root written by the minimal blind-append path is
-    // unpartitioned. The map type is taken from the action schema so its value-nullability
-    // matches `Add.partitionValues`.
+    // TODO(#4533): convert the entry's projected partition tuple into `partitionValues` keyed by
+    // physical name. The map type's value-nullability matches `Add.partitionValues`.
     let empty_partition_values = lit(Scalar::Map(MapData::try_new(
         partition_values_map_type()?,
         Vec::<(Scalar, Scalar)>::new(),
@@ -1006,8 +1010,6 @@ fn build_entry_to_add_expression(
                 Expression::column([ENCODED_PATH_HELPER]),
                 Expression::column([LOCATION]),
             ]),
-            // TODO(#3320): read partition values from the entry's `partition` tuple once the read
-            // path carries a partition spec.
             n if n == PARTITION_VALUES_NAME => empty_partition_values.clone(),
             n if n == SIZE_NAME => Expression::column([FILE_SIZE_IN_BYTES]),
             n if n == TAGS_NAME => Expression::column([TAGS]),
@@ -1406,7 +1408,7 @@ mod tests {
     use crate::arrow::compute::concat_batches;
     use crate::arrow::datatypes::Int64Type;
     use crate::content_tree::dv_conversion::extract_deletion_vector_content;
-    use crate::content_tree::partition::{PARTITION_FIELD_ID, PartitionLayout};
+    use crate::content_tree::partition::PARTITION_FIELD_ID;
     use crate::content_tree::stats::{MAX_DATA_FIELD_ID, field_with_id};
     use crate::content_tree::test_utils::{
         CLUSTERING_FIELD_ID, action_paths, added_data_entry, content_stats_value_with_clustering,
@@ -1443,7 +1445,7 @@ mod tests {
             table_root: table_root(),
             modification_time: 1234,
             data_change: false,
-            partition_field: None,
+            partition: PartitionLayout::default(),
             stats: None,
             file_metadata: no_file_metadata(),
         }
@@ -1911,14 +1913,14 @@ mod tests {
             "phys_id",
         );
         let ctx = ReadContext {
-            partition_field: layout.partition_field(),
+            partition: layout,
             stats: with_stats.then(|| StatsRead::try_new(&checkpoint, &request).unwrap()),
             ..read_ctx()
         };
         let kind = if in_leaf {
-            ManifestKind::leaf(ctx.content_stats(), ctx.partition_field.clone())
+            ManifestKind::leaf(ctx.content_stats(), ctx.partition_field())
         } else {
-            ManifestKind::root(ctx.content_stats(), ctx.partition_field.clone())
+            ManifestKind::root(ctx.content_stats(), ctx.partition_field())
         };
 
         // WHEN: reading the manifest with the real reader schema and then reading the whole tree.
@@ -4107,15 +4109,22 @@ mod tests {
         checkpoint: &CheckpointAction,
         predicate: Pred,
     ) -> Result<Vec<(String, i64)>> {
-        read_tree_skipping_with(engine, checkpoint, predicate, no_file_metadata())
+        read_tree_skipping_with(
+            engine,
+            checkpoint,
+            predicate,
+            no_file_metadata(),
+            PartitionLayout::default(),
+        )
     }
 
-    /// Like [`read_tree_skipping`], restoring the file metadata fields `file_metadata` maps.
+    /// Like [`read_tree_skipping`], with file metadata mappings and a partition layout.
     fn read_tree_skipping_with(
         engine: &dyn Engine,
         checkpoint: &CheckpointAction,
         predicate: Pred,
         file_metadata: FileMetadataRead,
+        partition: PartitionLayout,
     ) -> Result<Vec<(String, i64)>> {
         let schema = phys_id_stats_schema();
         let stats =
@@ -4123,6 +4132,7 @@ mod tests {
         let ctx = ReadContext {
             stats: Some(stats),
             file_metadata,
+            partition,
             ..read_ctx()
         };
         let mut adds = Vec::new();
@@ -4139,33 +4149,49 @@ mod tests {
         Ok(adds)
     }
 
-    /// A leaf whose root entry's stats rule out the predicate is never read: here it does not
-    /// exist, so reading it fails. The leaf that is read keeps its row IDs. A mapped file metadata
-    /// field stored in the root's `content_stats` does not change which leaves are skipped.
+    /// A mapped file metadata field stored in the root's `content_stats`, or a partition tuple in
+    /// the read schema, does not change which leaves are skipped.
     #[rstest]
     #[case::unmapped(no_file_metadata, None)]
     #[case::mapped(clustering_mapping, Some(LIQUID))]
     fn read_add_actions_from_amt_never_reads_skipped_leaves(
         #[case] file_metadata: fn() -> FileMetadataRead,
         #[case] clustering: Option<&str>,
+        #[values(false, true)] partitioned: bool,
     ) {
+        // GIVEN: a root whose low-range leaf is missing and has no partition tuple column.
         let engine = SyncEngine::in_memory();
         let checkpoint = write_root_of_ranged_leaves(&engine, missing_leaf(), clustering);
+        let partition = if partitioned {
+            let (protocol, metadata) =
+                adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id"]);
+            PartitionLayout::try_new(&metadata, &protocol).unwrap()
+        } else {
+            PartitionLayout::default()
+        };
 
+        // WHEN: reading with a predicate that excludes the missing leaf.
         let skipped = read_tree_skipping_with(
             &engine,
             &checkpoint,
             Pred::gt(col!("phys_id"), lit(100i64)),
             file_metadata(),
+            partition.clone(),
         );
+
+        // THEN: only the high-range leaf is read and its row ID is preserved.
         assert_eq!(skipped.unwrap(), vec![("high.parquet".to_string(), 1000)]);
 
+        // WHEN: reading with a predicate that includes the missing leaf.
         let read = read_tree_skipping_with(
             &engine,
             &checkpoint,
             Pred::lt(col!("phys_id"), lit(100i64)),
             file_metadata(),
+            partition,
         );
+
+        // THEN: the read fails on the missing leaf.
         assert_result_error_with_message(read, "metadata/missing.parquet");
     }
 
