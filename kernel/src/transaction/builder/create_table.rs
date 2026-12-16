@@ -525,6 +525,21 @@ fn maybe_enable_v2_checkpoint_for_policy(validated: &mut ValidatedTablePropertie
     }
 }
 
+/// Adds GA `variantShredding` and its `variantType` dependency when
+/// `delta.enableVariantShredding=true`. The property-driven auto-enablement does not cover it
+/// because `variantShredding` is enabled whenever the protocol supports it.
+fn maybe_enable_variant_shredding_for_property(validated: &mut ValidatedTableProperties) {
+    if TableProperties::from(validated.properties.iter()).enable_variant_shredding == Some(true) {
+        for feature in [TableFeature::VariantType, TableFeature::VariantShredding] {
+            add_feature_to_lists(
+                feature,
+                &mut validated.reader_features,
+                &mut validated.writer_features,
+            );
+        }
+    }
+}
+
 /// Column mapping modes IcebergCompatV2 and IcebergCompatV3 accept.
 const ICEBERG_COMPAT_COLUMN_MAPPING_MODES: &[ColumnMappingMode] =
     &[ColumnMappingMode::Name, ColumnMappingMode::Id];
@@ -1107,6 +1122,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
 
         // Auto-enable v2Checkpoint when checkpointPolicy=v2
         maybe_enable_v2_checkpoint_for_policy(&mut validated);
+
+        // Auto-enable variantShredding when delta.enableVariantShredding=true
+        maybe_enable_variant_shredding_for_property(&mut validated);
 
         // Set materialized row tracking column names when row tracking is enabled.
         maybe_set_materialized_row_tracking_column_name_properties(&mut validated);

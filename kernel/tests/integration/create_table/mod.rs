@@ -913,6 +913,43 @@ fn test_create_table_with_variant_shredding_has_variant_feature() -> delta_kerne
 }
 
 #[rstest]
+#[case::enabled("true", true)]
+#[case::disabled("false", false)]
+fn test_create_table_variant_shredding_property_enables_variant_shredding(
+    #[case] value: &str,
+    #[case] expect_features: bool,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+
+    let _ = create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([("delta.enableVariantShredding", value)])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?;
+
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let table_config = snapshot.table_configuration();
+    assert_eq!(
+        table_config.table_properties().enable_variant_shredding,
+        Some(expect_features)
+    );
+    let protocol = table_config.protocol();
+    for feature in [TableFeature::VariantType, TableFeature::VariantShredding] {
+        for (list, name) in [
+            (protocol.reader_features(), "reader"),
+            (protocol.writer_features(), "writer"),
+        ] {
+            assert_eq!(
+                list.is_some_and(|f| f.contains(&feature)),
+                expect_features,
+                "{feature} in {name} features with delta.enableVariantShredding={value}"
+            );
+        }
+    }
+    assert!(!table_config.is_feature_supported(&TableFeature::VariantShreddingPreview));
+    Ok(())
+}
+
+#[rstest]
 #[case::v2("v2", true)]
 #[case::classic("classic", false)]
 fn test_create_table_checkpoint_policy_auto_enables_v2_checkpoint(

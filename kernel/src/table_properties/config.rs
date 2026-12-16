@@ -119,12 +119,12 @@ const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
     editable(CHECKPOINT_POLICY, validate_checkpoint_policy),
     editable(ENABLE_ROW_TRACKING, validate_bool),
     editable(ENABLE_IN_COMMIT_TIMESTAMPS, validate_bool),
+    editable(ENABLE_VARIANT_SHREDDING, validate_bool),
     update_only(ENABLE_ICEBERG_COMPAT_V1, validate_bool),
     #[cfg(not(feature = "adaptive-metadata-in-dev"))]
     update_only(ENABLE_ICEBERG_NATIVE_V4, validate_bool),
     update_only(ENABLE_ICEBERG_WRITER_COMPAT_V1, validate_bool),
     update_only(ENABLE_ICEBERG_WRITER_COMPAT_V3, validate_bool),
-    update_only(ENABLE_VARIANT_SHREDDING, validate_bool),
     // UniForm requires IcebergCompat, which protocol preparation validates on UPDATE.
     update_only(UNIVERSAL_FORMAT_ENABLED_FORMATS, validate_universal_formats),
 ];
