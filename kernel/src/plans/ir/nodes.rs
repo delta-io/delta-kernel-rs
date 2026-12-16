@@ -1010,7 +1010,9 @@ pub enum Agg {
 /// Operands for [`Agg::collect_list`].
 #[derive(Debug, Clone)]
 pub struct CollectListOperands {
+    /// The column whose non-NULL values are collected.
     pub value: ColumnName,
+    /// The maximum number of values kept per group.
     pub limit: u32,
 }
 
@@ -1092,12 +1094,15 @@ impl Agg {
     }
 
     /// Up to `limit` non-NULL values of `value` in each group, as an ARRAY in unspecified order.
+    /// The output is a non-nullable ARRAY of `value`'s type with non-NULL elements, with default
+    /// name matching `value`.
     ///
-    /// - NULL values are skipped. The output is a non-nullable ARRAY of `value`'s type with
-    ///   non-NULL elements, empty for a group without a non-NULL value (or for empty input).
-    /// - When a group has more than `limit` non-NULL values, which ones are kept is unspecified.
-    ///   Callers that must detect overflow collect one more value than they need: an array of
-    ///   `limit` elements may have dropped values.
+    /// - NULL values are skipped. A group without a non-NULL value yields an empty array, as does
+    ///   an ungrouped aggregate over empty input. A `limit` of 0 always yields empty arrays.
+    /// - Each array has exactly `min(n, limit)` elements, where `n` is the number of non-NULL
+    ///   values in the group. When `n > limit`, which values are kept is unspecified. Callers that
+    ///   must detect overflow collect one more value than they need: an array of `limit` elements
+    ///   may have dropped values.
     /// - An executor may keep at most `limit` values per partial state, so memory per group is
     ///   bounded.
     ///
@@ -1105,19 +1110,6 @@ impl Agg {
     /// limit 2: [3, NULL, 5, 1] -> any two of 3, 5, 1, e.g. [5, 3]
     /// limit 2: [NULL, NULL]    -> []
     /// limit 2: []              -> []
-    /// ```
-    ///
-    /// Possible translations, all of which keep NULLs out of the result:
-    ///
-    /// ```sql
-    /// -- Spark 4.2+ (min_by with a count), Trino
-    /// coalesce(min_by(value, 0, limit) FILTER (WHERE value IS NOT NULL), array())
-    /// -- DuckDB: arg_min with a count
-    /// coalesce(arg_min(value, 0, limit) FILTER (WHERE value IS NOT NULL), [])
-    /// -- BigQuery
-    /// ARRAY_AGG(value IGNORE NULLS LIMIT limit)
-    /// -- Older Spark, which collects every value before slicing
-    /// slice(collect_list(value), 1, limit)
     /// ```
     pub fn collect_list(value: impl Into<ColumnName>, limit: u32) -> Self {
         Self::CollectList(CollectListOperands {
@@ -1240,12 +1232,9 @@ impl Agg {
                 DataType::LONG,
             )),
             Agg::CollectList(operands) => {
-                let field = input_schema.field_at(&operands.value)?;
-                let array = ArrayType::new(field.data_type().clone(), false);
-                Ok(StructField::not_null(
-                    alias.unwrap_or_else(|| field.name.clone()),
-                    DataType::from(array),
-                ))
+                let element_type = input_schema.field_at(&operands.value)?.data_type().clone();
+                let array = ArrayType::new(element_type, false);
+                resolve(&operands.value, Some(array.into()), false)
             }
             Agg::MinNonNullBy(operands) | Agg::MaxNonNullBy(operands) => {
                 let _ = input_schema.field_at(&operands.key)?;
