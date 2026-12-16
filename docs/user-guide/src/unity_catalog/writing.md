@@ -156,7 +156,10 @@ Under the hood, `UCCommitter::commit` does two things for versions >= 1:
 1. Writes the transaction's actions to
    `_delta_log/_staged_commits/<version>.<uuid>.json`
 2. Submits the staged commit to the UC `update_table` API, where Unity Catalog
-   ratifies it
+   ratifies it. If the commit changes the schema, table properties, protocol, or
+   the clustering or row tracking domain metadata, the same request updates the
+   table state that Unity Catalog stores. Unity Catalog applies the changes only
+   if it ratifies the commit.
 
 Version 0 (table creation) takes a different path: `UCCommitter` writes
 `_delta_log/00000000000000000000.json` directly and skips the `update_table` API.
@@ -165,10 +168,9 @@ See [Creating UC Tables](./creating_tables.md) for the creation flow and
 generic ratification flow.
 
 > [!WARNING]
-> For existing-table writes, `UCCommitter` rejects protocol, table-metadata, and clustering-column
-> changes. This blocks both standalone ALTER TABLE and schema evolution during writes, regardless
-> of `data_change`. It also rejects attempts to upgrade a path-based table to catalog-managed or
-> downgrade a catalog-managed table to path-based. Attempting any of these returns an error.
+> `UCCommitter` rejects attempts to upgrade a path-based table to catalog-managed or downgrade a
+> catalog-managed table to path-based. It also rejects a commit that removes the table comment,
+> because Unity Catalog cannot clear it.
 
 ## Publish staged commits
 

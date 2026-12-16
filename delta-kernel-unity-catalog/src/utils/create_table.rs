@@ -27,18 +27,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use delta_kernel::actions::Protocol;
 use delta_kernel::{Engine, KernelError, KernelResult, Snapshot};
-use unity_catalog_delta_client_api::{
-    CreateTableRequest, Protocol as WireProtocol, StorageCredential,
-};
+use unity_catalog_delta_client_api::{CreateTableRequest, StorageCredential};
 
 use crate::constants::{
     CATALOG_MANAGED_FEATURE_KEY, CHECKPOINT_POLICY_KEY, CHECKPOINT_POLICY_V2,
-    CHECKPOINT_WRITE_STATS_AS_JSON_KEY, CHECKPOINT_WRITE_STATS_AS_STRUCT_KEY,
-    CLUSTERING_DOMAIN_NAME, CONFIG_TRUE, DELETION_VECTORS_FEATURE_KEY, ENABLE_DELETION_VECTORS_KEY,
-    FEATURE_SUPPORTED, ROW_TRACKING_DOMAIN_NAME, UC_TABLE_ID_KEY, V2_CHECKPOINT_FEATURE_KEY,
-    VACUUM_PROTOCOL_CHECK_FEATURE_KEY,
+    CHECKPOINT_WRITE_STATS_AS_JSON_KEY, CHECKPOINT_WRITE_STATS_AS_STRUCT_KEY, CONFIG_TRUE,
+    DELETION_VECTORS_FEATURE_KEY, ENABLE_DELETION_VECTORS_KEY, FEATURE_SUPPORTED, UC_TABLE_ID_KEY,
+    V2_CHECKPOINT_FEATURE_KEY, VACUUM_PROTOCOL_CHECK_FEATURE_KEY,
+};
+use crate::utils::table_state::{
+    UC_DOMAINS, domain_configuration, to_wire_columns, to_wire_protocol,
 };
 
 /// Returns the table properties that must be written to disk (in `000.json`) for a UC
@@ -125,8 +124,7 @@ pub fn build_uc_create_table_request(
         )));
     }
 
-    let columns = serde_json::to_value(snapshot.schema().as_ref())
-        .map_err(|e| KernelError::generic(format!("Failed to serialize table schema: {e}")))?;
+    let columns = to_wire_columns(snapshot.table_configuration().metadata().schema_string())?;
 
     let table_config = snapshot.table_configuration();
     let metadata = table_config.metadata();
@@ -140,16 +138,13 @@ pub fn build_uc_create_table_request(
     );
     let wire_protocol = to_wire_protocol(protocol);
 
-    // UC only recognizes the `delta.clustering` and `delta.rowTracking` domain metadatas.
-    let uc_recognized_domains = HashSet::from([CLUSTERING_DOMAIN_NAME, ROW_TRACKING_DOMAIN_NAME]);
+    let uc_domains = HashSet::from(UC_DOMAINS);
     let mut domain_metadata: HashMap<String, serde_json::Value> = HashMap::new();
     for (domain, dm) in snapshot
         .reader()
-        .get_domain_metadatas_internal(engine, Some(&uc_recognized_domains))?
+        .get_domain_metadatas_internal(engine, Some(&uc_domains))?
     {
-        let value = serde_json::from_str(dm.configuration()).map_err(|e| {
-            KernelError::generic(format!("malformed {domain} domain metadata: {e}"))
-        })?;
+        let value = domain_configuration(&domain, dm.configuration())?;
         domain_metadata.insert(domain, value);
     }
 
@@ -169,27 +164,6 @@ pub fn build_uc_create_table_request(
     })
 }
 
-/// Convert a kernel `Protocol` into the api crate's wire `Protocol`. The api crate is kernel-free,
-/// so it defines its own serializable transport type rather than reusing `delta_kernel::Protocol`.
-fn to_wire_protocol(protocol: &Protocol) -> WireProtocol {
-    WireProtocol {
-        min_reader_version: protocol.min_reader_version(),
-        min_writer_version: protocol.min_writer_version(),
-        reader_features: protocol
-            .reader_features()
-            .into_iter()
-            .flatten()
-            .map(|f| f.as_ref().to_string())
-            .collect(),
-        writer_features: protocol
-            .writer_features()
-            .into_iter()
-            .flatten()
-            .map(|f| f.as_ref().to_string())
-            .collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -206,6 +180,7 @@ mod tests {
     use test_utils::TestCatalogCommitter;
 
     use super::*;
+    use crate::constants::{CLUSTERING_DOMAIN_NAME, ROW_TRACKING_DOMAIN_NAME};
 
     /// Create a table at version 0 (optionally clustered), then build the UC create request from
     /// its post-commit snapshot. Shared setup for the version-0 request tests.
@@ -254,6 +229,8 @@ mod tests {
         let schema = schema_ref! {
             nullable "id": INTEGER,
             nullable "region": STRING,
+            nullable "tags": [nullable INTEGER],
+            nullable "attrs": {STRING => nullable INTEGER},
         };
 
         let disk_props = get_required_properties_for_disk("test-table-id-456");
@@ -300,10 +277,19 @@ mod tests {
             .expect("clusteringColumns should be a JSON array");
         assert_eq!(cols.len(), 1);
 
+        // Columns use UC's kebab-case keys for nested types, not Delta's camelCase keys.
         assert_eq!(
             req.columns.get("type").and_then(|v| v.as_str()),
             Some("struct")
         );
+        let tags = &req.columns["fields"][2]["type"];
+        assert_eq!(tags["element-type"], "integer");
+        assert_eq!(tags["contains-null"], true);
+        assert!(tags.get("elementType").is_none());
+        let attrs = &req.columns["fields"][3]["type"];
+        assert_eq!(attrs["key-type"], "string");
+        assert_eq!(attrs["value-contains-null"], true);
+        assert!(attrs.get("valueContainsNull").is_none());
         assert_eq!(req.name, "my_table");
         assert!(req.location.contains("test_create_req"));
 

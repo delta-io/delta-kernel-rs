@@ -20,10 +20,11 @@ use unity_catalog_delta_client_api::{
 };
 
 use crate::constants::{
-    CATALOG_MANAGED_FEATURE, CLUSTERING_DOMAIN_NAME, ENABLE_IN_COMMIT_TIMESTAMPS,
-    IN_COMMIT_TIMESTAMP_FEATURE, UC_TABLE_ID_KEY, VACUUM_PROTOCOL_CHECK_FEATURE,
+    CATALOG_MANAGED_FEATURE, ENABLE_IN_COMMIT_TIMESTAMPS, IN_COMMIT_TIMESTAMP_FEATURE,
+    UC_TABLE_ID_KEY, VACUUM_PROTOCOL_CHECK_FEATURE,
 };
 use crate::errors;
+use crate::utils::table_state::table_state_updates;
 
 /// Convenience macro: returns an error if a condition is not met.
 macro_rules! require {
@@ -40,7 +41,9 @@ macro_rules! require {
 /// Version 0 (table creation) writes the published commit directly to the delta log.
 ///
 /// For version >= 1, the committer writes a staged commit and calls the UC `update_table` API
-/// to ratify it.
+/// to ratify it. If the commit changes the table's metadata (schema, partition columns, comment,
+/// or properties), protocol, or `delta.clustering` or `delta.rowTracking` domain metadata, the
+/// same call updates the table state UC stores.
 ///
 /// Custom clients must implement both [`UpdateTableClient`] and [`LoadTableClient`]. Clients
 /// without history-read support can return [`ClientError::UnsupportedOperation`] from `load_table`;
@@ -151,24 +154,6 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
         Ok(())
     }
 
-    /// Validates that this commit does not include ALTER TABLE changes (protocol, metadata,
-    /// or clustering column changes).
-    fn validate_no_alter_table_changes(commit_metadata: &CommitMetadata) -> KernelResult<()> {
-        require!(
-            !commit_metadata.has_protocol_change(),
-            errors::alter_table_unsupported("protocol")
-        );
-        require!(
-            !commit_metadata.has_metadata_change(),
-            errors::alter_table_unsupported("metadata")
-        );
-        require!(
-            !commit_metadata.has_domain_metadata_change(CLUSTERING_DOMAIN_NAME),
-            errors::alter_table_unsupported("clustering columns")
-        );
-        Ok(())
-    }
-
     /// Commit version 0 (table creation). Validates that all required UC properties are present,
     /// then writes the version 0 commit file directly to the published commit path.
     fn commit_version_0(
@@ -202,7 +187,9 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
     }
 
     /// Commit version >= 1. Validates catalog-managed status hasn't changed, writes a staged
-    /// commit file, and calls the UC commit API to ratify it.
+    /// commit file, and calls the UC commit API to ratify it. The same request carries the
+    /// commit's schema, property, protocol, and UC domain metadata changes, so UC applies them
+    /// only if it ratifies the commit.
     fn commit_version_non_zero(
         &self,
         commit_metadata: CommitMetadata,
@@ -216,7 +203,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
             "commit_version_non_zero called with version 0"
         );
         self.validate_catalog_managed_state(&commit_metadata)?;
-        Self::validate_no_alter_table_changes(&commit_metadata)?;
+        let table_state_updates = table_state_updates(&commit_metadata)?;
         let staged_commit_path = commit_metadata.staged_commit_path()?;
         let committed = write(&staged_commit_path)?;
         debug!("wrote staged commit file: {:?}", committed);
@@ -235,6 +222,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
                 latest_published_version: u64_to_wire_i64(max_pub, "max published version")?,
             });
         }
+        updates.extend(table_state_updates);
         let update_req = UpdateTableRequest::new(
             vec![DeltaTableRequirement::AssertTableUuid {
                 uuid: self.table_id.clone(),
@@ -1448,58 +1436,38 @@ mod tests {
         feature = "declarative-plans",
         case::declarative(CommitStyle::Declarative)
     )]
-    fn commit_version_non_zero_rejects_protocol_change(#[case] style: CommitStyle) {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commit_version_non_zero_sends_protocol_change_with_add_commit(
+        #[case] style: CommitStyle,
+    ) {
+        // GIVEN: a version 1 commit that writes a protocol action.
         let tmp_dir = tempfile::tempdir().unwrap();
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+        fs::create_dir_all(tmp_dir.path().join("_delta_log/_staged_commits")).unwrap();
         let commit_metadata = catalog_managed_commit_metadata(table_root, 1).with_protocol_change();
+        let committer = test_committer();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
 
-        let err =
-            commit_with_style(&test_committer(), &engine, style, commit_metadata).unwrap_err();
-        assert!(
-            err.to_string().contains("table protocol"),
-            "expected protocol change error, got: {err}"
-        );
-    }
+        // WHEN: the commit is sent to UC.
+        commit_with_style(&committer, &engine, style, commit_metadata).unwrap();
 
-    #[rstest]
-    #[case::imperative(CommitStyle::Imperative)]
-    #[cfg_attr(
-        feature = "declarative-plans",
-        case::declarative(CommitStyle::Declarative)
-    )]
-    fn commit_version_non_zero_rejects_metadata_change(#[case] style: CommitStyle) {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
-        let commit_metadata = catalog_managed_commit_metadata(table_root, 1).with_metadata_change();
-        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
-
-        let err =
-            commit_with_style(&test_committer(), &engine, style, commit_metadata).unwrap_err();
-        assert!(
-            err.to_string().contains("table metadata"),
-            "expected metadata change error, got: {err}"
-        );
-    }
-
-    #[rstest]
-    #[case::imperative(CommitStyle::Imperative)]
-    #[cfg_attr(
-        feature = "declarative-plans",
-        case::declarative(CommitStyle::Declarative)
-    )]
-    fn commit_version_non_zero_rejects_clustering_change(#[case] style: CommitStyle) {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
-        let commit_metadata =
-            catalog_managed_commit_metadata(table_root, 1).with_domain_change("delta.clustering");
-        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
-
-        let err =
-            commit_with_style(&test_committer(), &engine, style, commit_metadata).unwrap_err();
-        assert!(
-            err.to_string().contains("clustering columns"),
-            "expected clustering change error, got: {err}"
+        // THEN: the same request ratifies the commit and replaces the protocol UC stores.
+        let requests = committer.table_client.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected one request, got {requests:?}");
+        };
+        let [
+            DeltaTableUpdate::AddCommit { .. },
+            DeltaTableUpdate::SetProtocol { protocol },
+        ] = request.updates.as_slice()
+        else {
+            panic!("unexpected updates: {:?}", request.updates);
+        };
+        assert_eq!(protocol.min_reader_version, 3);
+        assert_eq!(protocol.min_writer_version, 7);
+        assert_eq!(
+            protocol.writer_features,
+            ["catalogManaged", "inCommitTimestamp", "vacuumProtocolCheck"]
         );
     }
 

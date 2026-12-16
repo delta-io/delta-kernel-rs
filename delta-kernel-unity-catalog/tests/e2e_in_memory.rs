@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -5,7 +6,7 @@ use delta_kernel::arrow::array::{ArrayRef, Int32Array, StringArray};
 use delta_kernel::commit_range::CommitRange;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::path::LogPathFileType;
-use delta_kernel::schema::schema_ref;
+use delta_kernel::schema::{ArrayType, DataType, StructField, schema_ref};
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Engine, KernelError, Snapshot};
@@ -742,5 +743,168 @@ async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
         .map(|b| b.num_rows())
         .sum();
     assert_eq!(pub_rows, 5);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_alter_table_updates_catalog_schema_and_properties() -> Result<(), TestError> {
+    // GIVEN: the catalog-managed fixture at v2, then an ALTER TABLE at v3 that adds two app
+    // properties.
+    let TestSetup {
+        update_table_client: client,
+        engine,
+        snapshot,
+        table_uri,
+        _tmp_dir,
+    } = setup().await?;
+    let snapshot = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("app.owner", "alice"), ("app.drop", "x")])
+        .build(&engine, Box::new(uc_committer(&client)))?
+        .commit(&engine)?
+        .unwrap_post_commit_snapshot();
+
+    // WHEN: an ALTER TABLE at v4 adds a column, changes `app.owner`, and removes `app.drop`.
+    let snapshot = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(StructField::nullable("col2", DataType::STRING))
+        .add_column(StructField::nullable(
+            "tags",
+            ArrayType::new(DataType::INTEGER, true),
+        ))
+        .with_table_properties_added([("app.owner", "bob")])
+        .with_table_properties_removed(["app.drop"])
+        .build(&engine, Box::new(uc_committer(&client)))?
+        .commit(&engine)?
+        .unwrap_post_commit_snapshot();
+
+    // THEN: the catalog stores the new schema and properties, and a catalog read sees them.
+    assert_eq!(snapshot.version(), 4);
+    let table = client.table_data(TABLE_ID)?;
+    // UC stores the columns with kebab-case keys for nested types.
+    let columns = table.columns.ok_or("catalog has no columns")?;
+    let names: Vec<_> = columns["fields"]
+        .as_array()
+        .ok_or("fields is not an array")?
+        .iter()
+        .map(|field| field["name"].clone())
+        .collect();
+    assert_eq!(names, ["part1", "col1", "col2", "tags"]);
+    assert_eq!(columns["fields"][3]["type"]["element-type"], "integer");
+    assert!(columns["fields"][3]["type"].get("elementType").is_none());
+    assert_eq!(
+        table.properties,
+        HashMap::from([("app.owner".to_string(), "bob".to_string())])
+    );
+    assert_eq!(table.protocol, None);
+    let reloaded = build_snapshot(&client, &engine, &table_uri)?;
+    assert_eq!(reloaded.version(), 4);
+    assert_eq!(reloaded.schema(), snapshot.schema());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_with_app_domain_metadata_sends_no_domain_update() -> Result<(), TestError> {
+    // GIVEN: a catalog-managed table with the domainMetadata feature.
+    let tmp = tempfile::tempdir()?;
+    let table_uri = url::Url::from_directory_path(tmp.path()).map_err(|_| "invalid path")?;
+    let engine =
+        delta_kernel_default_engine::DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new()))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
+            .build();
+    let client = Arc::new(InMemoryUpdateTableClient::new());
+    let mut properties = get_required_properties_for_disk(TABLE_ID);
+    properties.insert(
+        "delta.feature.domainMetadata".to_string(),
+        "supported".to_string(),
+    );
+    create_table(
+        table_uri.as_str(),
+        schema_ref! { nullable "id": INTEGER },
+        "delta-kernel-uc-test",
+        true,
+    )
+    .with_table_properties(properties)
+    .build(&engine, Box::new(uc_committer(&client)))?
+    .commit(&engine)?
+    .unwrap_committed();
+    client.create_table(TABLE_ID)?;
+    let snapshot = build_snapshot(&client, &engine, &table_uri)?;
+
+    // WHEN: a write sets an application domain, which UC does not store.
+    snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_domain_metadata("app.checkpoint", "{}")
+        .build(&engine, Box::new(uc_committer(&client)))?
+        .commit(&engine)?
+        .unwrap_committed();
+
+    // THEN: the catalog ratifies the commit and its table state does not change.
+    let table = client.table_data(TABLE_ID)?;
+    assert_eq!(table.max_ratified_version, 1);
+    assert!(table.domain_metadata.is_empty());
+    assert_eq!(table.columns, None);
+    assert!(table.properties.is_empty());
+    assert_eq!(table.protocol, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_append_to_row_tracking_table_updates_catalog_high_water_mark() -> Result<(), TestError>
+{
+    // GIVEN: a catalog-managed table with row tracking.
+    let tmp = tempfile::tempdir()?;
+    let table_uri = url::Url::from_directory_path(tmp.path()).map_err(|_| "invalid path")?;
+    let engine = Arc::new(
+        delta_kernel_default_engine::DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new()))
+            .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+                tokio::runtime::Handle::current(),
+            )))
+            .build(),
+    );
+    let client = Arc::new(InMemoryUpdateTableClient::new());
+    let mut properties = get_required_properties_for_disk(TABLE_ID);
+    properties.insert("delta.enableRowTracking".to_string(), "true".to_string());
+    create_table(
+        table_uri.as_str(),
+        schema_ref! { nullable "id": INTEGER, nullable "val": STRING },
+        "delta-kernel-uc-test",
+        true,
+    )
+    .with_table_properties(properties)
+    .build(engine.as_ref(), Box::new(uc_committer(&client)))?
+    .commit(engine.as_ref())?
+    .unwrap_committed();
+    client.create_table(TABLE_ID)?;
+    let snapshot = build_snapshot(&client, &engine, &table_uri)?;
+
+    // WHEN: a write appends three rows, which moves the row ID high water mark.
+    insert_data_with(
+        snapshot,
+        &engine,
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+        ],
+        Box::new(uc_committer(&client)),
+        "WRITE",
+        true,
+        false,
+    )
+    .await?
+    .unwrap_committed();
+
+    // THEN: the same commit stores the new high water mark in the catalog.
+    let table = client.table_data(TABLE_ID)?;
+    assert_eq!(table.max_ratified_version, 1);
+    assert_eq!(
+        table.domain_metadata,
+        HashMap::from([(
+            "delta.rowTracking".to_string(),
+            serde_json::json!({"rowIdHighWaterMark": 2}),
+        )])
+    );
     Ok(())
 }
