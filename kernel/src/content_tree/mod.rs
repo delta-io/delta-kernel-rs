@@ -10,6 +10,7 @@ mod checkpoint_action_stream;
 mod checkpoint_sidecar;
 mod dv_conversion;
 mod file_metadata;
+pub(crate) mod partition;
 mod reader;
 pub(crate) mod stats;
 #[cfg(test)]
@@ -267,9 +268,9 @@ pub(super) struct ContentTreeNodeEntry {
     #[field_id = 141]
     pub(crate) spec_id: Option<i32>,
 
-    /// Partition data tuple, schema based on the partition spec. Required (non-nullable)
-    /// when present in the schema. The schema is dynamically generated based on the
-    /// partition spec. When `None` in Rust,
+    /// Partition data tuple, schema based on the partition spec. Optional per the Iceberg v4
+    /// spec: null (absent) for unpartitioned files. The schema is dynamically generated based
+    /// on the partition spec. When `None` in Rust,
     /// a struct with null-valued fields is produced during serialization.
     #[skip_schema]
     #[field_id = 102]
