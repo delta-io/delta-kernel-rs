@@ -157,7 +157,7 @@ The `invariants` protocol feature can be listed, including for non-nullable colu
 annotations containing SQL expression invariants prevent writes and log maintenance. Creating a
 schema with those annotations is rejected. Listing the feature without expression invariants does
 not by itself block writes. For example, an SQL expression invariant `x > 0` stored in column `x`'s
-`delta.invariants` metadata requires that column's values to be positive.
+`delta.invariants` metadata requires the column's values to be positive.
 
 #### Check constraints
 
