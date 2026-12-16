@@ -589,11 +589,53 @@ class InlineReviewTest(unittest.TestCase):
         )
         condition = " ".join(step["if"].split())
         self.assertIn("github.event_name == 'pull_request_target'", condition)
+        self.assertIn("steps.permission.outputs.lookup_ok == 'true'", condition)
         self.assertIn("steps.access.outputs.allowed != 'true'", condition)
         self.assertEqual(
             set(step["env"]), {"GH_TOKEN", "PR_NUMBER", "REPO"}
         )
         self.assertNotIn("${{", step["run"])
+
+        perm_step = next(
+            s for s in workflow["jobs"]["authorize"]["steps"] if s.get("id") == "permission"
+        )
+        for api_exit, api_out, expected_write, expected_ok in (
+            (0, "write\n", "true", "true"),
+            (0, "read\n", "false", "true"),
+            (1, "", "false", "false"),
+        ):
+            with self.subTest(perm_exit=api_exit, perm_out=api_out.strip()), tempfile.TemporaryDirectory() as d:
+                temp = Path(d)
+                gh_out = temp / "gh_output"
+                gh = temp / "gh"
+                gh.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    "if os.environ['API_EXIT'] != '0':\n"
+                    "    raise SystemExit(int(os.environ['API_EXIT']))\n"
+                    "sys.stdout.write(os.environ['API_OUT'])\n"
+                )
+                gh.chmod(0o700)
+                res = subprocess.run(
+                    ["bash", "-c", perm_step["run"]],
+                    env={
+                        **os.environ,
+                        "PATH": f"{temp}:{os.environ['PATH']}",
+                        "AUTH_SUBJECT": "alice",
+                        "GH_TOKEN": "test-token",
+                        "REPO": "delta-io/delta-kernel-rs",
+                        "GITHUB_OUTPUT": str(gh_out),
+                        "API_EXIT": str(api_exit),
+                        "API_OUT": api_out,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(
+                    gh_out.read_text(),
+                    f"has_write={expected_write}\nlookup_ok={expected_ok}\n",
+                )
 
         for case_name, comments_json, get_exit, expect_post in (
             ("empty comments", [], 0, True),
@@ -618,7 +660,9 @@ class InlineReviewTest(unittest.TestCase):
                 gh.write_text(
                     f"#!{sys.executable}\n"
                     "import os, pathlib, subprocess, sys\n"
+                    "assert 'repos/delta-io/delta-kernel-rs/issues/42/comments' in sys.argv\n"
                     "if '--method' in sys.argv and 'POST' in sys.argv:\n"
+                    "    assert '--input' in sys.argv\n"
                     "    pathlib.Path(os.environ['POSTED_FILE']).write_text(sys.stdin.read())\n"
                     "else:\n"
                     "    assert '--paginate' in sys.argv\n"

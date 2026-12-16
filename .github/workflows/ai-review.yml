@@ -163,13 +163,19 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          perm="$(gh api "repos/${REPO}/collaborators/${AUTH_SUBJECT}/permission" \
-            --jq '.permission' 2>/dev/null || echo none)"
+          if perm="$(gh api "repos/${REPO}/collaborators/${AUTH_SUBJECT}/permission" \
+            --jq '.permission' 2>/dev/null)"; then
+            lookup_ok=true
+          else
+            perm=none
+            lookup_ok=false
+          fi
           case "$perm" in
             admin|maintain|write) has_write=true ;;
             *) has_write=false ;;
           esac
           echo "has_write=$has_write" >> "$GITHUB_OUTPUT"
+          echo "lookup_ok=$lookup_ok" >> "$GITHUB_OUTPUT"
 
       - name: Check trigger subject is authorized
         id: access
@@ -227,6 +233,7 @@ jobs:
         if: >-
           github.event_name == 'pull_request_target' &&
           steps.trigger.outputs.skip != 'true' &&
+          steps.permission.outputs.lookup_ok == 'true' &&
           steps.access.outputs.allowed != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
