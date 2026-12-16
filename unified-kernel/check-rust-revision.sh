@@ -27,6 +27,10 @@ if [[ -n "$base_sha" ]]; then
     echo "BASE_SHA must be a 40-char lowercase hex commit SHA, got '$base_sha'." >&2
     exit 1
   fi
+  if ! git -C "$repo_dir" rev-parse --verify --quiet --end-of-options "${base_sha}^{commit}" >/dev/null; then
+    echo "BASE_SHA ($base_sha) does not resolve to a commit in this repository." >&2
+    exit 1
+  fi
   if ! git -C "$repo_dir" merge-base --is-ancestor "$revision" "$base_sha"; then
     echo "unified-kernel/rust-kernel-revision ($revision) is not an ancestor of base ($base_sha)." >&2
     echo "Pin a commit already on the target branch; PR-branch commits become unreachable after squash-merge." >&2
