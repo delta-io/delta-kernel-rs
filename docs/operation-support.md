@@ -142,10 +142,10 @@ history, or schedule maintenance.
 
 ### Append-only tables
 
-When `delta.appendOnly=true`, logical removal/update is prohibited, including selected file removals
-and deletion-vector updates with `dataChange=true`. Appends and valid data-preserving rewrites are
-allowed. With the property false or absent, merely listing `appendOnly` does not prohibit
-data-changing removals or updates.
+`appendOnly` is a writer protocol feature. The table property `delta.appendOnly` activates its
+restriction: when true, file removals and deletion-vector updates with `dataChange=true` are
+prohibited. Inserts and valid data-preserving rewrites are allowed. When the property is false or
+absent, including `appendOnly` in `protocol.writerFeatures` does not impose this restriction.
 
 ### Invariants, constraints, defaults, and generated columns
 
