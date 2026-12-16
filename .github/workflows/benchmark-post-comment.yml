@@ -13,7 +13,7 @@
 # Instead, run-benchmarks.sh writes the comment body to /tmp/bench-comment.md,
 # benchmark.yml uploads that file as the `bench-comment` artifact, and this
 # workflow (running in base-branch context, which does have write scope)
-# downloads it and posts a PR comment for that run.
+# downloads it and posts/updates the PR comment.
 #
 # Two jobs, routed by whether the `bench-comment` artifact exists:
 #
@@ -44,6 +44,19 @@ on:
 
 # Empty default; each job opts into the minimum scopes it needs.
 permissions: {}
+
+# Two rapid runs of workflow A (e.g., a quick push followed by a /bench
+# comment) can both complete near-simultaneously; without concurrency, both
+# instances of this workflow race on find-comment / create-or-update-comment
+# and may double-post. Key on the PR identity (head repo + head branch),
+# not workflow_run.id, since the latter is unique per upstream run and would
+# put every instance in its own group. For issue_comment upstream events
+# head_branch is the default branch, which over-serializes /bench comments
+# across different PRs through one group -- acceptable since posting is
+# fast and we don't cancel-in-progress here.
+concurrency:
+  group: bench-comment-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
 
 jobs:
   post-comment:
@@ -133,7 +146,8 @@ jobs:
         # continue-on-error: a successful upstream run may still have skipped
         # run-benchmark (e.g., a draft PR push satisfies the `pull_request`
         # trigger but the job's `if:` excludes drafts). In that case there is
-        # no body artifact, and we should exit cleanly without posting.
+        # no body artifact, and we should exit cleanly without touching the
+        # existing PR comment.
         id: download-body
         if: steps.pr.outputs.skip != 'true'
         continue-on-error: true
@@ -143,16 +157,30 @@ jobs:
           path: /tmp/
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
-      - name: Post PR comment
+      - name: Find existing bench comment
+        id: find
+        if: steps.pr.outputs.skip != 'true' && steps.download-body.outcome == 'success'
+        uses: peter-evans/find-comment@3eae4d37986fb5a8592848f6a574fdf654e61f9e # v3.1.0
+        with:
+          issue-number: ${{ steps.pr.outputs.number }}
+          comment-author: 'github-actions[bot]'
+          body-includes: '<!-- delta-kernel-bench-comment -->'
+      - name: Post or update PR comment
+        # When `comment-id` is empty (no prior comment) this creates one;
+        # otherwise it replaces the existing body. Either way only one bench
+        # comment exists on the PR.
         if: steps.pr.outputs.skip != 'true' && steps.download-body.outcome == 'success'
         uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 # v4.0.0
         with:
+          comment-id: ${{ steps.find.outputs.comment-id }}
           issue-number: ${{ steps.pr.outputs.number }}
+          edit-mode: replace
           body-path: /tmp/bench-comment.md
 
   post-failure-comment:
     name: Post benchmark failure note
-    # Post a failure note even when no result artifact was produced.
+    # Replace any existing success comment with a failure note so reviewers
+    # don't see stale-green after a push that breaks the bench itself.
     # `timed_out` counts as failure for our purposes; we skip `cancelled` (a
     # superseding run will post its own update) and `skipped` (nothing
     # meaningful happened, e.g., draft).
@@ -230,7 +258,7 @@ jobs:
           fi
       - name: Probe for bench comment artifact
         # Detect whether the bench produced a comment artifact; continue-on-error
-        # so "absent" is a clean outcome rather than a job failure. The post
+        # so "absent" is a clean outcome rather than a job failure. The find/post
         # steps below run only when it's absent: when present, the failure was the
         # gate tripping and post-comment owns the comment (see the header routing).
         id: probe-body
@@ -242,13 +270,23 @@ jobs:
           path: /tmp/
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
-      - name: Post failure note
+      - name: Find existing bench comment
+        id: find
+        if: steps.pr.outputs.skip != 'true' && steps.probe-body.outcome != 'success'
+        uses: peter-evans/find-comment@3eae4d37986fb5a8592848f6a574fdf654e61f9e # v3.1.0
+        with:
+          issue-number: ${{ steps.pr.outputs.number }}
+          comment-author: 'github-actions[bot]'
+          body-includes: '<!-- delta-kernel-bench-comment -->'
+      - name: Post or update failure note
         if: steps.pr.outputs.skip != 'true' && steps.probe-body.outcome != 'success'
         uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 # v4.0.0
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
         with:
+          comment-id: ${{ steps.find.outputs.comment-id }}
           issue-number: ${{ steps.pr.outputs.number }}
+          edit-mode: replace
           body: |
             <!-- delta-kernel-bench-comment -->
             ## Benchmark results: ❌ Fail

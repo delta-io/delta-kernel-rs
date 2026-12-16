@@ -243,8 +243,6 @@ class BenchmarkScriptTests(unittest.TestCase):
                 self.assertEqual(stale.read_text(), "stale cache output")
                 self.assertFalse((self.root / "old-criterion").exists())
                 self.assertIn("mock_workload", self.comment_file.read_text())
-                self.assertIn(f"Changes: `{self.changes_sha[:12]}`", self.comment_file.read_text())
-                self.assertIn(f"Base: `{self.base_sha[:12]}`", self.comment_file.read_text())
                 self.assertEqual(self.outputs()["archive_results"], "false")
                 previous_results = results
 

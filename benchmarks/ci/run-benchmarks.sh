@@ -144,8 +144,7 @@ fi
 # ---------------------------------------------------------------------------
 git fetch origin -- "$BASE_REF"
 git checkout FETCH_HEAD
-BASE_SHA=$(git rev-parse HEAD)
-printf 'Benchmark phase: base, commit: %s\n' "$BASE_SHA"
+printf 'Benchmark phase: base, commit: %s\n' "$(git rev-parse HEAD)"
 if [[ "$SUITE" != unified ]]; then
   (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
     cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")
@@ -220,13 +219,18 @@ else
   VERDICT=$(BENCH_COMBINED_REGRESSED="$REGRESSED" PYTHONPATH=benchmarks/ci python3 -c 'import os; from parse_critcmp import render_verdict; print(render_verdict(os.environ["BENCH_COMBINED_REGRESSED"] == "true", os.environ.get("BENCH_IGNORE_FAILURE") == "true"))')
 fi
 
-# Identify both measured trees as well as the PR head and selection.
-SUMMARY="Suite: \`${SUITE}\` &middot; PR head: \`${SHORT_SHA}\` &middot; Changes: \`${MERGE_SHA:0:12}\` &middot; Base: \`${BASE_SHA:0:12}\` &middot; Trigger: ${TRIGGER:-auto-push}"
+# Metadata footer shows commit + what fired this run + the active tags/filter +
+# when the comment was last refreshed, so a reviewer can tell at a glance which
+# configuration produced the displayed numbers (the same comment is reused
+# across auto-trigger and /bench runs).
+SUMMARY="Suite: \`${SUITE}\` &middot; Commit: \`${SHORT_SHA}\` &middot; Trigger: ${TRIGGER:-auto-push}"
 [[ -n "$TAGS" ]]   && SUMMARY+=" &middot; Tags: \`${TAGS}\`"
 [[ -n "$FILTER" ]] && SUMMARY+=" &middot; Filter: \`${FILTER}\`"
-SUMMARY+=" &middot; Measured: $(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')"
+SUMMARY+=" &middot; Updated: $(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')"
 
-# Retain the marker for compatibility with the post workflow on the default branch.
+# Leading marker is an HTML comment, invisible to readers; the post-comment
+# job uses it as a stable identifier for find-and-update so each push reuses
+# the same comment instead of stacking new ones.
 {
   echo "<!-- delta-kernel-bench-comment -->"
   echo "## Benchmark results: $VERDICT"
