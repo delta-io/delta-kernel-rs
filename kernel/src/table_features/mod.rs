@@ -906,7 +906,9 @@ static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     min_legacy_version: None,
     feature_requirements: &[FeatureRequirement::Supported(TableFeature::VariantType)],
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::AlwaysIfSupported,
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        props.enable_variant_shredding == Some(true)
+    }),
     accepts_feature_signal: true,
 };
 
@@ -918,7 +920,9 @@ static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     min_legacy_version: None,
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::AlwaysIfSupported,
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        props.enable_variant_shredding == Some(true)
+    }),
     accepts_feature_signal: false,
 };
 
@@ -1215,6 +1219,37 @@ pub(crate) fn format_features(features: &[TableFeature]) -> String {
 }
 
 impl Protocol {
+    /// Returns whether this protocol supports `feature`, by version or by name. Each side the
+    /// feature needs must cover it. Does not infer missing dependencies or read table properties.
+    pub(crate) fn supports_feature(&self, feature: &TableFeature) -> bool {
+        let info = feature.info();
+        let min_legacy_version = info.min_legacy_version.as_ref();
+        let writer_supported = if self.min_writer_version() < TABLE_FEATURES_MIN_WRITER_VERSION {
+            min_legacy_version.is_some_and(|v| self.min_writer_version() >= v.writer)
+        } else {
+            self.writer_features()
+                .is_some_and(|features| features.contains(feature))
+        };
+        match info.feature_type {
+            FeatureType::WriterOnly | FeatureType::Unknown => writer_supported,
+            FeatureType::ReaderWriter => {
+                let reader_supported =
+                    if self.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION {
+                        min_legacy_version.is_some_and(|v| self.min_reader_version() >= v.reader)
+                    } else {
+                        // A legacy ReaderWriter feature (only columnMapping) whose minimum reader
+                        // version is met also counts. This stays compatible with tables a past
+                        // delta-spark bug created with ReaderWriter features in writerFeatures
+                        // only.
+                        self.reader_features()
+                            .is_some_and(|features| features.contains(feature))
+                            || feature.is_valid_for_legacy_reader(self.min_reader_version())
+                    };
+                reader_supported && writer_supported
+            }
+        }
+    }
+
     /// Returns the reader features this protocol supports: the explicit `readerFeatures` list for
     /// `minReaderVersion == 3`, or the features implied by a legacy `1..=2` version.
     pub(crate) fn supported_reader_features(&self) -> Vec<TableFeature> {
@@ -1391,6 +1426,30 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::unit_test_utils::MockProtocolBuilder;
+
+    #[rstest]
+    #[case::writer_v2_without_list(
+        Protocol::try_new(1, 2, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap(),
+        true
+    )]
+    #[case::writer_v7_listing_it(
+        MockProtocolBuilder::new().with_features([TableFeature::AppendOnly]).build(),
+        true
+    )]
+    #[case::writer_v7_omitting_it(
+        MockProtocolBuilder::new().with_features([TableFeature::DeletionVectors]).build(),
+        false
+    )]
+    fn supports_feature_covers_legacy_versions_and_lists(
+        #[case] protocol: Protocol,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            protocol.supports_feature(&TableFeature::AppendOnly),
+            expected
+        );
+    }
 
     #[test]
     fn test_unknown_features() {

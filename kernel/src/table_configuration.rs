@@ -37,9 +37,8 @@ use crate::table_features::V4_VALIDATOR;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::table_features::validate_geospatial_feature_support;
 use crate::table_features::{
-    ColumnMappingMode, EnablementCheck, FeatureRequirement, FeatureType,
-    IcebergCompatValidationContext, KernelSupport, MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION,
-    Operation, TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
+    ColumnMappingMode, EnablementCheck, FeatureRequirement, IcebergCompatValidationContext,
+    KernelSupport, MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION, Operation, TableFeature,
     V2_VALIDATOR, V3_VALIDATOR, check_reader_version_range, column_mapping_mode,
     get_any_level_column_physical_name, snapshot_load_only, validate_iceberg_compat_if_needed,
     validate_timestamp_ntz_feature_support,
@@ -1215,20 +1214,6 @@ impl TableConfiguration {
         self.validate_feature_requirements(feature)
     }
 
-    /// Returns all reader features enabled for this table based on protocol version.
-    /// For table features protocol (v3), returns the explicit reader_features list.
-    /// For legacy protocol (v1-2), infers features from the version number.
-    fn get_enabled_reader_features(&self) -> Vec<TableFeature> {
-        self.protocol.supported_reader_features()
-    }
-
-    /// Returns all writer features enabled for this table based on protocol version.
-    /// For table features protocol (v7), returns the explicit writer_features list.
-    /// For legacy protocol (v1-6), infers features from the version number.
-    fn get_enabled_writer_features(&self) -> Vec<TableFeature> {
-        self.protocol.supported_writer_features()
-    }
-
     /// Returns `Ok` if the kernel supports the given operation on this table. This checks that
     /// the protocol's features are all supported for the requested operation type.
     ///
@@ -1254,9 +1239,10 @@ impl TableConfiguration {
     /// log maintenance call this because they don't go through the scan and write checks.
     pub(crate) fn ensure_no_load_only_features(&self) -> KernelResult<()> {
         let mut features = self
-            .get_enabled_writer_features()
+            .protocol
+            .supported_writer_features()
             .into_iter()
-            .chain(self.get_enabled_reader_features());
+            .chain(self.protocol.supported_reader_features());
         match features.find(TableFeature::is_load_only) {
             Some(feature) => Err(KernelError::unsupported(format!(
                 "Feature '{feature}' is not supported"
@@ -1270,7 +1256,7 @@ impl TableConfiguration {
         check_reader_version_range(&self.protocol)?;
 
         // Check all enabled reader features have kernel support
-        for feature in self.get_enabled_reader_features() {
+        for feature in self.protocol.supported_reader_features() {
             self.check_feature_support(&feature, operation)?;
         }
 
@@ -1299,7 +1285,7 @@ impl TableConfiguration {
         // Check all enabled writer features have kernel support
         // TODO(#3769): This validates requirements of supported-but-not-enabled features too,
         // which is stricter than the protocol.
-        for feature in self.get_enabled_writer_features() {
+        for feature in self.protocol.supported_writer_features() {
             self.check_feature_support(&feature, Operation::Write)?;
         }
 
@@ -1389,71 +1375,11 @@ impl TableConfiguration {
         self.is_feature_supported(&TableFeature::RowTracking) && !self.is_row_tracking_suspended()
     }
 
-    /// Returns true if the protocol uses legacy reader version (< 3)
-    #[allow(dead_code)]
-    fn is_legacy_reader_version(&self) -> bool {
-        self.protocol.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION
-    }
-
-    /// Returns true if the protocol uses legacy writer version (< 7)
-    #[allow(dead_code)]
-    fn is_legacy_writer_version(&self) -> bool {
-        self.protocol.min_writer_version() < TABLE_FEATURES_MIN_WRITER_VERSION
-    }
-
-    /// Helper to check if a feature is present in a feature list.
-    fn has_feature(features: Option<&[TableFeature]>, feature: &TableFeature) -> bool {
-        features
-            .map(|features| features.contains(feature))
-            .unwrap_or(false)
-    }
-
-    /// Helper method to check if a feature is supported.
-    /// This checks protocol versions and feature lists but does NOT check enablement properties.
+    /// Returns whether the protocol supports `feature`, by version or by name. Does not check
+    /// enablement properties.
     #[internal_api]
     pub(crate) fn is_feature_supported(&self, feature: &TableFeature) -> bool {
-        let info = feature.info();
-        let min_legacy_version = info.min_legacy_version.as_ref();
-        let min_reader_version =
-            min_legacy_version.map_or(TABLE_FEATURES_MIN_READER_VERSION, |v| v.reader);
-        let min_writer_version =
-            min_legacy_version.map_or(TABLE_FEATURES_MIN_WRITER_VERSION, |v| v.writer);
-        match info.feature_type {
-            FeatureType::WriterOnly => {
-                if self.is_legacy_writer_version() {
-                    // Legacy writer: protocol writer version meets minimum requirement
-                    self.protocol.min_writer_version() >= min_writer_version
-                } else {
-                    // Table features writer: feature is in writer_features list
-                    Self::has_feature(self.protocol.writer_features(), feature)
-                }
-            }
-            FeatureType::ReaderWriter => {
-                let reader_supported = if self.is_legacy_reader_version() {
-                    // Legacy reader: protocol reader version meets minimum requirement
-                    self.protocol.min_reader_version() >= min_reader_version
-                } else {
-                    // Reader-supported if the feature is in reader_features, or it is a legacy
-                    // ReaderWriter feature (only ColumnMapping) whose minimum reader version is
-                    // met. The second case stays compatible with tables a past delta-spark bug
-                    // created with ReaderWriter features in writerFeatures only, absent from
-                    // readerFeatures.
-                    Self::has_feature(self.protocol.reader_features(), feature)
-                        || feature.is_valid_for_legacy_reader(self.protocol.min_reader_version())
-                };
-
-                let writer_supported = if self.is_legacy_writer_version() {
-                    // Legacy writer: protocol writer version meets minimum requirement
-                    self.protocol.min_writer_version() >= min_writer_version
-                } else {
-                    // Table features writer: feature is in writer_features list
-                    Self::has_feature(self.protocol.writer_features(), feature)
-                };
-
-                reader_supported && writer_supported
-            }
-            FeatureType::Unknown => Self::has_feature(self.protocol.writer_features(), feature),
-        }
+        self.protocol.supports_feature(feature)
     }
 
     /// Generic method to check if a feature is enabled.
