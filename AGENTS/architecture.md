@@ -17,6 +17,7 @@ design decisions. This map provides entry points and broader design context.
 | Create or modify a table | `kernel/src/transaction/` | `committer/`, `partition/` |
 | Write checkpoints or CRCs | `kernel/src/checkpoint/`, `kernel/src/crc/` | `actions/` |
 | Implement engine capabilities | `kernel/src/lib.rs`, `kernel/src/engine/` | `default-engine/src/` |
+| Change connector-driven execution | `kernel/src/coroutine/` | `kernel/src/committer/` |
 | Change schemas or expressions | `kernel/src/schema/`, `kernel/src/expressions/` | `transforms/` |
 | Change error types or propagation | `kernel/src/error.rs`, `kernel/src/lib.rs` | API result and iterator aliases |
 | Change protocol feature checks | `kernel/src/table_features/` | `table_configuration.rs`, `actions/` |
@@ -38,7 +39,12 @@ Compute engine (Spark, Flink, DuckDB, Polars, ...)
           -> Storage and computation runtime
 ```
 
-- Kernel describes I/O and computation through `Engine`; engine implementations perform them.
+- Most operations delegate I/O and computation to `Engine`. The declarative JSON writer and
+  filesystem committer use [coroutine channels](../kernel/src/coroutine/mod.rs) instead.
+- For those writes, keep plan construction and commit logic in the async `_with_channel` body.
+  The workflow and synchronous entry points share it. The
+  [plan executor adapter](../kernel/src/coroutine/kernel/engine.rs) serves requests for the
+  synchronous entry points. Keep executor calls in that adapter.
 - Declarative scans, single-part checkpoint reconstruction, and minor log compaction share
   `action_reconciliation::plan` replay. `ActionSet` selects source schemas, required-leaf filters,
   and replay identities. `MetadataPlanner` normalizes each source before replay; scans prune before

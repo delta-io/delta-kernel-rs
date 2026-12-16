@@ -16,9 +16,8 @@
 //!
 //! The futures that back Kernel's coroutines are runtime neutral. A synchronous driver manually
 //! polls them with [`Workflow::try_advance`] or [`Coroutine::try_advance`] and requires no async
-//! runtime at all. An async driver uses [`Workflow::advance`] or [`Coroutine::advance`] so its own
-//! executor can park and wake the connector as it awaits the operation, which in turn awaits the
-//! connector's reply from a different task.
+//! runtime at all. An async driver awaits [`Workflow::advance`] or [`Coroutine::advance`].
+//! If no step is available, the advance future returns [`Poll::Pending`].
 //!
 //! This module provides two types of coroutines, both of which may issue zero or more requests. A
 //! [`Coroutine`] interleaves requests with a stream of yielded items before completing with a final
@@ -63,6 +62,59 @@
 //! [`drive_workflow_async!`] does the same with [`Workflow::advance`], expanding the handler in
 //! the caller's async context.
 //!
+//! A coroutine driver also handles [`CoroutineStep::Yield`]. The driver consumes yielded items
+//! separately from requests and uses [`CoroutineStep::Done`] to recover the final output.
+//!
+//! # Serve a Kernel workflow
+//!
+//! A declarative filesystem commit produces paged query requests. On [`PageRequest::Prepare`],
+//! this driver starts the query and stores its state in a cursor. Each [`PageRequest::Next`]
+//! pulls one batch and returns the updated cursor. When the query runs out of batches, the driver
+//! sends an empty page without a cursor.
+//!
+//! With `declarative-plans` enabled, create a workflow with
+//! `FileSystemCommitter::commit_declarative_workflow` and pass it to `run`. Implement `start_query`
+//! and `next_batch` with your connector's query engine.
+//!
+//! ```no_run
+//! use delta_kernel::{EngineData, KernelResult};
+//! use delta_kernel::coroutine::kernel::request::PlanOperation;
+//! use delta_kernel::coroutine::kernel::{PlanRequest, Request, Workflow};
+//! use delta_kernel::coroutine::{Cursor, Page, PageRequest, drive_workflow_async};
+//!
+//! type Batch = KernelResult<Box<dyn EngineData>>;
+//!
+//! struct Query; // Replace with the connector's query state.
+//!
+//! async fn start_query(_operation: PlanOperation) -> KernelResult<Query> {
+//!     todo!("start a query without fetching its first batch")
+//! }
+//!
+//! async fn next_batch(_query: &mut Query) -> Option<Batch> {
+//!     todo!("pull the next result batch")
+//! }
+//!
+//! async fn run<O>(workflow: Workflow<'_, O>) -> KernelResult<O> {
+//!     Ok(drive_workflow_async!(workflow, |request| match request {
+//!         Request::ExecutePlan(PlanRequest::Query(query)) => match query {
+//!             PageRequest::Prepare(operation, reply) => {
+//!                 reply.send(start_query(operation).await.map(Cursor::new));
+//!             }
+//!             PageRequest::Next(cursor, reply) => {
+//!                 let result = match cursor.into_inner::<Query>() {
+//!                     Ok(mut query) => Ok(match next_batch(&mut query).await {
+//!                         Some(batch) => Page::new(vec![batch], Some(Cursor::new(query))),
+//!                         None => Page::new(Vec::new(), None),
+//!                     }),
+//!                     Err(error) => Err(error),
+//!                 };
+//!                 reply.send(result);
+//!             }
+//!         },
+//!     }))
+//! }
+//! ```
+//!
 //! # Pagination
 //!
 //! Operations that may produce large or unbounded results, such as query output, use
@@ -84,9 +136,13 @@
 //!
 //! # Error handling
 //!
-//! Replying with `Err` delivers a connector failure to the suspended Kernel await point. Attempting
-//! to advance a coroutine or workflow after its terminal step is a logic error. Synchronous
-//! `try_advance` returns [`KernelError::WouldBlock`] if Kernel suspends without producing a step.
+//! Replying with `Err` delivers a connector failure to the suspended Kernel await point. Dropping
+//! a reply instead delivers [`KernelError::RequestRejected`]. To cancel a native operation, stop
+//! dispatching requests and drop the workflow or coroutine. This does not undo work the connector
+//! already performed.
+//!
+//! Synchronous `try_advance` returns [`KernelError::WouldBlock`] if Kernel suspends without
+//! producing a step.
 //!
 //! Requests, generators, and coroutines fail with [`KernelError`]. A workflow ends in a terminal
 //! error type `E`, which defaults to [`KernelError`], and its drivers return `E`. An operation that
@@ -94,6 +150,8 @@
 //! instead, so that the driver's caller receives the `DeltaError`. `?` in the workflow body
 //! converts each request failure into [`Error::Kernel`](crate::Error::Kernel). Workflow mechanics
 //! and drivers convert their own failures, such as [`KernelError::WouldBlock`], the same way.
+//!
+//! Attempting to advance a coroutine or workflow after its terminal step is a logic error.
 
 // `internal_api` generates separate macro re-exports that do not inherit item lint attributes.
 #![cfg_attr(not(any(feature = "internal-api", test)), expect(unused_imports))]
@@ -291,6 +349,31 @@ impl<'a, P: Send + 'static, Y: Send + 'a, O: Send + 'static>
 /// The `|channel| future` form forwards one future as the workflow body. Use an explicit async
 /// closure for multi-step control flow. A forwarded future keeps its error type, and an explicit
 /// async closure ends in [`KernelError`].
+///
+/// A workflow owns its request channel but can borrow its inputs.
+///
+/// ```
+/// use delta_kernel::coroutine::{Channel, Workflow, WorkflowStep, workflow};
+/// use delta_kernel::{KernelError, KernelResult};
+///
+/// enum Request {}
+///
+/// async fn length(_channel: &Channel<Request>, value: &str) -> KernelResult<usize> {
+///     Ok(value.len())
+/// }
+///
+/// fn length_workflow(value: &str) -> Workflow<'_, Request, usize> {
+///     workflow!(Request, |channel| length(channel, value))
+/// }
+///
+/// let value = String::from("delta");
+/// let mut workflow = length_workflow(&value);
+/// assert!(matches!(workflow.try_advance()?, WorkflowStep::Done(5)));
+/// # Ok::<(), KernelError>(())
+/// ```
+///
+/// See [Define a custom request](crate::coroutine::kernel::channel#define-a-custom-request)
+/// for a workflow with a custom vocabulary.
 #[internal_api]
 macro_rules! workflow {
     ($request:ty, |$channel:ident| $future:expr $(,)?) => {
@@ -308,6 +391,8 @@ macro_rules! workflow {
 /// The `|channel| future` form forwards one future as the workflow body. Use an explicit async
 /// closure for multi-step control flow. A forwarded future keeps its error type, and an explicit
 /// async closure ends in [`KernelError`].
+///
+/// Use [`workflow!`] if the body needs to borrow caller state.
 #[internal_api]
 macro_rules! static_workflow {
     ($request:ty, |$channel:ident| $future:expr $(,)?) => {
@@ -322,8 +407,34 @@ macro_rules! static_workflow {
 
 /// Creates a [`Coroutine`] for a specific request vocabulary.
 ///
+/// The coroutine owns its request channel but can borrow its inputs. Its driver handles requests,
+/// receives yielded items, and receives the final output separately.
+///
 /// The `|channel| future` form forwards one future as the coroutine body. Use an explicit async
 /// closure for multi-step control flow.
+///
+/// ```
+/// use delta_kernel::coroutine::{ChannelExchange, CoroutineStep, Reply, coroutine};
+/// use delta_kernel::KernelError;
+///
+/// enum Request {
+///     Length(String, Reply<usize>),
+/// }
+///
+/// let mut coroutine = coroutine!(Request, async move |channel| {
+///     let length = channel.exchange("delta".to_owned(), Request::Length).await?;
+///     channel.yield_item(length).await?;
+///     Ok(length * 2)
+/// });
+///
+/// let CoroutineStep::Request(Request::Length(value, reply)) = coroutine.try_advance()? else {
+///     panic!("expected a length request");
+/// };
+/// reply.send(Ok(value.len()));
+/// assert!(matches!(coroutine.try_advance()?, CoroutineStep::Yield(5)));
+/// assert!(matches!(coroutine.try_advance()?, CoroutineStep::Done(10)));
+/// # Ok::<(), KernelError>(())
+/// ```
 #[cfg(feature = "internal-api")]
 #[internal_api]
 macro_rules! coroutine {
@@ -386,6 +497,23 @@ macro_rules! drive_workflow {
 /// The handler expression runs once for each [`WorkflowStep::Request`] and must produce `()`.
 /// [`WorkflowStep::Done`] returns the workflow output. The handler is expanded in the caller's
 /// context, so it may use `?`, `.await`, `return`, and `break`.
+///
+/// Serve each request and send its reply before the macro advances the workflow again. For
+/// concurrent handling, write a driver loop around [`Workflow::advance`].
+///
+/// ```no_run
+/// use delta_kernel::KernelResult;
+/// use delta_kernel::coroutine::drive_workflow_async;
+/// use delta_kernel::coroutine::kernel::{Request, Workflow};
+///
+/// async fn respond(_request: Request) -> KernelResult<()> {
+///     todo!("serve the request and send its reply")
+/// }
+///
+/// async fn run<O>(workflow: Workflow<'_, O>) -> KernelResult<O> {
+///     Ok(drive_workflow_async!(workflow, |request| respond(request).await?))
+/// }
+/// ```
 #[pub_macro]
 macro_rules! drive_workflow_async {
     ($workflow:expr, |$request:ident| $handler:expr) => {{

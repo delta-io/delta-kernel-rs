@@ -19,9 +19,8 @@ use crate::{
     WinningCommits,
 };
 
-/// The `FileSystemCommitter` is an internal implementation of the `Committer` trait which
-/// commits to a file system directly via `Engine::json_handler().write_json_file` for
-/// non-catalog-managed tables.
+/// Writes commit files for path-based tables. The imperative path uses the Engine's JSON handler.
+/// The declarative path sends a write plan to a plan executor or a connector-owned workflow driver.
 ///
 /// SAFETY: it is _incorrect_ to use this committer for catalog-managed tables.
 #[derive(Debug, Default)]
@@ -59,7 +58,10 @@ impl FileSystemCommitter {
     /// Returns a lazy workflow that writes a declarative path-based commit.
     ///
     /// Supply action handles in commit order. The connector must execute the plan in the scope
-    /// that owns those relations.
+    /// that owns those relations. If the write reports [`KernelError::FileAlreadyExists`], the
+    /// workflow completes with [`CommitResponse::Conflict`].
+    ///
+    /// See [`crate::coroutine`] for how to drive the workflow.
     #[cfg(feature = "declarative-plans")]
     pub fn commit_declarative_workflow(
         actions: Vec<RelationRef>,

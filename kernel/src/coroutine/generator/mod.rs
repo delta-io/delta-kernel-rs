@@ -10,8 +10,12 @@
 //! [`GeneratorStep::Yield`] or [`GeneratorStep::Done`], while connector requests travel through
 //! the bound channel. [`BoundGenerator::next`] treats `Output = ()` completion as exhaustion.
 //!
-//! `generator!` creates an already-bound [`GeneratorBody`]. `generator_fn!` creates an unbound,
-//! type-erased pipeline whose channel is supplied later.
+//! Use [`generator!`] when the parent already has a channel. Use [`generator_fn!`] when the caller
+//! chooses which channel to bind, including when a [`Coroutine`](crate::coroutine::Coroutine)
+//! drives the generator independently.
+//!
+//! [`generator!`]: macro@crate::coroutine::generator::generator
+//! [`generator_fn!`]: macro@crate::coroutine::generator::generator_fn
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -263,6 +267,37 @@ impl<'a, Y: Send + 'a, O: Send + 'static> BoundGenerator for GeneratorBody<'a, Y
 // === Construction macros ===
 
 /// Creates a bound generator using an existing request channel.
+///
+/// The generator yields items to its caller while forwarding all requests to the provided channel.
+/// The generator can borrow both the channel and closed-over caller state.
+///
+/// ```
+/// use delta_kernel::coroutine::generator::{GeneratorBody, generator};
+/// use delta_kernel::coroutine::{Channel, drive_workflow, workflow};
+/// use delta_kernel::KernelError;
+///
+/// enum Request {}
+///
+/// fn lengths<'a>(channel: &'a Channel<Request>, value: &'a str) -> GeneratorBody<'a, usize> {
+///     generator!(channel, async move |channel| {
+///         for word in value.split_whitespace() {
+///             channel.yield_item(word.len()).await?;
+///         }
+///         Ok(())
+///     })
+/// }
+///
+/// let value = String::from("delta lake");
+/// let workflow = workflow!(Request, async move |channel| {
+///     let mut lengths = lengths(channel, &value);
+///     assert_eq!(lengths.next().await?, Some(5));
+///     assert_eq!(lengths.next().await?, Some(4));
+///     assert_eq!(lengths.next().await?, None);
+///     Ok(())
+/// });
+/// drive_workflow!(workflow, |request| match request {});
+/// # Ok::<(), KernelError>(())
+/// ```
 #[internal_api]
 macro_rules! generator {
     ($channel:expr, $body:expr) => {
@@ -273,7 +308,26 @@ macro_rules! generator {
 
 /// Creates a [`Generator`] from an async closure.
 ///
-/// The request channel is supplied later by [`Generator::bind`].
+/// Move inputs into the closure. The caller supplies the request channel through
+/// [`Generator::bind`] or [`Coroutine::from_generator`](super::Coroutine::from_generator).
+///
+/// ```
+/// use delta_kernel::coroutine::generator::generator_fn;
+/// use delta_kernel::coroutine::{Coroutine, CoroutineStep, Generator};
+/// use delta_kernel::KernelError;
+///
+/// enum Request {}
+///
+/// fn lengths(value: String) -> impl Generator<Request, Item = usize, Output = ()> {
+///     generator_fn!(async move |channel| channel.yield_item(value.len()).await)
+/// }
+///
+/// let generator = lengths(String::from("delta"));
+/// let mut coroutine = Coroutine::from_generator(generator);
+/// assert!(matches!(coroutine.try_advance()?, CoroutineStep::Yield(5)));
+/// assert!(matches!(coroutine.try_advance()?, CoroutineStep::Done(())));
+/// # Ok::<(), KernelError>(())
+/// ```
 #[internal_api]
 macro_rules! generator_fn {
     ($body:expr) => {
@@ -419,7 +473,10 @@ impl<'a, P: Send + 'static, Y: Send> GeneratorChannel<'a, P, Y> {
         Self { channel, yields }
     }
 
-    /// Commit one item and suspend until the consumer drains all currently pending yields.
+    /// Queue one item and suspend the yielding future.
+    ///
+    /// Taking the item wakes the future. If the driver polls the future before taking the item,
+    /// the item remains queued for delivery.
     #[internal_api]
     pub(crate) async fn yield_item(&self, item: Y) -> KernelResult<()> {
         let mut item = Some(item);

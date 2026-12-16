@@ -19,6 +19,10 @@ pub enum Request {
 /// Declarative plan operations with result-specific reply types.
 pub enum PlanRequest {
     /// Executes a query plan in connector-selected pages.
+    ///
+    /// `Prepare` supplies a `PlanOperation::QueryPlan`. Keep its execution state in the cursor.
+    /// On `Next`, return zero or more result batches in query order. Each successful batch must
+    /// match the plan's result schema. Set `Page::next` to `None` on the last page.
     Query(PageRequest<PlanOperation>),
 }
 
@@ -33,5 +37,8 @@ impl PagedOperation for PlanOperation {
 }
 
 /// Uninhabited plan operation used when declarative plans are disabled.
+///
+/// The placeholder keeps the shape of the request vocabulary independent of Cargo feature
+/// unification.
 #[cfg(not(feature = "declarative-plans"))]
 pub enum PlanOperation {}
