@@ -1759,6 +1759,25 @@ mod tests {
     }
 
     #[test]
+    fn alter_table_with_only_a_signal_for_a_supported_feature_has_no_change() -> Result<()> {
+        // GIVEN: a writer-version-2 table, which already supports appendOnly
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        assert!(
+            snapshot
+                .table_configuration()
+                .is_feature_supported(&TableFeature::AppendOnly)
+        );
+
+        // WHEN / THEN: an ALTER TABLE whose only change is that feature's signal changes nothing
+        let result = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([("delta.feature.appendOnly", "supported")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        assert_result_error_with_message(result, "ALTER TABLE requires at least one table change");
+        Ok(())
+    }
+
+    #[test]
     fn blind_append_rejects_feature_signals() -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let error = snapshot
