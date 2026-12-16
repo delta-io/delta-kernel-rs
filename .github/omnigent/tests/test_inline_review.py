@@ -578,6 +578,80 @@ class InlineReviewTest(unittest.TestCase):
                                 output.read_text(), f"allowed={str(allowed).lower()}\n"
                             )
 
+    def test_unauthorized_pull_request_posts_idempotent_static_skip_notice(self) -> None:
+        path = Path(__file__).parents[2] / "workflows" / "ai-review.yml"
+        workflow = yaml.safe_load(path.read_text())
+        step = next(
+            step
+            for step in workflow["jobs"]["authorize"]["steps"]
+            if step.get("id") == "skip_notice"
+        )
+        condition = " ".join(step["if"].split())
+        self.assertIn("github.event_name == 'pull_request_target'", condition)
+        self.assertIn("steps.access.outputs.allowed != 'true'", condition)
+        self.assertEqual(
+            set(step["env"]), {"GH_TOKEN", "PR_NUMBER", "REPO"}
+        )
+        self.assertNotIn("${{", step["run"])
+
+        for case_name, comments_json, get_exit, expect_post in (
+            ("empty comments", [], 0, True),
+            (
+                "user comment with marker does not suppress",
+                [{"user": {"type": "User"}, "body": "<!-- ai-review-skipped-auth -->"}],
+                0,
+                True,
+            ),
+            (
+                "bot comment with marker suppresses",
+                [{"user": {"type": "Bot"}, "body": "<!-- ai-review-skipped-auth -->\nPrior."}],
+                0,
+                False,
+            ),
+            ("transient GET failure does not duplicate", [], 1, False),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as directory:
+                temp = Path(directory)
+                posted = temp / "posted.json"
+                gh = temp / "gh"
+                gh.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, pathlib, subprocess, sys\n"
+                    "if '--method' in sys.argv and 'POST' in sys.argv:\n"
+                    "    pathlib.Path(os.environ['POSTED_FILE']).write_text(sys.stdin.read())\n"
+                    "else:\n"
+                    "    assert '--paginate' in sys.argv\n"
+                    "    if os.environ['GET_EXIT'] != '0':\n"
+                    "        raise SystemExit(int(os.environ['GET_EXIT']))\n"
+                    "    jq_expr = sys.argv[sys.argv.index('--jq') + 1]\n"
+                    "    out = subprocess.check_output(\n"
+                    "        ['jq', '-r', jq_expr], input=os.environ['COMMENTS_JSON'], text=True\n"
+                    "    )\n"
+                    "    sys.stdout.write(out)\n"
+                )
+                gh.chmod(0o700)
+                result = subprocess.run(
+                    ["bash", "-c", step["run"]],
+                    env={
+                        **os.environ,
+                        "PATH": f"{temp}:{os.environ['PATH']}",
+                        "GH_TOKEN": "test-token",
+                        "PR_NUMBER": "42",
+                        "REPO": "delta-io/delta-kernel-rs",
+                        "POSTED_FILE": str(posted),
+                        "COMMENTS_JSON": json.dumps(comments_json),
+                        "GET_EXIT": str(get_exit),
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, get_exit, result.stderr)
+                self.assertEqual(posted.exists(), expect_post)
+                if expect_post:
+                    payload = json.loads(posted.read_text())
+                    self.assertIn("<!-- ai-review-skipped-auth -->", payload["body"])
+                    self.assertIn("/review", payload["body"])
+
     def test_diff_positions_tracks_both_sides_and_context(self) -> None:
         self.assertEqual(
             self.inline_review.diff_positions(DIFF),

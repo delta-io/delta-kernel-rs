@@ -221,6 +221,30 @@ jobs:
           gh api --method POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" \
             -f content=eyes --silent
 
+      - name: Notify skipped unauthorized PR
+        id: skip_notice
+        continue-on-error: true
+        if: >-
+          github.event_name == 'pull_request_target' &&
+          steps.trigger.outputs.skip != 'true' &&
+          steps.access.outputs.allowed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.trigger.outputs.pr_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          marker='<!-- ai-review-skipped-auth -->'
+          existing="$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.type == "Bot") | .body')"
+          if grep -qF -- "$marker" <<< "$existing"; then
+            exit 0
+          fi
+          body="$(printf '%s\nAutomated AI review was skipped because the PR author is not authorized to trigger automated reviews. A maintainer can run it by commenting `/review`.' "$marker")"
+          jq -n --arg body "$body" '{body: $body}' | \
+            gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" \
+              --input - --silent
+
   review:
     name: "[non blocking] AI PR Review"
     runs-on: ubuntu-latest
