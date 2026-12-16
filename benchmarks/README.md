@@ -107,7 +107,8 @@ BENCH_TAGS=base,my-feature cargo bench -p delta_kernel_benchmarks
 
 ### Running benchmarking on a PR
 
-Benchmarks run automatically on every push to a non-draft PR with `BENCH_TAGS=base`, no filter.
+Rust benchmarks run automatically on every push to a non-draft PR with `BENCH_TAGS=base`, no filter.
+Java benchmarks run only when requested through `/bench`.
 Results are posted as a single PR comment that updates in place on each push, so the latest
 comment always reflects the latest commit. The comment is posted by a companion
 `workflow_run`-triggered workflow ([benchmark-post-comment.yml](../.github/workflows/benchmark-post-comment.yml)),
@@ -120,7 +121,7 @@ comment is still posted so you can see which benchmark regressed. To merge anywa
 expected or noise-driven regression), add the `ignore-benchmark-failure` label to the PR.
 
 A `bench-results` artifact is uploaded automatically when a benchmark reaches the existing failure
-band (a displayed slowdown of at least `1.15x`), including when `ignore-benchmark-failure` overrides
+band in either suite (a displayed slowdown of at least `1.15x`), including when `ignore-benchmark-failure` overrides
 the gate. This policy applies to both automatic PR runs and `/bench` comments. Successful faster,
 unchanged, and warning-band runs do not upload it unless `/bench --archive` requests archival.
 
@@ -153,11 +154,12 @@ python3 -m unittest discover --start-directory benchmarks/ci --pattern 'test_*.p
 To trigger benchmarks on a pull request manually, post a comment using the following syntax:
 
 ```
-/bench [--tags <comma separated list of tags>] [--filter <regex>] [--archive]
+/bench [--suite <all|rust|unified>] [--tags <comma separated list of tags>] [--filter <regex>] [--archive]
 ```
 
+- `--suite` selects `rust`, `unified`, or `all` (the manual-command default). Unselected suites are not measured.
 - `--tags` sets `BENCH_TAGS` (comma-separated), controlling which table groupings run.
-- `--filter` is a single-token Criterion regex matched against benchmark names.
+- `--filter` is a single-token regex matched against benchmark names. For `--suite all`, use syntax shared by Rust regex and Python `re`.
 - `--archive` forces a `bench-results` upload regardless of the regression band.
 - All flags are optional and can be given in any order.
 - When tags and filter are specified, they apply as AND: only benchmarks from tables that match the
@@ -172,10 +174,26 @@ Examples:
 /bench --tags base --filter crcVeryStale.*snapshotLatest  # only snapshot-construction benchmarks from tables tagged "base"
 /bench --filter crcVeryStale|crcLatest                    # no BENCH_TAGS set, OR two table names
 /bench --archive                                       # BENCH_TAGS=base, force Criterion archival
+/bench --suite rust --filter . --archive                # every Rust workload, all tags
+/bench --suite unified --filter . --archive             # every Unified workload on JDK 17 and 25
+/bench --suite rust --filter ^crcLatest/snapshotLatest$  # one Rust workload
+/bench --suite unified --filter ^crcLatest/snapshotLatest$ # one Unified workload, both JDKs
 ```
 
 See [By tag (`BENCH_TAGS`)](#by-tag-bench_tags) for how tags work and [By benchmark name](#by-benchmark-name) for regex pattern examples. Results are posted automatically as a PR comment, comparing the PR branch against the base branch.
 CI timings are noisy and tend to run higher than on dedicated hardware, but proportional differences between branches are a rough signal for performance changes.
+
+Automatic PR runs select `rust`. With `--suite all` (the manual-command default), the same run also benchmarks [Unified Kernel on JDK 17 and 25](../unified-kernel/benchmarks/README.md#pr-benchmarks),
+with the same tags and name regex. The comment reports per-JDK comparisons and the
+`unified-bench-results` artifact retains Java JSON results and logs. These Java results
+are gated independently per JDK using the same 1.15x slowdown threshold and override label as Rust. `--suite rust` skips Java builds
+and measurements; `--suite unified` skips Criterion builds and measurements. Unified-only runs
+still use Cargo for the native library and shared checksum-verified workload provisioning.
+Use `--filter .` to select every workload across tags; omitting tags and filter retains `base`.
+
+Comment-triggered runs use the workflow YAML from the default branch while executing the PR's
+benchmark runner. The runner can also use hosted `JAVA_HOME_17_X64`/`JAVA_HOME_25_X64` installations.
+The `bench-results` archive includes the `unified/` tree when present.
 
 ## Registry (`bench-registry.json`)
 
