@@ -213,7 +213,7 @@ impl LogSegment {
 
         let commits = PlanBuilder::scan_json(
             // A log compaction holds the P&M in effect at its last version, so it ranks there.
-            Self::version_tagged_scan_files(commit_paths, |path| {
+            super::version_tagged_scan_files(commit_paths, |path| {
                 version_as_i64(path.last_version())
             })?,
             &["version"],

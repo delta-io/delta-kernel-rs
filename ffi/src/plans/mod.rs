@@ -4,17 +4,27 @@
 use std::sync::Arc;
 
 use delta_kernel::engine::plans::PlanBasedEngine;
-use delta_kernel::plans::PlanExecutorCapabilities;
-use delta_kernel::{Engine, PlanExecutor};
+use delta_kernel::plans::{Plan, PlanExecutorCapabilities};
+use delta_kernel::{Engine, Operation, PlanExecutor};
 
 use crate::handle::Handle;
 use crate::plans::executor::{CExecuteOpFn, FfiPlanExecutor, SharedPlanExecutor};
-use crate::{ErrorAllocators, NullableCvoid, OptionalValue, SharedExternEngine, engine_to_handle};
+use crate::{
+    ErrorAllocators, KernelOwnedBytes, NullableCvoid, OptionalValue, SharedExternEngine,
+    engine_to_handle,
+};
 
 pub mod executor;
 pub mod file_namer;
 pub mod iter;
 pub mod result;
+
+/// Serializes `plan` as a proto `Operation` holding a `QueryPlan`, for an export that returns an
+/// optional plan to the engine as owned bytes.
+pub(crate) fn query_plan_bytes(plan: Option<Plan>) -> OptionalValue<KernelOwnedBytes> {
+    plan.map(|plan| Operation::QueryPlan(plan).to_proto_bytes().into())
+        .into()
+}
 
 /// Execution capabilities declared by an engine-provided plan executor.
 ///
