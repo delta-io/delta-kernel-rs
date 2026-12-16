@@ -115,6 +115,13 @@ OptionalValueHandleExclusiveRustString commit_callback(
                request.latest_backfilled_version.some);
     }
 
+    // A real client sends these updates to UC in the same update_table request as the commit.
+    if (request.table_updates.tag == SomeKernelStringSlice) {
+        printf("Table updates: %.*s\n",
+               (int)request.table_updates.some.len,
+               request.table_updates.some.ptr);
+    }
+
     // Return None to indicate success
     OptionalValueHandleExclusiveRustString result;
     result.tag = NoneHandleExclusiveRustString;

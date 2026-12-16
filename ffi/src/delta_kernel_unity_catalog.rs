@@ -14,8 +14,8 @@ use delta_kernel_ffi_macros::handle_descriptor;
 use delta_kernel_unity_catalog::UCCommitter;
 use tracing::trace;
 use unity_catalog_delta_client_api::{
-    LoadTableClient, LoadTableResponse, Result as ApiResult, TableIdentifier, UpdateTableClient,
-    UpdateTableRequest as ClientUpdateTableRequest,
+    DeltaTableRequirement, LoadTableClient, LoadTableResponse, Result as ApiResult,
+    TableIdentifier, UpdateTableClient, UpdateTableRequest as ClientUpdateTableRequest,
 };
 
 use crate::error::{ErrorAllocators, ExternResult, IntoExternResult as _};
@@ -35,15 +35,20 @@ pub struct Commit {
 
 /// Request to commit a new version to the table. It must include either a `commit_info` or
 /// `latest_backfilled_version`.
+///
+/// All strings are borrowed for the duration of the callback. Copy anything you keep.
 #[repr(C)]
 pub struct CommitRequest {
     pub table_id: KernelStringSlice,
     pub commit_info: OptionalValue<Commit>,
     pub latest_backfilled_version: OptionalValue<i64>,
-    /// json serialized version of the metadata
-    pub metadata: OptionalValue<KernelStringSlice>,
-    /// json serialized version of the protocol
-    pub protocol: OptionalValue<KernelStringSlice>,
+    /// Every `update_table` update in the request other than the commit and the latest
+    /// backfilled version, which arrive in `commit_info` and `latest_backfilled_version`. These
+    /// change the table state UC stores, such as its schema, properties, and protocol. This is a
+    /// JSON array in the wire format of the UC Delta REST API, for example
+    /// `[{"action":"set-properties","updates":{"k":"v"}}]`. Send it in the same `update_table`
+    /// request as the commit. `None` if the request has no such updates.
+    pub table_updates: OptionalValue<KernelStringSlice>,
 }
 
 /// The callback that will be called when the client wants to commit. Return `None` on success, or
@@ -92,8 +97,30 @@ impl UpdateTableClient for FfiUCCommitClient {
             })?
             .to_string();
 
+        // The host gets only the table UUID, so it could not enforce any other requirement.
+        if let Some(requirement) = request
+            .requirements
+            .iter()
+            .find(|r| !matches!(r, DeltaTableRequirement::AssertTableUuid { .. }))
+        {
+            return Err(unity_catalog_delta_client_api::Error::UnsupportedOperation(
+                format!(
+                    "FFI UC commit client cannot send the requirement {requirement:?} to the host"
+                ),
+            ));
+        }
         let latest_backfilled_version = request.latest_backfilled_version();
         let add_commit = request.staged_commit().cloned();
+        let table_updates: Vec<_> = request.table_state_updates().collect();
+        let table_updates_json = if table_updates.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&table_updates).map_err(|e| {
+                unity_catalog_delta_client_api::Error::Generic(format!(
+                    "Failed to serialize UC table updates: {e}"
+                ))
+            })?)
+        };
 
         // there is a subtle issue here where we need to ensure that the string we use to refer to
         // the commit_info.file_name stays in scope until _after_ the callback returns, so that the
@@ -106,8 +133,10 @@ impl UpdateTableClient for FfiUCCommitClient {
                 table_id: kernel_string_slice!(table_id),
                 commit_info,
                 latest_backfilled_version: latest_backfilled_version.into(),
-                metadata: None.into(),
-                protocol: None.into(),
+                table_updates: table_updates_json
+                    .as_ref()
+                    .map(|json| kernel_string_slice!(json))
+                    .into(),
             };
 
             match (self.commit_callback)(self.context, c_commit_request) {
@@ -298,6 +327,7 @@ pub(crate) mod tests {
         pub(crate) commit_called: bool,
         pub(crate) last_commit_table_id: Option<String>,
         pub(crate) last_staged_filename: Option<String>,
+        pub(crate) last_table_updates: Option<String>,
         pub(crate) should_fail_commit: bool,
     }
 
@@ -306,6 +336,7 @@ pub(crate) mod tests {
             commit_called: false,
             last_commit_table_id: None,
             last_staged_filename: None,
+            last_table_updates: None,
             should_fail_commit,
         });
         NonNull::new(Box::into_raw(context) as *mut c_void)
@@ -338,6 +369,10 @@ pub(crate) mod tests {
                 crate::TryFromStringSlice::try_from_slice(&commit_info.file_name).unwrap()
             };
             context.last_staged_filename = Some(file_name);
+        }
+        if let OptionalValue::Some(table_updates) = request.table_updates {
+            context.last_table_updates =
+                Some(unsafe { String::try_from_slice(&table_updates).unwrap() });
         }
         context.last_commit_table_id = Some(table_id.clone());
         if context.should_fail_commit {
@@ -400,7 +435,94 @@ pub(crate) mod tests {
             context.last_staged_filename.unwrap(),
             "_staged_commits/00000000000000000010.uuid.json"
         );
+        assert_eq!(context.last_table_updates, None);
 
+        unsafe { free_uc_commit_client(client) };
+    }
+
+    #[tokio::test]
+    async fn test_ffi_uc_commit_client_forwards_table_updates_as_json() {
+        // GIVEN: a commit request that also sets a property and the protocol.
+        let context = get_test_context(false);
+        let client = unsafe { get_uc_commit_client(context, test_commit_callback) };
+        let client_arc: Arc<FfiUCCommitClient> = unsafe { client.clone_as_arc() };
+        let table_updates = vec![
+            ApiUpdate::SetProperties {
+                updates: std::collections::HashMap::from([("k".to_string(), "v".to_string())]),
+            },
+            ApiUpdate::SetProtocol {
+                protocol: unity_catalog_delta_client_api::Protocol::default(),
+            },
+        ];
+        let mut updates = vec![
+            ApiUpdate::AddCommit {
+                commit: ClientCommit::new(10, 2000000000, "00000000000000000010.uuid.json", 1, 2),
+            },
+            ApiUpdate::SetLatestBackfilledVersion {
+                latest_published_version: 9,
+            },
+        ];
+        updates.extend(table_updates.clone());
+        let request = ClientUpdateTableRequest::new(
+            vec![ApiRequirement::AssertTableUuid {
+                uuid: "test_table_id".to_string(),
+            }],
+            updates,
+        )
+        .unwrap();
+
+        // WHEN: the client sends the request through the host callback.
+        let target = TableIdentifier::new("test_catalog", "test_schema", "test_table");
+        client_arc.update_table(&target, request).await.unwrap();
+
+        // THEN: the callback gets the table state updates, without the commit, as UC wire JSON.
+        let context = recover_test_context(context).unwrap();
+        let forwarded: Vec<ApiUpdate> =
+            serde_json::from_str(context.last_table_updates.as_deref().unwrap()).unwrap();
+        assert_eq!(forwarded, table_updates);
+        assert_eq!(
+            context.last_staged_filename.as_deref(),
+            Some("00000000000000000010.uuid.json")
+        );
+        assert_eq!(
+            context.last_commit_table_id.as_deref(),
+            Some("test_table_id")
+        );
+        unsafe { free_uc_commit_client(client) };
+    }
+
+    #[tokio::test]
+    async fn test_ffi_uc_commit_client_rejects_requirements_it_cannot_send() {
+        // GIVEN: a request that also asserts an etag.
+        let context = get_test_context(false);
+        let client = unsafe { get_uc_commit_client(context, test_commit_callback) };
+        let client_arc: Arc<FfiUCCommitClient> = unsafe { client.clone_as_arc() };
+        let request = ClientUpdateTableRequest::new(
+            vec![
+                ApiRequirement::AssertTableUuid {
+                    uuid: "test_table_id".to_string(),
+                },
+                ApiRequirement::AssertEtag {
+                    etag: "e1".to_string(),
+                },
+            ],
+            vec![ApiUpdate::AddCommit {
+                commit: ClientCommit::new(10, 2000000000, "00000000000000000010.uuid.json", 1, 2),
+            }],
+        )
+        .unwrap();
+
+        // WHEN: the client sends the request.
+        let target = TableIdentifier::new("test_catalog", "test_schema", "test_table");
+        let result = client_arc.update_table(&target, request).await;
+
+        // THEN: it fails without calling the host, which could not enforce the etag.
+        assert!(matches!(
+            result,
+            Err(ApiError::UnsupportedOperation(message)) if message.contains("AssertEtag")
+        ));
+        let context = recover_test_context(context).unwrap();
+        assert!(!context.commit_called);
         unsafe { free_uc_commit_client(client) };
     }
 
