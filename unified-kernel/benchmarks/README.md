@@ -49,3 +49,24 @@ The shipped workload predicates use integer column comparisons with `<` and `=`.
 converted using the snapshot schema. Unsupported SQL, timestamp travel, projections, registry
 configurations other than serial, and non-local tables fail explicitly. Cloud and Unity Catalog
 workloads are outside this suite's local scope.
+
+## PR benchmarks
+
+The existing `/bench [--suite all|rust|unified] [--tags ...] [--filter ...] [--archive]` command also runs this
+suite on JDK 17 and 25 when `--suite all` (the manual-command default) or `--suite unified` is selected. The same integration/base commits and tag selection are used
+for Rust and Java; CI applies `--filter` as a regex to full workload names before
+passing exact case parameters to JMH. Automatic non-draft PR runs select Rust only.
+
+CI builds the native library at each revision's pin, builds one Java 17-compatible
+jar, and runs it on both JDKs with two forks, three one-second warmup iterations,
+and five one-second measurement iterations. The PR comment contains separate JDK
+tables. Each JDK comparison participates in the same 1.15x regression gate as Rust.
+The `ignore-benchmark-failure` label overrides either suite's regression. A base that predates the Java suite is shown as
+unavailable, and an empty Java selection skips measurement explicitly.
+
+The `unified-bench-results` artifact is uploaded for every run that produces Java
+output, including partial failures, and retained for seven days. Its `base/` and
+`changes/` trees contain per-JDK JMH JSON and logs (including untimed I/O profiles),
+build logs, and the measured source/native revisions. A regression in either suite forces
+the `bench-results` archive, which includes `unified/` when present. GitHub serves
+comment-triggered workflow YAML from the default branch.

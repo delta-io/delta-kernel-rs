@@ -116,6 +116,87 @@ are separate from task totals. A retry adds another copy to the aggregate across
 A send can fail before startup. Read the assessment for reported coverage and gaps.
 Missing measurements stay unknown and do not affect publication.
 
+## AI PR Verdict (`/verdict`)
+
+[`ai-verdict.yml`](../../workflows/ai-verdict.yml) approves a PR once it has completed AI review
+and all feedback has been addressed. It never reruns the review. A maintainer registers a dedicated
+GitHub App (for example, `delta-kernel-final-review`) with webhooks disabled and **Pull requests:
+Read and write**, installed on this repository. Set the Actions variable `FINAL_REVIEW_APP_ID` to
+the App's **client ID**. Create the GitHub Environment `final-review`, restrict its deployment
+branches to the default branch, and store the App's PEM private key there as
+`FINAL_REVIEW_APP_KEY`. Only the `approve` job runs in that Environment. The workflow reuses the AI
+gateway configuration and `AI_REVIEW_ALLOWLIST`. Enable stale approval dismissal in branch
+protection if a new push should invalidate approvals (this repository does not enforce this as it
+breaks the "approval with nits" workflow); code-owner review is still required.
+
+Post `/verdict` on its own line (requires write-or-higher permission or an allowlist entry), or
+dispatch the workflow with `pr` (requires write-or-higher permission). Both fail at once if
+`FINAL_REVIEW_APP_ID` is unset. Run `/review` first if the current head has no completed review. A
+`/verdict` comment runs from the default branch, so it works for PRs that target other branches; a
+manual dispatch must itself run on the default branch.
+
+```mermaid
+flowchart TD
+    A["/verdict comment or workflow_dispatch"] --> B["authorize: permission or allowlist, App configured"]
+    B --> C["verify (read-only): open non-draft PR with completed AI review on head and base?"]
+    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment"]
+    C -->|yes| D["All review threads resolved?"]
+    D -->|no| R
+    D -->|yes| E["Tool-free claude -p checks every feedback entry against patch, source, title, description"]
+    E -->|"unsubstantiated, timeout or error"| R
+    E -->|verified| F["approve (environment final-review): recheck PR and discussion"]
+    F -->|changed| G["Job fails"]
+    F -->|unchanged| H["App APPROVE pinned to head commit"]
+```
+
+| Job | Token and secrets | Responsibility |
+| --- | --- | --- |
+| `authorize` | `GITHUB_TOKEN`, comment reaction only | Parse `/verdict`, check permission or allowlist. |
+| `verify` | Read-only `GITHUB_TOKEN`, gateway key | Run the checks below and emit a fingerprint or a failure comment. |
+| `report` | `pull-requests: write`, no secrets, no checkout | Post the Not Approved Conversation comment. |
+| `approve` | `final-review` Environment App key | Recheck, then submit the approval. |
+
+The `verify` job requires the newest trusted AI review comment for the PR's current head, full
+or incremental, to be complete with zero Blockers and zero Should Fixes; Nits do not block, but
+must be resolved. If `OMNIGENT_BOT_APP_ID` is set, set `OMNIGENT_BOT_LOGIN` to that App's login,
+or verification fails because it cannot recognize the review comment. The review's base must equal
+so a base-branch merge since the review needs a fresh `/review`. A PR whose description declares
+a stack parent that is not yet merged is never approved, whether it targets `main` or the
+parent's branch. A metadata-only `/review` (no code change since the previous review of the same
+head) cannot clear code Blockers or Should Fixes that an earlier review of that head reported;
+run `/review full` for that. Every review thread, including outdated ones, must be resolved.
+
+A tool-free model then classifies each public conversation comment, review body and inline
+comment, in chronological order, against the PR title and description, the final patch and
+pinned source around inline comments. The AI review's "Out of scope / existing issues" notes are
+not sent to it. Python enforces these checks deterministically:
+- A `fixed` decision needs a verbatim whole-line quote from the evidence it names, and
+  feedback on a file line can only be fixed by patch or source evidence, never by the title or
+  description.
+- A `withdrawn` decision must cite a strictly later comment by the same reviewer, in the same
+  thread for inline comments.
+- A `nit_declined` decision needs a Nit, and a strictly later reply in the same thread with a
+  substantive reason, not a bare "resolved".
+- A base-side comment on a file the patch does not touch is read at the reviewed head, and a
+  file absent there is reported as absent.
+
+The model still judges whether a comment asks for any fix (`no_request`), whether a
+conversation or review comment asks for a code change or a metadata change, and whether quoted
+code substantively satisfies a request. Conversation comments and review bodies have no
+thread-resolution state, so these judgments are what clear them. Human `CHANGES_REQUESTED`
+reviews and code-owner approvals remain enforced by branch protection. The `approve` job
+rechecks the title, description, discussion and commit, then submits an approval pinned to that
+SHA. Concurrent approvals for one PR are serialized.
+
+When `verify` withholds approval, `report` posts a comment with the reason and links to each open
+thread or unsubstantiated comment; trusted bot comments of this kind are ignored by later runs.
+An App approval is a point-in-time assessment: a later failed `/verdict` says so in its comment
+but does not revoke an earlier approval, so check the latest discussion before merging.
+After fixing what the comment lists, post `/verdict` again. Changed code needs a fresh
+`/review` first.
+Configuration errors, and an `approve`-time recheck that finds the PR or discussion changed, fail
+the job instead of posting a comment. The Actions log records each step.
+
 ## Components
 
 | Component | Responsibility |
@@ -300,8 +381,8 @@ run-specific instructions, but the PR description, patch and earlier AI review t
 untrusted data.
 
 The **trusted workflow revision** is the commit the workflow runs from (`GITHUB_SHA`). Automatic
-reviews and `/review` comment runs use the tip of the repository's default branch, regardless of
-the PR's target branch. A manual dispatch uses the ref the dispatcher selects. This revision
+reviews and `/review` comment runs use the tip of the repository's default branch, regardless
+of the PR's target branch. A manual dispatch uses the ref the dispatcher selects. This revision
 selects the workflow, model configuration, role instructions and project guidance. The
 **reviewed PR head** separately selects the source code under review.
 
@@ -560,7 +641,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/pr_meta.json` | GitHub fetch step | Task builder and range resolver read original metadata/description and commit identities. |
 | `/tmp/pr_history.json` | History fetch step | The selector checks completion markers. The formatter prepares untrusted history for all tasks. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
-| `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
+| `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. `ai-verdict.yml` also fetches it for the verifier. |
 | `/tmp/review_scope.json` | Task builder | Dispatch and publication read the review mode. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
