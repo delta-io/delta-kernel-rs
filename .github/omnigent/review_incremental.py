@@ -249,10 +249,10 @@ def _compare(repository: str, base: str, head: str, diff: bool) -> Any:
         ],
         check=True,
         capture_output=True,
-        text=True,
         timeout=60,
     )
-    return result.stdout if diff else json.loads(result.stdout)
+    # Text mode turns a lone carriage return into a new line, invalidating Git's hunk counts.
+    return result.stdout.decode("utf-8") if diff else json.loads(result.stdout)
 
 
 # Match only changed Rust lines. A single colon may introduce a type even when the type
@@ -302,9 +302,15 @@ def major_change_reason(
         status = "added" if old is None else "modified"
         if file is None or file.get("status") != status:
             return "ambiguous_diff", None, None
-        lines = _changed_lines(section)
-        if not lines or file.get("changes", len(lines)) != len(lines):
+        parsed = _changed_lines(section)
+        if parsed is None:
             return "ambiguous_diff", None, None
+        lines, added = parsed
+        # A replacement and two additions have the same total. Check each count GitHub supplies.
+        counts = {"changes": len(lines), "additions": added, "deletions": len(lines) - added}
+        for key, expected in counts.items():
+            if key in file and (type(file[key]) is not int or file[key] != expected):
+                return "ambiguous_diff", None, None
         count += len(lines)
         if path.endswith(".rs") and declaration is None:
             for line in lines:
@@ -320,14 +326,15 @@ def major_change_reason(
     return None, count, None
 
 
-def _changed_lines(section: str) -> list[str] | None:
-    """Read one file's additions and removals, rejecting truncated or unrecognized hunks."""
+def _changed_lines(section: str) -> tuple[list[str], int] | None:
+    """Return changed lines and the addition count, or None for invalid or empty patches."""
     header, *hunks = re.split(r"(?=^@@ )", section, flags=re.M)
     if not hunks or not re.search(r"\n--- [^\n]+\n\+\+\+ [^\n]+\n\Z", header):
         return None
     if header.count("\n--- ") != 1 or header.count("\n+++ ") != 1:
         return None
     changed = []
+    added = 0
     for hunk in hunks:
         title, *lines = hunk.removesuffix("\n").split("\n")
         match = HUNK_HEADER.match(title)
@@ -338,6 +345,7 @@ def _changed_lines(section: str) -> list[str] | None:
             if line == r"\ No newline at end of file":
                 continue
             if line.startswith("+"):
+                added += 1
                 new += 1
             elif line.startswith("-"):
                 old += 1
@@ -350,4 +358,4 @@ def _changed_lines(section: str) -> list[str] | None:
             changed.append(line[1:])
         if str(old) != (match[2] or "1") or str(new) != (match[4] or "1"):
             return None
-    return changed
+    return (changed, added) if changed else None

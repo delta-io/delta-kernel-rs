@@ -33,6 +33,7 @@ class ReviewPromptTest(unittest.TestCase):
         )
         prompt = (
             "+value = '\u00e9'; $(touch should-not-exist); `false`\n" * 20_000
+            + "+first\rstill first\r\n"
             + "\nPYEOF\n'\"; $(touch should-not-exist)\n--debug\n--no-session\n"
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -90,7 +91,7 @@ class ReviewPromptTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(output.read_text(), f"review_status={status or 0}\n")
                     self.assertEqual(
-                        (root / "captured_prompt.txt").read_text(encoding="utf-8"), prompt
+                        (root / "captured_prompt.txt").read_bytes(), prompt.encode("utf-8")
                     )
                     self.assertEqual((root / "review_raw_output.txt").read_text(), "review output\n")
                     self.assertEqual(

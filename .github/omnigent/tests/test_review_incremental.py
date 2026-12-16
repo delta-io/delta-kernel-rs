@@ -504,12 +504,29 @@ class IncrementalReviewTest(unittest.TestCase):
             [changed, changed],
             [changed, {**changed, "filename": "missing.rs"}],
             [{**changed, "changes": 2}],
+            [{**changed, "changes": True}],
+            [{**changed, "additions": 1.0}],
+            [{**changed, "deletions": False}],
             [{**changed, "status": "added"}],
             [{"filename": "a.rs"}],
         ):
             with self.subTest(files=files):
                 self.comparison["files"] = files
                 self.assertEqual(self.assertFull().reason, "ambiguous_diff")
+
+    def test_supplied_counts_must_match_each_side_of_the_patch(self):
+        self.diff = patch_section("a.rs", "-old();", "+new();")
+        for counts, reason in (
+            ({}, "eligible_update"),
+            ({"changes": 2, "additions": 1, "deletions": 1}, "eligible_update"),
+            ({"deletions": 1}, "eligible_update"),
+            ({"additions": 2}, "ambiguous_diff"),
+            ({"deletions": 0}, "ambiguous_diff"),
+            ({"changes": 2, "additions": 2, "deletions": 0}, "ambiguous_diff"),
+        ):
+            with self.subTest(counts=counts):
+                self.comparison["files"] = [dict(filename="a.rs", status="modified", **counts)]
+                self.assertEqual(self.select().reason, reason)
 
     def test_explicit_full_review_overrides_even_unchanged_head(self):
         self.metadata["head"]["sha"] = OLD
