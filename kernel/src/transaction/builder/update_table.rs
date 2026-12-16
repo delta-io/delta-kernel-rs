@@ -1795,16 +1795,26 @@ mod tests {
 
     #[test]
     fn alter_table_adds_first_variant_column_with_variant_type_signal() -> Result<()> {
-        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let transaction = snapshot
+        let (table_root, _tempdir) = copy_test_table("table-without-dv-small")?;
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
+        let read_version = snapshot.version();
+
+        let committed = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable("v", DataType::unshredded_variant()))
             .with_table_properties_added([("delta.feature.variantType", "supported")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
 
-        let config = &transaction.effective_table_config;
+        assert_eq!(committed.version(), read_version + 1);
+        let config = committed.table_configuration();
         assert!(config.is_feature_supported(&TableFeature::VariantType));
-        assert!(config.logical_schema().field("v").is_some());
+        assert_eq!(
+            committed.schema().field("v").map(|field| field.data_type()),
+            Some(&DataType::unshredded_variant())
+        );
         Ok(())
     }
 
