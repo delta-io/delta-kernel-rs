@@ -851,7 +851,9 @@ static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     min_legacy_version: None,
     feature_requirements: &[FeatureRequirement::Supported(TableFeature::VariantType)],
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::AlwaysIfSupported,
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        props.enable_variant_shredding == Some(true)
+    }),
 };
 
 // Shredded variant data needs the variant type, so GA `variantShredding` requires GA `variantType`.
@@ -862,7 +864,9 @@ static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     min_legacy_version: None,
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::AlwaysIfSupported,
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        props.enable_variant_shredding == Some(true)
+    }),
 };
 
 static FILE_TYPE_INFO: FeatureInfo = FeatureInfo {

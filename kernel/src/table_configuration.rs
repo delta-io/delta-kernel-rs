@@ -1539,7 +1539,7 @@ mod test {
     use crate::table_properties::{
         ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
         ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-        ENABLE_ROW_TRACKING, TableProperties,
+        ENABLE_ROW_TRACKING, ENABLE_VARIANT_SHREDDING, TableProperties,
     };
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -3102,6 +3102,33 @@ mod test {
                 "Feature 'variantShredding' requires 'variantType' to be supported",
             );
         }
+    }
+
+    #[rstest]
+    #[case::flag_unset(None, false)]
+    #[case::flag_false(Some("false"), false)]
+    #[case::flag_true(Some("true"), true)]
+    fn variant_shredding_is_enabled_only_with_its_flag(
+        #[case] flag: Option<&str>,
+        #[case] expected: bool,
+        #[values(TableFeature::VariantShredding, TableFeature::VariantShreddingPreview)]
+        shredding: TableFeature,
+    ) {
+        let variant_type = if shredding == TableFeature::VariantShredding {
+            TableFeature::VariantType
+        } else {
+            TableFeature::VariantTypePreview
+        };
+        let config = MockTableConfigurationBuilder::new()
+            .with_properties(flag.map(|value| (ENABLE_VARIANT_SHREDDING, value)))
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([variant_type, shredding.clone()])
+                    .build(),
+            )
+            .build();
+        assert!(config.is_feature_supported(&shredding));
+        assert_eq!(config.is_feature_enabled(&shredding), expected);
     }
 
     #[test]
