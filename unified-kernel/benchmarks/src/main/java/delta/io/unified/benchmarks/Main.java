@@ -16,10 +16,11 @@ public final class Main {
 
     /** Runs selected workloads, or lists them with {@code --list}. */
     public static void main(String[] args) throws Exception {
-        run(args, System.getenv());
+        Options options = options(args, System.getenv());
+        if (options != null) new Runner(options).run();
     }
 
-    static void run(String[] args, Map<String, String> environment) throws Exception {
+    static Options options(String[] args, Map<String, String> environment) throws Exception {
         boolean list = false;
         String filter = "";
         List<String> jmhArgs = new ArrayList<>();
@@ -34,7 +35,7 @@ public final class Main {
         CommandLineOptions commandLine = new CommandLineOptions(jmhArgs.toArray(String[]::new));
         if (commandLine.shouldHelp()) {
             commandLine.showHelp();
-            return;
+            return null;
         }
         Path root =
                 Path.of(
@@ -60,7 +61,7 @@ public final class Main {
                         .toList();
         if (list) {
             cases.forEach(c -> System.out.println(c.name()));
-            return;
+            return null;
         }
         if (cases.isEmpty()) throw new IllegalArgumentException("No workloads matched");
         if (commandLine.getForkCount().hasValue() && commandLine.getForkCount().get() == 0) {
@@ -91,6 +92,6 @@ public final class Main {
                         .jvmArgsAppend(forkArgs.toArray(String[]::new))
                         .shouldFailOnError(true)
                         .build();
-        new Runner(options).run();
+        return options;
     }
 }

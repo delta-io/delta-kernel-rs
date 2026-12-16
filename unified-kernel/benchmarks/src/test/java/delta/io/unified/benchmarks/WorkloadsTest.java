@@ -11,6 +11,7 @@ import delta.io.unified.schema.StructType;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.openjdk.jmh.runner.options.Options;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -56,12 +57,33 @@ class WorkloadsTest {
         try {
             System.setOut(new PrintStream(output));
             // WHEN: listing a selected case without starting a timed JMH run.
-            Main.run(new String[] {"--list", "--filter", "label/"}, environment);
+            assertNull(Main.options(new String[] {"--list", "--filter", "label/"}, environment));
             // THEN: only the requested case is listed, even with unmatched tags.
             assertEquals("label/case/serial" + System.lineSeparator(), output.toString());
+            output.reset();
+            Main.main(new String[] {"-h"});
+            assertTrue(output.toString().contains("Usage:"));
         } finally {
             System.setOut(originalOut);
         }
+        // WHEN: constructing a valid forked run with user-supplied JVM arguments.
+        Options options =
+                Main.options(
+                        new String[] {
+                            "--filter", "label/", "-f", "1", "-t", "1", "-jvmArgsAppend", "-Xmx128m"
+                        },
+                        environment);
+        // THEN: selection and mandatory native flags survive without starting JMH measurement.
+        assertEquals(
+                List.of("label/case/serial"), List.copyOf(options.getParameter("caseName").get()));
+        assertTrue(options.getJvmArgsAppend().get().contains("-Xmx128m"));
+        assertTrue(
+                options.getJvmArgsAppend()
+                        .get()
+                        .contains("--add-opens=java.base/java.nio=ALL-UNNAMED"));
+        assertTrue(options.getJvmArgsAppend().get().contains("--enable-native-access=ALL-UNNAMED"));
+        assertTrue(options.shouldFailOnError().get());
+        assertThrows(IllegalArgumentException.class, () -> Main.main(new String[] {"--filter"}));
         // WHEN / THEN: invalid selections and unsafe fork/thread options fail before measurement.
         for (String[] args :
                 List.of(
@@ -69,7 +91,7 @@ class WorkloadsTest {
                         new String[] {"--filter", "missing"},
                         new String[] {"-f", "0"},
                         new String[] {"-t", "2"})) {
-            assertThrows(IllegalArgumentException.class, () -> Main.run(args, environment));
+            assertThrows(IllegalArgumentException.class, () -> Main.options(args, environment));
         }
     }
 
@@ -100,6 +122,26 @@ class WorkloadsTest {
         Path table = createTable("table", "label", "[]", "{\"type\":\"snapshot\",\"version\":-1}");
         // WHEN / THEN: reject each invalid version or registry configuration.
         Path registry = registry("{}");
+        for (String[] invalid :
+                List.of(
+                        new String[] {"null", "Registry must be an object"},
+                        new String[] {"{\"table\":null}", "Invalid table registry"},
+                        new String[] {"{\"table\":{\"case\":null}}", "Empty or invalid configs"},
+                        new String[] {
+                            "{\"table\":{\"case\":[null]}}", "Unsupported registry config"
+                        },
+                        new String[] {
+                            "{\"table\":{\"case\":[{}]}}", "Unsupported registry config"
+                        })) {
+            Files.writeString(registry, invalid[0]);
+            assertTrue(
+                    assertThrows(
+                                    IllegalArgumentException.class,
+                                    () -> Workloads.load(root, registry, ""))
+                            .getMessage()
+                            .contains(invalid[1]));
+        }
+        Files.writeString(registry, "{}");
         assertThrows(IllegalArgumentException.class, () -> Workloads.load(root, registry, ""));
         Files.writeString(table.resolve("specs/case.json"), "{\"type\":\"snapshot\"}");
         Files.writeString(registry, "{\"table\":{\"case\":[{\"name\":\"serial\"}]}}");
@@ -158,6 +200,24 @@ class WorkloadsTest {
                             .contains(entry[1]));
         }
         Files.writeString(table.resolve("tableInfo.json"), "{\"name\":\"label\"}");
+        Files.delete(table.resolve("delta"));
+        assertTrue(
+                assertThrows(
+                                IllegalArgumentException.class,
+                                () -> Workloads.load(root, registry, ""))
+                        .getMessage()
+                        .contains("Missing table"));
+        Files.createDirectory(table.resolve("delta"));
+        Files.delete(table.resolve("specs/case.json"));
+        Files.writeString(table.resolve("specs/ignored.txt"), "ignored");
+        Files.createDirectory(table.resolve("specs/ignored-directory"));
+        assertTrue(
+                assertThrows(
+                                IllegalArgumentException.class,
+                                () -> Workloads.load(root, registry, ""))
+                        .getMessage()
+                        .contains("No specifications"));
+        Files.writeString(table.resolve("specs/case.json"), "{\"type\":\"read\"}");
         createTable("duplicate", "label", "[]", "{\"type\":\"read\"}");
         assertTrue(
                 assertThrows(
@@ -194,6 +254,7 @@ class WorkloadsTest {
         }
         for (String spec :
                 List.of(
+                        "null",
                         "{\"type\":\"read\",\"version\":-1}",
                         "{\"type\":\"read\",\"version\":1.5}",
                         "{\"type\":\"read\",\"version\":\"1\"}",
@@ -210,6 +271,8 @@ class WorkloadsTest {
         Files.writeString(table.resolve("specs/case.json"), "{\"type\":\"read\"}");
         for (String metadata :
                 List.of(
+                        "null",
+                        "{}",
                         "{\"name\":123}",
                         "{\"name\":\"label\",\"tags\":[123]}",
                         "{\"name\":\"label\",\"tags\":null}")) {
@@ -230,13 +293,33 @@ class WorkloadsTest {
                 new StructType(
                         List.of(
                                 new StructField("id", DataType.Primitive.LONG, true, Map.of()),
+                                new StructField("part", DataType.Primitive.INTEGER, true, Map.of()),
+                                new StructField("short", DataType.Primitive.SHORT, true, Map.of()),
+                                new StructField("byte", DataType.Primitive.BYTE, true, Map.of()),
                                 new StructField(
-                                        "part", DataType.Primitive.INTEGER, true, Map.of())));
+                                        "text", DataType.Primitive.STRING, true, Map.of())));
         Predicate.Binary less = (Predicate.Binary) Predicates.parse("id < 1000000", schema);
         assertEquals(Predicate.BinaryOp.LESS_THAN, less.op());
         assertEquals(new Expression.Literal(new Scalar.LongValue(1000000)), less.right());
         Predicate.Binary equal = (Predicate.Binary) Predicates.parse("part = 3", schema);
         assertEquals(new Expression.Literal(new Scalar.IntegerValue(3)), equal.right());
+        assertEquals(
+                new Expression.Literal(new Scalar.ShortValue((short) -32768)),
+                ((Predicate.Binary) Predicates.parse("short = -32768", schema)).right());
+        assertEquals(
+                new Expression.Literal(new Scalar.ByteValue((byte) 127)),
+                ((Predicate.Binary) Predicates.parse("byte = 127", schema)).right());
+        for (String sql :
+                List.of(
+                        "id = 9223372036854775808",
+                        "short = 32768",
+                        "short = -32769",
+                        "byte = 128",
+                        "byte = -129",
+                        "part = -2147483649",
+                        "text = 1")) {
+            assertThrows(IllegalArgumentException.class, () -> Predicates.parse(sql, schema), sql);
+        }
         assertThrows(IllegalArgumentException.class, () -> Predicates.parse("id > 3", schema));
         assertThrows(IllegalArgumentException.class, () -> Predicates.parse("missing = 3", schema));
         assertThrows(

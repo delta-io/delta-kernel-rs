@@ -28,7 +28,7 @@ final class Metrics {
         counts.merge(name, count, Long::sum);
     }
 
-    private synchronized void record(MetricEvent event) {
+    synchronized void record(MetricEvent event) {
         if (event instanceof MetricEvent.StorageListCompleted e) {
             add("storage.list.calls", 1);
             add("storage.list.files", e.numFiles());
