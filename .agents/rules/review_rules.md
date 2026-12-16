@@ -18,6 +18,16 @@ Do not conduct a general audit of unchanged code. A TODO/FIXME added or
 modified by this PR without an issue reference remains an in-scope note; executable `todo!()`
 or `unimplemented!()` must be assessed for their actual behavior.
 
+## Finding severity
+
+Rate the demonstrated impact separately from scope. Explain the consequence in the evidence.
+
+- **Blocker** requires a verified correctness, protocol or safety defect,
+  a materially inaccurate PR description or an undisclosed breaking change. Only in-scope findings
+  can require a fix in this PR.
+- **Should Fix** recommends a concrete improvement. **Nit** suggests a smaller useful correction.
+  Both are nonblocking. Convention-only findings are nonblocking regardless of who reports them.
+
 ## Previous AI review handling
 
 Use previous marked AI reviews to identify findings that need verification on this commit.

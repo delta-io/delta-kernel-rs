@@ -125,19 +125,15 @@ reuse their existing discussions.
 If a reviewer triaged supplied lint output, retain in-scope proposed fixes and rare exceptions
 with their reasons in the assessment only. Do not duplicate them as individual findings.
 
-- A Blocker is a verified correctness, protocol or safety defect introduced or worsened by
-  this PR, a materially inaccurate PR description or an undisclosed breaking change.
-- Use Should Fix for a concrete advisory improvement and Nit for a smaller useful correction.
-  Both are nonblocking.
-- Keep useful existing defects and unrelated suggestions separate from required changes.
-  Preserve severity, attribution, evidence of why the issue is outside this change and any
-  existing issue link. These notes appear in the main comment and Check only.
+Choose the final severity from the verified impact, even when reviewers disagree. Keep existing
+defects and unrelated suggestions separate from required changes. Preserve severity, attribution,
+evidence of why the issue is outside this change and any existing issue link. These notes appear
+in the main comment and Check only.
 
-Convention-only findings are nonblocking, regardless of reviewer severity labels. Cite the
-violated guidance. Keep only violations introduced or worsened by the selected patch. Group by
-rule and retain at most three across the review, including inline comments. Concrete correctness,
-protocol or safety defects keep their severity and the disprove process. Include gaps in reading
-required guidance in the assessment.
+For convention-only findings, cite the violated guidance. Keep only violations introduced or
+worsened by the selected patch. Group by rule and retain at most three across the review,
+including inline comments. Concrete correctness, protocol or safety defects keep their severity
+and the disprove process. Include gaps in reading required guidance in the assessment.
 
 Write each finding for a reader who may see it on its own. Start with a short paragraph stating
 the concrete failure or maintenance cost from the candidate's `issue`. Identify the affected

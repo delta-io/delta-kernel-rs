@@ -244,6 +244,19 @@ class PrepareReviewerTest(unittest.TestCase):
                 ):
                     self.assertNotIn(competing, prompt)
 
+    def test_first_pass_and_orchestrator_share_one_severity_rubric(self):
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        for path in destination.rglob("REVIEW.md"):
+            with self.subTest(role=path.parent.name):
+                prompt = path.read_text()
+                self.assertEqual(prompt.count("## Finding severity"), 1)
+                self.assertIn("materially inaccurate PR description", prompt)
+                self.assertIn("Convention-only findings are nonblocking", prompt)
+        orchestrator = (destination / "REVIEW.md").read_text()
+        self.assertIn("at most three across the review", orchestrator)
+        self.assertIn("assessment only", orchestrator)
+
     def test_orchestrator_handles_suppression_preview_and_checker_failures(self):
         destination = self.root / "prepared"
         self.prepare_reviewer.prepare_bundle(destination)
