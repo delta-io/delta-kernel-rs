@@ -219,9 +219,14 @@ class PrepareReviewerTest(unittest.TestCase):
             "completed task and an accepted", "Result suppressed by policy",
             "sys_session_get_history", "content_offset_chars", "offset zero",
             "Never recover a suppressed or failed reply", "redelivery",
-            "missing, repeated or unknown ID", "absent scope", "disprove_failed",
+            "missing, repeated or unknown ID", "absent scope",
         ):
             self.assertIn(requirement, prompt)
+        gate = prompt.split("## Disprove gate", 1)[1].split("## ", 1)[0]
+        for requirement in (
+            "child completion rules to the Checker", "entire batch", "disprove_failed",
+        ):
+            self.assertIn(requirement, gate)
 
     def test_every_shared_block_is_used_by_an_instruction_file(self) -> None:
         instructions = "".join(

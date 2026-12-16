@@ -49,21 +49,25 @@ reviewer has reported. If you dispatch the full Reviewer subagent roster in one 
 wait for a reviewer wake-up before dispatching a retry or the disprove reviewer.
 Reading the inbox does not reset the per-turn dispatch budget.
 
-## First-pass completion
+## Child completion
 
-Track attempts by trusted role and child session. Require a completed task and an accepted,
-usable final JSON result with `findings` and `coverage_gaps`. A launch receipt or empty inbox
-cannot establish completion. A policy denial can say "Result suppressed by policy" alongside a
-completed status. Suppressed, failed, cancelled, missing or malformed results cannot count.
-Ignore redelivery of an attempt already counted.
+For every first-pass reviewer and the Checker, require a completed task and an accepted,
+complete reply before using its contents. A failed task can contain a plausible verdict.
+Track attempts by trusted role and child session. A launch receipt or empty inbox cannot
+establish completion. Even a completed task can say "Result suppressed by policy". Reject
+suppressed, failed, cancelled or missing replies. Ignore redelivery of an attempt already counted.
 
 Only if an accepted, completed reply has a clipped inbox preview, use `sys_session_get_history`
 with that child's `conversation_id`, `tail_items=1` and an explicit `content_max_chars`. Read the
 same final message from offset zero. Increase `content_offset_chars` by the page size until the
 truncation suffix disappears. Use only those pages. Splicing in the inbox preview can lose
-whitespace inside JSON strings. Never recover a suppressed or failed reply from history.
+whitespace at page boundaries. Never recover a suppressed or failed reply from history.
 If the message is ambiguous, inaccessible or incomplete, treat the attempt as failed.
 
+## First-pass completion
+
+Require a valid final JSON result with `findings` and `coverage_gaps` from each first-pass role.
+Treat malformed results as failed attempts.
 Both empty arrays mean a completed review with no findings or gaps. Examine each gap to decide
 whether the assignment was performed. Count an otherwise completed review with a localized
 gap, retain supported findings and disclose missed coverage in the Summary. Missing essential
@@ -98,8 +102,9 @@ causal evidence, and the proposed fix. Do not include the original reviewer reas
 compact evidence. Carry forward the exact disputed claim, location and old and new hunk evidence
 from Docs. If no candidate requires checking, ordinary Nits can skip Disprove.
 
-Compare the returned IDs with those submitted. Require one verdict for each submitted ID.
-A missing, repeated or unknown ID, absent scope or invalid verdict fails the entire required
+Apply the child completion rules to the Checker before accepting any verdicts. Require the
+entire batch, with exactly one verdict for each submitted ID and a scope for each verdict.
+A failed attempt, missing, repeated or unknown ID, absent scope or invalid verdict fails the
 gate. Return `disprove_failed` without success markers. Never add findings from the Checker.
 
 Use the Checker's independently checked `Scope` value for section placement. If causality is
