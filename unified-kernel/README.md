@@ -15,14 +15,6 @@ mvn verify
 ./verify-jar.sh
 ```
 
-For Java unit-test coverage, run `mvn -Pcoverage install`, then
-`mvn -f benchmarks/pom.xml -Pcoverage verify`. Each project writes
-`target/site/jacoco/jacoco.xml`; CI uploads both reports to Codecov. The profile instruments
-Surefire test JVMs, including the backtrace executions, and excludes generated protobuf and
-JMH harness classes from reports. Packaged classes and timed JMH forks are uninstrumented.
-Codecov checks Rust and Java coverage against their own baselines with no allowed decrease.
-This reports Java coverage; the pinned native libraries are outside JaCoCo's scope.
-
 The native build defaults to the commit in [rust-kernel-revision](rust-kernel-revision).
 To update the target for local builds and CI, put the full Git commit SHA on one line in that
 file. To override it for one build, set `RUST_KERNEL_REV` to a full or abbreviated SHA.

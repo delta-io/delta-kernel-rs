@@ -20,7 +20,6 @@
     <properties>
         <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <jacocoArgLine></jacocoArgLine>
         <protobuf.version>3.25.5</protobuf.version>
         <arrow.version>18.3.0</arrow.version>
     </properties>
@@ -160,7 +159,7 @@
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.1.2</version>
                 <configuration>
-                    <argLine>@{jacocoArgLine} --add-opens=java.base/java.nio=ALL-UNNAMED</argLine>
+                    <argLine>--add-opens=java.base/java.nio=ALL-UNNAMED</argLine>
                     <forkCount>1</forkCount>
                     <reuseForks>false</reuseForks>
                 </configuration>
@@ -190,7 +189,7 @@
                                 <RUST_BACKTRACE>0</RUST_BACKTRACE>
                                 <RUST_LIB_BACKTRACE>1</RUST_LIB_BACKTRACE>
                             </environmentVariables>
-                            <argLine>@{jacocoArgLine} --add-opens=java.base/java.nio=ALL-UNNAMED
+                            <argLine>--add-opens=java.base/java.nio=ALL-UNNAMED
                                 -Ddelta.kernel.test.expectBacktrace=true</argLine>
                             <reportsDirectory>${project.build.directory}/surefire-reports/library</reportsDirectory>
                         </configuration>
@@ -205,7 +204,7 @@
                             <environmentVariables>
                                 <RUST_BACKTRACE>1</RUST_BACKTRACE>
                             </environmentVariables>
-                            <argLine>@{jacocoArgLine} --add-opens=java.base/java.nio=ALL-UNNAMED
+                            <argLine>--add-opens=java.base/java.nio=ALL-UNNAMED
                                 -Ddelta.kernel.test.expectBacktrace=true</argLine>
                             <reportsDirectory>${project.build.directory}/surefire-reports/driver</reportsDirectory>
                         </configuration>
@@ -221,7 +220,7 @@
                                 <RUST_BACKTRACE>1</RUST_BACKTRACE>
                                 <RUST_LIB_BACKTRACE>0</RUST_LIB_BACKTRACE>
                             </environmentVariables>
-                            <argLine>@{jacocoArgLine} --add-opens=java.base/java.nio=ALL-UNNAMED
+                            <argLine>--add-opens=java.base/java.nio=ALL-UNNAMED
                                 -Ddelta.kernel.test.expectBacktrace=false</argLine>
                             <reportsDirectory>${project.build.directory}/surefire-reports/disabled</reportsDirectory>
                         </configuration>
@@ -230,36 +229,4 @@
             </plugin>
         </plugins>
     </build>
-    <profiles>
-        <profile>
-            <id>coverage</id>
-            <build>
-                <plugins>
-                    <plugin>
-                        <groupId>org.jacoco</groupId>
-                        <artifactId>jacoco-maven-plugin</artifactId>
-                        <version>0.8.14</version>
-                        <configuration>
-                            <propertyName>jacocoArgLine</propertyName>
-                            <append>true</append>
-                            <excludes>
-                                <exclude>io/delta/kernel/proto/**</exclude>
-                            </excludes>
-                        </configuration>
-                        <executions>
-                            <execution>
-                                <id>prepare-agent</id>
-                                <goals><goal>prepare-agent</goal></goals>
-                            </execution>
-                            <execution>
-                                <id>coverage-report</id>
-                                <phase>verify</phase>
-                                <goals><goal>report</goal></goals>
-                            </execution>
-                        </executions>
-                    </plugin>
-                </plugins>
-            </build>
-        </profile>
-    </profiles>
 </project>
