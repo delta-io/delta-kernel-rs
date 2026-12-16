@@ -1392,7 +1392,12 @@ jobs:
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
           set -euo pipefail
+          metadata_only=()
+          if jq -e '.mode == "metadata_only"' /tmp/review_scope.json > /dev/null; then
+            metadata_only=(--metadata-only)
+          fi
           python3 .github/omnigent/finding_publication.py \
+            "${metadata_only[@]}" \
             --review /tmp/review_output.txt \
             --findings /tmp/inline_findings.json \
             --github-pr-patch /tmp/github_pr_diff.txt \
