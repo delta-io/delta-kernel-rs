@@ -4,7 +4,7 @@ Rust Kernel support by table feature. Use the revision matching your connector's
 
 ✅ Supported · ⚠️ Conditional (follow the link) · ❌ Unsupported · ⛔ Prohibited by protocol
 
-| Feature | Snapshot construction | Scan metadata | CDF reads | CREATE TABLE | Append files | Remove files / update DVs | Schema changes | OPTIMIZE | Checkpoint | CRC | Log compaction |
+| Feature | Snapshot construction | Scan metadata | CDF reads | CREATE TABLE | INSERT | Remove files / update DVs | Schema changes | OPTIMIZE | Checkpoint | CRC | Log compaction |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | `appendOnly` | ✅ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `invariants` | ✅ | ✅ | ✅ | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] |
@@ -81,7 +81,8 @@ Kernel commits file actions and metadata; connectors supply row processing and f
 
 - **CREATE TABLE** creates an empty table or one with initial data, schema, features, and
   properties.
-- **Append files** adds files without removing existing files or updating their deletion vectors.
+- **INSERT** adds new data files without removing existing files or updating deletion vectors.
+  The connector produces the data; Kernel commits the file additions.
 - **Remove files / update DVs** records data-changing file removals or deletion-vector updates,
   optionally with replacement files (`dataChange=true`). A DV marks deleted rows within a file.
   These are building blocks for connector-side DELETE, UPDATE, and MERGE.
@@ -244,7 +245,7 @@ compatible dependency defaults when V2 is enabled. Schema changes are unsupporte
 be combined with active V2. Whole-file removal and valid rewrites remain subject to the
 schema/statistics requirements of any added files.
 
-#### Iceberg V3: CREATE TABLE and Append files
+#### Iceberg V3: CREATE TABLE and INSERT
 
 `icebergCompatV3` requires active column mapping and row tracking, excludes active V1/V2, and
 requires compatible schemas and `numRecords` statistics. Creation fills compatible dependency
@@ -504,7 +505,7 @@ within those requirements; it is not a substitute for the protocol or a performa
 [rt-w]: operation-support.md#row-tracking-data-writes
 [rt-c]: operation-support.md#row-tracking-cdf
 [ib2]: operation-support.md#iceberg-v2
-[ib3-w]: operation-support.md#iceberg-v3-create-table-and-append-files
+[ib3-w]: operation-support.md#iceberg-v3-create-table-and-insert
 [cm]: operation-support.md#column-mapping-writes
 [dv-c]: operation-support.md#deletion-vectors-cdf
 [dv-w]: operation-support.md#deletion-vectors-file-changes-and-rewrites
