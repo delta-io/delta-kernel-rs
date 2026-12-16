@@ -29,18 +29,31 @@ For code reviews, check documentation touched by or relevant to the selected cha
 ## Review Process
 
 1. **Identify changed files**: Look at the diff/recent changes to understand what code was modified.
+   When a PR title or description claims to remove a type, trait, method, or concept, check
+   whether sibling public symbols with the same concept or prefix remain unmentioned.
 
-2. **Review doc comments on changed items**: For every function, struct, enum, trait, method, or module that was changed:
+2. **Review doc comments on changed items**: For every function, struct, enum, trait, method, or module that was changed or introduced:
+   - Flag newly introduced public items (externally reachable `pub` structs, enums, traits,
+     functions, methods, error constructors, and modules) that have no doc comment at all
    - Verify the doc comment accurately describes current behavior
    - Check that parameter descriptions match actual parameters (names, types, semantics)
    - Check that return value descriptions match actual return types and semantics
    - Check that error descriptions match actual error conditions
+   - Flag omitted non-obvious runtime semantics or caller-visible edge cases (e.g., unordered or
+     completion-order output, null-equivalent values such as empty strings/bytes, skip conditions)
    - Check that examples (if present) still compile and are correct
    - Flag any doc comments that reference old names, removed parameters, or changed behavior
+   - Flag vague or dangling prose where a reader cannot tell what a noun refers to (e.g., "writes
+     the schema" without saying where, or "the response"/"the property" without naming which one),
+     and copy-paste doc drift that references symbols or concepts absent from the enclosing item
+   - Flag contract-wording mismatches (internal/private helpers phrased as external caller
+     obligations) and verbatim trait-method doc comments duplicated onto `impl` blocks
 
 3. **Review inline comments**: For comments within changed code:
    - Verify comments still accurately describe what the code does
    - Flag comments that restate what the code self-documents (violates project style)
+   - Flag vague comments that leave readers guessing which invariant, property, or type is meant,
+     and caveats repeated verbatim in multiple places where stating it once suffices
    - Ensure comments explain "why" not "what" where appropriate
    - Check for temporal references ("previously", "used to", "was changed") which are prohibited
    - Check for emoji or unicode that emulates emoji, which is prohibited
@@ -75,15 +88,22 @@ Organize your findings by severity:
   when it leaves callers unable to uphold the safety contract
 
 ### Important (should fix)
-- Missing doc comments on public items. Ordinary documentation omissions are non-blocking.
-- Stale references to renamed items
+- Missing doc comments on newly introduced or changed public items. Ordinary documentation
+  omissions are non-blocking.
+- Missing non-obvious runtime semantics or edge-case contracts on public APIs
+- Copy-paste doc drift referencing symbols or concepts absent from the enclosing item
+- Stale references to renamed items, or sibling public symbols left unmentioned when a PR claims
+  to remove a concept
 - Documentation in READMEs, `AGENTS.md`, or `CLAUDE.md` that contradicts current code
 - Style violations (emoji, temporal references, restating code)
 
 ### Suggestions (nice to have)
+- Vague or dangling prose where the referenced type, property, or destination is unclear
+- Internal helper docs phrased as external caller obligations, or trait docs duplicated on `impl`
+  blocks
 - Opportunities to improve clarity
 - Missing examples for complex public APIs
-- Redundant documentation that could be consolidated
+- Redundant documentation or repeated caveats that could be consolidated
 
 For each finding, provide:
 - **File and line** (or general location)
