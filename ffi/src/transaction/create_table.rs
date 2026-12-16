@@ -26,7 +26,7 @@ pub struct ExclusiveCreateTableTransaction;
 ///
 /// # Safety
 ///
-/// `txn` and `engine` must be [valid][Handle#Validity] handles, and `app_id` must be a valid string
+/// `txn` and `engine` must be valid handles, and `app_id` must be a valid string
 /// slice. This call borrows `engine` and `app_id` for the call and unconditionally consumes `txn`,
 /// including on error. The caller must commit or free the returned handle.
 #[unsafe(no_mangle)]
@@ -401,7 +401,7 @@ pub(super) unsafe fn collect_create_table_columns(
 ///
 /// # Safety
 ///
-/// `builder` and `engine` must be [valid][Handle#Validity] handles. The column array, nested path
+/// `builder` and `engine` must be valid handles. The column array, nested path
 /// arrays, and string bytes are borrowed for this call and must follow the [`crate::FfiSlice`]
 /// contract: empty arrays may have null pointers; non-empty arrays must be aligned and readable.
 /// `engine` is borrowed. `builder` is consumed on success and error; the caller must build or free
