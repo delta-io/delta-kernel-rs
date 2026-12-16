@@ -366,6 +366,7 @@ Features enabled from the values of `delta.*` properties you set with
 | `delta.columnMapping.mode=name` or `id` | `columnMapping` (assigns physical names and IDs) | — | `delta.columnMapping.maxColumnId` |
 | `delta.enableDeletionVectors=true` | `deletionVectors` | — | — |
 | `delta.enableTypeWidening=true` | `typeWidening` | — | — |
+| `delta.enableVariantShredding=true` | `variantShredding`, `variantType` | — | — |
 | `delta.feature.catalogManaged=supported` | `catalogManaged` | `inCommitTimestamp` | `delta.enableInCommitTimestamps=true` |
 | `delta.enableInCommitTimestamps=true` | — | `inCommitTimestamp` | — |
 | `delta.enableRowTracking=true` | — | `rowTracking`, `domainMetadata` | `delta.rowTracking.materializedRowIdColumnName`, `delta.rowTracking.materializedRowCommitVersionColumnName` |
