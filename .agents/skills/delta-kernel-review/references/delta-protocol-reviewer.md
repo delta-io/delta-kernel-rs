@@ -26,17 +26,17 @@ below against the governing protocol sections. Read the relevant `PROTOCOL.md` t
 establish a requirement or resolve uncertainty. When reviewing preview or RFC-governed table
 features (such as collated strings or adaptive metadata), also check `protocol_rfcs/` in the
 read-only Delta checkout to verify feature-gating and writer/reader activation requirements. For
-`content_tree` / adaptive metadata changes that implement Iceberg V3/V4 manifest or row-ID rules,
-verify entry-status semantics (such as `ADDED`/`EXISTING`/`MODIFIED` vs. `DELETED`/`REPLACED`).
+`content_tree` / adaptive metadata changes implementing V4 manifest or row-ID rules, verify
+entry-status semantics (`ADDED`/`EXISTING`/`MODIFIED` vs. `DELETED`/`REPLACED`) against
+`protocol_rfcs/iceberg-v4-metadata.md`.
 
-### 3. Cross-Reference the open-source Delta Spark implementation and wire boundaries
+### 3. Cross-Reference the open-source Delta Spark implementation and protocol wire formats
 Search the read-only Delta checkout for how Delta Spark implements the same protocol area.
 Use behavioral divergences to investigate possible protocol misunderstandings; a difference alone
-does not establish a protocol violation. For any change touching on-disk or cross-executor wire
-serialization (`_last_checkpoint`, commit/checkpoint JSON, or FFI/plan-IR `serde` boundaries),
-explicitly verify null-field omission vs. explicit `null` serialization against Spark's reader and
-checksum validation, `deny_unknown_fields` / forward-compatibility behavior, and protobuf schema
-parity.
+does not establish a protocol violation. For any change touching protocol-defined on-disk JSON
+artifacts (`_last_checkpoint`, commit/checkpoint JSON, or CRC files), explicitly verify null-field
+omission vs. explicit `null` serialization and unknown-field handling against Spark's reader (and,
+for `_last_checkpoint`, its MD5 checksum validation).
 
 ### 4. Flag Ambiguities
 - If the spec is vague, silent, or contradictory on a behavior, **explicitly raise it** as an open question. Do not silently pick one interpretation.

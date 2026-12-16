@@ -259,9 +259,11 @@ class InlineReviewTest(unittest.TestCase):
         )
         for requirement in (
             "`protocol_rfcs/`",
+            "`protocol_rfcs/iceberg-v4-metadata.md`",
             "`ADDED`/`EXISTING`/`MODIFIED` vs. `DELETED`/`REPLACED`",
+            "`_last_checkpoint`",
             "null-field omission vs. explicit `null` serialization",
-            "`deny_unknown_fields`",
+            "MD5 checksum validation",
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
