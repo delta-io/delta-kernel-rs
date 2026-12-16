@@ -16,8 +16,6 @@
 //!
 //! [`CommitRange::file_changes_plan`]: delta_kernel::commit_range::CommitRange::file_changes_plan
 
-use delta_kernel::KernelResult;
-
 use super::SharedCommitRange;
 use crate::handle::Handle;
 use crate::panic::catch_panic;
@@ -44,8 +42,9 @@ use crate::{
 /// for who runs the plan, what the rows mean and the plan's preconditions. `engine` is used only
 /// to allocate errors.
 ///
-/// Returns a `CommitRangeError` for the errors that `CommitRange::file_changes_plan` documents, and
-/// a `GenericError` if `versions` has a null pointer and a nonzero length.
+/// Returns a `CommitRangeError` for an invalid range or version list, or a `GenericError` if
+/// `versions` has a null pointer and a nonzero length; other errors propagate from building the
+/// plan.
 ///
 /// # Safety
 ///
@@ -59,7 +58,7 @@ pub unsafe extern "C" fn commit_range_file_changes_plan_for_versions(
     versions: FfiSlice<u64>,
 ) -> ExternResult<OptionalValue<KernelOwnedBytes>> {
     let engine = unsafe { engine.as_ref() };
-    let result: KernelResult<_> = catch_panic(|| {
+    let result: delta_kernel::Result<_> = catch_panic(|| {
         let commit_range = unsafe { commit_range.as_ref() };
         // SAFETY: a non-empty slice is aligned, initialized, and readable for this call.
         let versions = unsafe { versions.try_as_slice() }?;
@@ -171,12 +170,12 @@ mod tests {
     #[case::outside_the_range(
         unsafe { FfiSlice::new_unsafe(&[1, 3]) },
         FFIKernelError::CommitRangeError,
-        "Version 3"
+        "is not a commit of the range"
     )]
     #[case::repeated(
         unsafe { FfiSlice::new_unsafe(&[1, 1]) },
         FFIKernelError::CommitRangeError,
-        "Version 1"
+        "listed more than once"
     )]
     #[case::null_pointer_with_a_length(
         FfiSlice { ptr: std::ptr::null(), len: 1 },

@@ -19,13 +19,6 @@ pub mod file_namer;
 pub mod iter;
 pub mod result;
 
-/// Serializes `plan` as a proto `Operation` holding a `QueryPlan`, for an export that returns an
-/// optional plan to the engine as owned bytes.
-pub(crate) fn query_plan_bytes(plan: Option<Plan>) -> OptionalValue<KernelOwnedBytes> {
-    plan.map(|plan| Operation::QueryPlan(plan).to_proto_bytes().into())
-        .into()
-}
-
 /// Execution capabilities declared by an engine-provided plan executor.
 ///
 /// See [`PlanExecutorCapabilities`] for the support contract.
@@ -120,6 +113,13 @@ pub unsafe extern "C" fn get_plan_based_engine(
     };
     let engine: Arc<dyn Engine> = Arc::new(PlanBasedEngine::new(fallback, executor));
     engine_to_handle(engine, error_allocators)
+}
+
+/// Serializes `plan` as a proto `Operation` holding a `QueryPlan`, for an export that returns an
+/// optional plan to the engine as owned bytes.
+pub(crate) fn query_plan_bytes(plan: Option<Plan>) -> OptionalValue<KernelOwnedBytes> {
+    plan.map(|plan| Operation::QueryPlan(plan).to_proto_bytes().into())
+        .into()
 }
 
 #[cfg(test)]

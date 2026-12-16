@@ -46,10 +46,11 @@
 //! changes data for. Unlike the summaries, Kernel returns this plan without executing it: its rows
 //! belong to the connector.
 //!
-//! The connector first summarizes the range, which checks that Kernel can read every commit, and
-//! then passes the plan the versions of every commit whose summary does not report
-//! `has_data_change` as `Some(false)`. The plan relies on that first step: it checks neither the
-//! protocol nor the metadata of a commit.
+//! The connector first summarizes the range, which checks that Kernel can read every commit and
+//! that each commit's `add` and `remove` actions agree on `dataChange`, and then passes the plan
+//! the versions of every commit whose summary does not report `has_data_change` as `Some(false)`.
+//! The plan relies on that first step: it checks neither the protocol nor the metadata of a
+//! commit.
 //!
 //! # Example
 //! ```no_run

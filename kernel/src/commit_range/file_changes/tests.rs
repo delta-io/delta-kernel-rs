@@ -23,7 +23,7 @@ use crate::table_changes::{
 };
 use crate::table_properties::COLUMN_MAPPING_MODE;
 use crate::unit_test_utils::{Action, serialize_actions};
-use crate::{Engine, LogPath};
+use crate::{Engine, Error, LogPath};
 
 /// An in-memory table whose commits, from version 0, are `commits`.
 async fn table_with(commits: &[String]) -> (Arc<dyn Engine>, &'static str) {
@@ -500,9 +500,9 @@ async fn versions_select_the_commits_that_the_plan_reads(
 }
 
 #[rstest]
-#[case::below_the_range(&[0], true, "Version 0")]
-#[case::above_the_range(&[1, 3], true, "Version 3")]
-#[case::repeated(&[2, 1, 2], true, "Version 2")]
+#[case::below_the_range(&[0], true, "is not a commit of the range")]
+#[case::above_the_range(&[1, 3], true, "is not a commit of the range")]
+#[case::repeated(&[2, 1, 2], true, "listed more than once")]
 #[case::without_commit_range_validation(&[1], false, "Listing file changes")]
 #[case::empty_list_without_commit_range_validation(&[], false, "Listing file changes")]
 #[tokio::test]
@@ -522,7 +522,7 @@ async fn invalid_version_lists_and_ranges_are_rejected(
     let result = range.file_changes_plan(versions);
 
     assert!(
-        matches!(&result, Err(KernelError::CommitRange(_))),
+        matches!(&result, Err(Error::Kernel(KernelError::CommitRange(_)))),
         "{result:?}"
     );
     assert_result_error_with_message(result, token);

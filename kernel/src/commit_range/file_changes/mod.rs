@@ -21,7 +21,7 @@ use crate::scan::log_replay::{DATA_CHANGE_NAME, PATH_NAME};
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema};
 use crate::struct_patch::project_struct_preserving_nulls;
 use crate::utils::require;
-use crate::{KernelError, KernelResult, Version};
+use crate::{KernelError, KernelResult, Result, Version};
 
 #[cfg(test)]
 mod tests;
@@ -80,7 +80,7 @@ impl CommitRange {
     /// ```
     ///
     /// [`CommitSummary::has_data_change`]: super::CommitSummary::has_data_change
-    pub fn file_changes_plan(&self, versions: &[Version]) -> KernelResult<Option<Plan>> {
+    pub fn file_changes_plan(&self, versions: &[Version]) -> Result<Option<Plan>> {
         self.require_commit_actions_supported("Listing file changes")?;
         let commits = self.commits_of(versions)?;
         let files = version_tagged_scan_files(commits, ParsedLogPath::version_as_i64)?;
@@ -99,7 +99,7 @@ impl CommitRange {
             col!(NUM_ADD_ACTIONS),
             col!(NUM_REMOVE_ACTIONS),
         ]);
-        PlanBuilder::scan_json(files, &[VERSION], scan_schema()?)?
+        let plan = PlanBuilder::scan_json(files, &[VERSION], scan_schema()?)?
             .project_patch(|patch| {
                 patch.append(
                     StructField::nullable(PATH_NAME, DataType::STRING),
@@ -121,7 +121,8 @@ impl CommitRange {
                 },
             )?
             .project(output, FileChange::schema_ref().clone())?
-            .build_opt()
+            .build_opt()?;
+        Ok(plan)
     }
 
     /// The commit files of `versions`. Returns an error if a version is not a commit of this range
@@ -192,7 +193,9 @@ pub struct FileChange {
 /// The fields of one `add` or `remove` action of a [`FileChange`], as the commit records them.
 ///
 /// Every field is `None` if the action does not record it. The Delta protocol requires some of
-/// them on an `add` action, but the plan does not check that.
+/// them on an `add` action, but the plan does not check that. It does not check the fields of
+/// `deletionVector` either, so decoding the row into this type, or an executor that enforces
+/// nullability, may fail on a malformed deletion vector.
 #[derive(Debug, Clone, PartialEq, ToSchema, TryFromStructData)]
 #[non_exhaustive]
 pub struct FileChangeSide {
