@@ -2259,16 +2259,51 @@ async fn alter_table_enabling_ict_stamps_enablement_version_and_timestamp()
     let props = reloaded.table_properties();
     assert_eq!(props.enable_in_commit_timestamps, Some(true));
     assert_eq!(props.in_commit_timestamp_enablement_version, Some(1));
-    let commit_info = read_actions_from_commit(reloaded.table_root(), 1, "commitInfo")?;
-    let commit_ict = commit_info[0]["inCommitTimestamp"]
-        .as_i64()
-        .expect("commitInfo.inCommitTimestamp should be set");
+    let commit_ict = reloaded
+        .reader()
+        .get_in_commit_timestamp(engine.as_ref())?
+        .expect("the commit should carry an in-commit timestamp");
     assert_eq!(
         props.in_commit_timestamp_enablement_timestamp,
         Some(commit_ict)
     );
     // THEN: the post-commit snapshot carries the same stamp as the log.
     assert_eq!(post_commit.table_properties(), props);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alter_table_enabling_ict_fails_when_the_latest_commit_file_is_gone()
+-> delta_kernel::Result<()> {
+    // GIVEN: a table whose log keeps only a checkpoint at version 1, as after log cleanup.
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let snapshot = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("app.owner", "analytics")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    snapshot.checkpoint(engine.as_ref(), None)?;
+    let log_dir = std::path::Path::new(&table_path).join("_delta_log");
+    for version in 0..=1 {
+        std::fs::remove_file(log_dir.join(format!("{version:020}.json"))).unwrap();
+    }
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    // WHEN: ALTER TABLE enables ICT, which needs the latest commit file's modification time.
+    let result = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableInCommitTimestamps", "true")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref());
+
+    // THEN: the commit fails and says why, instead of guessing a timestamp.
+    assert_result_error_with_message(
+        result,
+        "Enabling in-commit timestamps needs the modification time of the commit file for version 1",
+    );
     Ok(())
 }
 
@@ -2385,10 +2420,10 @@ async fn alter_table_re_enabling_ict_stamps_the_new_enablement_commit() -> delta
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let props = reloaded.table_properties();
     assert_eq!(props.in_commit_timestamp_enablement_version, Some(3));
-    let commit_info = read_actions_from_commit(reloaded.table_root(), 3, "commitInfo")?;
-    let commit_ict = commit_info[0]["inCommitTimestamp"]
-        .as_i64()
-        .expect("commitInfo.inCommitTimestamp should be set");
+    let commit_ict = reloaded
+        .reader()
+        .get_in_commit_timestamp(engine.as_ref())?
+        .expect("the commit should carry an in-commit timestamp");
     assert_eq!(
         props.in_commit_timestamp_enablement_timestamp,
         Some(commit_ict)

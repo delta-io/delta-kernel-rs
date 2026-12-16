@@ -1264,7 +1264,16 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 &self.effective_table_config,
             ) =>
             {
-                Some(read_snapshot.latest_commit_file_storage_modification_time(engine)?)
+                let modification_time = read_snapshot
+                    .latest_commit_file_storage_modification_time(engine)
+                    .map_err(|error| {
+                        KernelError::generic(format!(
+                            "Enabling in-commit timestamps needs the modification time of the \
+                             commit file for version {}: {error}",
+                            read_snapshot.version()
+                        ))
+                    })?;
+                Some(modification_time)
             }
             None => None,
         };
