@@ -260,8 +260,10 @@ class InlineReviewTest(unittest.TestCase):
         for requirement in (
             "Boundary-contract pinning",
             "FFI C entry points",
+            "Wire and serialization formats",
             "golden encode/decode round-trip tests",
             "Non-vacuous integration tests",
+            "when the changed behavior affects data files, stats, or reads",
             "cannot match unrelated sibling errors",
         ):
             with self.subTest(requirement=requirement):
