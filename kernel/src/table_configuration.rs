@@ -1140,8 +1140,15 @@ impl TableConfiguration {
         } else {
             FeatureLevel::Supported
         };
-        for req in feature.info().direct_requirements(level) {
+        let info = feature.info();
+        for req in info.direct_requirements(level) {
             match req {
+                // An enabled feature that also needs `dep` enabled reports that stronger rule.
+                FeatureRequirement::Supported(dep)
+                    if level == FeatureLevel::Enabled
+                        && info.when_enabled.iter().any(
+                            |rule| matches!(rule, FeatureRequirement::Enabled(d) if d == dep),
+                        ) => {}
                 FeatureRequirement::Supported(dep) => {
                     require!(
                         self.is_feature_supported(dep),
@@ -4215,7 +4222,8 @@ mod test {
         }
     }
 
-    // `validate_feature_requirements` reads only `feature_requirements`, which is compiled
+    // `validate_feature_requirements` reads only the `when_supported` and `when_enabled` rules,
+    // which are compiled
     // regardless of the `adaptive-metadata-in-dev` gate, so these cases run in the default build.
     // See the adaptiveMetadata RFC (delta-io/delta#6978) for the enablement rules being checked.
     #[rstest]
@@ -4670,7 +4678,7 @@ mod test {
         None,
         vec![],
         vec![TableFeature::IcebergCompatV2],
-        Some("requires 'columnMapping' to be supported"),
+        Some("requires 'columnMapping' to be enabled"),
     )]
     #[case::disabled_without_column_mapping_support(
         &[],

@@ -3238,8 +3238,6 @@ mod tests {
         &[("delta.feature.icebergNativeV4-preview", "supported")],
         "Feature 'icebergNativeV4-preview' requires 'adaptiveMetadata-preview' to be enabled"
     )]
-    // TODO(#3769): Stricter than the RFC, which allows an inactive icebergCompatV2 alongside
-    // icebergNativeV4. The write path checks requirements for every listed writer feature.
     fn test_create_table_iceberg_native_v4_rejects(
         #[case] schema: SchemaRef,
         #[case] properties: &[(&str, &str)],
@@ -3270,6 +3268,7 @@ mod tests {
     #[case::variant_type(TableFeature::VariantType)]
     #[case::catalog_managed(TableFeature::CatalogManaged)]
     #[case::iceberg_compat_v3(TableFeature::IcebergCompatV3)]
+    #[case::iceberg_compat_v2(TableFeature::IcebergCompatV2)]
     fn test_create_table_iceberg_native_v4_accepts_allowed_feature(#[case] feature: TableFeature) {
         let feature_key = format!("delta.feature.{feature}");
         let txn = build_create_table_txn(
@@ -3283,6 +3282,25 @@ mod tests {
         let config = &txn.effective_table_config;
         assert!(config.is_feature_enabled(&TableFeature::IcebergNativeV4Preview));
         assert!(config.is_feature_supported(&feature));
+    }
+
+    // A supported but disabled IcebergCompatV2 places no rules on the table, so its
+    // deletion-vector exclusion does not block icebergNativeV4.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn test_create_table_iceberg_native_v4_with_iceberg_compat_v2_signal_leaves_v2_disabled() {
+        let txn = build_create_table_txn(
+            schema_ref! { nullable "id": INTEGER },
+            &[
+                (ENABLE_ICEBERG_NATIVE_V4, "true"),
+                ("delta.feature.icebergCompatV2", "supported"),
+            ],
+        )
+        .unwrap();
+        let config = &txn.effective_table_config;
+        assert!(config.is_feature_supported(&TableFeature::IcebergCompatV2));
+        assert!(!config.is_feature_enabled(&TableFeature::IcebergCompatV2));
+        assert!(config.is_feature_enabled(&TableFeature::DeletionVectors));
     }
 
     /// Asserts the field has CM id == `expected_id` and a `col-` prefixed physical name; returns

@@ -1478,12 +1478,16 @@ mod tests {
         let v2 = TableFeature::IcebergCompatV2.info();
         assert_eq!(v2.direct_requirements(FeatureLevel::Supported).count(), 1);
         assert_eq!(v2.direct_requirements(FeatureLevel::Enabled).count(), 5);
-        // catalogManaged is enabled by support alone, so both groups always apply.
-        let catalog = TableFeature::CatalogManaged.info();
-        assert_eq!(
-            catalog.direct_requirements(FeatureLevel::Supported).count(),
-            catalog.direct_requirements(FeatureLevel::Enabled).count(),
-        );
+        // A feature enabled by support alone applies both groups at either level.
+        let always_enabled = FeatureInfo {
+            min_legacy_version: None,
+            kernel_support: KernelSupport::Supported,
+            enablement_check: EnablementCheck::AlwaysIfSupported,
+            ..ICEBERG_COMPAT_V2_INFO
+        };
+        for level in [FeatureLevel::Supported, FeatureLevel::Enabled] {
+            assert_eq!(always_enabled.direct_requirements(level).count(), 5);
+        }
     }
 
     #[rstest]
