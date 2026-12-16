@@ -7,7 +7,7 @@ changed bases, rebases, incomplete ancestry and broad or contract-changing updat
 must select the complete patch.
 
 The in-memory GitHub publisher checks that only complete, validated reviews advance a baseline
-and that previous-head deletions remain visible without incorrect inline anchors. Workflow checks
+and that PR text and previous-head deletions stay in Conversation. Workflow checks
 exercise command parsing and task construction using synthetic inputs. These regressions verify
 selection and delivery contracts, not model review quality or live GitHub behavior.
 
@@ -194,6 +194,17 @@ class IncrementalReviewTest(unittest.TestCase):
         self.assertEqual(record["findings"][0]["placement"], "conversation")
         self.assertIn("A retained claim.", github.issues[1]["body"])
         self.assertEqual(publication_findings(findings, "full"), findings)
+
+    def test_pr_text_findings_stay_in_conversation_even_on_changed_lines(self):
+        # Both placement patches replace file.rs:1, so either side would accept an inline comment.
+        for side in ("LEFT", "RIGHT"):
+            with self.subTest(side=side):
+                github = FakeGitHub()
+                findings = publication_findings([{**finding(), "side": side}], "metadata_only")
+                record = publish(github, findings)
+                self.assertTrue(record["complete"], record["errors"])
+                self.assertEqual(record["findings"][0]["placement"], "conversation")
+                self.assertFalse(github.inline)
 
     def test_workflow_marker_does_not_change_duplicate_body(self):
         body = BOT_MARKER + "\nReview text\n\n" + revision_marker(BASE, HEAD)

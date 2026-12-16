@@ -511,7 +511,6 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/pr_review_comments.json` | Review-comment fetch step | History code associates earlier inline comments with diff sides. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
-| `/tmp/review_diff.txt` | Task builder | Selected code patch, empty in `metadata_only`. |
 | `/tmp/review_scope.json` | Task builder | Dispatch and publication read the review mode. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
@@ -527,7 +526,8 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 The workflow attaches each final finding to a changed line when both the PR change patch and
 GitHub PR patch accept that location. That creates an inline review comment.
 Each other finding gets a separate PR Conversation comment, including PR-wide concerns and
-locations GitHub rejects. LEFT-side findings use Conversation comments when the file's two diff
+locations GitHub rejects. In `metadata_only`, even a finding that cites a changed line concerns
+the PR text and goes in Conversation. LEFT-side findings use Conversation when the file's two diff
 sections differ. An incremental LEFT line is relative to the previous reviewed head, so it
 always goes in Conversation. The workflow does not limit the number of inline finding comments.
 

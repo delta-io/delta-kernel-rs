@@ -489,6 +489,8 @@ class ReviewScopeTest(unittest.TestCase):
                     "    size = int(os.environ['TEST_PATCH_BYTES'])\n"
                     "    if size:\n"
                     "        diff += 'x' * (size - len(diff.encode()) - 1)\n"
+                    "    base = sys.argv[2].split('/compare/')[1].split('...')[0]\n"
+                    "    (root / base).write_text(diff + '\\n')\n"
                     "    print(diff)\n"
                     "else:\n"
                     f"    print(json.dumps(json.loads({responses!r})[sys.argv[2]]))\n"
@@ -571,7 +573,9 @@ class ReviewScopeTest(unittest.TestCase):
                 output = (temp / "github-output").read_text()
                 self.assertIn(f"base_sha={GITHUB_BASE}\n", output)
                 self.assertIn(f"review_base_sha={review_base}\n", output)
-                selected_diff = (temp / "review_diff.txt").read_text()
+                full = (temp / review_base).read_text()
+                self.assertEqual((temp / "pr_diff.txt").read_text(), full)
+                selected = (temp / baseline).read_text() if mode == "incremental" else full
                 description = body.split("\n---------\n", 1)[-1]
                 for name in ("orchestrator_task.md", "child_task_pr_data.md"):
                     prompt = (temp / name).read_text()
@@ -580,7 +584,8 @@ class ReviewScopeTest(unittest.TestCase):
                     if "\n---------\n" in body:
                         self.assertNotIn("## Stacked PR", prompt)
                     self.assertNotIn("[Diff truncated", prompt)
-                    self.assertIn(selected_diff, prompt)
+                    if mode != "metadata_only":
+                        self.assertIn(selected, prompt)
                     self.assertIn(f"**Review base SHA:** {review_base}", prompt)
                     self.assertIn(f"**GitHub base SHA:** {GITHUB_BASE}", prompt)
                     self.assertNotIn("**Stats:**", prompt)
@@ -607,10 +612,13 @@ class ReviewScopeTest(unittest.TestCase):
                     json.loads((temp / "review_scope.json").read_text()), {"mode": mode}
                 )
                 self.assert_routing(
-                    temp, mode, stacked=review_base != GITHUB_BASE, prior=reason != "no_baseline"
+                    temp, mode, full, selected,
+                    stacked=review_base != GITHUB_BASE, prior=reason != "no_baseline"
                 )
 
-    def assert_routing(self, temp: Path, mode: str, *, stacked: bool, prior: bool) -> None:
+    def assert_routing(
+        self, temp: Path, mode: str, full: str, selected: str, *, stacked: bool, prior: bool
+    ) -> None:
         # GIVEN: Redirect the configured hook to the files produced by the workflow fixture.
         reviewer = Path(__file__).parents[1] / "reviewer"
         config = yaml.safe_load((reviewer / "config.yaml").read_text())
@@ -620,8 +628,6 @@ class ReviewScopeTest(unittest.TestCase):
             if key.endswith("_path"):
                 arguments[key] = str(temp / Path(value).name)
         evaluate = append_child_task_body(**arguments)
-        full = (temp / "pr_diff.txt").read_text()
-        selected = (temp / "review_diff.txt").read_text()
         tasks = {"orchestrator": (temp / "orchestrator_task.md").read_text()}
         for standing_rule in ("Disprove never counts", "Retry failed reviewers", "a verdict per submitted ID"):
             self.assertNotIn(standing_rule, tasks["orchestrator"])

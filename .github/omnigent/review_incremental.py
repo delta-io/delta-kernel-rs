@@ -214,12 +214,14 @@ def stamp_complete_review(review: str, base: str, head: str) -> str:
 
 
 def publication_findings(findings: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
-    """Publish previous-head deletions in Conversation without treating them as PR-base lines."""
-    if mode != "incremental":
-        return findings
+    """Keep PR text findings and previous-head deletions in Conversation."""
+    # A line cited as evidence for a title or description error is not the subject of the fix.
+    # Incremental LEFT lines refer to the previous reviewed head, not GitHub's PR base.
     return [
         {**finding, "path": None, "line": None, "side": None}
-        if isinstance(finding, dict) and finding.get("side") == "LEFT" else finding
+        if isinstance(finding, dict) and (
+            mode == "metadata_only" or (mode == "incremental" and finding.get("side") == "LEFT")
+        ) else finding
         for finding in findings
     ]
 
