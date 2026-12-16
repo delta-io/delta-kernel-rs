@@ -505,7 +505,7 @@ for how the workflow uses that stamp.
 A **Blocker** is a supported correctness, protocol or safety defect, a materially inaccurate PR
 explanation, or an undisclosed breaking change that needs correction before approval. **Should
 Fix** is a concrete advisory improvement. A **Nit** is a smaller useful correction. The selection
-rules, including limits on convention findings, are in [the orchestrator prompt](../../../.agents/skills/delta-kernel-review/references/orchestrator.md#consolidation).
+rules, including convention-finding consolidation, are in [the orchestrator prompt](../../../.agents/skills/delta-kernel-review/references/orchestrator.md#consolidation).
 
 Automatic reviews, `/review` comments and workflow dispatch all use inline publication.
 [`finding_publication.py`](../finding_publication.py) creates a main AI review comment, posts or
@@ -586,13 +586,6 @@ hidden bot identifiers are omitted from this example.
 - **[Blocker 1]** [<one-line claim>](<finding comment URL>)
 - **[Blocker 2]** [<one-line claim>](<finding comment URL>)
 - **[Should Fix 1]** [<one-line claim>](<finding comment URL>)
-
-</details>
-
-<!-- Optional: present only when overflow convention/naming notes exist -->
-<details><summary>Additional convention and naming notes</summary>
-
-- `<path:line>` -- <concise note and suggested fix>
 
 </details>
 
@@ -828,10 +821,8 @@ would otherwise add `AGENTS.md` files between its working directory and the repo
 every session it starts, so the workflow sets `project_doc_max_bytes = 0` in the Codex configuration.
 
 A convention-only finding must cite a rule, concern a change visible in the diff, and omit issues
-that configured linters enforce. The orchestrator merges these findings by rule and publishes at
-most three as individual finding comments; up to five additional convention or naming consistency
-notes may appear as bullets in a collapsed `Additional convention and naming notes` block inside
-the main summary comment without creating extra individual finding threads.
+that configured linters enforce. The orchestrator merges these findings by rule and publishes them
+as non-blocking notes, with no numeric cap across rules.
 
 ## Running a reviewer locally
 

@@ -34,10 +34,6 @@ _OUT_OF_SCOPE_HEADING = re.compile(
     r"^(?:#{1,2}\s+|\d+\.\s+\*\*)Out of scope / existing issues(?:\*\*)?\s*:?\s*$",
     re.I,
 )
-_ADDITIONAL_CONVENTIONS_HEADING = re.compile(
-    r"^(?:#{1,2}\s+|\d+\.\s+\*\*)Additional convention and naming notes(?:\*\*)?\s*:?\s*$",
-    re.I,
-)
 _OUT_OF_SCOPE_ID = re.compile(r"OutOfScope\s*[1-9][0-9]*", re.I)
 _OUT_OF_SCOPE_FINDING_HEADING = re.compile(r"^#{2,4}\s+\[?OutOfScope\s*[1-9][0-9]*\b", re.I)
 _SUMMARY_HEADING = re.compile(
@@ -99,20 +95,12 @@ def collect_findings(review: str, structured: Any) -> tuple[list[dict[str, Any]]
     entries: dict[str, dict[str, Any]] = {}
     boundaries = _review_sections(review)
     out_of_scope_sections = _out_of_scope_sections(review)
-    additional_conventions_sections = _additional_conventions_sections(review)
     out_of_scope_ids: set[str] = set()
     for index, (offset, line) in enumerate(boundaries):
         match = _HEADING.match(line)
         if any(start <= offset < end for start, end in out_of_scope_sections):
             if match:
                 out_of_scope_ids.add(_identity(match[1])[0])
-            continue
-        if any(start <= offset < end for start, end in additional_conventions_sections):
-            if match or _FINDING_LIKE_HEADING.match(line):
-                errors.append(
-                    "Additional convention and naming notes must use bullets, "
-                    f"not finding heading: {line.strip()}."
-                )
             continue
         if match is None:
             if _FINDING_LIKE_HEADING.match(line):
@@ -192,8 +180,7 @@ def review_overview(review: str) -> str:
             return review[offset + len(line):end].strip()
     end = next((offset for offset, line in boundaries if _HEADING.match(line)
                 or re.search(r"Blocking issues|Non-blocking notes", line)
-                or _OUT_OF_SCOPE_HEADING.match(line)
-                or _ADDITIONAL_CONVENTIONS_HEADING.match(line)), len(review))
+                or _OUT_OF_SCOPE_HEADING.match(line)), len(review))
     return re.sub(r"(?im)^#{1,4}\s+(?:AI Review|Summary)\s*$", "", review[:end]).strip()
 
 
@@ -204,9 +191,6 @@ def complete_review(review: str, findings: list[dict[str, Any]]) -> str:
     parts.extend(
         f"### {finding_label(finding['id'])[1:-1]}\n\n{finding['body']}" for finding in findings
     )
-    parts.extend(
-        review[start:end].strip() for start, end in _additional_conventions_sections(review)
-    )
     parts.extend(review[start:end].strip() for start, end in _out_of_scope_sections(review))
     return "\n\n".join(parts).strip()
 
@@ -216,7 +200,6 @@ def _review_sections(review: str) -> list[tuple[int, str]]:
         (offset, line) for offset, line, fence in markdown_lines(review)
         if fence is None and re.match(
             r"^(?:#{1,4}\s+|\d+\.\s+\*\*(?:Blocking issues|Non-blocking notes|"
-            r"Additional convention and naming notes|"
             r"Out of scope / existing issues|"
             r"Overall assessment|(?:(?:PR|Assessment) )?Summary))",
             line, re.I,
@@ -224,8 +207,8 @@ def _review_sections(review: str) -> list[tuple[int, str]]:
     ]
 
 
-def _named_sections(review: str, heading: re.Pattern) -> list[tuple[int, int]]:
-    """Locate sections matching ``heading`` without treating fenced examples as headings."""
+def _out_of_scope_sections(review: str) -> list[tuple[int, int]]:
+    """Locate out-of-scope sections without treating fenced examples as headings."""
     sections = []
     start: int | None = None
     for offset, line in _review_sections(review):
@@ -236,29 +219,11 @@ def _named_sections(review: str, heading: re.Pattern) -> list[tuple[int, int]]:
             if start is not None:
                 sections.append((start, offset))
                 start = None
-            if heading.match(line):
+            if _OUT_OF_SCOPE_HEADING.match(line):
                 start = offset
     if start is not None:
         sections.append((start, len(review)))
     return sections
-
-
-def _out_of_scope_sections(review: str) -> list[tuple[int, int]]:
-    return _named_sections(review, _OUT_OF_SCOPE_HEADING)
-
-
-def _additional_conventions_sections(review: str) -> list[tuple[int, int]]:
-    return _named_sections(review, _ADDITIONAL_CONVENTIONS_HEADING)
-
-
-def _additional_conventions_body(review: str) -> str:
-    """Return the content of additional convention/naming sections without their heading line."""
-    bodies = []
-    for start, end in _additional_conventions_sections(review):
-        _, _, content = review[start:end].partition("\n")
-        if content.strip():
-            bodies.append(content.strip())
-    return "\n\n".join(bodies)
 
 
 def publish_findings(
@@ -398,7 +363,6 @@ def publish_findings(
         overview=review_overview(review), head_sha=head_sha, findings=findings,
         run_url=run_url, errors=errors, counts_available=not errors,
         checks_url=f"https://github.com/{repository}/pull/{pr_number}/checks",
-        additional_conventions=_additional_conventions_body(review),
         out_of_scope="\n\n".join(
             review[start:end].strip() for start, end in _out_of_scope_sections(review)
         ),

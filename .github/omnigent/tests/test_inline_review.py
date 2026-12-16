@@ -178,12 +178,7 @@ class InlineReviewTest(unittest.TestCase):
             self.assertIn(f'"{field}"', prompt)
         for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
             self.assertIn(heading, prompt)
-        for section in (
-            "Blocking issues",
-            "Non-blocking notes",
-            "Additional convention and naming notes",
-            "Out of scope / existing issues",
-        ):
+        for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues"):
             self.assertIn(f"## {section}", prompt)
         self.assertIn("### OutOfScope 1", prompt)
         self.assertIn("They must not appear\nin this JSON block", prompt)
@@ -253,10 +248,12 @@ class InlineReviewTest(unittest.TestCase):
 
         for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
             self.assertIn(heading, contract)
-        for section in ("Blocking issues", "Non-blocking notes",
-                        "Additional convention and naming notes",
-                        "Out of scope / existing issues", "Summary"):
+        for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues",
+                        "Summary"):
             self.assertIn(section, contract)
+        self.assertNotIn("at most three", contract)
+        self.assertNotIn("separate limit on convention-only findings", contract)
+        self.assertIn("Merge convention findings by\nrule and publish them as non-blocking notes", contract)
 
     def test_maintainer_prompt_includes_naming_consistency_checks(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
