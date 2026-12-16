@@ -104,9 +104,9 @@ mod streaming_metrics_iterator;
 use std::sync::Arc;
 
 pub use events::{
-    CheckpointHintOutcome, CheckpointOutputStats, CheckpointProcessingStats,
-    CheckpointWriteFailure, CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats,
-    CheckpointWriteSuccess, ChecksumWriteFailure, ChecksumWriteOutcome,
+    CheckpointActionComputed, CheckpointEntrySource, CheckpointHintOutcome, CheckpointOutputStats,
+    CheckpointProcessingStats, CheckpointWriteFailure, CheckpointWriteMode, CheckpointWriteOutcome,
+    CheckpointWriteStats, CheckpointWriteSuccess, ChecksumWriteFailure, ChecksumWriteOutcome,
     ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason, CrcReadFailure,
     CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted,
     LastCheckpointReadCompleted, LastCheckpointReadOutcome, LogSegmentLoadFailure,
