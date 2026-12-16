@@ -15,9 +15,13 @@ mod row_tracking;
 mod timestamp_ntz;
 mod variant;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use delta_kernel::arrow::array::{ArrayRef, Int32Array, StringArray};
+use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::{
     ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema_ref,
 };
@@ -27,13 +31,15 @@ use delta_kernel::table_features::{
     TableFeature,
 };
 use delta_kernel::table_properties::{ParquetCompressionCodec, TableProperties};
-use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::{CreateTableTransaction, create_table};
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{KernelError, KernelResult};
 use rstest::rstest;
 use serde_json::Value;
-use test_utils::{assert_result_error_with_message, test_table_setup, test_table_setup_mt};
+use test_utils::{
+    assert_result_error_with_message, test_read, test_table_setup, test_table_setup_mt,
+    write_batch_to_table,
+};
 
 /// Helper to create a simple two-column schema for tests.
 /// Shared with sub-modules.
@@ -752,16 +758,17 @@ fn test_create_table_with_feature_signal(
     Ok(())
 }
 
-#[test]
-fn test_create_table_with_iceberg_compat_v2_signal_alone_supports_it_without_enabling_it()
+#[tokio::test]
+async fn test_create_table_with_iceberg_compat_v2_signal_alone_supports_it_without_enabling_it()
 -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // WHEN: a table is created with only the IcebergCompatV2 support signal
-    let _ = create_table(&table_path, simple_schema()?, "Test/1.0", true)
+    create_table(&table_path, simple_schema()?, "Test/1.0", true)
         .with_table_properties([("delta.feature.icebergCompatV2", "supported")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .commit(engine.as_ref())?
+        .unwrap_committed();
 
     // THEN: the reloaded table supports IcebergCompatV2 and column mapping, enables neither, and
     // has no mapping mode, physical names or IDs
@@ -775,6 +782,7 @@ fn test_create_table_with_iceberg_compat_v2_signal_alone_supports_it_without_ena
         assert!(features.is_some_and(|f| f.contains(&TableFeature::ColumnMapping)));
     }
     assert!(!table_config.is_feature_enabled(&TableFeature::IcebergCompatV2));
+    assert!(!table_config.is_feature_enabled(&TableFeature::ColumnMapping));
     assert_eq!(table_config.column_mapping_mode(), ColumnMappingMode::None);
     assert!(
         table_config
@@ -782,14 +790,28 @@ fn test_create_table_with_iceberg_compat_v2_signal_alone_supports_it_without_ena
             .column_mapping_max_column_id
             .is_none()
     );
+    for field in snapshot.schema().fields() {
+        for key in [
+            ColumnMetadataKey::ColumnMappingId,
+            ColumnMetadataKey::ColumnMappingPhysicalName,
+        ] {
+            assert!(!field.metadata().contains_key(key.as_ref()), "{field:?}");
+        }
+    }
 
-    // AND: an append on the reloaded table builds and commits
-    let committed = snapshot
-        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-    assert_eq!(committed.commit_version(), 1);
+    // AND: appending a data file to the reloaded table commits and reads back
+    let data = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+        (
+            "value",
+            Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+        ),
+    ])
+    .map_err(KernelError::from)?;
+    let snapshot =
+        write_batch_to_table(&snapshot, engine.as_ref(), data.clone(), HashMap::new()).await?;
+    assert_eq!(snapshot.version(), 1);
+    test_read(&ArrowEngineData::new(data), snapshot.table_root(), engine)?;
     Ok(())
 }
 
