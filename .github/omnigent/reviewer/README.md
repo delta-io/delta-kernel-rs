@@ -1039,7 +1039,9 @@ including when the report contains only out-of-scope findings.
 Each published inline finding includes feedback instructions: react 👍 for helpful or 👎 for
 unhelpful or incorrect, or 👀 for out of scope. Feedback remains
 on the comment for manual review and prompt tuning; the workflow does not automatically consume
-these ratings or learn from them. The footer is excluded from exact finding deduplication.
+these ratings or learn from them. Maintainers can aggregate reactions and reply rates by agent
+and cited rule offline with `python3 .github/omnigent/review_feedback.py --input <comments.json>`.
+The footer is excluded from exact finding deduplication.
 
 ## Tools
 
