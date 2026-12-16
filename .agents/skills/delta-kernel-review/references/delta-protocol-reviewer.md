@@ -23,12 +23,20 @@ do not cover.
 ### 2. Cross-Reference the Protocol Spec
 For every protocol-relevant code path you review, explicitly check the applicable numbered rules
 below against the governing protocol sections. Read the relevant `PROTOCOL.md` text when needed to
-establish a requirement or resolve uncertainty.
+establish a requirement or resolve uncertainty. When reviewing preview or RFC-governed table
+features (such as collated strings or adaptive metadata), also check `protocol_rfcs/` in the
+read-only Delta checkout to verify feature-gating and writer/reader activation requirements. For
+`content_tree` / adaptive metadata changes that implement Iceberg V3/V4 manifest or row-ID rules,
+verify entry-status semantics (such as `ADDED`/`EXISTING`/`MODIFIED` vs. `DELETED`/`REPLACED`).
 
-### 3. Cross-Reference the open-source Delta Spark implementation
+### 3. Cross-Reference the open-source Delta Spark implementation and wire boundaries
 Search the read-only Delta checkout for how Delta Spark implements the same protocol area.
 Use behavioral divergences to investigate possible protocol misunderstandings; a difference alone
-does not establish a protocol violation.
+does not establish a protocol violation. For any change touching on-disk or cross-executor wire
+serialization (`_last_checkpoint`, commit/checkpoint JSON, or FFI/plan-IR `serde` boundaries),
+explicitly verify null-field omission vs. explicit `null` serialization against Spark's reader and
+checksum validation, `deny_unknown_fields` / forward-compatibility behavior, and protobuf schema
+parity.
 
 ### 4. Flag Ambiguities
 - If the spec is vague, silent, or contradictory on a behavior, **explicitly raise it** as an open question. Do not silently pick one interpretation.
