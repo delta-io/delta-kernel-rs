@@ -4,140 +4,48 @@ Rust Kernel support by table feature. Use the revision matching your connector's
 
 ✅ Supported · ⚠️ Conditional (follow the link) · ❌ Unsupported · ⛔ Prohibited by protocol
 
-## Reads
-
-| Feature | Snapshot construction | Scan metadata | CDF reads |
-|---|---|---|---|
-| `appendOnly` | ✅ | ✅ | ✅ |
-| `invariants` | ✅ | ✅ | ✅ |
-| `checkConstraints` | ✅ | ✅ | ✅ |
-| `checkpointProtection` | ✅ | ✅ | ✅ |
-| `changeDataFeed` | ✅ | ✅ | ✅ |
-| `generatedColumns` | ✅ | ✅ | ✅ |
-| `identityColumns` | ✅ | ✅ | ✅ |
-| `inCommitTimestamp` | ✅ | ✅ | ✅ |
-| `rowTracking` | ✅ | [⚠️][rt-s] | [⚠️][rt-c] |
-| `domainMetadata` | ✅ | ✅ | ✅ |
-| `icebergCompatV1` | ✅ | ✅ | ✅ |
-| `icebergCompatV2` | ✅ | ✅ | ✅ |
-| `icebergCompatV3` | ✅ | [⚠️][ib3-s] | [⚠️][ib3-c] |
-| `icebergNativeV4` | ✅ | ❌ | ❌ |
-| `icebergNativeV4-preview` | ✅ | ❌ | ❌ |
-| `icebergNativeV4-dev` | ✅ | ❌ | ❌ |
-| `clustering` | ✅ | ✅ | ✅ |
-| `materializePartitionColumns` | ✅ | ✅ | ✅ |
-| `allowColumnDefaults` | ✅ | ✅ | ✅ |
-| `collations` | ✅ | [⚠️][co] | [⚠️][co] |
-| `collations-preview` | ✅ | [⚠️][co] | [⚠️][co] |
-| `catalogManaged` | ✅ | [⚠️][cat-r] | ❌ |
-| `catalogOwned-preview` | ✅ | [⚠️][cat-r] | ❌ |
-| `columnMapping` | ✅ | [⚠️][cm-s] | [⚠️][cm-c] |
-| `deletionVectors` | ✅ | [✅][dv-s] | [✅][dv-c] |
-| `timestampNtz` | ✅ | ✅ | ✅ |
-| `typeWidening` | ✅ | ✅ | [⚠️][tw-c] |
-| `typeWidening-preview` | ✅ | ✅ | [⚠️][tw-c] |
-| `v2Checkpoint` | ✅ | ✅ | ✅ |
-| `vacuumProtocolCheck` | ✅ | ✅ | ✅ |
-| `variantType` | ✅ | ✅ | ✅ |
-| `variantType-preview` | ✅ | ✅ | ✅ |
-| `variantShredding` | ✅ | ✅ | ✅ |
-| `variantShredding-preview` | ✅ | ✅ | ✅ |
-| `fileType` | ✅ | ✅ | [⚠️][ft] |
-| `fileType-preview` | ✅ | ✅ | [⚠️][ft] |
-| `adaptiveMetadata` | ✅ | ❌ | ❌ |
-| `adaptiveMetadata-preview` | ✅ | ❌ | ❌ |
-| `adaptiveMetadata-dev` | ✅ | ❌ | ❌ |
-| `geospatial` | ❌ | ❌ | ❌ |
-
-## Writes
-
-| Feature | CREATE TABLE | Append files | Remove files / update DVs | Schema changes |
-|---|---|---|---|---|
-| `appendOnly` | ✅ | ✅ | ⛔ | ✅ |
-| `invariants` | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] |
-| `checkConstraints` | ❌ | ❌ | ❌ | ❌ |
-| `checkpointProtection` | ❌ | ✅ | ✅ | ✅ |
-| `changeDataFeed` | ✅ | ✅ | [⚠️][cdf-d] | [⚠️][cdf-s] |
-| `generatedColumns` | ❌ | [⚠️][gen-w] | [⚠️][gen-w] | [⚠️][gen-s] |
-| `identityColumns` | ❌ | ❌ | ❌ | ❌ |
-| `inCommitTimestamp` | ✅ | ✅ | ✅ | ✅ |
-| `rowTracking` | [⚠️][rt-n] | [⚠️][rt-w] | [⚠️][rt-w] | ✅ |
-| `domainMetadata` | ✅ | ✅ | ✅ | ✅ |
-| `icebergCompatV1` | ❌ | ❌ | ❌ | ❌ |
-| `icebergCompatV2` | [⚠️][ib2] | [⚠️][ib2] | [⚠️][ib2] | ❌ |
-| `icebergCompatV3` | [⚠️][ib3-w] | [⚠️][ib3-w] | ❌ | ❌ |
-| `icebergNativeV4` | ❌ | ❌ | ❌ | ❌ |
-| `icebergNativeV4-preview` | ❌ | ❌ | ❌ | ❌ |
-| `icebergNativeV4-dev` | ❌ | ❌ | ❌ | ❌ |
-| `clustering` | [⚠️][cl-n] | [⚠️][cl-w] | [⚠️][cl-w] | ✅ |
-| `materializePartitionColumns` | ✅ | ✅ | ✅ | ✅ |
-| `allowColumnDefaults` | ❌ | [⚠️][def] | [⚠️][def] | ❌ |
-| `collations` | [⚠️][co-n] | [⚠️][co] | [⚠️][co] | [⚠️][co] |
-| `collations-preview` | ❌ | [⚠️][co] | [⚠️][co] | [⚠️][co] |
-| `catalogManaged` | [⚠️][cw] | [⚠️][cw] | [⚠️][cw] | [⚠️][cw] |
-| `catalogOwned-preview` | ❌ | [⚠️][cw] | [⚠️][cw] | [⚠️][cw] |
-| `columnMapping` | [⚠️][cm] | [⚠️][cm] | [⚠️][cm] | [⚠️][cm] |
-| `deletionVectors` | ✅ | ✅ | [⚠️][dv-w] | ✅ |
-| `timestampNtz` | [⚠️][ntz] | ✅ | ✅ | ✅ |
-| `typeWidening` | ✅ | ✅ | ✅ | [⚠️][tw] |
-| `typeWidening-preview` | ❌ | ✅ | ✅ | [⚠️][tw] |
-| `v2Checkpoint` | ✅ | ✅ | ✅ | ✅ |
-| `vacuumProtocolCheck` | ✅ | ✅ | ✅ | ✅ |
-| `variantType` | ✅ | ✅ | ✅ | ✅ |
-| `variantType-preview` | ❌ | ✅ | ✅ | ✅ |
-| `variantShredding` | [⚠️][vs] | [⚠️][vs] | ✅ | ✅ |
-| `variantShredding-preview` | ❌ | [⚠️][vs] | ✅ | ✅ |
-| `fileType` | ❌ | [⚠️][ft] | [⚠️][ft] | ✅ |
-| `fileType-preview` | [⚠️][ft-n] | [⚠️][ft] | [⚠️][ft] | ✅ |
-| `adaptiveMetadata` | ❌ | ❌ | ❌ | ❌ |
-| `adaptiveMetadata-preview` | ❌ | ❌ | ❌ | ❌ |
-| `adaptiveMetadata-dev` | ❌ | ❌ | ❌ | ❌ |
-| `geospatial` | ❌ | ❌ | ❌ | ❌ |
-
-## Maintenance
-
-| Feature | OPTIMIZE | Checkpoint | CRC | Log compaction |
-|---|---|---|---|---|
-| `appendOnly` | ✅ | ✅ | ✅ | ✅ |
-| `invariants` | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] |
-| `checkConstraints` | ❌ | ❌ | ❌ | ❌ |
-| `checkpointProtection` | ✅ | ✅ | ✅ | ✅ |
-| `changeDataFeed` | ✅ | ✅ | ✅ | ✅ |
-| `generatedColumns` | [⚠️][gen-w] | ✅ | ✅ | ✅ |
-| `identityColumns` | ❌ | ❌ | ❌ | ❌ |
-| `inCommitTimestamp` | ✅ | ✅ | [⚠️][ict] | ✅ |
-| `rowTracking` | [⚠️][rt-w] | ✅ | ✅ | ✅ |
-| `domainMetadata` | ✅ | ✅ | ✅ | ✅ |
-| `icebergCompatV1` | ❌ | ❌ | ❌ | ❌ |
-| `icebergCompatV2` | [⚠️][ib2] | ✅ | ✅ | ✅ |
-| `icebergCompatV3` | ❌ | ✅ | ✅ | ✅ |
-| `icebergNativeV4` | ❌ | ❌ | ❌ | ❌ |
-| `icebergNativeV4-preview` | ❌ | ❌ | ❌ | ❌ |
-| `icebergNativeV4-dev` | ❌ | ❌ | ❌ | ❌ |
-| `clustering` | [⚠️][cl-w] | ✅ | ✅ | ✅ |
-| `materializePartitionColumns` | ✅ | ✅ | ✅ | ✅ |
-| `allowColumnDefaults` | [⚠️][def] | ✅ | ✅ | ✅ |
-| `collations` | [⚠️][co] | ✅ | ✅ | ✅ |
-| `collations-preview` | [⚠️][co] | ✅ | ✅ | ✅ |
-| `catalogManaged` | [⚠️][cat-o] | [⚠️][cat-p] | [⚠️][cat-c] | [⚠️][cl] |
-| `catalogOwned-preview` | [⚠️][cat-o] | [⚠️][cat-p] | [⚠️][cat-c] | [⚠️][cl] |
-| `columnMapping` | [⚠️][cm] | ✅ | ✅ | ✅ |
-| `deletionVectors` | [⚠️][dv-w] | ✅ | ✅ | ✅ |
-| `timestampNtz` | ✅ | ✅ | ✅ | ✅ |
-| `typeWidening` | ✅ | ✅ | ✅ | ✅ |
-| `typeWidening-preview` | ✅ | ✅ | ✅ | ✅ |
-| `v2Checkpoint` | ✅ | [⚠️][v2] | ✅ | ✅ |
-| `vacuumProtocolCheck` | ✅ | ✅ | ✅ | ✅ |
-| `variantType` | ✅ | ✅ | ✅ | ✅ |
-| `variantType-preview` | ✅ | ✅ | ✅ | ✅ |
-| `variantShredding` | [⚠️][vs] | ✅ | ✅ | ✅ |
-| `variantShredding-preview` | [⚠️][vs] | ✅ | ✅ | ✅ |
-| `fileType` | [⚠️][ft] | ✅ | ✅ | ✅ |
-| `fileType-preview` | [⚠️][ft] | ✅ | ✅ | ✅ |
-| `adaptiveMetadata` | ❌ | ❌ | ❌ | ❌ |
-| `adaptiveMetadata-preview` | ❌ | ❌ | ❌ | ❌ |
-| `adaptiveMetadata-dev` | ❌ | ❌ | ❌ | ❌ |
-| `geospatial` | ❌ | ❌ | ❌ | ❌ |
+| Feature | Snapshot construction | Scan metadata | CDF reads | CREATE TABLE | Append files | Remove files / update DVs | Schema changes | OPTIMIZE | Checkpoint | CRC | Log compaction |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `appendOnly` | ✅ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `invariants` | ✅ | ✅ | ✅ | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] | [⚠️][inv] |
+| `checkConstraints` | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `checkpointProtection` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `changeDataFeed` | ✅ | ✅ | ✅ | ✅ | ✅ | [⚠️][cdf-d] | [⚠️][cdf-s] | ✅ | ✅ | ✅ | ✅ |
+| `generatedColumns` | ✅ | ✅ | ✅ | ❌ | [⚠️][gen-w] | [⚠️][gen-w] | [⚠️][gen-s] | [⚠️][gen-w] | ✅ | ✅ | ✅ |
+| `identityColumns` | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `inCommitTimestamp` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | [⚠️][ict] | ✅ |
+| `rowTracking` | ✅ | [⚠️][rt-s] | [⚠️][rt-c] | [⚠️][rt-n] | [⚠️][rt-w] | [⚠️][rt-w] | ✅ | [⚠️][rt-w] | ✅ | ✅ | ✅ |
+| `domainMetadata` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `icebergCompatV1` | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `icebergCompatV2` | ✅ | ✅ | ✅ | [⚠️][ib2] | [⚠️][ib2] | [⚠️][ib2] | ❌ | [⚠️][ib2] | ✅ | ✅ | ✅ |
+| `icebergCompatV3` | ✅ | [⚠️][ib3-s] | [⚠️][ib3-c] | [⚠️][ib3-w] | [⚠️][ib3-w] | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ |
+| `icebergNativeV4` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `icebergNativeV4-preview` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `icebergNativeV4-dev` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `clustering` | ✅ | ✅ | ✅ | [⚠️][cl-n] | [⚠️][cl-w] | [⚠️][cl-w] | ✅ | [⚠️][cl-w] | ✅ | ✅ | ✅ |
+| `materializePartitionColumns` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `allowColumnDefaults` | ✅ | ✅ | ✅ | ❌ | [⚠️][def] | [⚠️][def] | ❌ | [⚠️][def] | ✅ | ✅ | ✅ |
+| `collations` | ✅ | [⚠️][co] | [⚠️][co] | [⚠️][co-n] | [⚠️][co] | [⚠️][co] | [⚠️][co] | [⚠️][co] | ✅ | ✅ | ✅ |
+| `collations-preview` | ✅ | [⚠️][co] | [⚠️][co] | ❌ | [⚠️][co] | [⚠️][co] | [⚠️][co] | [⚠️][co] | ✅ | ✅ | ✅ |
+| `catalogManaged` | ✅ | [⚠️][cat-r] | ❌ | [⚠️][cw] | [⚠️][cw] | [⚠️][cw] | [⚠️][cw] | [⚠️][cat-o] | [⚠️][cat-p] | [⚠️][cat-c] | [⚠️][cl] |
+| `catalogOwned-preview` | ✅ | [⚠️][cat-r] | ❌ | ❌ | [⚠️][cw] | [⚠️][cw] | [⚠️][cw] | [⚠️][cat-o] | [⚠️][cat-p] | [⚠️][cat-c] | [⚠️][cl] |
+| `columnMapping` | ✅ | [⚠️][cm-s] | [⚠️][cm-c] | [⚠️][cm] | [⚠️][cm] | [⚠️][cm] | [⚠️][cm] | [⚠️][cm] | ✅ | ✅ | ✅ |
+| `deletionVectors` | ✅ | [✅][dv-s] | [✅][dv-c] | ✅ | ✅ | [⚠️][dv-w] | ✅ | [⚠️][dv-w] | ✅ | ✅ | ✅ |
+| `timestampNtz` | ✅ | ✅ | ✅ | [⚠️][ntz] | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `typeWidening` | ✅ | ✅ | [⚠️][tw-c] | ✅ | ✅ | ✅ | [⚠️][tw] | ✅ | ✅ | ✅ | ✅ |
+| `typeWidening-preview` | ✅ | ✅ | [⚠️][tw-c] | ❌ | ✅ | ✅ | [⚠️][tw] | ✅ | ✅ | ✅ | ✅ |
+| `v2Checkpoint` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | [⚠️][v2] | ✅ | ✅ |
+| `vacuumProtocolCheck` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `variantType` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `variantType-preview` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `variantShredding` | ✅ | ✅ | ✅ | [⚠️][vs] | [⚠️][vs] | ✅ | ✅ | [⚠️][vs] | ✅ | ✅ | ✅ |
+| `variantShredding-preview` | ✅ | ✅ | ✅ | ❌ | [⚠️][vs] | ✅ | ✅ | [⚠️][vs] | ✅ | ✅ | ✅ |
+| `fileType` | ✅ | ✅ | [⚠️][ft] | ❌ | [⚠️][ft] | [⚠️][ft] | ✅ | [⚠️][ft] | ✅ | ✅ | ✅ |
+| `fileType-preview` | ✅ | ✅ | [⚠️][ft] | [⚠️][ft-n] | [⚠️][ft] | [⚠️][ft] | ✅ | [⚠️][ft] | ✅ | ✅ | ✅ |
+| `adaptiveMetadata` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `adaptiveMetadata-preview` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `adaptiveMetadata-dev` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `geospatial` | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ## Scope
 
