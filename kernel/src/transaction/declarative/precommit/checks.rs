@@ -8,7 +8,7 @@ use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
 use crate::schema::{DataType, SchemaRef};
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
-use crate::{DeltaError, Error, KernelError, KernelResult, Result};
+use crate::{KernelError, KernelResult};
 
 // TODO: Return structured DeltaError conditions for validation failures instead of generic
 // KernelError::InvalidTransactionState messages.
@@ -56,39 +56,34 @@ impl StagedDataCheck for AddFileFieldsCheck {
         )
     }
 
-    fn build_error(sample: &Self::ErrorInfo) -> Result<Error> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
         let Some(path) = sample.path.as_deref() else {
             return Ok(KernelError::invalid_transaction_state(format!(
                 "AddFile {context} is missing required field 'path'"
-            ))
-            .into());
+            )));
         };
         if path.is_empty() {
             return Ok(KernelError::invalid_transaction_state(format!(
                 "AddFile {context} has an empty path"
-            ))
-            .into());
+            )));
         }
         let Some(size) = sample.size else {
             return Ok(KernelError::invalid_transaction_state(format!(
                 "AddFile {context} is missing required field 'size'"
-            ))
-            .into());
+            )));
         };
         if size < 0 {
             return Ok(KernelError::invalid_transaction_state(format!(
                 "AddFile {context} has negative size {size}; size must be non-negative"
-            ))
-            .into());
+            )));
         }
         if sample.modification_time.is_none() {
             return Ok(KernelError::invalid_transaction_state(format!(
                 "AddFile {context} is missing required field 'modificationTime'"
-            ))
-            .into());
+            )));
         }
-        Err(invalid_summary("Field sample satisfies its check").into())
+        Err(invalid_summary("Field sample satisfies its check"))
     }
 }
 
@@ -129,33 +124,29 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
         )
     }
 
-    fn build_error(sample: &Self::ErrorInfo) -> Result<Error> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
         let Some(path) = sample.path.as_deref() else {
             return Ok(KernelError::invalid_transaction_state(format!(
                 "RemoveFile {context} is missing required field 'path'"
-            ))
-            .into());
+            )));
         };
         if path.is_empty() {
             return Ok(KernelError::invalid_transaction_state(format!(
                 "RemoveFile {context} has an empty path"
-            ))
-            .into());
+            )));
         }
         let Some(size) = sample.size else {
             return Ok(KernelError::invalid_transaction_state(format!(
                 "RemoveFile {context} is missing required field 'size'"
-            ))
-            .into());
+            )));
         };
         if size < 0 {
             return Ok(KernelError::invalid_transaction_state(format!(
                 "RemoveFile {context} has negative size {size}; size must be non-negative"
-            ))
-            .into());
+            )));
         }
-        Err(invalid_summary("Field sample satisfies its check").into())
+        Err(invalid_summary("Field sample satisfies its check"))
     }
 }
 
@@ -251,13 +242,12 @@ impl StagedDataCheck for DeletionVectorFieldsCheck {
         Expression::struct_with_nullability_from([col!("path"), message], Expression::from(failed))
     }
 
-    fn build_error(sample: &Self::ErrorInfo) -> Result<Error> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         Ok(KernelError::deletion_vector(format!(
             "DeletionVector {}: {}",
             file_context(sample.path.as_deref()),
             sample.message,
-        ))
-        .into())
+        )))
     }
 }
 
@@ -341,7 +331,7 @@ impl StagedDataCheck for FileActionUniquenessCheck {
         )
     }
 
-    fn build_error(sample: &Self::ErrorInfo) -> Result<Error> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let path = sample
             .path
             .as_deref()
@@ -358,20 +348,7 @@ impl StagedDataCheck for FileActionUniquenessCheck {
                 sample.add_dv, sample.remove_dv,
             )
         };
-        let action_type = if sample.num_adds > 1 {
-            "add"
-        } else if sample.num_removes > 1 {
-            "remove"
-        } else {
-            "add/remove"
-        };
-        Ok(DeltaError::duplicate_file_actions(
-            action_type,
-            path,
-            path,
-            Some(Box::new(KernelError::invalid_transaction_state(message))),
-        )
-        .into())
+        Ok(KernelError::invalid_transaction_state(message))
     }
 }
 
@@ -401,12 +378,11 @@ impl StagedDataCheck for AppendOnlyCheck {
         )
     }
 
-    fn build_error(sample: &Self::ErrorInfo) -> Result<Error> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         Ok(KernelError::invalid_transaction_state(format!(
             "Append-only table cannot remove file {} when data_change is true",
             file_context(sample.path.as_deref())
-        ))
-        .into())
+        )))
     }
 }
 
@@ -444,19 +420,17 @@ impl StagedDataCheck for NumRecordsCheck {
         )
     }
 
-    fn build_error(sample: &Self::ErrorInfo) -> Result<Error> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         match sample.num_records {
             None => Ok(KernelError::invalid_transaction_state(format!(
                 "AddFile {} is missing required statistics 'numRecords'",
                 file_context(sample.path.as_deref())
-            ))
-            .into()),
+            ))),
             Some(count) if count < 0 => Ok(KernelError::invalid_transaction_state(format!(
                 "AddFile {} has negative numRecords {count}; numRecords must be non-negative",
                 file_context(sample.path.as_deref())
-            ))
-            .into()),
-            Some(_) => Err(invalid_summary("Record count is non-negative").into()),
+            ))),
+            Some(_) => Err(invalid_summary("Record count is non-negative")),
         }
     }
 }
@@ -552,7 +526,7 @@ impl StagedDataCheck for ClusteringStatsCheck {
         Expression::coalesce(self.columns.iter().map(Self::project_column_error))
     }
 
-    fn build_error(sample: &Self::ErrorInfo) -> Result<Error> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let nr = sample.num_records;
         let nc = sample.null_count;
         let column = &sample.column;
@@ -568,15 +542,16 @@ impl StagedDataCheck for ClusteringStatsCheck {
             missing.push("maxValues");
         }
         if missing.is_empty() {
-            return Err(invalid_summary("Clustering sample has all required statistics").into());
+            return Err(invalid_summary(
+                "Clustering sample has all required statistics",
+            ));
         }
         Ok(KernelError::invalid_transaction_state(format!(
             "AddFile {} is missing statistics [{}] for physical column '{}'",
             file_context(sample.path.as_deref()),
             missing.join(", "),
             column,
-        ))
-        .into())
+        )))
     }
 }
 
@@ -616,12 +591,11 @@ impl StagedDataCheck for NoClusteringProviderCheck {
         Expression::struct_with_nullability_from([col!("add.path")], Expression::from(is_failed))
     }
 
-    fn build_error(sample: &Self::ErrorInfo) -> Result<Error> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         Ok(KernelError::invalid_transaction_state(format!(
             "AddFile {} sets clusteringProvider, which requires the 'clustering' writer feature",
             file_context(sample.path.as_deref())
-        ))
-        .into())
+        )))
     }
 }
 
@@ -701,14 +675,13 @@ impl StagedDataCheck for PartitionValuesCheck {
         )
     }
 
-    fn build_error(sample: &PartitionValuesError) -> Result<Error> {
+    fn build_error(sample: &PartitionValuesError) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
         let expected = sample.expected_columns.as_deref().unwrap_or("");
         Ok(KernelError::invalid_partition_values(format!(
             "AddFile {context} has partitionValues that do not match the table's physical \
              partition columns [{expected}]"
-        ))
-        .into())
+        )))
     }
 }
 

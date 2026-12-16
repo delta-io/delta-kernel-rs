@@ -2,6 +2,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::EngineData;
 use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
@@ -13,7 +14,6 @@ use crate::transaction::declarative::test_utils::{
     add_with_stats, fields_input, make_ref, remove, stage_rows,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
-use crate::{DeltaErrorCondition, EngineData};
 
 // Control batch boundaries and late errors while exercising typed execution and validation.
 struct StreamPlanExecutor(std::sync::Mutex<Option<PlanResult>>);
@@ -24,7 +24,7 @@ impl PlanExecutor for StreamPlanExecutor {
     }
 }
 
-fn run_checks(checks: CheckList, actions: &[StagedAction]) -> Result<()> {
+fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default();
     let mut adds = Vec::new();
     let mut removes = Vec::new();
@@ -40,30 +40,17 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> Result<()> {
     validate_result(summary, &checks)
 }
 
-fn assert_result(result: Result<()>, expected_error: Option<&str>) -> Result<()> {
+fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> KernelResult<()> {
     if let Some(message) = expected_error {
         let error = result.unwrap_err();
-        let diagnostic = match &error {
-            Error::Kernel(error) => {
-                assert!(
-                    matches!(
-                        error.without_backtrace(),
-                        KernelError::InvalidTransactionState(_)
-                    ),
-                    "{error}"
-                );
-                error.to_string()
-            }
-            Error::Delta(error) => {
-                assert_eq!(
-                    error.condition(),
-                    DeltaErrorCondition::DeltaDuplicateActionsFound
-                );
-                assert_eq!(error.sql_state(), Some("2D521"));
-                std::error::Error::source(error).unwrap().to_string()
-            }
-        };
-        assert!(diagnostic.contains(message), "{diagnostic}");
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains(message), "{error}");
     } else {
         result?;
     }
@@ -91,7 +78,10 @@ fn assert_result(result: Result<()>, expected_error: Option<&str>) -> Result<()>
     add(Some("good"), Some(1), Some(1)), add(None, None, None),
     add(Some("negative-size"), Some(-7), Some(1)),
 ], Some("AddFile with missing path is missing required field 'path'"))]
-fn add_file_fields(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> Result<()> {
+fn add_file_fields(
+    #[case] actions: &[StagedAction],
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
     assert_result(
         run_checks(vec![Box::new(AddFileFieldsCheck)], actions),
         error,
@@ -109,7 +99,10 @@ fn add_file_fields(#[case] actions: &[StagedAction], #[case] error: Option<&str>
 #[case::ignores_adds(&[add(None, None, None)], None)]
 #[case::mixed(&[add(Some("added"), Some(1), Some(1)), remove(Some("part"), None)],
     Some("missing required field 'size'"))]
-fn remove_file_fields(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> Result<()> {
+fn remove_file_fields(
+    #[case] actions: &[StagedAction],
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
     assert_result(
         run_checks(vec![Box::new(RemoveFileFieldsCheck)], actions),
         error,
@@ -124,7 +117,7 @@ fn remove_file_fields(#[case] actions: &[StagedAction], #[case] error: Option<&s
 #[case::missing_path(&[remove(None, None)], Some("cannot remove file with missing path"))]
 #[case::mixed(&[add(Some("added"), Some(1), Some(1)), remove(Some("part"), Some(1))],
     Some("cannot remove file for 'part'"))]
-fn append_only(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> Result<()> {
+fn append_only(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> KernelResult<()> {
     assert_result(run_checks(vec![Box::new(AppendOnlyCheck)], actions), error)
 }
 
@@ -154,7 +147,7 @@ const fn stats(nr: Option<i64>, nc: Option<i64>, min: Option<i64>, max: Option<i
 fn record_count_is_present_and_non_negative(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,
-) -> Result<()> {
+) -> KernelResult<()> {
     assert_result(run_checks(vec![Box::new(NumRecordsCheck)], actions), error)
 }
 
@@ -181,7 +174,7 @@ fn record_count_is_present_and_non_negative(
 fn clustering_statistics(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,
-) -> Result<()> {
+) -> KernelResult<()> {
     let column = ColumnName::new(["physical.id"]);
     let check = ClusteringStatsCheck::new([(column, DataType::LONG)])?;
     assert_eq!(check.name(), "clusteringStats");
@@ -218,7 +211,7 @@ fn partition_values_match_partition_columns(
     #[case] columns: &[&str],
     #[case] actions: &[StagedAction],
     #[case] expected_error: Option<&str>,
-) -> Result<()> {
+) -> KernelResult<()> {
     let check = PartitionValuesCheck::new(columns.iter().map(|column| column.to_string()))?;
     let result = run_checks(vec![Box::new(check)], actions);
     let Some(expected_error) = expected_error else {
@@ -226,8 +219,8 @@ fn partition_values_match_partition_columns(
     };
     let error = result.unwrap_err();
     let is_partition_values_error = matches!(
-        &error,
-        Error::Kernel(error) if matches!(error.without_backtrace(), KernelError::InvalidPartitionValues(_))
+        error.without_backtrace(),
+        KernelError::InvalidPartitionValues(_)
     );
     assert!(is_partition_values_error, "{error}");
     let message = error.to_string();
@@ -255,7 +248,7 @@ fn partition_values_match_partition_columns(
 fn clustering_provider_must_be_null(
     #[case] actions: &[StagedAction],
     #[case] expected_error: Option<&str>,
-) -> Result<()> {
+) -> KernelResult<()> {
     assert_result(
         run_checks(vec![Box::new(NoClusteringProviderCheck)], actions),
         expected_error,
@@ -263,7 +256,7 @@ fn clustering_provider_must_be_null(
 }
 
 #[test]
-fn partition_values_check_validates_all_rows_in_a_batch() -> Result<()> {
+fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
     let executor = SyncPlanExecutor::default();
     let actions = [
         add_with_partition_values("valid", Some(&[("p1", Some("a"))])),
@@ -275,15 +268,15 @@ fn partition_values_check_validates_all_rows_in_a_batch() -> Result<()> {
     let summary = executor.execute_plan_into(plan)?;
     let error = validate_result(summary, &checks).unwrap_err();
     let is_partition_values_error = matches!(
-        &error,
-        Error::Kernel(error) if matches!(error.without_backtrace(), KernelError::InvalidPartitionValues(_))
+        error.without_backtrace(),
+        KernelError::InvalidPartitionValues(_)
     );
     assert!(is_partition_values_error, "{error}");
     Ok(())
 }
 
 #[test]
-fn partition_values_accept_non_nullable_map_values() -> Result<()> {
+fn partition_values_accept_non_nullable_map_values() -> KernelResult<()> {
     // GIVEN: an add with a `partitionValues` map that declares non-nullable values.
     let map_type = MapType::new(DataType::STRING, DataType::STRING, false);
     let partition_values = MapData::try_new(map_type.clone(), [("p1", "a")])?;
@@ -323,7 +316,7 @@ fn clustering_statistics_identify_failing_physical_column(
     #[case] missing_tag_min: bool,
     #[case] expected_column: Option<&str>,
     #[values(false, true)] extra_and_reordered_fields: bool,
-) -> Result<()> {
+) -> KernelResult<()> {
     let stats_schema = schema_ref! {
         nullable "numRecords": LONG,
         nullable "nullCount": {
@@ -423,7 +416,7 @@ fn build_plan_rejects_unknown_check_name() {
             panic!("unknown checks must be rejected before projection")
         }
 
-        fn error(&self, _: &CheckResults) -> Result<Option<Error>> {
+        fn error(&self, _: &CheckResults) -> KernelResult<Option<KernelError>> {
             panic!("unknown checks must be rejected before validation")
         }
     }
@@ -435,7 +428,7 @@ fn build_plan_rejects_unknown_check_name() {
 }
 
 #[test]
-fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Result<()> {
+fn common_input_schema_keeps_table_statistics_independently_of_checks() -> KernelResult<()> {
     let stats_schema = schema_ref! {
         nullable "numRecords": LONG,
         nullable "minValues": { nullable "unused_by_checks": DOUBLE },
@@ -497,7 +490,7 @@ fn rejects_missing_or_mistyped_input_columns(
     #[case] is_add: bool,
     #[case] patch: SchemaStructPatchBuilder,
     #[case] expected_error: &str,
-) -> Result<()> {
+) -> KernelResult<()> {
     let schema = if is_add {
         fields_input(Some("part"), Some(1), Some(1))?
             .build()?
@@ -521,7 +514,7 @@ fn rejects_missing_or_mistyped_input_columns(
 }
 
 #[rstest]
-fn empty_inputs(#[values(false, true)] with_source: bool) -> Result<()> {
+fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default();
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
@@ -559,7 +552,7 @@ fn summary_stream_cardinality_and_errors(
     #[case] late_error: bool,
     #[case] expected_error: Option<&str>,
     #[values(false, true)] invalid_size: bool,
-) -> Result<()> {
+) -> KernelResult<()> {
     // GIVEN: a valid or failing summary split into batches, with an optional later stream error.
     let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
     let executor = SyncPlanExecutor::default();
@@ -595,7 +588,6 @@ fn summary_stream_cardinality_and_errors(
     // WHEN: typed collection consumes the stream before domain checks inspect the summary.
     let result = executor
         .execute_plan_into::<CheckResults>(plan)
-        .map_err(Error::from)
         .and_then(|summary| validate_result(summary, &checks));
     // THEN: stream and cardinality errors take precedence over the summary's domain failure.
     let expected_error = expected_error.or(invalid_size.then_some("negative size -1"));
@@ -614,7 +606,7 @@ fn summary_stream_cardinality_and_errors(
 fn check_priority_follows_check_list(
     #[case] reverse: bool,
     #[case] expected_error: &str,
-) -> Result<()> {
+) -> KernelResult<()> {
     let mut checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
         Box::new(RemoveFileFieldsCheck),
@@ -650,7 +642,7 @@ fn check_priority_follows_check_list(
 fn file_action_paths_are_unique_across_relations(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,
-) -> Result<()> {
+) -> KernelResult<()> {
     assert_result(
         run_checks(vec![Box::new(FileActionUniquenessCheck)], actions),
         error,
@@ -661,7 +653,7 @@ fn file_action_paths_are_unique_across_relations(
 fn duplicate_paths_within_relation_are_rejected(
     #[values(false, true)] is_add: bool,
     #[values(false, true)] multiple_batches: bool,
-) -> Result<()> {
+) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default();
     let action = if is_add {
         add(Some("same"), Some(1), Some(1))
@@ -703,7 +695,7 @@ fn uniqueness_respects_deletion_vectors(
     #[values(false, true)] with_opposite_action: bool,
     #[values(false, true)] duplicate: bool,
     #[values(false, true)] is_add: bool,
-) -> Result<()> {
+) -> KernelResult<()> {
     // GIVEN: an action with an optional DV, optionally repeated or paired with a plain action.
     let executor = SyncPlanExecutor::default();
     let schema = file_action_with_dv_schema();
@@ -787,7 +779,7 @@ fn uniqueness_compares_dv_identities(
     #[case] remove_dv: Value,
     #[case] error: Option<&str>,
     #[values(false, true)] swap_actions: bool,
-) -> Result<()> {
+) -> KernelResult<()> {
     // GIVEN: a valid pair on one path, followed by a pair whose DV identities may conflict.
     let executor = SyncPlanExecutor::default();
     let (add_dv, remove_dv) = if swap_actions {
@@ -816,24 +808,6 @@ fn uniqueness_compares_dv_identities(
 
     // THEN: only equal identities conflict, including two absent DVs.
     let result = validate_result(executor.execute_plan_into(plan)?, &checks);
-    if error.is_some() {
-        let actual = result.as_ref().unwrap_err();
-        let Error::Delta(actual) = actual else {
-            panic!("{actual}");
-        };
-        assert_eq!(
-            actual
-                .parameters()
-                .iter()
-                .map(|parameter| (parameter.name(), parameter.value()))
-                .collect::<Vec<_>>(),
-            [
-                ("actionType", "add/remove"),
-                ("path", "same"),
-                ("conflictingPath", "same"),
-            ]
-        );
-    }
     assert_result(result, error)
 }
 
@@ -853,7 +827,7 @@ fn invalid_dv_fields_reject_staged_actions(
     #[case] fields: Value,
     #[case] expected_error: &str,
     #[values(false, true)] is_add: bool,
-) -> Result<()> {
+) -> KernelResult<()> {
     // GIVEN: a descriptor rejected by the constructor, after a valid row.
     let executor = SyncPlanExecutor::default();
     let mut descriptor = dv("u", DV_PATH, None);
@@ -907,7 +881,7 @@ fn invalid_dv_diagnostic_can_fail_before_row_checks(
     #[case] expected_decode_error: &str,
     #[values(false, true)] is_add: bool,
     #[values(false, true)] duplicate: bool,
-) -> Result<()> {
+) -> KernelResult<()> {
     // GIVEN: a negative file size and a malformed DV path, optionally repeated to fail uniqueness.
     let executor = SyncPlanExecutor::default();
     let row = json!({"path": "same", "size": -1, "modificationTime": 1,
@@ -960,7 +934,7 @@ fn valid_dv_fields_are_accepted(
     #[values(0, i32::MAX)] size: i32,
     #[values(0, i64::MAX)] cardinality: i64,
     #[values(false, true)] is_add: bool,
-) -> Result<()> {
+) -> KernelResult<()> {
     // GIVEN: constructor-valid descriptors at numeric boundaries for each supported storage type.
     let executor = SyncPlanExecutor::default();
     let mut descriptor = dv(storage_type, path, offset);
@@ -1008,7 +982,7 @@ fn dv(storage_type: &str, path: &str, offset: Option<i32>) -> Value {
 fn aggregate_and_row_checks_follow_selection_order(
     #[case] aggregate_first: bool,
     #[case] expected_error: &str,
-) -> Result<()> {
+) -> KernelResult<()> {
     let mut checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
         Box::new(FileActionUniquenessCheck),
@@ -1029,7 +1003,7 @@ fn aggregate_and_row_checks_follow_selection_order(
 }
 
 #[test]
-fn missing_path_is_reported_before_invalid_dv() -> Result<()> {
+fn missing_path_is_reported_before_invalid_dv() -> KernelResult<()> {
     // GIVEN: a remove with both a missing file path and an invalid inline DV offset.
     let executor = SyncPlanExecutor::default();
     let removes = vec![stage_rows(

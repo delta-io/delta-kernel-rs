@@ -184,12 +184,12 @@ impl<S> Transaction<S, Declarative> {
     /// Performs validation against this transaction's staged file actions by executing a
     /// declarative plan (containing the needed set of validations). See `precommit` module for
     /// plan-based check logic.
-    fn validate_file_actions(&self, executor: &dyn PlanExecutor) -> Result<()> {
+    fn validate_file_actions(&self, executor: &dyn PlanExecutor) -> KernelResult<()> {
         // TODO: DV updates is not yet supported
         if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(
-                KernelError::unsupported("Declarative validation of staged DV updates").into(),
-            );
+            return Err(KernelError::unsupported(
+                "Declarative validation of staged DV updates",
+            ));
         }
 
         let checks = self.file_action_checks()?;
@@ -789,8 +789,8 @@ mod tests {
         } else {
             let error = result.unwrap_err();
             let is_partition_values_error = matches!(
-                &error,
-                crate::Error::Kernel(error) if matches!(error.without_backtrace(), KernelError::InvalidPartitionValues(_))
+                error.without_backtrace(),
+                KernelError::InvalidPartitionValues(_)
             );
             assert!(is_partition_values_error, "{error}");
         }
@@ -858,10 +858,8 @@ mod tests {
         } else {
             let error = result.unwrap_err();
             let is_invalid_state = matches!(
-                &error,
-                crate::Error::Kernel(error) if matches!(
-                    error.without_backtrace(), KernelError::InvalidTransactionState(_)
-                )
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
             );
             assert!(is_invalid_state, "{error}");
             let message = error.to_string();
@@ -913,13 +911,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duplicate_adds(true, false, "add", "multiple AddFile actions")]
-    #[case::duplicate_removes(false, true, "remove", "multiple RemoveFile actions")]
-    #[case::same_identity(true, true, "add/remove", "add DV None, remove DV None")]
+    #[case::duplicate_adds(true, false, "multiple AddFile actions")]
+    #[case::duplicate_removes(false, true, "multiple RemoveFile actions")]
+    #[case::same_identity(true, true, "add DV None, remove DV None")]
     fn duplicate_file_actions_prevent_commit(
         #[case] add_files: bool,
         #[case] remove_files: bool,
-        #[case] expected_action_type: &str,
         #[case] expected_error: &str,
         #[values(false, true)] skip_dedup: bool,
     ) -> Result<()> {
@@ -973,27 +970,19 @@ mod tests {
             assert!(commit_path.exists());
         } else {
             let error = result.expect_err("duplicates must prevent a commit");
-            let crate::Error::Delta(error) = error else {
+            let crate::Error::Kernel(error) = error else {
                 panic!("{error}");
             };
-            assert_eq!(
-                error.condition(),
-                crate::DeltaErrorCondition::DeltaDuplicateActionsFound
+            assert!(
+                matches!(
+                    error.without_backtrace(),
+                    KernelError::InvalidTransactionState(_)
+                ),
+                "{error}"
             );
-            assert_eq!(
-                error
-                    .parameters()
-                    .iter()
-                    .map(|parameter| (parameter.name(), parameter.value()))
-                    .collect::<Vec<_>>(),
-                [
-                    ("actionType", expected_action_type),
-                    ("path", "same.parquet"),
-                    ("conflictingPath", "same.parquet"),
-                ]
-            );
-            let source = std::error::Error::source(&error).unwrap().to_string();
-            assert!(source.contains(expected_error), "{source}");
+            let message = error.to_string();
+            assert!(message.contains(expected_error), "{message}");
+            assert!(message.contains("same.parquet"), "{message}");
             assert!(!commit_path.exists());
         }
         Ok(())

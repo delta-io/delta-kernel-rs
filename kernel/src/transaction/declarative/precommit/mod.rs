@@ -50,7 +50,7 @@ use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::StructPatchBuilder;
 use crate::transaction::{optional_add_files_field_names, optional_remove_files_field_names};
-use crate::{Error, KernelError, KernelResult, Result};
+use crate::{KernelError, KernelResult};
 
 /// Checks selected from the transaction's effective configuration, in validation order.
 pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
@@ -95,7 +95,7 @@ pub(super) trait StagedDataCheck {
     /// Returns a null error struct for a passing row or a present error struct for a failing row.
     fn project_error(&self) -> Expression;
     /// Constructs an error from this check's typed failure payload.
-    fn build_error(sample: &Self::ErrorInfo) -> Result<Error>;
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
     /// Selects this check's typed failure payload.
     fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo>;
 }
@@ -110,7 +110,7 @@ pub(super) trait DynStagedDataCheck {
     /// error struct if the check failed.
     fn project_error(&self) -> Expression;
     /// Builds an error from this check's selected payload.
-    fn error(&self, results: &CheckResults) -> Result<Option<Error>>;
+    fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>>;
 }
 
 impl<C: StagedDataCheck> DynStagedDataCheck for C {
@@ -126,7 +126,7 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
         StagedDataCheck::project_error(self)
     }
 
-    fn error(&self, results: &CheckResults) -> Result<Option<Error>> {
+    fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
         C::slot(results).map(C::build_error).transpose()
     }
 }
@@ -182,7 +182,7 @@ pub(super) fn build_plan(
 pub(super) fn validate_result(
     result: CheckResults,
     checks: &[Box<dyn DynStagedDataCheck>],
-) -> Result<()> {
+) -> KernelResult<()> {
     for check in checks {
         if let Some(error) = check.error(&result)? {
             return Err(error);
