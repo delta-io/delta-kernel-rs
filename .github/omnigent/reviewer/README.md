@@ -349,6 +349,8 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 ```
 
 Search for a symbol or heading, then request the smallest range that answers the question.
+Searching a source file over 2,000,000 bytes returns an error. Directory searches report
+the number of oversized files skipped, even if the remaining files had no matches.
 A `Next line` cursor means more lines are available. Continue if the evidence spans pages.
 Maintainers must still read each applicable guide through `End of file` and disclose gaps.
 

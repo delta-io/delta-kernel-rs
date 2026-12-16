@@ -56,7 +56,12 @@ def _resolve(repository: Repository, path: str, *, allow_root: bool = False) -> 
     if not allow_root and (not path or path == "."):
         raise ValueError("path must name a file")
 
-    target = root.joinpath(*relative.parts).resolve(strict=True) if path else root
+    try:
+        target = root.joinpath(*relative.parts).resolve(strict=True) if path else root
+    except RuntimeError as exc:
+        # Python 3.12 reports symlink loops as RuntimeError. Route them through each tool's
+        # normal error return so the failed call contributes to the source metrics.
+        raise ValueError("cannot resolve source path") from exc
     try:
         target.relative_to(root)
     except ValueError as exc:
@@ -284,6 +289,7 @@ def search_source_code(
         results = []
         scanned_bytes = 0
         scanned_files = 0
+        skipped_large = 0
         for candidate in _iter_files(root, target):
             if scanned_files >= _MAX_SCANNED_FILES or scanned_bytes >= _MAX_SCANNED_BYTES:
                 results.append("[Search limit reached. Narrow the path and retry.]")
@@ -297,6 +303,9 @@ def search_source_code(
                 lines = _patch_lines(candidate)
             else:
                 if size > _MAX_FILE_BYTES:
+                    if candidate == target:
+                        raise _ReadLimit(f"file exceeds the {_MAX_FILE_BYTES}-byte search limit")
+                    skipped_large += 1
                     limited = True
                     continue
                 data = candidate.read_bytes()
@@ -309,7 +318,17 @@ def search_source_code(
                     results.append(f"{relative}:{line_number}: {excerpt}")
                     limited = limited or excerpt != line
                     if len(results) >= max_results:
-                        return _bounded("search_source_code", repository, results, limited=True)
+                        limited = True
+                        break
+            if len(results) >= max_results:
+                break
+        if skipped_large:
+            # Keep the notice visible even when the output limit clips the last matches.
+            noun = "file" if skipped_large == 1 else "files"
+            results.insert(
+                0, f"[Search incomplete: {skipped_large} {noun} exceeded the file size limit.]"
+            )
         return _bounded("search_source_code", repository, results, limited)
     except (OSError, TypeError, ValueError) as exc:
-        return _result("search_source_code", repository, f"Error: {exc}", "error", limited or isinstance(exc, _ReadLimit))
+        return _result("search_source_code", repository, f"Error: {exc}", "error",
+                       limited or isinstance(exc, _ReadLimit))
