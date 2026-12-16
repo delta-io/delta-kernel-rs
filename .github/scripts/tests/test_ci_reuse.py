@@ -20,10 +20,12 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from subprocess import run as run_command
 from unittest.mock import MagicMock, Mock, patch
 
 MODULE = Path(__file__).resolve().parents[1] / "ci_reuse.py"
@@ -125,23 +127,22 @@ class FixtureTest(unittest.TestCase):
                     "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}
         self.api = FakeGitHub()
         self.checkout = CANDIDATE
-        self.versions = {("rustc", "-Vv"): "rustc 1.94.0\ncommit-hash: 123",
-                         ("rustdoc", "-Vv"): "rustdoc 1.94.0\ncommit-hash: 123",
-                         ("cargo", "-Vv"): "cargo 1.94.0\ncommit-hash: 456",
-                         ("clippy-driver", "--version"): "clippy 0.1.94",
-                         ("cargo", "miri", "--version"): "miri 0.1.0",
-                         ("cargo", "nextest", "--version"): "cargo-nextest 0.9.132"}
+        self.versions = {"rustc": "rustc 1.94.0\ncommit-hash: 123",
+                         "rustdoc": "rustdoc 1.94.0\ncommit-hash: 123",
+                         "cargo": "cargo 1.94.0\ncommit-hash: 456",
+                         "clippy": "clippy 0.1.94", "miri": "miri 0.1.0",
+                         "nextest": "cargo-nextest 0.9.132"}
 
     def prepare(self):
         return ci.prepare(QUEUE_EVENT, self.env, self.api, "build.yml", {})
 
-    def probe(self, command, directory):
-        if command == ["git", "rev-parse", "--verify", "HEAD"]:
-            self.assertEqual(directory, self.env["GITHUB_WORKSPACE"])
-            return self.checkout
+    def read_head(self, directory):
+        self.assertEqual(directory, self.env["GITHUB_WORKSPACE"])
+        return self.checkout
+
+    def read_version(self, tool, toolchain, directory):
         self.assertEqual(directory, str(self.directory))
-        self.assertEqual(command[:3], ["rustup", "run", self.env["RUSTUP_TOOLCHAIN"]])
-        tool = tuple(command[3:])
+        self.assertEqual(toolchain, self.env["RUSTUP_TOOLCHAIN"])
         self.assertIn(tool, self.versions)
         return self.versions[tool]
 
@@ -156,7 +157,7 @@ class FixtureTest(unittest.TestCase):
                   "GITHUB_EVENT_PATH": str(event_path),
                   "GITHUB_OUTPUT": str(output_path)}
         with redirect_stdout(io.StringIO()) as logs:
-            status = ci.main(command, values, self.api, self.probe)
+            status = ci.main(command, values, self.api, self.read_head, self.read_version)
         self.assertEqual(status, 0)
         outputs = dict(line.split("=", 1) for line in output_path.read_text().splitlines())
         return outputs, json.loads(logs.getvalue().removeprefix("CI result reuse: "))
@@ -378,6 +379,77 @@ class PaginationTest(unittest.TestCase):
             handler.redirect_request(None, None, 302, "redirect", {}, "https://example.com/")
 
 
+class CommandTest(unittest.TestCase):
+    def test_checkout_head_uses_only_the_fixed_git_query_in_the_checkout(self):
+        with patch.object(ci.subprocess, "run", return_value=Mock(stdout="  checkout\n")) as run:
+            self.assertEqual(ci.read_checkout_head("/checkout"), "checkout")
+        run.assert_called_once_with(["git", "rev-parse", "--verify", "HEAD"], cwd="/checkout",
+                                    check=True, capture_output=True, encoding="utf-8",
+                                    timeout=ci.TIMEOUT_SECONDS)
+
+    def test_rust_versions_use_only_supported_queries_and_toolchains(self):
+        commands = [("rustc", ["rustc", "-Vv"]), ("rustdoc", ["rustdoc", "-Vv"]),
+                    ("cargo", ["cargo", "-Vv"]), ("clippy", ["clippy-driver", "--version"]),
+                    ("miri", ["cargo", "miri", "--version"]),
+                    ("nextest", ["cargo", "nextest", "--version"])]
+        for tool, command in commands:
+            for toolchain in ("stable", "nightly"):
+                with self.subTest(tool=tool, toolchain=toolchain), patch.object(
+                        ci.subprocess, "run", return_value=Mock(stdout="  version\n")) as run:
+                    actual = ci.read_rust_tool_version(tool, toolchain, "/runner-temp")
+                    self.assertEqual(actual, "version")
+                    run.assert_called_once_with(["rustup", "run", toolchain, *command],
+                                                cwd="/runner-temp", check=True,
+                                                capture_output=True, encoding="utf-8",
+                                                timeout=ci.TIMEOUT_SECONDS)
+
+    def test_unsupported_tools_and_toolchains_never_start_a_process(self):
+        cases = [("python", "stable"), ("cargo miri", "stable"), ("-Vv", "stable"),
+                 ("rustc", "custom"), ("rustc", "--help"), ("rustc", "")]
+        for tool, toolchain in cases:
+            with self.subTest(tool=tool, toolchain=toolchain), patch.object(
+                    ci.subprocess, "run") as run:
+                with self.assertRaisesRegex(ci.ReuseUnavailable, "unsupported"):
+                    ci.read_rust_tool_version(tool, toolchain, "/runner-temp")
+                run.assert_not_called()
+
+    def test_utf8_output_decodes_with_a_windows_default_encoding(self):
+        # GIVEN: UTF-8 command output contains a byte rejected by the Windows code page.
+        text = "tool version \u2190"
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as directory:
+                command = [sys.executable, "-c",
+                           f"import sys; sys.{stream}.buffer.write({text.encode('utf-8')!r})"]
+                for name, read in self._readers(directory):
+                    # WHEN: Python supplies real output using each helper's subprocess options.
+                    with self.subTest(reader=name), patch.object(
+                            ci.subprocess, "_text_encoding", return_value="cp1252"), patch.object(
+                            ci.subprocess, "run", side_effect=lambda _, **options: run_command(
+                                command, **options)):
+                        actual = read()
+                    # THEN: Both captured streams decode, and only stdout is returned.
+                    self.assertEqual(actual, text if stream == "stdout" else "")
+
+    def test_invalid_utf8_command_output_is_rejected(self):
+        # GIVEN: A child writes invalid UTF-8 to one captured stream.
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as directory:
+                command = [sys.executable, "-c",
+                           f"import sys; sys.{stream}.buffer.write(bytes([255]))"]
+                for name, read in self._readers(directory):
+                    # WHEN: Each helper decodes the child's output using its subprocess options.
+                    with self.subTest(reader=name), patch.object(
+                            ci.subprocess, "run", side_effect=lambda _, **options: run_command(
+                                command, **options)):
+                        # THEN: Invalid bytes are rejected on stdout and stderr.
+                        with self.assertRaises(UnicodeDecodeError):
+                            read()
+
+    def _readers(self, directory):
+        return [("checkout", lambda: ci.read_checkout_head(directory)),
+                ("rust", lambda: ci.read_rust_tool_version("rustc", "stable", directory))]
+
+
 class JobTest(FixtureTest):
     def job(self, name="docs", *options, **env):
         return self.invoke(["job", "--toolchain", "stable", "--job-name", name, *options], **env)
@@ -432,17 +504,52 @@ class JobTest(FixtureTest):
         self.assertEqual(log["job"], "docs")
         self.assertEqual(log["source_run"], source_url)
 
+    def test_image_version_changes_reuse_results_and_keep_the_version_in_logs(self):
+        self.prepare_matching_source()
+        self.env["ImageVersion"] = "20261202.1"
+        outputs, log = self.job()
+        self.assertEqual(outputs["reuse"], "true")
+        self.assertEqual(log["decision"], "would_reuse")
+        self.assertEqual(log["inputs"]["image"]["ImageVersion"], "20261202.1")
+
+    def test_platform_changes_require_fresh_validation(self):
+        self.prepare_matching_source()
+        for field, value in [("ImageOS", "ubuntu26"), ("RUNNER_OS", "Windows"),
+                             ("RUNNER_ARCH", "ARM64")]:
+            with self.subTest(field=field), patch.dict(self.env, {field: value}):
+                log = self.assert_runs_fresh()
+                self.assertEqual(log["reason"], "runtime_changed")
+                self.assertEqual(log["changed"], ["image"])
+
     def test_reports_which_runtime_inputs_changed_and_runs_fresh(self):
         # GIVEN: The PR recorded its original runner image and Rust tools.
         self.prepare_matching_source()
-        # WHEN: The queue uses a new image and Rust compiler build.
-        self.env["ImageVersion"] = "20261202.1"
+        # WHEN: The queue uses another architecture and Rust compiler build.
+        self.env["RUNNER_ARCH"] = "ARM64"
         for tool in ("rustc", "rustdoc"):
-            self.versions[tool, "-Vv"] = f"{tool} 1.94.0\ncommit-hash: 999"
+            self.versions[tool] = f"{tool} 1.94.0\ncommit-hash: 999"
         # THEN: The worker requests fresh validation and identifies the changed inputs.
         log = self.assert_runs_fresh()
         self.assertEqual(log["reason"], "runtime_changed")
         self.assertEqual(log["changed"], ["image", "rustc", "rustdoc"])
+
+    def test_tool_version_changes_require_fresh_validation(self):
+        options = ("--component", "clippy", "--component", "miri", "--nextest")
+        self.prepare_matching_source("docs", *options)
+        for field in ("cargo", "clippy", "miri", "nextest"):
+            with self.subTest(field=field), patch.dict(
+                    self.versions, {field: self.versions[field] + " changed"}):
+                log = self.assert_runs_fresh("docs", *options)
+                self.assertEqual(log["reason"], "runtime_changed")
+                self.assertEqual(log["changed"], [field])
+
+    def test_undecodable_command_output_omits_identity_and_runs_fresh(self):
+        self.checkout = CHECKOUT
+        for reader in ("read_head", "read_version"):
+            with self.subTest(reader=reader), patch.object(self, reader, side_effect=(
+                    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"))):
+                log = self.assert_runs_fresh(event="pull_request")
+                self.assertEqual(log["reason"], "evidence_unavailable")
 
     def test_diagnostic_tags_alone_cannot_authorize_a_match(self):
         source = self.prepare_matching_source()
@@ -509,30 +616,31 @@ class JobTest(FixtureTest):
         for name in ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH", "RUSTUP_TOOLCHAIN"):
             with self.subTest(name=name):
                 self.assert_runs_fresh(event="pull_request", **{name: ""})
-        self.versions["rustc", "-Vv"] = "unknown"
+        self.versions["rustc"] = "unknown"
         log = self.assert_runs_fresh(event="pull_request")
         self.assertIn("version is unavailable", log["message"])
 
     def test_windows_image_keys_must_agree_regardless_of_case(self):
-        expected = ci.runtime_inputs(self.env, "stable", [], False, None, self.probe)
+        expected = ci.runtime_inputs(self.env, "stable", [], False, None, self.read_version)
         windows = {name.upper(): value for name, value in self.env.items()}
-        actual = ci.runtime_inputs(windows, "stable", [], False, None, self.probe)
+        actual = ci.runtime_inputs(windows, "stable", [], False, None, self.read_version)
         self.assertEqual(actual, expected)
         windows["ImageVersion"] = "another-image"
         with self.assertRaisesRegex(ci.ReuseUnavailable, "ambiguous"):
-            ci.runtime_inputs(windows, "stable", [], False, None, self.probe)
+            ci.runtime_inputs(windows, "stable", [], False, None, self.read_version)
 
     def test_optional_tool_versions_belong_to_jobs_that_use_them(self):
         self.env["RUSTUP_TOOLCHAIN"] = "nightly"
-        base = ci.runtime_inputs(self.env, "nightly", [], False, None, self.probe)
-        full = ci.runtime_inputs(self.env, "nightly", ["miri", "clippy"], True, None, self.probe)
-        self.assertEqual(full["rustdoc"], self.versions["rustdoc", "-Vv"])
+        base = ci.runtime_inputs(self.env, "nightly", [], False, None, self.read_version)
+        full = ci.runtime_inputs(self.env, "nightly", ["miri", "clippy"], True, None,
+                                 self.read_version)
+        self.assertEqual(full["rustdoc"], self.versions["rustdoc"])
         self.assertEqual({key: full[key] for key in full.keys() - base.keys()},
                          {"clippy": "clippy 0.1.94", "miri": "miri 0.1.0",
                           "nextest": "cargo-nextest 0.9.132"})
 
     def test_non_queue_preflight_and_main_push_job_do_no_work(self):
-        self.probe = Mock(side_effect=AssertionError("unexpected probe"))
+        self.read_head = self.read_version = Mock(side_effect=AssertionError("unexpected probe"))
         for event in ("push", "pull_request"):
             self.assertEqual(self.invoke(["prepare"], event)[0], {"source": ""})
         self.assertEqual(self.job(event="push")[0], {"reuse": "false"})

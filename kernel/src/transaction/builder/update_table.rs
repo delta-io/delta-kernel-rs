@@ -672,6 +672,7 @@ mod tests {
         LOG_RETENTION_DURATION,
     };
     use crate::transaction::create_table::create_table;
+    use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
     use crate::{Engine, Error, KernelError, Result, SnapshotRef};
@@ -1725,10 +1726,13 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
+    #[apply(test_all_txn_modes)]
     fn alter_table_build_requires_data_change_false(
+        helper: impl TransactionTestHelper,
         #[values(false, true)] data_change: bool,
     ) -> Result<()> {
+        // GIVEN: A schema-changing ALTER TABLE transaction.
+        let state = helper.new_state(None);
         let (url, _tempdir) = copy_test_table("table-without-dv-small")?;
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
@@ -1736,7 +1740,9 @@ mod tests {
         let builder = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", data_change)
             .add_column(StructField::nullable("new_column", DataType::STRING));
-        let result = builder.build(&engine, Box::new(FileSystemCommitter::new()));
+        // WHEN: Build validates whether the ALTER changes table data.
+        let result = helper.build_txn(builder, &engine, Box::new(FileSystemCommitter::new()));
+        // THEN: Data-changing ALTERs fail, while metadata-only ALTERs persist the schema.
         if data_change {
             let error = result.unwrap_err();
             assert!(
@@ -1746,22 +1752,33 @@ mod tests {
         } else {
             let transaction = result?;
             assert!(!transaction.data_change);
-            let snapshot = transaction.commit(&engine)?.unwrap_post_commit_snapshot();
+            let snapshot = helper.commit_and_reload(transaction, &engine, &state)?;
             assert_eq!(snapshot.version(), version + 1);
             assert!(snapshot.schema().contains("new_column"));
         }
         Ok(())
     }
 
-    #[test]
-    fn alter_table_commit_rejects_invalid_internal_data_change() -> Result<()> {
+    #[apply(test_all_txn_modes)]
+    fn alter_table_commit_rejects_invalid_internal_data_change(
+        helper: impl TransactionTestHelper,
+    ) -> Result<()> {
+        // GIVEN: A schema-changing ALTER TABLE transaction.
+        let state = helper.new_state(None);
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let mut transaction = snapshot
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-            .add_column(StructField::nullable("new_column", DataType::STRING))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let mut transaction = helper.build_txn(
+            snapshot
+                .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+                .add_column(StructField::nullable("new_column", DataType::STRING)),
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
+        // WHEN: Internal state is changed to claim that ALTER modifies table data.
         transaction.data_change = true;
-        let error = transaction.commit(engine.as_ref()).unwrap_err();
+        let error = helper
+            .commit(transaction, engine.as_ref(), &state)
+            .unwrap_err();
+        // THEN: Commit rejects the invalid transaction before submission.
         assert!(
             matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
             if message == "ALTER TABLE requires data_change to be false")
@@ -1854,7 +1871,94 @@ mod tests {
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
             .unwrap_err();
 
-        assert!(error.to_string().contains("domainMetadata"), "{error}");
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+        assert_eq!(error.parameters()[0].value(), "app.config");
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::repeated_additions(
+        &["app.config", "app.other", "app.config"], &[], "app.config, app.other"
+    )]
+    #[case::additions_and_removals(
+        &["app.config"], &["app.other", "app.config", "app.other"], "app.config, app.other"
+    )]
+    #[case::repeated_removals(
+        &[], &["app.config", "app.other", "app.config"], "app.config, app.other"
+    )]
+    fn domain_metadata_without_table_feature_reports_unique_domains(
+        #[case] additions: &[&str],
+        #[case] removals: &[&str],
+        #[case] expected_domains: &str,
+    ) -> Result<()> {
+        // GIVEN: post-build domain operations on a table without domainMetadata support.
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let mut transaction = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        for domain in additions {
+            transaction = transaction.with_domain_metadata((*domain).to_string(), "{}".to_string());
+        }
+        for domain in removals {
+            transaction = transaction.with_domain_metadata_removed((*domain).to_string());
+        }
+
+        // WHEN: domain metadata operations are validated.
+        let error = transaction
+            .validate_domain_metadata_operations()
+            .unwrap_err();
+
+        // THEN: each domain is reported once in first-occurrence order with the Kernel cause.
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+        assert_eq!(error.parameters()[0].name(), "domainNames");
+        assert_eq!(error.parameters()[0].value(), expected_domains);
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn row_tracking_high_water_mark_without_domain_metadata_reports_row_tracking_domain()
+    -> Result<()> {
+        // GIVEN: only a high-water mark on a table without domainMetadata support.
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .with_row_tracking_high_water_mark(17)?;
+
+        // WHEN: domain metadata operations are validated.
+        let error = transaction
+            .validate_domain_metadata_operations()
+            .unwrap_err();
+
+        // THEN: the unsupported domain is delta.rowTracking even without explicit domain metadata.
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+        assert_eq!(error.parameters()[0].name(), "domainNames");
+        assert_eq!(error.parameters()[0].value(), "delta.rowTracking");
         Ok(())
     }
 

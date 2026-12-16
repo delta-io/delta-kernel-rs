@@ -14,11 +14,12 @@ use delta_kernel_ffi_macros::handle_descriptor;
 use delta_kernel_unity_catalog::UCCommitter;
 use tracing::trace;
 use unity_catalog_delta_client_api::{
-    Result as ApiResult, TableIdentifier, UpdateTableClient,
+    LoadTableClient, LoadTableResponse, Result as ApiResult, TableIdentifier, UpdateTableClient,
     UpdateTableRequest as ClientUpdateTableRequest,
 };
 
 use crate::error::{ErrorAllocators, ExternResult, IntoExternResult as _};
+use crate::panic::catch_panic;
 use crate::transaction::MutableCommitter;
 use crate::{ExclusiveRustString, NullableCvoid};
 
@@ -63,6 +64,14 @@ pub struct FfiUCCommitClient {
 // caller to ensure they pass a thread safe pointer that remains valid
 unsafe impl Send for FfiUCCommitClient {}
 unsafe impl Sync for FfiUCCommitClient {}
+
+impl LoadTableClient for FfiUCCommitClient {
+    async fn load_table(&self, _: &str, _: &str, _: &str) -> ApiResult<LoadTableResponse> {
+        Err(unity_catalog_delta_client_api::Error::UnsupportedOperation(
+            "The C callback does not support table loading".into(),
+        ))
+    }
+}
 
 impl UpdateTableClient for FfiUCCommitClient {
     /// Commit a new version to the table.
@@ -164,11 +173,11 @@ pub unsafe extern "C" fn free_uc_commit_client(commit_client: Handle<SharedFfiUC
 
 // we need our own struct here because we want to override the calls to enter the tokio runtime
 // before calling into the standard committer
-struct FfiUCCommitter<C: UpdateTableClient> {
+struct FfiUCCommitter<C: UpdateTableClient + LoadTableClient> {
     inner: UCCommitter<C>,
 }
 
-impl<C: UpdateTableClient + 'static> Committer for FfiUCCommitter<C> {
+impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for FfiUCCommitter<C> {
     fn commit(
         &self,
         engine: &dyn delta_kernel::Engine,
@@ -228,7 +237,8 @@ pub unsafe extern "C" fn get_uc_committer(
     table_name: KernelStringSlice,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<MutableCommitter>> {
-    let result = get_uc_committer_impl(commit_client, table_id, catalog, schema, table_name);
+    let result =
+        catch_panic(|| get_uc_committer_impl(commit_client, table_id, catalog, schema, table_name));
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 

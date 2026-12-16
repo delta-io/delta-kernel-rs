@@ -78,7 +78,8 @@ This list is non-exhaustive: when in doubt, browse the source files directly
   (if any). The first two assert on drop. Midpoint checks can also call `assert_no_io` /
   `assert_only_storage_io` regardless of which constructor was used.
 - `CountingReporter` / `CapturingReporter`: assert on logical operations that kernel reports as
-  metrics (counts, or full event payloads for `CapturingReporter`).
+  metrics (counts, or full event payloads for `CapturingReporter`). For snapshot test setup, see
+  [`install_thread_local_metrics_reporter`](../test-utils/src/counting_reporter.rs).
 - `DelegatingEngine`: override selected handlers while delegating the rest to an inner engine.
   See the type's rustdoc for override and executor selection behavior.
 

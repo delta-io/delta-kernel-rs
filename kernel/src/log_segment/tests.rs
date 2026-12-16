@@ -29,7 +29,7 @@ use crate::expressions::{col, column_name};
 use crate::last_checkpoint_hint::{AmtCheckpoint, CheckpointType};
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
 use crate::log_replay::ActionsBatch;
-use crate::log_segment::LogSegment;
+use crate::log_segment::{CheckpointReadOptions, LogSegment};
 use crate::log_segment_files::LogSegmentFiles;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
@@ -37,6 +37,8 @@ use crate::object_store::path::Path;
 use crate::parquet::arrow::ArrowWriter;
 use crate::path::tests::multipart_checkpoint_name;
 use crate::path::{LogPathFileType, ParsedLogPath};
+use crate::scan::log_replay::{ScanPartitionValuesOptions, ScanStatsOptions, scan_action_iter};
+use crate::scan::state_info::tests::get_simple_state_info;
 use crate::scan::test_utils::{
     add_batch_simple, add_batch_with_remove, adds_only_batch, remove_only_batch,
     sidecar_batch_with_given_paths, sidecar_batch_with_given_paths_and_sizes,
@@ -52,9 +54,10 @@ use crate::unit_test_utils::adaptive_metadata_fixtures::{
     adaptive_metadata_protocol_and_metadata, minimal_checkpoint_action, setup_table,
     write_manifest_commit, write_manifest_commit_keeping_pm,
 };
+use crate::unit_test_utils::shaped_parquet::{self, ReadShape};
 use crate::unit_test_utils::{
     Action, assert_batch_matches, assert_result_error_with_message, create_log_path,
-    create_log_path_with_size, load_test_table, string_array_to_engine_data,
+    create_log_path_with_size, load_test_table, parse_json_batch, string_array_to_engine_data,
 };
 #[cfg(feature = "geo-type-in-dev")]
 use crate::unit_test_utils::{geography_type, geometry_type};
@@ -63,6 +66,26 @@ use crate::{
     KernelResultIterator, ParquetFooter, ParquetHandler, Predicate, PredicateRef, Result,
     RowVisitor, StorageHandler, Version,
 };
+
+impl LogSegment {
+    /// Lets tests supply the hint directly so they can exercise discovery without hint-file I/O.
+    pub(super) fn for_snapshot_impl(
+        storage: &dyn StorageHandler,
+        log_root: Url,
+        log_tail: Vec<ParsedLogPath>,
+        checkpoint_hint: Option<LastCheckpointHint>,
+        time_travel_version: Option<Version>,
+    ) -> Result<Self> {
+        Self::discover_for_snapshot(
+            storage,
+            log_root,
+            log_tail,
+            checkpoint_hint,
+            time_travel_version,
+            &SnapshotLoadMetricContext::for_test(),
+        )
+    }
+}
 
 /// Processes sidecar files for the given checkpoint batch.
 ///
@@ -244,9 +267,7 @@ fn collect_projected_adds(
             engine,
             COMMIT_READ_SCHEMA.clone(),
             CHECKPOINT_READ_SCHEMA.clone(),
-            None,
-            None,
-            None,
+            CheckpointReadOptions::default(),
             true,
         )?
         .actions;
@@ -332,6 +353,30 @@ fn staged_commit_log_paths(versions: &[Version]) -> Vec<ParsedLogPath> {
         .map(|v| staged_commit_path_for_version(*v))
         .map(|path| create_log_path_with_size(&format!("memory:///{}", path.as_ref()), 100))
         .collect()
+}
+
+#[rstest]
+#[case::start_above_max(Some(11), None, &[9, 10], Some("Requested version 11 exceeds"))]
+#[case::empty_tail_start_above_max(Some(11), None, &[], Some("Requested version 11 exceeds"))]
+#[case::tail_below_max(Some(3), None, &[7, 8, 9], Some("does not match max catalog version"))]
+#[case::tail_at_max(Some(3), None, &[9, 10], None)]
+#[case::empty_tail(Some(3), None, &[], None)]
+#[case::time_travel_covered(None, Some(3), &[7, 8, 9], None)]
+#[case::time_travel_uncovered(None, Some(10), &[7, 8, 9], Some("less than requested version"))]
+fn catalog_tail_validates_start_and_target_independently(
+    #[case] start_version: Option<Version>,
+    #[case] requested_version: Option<Version>,
+    #[case] versions: &[Version],
+    #[case] expected_error: Option<&str>,
+) {
+    let tail = staged_commit_log_paths(versions);
+    let result =
+        validate_catalog_managed_log_tail(start_version, requested_version, Some(10), &tail);
+    if let Some(message) = expected_error {
+        assert_result_error_with_message(result, message);
+    } else {
+        result.unwrap();
+    }
 }
 
 #[rstest]
@@ -770,8 +815,12 @@ async fn build_snapshot_with_correct_last_multipart_checkpoint() {
     assert_eq!(commit_files[1].version, 7);
 }
 
+/// Pinned and latest reads use checkpoint 3 when the hinted multipart checkpoint is missing a part.
+#[rstest]
+#[case::at_incomplete_checkpoint(Some(5))]
+#[case::latest(None)]
 #[tokio::test]
-async fn build_snapshot_with_missing_checkpoint_part_from_hint_fails() {
+async fn build_snapshot_with_missing_checkpoint_part_from_hint(#[case] target: Option<Version>) {
     let checkpoint_metadata = LastCheckpointHint {
         version: 5,
         size: 10,
@@ -799,17 +848,107 @@ async fn build_snapshot_with_missing_checkpoint_part_from_hint_fails() {
     )
     .await;
 
-    let log_segment = LogSegment::for_snapshot_impl(
+    // At target 5 the incomplete multipart checkpoint is still the final filesystem group.
+    let log_segment = LogSegment::discover_for_snapshot(
         storage.as_ref(),
         log_root,
         vec![], // log_tail
         Some(checkpoint_metadata),
-        None,
+        target,
+        &SnapshotLoadMetricContext::for_test(),
     );
-    assert_result_error_with_message(
-        log_segment,
-        "Invalid Checkpoint: Had a _last_checkpoint hint but didn't find any checkpoints",
+    let segment = log_segment.unwrap();
+    assert_eq!(segment.checkpoint_version, Some(3));
+    assert_eq!(
+        extract_commit_versions(&segment),
+        (4..=target.unwrap_or(7)).collect_vec()
+    );
+    assert_eq!(segment.last_checkpoint_version(), None);
+}
+
+/// Recovery reports the missing version if the commits cannot reach the target from a replay base.
+#[rstest]
+#[case::empty(None, &[], 0, None)]
+#[case::after_checkpoint(Some(1), &[3, 4], 2, Some("DELTA_TRUNCATED_TRANSACTION_LOG"))]
+#[case::interior(None, &[0, 1, 3, 4], 2, Some("DELTA_VERSIONS_NOT_CONTIGUOUS"))]
+#[case::at_hint(Some(1), &[2, 4], 3, Some("DELTA_VERSIONS_NOT_CONTIGUOUS"))]
+#[case::endpoint(Some(1), &[2, 3], 4, None)]
+#[tokio::test]
+async fn missing_checkpoint_recovery_rejects_incomplete_history(
+    #[case] checkpoint: Option<Version>,
+    #[case] commits: &[Version],
+    #[case] missing: Version,
+    #[case] condition: Option<&str>,
+) {
+    let paths = commits
+        .iter()
+        .map(|v| delta_path_for_version(*v, "json"))
+        .chain(checkpoint.map(|v| delta_path_for_version(v, "checkpoint.parquet")))
+        .collect_vec();
+    let (storage, root) = build_log_with_paths_and_checkpoint(&paths, None).await;
+    let result = LogSegment::discover_for_snapshot(
+        storage.as_ref(),
+        root,
+        vec![],
+        Some(LastCheckpointHint {
+            version: 3,
+            ..Default::default()
+        }),
+        Some(4),
+        &SnapshotLoadMetricContext::for_test(),
+    );
+    match (result.unwrap_err(), condition) {
+        (Error::Delta(error), Some(condition)) => {
+            assert_eq!(error.name(), condition);
+            assert!(
+                matches!(std::error::Error::source(&error).and_then(|e| e.downcast_ref::<KernelError>()), Some(KernelError::MissingVersion(v)) if *v == missing)
+            );
+        }
+        (Error::Kernel(error), None) => {
+            assert!(
+                matches!(error.without_backtrace(), KernelError::MissingVersion(v) if *v == missing)
+            );
+        }
+        (error, expected) => panic!("unexpected error {error:?} for {expected:?}"),
+    }
+}
+
+/// Catalog commits at or beyond the missing checkpoint set the target for a latest read.
+#[rstest]
+#[case::at_hint(7..=7)]
+#[case::across_hint(6..=8)]
+#[tokio::test]
+async fn missing_checkpoint_recovery_pins_latest_to_catalog_tail(
+    #[case] tail_versions: std::ops::RangeInclusive<Version>,
+) {
+    let (storage, root) = build_log_with_paths_and_checkpoint(
+        &[
+            delta_path_for_version(5, "checkpoint.parquet"),
+            delta_path_for_version(6, "json"),
+        ],
+        None,
     )
+    .await;
+    let target = *tail_versions.end();
+    let staged = tail_versions
+        .map(|v| create_log_path(&format!("memory:///{}", staged_commit_path_for_version(v))))
+        .collect_vec();
+    let segment = LogSegment::discover_for_snapshot(
+        storage.as_ref(),
+        root,
+        staged.clone(),
+        Some(LastCheckpointHint {
+            version: 7,
+            ..Default::default()
+        }),
+        None,
+        &SnapshotLoadMetricContext::for_test(),
+    )
+    .unwrap();
+    assert_eq!(segment.end_version, target);
+    assert_eq!(segment.checkpoint_version, Some(5));
+    assert!(segment.listed.staged_commits().eq(&staged));
+    assert!(segment.last_checkpoint_metadata.is_none());
 }
 
 /// v5 holds three complete checkpoints (classic, 2-part, 3-part), so the 3-part one always wins.
@@ -1371,6 +1510,117 @@ fn test_checkpoint_batch_with_no_sidecars_returns_none() -> KernelResult<()> {
     Ok(())
 }
 
+#[rstest]
+#[tokio::test]
+async fn checkpoint_replay_handles_unordered_parts_and_sidecars(
+    #[values(false, true)] sidecars: bool,
+    #[values(
+        ReadShape::AsIs,
+        ReadShape::Split,
+        ReadShape::Reverse,
+        ReadShape::Interleave
+    )]
+    shape: ReadShape,
+) -> Result<()> {
+    // GIVEN: a two-part classic checkpoint or a V2 checkpoint referencing two sidecars, read
+    // through a handler that optionally reverses or interleaves file batches.
+    let (store, log_root) = new_in_memory_store();
+    let engine = shaped_parquet::engine(Arc::new(SyncEngine::new_with_store(store.clone())), shape);
+    let rows = [
+        vec![
+            r#"{"add":{"path":"a.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":false}}"#,
+            r#"{"add":{"path":"b.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":false}}"#,
+        ],
+        vec![
+            r#"{"add":{"path":"c.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":false}}"#,
+            r#"{"add":{"path":"d.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":false}}"#,
+        ],
+    ];
+    let mut parts = Vec::new();
+    if sidecars {
+        let mut descriptors = Vec::new();
+        for (index, batch) in rows.iter().enumerate() {
+            let name = format!("sidecar{index}.parquet");
+            let meta =
+                add_sidecar_to_store(&store, parse_json_batch(batch.clone().into()), &name).await?;
+            descriptors.push((name, meta.size));
+        }
+        let checkpoint = "00000000000000000001.checkpoint.parquet";
+        let descriptors = descriptors
+            .iter()
+            .map(|(name, size)| (name.as_str(), *size))
+            .collect();
+        add_checkpoint_to_store(
+            &store,
+            sidecar_batch_with_given_paths_and_sizes(descriptors, get_all_actions_schema().clone()),
+            checkpoint,
+        )
+        .await?;
+        let size = get_file_size(&store, &format!("_delta_log/{checkpoint}")).await;
+        parts.push(create_log_path_with_size(
+            log_root
+                .join(checkpoint)
+                .map_err(KernelError::from)?
+                .as_str(),
+            size,
+        ));
+    } else {
+        for (index, batch) in rows.iter().enumerate() {
+            let checkpoint = multipart_checkpoint_name(1, index as u32 + 1, 2);
+            add_checkpoint_to_store(&store, parse_json_batch(batch.clone().into()), &checkpoint)
+                .await?;
+            let size = get_file_size(&store, &format!("_delta_log/{checkpoint}")).await;
+            parts.push(create_log_path_with_size(
+                log_root
+                    .join(&checkpoint)
+                    .map_err(KernelError::from)?
+                    .as_str(),
+                size,
+            ));
+        }
+    }
+
+    // WHEN: checkpoint actions are replayed into scan metadata.
+    let segment = LogSegment::try_new(
+        LogSegmentFiles {
+            checkpoint_parts: parts,
+            latest_commit_file: Some(create_log_path("file:///00000000000000000001.json")),
+            ..Default::default()
+        },
+        log_root,
+        None,
+        None,
+    )?;
+    let actions = segment.read_actions_with_projected_checkpoint_actions(
+        &engine,
+        COMMIT_READ_SCHEMA.clone(),
+        CHECKPOINT_READ_SCHEMA.clone(),
+        CheckpointReadOptions::default(),
+        true,
+    )?;
+    let state = Arc::new(get_simple_state_info(
+        schema_ref! { nullable "value": INTEGER },
+        vec![],
+    )?);
+    let (scan, _) = scan_action_iter(
+        &engine,
+        actions.actions,
+        state,
+        actions.checkpoint_info,
+        ScanStatsOptions::default(),
+        ScanPartitionValuesOptions::default(),
+    )?;
+    let mut paths = Vec::new();
+    for result in scan {
+        result?.visit_scan_files(&mut paths, |paths, file| paths.push(file.path))?;
+    }
+
+    // THEN: every active file is recovered regardless of part/sidecar ordering or interleaving.
+    paths.sort();
+    assert_eq!(paths, ["a.parquet", "b.parquet", "c.parquet", "d.parquet"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_checkpoint_batch_with_sidecars_returns_sidecar_batches() -> KernelResult<()> {
     let (store, log_root) = new_in_memory_store();
@@ -1522,9 +1772,7 @@ async fn test_create_checkpoint_stream_returns_checkpoint_batches_as_is_if_schem
     let checkpoint_result = log_segment.create_checkpoint_stream(
         &engine,
         v2_checkpoint_read_schema.clone(),
-        None, // meta_predicate
-        None, // stats_schema
-        None, // partition_schema
+        CheckpointReadOptions::default(),
     )?;
     let mut iter = checkpoint_result.actions;
 
@@ -1595,9 +1843,7 @@ async fn test_create_checkpoint_stream_returns_checkpoint_batches_if_checkpoint_
     let checkpoint_result = log_segment.create_checkpoint_stream(
         &engine,
         v2_checkpoint_read_schema.clone(),
-        None, // meta_predicate
-        None, // stats_schema
-        None, // partition_schema
+        CheckpointReadOptions::default(),
     )?;
     let mut iter = checkpoint_result.actions;
 
@@ -1660,9 +1906,7 @@ async fn test_create_checkpoint_stream_reads_parquet_checkpoint_batch_without_si
     let checkpoint_result = log_segment.create_checkpoint_stream(
         &engine,
         v2_checkpoint_read_schema.clone(),
-        None, // meta_predicate
-        None, // stats_schema
-        None, // partition_schema
+        CheckpointReadOptions::default(),
     )?;
     let mut iter = checkpoint_result.actions;
 
@@ -1922,9 +2166,7 @@ async fn test_create_checkpoint_stream_reads_json_checkpoint_batch_without_sidec
     let checkpoint_result = log_segment.create_checkpoint_stream(
         &engine,
         v2_checkpoint_read_schema,
-        None, // meta_predicate
-        None, // stats_schema
-        None, // partition_schema
+        CheckpointReadOptions::default(),
     )?;
     let mut iter = checkpoint_result.actions;
 
@@ -2014,9 +2256,7 @@ async fn test_create_checkpoint_stream_reads_checkpoint_file_and_returns_sidecar
     let checkpoint_result = log_segment.create_checkpoint_stream(
         &engine,
         v2_checkpoint_read_schema.clone(),
-        None, // meta_predicate
-        None, // stats_schema
-        None, // partition_schema
+        CheckpointReadOptions::default(),
     )?;
     let mut iter = checkpoint_result.actions;
 
@@ -3703,21 +3943,16 @@ fn checkpoint_hint_sidecar_file_schema_resolution(
     }
 }
 
-/// Checkpoint schema resolution uses the `_last_checkpoint` schema only when the hint's version
-/// matches [`LogSegment::checkpoint_version`]. Otherwise the parquet footer is read.
 #[rstest]
-#[case::hint_matches_checkpoint(1, true)]
-#[case::hint_newer_than_checkpoint(99, false)]
-#[case::hint_older_than_checkpoint(0, false)]
+#[case::matching_version(1)]
+#[case::newer_version(99)]
+#[case::older_version(0)]
 #[tokio::test]
-async fn test_get_file_actions_schema_v1_parquet_with_hint(
-    #[case] hint_version: u64,
-    #[case] expect_hint_schema_used: bool,
-) -> KernelResult<()> {
+async fn classic_checkpoint_uses_its_footer_schema(#[case] hint_version: u64) -> KernelResult<()> {
     let (store, log_root) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
-    // Build a checkpoint with an initial v1 schema
+    // GIVEN: The selected classic checkpoint has a different schema from the hint.
     let v1_schema = COMMIT_READ_SCHEMA.clone();
     add_checkpoint_to_store(
         &store,
@@ -3734,7 +3969,6 @@ async fn test_get_file_actions_schema_v1_parquet_with_hint(
         nullable "metadata": {},
     };
 
-    // Build a commit that uses v1 checkpoint and a hint that describes a different schema
     let commit_v2_path = log_root.join("00000000000000000002.json")?.to_string();
     let commit_v2 = create_log_path(&commit_v2_path);
     let log_segment = LogSegment::try_new(
@@ -3748,38 +3982,18 @@ async fn test_get_file_actions_schema_v1_parquet_with_hint(
         None,
         Some(LastCheckpointHint {
             version: hint_version,
-            checkpoint_schema: Some(hint_schema.clone()),
+            checkpoint_schema: Some(hint_schema),
             ..Default::default()
         }),
     )?;
 
-    // Verify that checkpoint_schema only returns schema if it is valid
     assert_eq!(log_segment.checkpoint_version, Some(1));
     assert_eq!(log_segment.end_version, 2);
-    if expect_hint_schema_used {
-        assert_eq!(
-            log_segment.checkpoint_hint_schema().as_ref(),
-            Some(&hint_schema)
-        );
-    } else {
-        assert!(
-            log_segment.checkpoint_hint_schema().is_none(),
-            "hint should not have been returned since version does not match checkpoint_version"
-        );
-    }
-
-    // Verify that get_file_actions_schema_and_sidecars returns appropriate schema based on hint
-    // version
+    // WHEN: Replay resolves the file actions for this checkpoint.
     let (schema, sidecars) = log_segment.get_file_actions_schema_and_sidecars(&engine)?;
-    let schema = schema.expect("V1 checkpoint should yield a file actions schema");
-    if expect_hint_schema_used {
-        assert_eq!(schema, hint_schema, "should use hint when versions match");
-    } else {
-        assert_eq!(
-            schema, v1_schema,
-            "should read schema from parquet footer when versions mismatch"
-        );
-    }
+
+    // THEN: The footer supplies its inline schema even when the hinted version matches.
+    assert_eq!(schema, Some(v1_schema));
     assert!(sidecars.is_empty(), "V1 checkpoint should have no sidecars");
 
     Ok(())
@@ -4198,9 +4412,10 @@ async fn test_checkpoint_stream_resolves_stats_projection(
     let checkpoint_result = log_segment.create_checkpoint_stream(
         &engine,
         CHECKPOINT_READ_SCHEMA_NO_JSON_STATS.clone(),
-        None, // meta_predicate
-        Some(&stats_schema),
-        None, // partition_schema
+        CheckpointReadOptions {
+            stats_schema: Some(&stats_schema),
+            ..Default::default()
+        },
     )?;
 
     assert_eq!(
@@ -4909,9 +5124,10 @@ async fn test_checkpoint_stream_sets_has_partition_values_parsed() -> KernelResu
     let checkpoint_result = log_segment.create_checkpoint_stream(
         &engine,
         read_schema,
-        None, // meta_predicate
-        None, // stats_schema
-        Some(&partition_schema),
+        CheckpointReadOptions {
+            partition_schema: Some(&partition_schema),
+            ..Default::default()
+        },
     )?;
 
     // Verify that checkpoint_info reports partitionValues_parsed as available
@@ -4973,9 +5189,10 @@ async fn test_checkpoint_stream_no_partition_values_parsed_when_incompatible() -
     let checkpoint_result = log_segment.create_checkpoint_stream(
         &engine,
         read_schema.clone(),
-        None,
-        None,
-        Some(&partition_schema),
+        CheckpointReadOptions {
+            partition_schema: Some(&partition_schema),
+            ..Default::default()
+        },
     )?;
 
     // Verify it's false
@@ -5452,11 +5669,13 @@ async fn test_new_as_published_uses_published_file_metadata(
     let source = original.clone();
 
     // WHEN: replace staged references through the published version.
+    let mut num_metadata_lookups = 0;
     let updated = original
-        .new_as_published(&engine, published_through)
+        .new_as_published(&engine, published_through, &mut num_metadata_lookups)
         .unwrap();
 
     // THEN: use destination metadata only for eligible references.
+    assert_eq!(num_metadata_lookups, paths.len() as u64);
     assert_eq!(updated.is_some(), expect_updated);
     let published = updated.as_ref().unwrap_or(&original);
 
@@ -5507,7 +5726,7 @@ async fn test_new_as_published_uses_published_file_metadata(
     let counting = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     assert!(
         published
-            .new_as_published(&counting, published_through)
+            .new_as_published(&counting, published_through, &mut 0)
             .unwrap()
             .is_none()
     );
@@ -5554,7 +5773,7 @@ async fn test_new_as_published_with_checkpoint_at_snapshot_version(
         CountingEngine::new_no_io(engine)
     };
     let updated = original
-        .new_as_published(&engine, published_through)
+        .new_as_published(&engine, published_through, &mut 0)
         .unwrap();
 
     assert_eq!(updated.is_some(), expected_updated);
@@ -5617,8 +5836,13 @@ async fn test_new_as_published_missing_destination_preserves_original(
     .await;
 
     let engine = CountingEngine::new_only_storage_io(engine);
-    let result = original.new_as_published(&engine, Some(2));
+    let mut num_metadata_lookups = 0;
+    let result = original.new_as_published(&engine, Some(2), &mut num_metadata_lookups);
     assert!(matches!(result, Err(KernelError::FileNotFound(_))));
+    assert_eq!(
+        num_metadata_lookups,
+        if present_version == 1 { 2 } else { 1 }
+    );
     assert_eq!(original, source);
 }
 
@@ -5640,7 +5864,7 @@ async fn test_new_as_published_rejects_invalid_published_version(
 
     // WHEN: publication would exceed version 2 or forget that version 1 is already published.
     let counting = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
-    let result = original.new_as_published(&counting, published_through);
+    let result = original.new_as_published(&counting, published_through, &mut 0);
 
     // THEN: reject the invalid published version.
     assert!(matches!(result, Err(KernelError::InvalidLogSegment(_))));
@@ -5682,7 +5906,7 @@ async fn test_new_as_published_preserves_checkpoints_and_log_compactions() {
     .await;
     let engine = CountingEngine::new_only_storage_io(engine);
     let published = original
-        .new_as_published(&engine, Some(3))
+        .new_as_published(&engine, Some(3), &mut 0)
         .unwrap()
         .unwrap();
 
@@ -6247,15 +6471,9 @@ fn test_commit_phase_processes_commits() -> Result<()> {
         assert!(is_log_batch);
 
         let record_batch = actions.try_into_record_batch()?;
-        let add = record_batch.column_by_name("add").unwrap();
-        let add_struct = add.as_any().downcast_ref::<StructArray>().unwrap();
+        let add_struct = test_utils::get_column!(record_batch, "add", StructArray);
 
-        let path = add_struct
-            .column_by_name("path")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let path = test_utils::get_column!(add_struct, "path", StringArray);
 
         let batch_paths = path.iter().flatten().map(ToString::to_string).collect_vec();
         file_paths.extend(batch_paths);
@@ -6435,12 +6653,13 @@ async fn amt_last_checkpoint_hint_bounds_listing(
         .collect_vec();
     let (storage, log_root) = build_log_with_paths_and_checkpoint(&paths, None).await;
 
-    let log_segment = LogSegment::for_snapshot_impl(
+    let log_segment = LogSegment::discover_for_snapshot(
         storage.as_ref(),
         log_root,
         vec![], // log_tail
         Some(hint),
         end_version,
+        &SnapshotLoadMetricContext::for_test(),
     );
     match expected {
         Ok((checkpoint_version, commits)) => {

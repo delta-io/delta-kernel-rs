@@ -24,7 +24,7 @@ options fail the run.
 | GitHub Actions workflow | Shell commands fetch PR inputs and call GitHub; Python builds task messages, validates model output and prepares requests/reports. |
 | Omnigent | Start model sessions, supply tools and carry assignments/results between sessions. |
 | Orchestrator | Select Reviewer subagents, assign their work, request checking and write the orchestrator report. |
-| Reviewer subagent | A separate model session reviewing architecture, protocol, maintainer concerns, tests or docs. |
+| Reviewer subagent | A separate model session reviewing architecture, protocol, errors, maintainer concerns, tests or docs. |
 | Checker subagent | The separate `disprove-reviewer` model session that challenges supplied candidate findings. |
 
 ## Message glossary
@@ -97,19 +97,13 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              | Protocol instructions include its assigned rules.                 |
              +-------------------------------------------------------------------+
                                                | task message for each selected role
-        (4) AVAILABLE REVIEWER SUBAGENTS: DOCS + OTHER SELECTED RELEVANT ROLES
                                                |
-       +---------------+---------------+-------+-------+---------------+---------------+
-       |               |               |               |               |               |
-       v               v               v               v               v               v
-+-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
-| ARCHITECTURE| | DELTA       | | CLAUDE      | | CODEX       | | TEST        | | DOCS        |
-|             | | PROTOCOL    | | MAINTAINER  | | MAINTAINER  | | COVERAGE    | | (required)  |
-| Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    |
-| subagent    | | subagent    | | subagent    | | subagent    | | subagent    | | subagent    |
-+-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
-       |               |               |               |               |               |
-       +---------------+---------------+-------+-------+---------------+---------------+
+             +-------------------------------------------------------------------+
+             | (4) REVIEWER SUBAGENTS                                            |
+             | Architecture | Delta protocol | Error validity                    |
+             | Claude maintainer | Codex maintainer | Test coverage              |
+             | Docs (required)                                                   |
+             +-------------------------------------------------------------------+
                                                | candidate findings (optional Rule: rule_NN) or none
                                                v
 +-----------------------------------------------------+     +---------------------------------+
@@ -154,7 +148,13 @@ checker task before publishing any Blocker or Should Fix, and prohibit separate 
 reviewer or per finding. The checker runs in its own model session, separately from the Reviewer
 subagents. Separate sessions can use the same underlying model.
 
-The orchestrator must select Docs and the other relevant reviewers.
+The orchestrator must select Docs and the other relevant reviewers. Changes affecting error paths
+or public fallible APIs also select
+[`error-validity-reviewer`](../../../.agents/skills/delta-kernel-review/references/error-validity-reviewer.md).
+It traces errors through constructors, conversions, and affected callers, checks Kernel's checked-in
+Delta error catalog at the reviewed commit, and returns candidate findings and coverage gaps
+as text. Its findings go through the shared disprove gate.
+It uses the configured default Claude model, like the other specialist reviewers.
 Before returning an orchestrator report for publication, it must receive completed
 results from at least one maintainer and one other Reviewer subagent.
 A failed reviewer gets one retry after the other in-flight reviewers finish.
@@ -190,6 +190,7 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 | --- | --- | --- |
 | Architecture | `architecture-reviewer` | APIs, abstractions and module boundaries. |
 | Delta protocol | `delta-protocol-reviewer` | Changed behavior against the Delta specification. |
+| Error validity | `error-validity-reviewer` | Error types, conversions, diagnostics and caller compatibility. |
 | Claude maintainer | `maintainer-claude-reviewer` | Rust/Delta behavior and project conventions. |
 | Codex maintainer | `maintainer-codex-reviewer` | The maintainer checklist using the configured Codex model. |
 | Test coverage | `test-coverage-reviewer` | Missing cases and meaningful assertions. |
@@ -491,7 +492,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
 | `${review_rules}` | Finding scope, known issues and review history | All roles |
-| `${applying_rules}` | Rule interpretation and citations | Protocol |
+| `${applying_rules}` | Rule interpretation and citations | Protocol and both maintainer reviewers |
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -600,6 +601,10 @@ that configured linters enforce. The orchestrator merges these findings by rule 
 most three, as non-blocking notes.
 
 ## Running a reviewer locally
+
+Running the CI bundle locally keeps its read-only restrictions. In a separate local session
+with permission to run tools or edit files, use the [lint triage rule](../../../.agents/rules/rule_14.md)
+directly.
 
 Run `prepare_reviewer.py` with a destination directory that does not exist yet. Install source
 tools in the expanded copy as the workflow's "Materialize read-only source tools" step does,

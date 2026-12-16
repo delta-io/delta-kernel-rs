@@ -96,7 +96,7 @@ typedef void (*CrcReadFailureFn)(const MetricId* operation_id, const char* corre
 typedef void (*JsonReadCompletedFn)(uint64_t num_files, uint64_t bytes_read);
 typedef void (*ParquetReadCompletedFn)(uint64_t num_files, uint64_t bytes_read);
 typedef void (*ScanMetadataCompletedFn)(
-    int32_t table_type, int32_t scan_type, uint64_t duration_ns, uint64_t num_add_files_seen,
+    int32_t table_type, uint64_t duration_ns, uint64_t num_add_files_seen,
     uint64_t num_add_files_seen_from_delta_files, uint64_t num_selected_add_files,
     uint64_t selected_add_files_bytes, uint64_t num_remove_files_seen_from_delta_files,
     uint64_t num_non_file_actions, uint64_t num_predicate_filtered, uint64_t peak_hash_set_size,

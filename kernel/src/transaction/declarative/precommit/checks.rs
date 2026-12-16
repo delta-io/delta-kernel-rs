@@ -5,6 +5,7 @@ use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
 use crate::schema::DataType;
 use crate::transaction::stats_verifier::{self, column_types_for};
+use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
 // TODO: Return structured DeltaError conditions for validation failures instead of generic
@@ -346,6 +347,136 @@ impl StagedDataCheck for ClusteringStatsCheck {
             file_context(sample.path.as_deref()),
             missing.join(", "),
             column,
+        )))
+    }
+}
+
+/// Rejects staged adds that set `clusteringProvider` on a table without the `clustering` writer
+/// feature. The materialized error contains the add `path`, which may be null.
+pub(in crate::transaction::declarative) struct NoClusteringProviderCheck;
+
+/// The rejected add's path.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct NoClusteringProviderError {
+    path: Option<String>,
+}
+
+impl StagedDataCheck for NoClusteringProviderCheck {
+    type ErrorInfo = NoClusteringProviderError;
+
+    const NAME: &'static str = "noClusteringProvider";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.no_clustering_provider.as_ref()
+    }
+
+    /// Fails an add that sets a `clusteringProvider` on a table without the `clustering` writer
+    /// feature. On such tables the provider must be NULL, so the failure condition is:
+    ///
+    /// ```text
+    /// add IS NOT NULL AND add.clusteringProvider IS NOT NULL
+    /// ```
+    ///
+    /// `add IS NOT NULL` selects add rows, because remove rows have a NULL `add`. A NULL or absent
+    /// provider passes.
+    fn project_error(&self) -> Expression {
+        let is_failed = Predicate::and(
+            Predicate::is_not_null(col!("add")),
+            Predicate::is_not_null(col!("add.clusteringProvider")),
+        );
+        Expression::struct_with_nullability_from([col!("add.path")], Expression::from(is_failed))
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "AddFile {} sets clusteringProvider, which requires the 'clustering' writer feature",
+            file_context(sample.path.as_deref())
+        )))
+    }
+}
+
+/// Requires every staged add to have a non-null `partitionValues` map with the table's physical
+/// partition columns as keys. A key with a NULL value still counts as present. The materialized
+/// error contains the add `path` and the expected partition column names.
+pub(in crate::transaction::declarative) struct PartitionValuesCheck {
+    columns: Vec<String>,
+}
+
+/// The rejected add's path and the expected physical partition column names.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct PartitionValuesError {
+    path: Option<String>,
+    expected_columns: Option<String>,
+}
+
+impl PartitionValuesCheck {
+    /// Creates a check for the table's physical partition column names, which may be empty.
+    pub(in crate::transaction::declarative) fn new(
+        columns: impl IntoIterator<Item = String>,
+    ) -> KernelResult<Self> {
+        let columns: Vec<String> = columns.into_iter().collect();
+        require!(
+            i32::try_from(columns.len()).is_ok(),
+            KernelError::internal_error(
+                "Too many partition columns for partition values validation"
+            )
+        );
+        Ok(Self { columns })
+    }
+}
+
+impl StagedDataCheck for PartitionValuesCheck {
+    type ErrorInfo = PartitionValuesError;
+
+    const NAME: &'static str = "partitionValues";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.partition_values.as_ref()
+    }
+
+    /// Fails an add when its `partitionValues` map is NULL, has a different number of entries than
+    /// the table has partition columns, or is missing one of the partition columns as a key:
+    ///
+    /// ```text
+    /// add IS NOT NULL AND OR(
+    ///     add.partitionValues IS NULL,
+    ///     MAP_LEN(add.partitionValues) != N,
+    ///     NOT MAP_HAS_KEY(add.partitionValues, column_1), ...)
+    /// ```
+    ///
+    /// A map with exactly N entries that contains all N columns has no other keys, so this also
+    /// rejects extra and duplicate keys.
+    fn project_error(&self) -> Expression {
+        let partition_values = || col!("add.partitionValues");
+        // `new` checks that the column count fits in an i32.
+        let num_columns = self.columns.len() as i32;
+        let mut mismatches = vec![
+            // `MAP_LEN` and `MAP_HAS_KEY` return NULL for a NULL map.
+            Predicate::is_null(partition_values()),
+            Predicate::ne(partition_values().map_len(), lit(num_columns)),
+        ];
+        for column in &self.columns {
+            mismatches.push(Predicate::not(Predicate::map_has_key(
+                partition_values(),
+                lit(column.as_str()),
+            )));
+        }
+        let is_failed = Predicate::and(
+            Predicate::is_not_null(col!("add")),
+            Predicate::or_from(mismatches),
+        );
+        Expression::struct_with_nullability_from(
+            [col!("add.path"), lit(self.columns.join(", "))],
+            Expression::from(is_failed),
+        )
+    }
+
+    fn build_error(sample: &PartitionValuesError) -> KernelResult<KernelError> {
+        let context = file_context(sample.path.as_deref());
+        let expected = sample.expected_columns.as_deref().unwrap_or("");
+        Ok(KernelError::invalid_partition_values(format!(
+            "AddFile {context} has partitionValues that do not match the table's physical \
+             partition columns [{expected}]"
         )))
     }
 }

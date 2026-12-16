@@ -1520,6 +1520,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "test_utils",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "unity-catalog-delta-client-api",
@@ -1593,7 +1594,6 @@ dependencies = [
  "delta_kernel_workloads",
  "flate2",
  "object_store 0.12.5",
- "rayon",
  "serde",
  "serde_json",
  "sha2",
@@ -5296,6 +5296,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 name = "unity-catalog-delta-client-api"
 version = "0.1.0"
 dependencies = [
+ "rstest",
  "serde",
  "serde_json",
  "thiserror 2.0.18",

@@ -43,6 +43,7 @@ use delta_kernel_ffi_macros::handle_descriptor;
 #[cfg(feature = "default-engine-base")]
 use crate::engine_data::ArrowFFIData;
 use crate::handle::Handle;
+use crate::panic::catch_panic;
 #[cfg(feature = "default-engine-base")]
 use crate::scan::{CTransforms, ScanMetadataArrowResult};
 use crate::scan::{EnginePredicate, decode_engine_predicate};
@@ -135,8 +136,10 @@ pub unsafe extern "C" fn incremental_scan_builder_with_predicate(
     predicate: &mut EnginePredicate,
 ) -> ExternResult<Handle<ExclusiveIncrementalScanBuilder>> {
     let engine = unsafe { engine.as_ref() };
-    let builder = unsafe { builder.into_inner() };
-    let result = incremental_scan_builder_with_predicate_impl(*builder, predicate);
+    let result = catch_panic(|| {
+        let builder = unsafe { builder.into_inner() };
+        incremental_scan_builder_with_predicate_impl(*builder, predicate)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -168,9 +171,11 @@ fn incremental_scan_builder_with_predicate_impl(
 pub unsafe extern "C" fn incremental_scan_builder_build(
     builder: Handle<ExclusiveIncrementalScanBuilder>,
 ) -> ExternResult<OptionalValue<Handle<SharedIncrementalScanStream>>> {
-    let builder = unsafe { builder.into_inner() };
-    let engine = builder.engine.clone();
-    let result = incremental_scan_builder_build_impl(*builder);
+    let engine = unsafe { builder.as_ref() }.engine.clone();
+    let result = catch_panic(|| {
+        let builder = unsafe { builder.into_inner() };
+        incremental_scan_builder_build_impl(*builder)
+    });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
@@ -229,7 +234,7 @@ pub unsafe extern "C" fn incremental_scan_stream_next_arrow(
     stream: Handle<SharedIncrementalScanStream>,
 ) -> ExternResult<*mut ScanMetadataArrowResult> {
     let stream = unsafe { stream.as_ref() };
-    let result = incremental_scan_stream_next_arrow_impl(stream);
+    let result = catch_panic(|| incremental_scan_stream_next_arrow_impl(stream));
     unsafe { result.into_extern_result(&stream.engine.as_ref()) }
 }
 
@@ -288,9 +293,11 @@ fn next_arrow_batch(
 pub unsafe extern "C" fn incremental_scan_stream_into_summary(
     stream: Handle<SharedIncrementalScanStream>,
 ) -> ExternResult<Handle<SharedIncrementalScanSummary>> {
-    let inner_stream = unsafe { stream.into_inner() };
-    let engine = inner_stream.engine.clone();
-    let result = incremental_scan_stream_into_summary_impl(&inner_stream);
+    let engine = unsafe { stream.as_ref() }.engine.clone();
+    let result = catch_panic(|| {
+        let inner_stream = unsafe { stream.into_inner() };
+        incremental_scan_stream_into_summary_impl(&inner_stream)
+    });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 

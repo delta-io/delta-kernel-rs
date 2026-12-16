@@ -76,6 +76,13 @@ ASSERT_ENUM_VALUE(LastCheckpointReadOutcomeUnknown, 4);
 /* Metric IDs are UUID bytes, independent of native integer byte order. */
 ASSERT_LAYOUT(MetricId, 16, 1);
 ASSERT_OFFSET(MetricId, bytes, 0);
+_Static_assert(_Generic((ScanMetadataCompletedFn)0,
+                       void (*)(int32_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                uint64_t, uint64_t, uint64_t, const MetricId*, const char*,
+                                uintptr_t): 1,
+                       default: 0),
+               "ScanMetadataCompletedFn signature changed");
 
 ASSERT_LAYOUT(FfiLogSegment, 120, 8);
 ASSERT_OFFSET(FfiLogSegment, log_root, 0);
@@ -221,6 +228,10 @@ ASSERT_ENUM_VALUE(InvalidGeoParamsError, 52);
 ASSERT_ENUM_VALUE(MaxCatalogVersionError, 53);
 ASSERT_ENUM_VALUE(TableAlreadyExistsAtPath, 54);
 ASSERT_ENUM_VALUE(CommitRangeError, 55);
+ASSERT_ENUM_VALUE(InvalidIntervalError, 56);
+ASSERT_ENUM_VALUE(UnsupportedFileUriError, 57);
+ASSERT_ENUM_VALUE(UnsupportedReferencedFilePathError, 58);
+ASSERT_ENUM_VALUE(OriginalCommitsUnavailable, 59);
 
 _Static_assert(sizeof(DeltaAction) == 4, "DeltaAction width changed");
 ASSERT_ENUM_VALUE(AddAction, 0);

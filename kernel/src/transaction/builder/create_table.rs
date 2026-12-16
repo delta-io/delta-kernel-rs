@@ -21,6 +21,8 @@ use crate::actions::{DomainMetadata, Metadata, Protocol};
 use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
+#[cfg(feature = "geo-type-in-dev")]
+use crate::schema::PrimitiveType;
 use crate::schema::collation_utils::schema_has_collations;
 use crate::schema::file_utils::schema_contains_file_type;
 use crate::schema::validation::validate_schema;
@@ -30,6 +32,8 @@ use crate::schema::{
     schema_contains_non_null_fields,
 };
 use crate::table_configuration::TableConfiguration;
+#[cfg(feature = "geo-type-in-dev")]
+use crate::table_features::schema_contains_geospatial;
 use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_VALUE,
     TableFeature, V2_VALIDATOR, add_feature_to_lists, assign_column_mapping_metadata,
@@ -52,7 +56,9 @@ use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
 use crate::utils::{current_time_ms, try_parse_uri};
-use crate::{Engine, KernelError, KernelResult, Result, StorageHandler};
+use crate::{DeltaError, Engine, KernelError, KernelResult, Result, StorageHandler};
+
+const PARTITIONED_BY_OPERATION: &str = "PARTITIONED BY";
 
 /// Table features allowed to be enabled via `delta.feature.*=supported` during CREATE TABLE.
 ///
@@ -83,6 +89,11 @@ const ALLOWED_DELTA_FEATURES: &[TableFeature] = &[
     TableFeature::RowTracking,
     TableFeature::VariantType,
     TableFeature::VariantShredding,
+    // Geospatial is auto-enabled by `maybe_enable_geospatial` when the schema has geometry or
+    // geography columns. Allowing explicit `delta.feature.geospatial=supported` lets users
+    // pre-enable the feature so a later geospatial column does not need a protocol upgrade.
+    #[cfg(feature = "geo-type-in-dev")]
+    TableFeature::GeospatialType,
     // Invariants is auto-enabled by `maybe_enable_invariants` when the schema has non-null
     // fields. Allowing explicit `delta.feature.invariants=supported` lets users pre-enable
     // the feature on an all-nullable table so a later ALTER TABLE ADD COLUMN NOT NULL does
@@ -122,7 +133,7 @@ fn ensure_table_does_not_exist(
     storage: &dyn StorageHandler,
     delta_log_url: &Url,
     table_path: &str,
-) -> KernelResult<()> {
+) -> Result<()> {
     match storage.list_from(delta_log_url, None) {
         Ok(mut files) => {
             // files.next() returns Option<KernelResult<FileMeta>>
@@ -131,16 +142,20 @@ fn ensure_table_does_not_exist(
             // - Some(Err(other)) means real error -> propagate
             // - None means empty iterator -> OK for new table
             match files.next() {
-                Some(Ok(_)) => Err(KernelError::TableAlreadyExistsAtPath(
-                    table_path.to_string(),
-                )),
+                Some(Ok(_)) => Err(DeltaError::table_already_exists(
+                    table_path,
+                    Some(Box::new(KernelError::TableAlreadyExistsAtPath(
+                        table_path.to_string(),
+                    ))),
+                )
+                .into()),
                 Some(Err(KernelError::FileNotFound(_))) | None => {
                     // Path doesn't exist or empty - OK for new table
                     Ok(())
                 }
                 Some(Err(e)) => {
                     // Real error (permissions, network, etc.) - propagate
-                    Err(e)
+                    Err(e.into())
                 }
             }
         }
@@ -152,7 +167,7 @@ fn ensure_table_does_not_exist(
         }
         Err(e) => {
             // Real error - propagate
-            Err(e)
+            Err(e.into())
         }
     }
 }
@@ -171,6 +186,34 @@ impl ValidatedTableProperties {
     /// Returns `true` iff `properties[key] == "true"`.
     fn is_property_true(&self, key: &str) -> bool {
         self.properties.get(key).map(String::as_str) == Some("true")
+    }
+
+    /// Requires `delta.columnMapping.mode` to be one of `allowed` for `feature_name`, and sets it
+    /// to `default` when absent.
+    fn require_column_mapping_mode(
+        &mut self,
+        feature_name: &str,
+        default: ColumnMappingMode,
+        allowed: &[ColumnMappingMode],
+    ) -> KernelResult<()> {
+        let value = self
+            .properties
+            .entry(COLUMN_MAPPING_MODE.to_string())
+            .or_insert_with(|| default.to_string());
+        match value.parse::<ColumnMappingMode>() {
+            Ok(mode) if allowed.contains(&mode) => Ok(()),
+            _ => {
+                let allowed = allowed
+                    .iter()
+                    .map(|mode| format!("'{mode}'"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                Err(KernelError::generic(format!(
+                    "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be {allowed}, got \
+                     '{value}'"
+                )))
+            }
+        }
     }
 }
 
@@ -220,52 +263,78 @@ struct DataLayoutResult {
 /// 1. Top-level columns (nested paths are not supported)
 /// 2. Present in the schema
 /// 3. Not duplicated
-/// 4. Of a supported primitive type (Struct, Array, and Map are rejected because the Delta protocol
-///    does not define their partition-value serialization)
+/// 4. Of a supported primitive type (Struct, Array, Map, Geometry, and Geography are rejected
+///    because the Delta protocol does not define their partition-value serialization)
 /// 5. A strict subset of the schema columns (at least one non-partition column required)
-fn validate_partition_columns(
-    schema: &StructType,
-    partition_columns: &[ColumnName],
-) -> KernelResult<()> {
+fn validate_partition_columns(schema: &StructType, partition_columns: &[ColumnName]) -> Result<()> {
     if partition_columns.is_empty() {
-        return Err(KernelError::generic(
-            "Partitioning requires at least one column",
-        ));
+        return Err(KernelError::generic("Partitioning requires at least one column").into());
     }
     if partition_columns.len() >= schema.fields().len() {
-        return Err(KernelError::generic(
-            "Table must have at least one non-partition column",
-        ));
+        return Err(
+            KernelError::generic("Table must have at least one non-partition column").into(),
+        );
     }
 
     let mut seen = HashSet::new();
     for col in partition_columns {
         let path = col.path();
         if path.len() != 1 {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Partition column '{}' must be a top-level column (nested paths are not supported)",
                 col
-            )));
-        }
-
-        if !seen.insert(col) {
-            return Err(KernelError::generic(format!(
-                "Duplicate partition column: '{col}'"
-            )));
+            ));
+            return Err(DeltaError::unsupported_nested_field_in_operation(
+                PARTITIONED_BY_OPERATION,
+                &col.to_string(),
+                Some(Box::new(source)),
+            )
+            .into());
         }
 
         // Safety: path.len() == 1 is enforced by the top-level check above
         let col_name = &path[0];
+        if !seen.insert(col) {
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!("Duplicate partition column: '{col}'"));
+            return Err(
+                DeltaError::duplicate_partition_column(col_name, Some(Box::new(source))).into(),
+            );
+        }
+
         let field = schema.field(col_name).ok_or_else(|| {
-            KernelError::generic(format!("Partition column '{col}' not found in schema"))
+            // TODO(#3421): Remove the generic error following the migration.
+            let source =
+                KernelError::generic(format!("Partition column '{col}' not found in schema"));
+            DeltaError::partition_column_not_found(col_name, schema, Some(Box::new(source)))
         })?;
 
-        let DataType::Primitive(_) = field.data_type() else {
+        #[cfg(feature = "geo-type-in-dev")]
+        if let DataType::Primitive(PrimitiveType::Geometry(_) | PrimitiveType::Geography(_)) =
+            field.data_type()
+        {
             return Err(KernelError::generic(format!(
+                "Partition column '{col}' has geospatial type '{}'. \
+                 Geospatial columns cannot be partition columns.",
+                field.data_type()
+            ))
+            .into());
+        }
+
+        let DataType::Primitive(_) = field.data_type() else {
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Partition column '{col}' has non-primitive type '{}'. \
                  Partition columns must have primitive types.",
                 field.data_type()
-            )));
+            ));
+            return Err(DeltaError::invalid_partition_column_type(
+                col_name,
+                field.data_type(),
+                Some(Box::new(source)),
+            )
+            .into());
         };
     }
     Ok(())
@@ -285,7 +354,7 @@ fn apply_data_layout(
     effective_schema: &SchemaRef,
     column_mapping_mode: ColumnMappingMode,
     validated: &mut ValidatedTableProperties,
-) -> KernelResult<DataLayoutResult> {
+) -> Result<DataLayoutResult> {
     match data_layout {
         DataLayout::None => Ok(DataLayoutResult::default()),
 
@@ -375,6 +444,19 @@ fn maybe_enable_collations(schema: &SchemaRef, validated: &mut ValidatedTablePro
     if schema_has_collations(schema) {
         add_feature_to_lists(
             TableFeature::Collations,
+            &mut validated.reader_features,
+            &mut validated.writer_features,
+        );
+    }
+}
+
+/// Conditionally adds the `geospatial` feature to the protocol when the schema contains geometry
+/// or geography columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
+#[cfg(feature = "geo-type-in-dev")]
+fn maybe_enable_geospatial(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
+    if schema_contains_geospatial(schema) {
+        add_feature_to_lists(
+            TableFeature::GeospatialType,
             &mut validated.reader_features,
             &mut validated.writer_features,
         );
@@ -498,30 +580,9 @@ fn maybe_enable_v2_checkpoint_for_policy(validated: &mut ValidatedTablePropertie
     }
 }
 
-fn require_iceberg_compat_column_mapping(
-    validated: &mut ValidatedTableProperties,
-    feature_name: &str,
-) -> KernelResult<()> {
-    match validated
-        .properties
-        .get(COLUMN_MAPPING_MODE)
-        .map(String::as_str)
-    {
-        None => {
-            validated
-                .properties
-                .insert(COLUMN_MAPPING_MODE.to_string(), "name".to_string());
-        }
-        Some("name") | Some("id") => {}
-        Some(other) => {
-            return Err(KernelError::generic(format!(
-                "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be 'name' or 'id', got \
-                 '{other}'"
-            )));
-        }
-    }
-    Ok(())
-}
+/// Column mapping modes IcebergCompatV2 and IcebergCompatV3 accept.
+const ICEBERG_COMPAT_COLUMN_MAPPING_MODES: &[ColumnMappingMode] =
+    &[ColumnMappingMode::Name, ColumnMappingMode::Id];
 
 /// Adds Column Mapping protocol support whenever IcebergCompatV2 is supported. When
 /// `delta.enableIcebergCompatV2=true`, also enables and validates V2's property dependencies.
@@ -551,7 +612,11 @@ fn maybe_enable_iceberg_compat_v2_dependencies(
         return Ok(());
     }
 
-    require_iceberg_compat_column_mapping(validated, "IcebergCompatV2")?;
+    validated.require_column_mapping_mode(
+        "IcebergCompatV2",
+        ColumnMappingMode::Name,
+        ICEBERG_COMPAT_COLUMN_MAPPING_MODES,
+    )?;
 
     // V1/V3 and deletion vectors must not be active.
     for key in [
@@ -584,7 +649,11 @@ fn maybe_enable_iceberg_compat_v3_dependencies(
         return Ok(());
     }
 
-    require_iceberg_compat_column_mapping(validated, "IcebergCompatV3")?;
+    validated.require_column_mapping_mode(
+        "IcebergCompatV3",
+        ColumnMappingMode::Name,
+        ICEBERG_COMPAT_COLUMN_MAPPING_MODES,
+    )?;
 
     // Row tracking must not be suspended (suspension cannot coexist with row tracking actively
     // enabled, which V3 requires).
@@ -659,8 +728,12 @@ fn maybe_enable_iceberg_native_v4_dependencies(
     }
 
     // Required table properties
+    validated.require_column_mapping_mode(
+        "IcebergNativeV4",
+        ColumnMappingMode::Id,
+        &[ColumnMappingMode::Id],
+    )?;
     for (key, required) in [
-        (COLUMN_MAPPING_MODE, "id"),
         (ENABLE_ROW_TRACKING, "true"),
         (ENABLE_DELETION_VECTORS, "true"),
         (ENABLE_IN_COMMIT_TIMESTAMPS, "true"),
@@ -755,7 +828,9 @@ fn maybe_apply_column_mapping_for_table_create(
 /// Merges CREATE property batches into canonical properties and explicit protocol features.
 ///
 /// Delta keys match case-insensitively. Duplicates within a batch are rejected; later batches win.
-/// Values and retention compatibility are checked after merging.
+/// Values and retention compatibility are checked after merging. `delta.columnMapping.mode` is
+/// then stored as its lowercase protocol value, so later CREATE steps and the committed metadata
+/// see a single spelling.
 /// Feature signals are omitted from stored properties.
 ///
 /// Note: This function does not auto-set enablement properties. A feature signal like
@@ -765,7 +840,7 @@ fn maybe_apply_column_mapping_for_table_create(
 /// called after validation.
 fn validate_extract_table_features_and_properties(
     property_batches: Vec<Vec<(String, String)>>,
-) -> KernelResult<ValidatedTableProperties> {
+) -> Result<ValidatedTableProperties> {
     let mut reader_features = Vec::new();
     let mut writer_features = Vec::new();
 
@@ -784,9 +859,16 @@ fn validate_extract_table_features_and_properties(
 
     for (feature, (key, value)) in feature_signals {
         if value != SET_TABLE_FEATURE_SUPPORTED_VALUE {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Invalid value '{value}' for '{key}'. Only '{SET_TABLE_FEATURE_SUPPORTED_VALUE}' is allowed."
-            )));
+            ));
+            return Err(DeltaError::unsupported_feature_status(
+                feature.as_ref(),
+                &value,
+                Some(Box::new(source)),
+            )
+            .into());
         }
 
         // VariantShredding requires VariantType as a dependency
@@ -803,6 +885,11 @@ fn validate_extract_table_features_and_properties(
 
     validate_property_values_for_create(&normalized)?;
     validate_log_and_deleted_file_retention(&normalized)?;
+    if let Some(mode) = normalized.get_mut(COLUMN_MAPPING_MODE)
+        && let Ok(parsed) = mode.parse::<ColumnMappingMode>()
+    {
+        *mode = parsed.to_string();
+    }
 
     Ok(ValidatedTableProperties {
         properties: normalized,
@@ -1104,6 +1191,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         maybe_enable_file_type_preview(&effective_schema, &mut validated);
         maybe_enable_timestamp_ntz(&effective_schema, &mut validated);
         maybe_enable_collations(&effective_schema, &mut validated);
+        #[cfg(feature = "geo-type-in-dev")]
+        maybe_enable_geospatial(&effective_schema, &mut validated);
         maybe_enable_invariants(&effective_schema, &mut validated);
 
         // Property-driven auto-enablement: check enablement properties
@@ -1243,7 +1332,7 @@ mod tests {
     /// Validates `properties` as a single `with_table_properties` call.
     fn validate_properties(
         properties: HashMap<String, String>,
-    ) -> KernelResult<ValidatedTableProperties> {
+    ) -> Result<ValidatedTableProperties> {
         validate_extract_table_features_and_properties(vec![properties.into_iter().collect()])
     }
 
@@ -1382,7 +1471,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing_feature("app.config", None, "domainMetadata")]
+    #[case::missing_feature("app.config", None, "DomainMetadataTableFeature")]
     #[case::reserved_domain(
         "delta.custom",
         Some(("delta.feature.domainMetadata", "supported")),
@@ -1393,6 +1482,7 @@ mod tests {
         #[case] property: Option<(&str, &str)>,
         #[case] expected: &str,
     ) -> KernelResult<()> {
+        // GIVEN: domain metadata with either missing feature support or a reserved domain name.
         let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
         std::fs::create_dir(&table_path)?;
@@ -1407,10 +1497,32 @@ mod tests {
             builder = builder.with_table_properties([property]);
         }
 
-        assert_result_error_with_message(
-            builder.build(&SyncEngine::new(), Box::new(FileSystemCommitter::new())),
-            expected,
-        );
+        // WHEN: the create-table transaction is built.
+        let error = builder
+            .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+        // THEN: missing support preserves the Kernel cause, while reserved names stay Kernel
+        // errors.
+        assert!(error.to_string().contains(expected), "{error}");
+        if property.is_none() {
+            let crate::Error::Delta(error) = error else {
+                panic!("expected Delta error")
+            };
+            assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+            assert_eq!(error.parameters()[0].value(), domain);
+            assert!(matches!(
+                std::error::Error::source(&error)
+                    .unwrap()
+                    .downcast_ref::<KernelError>()
+                    .unwrap()
+                    .without_backtrace(),
+                KernelError::Unsupported(_)
+            ));
+        } else {
+            assert!(
+                matches!(error, crate::Error::Kernel(source) if matches!(source.without_backtrace(), KernelError::Generic(_)))
+            );
+        }
         Ok(())
     }
 
@@ -1751,7 +1863,8 @@ mod tests {
                     "unsupported".to_string(),
                 )],
             ]),
-            "Only 'supported' is allowed",
+            "Expecting the status for table feature deletionVectors to be \"supported\", \
+             but got \"unsupported\".",
         );
     }
 
@@ -1817,7 +1930,7 @@ mod tests {
                 "interval 7 days".to_string(),
             ),
         ]));
-        let Err(error) = result else {
+        let Err(Error::Kernel(error)) = result else {
             panic!("expected retention compatibility error");
         };
         assert!(
@@ -1944,13 +2057,7 @@ mod tests {
             &mut writer_features,
         );
 
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("not found in schema")
-        );
+        assert_result_error_with_message(result, "not found in schema");
     }
 
     #[test]
@@ -2331,8 +2438,11 @@ mod tests {
 
     #[rstest::rstest]
     #[case::clustered_invalid_col(DataLayout::clustered(["nonexistent"]), "not found in schema")]
-    #[case::partitioned_invalid_col(DataLayout::partitioned(["nonexistent"]), "not found in schema")]
-    #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "Duplicate partition column")]
+    #[case::partitioned_invalid_col(
+        DataLayout::partitioned(["nonexistent"]),
+        "Partition column nonexistent not found in schema",
+    )]
+    #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "The duplicate was found in the partition columns.")]
     #[case::partitioned_empty(DataLayout::Partitioned { columns: vec![] }, "at least one column")]
     #[case::partitioned_all_columns(DataLayout::partitioned(["id", "name", "date"]), "at least one non-partition column")]
     fn test_apply_data_layout_validation_errors(
@@ -2364,12 +2474,31 @@ mod tests {
         let columns = vec![column_name!("address.city")];
         let result = validate_partition_columns(&schema, &columns);
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("must be a top-level column")
+        assert!(matches!(result.unwrap_err(), crate::Error::Delta(error)
+            if error.name() == "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION"));
+    }
+
+    #[rstest]
+    #[case::simple("id")]
+    #[case::space("my col")]
+    #[case::leading_digit("1col")]
+    fn duplicate_partition_columns_report_raw_names(#[case] col_name: &str) {
+        let schema = schema! {
+            not_null col_name: INTEGER,
+            nullable "value": STRING,
+            nullable "other": STRING,
+        };
+        let column = ColumnName::new([col_name]);
+        let error = validate_partition_columns(&schema, &[column.clone(), column]).unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS"
         );
+        assert_eq!(error.parameters()[0].name(), "duplicateCols");
+        assert_eq!(error.parameters()[0].value(), col_name);
     }
 
     #[rstest::rstest]
@@ -2396,12 +2525,27 @@ mod tests {
         let columns = vec![ColumnName::new([col_name])];
         let result = validate_partition_columns(&schema, &columns);
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("non-primitive type")
-        );
+        assert!(matches!(result.unwrap_err(), crate::Error::Delta(error)
+            if error.name() == "DELTA_INVALID_PARTITION_COLUMN_TYPE"));
+    }
+
+    #[cfg(feature = "geo-type-in-dev")]
+    #[rstest::rstest]
+    #[case::geometry(crate::unit_test_utils::geometry_type("OGC:CRS84"))]
+    #[case::geography(crate::unit_test_utils::geography_type(
+        "OGC:CRS84",
+        crate::schema::EdgeInterpolationAlgorithm::Spherical
+    ))]
+    fn test_validate_partition_columns_geospatial_types_rejected(#[case] data_type: DataType) {
+        let schema = schema! {
+            not_null "id": INTEGER,
+            nullable "geo": (data_type),
+        };
+
+        let error = validate_partition_columns(&schema, &[column_name!("geo")])
+            .expect_err("geospatial partition columns must be rejected")
+            .to_string();
+        assert!(error.contains("Geospatial columns cannot be partition columns"));
     }
 
     #[rstest::rstest]
@@ -2414,9 +2558,9 @@ mod tests {
         };
 
         let error = validate_partition_columns(&schema, &[column_name!("nested.col")])
-            .expect_err("nested partition columns must be rejected")
-            .to_string();
-        assert!(error.contains("must be a top-level column"));
+            .expect_err("nested partition columns must be rejected");
+        assert!(matches!(error, crate::Error::Delta(error)
+            if error.name() == "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION"));
     }
 
     #[rstest::rstest]
@@ -3037,7 +3181,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     fn build_create_table_txn(
         schema: SchemaRef,
         properties: &[(&str, &str)],
@@ -3081,11 +3224,66 @@ mod tests {
         );
     }
 
+    /// CREATE parses `delta.columnMapping.mode` case-insensitively, including in the Iceberg
+    /// dependency checks, and commits the lowercase protocol value.
+    #[rstest]
+    #[case::plain_name(None, "Name", ColumnMappingMode::Name)]
+    #[case::plain_id_upper(None, "ID", ColumnMappingMode::Id)]
+    #[case::plain_none(None, "NONE", ColumnMappingMode::None)]
+    #[case::v2_name(Some(ENABLE_ICEBERG_COMPAT_V2), "Name", ColumnMappingMode::Name)]
+    #[case::v2_id(Some(ENABLE_ICEBERG_COMPAT_V2), "Id", ColumnMappingMode::Id)]
+    #[case::v3_name(Some(ENABLE_ICEBERG_COMPAT_V3), "NAME", ColumnMappingMode::Name)]
+    #[case::v3_id(Some(ENABLE_ICEBERG_COMPAT_V3), "Id", ColumnMappingMode::Id)]
+    #[cfg_attr(
+        feature = "adaptive-metadata-in-dev",
+        case::v4_id(Some(ENABLE_ICEBERG_NATIVE_V4), "Id", ColumnMappingMode::Id)
+    )]
+    #[cfg_attr(
+        feature = "adaptive-metadata-in-dev",
+        case::v4_id_upper(Some(ENABLE_ICEBERG_NATIVE_V4), "ID", ColumnMappingMode::Id)
+    )]
+    fn test_create_table_mixed_case_column_mapping_mode_is_canonicalized(
+        #[case] iceberg_key: Option<&str>,
+        #[case] mode: &str,
+        #[case] expected: ColumnMappingMode,
+    ) {
+        let mut properties = vec![(COLUMN_MAPPING_MODE, mode)];
+        properties.extend(iceberg_key.map(|key| (key, "true")));
+        let txn = build_create_table_txn(build_iceberg_compat_test_schema(), &properties).unwrap();
+        let config = &txn.effective_table_config;
+        assert_eq!(config.column_mapping_mode(), expected);
+        assert_eq!(
+            config
+                .metadata()
+                .configuration()
+                .get(COLUMN_MAPPING_MODE)
+                .map(String::as_str),
+            Some(expected.to_string().as_str()),
+        );
+        if expected != ColumnMappingMode::None {
+            assert!(config.is_feature_enabled(&TableFeature::ColumnMapping));
+        }
+    }
+
+    /// IcebergCompat rejects a `none` column mapping mode in any casing.
+    #[rstest]
+    #[case::v2_none_upper(ENABLE_ICEBERG_COMPAT_V2, "NONE")]
+    #[case::v3_none_capitalized(ENABLE_ICEBERG_COMPAT_V3, "None")]
+    fn test_iceberg_compat_rejects_mixed_case_none_mode(#[case] key: &str, #[case] mode: &str) {
+        let result = build_create_table_txn(
+            build_iceberg_compat_test_schema(),
+            &[(key, "true"), (COLUMN_MAPPING_MODE, mode)],
+        );
+        assert_result_error_with_message(result, "to be 'name' or 'id'");
+    }
+
     /// Builds `ValidatedTableProperties` directly because CREATE TABLE does not accept some of
     /// these properties.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[rstest]
     #[case::cm_mode_name(COLUMN_MAPPING_MODE, "name")]
+    #[case::cm_mode_name_capitalized(COLUMN_MAPPING_MODE, "Name")]
+    #[case::cm_mode_invalid(COLUMN_MAPPING_MODE, "custom")]
     #[case::row_tracking_suspended(ROW_TRACKING_SUSPENDED, "true")]
     #[case::v1_concurrent(ENABLE_ICEBERG_COMPAT_V1, "true")]
     fn test_iceberg_native_v4_dependencies_rejects_invalid_combinations(

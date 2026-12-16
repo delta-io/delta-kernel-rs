@@ -138,24 +138,9 @@ async fn schema_evolution_while_writing_round_trips_new_column(
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
         let mut rows = HashMap::new();
         for batch in batches {
-            let ids = batch
-                .column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            let names = batch
-                .column_by_name("name")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let countries = batch
-                .column_by_name("country")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
+            let ids = test_utils::get_column!(batch, "id", Int32Array);
+            let names = test_utils::get_column!(batch, "name", StringArray);
+            let countries = test_utils::get_column!(batch, "country", StringArray);
             for row in 0..batch.num_rows() {
                 let country = (!countries.is_null(row)).then(|| countries.value(row).to_string());
                 assert!(
@@ -786,8 +771,7 @@ async fn add_column_failures(
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
         .build(engine.as_ref(), committer());
-    assert!(err.is_err());
-    assert!(err.unwrap_err().to_string().contains(error_contains));
+    assert_result_error_with_message(err, error_contains);
 
     Ok(())
 }
@@ -1217,10 +1201,21 @@ async fn empty_create_then_add_column(
         .build(engine.as_ref(), committer())?
         .write_state()
         .expect_err("write_state() must reject empty-schema snapshots");
+    let Error::Delta(write_state_err) = write_state_err else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(
+        write_state_err.name(),
+        "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS"
+    );
+    assert_eq!(write_state_err.sql_state(), Some("428GU"));
+    assert!(write_state_err.parameters().is_empty());
+    let source = std::error::Error::source(&write_state_err)
+        .unwrap()
+        .downcast_ref::<KernelError>()
+        .unwrap();
     assert!(
-        write_state_err.to_string().contains("empty schema")
-            && write_state_err.to_string().contains("update_table"),
-        "write_state error must point at update_table, got: {write_state_err}"
+        matches!(source.without_backtrace(), KernelError::Generic(message) if message.contains("update_table"))
     );
 
     v0.update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -1457,8 +1452,7 @@ async fn set_nullable_nonexistent_column_fails() -> delta_kernel::Result<()> {
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .set_nullable(column_name!("nonexistent"))
         .build(engine.as_ref(), committer());
-    assert!(err.is_err());
-    assert!(err.unwrap_err().to_string().contains("does not exist"));
+    assert_result_error_with_message(err, "does not exist");
 
     Ok(())
 }
