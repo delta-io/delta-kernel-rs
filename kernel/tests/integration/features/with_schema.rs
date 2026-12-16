@@ -878,20 +878,20 @@ async fn with_schema_renames_a_clustering_column() -> Result<()> {
 }
 
 #[rstest]
-#[case::drop(None, "Cannot drop column")]
-#[case::rename(Some("renamed"), "Cannot rename column")]
+#[case::drop(None, &["name"])]
+#[case::rename(Some("renamed"), &["name", "renamed"])]
 #[tokio::test]
-async fn with_schema_rejects_dropping_or_renaming_a_stats_column(
+async fn with_schema_updates_stats_columns_on_drop_or_rename(
     #[case] rename_to: Option<&str>,
-    #[case] error_contains: &str,
+    #[case] expected: &[&str],
 ) -> Result<()> {
-    // GIVEN: a table whose `delta.dataSkippingStatsColumns` names `extra`
+    // GIVEN: a table whose `delta.dataSkippingStatsColumns` names `name` and `extra`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(
         &table_path,
         engine.as_ref(),
         "name",
-        &[("delta.dataSkippingStatsColumns", "extra")],
+        &[("delta.dataSkippingStatsColumns", "name,extra")],
     )?;
 
     // WHEN: the target schema drops or renames `extra`
@@ -901,9 +901,17 @@ async fn with_schema_rejects_dropping_or_renaming_a_stats_column(
         }
         rename_to.map(|name| field.with_name(name))
     });
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
 
-    // THEN: the change is rejected
-    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
+    // THEN: the same commit updates the property to follow the column
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|name| ColumnName::new([*name]))
+        .collect();
+    assert_eq!(
+        v1.table_properties().data_skipping_stats_columns,
+        Some(expected)
+    );
     Ok(())
 }
 

@@ -196,10 +196,13 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// # Protected columns
     ///
-    /// Kernel rejects a drop of a partition column, a clustering column, a column in
-    /// `delta.dataSkippingStatsColumns`, or a struct that contains one of them. It rejects a rename
-    /// of a partition column, a column in `delta.dataSkippingStatsColumns`, or a struct that
-    /// contains one of them.
+    /// Kernel rejects a drop of a partition column, a clustering column, or a struct that contains
+    /// one of them. It rejects a rename of a partition column.
+    ///
+    /// A drop or rename of a column in `delta.dataSkippingStatsColumns` updates the property in
+    /// the same commit: a renamed column keeps its place under its new name, and a dropped column
+    /// leaves the list. Kernel keeps collecting stats for the same columns. If the transaction
+    /// also sets `delta.dataSkippingStatsColumns`, the value it sets wins.
     ///
     /// # Temporary limitations
     ///

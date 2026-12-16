@@ -25,12 +25,15 @@ use super::build_evolved_table_config;
 use crate::expressions::ColumnName;
 use crate::schema::diff::{FieldChangeKind, SchemaDiff, UnmatchedField, UpdatedField};
 use crate::schema::validation::validate_schema;
-use crate::schema::{ColumnMetadataKey, EXISTS_DEFAULT, SchemaRef, StructField, StructType};
+use crate::schema::{
+    ColumnMetadataKey, DataType, EXISTS_DEFAULT, SchemaRef, StructField, StructType,
+};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
     physical_to_logical_column_name_and_type, validate_column_mapping_id,
 };
+use crate::table_properties::{COLUMN_MAPPING_MAX_COLUMN_ID, DATA_SKIPPING_STATS_COLUMNS};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
 use crate::{KernelError, KernelResult, Result};
@@ -62,7 +65,16 @@ pub(crate) fn evolve_to_target_schema(
     let current_schema = table_config.logical_schema_ref();
     let context = EvolutionContext::try_new(table_config, physical_clustering_columns)?;
     let (evolved_schema, new_max_column_id) = evolve_schema(current_schema, target, &context)?;
-    let evolved = build_evolved_table_config(table_config, evolved_schema, new_max_column_id)?;
+    let stats_columns =
+        evolve_stats_columns(current_schema, &evolved_schema, context.stats_columns);
+    let configuration = new_max_column_id
+        .map(|id| (COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string()))
+        .into_iter()
+        .chain(stats_columns.map(|columns| {
+            let columns: Vec<_> = columns.iter().map(ColumnName::to_string).collect();
+            (DATA_SKIPPING_STATS_COLUMNS, columns.join(","))
+        }));
+    let evolved = build_evolved_table_config(table_config, evolved_schema, configuration)?;
     evolved.ensure_operation_supported(Operation::Write)?;
     Ok(evolved)
 }
@@ -78,6 +90,7 @@ struct EvolutionContext<'a> {
     partition_columns: HashSet<String>,
     /// Logical paths of the clustering columns in the current schema.
     clustering_columns: Vec<ColumnName>,
+    /// The columns in `delta.dataSkippingStatsColumns`.
     stats_columns: &'a [ColumnName],
     has_check_constraints: bool,
     current_max_column_id: i64,
@@ -175,14 +188,6 @@ impl<'a> EvolutionContext<'a> {
     /// Returns `true` if `path` is a clustering column or contains one.
     fn contains_clustering_column(&self, path: &ColumnName) -> bool {
         self.clustering_columns
-            .iter()
-            .any(|column| is_prefix_ignoring_case(path, column))
-    }
-
-    /// Returns `true` if `path` is in `delta.dataSkippingStatsColumns` or contains a column that
-    /// is in it.
-    fn contains_stats_column(&self, path: &ColumnName) -> bool {
-        self.stats_columns
             .iter()
             .any(|column| is_prefix_ignoring_case(path, column))
     }
@@ -328,13 +333,6 @@ fn validate_removed_field(
         ))
     );
     require!(
-        !context.contains_stats_column(path),
-        KernelError::schema(format!(
-            "Cannot drop column '{path}': it is or contains a column named by \
-             delta.dataSkippingStatsColumns"
-        ))
-    );
-    require!(
         !context.has_check_constraints,
         KernelError::unsupported(format!(
             "Cannot drop column '{path}': dropping columns is not supported on tables with \
@@ -393,13 +391,6 @@ fn validate_rename(context: &EvolutionContext<'_>, update: &UpdatedField) -> Ker
         ))
     );
     require!(
-        !context.contains_stats_column(before_path),
-        KernelError::schema(format!(
-            "Cannot rename column '{before_path}' to '{after}': it is or contains a column named \
-             by delta.dataSkippingStatsColumns"
-        ))
-    );
-    require!(
         !context.has_check_constraints,
         KernelError::unsupported(format!(
             "Cannot rename column '{before_path}' to '{after}': renaming columns is not \
@@ -443,6 +434,78 @@ fn validate_unchanged_metadata(current: &StructType, target: &StructType) -> Ker
         );
         Ok(())
     })
+}
+
+/// Returns the `delta.dataSkippingStatsColumns` list for `evolved`, or `None` if it does not
+/// change. A column keeps its place in the list under its new name, and a dropped column leaves
+/// the list. The columns are matched by column mapping ID, so this works at any nesting level.
+/// An entry that does not resolve in `current` stays as it is.
+fn evolve_stats_columns(
+    current: &StructType,
+    evolved: &StructType,
+    stats_columns: &[ColumnName],
+) -> Option<Vec<ColumnName>> {
+    let mut changed = false;
+    let mut evolved_columns = Vec::with_capacity(stats_columns.len());
+    for column in stats_columns {
+        match evolve_column_path(current, evolved, column) {
+            PathChange::Unchanged => evolved_columns.push(column.clone()),
+            PathChange::Renamed(renamed) => {
+                changed = true;
+                evolved_columns.push(renamed);
+            }
+            PathChange::Dropped => changed = true,
+        }
+    }
+    changed.then_some(evolved_columns)
+}
+
+enum PathChange {
+    Unchanged,
+    Renamed(ColumnName),
+    Dropped,
+}
+
+/// Finds `path` in `current`, ignoring case, and follows its fields into `evolved` by column
+/// mapping ID. The sub-fields of a FILE column have no ID, so they are matched by name.
+fn evolve_column_path(current: &StructType, evolved: &StructType, path: &ColumnName) -> PathChange {
+    let (mut current_struct, mut evolved_struct) = (current, evolved);
+    let mut current_names = Vec::with_capacity(path.path().len());
+    let mut evolved_names = Vec::with_capacity(path.path().len());
+    for (i, name) in path.path().iter().enumerate() {
+        let lowered = name.to_lowercase();
+        let Some(current_field) = current_struct
+            .fields()
+            .find(|f| f.name().to_lowercase() == lowered)
+        else {
+            return PathChange::Unchanged;
+        };
+        let evolved_field = match current_field.column_mapping_id() {
+            Some(id) => evolved_struct
+                .fields()
+                .find(|f| f.column_mapping_id() == Some(id)),
+            None => evolved_struct.field(current_field.name()),
+        };
+        let Some(evolved_field) = evolved_field else {
+            return PathChange::Dropped;
+        };
+        current_names.push(current_field.name().to_string());
+        evolved_names.push(evolved_field.name().to_string());
+        if i + 1 < path.path().len() {
+            match (current_field.data_type(), evolved_field.data_type()) {
+                (
+                    DataType::Struct(current_inner) | DataType::File(current_inner),
+                    DataType::Struct(evolved_inner) | DataType::File(evolved_inner),
+                ) => (current_struct, evolved_struct) = (current_inner, evolved_inner),
+                _ => return PathChange::Unchanged,
+            }
+        }
+    }
+    if current_names == evolved_names {
+        PathChange::Unchanged
+    } else {
+        PathChange::Renamed(ColumnName::new(evolved_names))
+    }
 }
 
 // === Helpers ===
@@ -547,70 +610,106 @@ mod tests {
         ColumnName::new(path.split('.'))
     }
 
-    #[rstest]
-    #[case::stats_column(&["c"], false, "c", "delta.dataSkippingStatsColumns")]
-    #[case::struct_with_a_stats_column(&["S.A"], false, "s", "delta.dataSkippingStatsColumns")]
-    #[case::non_ascii_case(&["\u{c9}"], false, "\u{e9}", "delta.dataSkippingStatsColumns")]
-    #[case::check_constraints(&[], true, "c", "CHECK constraints")]
-    fn dropping_a_protected_column_is_rejected(
-        #[case] stats_columns: &[&str],
-        #[case] has_check_constraints: bool,
-        #[case] path: &str,
-        #[case] error_contains: &str,
-    ) {
-        // GIVEN: a table with these stats columns and CHECK constraints
-        let stats_columns: Vec<_> = stats_columns.iter().map(|c| column(c)).collect();
-        let context = evolution_context(&stats_columns, has_check_constraints);
+    #[test]
+    fn dropping_a_column_on_a_table_with_check_constraints_is_rejected() {
+        // GIVEN: a table with CHECK constraints
+        let context = evolution_context(&[], true);
         let removed = UnmatchedField {
             field: field_with_id(1, &[]),
-            path: column(path),
+            path: column("c"),
         };
 
-        // WHEN: the column is dropped
+        // WHEN: a column is dropped
         let result = validate_removed_field(&context, &removed);
 
         // THEN: the drop is rejected
         let error = result.unwrap_err().to_string();
-        assert!(error.contains(error_contains), "{error}");
+        assert!(error.contains("CHECK constraints"), "{error}");
     }
 
-    #[rstest]
-    #[case::stats_column(&["c"], false, "c", "d", "delta.dataSkippingStatsColumns")]
-    #[case::struct_with_a_stats_column(&["S.A"], false, "s", "t", "delta.dataSkippingStatsColumns")]
-    #[case::nested_stats_column(&["s.a"], false, "s.a", "s.b", "delta.dataSkippingStatsColumns")]
-    #[case::renamed_parent_and_child(
-        &["s.a"],
-        false,
-        "s.a",
-        "t.b",
-        "delta.dataSkippingStatsColumns"
-    )]
-    #[case::check_constraints(&[], true, "c", "d", "CHECK constraints")]
-    fn renaming_a_protected_column_is_rejected(
-        #[case] stats_columns: &[&str],
-        #[case] has_check_constraints: bool,
-        #[case] before: &str,
-        #[case] after: &str,
-        #[case] error_contains: &str,
-    ) {
-        // GIVEN: a table with these stats columns and CHECK constraints
-        let stats_columns: Vec<_> = stats_columns.iter().map(|c| column(c)).collect();
-        let context = evolution_context(&stats_columns, has_check_constraints);
-        let (before, after) = (column(before), column(after));
+    #[test]
+    fn renaming_a_column_on_a_table_with_check_constraints_is_rejected() {
+        // GIVEN: a table with CHECK constraints
+        let context = evolution_context(&[], true);
         let update = UpdatedField {
-            before: field_with_id(1, &[]).with_name(before.path().last().unwrap()),
-            after: field_with_id(1, &[]).with_name(after.path().last().unwrap()),
-            before_path: before,
-            path: after,
+            before: field_with_id(1, &[]),
+            after: field_with_id(1, &[]).with_name("d"),
+            before_path: column("c"),
+            path: column("d"),
             changes: vec![FieldChangeKind::Renamed],
         };
 
-        // WHEN: the column is renamed
+        // WHEN: a column is renamed
         let result = validate_rename(&context, &update);
 
         // THEN: the rename is rejected
         let error = result.unwrap_err().to_string();
-        assert!(error.contains(error_contains), "{error}");
+        assert!(error.contains("CHECK constraints"), "{error}");
+    }
+
+    /// A table with `c` (ID 1), `x` (ID 2), and a struct `s` (ID 3) with a field `a` (ID 4).
+    /// `c` and `s` take the given names, or are absent for `None`.
+    fn stats_table(c: Option<&str>, s: Option<(&str, &str)>) -> StructType {
+        let with_id = |name: &str, id: i64, data_type: DataType| {
+            StructField::nullable(name, data_type).add_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(id),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String(format!("col-{id}")),
+                ),
+            ])
+        };
+        let c = c.map(|name| with_id(name, 1, DataType::STRING));
+        let s = s.map(|(parent, child)| {
+            let inner = StructType::try_new([with_id(child, 4, DataType::STRING)]).unwrap();
+            with_id(parent, 3, inner.into())
+        });
+        let x = Some(with_id("x", 2, DataType::STRING));
+        StructType::try_new([c, x, s].into_iter().flatten()).unwrap()
+    }
+
+    #[rstest]
+    #[case::unchanged(&["c", "s.a"], stats_table(Some("c"), Some(("s", "a"))), None)]
+    #[case::unchanged_keeps_the_stored_case(
+        &["C", "S.A"],
+        stats_table(Some("c"), Some(("s", "a"))),
+        None
+    )]
+    #[case::rename(&["c", "x"], stats_table(Some("d"), Some(("s", "a"))), Some(&["d", "x"][..]))]
+    #[case::rename_parent(&["s.a"], stats_table(Some("c"), Some(("t", "a"))), Some(&["t.a"][..]))]
+    #[case::rename_child(&["s.a"], stats_table(Some("c"), Some(("s", "b"))), Some(&["s.b"][..]))]
+    #[case::rename_struct_entry(&["s"], stats_table(Some("c"), Some(("t", "a"))), Some(&["t"][..]))]
+    #[case::rename_matches_any_case(
+        &["S.A"],
+        stats_table(Some("c"), Some(("t", "a"))),
+        Some(&["t.a"][..])
+    )]
+    #[case::drop(&["c", "x"], stats_table(None, Some(("s", "a"))), Some(&["x"][..]))]
+    #[case::drop_parent(&["s.a", "x"], stats_table(Some("c"), None), Some(&["x"][..]))]
+    #[case::drop_every_stats_column(&["c"], stats_table(None, Some(("s", "a"))), Some(&[][..]))]
+    #[case::unresolved_entry_stays(
+        &["missing", "c"],
+        stats_table(Some("d"), Some(("s", "a"))),
+        Some(&["missing", "d"][..])
+    )]
+    fn stats_columns_follow_drops_and_renames(
+        #[case] stats_columns: &[&str],
+        #[case] evolved: StructType,
+        #[case] expected: Option<&[&str]>,
+    ) {
+        // GIVEN: a table whose `delta.dataSkippingStatsColumns` names `stats_columns`
+        let current = stats_table(Some("c"), Some(("s", "a")));
+        let stats_columns: Vec<_> = stats_columns.iter().map(|c| column(c)).collect();
+
+        // WHEN: the schema changes to `evolved`
+        let result = evolve_stats_columns(&current, &evolved, &stats_columns);
+
+        // THEN: the list follows the columns by ID
+        let expected = expected.map(|columns| columns.iter().map(|c| column(c)).collect());
+        assert_eq!(result, expected);
     }
 
     #[test]
