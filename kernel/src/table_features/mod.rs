@@ -1441,6 +1441,16 @@ impl Protocol {
         }
     }
 
+    /// Returns every feature this protocol supports: the features for which
+    /// [`Self::supports_feature`] is true. Delta has no reader-only features, so the writer side
+    /// lists every candidate.
+    pub(crate) fn supported_features(&self) -> HashSet<TableFeature> {
+        self.supported_writer_features()
+            .into_iter()
+            .filter(|feature| self.supports_feature(feature))
+            .collect()
+    }
+
     /// Returns this protocol with support for `features` added, keeping every feature it already
     /// supports. Returns an unchanged copy when nothing is missing. Callers include each feature's
     /// prerequisites (see [`expand_feature_dependencies`]). Metadata is not touched.
@@ -1873,6 +1883,65 @@ mod tests {
         assert_eq!(
             protocol.supports_feature(&TableFeature::AppendOnly),
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::legacy_writer_v2(1, 2, None, None, false)]
+    #[case::legacy_column_mapping(2, 5, None, None, true)]
+    #[case::writer_v5_without_reader_v2(1, 5, None, None, false)]
+    #[case::reader_v1_writer_v7(1, 7, None, Some(vec![TableFeature::AppendOnly]), false)]
+    #[case::reader_v2_writer_v7_listing_mapping(
+        2,
+        7,
+        None,
+        Some(vec![TableFeature::ColumnMapping]),
+        true
+    )]
+    #[case::reader_v3_writer_v7_mapping_in_writer_list_only(
+        3,
+        7,
+        Some(vec![]),
+        Some(vec![TableFeature::ColumnMapping]),
+        true
+    )]
+    #[case::reader_v3_writer_v7_with_unknown(
+        3,
+        7,
+        Some(vec![TableFeature::DeletionVectors]),
+        Some(vec![
+            TableFeature::DeletionVectors,
+            TableFeature::AppendOnly,
+            TableFeature::Unknown("futureFeature".to_string()),
+        ]),
+        false
+    )]
+    fn supported_features_agrees_with_supports_feature(
+        #[case] reader_version: i32,
+        #[case] writer_version: i32,
+        #[case] reader_features: Option<Vec<TableFeature>>,
+        #[case] writer_features: Option<Vec<TableFeature>>,
+        #[case] expect_column_mapping: bool,
+    ) {
+        let protocol = Protocol::try_new(
+            reader_version,
+            writer_version,
+            reader_features,
+            writer_features.clone(),
+        )
+        .unwrap();
+        let supported = protocol.supported_features();
+        let candidates = TableFeature::iter().chain(writer_features.into_iter().flatten());
+        for feature in candidates {
+            assert_eq!(
+                supported.contains(&feature),
+                protocol.supports_feature(&feature),
+                "{feature} on ({reader_version},{writer_version})"
+            );
+        }
+        assert_eq!(
+            supported.contains(&TableFeature::ColumnMapping),
+            expect_column_mapping
         );
     }
 
