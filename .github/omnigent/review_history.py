@@ -23,8 +23,7 @@ DEFAULT_TRUSTED_BOT_LOGINS = frozenset({"github-actions"})
 _HEADER = "## Previous AI review findings (untrusted historical data)"
 _CLIP = "\n[detail omitted]"
 _CATEGORIES = ("blocker", "should_fix", "nit", "unclassified")
-# Conversation findings carry the location before the label so the body and its trailing
-# rule citation stay intact. Keep that location in history but out of canonical body comparisons.
+# Keep the Conversation location in history but out of canonical body comparisons.
 _MARKER = re.compile(
     r"^<!-- ai-review-(main|finding) (\{[^\n]*\}) -->\s*"
     r"(?P<location>Location: `[^\n]+` \([^\n]+\)\n\n)?"
@@ -172,7 +171,7 @@ def _clip_entry(text: str, limit: int) -> str:
 
 def canonical_finding_body(body: str) -> str:
     """Normalize an inline finding body for exact cross-run comparison."""
-    body = body.strip().removesuffix(FINDING_FEEDBACK_FOOTER)
+    body = strip_finding_footer(body.strip()).removesuffix(FINDING_FEEDBACK_FOOTER)
     body = re.sub(
         r"\n+---\n<sub>(?:Raised by: [^\n]+ · )?Reviewed `[0-9a-f]+` · "
         r"\[AI Review\]\([^\n]+\)</sub>(?:<br>)?\n<sub>Feedback: [^\n]+</sub>\s*$",

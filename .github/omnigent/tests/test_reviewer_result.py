@@ -12,7 +12,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
-    from reviewer_result import validate_result, validate_reviewer_result
+    from reviewer_result import observed_rules, validate_result, validate_reviewer_result
 finally:
     sys.path.pop(0)
 
@@ -134,6 +134,30 @@ class ReviewerResultTest(unittest.TestCase):
                 self.assertEqual(record.call_args.kwargs["rules"], {rule: 2})
                 self.assertEqual(record.call_args.kwargs["unassigned"], 2)
                 self.assertNotIn("UNKNOWN_RULE", str(record.call_args))
+
+    def test_only_one_unambiguous_valid_attempt_supports_a_link(self):
+        role = "delta-protocol-reviewer"
+        reply = json.dumps({"findings": [CANDIDATE], "coverage_gaps": []})
+        valid = event(reply, role)
+        # GIVEN: Redelivery retains the child ID. A retry starts a fresh session.
+        for attempts, count in (
+            ([], 0), ([valid, valid], 1), ([valid, event(CLEAN, role)], 0),
+            ([event("bad", role), event(reply, role, "retry")], 1),
+            ([valid, event(reply, role, "retry")], 0), ([event(reply, role, None)], 0),
+        ):
+            with self.subTest(attempts=attempts), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "events"
+                with patch.dict(os.environ, REVIEW_METRICS=str(path)):
+                    # WHEN: The real hook sees every delivery before the publisher reads the log.
+                    for attempt in attempts:
+                        validate_reviewer_result(attempt)
+
+                    # THEN: Never combine retries or trust an incomplete log.
+                    key = (role, CANDIDATE["rule_id"])
+                    self.assertEqual(observed_rules(), {key: count} if count else {})
+                    with path.open("a") as stream:
+                        stream.write("{")
+                    self.assertEqual(observed_rules(), {})
 
     def test_validate_before_preview_and_identify_redelivery_separately_from_retry(self):
         # GIVEN: The preview ends in a string before the only serious finding.

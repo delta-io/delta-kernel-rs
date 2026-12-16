@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from typing import Any
 
+from prepare_reviewer import RULE_NAME, rule_assignments
 from review_diff import HUNK_HEADER, file_sections
 from review_publish import parse_finding_id
 from reviewer_result import decode_json, validate_coordinates
@@ -38,7 +39,7 @@ def validate_report(text: str) -> dict[str, Any]:
     counts = Counter()
     for finding in report["findings"]:
         if not isinstance(finding, dict) or finding.keys() != {
-            "id", "path", "line", "side", "body"
+            "id", "path", "line", "side", "body", "sources"
         }:
             raise ValueError("Invalid finding fields")
         severity, number = parse_finding_id(finding["id"])
@@ -48,16 +49,16 @@ def validate_report(text: str) -> dict[str, Any]:
         validate_coordinates(finding)
         if finding["path"] is not None:
             _validate_text(finding["path"])
-        _validate_text(finding["body"], limit=_MAX_BODY_CHARS)
+        _validate_finding(finding)
 
     for index, note in enumerate(report["out_of_scope"], 1):
-        if not isinstance(note, dict) or note.keys() != {"id", "severity", "body"}:
+        if not isinstance(note, dict) or note.keys() != {"id", "severity", "body", "sources"}:
             raise ValueError("Invalid out-of-scope fields")
         if note["id"] != f"OutOfScope{index}" or note["severity"] not in (
             "Blocker", "Should Fix", "Nit"
         ):
             raise ValueError("Invalid out-of-scope ID or severity")
-        _validate_text(note["body"], limit=_MAX_BODY_CHARS)
+        _validate_finding(note)
     return report
 
 
@@ -67,16 +68,18 @@ def inline_prompt_instructions(marker: str) -> str:
         "assessment": "The assertion can miss a regression. The helper issue predates this change.",
         "findings": [{
             "id": "ShouldFix1", "path": "kernel/src/example.rs", "line": 81, "side": "RIGHT",
+            "sources": [{"reviewer": "test-coverage-reviewer", "rule_id": None}],
             "body": (
-                "An unrelated error passes the test.\n\nRaised by: test-coverage-reviewer\n"
+                "An unrelated error passes the test.\n\n"
                 "Explanation: The assertion accepts any error.\n"
                 "Suggested fix: Check the expected error variant."
             ),
         }],
         "out_of_scope": [{
             "id": "OutOfScope1", "severity": "Should Fix",
+            "sources": [{"reviewer": "maintainer-claude-reviewer", "rule_id": None}],
             "body": (
-                "The helper drops a read error.\n\nRaised by: maintainer-claude-reviewer\n"
+                "The helper drops a read error.\n\n"
                 "Explanation: The failure reproduces on the base in unchanged helper code.\n"
                 "Suggested fix: Propagate the error in a follow-up."
             ),
@@ -100,6 +103,9 @@ using [] for an empty group. Include each retained finding exactly once.
   location fits. Preserve the actual evidence location in the body.
 - out_of_scope: use OutOfScope1, OutOfScope2, etc. Set severity to Blocker, Should Fix or Nit.
   Include the location and scope rationale in the body.
+
+- sources: for each finding and note, list every distinct first-pass reviewer and primary
+  rule_id pair, using null for a general finding. Python writes the attribution and links.
 
 Number records consecutively from 1 per ID prefix with no leading zeros. Use Markdown within
 each nonempty body (up to {_MAX_BODY_CHARS} characters). Keep the entire JSON object within
@@ -174,6 +180,21 @@ def diff_sections(diff: str) -> dict[str, str]:
         if path is not None:
             sections[path] = section
     return sections
+
+
+def _validate_finding(finding: dict) -> None:
+    _validate_text(finding["body"], limit=_MAX_BODY_CHARS)
+    sources = finding["sources"]
+    if not isinstance(sources, list) or not sources:
+        raise ValueError("Expected at least one reporting reviewer")
+    for source in sources:
+        if not isinstance(source, dict) or source.keys() != {"reviewer", "rule_id"}:
+            raise ValueError("Invalid source fields")
+        role, rule = source["reviewer"], source["rule_id"]
+        if not isinstance(role, str) or role not in rule_assignments():
+            raise ValueError("Unknown first-pass reviewer")
+        if rule is not None and not (isinstance(rule, str) and RULE_NAME.fullmatch(rule)):
+            raise ValueError("Invalid rule name")
 
 
 def _validate_text(value: Any, *, limit: int = _MAX_REPORT_CHARS) -> None:

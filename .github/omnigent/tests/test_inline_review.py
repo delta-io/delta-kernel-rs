@@ -29,6 +29,7 @@ def _load_module(name):
     return module
 
 
+GENERAL = [{"reviewer": "docs-reviewer", "rule_id": None}]
 SHARED_DIR = Path(__file__).parents[1] / "reviewer" / "shared"
 _PREPARE_REVIEWER = _load_module("prepare_reviewer")
 
@@ -164,7 +165,8 @@ class InlineReviewTest(unittest.TestCase):
         text = self.review_publish.extract_marked_review(prompt, marker)
         report = self.inline_review.validate_report(text)
         publisher = _load_module("finding_publication")
-        discussions = publisher.collect_findings(report)
+        publisher.finalize_report(report, "example/project", "a" * 40, {})
+        discussions = report["findings"]
         check = publisher.complete_review(report)
 
         # THEN: Both records reach the Check and only the in-scope one gets a discussion.
@@ -172,7 +174,8 @@ class InlineReviewTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in report["out_of_scope"]], ["OutOfScope1"])
         self.assertIn(report["assessment"], check)
         for finding in report["findings"] + report["out_of_scope"]:
-            self.assertIn("Raised by:", finding["body"])
+            self.assertNotIn("Raised by:", finding["body"])
+            self.assertIn("Raised by: " + finding["sources"][0]["reviewer"], check)
             self.assertEqual(check.count(finding["body"]), 1)
         self.assertNotIn("AI_REVIEW_", check)
 
@@ -202,19 +205,19 @@ class InlineReviewTest(unittest.TestCase):
 
         # WHEN: Simulate the orchestrator's single confirmed candidate and an unrelated note.
         body = (
-            f"{candidate['issue']}\n\nRaised by: {', '.join(reporters)}\n"
-            f"Explanation: {candidate['evidence']}\nSuggested fix: {candidate['fix']}\n"
-            "Rule: LATEST_ACTION_PER_LOGICAL_FILE"
+            f"{candidate['issue']}\n\nExplanation: {candidate['evidence']}\n"
+            f"Suggested fix: {candidate['fix']}"
         )
         finding = {key: candidate[key] for key in ("path", "line", "side")}
-        finding.update(id="Blocker1", body=body)
+        sources = [{"reviewer": role, "rule_id": name} for role, name in reporters.items()]
+        finding.update(id="Blocker1", body=body, sources=sources)
         marker = "b" * 32
         data = {
             "assessment": "One replay defect.",
             "findings": [finding],
             "out_of_scope": [{
                 "id": "OutOfScope1", "severity": "Should Fix",
-                "body": "The unchanged helper drops a read error on the base.",
+                "body": "The unchanged helper drops a read error on the base.", "sources": GENERAL,
             }],
         }
         raw = (
@@ -226,13 +229,26 @@ class InlineReviewTest(unittest.TestCase):
         publisher = _load_module("finding_publication")
 
         # THEN: Only the merged replay defect gets a discussion. The Check keeps both issues.
-        findings = publisher.collect_findings(report)
+        publisher.finalize_report(report, "example/project", "b" * 40,
+                                  {("delta-protocol-reviewer", "LATEST_ACTION_PER_LOGICAL_FILE"): 1})
+        findings = report["findings"]
         self.assertEqual([f["body"] for f in findings], [body])
         check = publisher.complete_review(report)
         self.assertEqual(check.count(body), 1)
         self.assertIn("unchanged helper", check)
-        canonical = _load_module("review_history").canonical_finding_body
-        self.assertIn("latest_action_per_logical_file", canonical(body))
+        self.assertIn(", ".join(reporters), check)
+        self.assertEqual(check.count("[LATEST_ACTION_PER_LOGICAL_FILE]"), 1)
+
+    def test_sources_require_known_first_pass_roles_and_nullable_names(self):
+        source = GENERAL[0]
+        for invalid in (None, {}, [], [None], [dict(source, url="untrusted")],
+                        [{"reviewer": "docs-reviewer"}], [dict(source, reviewer=[])],
+                        [dict(source, reviewer="invented")], [dict(source, reviewer="disprove-reviewer")],
+                        [dict(source, rule_id="rule_01")], [dict(source, rule_id=12)]):
+            note = dict(id="OutOfScope1", severity="Nit", body="A note.", sources=invalid)
+            report = dict(assessment="Review.", findings=[], out_of_scope=[note])
+            with self.subTest(sources=invalid), self.assertRaises(ValueError):
+                self.inline_review.validate_report(json.dumps(report))
 
     def test_reviewer_contract_matches_configured_prompt(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
@@ -244,7 +260,7 @@ class InlineReviewTest(unittest.TestCase):
                 self.assertNotIn("prompt", config)
                 self.assertTrue(_configured_prompt(config_path))
 
-        for policy in ("assessment", "at most three", "Raised by:", "Rule: <NAME>"):
+        for policy in ("assessment", "at most three", "`sources`", "`rule_id`"):
             self.assertIn(policy, contract)
         for redundant in ("### Blocker 1", "AI_REVIEW_START_", "AI_REVIEW_INLINE_", '"findings":'):
             self.assertNotIn(redundant, contract)
@@ -643,6 +659,7 @@ class InlineReviewTest(unittest.TestCase):
         findings = [
             {
                 "id": f"{severity}{index}", "path": None, "line": None, "side": None,
+                "sources": GENERAL,
                 "body": 'A "quoted" claim.\n\n```markdown\n### Blocker 9\n```\n非 ASCII',
             }
             for index in range(1, 16)
@@ -654,7 +671,7 @@ class InlineReviewTest(unittest.TestCase):
     def test_character_limits_include_json_and_apply_to_decoded_bodies(self) -> None:
         # GIVEN: A body at its own limit, with enough assessment text to fill the report.
         validate = self.inline_review.validate_report
-        note = {"id": "OutOfScope1", "severity": "Nit", "body": "界" * 10_000}
+        note = {"id": "OutOfScope1", "severity": "Nit", "body": "界" * 10_000, "sources": GENERAL}
         report = {"assessment": "", "findings": [], "out_of_scope": [note]}
         report["assessment"] = "a" * (60_000 - len(json.dumps(report, ensure_ascii=False)))
 
@@ -687,8 +704,9 @@ class InlineReviewTest(unittest.TestCase):
             "x\x01", "x\r", "x\ud800", "<!-- AI_REVIEW_INCOMPLETE -->",
             "<!-- ai-review-revision base=x head=y -->", "<!--AI-Review-main {} -->",
         ):
-            finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.")
-            note = dict(id="OutOfScope1", severity="Should Fix", body="Separate issue.")
+            finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.",
+                           sources=GENERAL)
+            note = dict(id="OutOfScope1", severity="Should Fix", body="Separate issue.", sources=GENERAL)
             report = dict(assessment="Reviewed.", findings=[finding], out_of_scope=[note])
             for record, field in (
                 (report, "assessment"), (finding, "body"), (finding, "path"), (note, "body"),
@@ -700,8 +718,9 @@ class InlineReviewTest(unittest.TestCase):
                 record[field] = original
 
     def test_malformed_record_rejects_the_entire_report(self) -> None:
-        finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.")
-        note = dict(id="OutOfScope1", severity="Should Fix", body="Separate issue.")
+        finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.",
+                           sources=GENERAL)
+        note = dict(id="OutOfScope1", severity="Should Fix", body="Separate issue.", sources=GENERAL)
         report = dict(assessment="Reviewed.", findings=[finding], out_of_scope=[note])
         bad_finding = [
             None, dict(finding, severity="Nit"), dict(finding, path="../unsafe"),

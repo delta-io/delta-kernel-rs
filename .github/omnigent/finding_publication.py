@@ -9,6 +9,7 @@ posting errors to the JSON file named by --output, /tmp/publication_record.json 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import re
@@ -18,10 +19,11 @@ from typing import Any
 
 import review_events
 from inline_review import diff_positions, diff_sections
+from prepare_reviewer import rule_assignments
 from review_history import canonical_finding_body
 from review_incremental import revision_marker
 from review_publish import (
-    BOT_MARKER, finding_label, format_finding, format_out_of_scope, format_review_summary,
+    BOT_MARKER, finding_label, format_attribution, format_finding, format_out_of_scope, format_review_summary,
     parse_finding_id,
 )
 
@@ -89,11 +91,55 @@ def collect_findings(report: dict) -> list[dict[str, Any]]:
         fingerprint = hashlib.sha256(fingerprint_text.encode()).hexdigest()
         if existing := fingerprints.get(fingerprint):
             existing.setdefault("aliases", []).append(entry["id"])
+            existing["sources"].extend(entry["sources"])
             continue
         fingerprints[fingerprint] = {
-            **entry, "severity": severity, "body": body, "fingerprint": fingerprint,
+            **entry, "sources": list(entry["sources"]), "severity": severity,
+            "body": body, "fingerprint": fingerprint,
         }
     return list(fingerprints.values())
+
+
+def finalize_report(
+    report: dict, repository: str, reviewer_sha: str, observed: dict[tuple[str, str], int],
+) -> None:
+    """Consolidate aliases and resolve attribution once for every GitHub view."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or not re.fullmatch(
+        r"[a-f0-9]{40}", reviewer_sha
+    ):
+        raise ValueError("Invalid reviewer revision")
+    report["reviewer_sha"] = reviewer_sha
+    report["findings"] = collect_findings(report)
+    entries = report["findings"] + report["out_of_scope"]
+    claims = Counter()
+    for entry in entries:
+        # A second report of the same issue cannot consume another candidate.
+        claims.update({(s["reviewer"], s["rule_id"]) for s in entry["sources"]})
+
+    assignments = rule_assignments()
+    for entry in entries:
+        sources = []
+        links = {}
+        for source in entry["sources"]:
+            role, rule = source["reviewer"], source["rule_id"]
+            path = assignments[role].get(rule)
+            if rule is None:
+                status = "general"
+            elif not path:
+                # Keep untrusted names out of the hidden marker.
+                rule, status = None, "unassigned"
+            elif rule == "CONFIRMED_LINT_FIX":
+                status = "assessment_only"
+            elif claims[role, rule] > observed.get((role, rule), 0):
+                # Evidence cannot tell us which of several claims deserves the link.
+                status = "unsupported"
+            else:
+                status = "observed"
+                links[rule] = f"https://github.com/{repository}/blob/{reviewer_sha}/{path}"
+            checked = {"reviewer": role, "rule_id": rule, "status": status}
+            if checked not in sources:
+                sources.append(checked)
+        entry.update(sources=sources, rule_links=links)
 
 
 def _location(finding: dict) -> str:
@@ -116,7 +162,8 @@ def complete_review(report: dict) -> str:
     parts = [f"## Overall assessment\n\n{report['assessment']}"]
     parts.extend(
         f"### {finding_label(finding['id'])[1:-1]}\n\n{_location(finding)}{finding['body']}"
-        for finding in collect_findings(report)
+        f"\n\n{format_attribution(finding)}"
+        for finding in report["findings"]
     )
     if report["out_of_scope"]:
         parts.append(format_out_of_scope(report["out_of_scope"]))
@@ -138,10 +185,11 @@ def publish_findings(
         raise ValueError("invalid PR destination")
     if not run_url.startswith(f"https://github.com/{repository}/actions/runs/"):
         raise ValueError("invalid workflow run URL")
-    findings = collect_findings(report)
+    findings = report["findings"]
     errors = []
     record: dict[str, Any] = {
         "head_sha": head_sha, "run_url": run_url, "findings": findings,
+        "reviewer_sha": report["reviewer_sha"], "out_of_scope": report["out_of_scope"],
         "errors": errors, "complete": False, "main_url": None,
     }
     prefix = f"repos/{repository}"
@@ -215,7 +263,10 @@ def publish_findings(
                 or github_pr_patch_sections.get(finding["path"]) == pr_change_patch_sections.get(finding["path"])
             )
         )
-        metadata = {**source, "id": finding["id"], "fingerprint": finding["fingerprint"]}
+        metadata = {
+            **source, "id": finding["id"], "fingerprint": finding["fingerprint"],
+            "version": 2, "reviewer_sha": report["reviewer_sha"], "sources": finding["sources"],
+        }
         marker = (
             f"{BOT_MARKER}\n<!-- ai-review-finding {json.dumps(metadata, sort_keys=True)} -->\n"
         )
@@ -303,7 +354,7 @@ def _metadata(item: dict[str, Any], pattern: re.Pattern) -> dict[str, Any] | Non
         try:
             value = json.loads(match[1])
             return value if isinstance(value, dict) else None
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     return None
 

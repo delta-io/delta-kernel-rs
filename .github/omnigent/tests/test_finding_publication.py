@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
     import finding_publication
     from finding_publication import (
-        PublicationError, collect_findings, complete_review, publish_findings,
+        PublicationError, complete_review, finalize_report, publish_findings,
     )
     from review_history import canonical_finding_body
     from review_incremental import revision_marker
@@ -83,22 +83,35 @@ class FakeGitHub:
         return item.copy()
 
 
-def finding(finding_id="Nit1", body="A retained claim.", *, line=1):
+PROTOCOL = "delta-protocol-reviewer"
+RULE = "LATEST_ACTION_PER_LOGICAL_FILE"
+REVIEWER_SHA = "e" * 40
+
+
+def source(rule=None, role=PROTOCOL):
+    return {"reviewer": role, "rule_id": rule}
+
+
+def finding(finding_id="Nit1", body="A retained claim.", *, line=1, sources=None):
     return {
         "id": finding_id, "body": body, "line": line,
+        "sources": sources or [source(role="docs-reviewer")],
         "path": "file.rs" if line else None, "side": "RIGHT" if line else None,
     }
 
 
-def report(findings, assessment="Changes a call.", out_of_scope=None):
-    return {"assessment": assessment, "findings": findings, "out_of_scope": out_of_scope or []}
+def report(findings, assessment="Changes a call.", out_of_scope=None, observed=None):
+    data = {"assessment": assessment, "findings": findings, "out_of_scope": out_of_scope or []}
+    finalize_report(data, "example/project", REVIEWER_SHA, observed or {})
+    return data
 
 
-def publish(github, findings, *, assessment="Changes a call.", out_of_scope=None, **kwargs):
+def publish(github, findings, *, assessment="Changes a call.", out_of_scope=None,
+            observed=None, **kwargs):
     arguments = dict(
         github=github, repository="example/project", pr_number=1, head_sha=HEAD_SHA,
         run_url=RUN_URL, review_base_sha=BASE_SHA,
-        report=report(findings, assessment, out_of_scope),
+        report=report(findings, assessment, out_of_scope, observed),
         github_pr_patch=DIFF, pr_change_patch=DIFF, trusted_bot_logins=["github-actions"],
     )
     arguments.update(kwargs)
@@ -110,8 +123,9 @@ class FindingPublicationTest(unittest.TestCase):
         # GIVEN: A preexisting helper failure and an optional test regression need separate scopes.
         note = {
             "id": "OutOfScope1", "severity": "Should Fix",
+            "sources": [source(role="maintainer-claude-reviewer")],
             "body": (
-                "The helper drops read errors.\n\nRaised by: maintainer-claude-reviewer\n"
+                "The helper drops read errors.\n\n"
                 "Explanation: The helper and its callers are unchanged.\n"
                 "Suggested fix: Track at https://github.com/example/project/issues/123."
             ),
@@ -122,7 +136,7 @@ class FindingPublicationTest(unittest.TestCase):
                 # WHEN: Render the same report for the Check and publish the GitHub comments.
                 payload = report(findings, "One existing issue.", [note])
                 check = complete_review(payload)
-                record = publish(github, **payload)
+                record = publish(github, findings, report=payload)
 
                 # THEN: Only the in-scope regression contributes to the headline and gets a thread.
                 self.assertTrue(record["complete"], record["errors"])
@@ -378,74 +392,119 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertTrue(record["complete"])
         self.assertEqual(len(github.inline), 2)
 
-    def test_rule_citation_changes_reuse_existing_inline_and_conversation_comments(self):
-        for placement in ("inline", "conversation"):
-            with self.subTest(placement=placement):
-                # GIVEN: The changed-line location selects inline or conversation delivery.
+    def test_reused_numeric_discussions_keep_the_original_footer_and_current_links(self):
+        for line in (1, 42):
+            with self.subTest(line=line):
+                # GIVEN: A discussion from a numeric-rule review, with a legacy marker.
                 github = FakeGitHub()
-                line = 1 if placement == "inline" else 42
-                first = publish(github, [finding(line=line)])
+                first = publish(github, [finding("Blocker1", line=line)])
                 original = first["findings"][0]
-                for suffix in ("\n\nRule: rule_01", "\n\nRule: rule_02", ""):
-                    with self.subTest(suffix=suffix):
-                        entry = finding(body="A retained claim." + suffix, line=line)
-                        # WHEN: Its citation changes or disappears on a later review.
-                        record = publish(github, [entry], run_url=RUN_URL + "2")
-                        # THEN: The same comment and fingerprint are reused, without duplication.
-                        self.assertTrue(record["complete"], record["errors"])
-                        retained = record["findings"][0]
-                        self.assertEqual(retained["delivery"], "reused")
-                        self.assertEqual(retained["url"], original["url"])
-                        self.assertEqual(retained["fingerprint"], original["fingerprint"])
-                        self.assertEqual(retained["body"], entry["body"])
-                comments = github.inline if placement == "inline" else [
-                    item for item in github.issues if "<!-- ai-review-finding " in item["body"]
-                ]
-                self.assertEqual(len(comments), 1)
-
-    def test_rule_citation_survives_collection_and_visible_publication(self):
-        # GIVEN: A finding with evidence, attribution, and a rule citation.
-        body = (
-            "Claim.\n\nExplanation: Evidence.\n\nSuggested fix: use x.\n\n"
-            "Raised by: delta-protocol-reviewer\n\nRule: rule_01"
-        )
-        for placement in ("inline", "conversation"):
-            with self.subTest(placement=placement):
-                line = 1 if placement == "inline" else 42
-                github = FakeGitHub()
-                # WHEN: Its changed-line location selects inline or conversation delivery.
-                entries = [finding("ShouldFix1", body, line=line)]
-                record = publish(github, entries)
-                # THEN: The citation stays visible without changing the finding's identity.
-                self.assertTrue(record["complete"], record["errors"])
-                self.assertEqual(record["findings"][0]["body"], body)
-                comment = (
-                    github.inline if placement == "inline" else github.issues[1:]
-                )[0]["body"]
-                self.assertIn("**[Should Fix 1]** Claim.", comment)
-                self.assertIn("**Explanation:** Evidence.", comment)
-                self.assertIn("**Suggested fix:** use x.", comment)
-                self.assertIn("\n\nRule: rule_01\n\n---\n<sub>Raised by:", comment)
-                self.assertIn("Raised by: delta-protocol-reviewer · Reviewed", comment)
-                self.assertIn("<sub>Feedback:", comment)
-                self.assertIn(body, complete_review(report(entries)))
-                self.assertEqual(canonical_finding_body(comment), canonical_finding_body(body))
-                self.assertEqual(
-                    canonical_finding_body(comment),
-                    canonical_finding_body(body.removesuffix("\n\nRule: rule_01")),
+                comment = (github.inline or github.issues[1:])[0]
+                metadata = {"fingerprint": original["fingerprint"], "head_sha": HEAD_SHA}
+                comment["body"] = old = (
+                    f"{BOT_MARKER}\n<!-- ai-review-finding {json.dumps(metadata)} -->\n"
+                    "**[Blocker 1]** A retained claim.\n\nRule: rule_01"
                 )
 
-    def test_independent_findings_can_cite_the_same_rule(self):
+                # WHEN: Only the reporter and citation change, then the citation disappears.
+                for rule in (RULE, "ATOMIC_COMMIT", None):
+                    entry = finding("Blocker1", line=line, sources=[source(rule)])
+                    observed = {(PROTOCOL, rule): 1}
+                    record = publish(github, [entry], observed=observed, run_url=RUN_URL + "2")
+
+                    # THEN: Keep the original URL and body. Refresh only the current review.
+                    retained, = record["findings"]
+                    self.assertEqual(retained["delivery"], "reused")
+                    self.assertEqual(retained["url"], original["url"])
+                    self.assertEqual(comment["body"], old)
+                    self.assertEqual(len(github.inline) + len(github.issues), 3)
+                    main = github.issues[-1]["body"]
+                    self.assertIn("existing thread", main)
+                    for body in (main, complete_review(report([entry], observed=observed))):
+                        self.assertEqual("Rule: " in body, bool(rule))
+                        if rule:
+                            self.assertIn(f"[{rule}]", body)
+
+    def test_aliases_combine_distinct_reporters_and_corroborated_rules(self):
+        # GIVEN: Two copies of one issue carry overlapping sources.
+        body = "Claim.\n\nExplanation: Evidence.\n\nSuggested fix: use x."
         entries = [
-            finding("Nit1", "First defect.\n\nRule: rule_01"),
-            finding("Nit2", "Second defect.\n\nRule: rule_01"),
-            finding("Nit3", "General finding."),
+            finding("ShouldFix1", body, sources=[source(RULE)]),
+            finding("ShouldFix2", body, sources=[
+                source(RULE), source("FILE_STATISTICS"), source(role="maintainer-codex-reviewer"),
+            ]),
         ]
+        observed = {(PROTOCOL, RULE): 1, (PROTOCOL, "FILE_STATISTICS"): 1}
+
+        # WHEN: Publish the consolidated finding once.
         github = FakeGitHub()
-        record = publish(github, entries)
-        self.assertTrue(record["complete"], record["errors"])
-        self.assertEqual(len(record["findings"]), 3)
-        self.assertEqual(len(github.inline), 3)
+        record = publish(github, entries, observed=observed)
+
+        # THEN: Only the visible rule links carry URLs. The marker carries trusted scalar fields.
+        self.assertTrue(record["complete"])
+        entry, = record["findings"]
+        self.assertEqual(entry["aliases"], ["ShouldFix2"])
+        comment, = github.inline
+        marker = finding_publication._metadata(comment, finding_publication._FINDING_MARKER)
+        self.assertEqual(marker["version"], 2)
+        self.assertEqual(marker["reviewer_sha"], REVIEWER_SHA)
+        self.assertEqual(marker["sources"], [
+            dict(source(RULE), status="observed"), dict(source("FILE_STATISTICS"), status="observed"),
+            dict(source(role="maintainer-codex-reviewer"), status="general"),
+        ])
+        visible = comment["body"].split("-->\n")[-1]
+        self.assertIn("**Explanation:** Evidence.", visible)
+        self.assertIn("**Suggested fix:** use x.", visible)
+        self.assertIn("Raised by: delta-protocol-reviewer, maintainer-codex-reviewer", visible)
+        self.assertIn(f"Reviewed `{HEAD_SHA[:8]}`", visible)
+        self.assertIn("<sub>Feedback:", visible)
+        for view in (visible, github.issues[0]["body"],
+                     complete_review(report(entries, observed=observed))):
+            for name in (RULE, "FILE_STATISTICS"):
+                self.assertEqual(view.count(f"[{name}]"), 1)
+        self.assertEqual(canonical_finding_body(comment["body"]), canonical_finding_body(body))
+
+    def test_overclaim_withholds_all_affected_links_without_dropping_issues(self):
+        entries = [finding("Nit1", "First defect.", sources=[source(RULE)]),
+                   finding("Nit2", "Second defect.", sources=[source(RULE)])]
+        for count in (0, 1, 2):
+            with self.subTest(count=count):
+                observed = {(PROTOCOL, RULE): count}
+                github = FakeGitHub()
+                record = publish(github, entries, observed=observed)
+                self.assertEqual(len(github.inline), 2)
+                self.assertNotIn("Key findings", github.issues[0]["body"])
+                for entry in record["findings"]:
+                    self.assertEqual(entry["sources"][0]["status"],
+                                     "observed" if count == 2 else "unsupported")
+                check = complete_review(report(entries, observed=observed))
+                self.assertEqual(check.count(f"[{RULE}]"), 2 if count == 2 else 0)
+
+    def test_notes_share_the_available_candidates_and_keep_their_own_severity(self):
+        note = dict(id="OutOfScope1", severity="Blocker", body="Existing issue.",
+                    sources=[source(RULE)])
+        observed = {(PROTOCOL, RULE): 1}
+        for findings in ([], [finding(sources=[source(RULE)])]):
+            github = FakeGitHub()
+            payload = report(findings, out_of_scope=[note.copy()], observed=observed)
+            publish(github, findings, report=payload)
+            for view in (github.issues[0]["body"], complete_review(payload)):
+                self.assertIn("OutOfScope 1 (Blocker)", view)
+                self.assertEqual(f"[{RULE}]" in view, not findings)
+
+    def test_prose_unknown_names_wrong_owner_and_lint_never_supply_links(self):
+        for item in (source(), source("MADE_UP"), source(RULE, "docs-reviewer"),
+                     source("CONFIRMED_LINT_FIX", "maintainer-claude-reviewer")):
+            with self.subTest(item=item):
+                entry = finding(body=f"A typo in {RULE}.", sources=[item])
+                github = FakeGitHub()
+                observed = {(item["reviewer"], item["rule_id"]): 1}
+                record = publish(github, [entry], observed=observed)
+                self.assertTrue(record["complete"])
+                comment = github.inline[0]["body"]
+                self.assertIn(entry["body"], comment)
+                self.assertNotIn("MADE_UP", comment)
+                self.assertNotIn("Rule:", comment)
 
     def test_complete_paged_history_prevents_a_duplicate_after_first_page(self):
         github = FakeGitHub()
@@ -472,8 +531,8 @@ class FindingPublicationTest(unittest.TestCase):
             "user": {"login": "github-actions[bot]", "type": "Bot"},
             "body": f'{BOT_MARKER}\n<!-- ai-review-finding {{"fingerprint":"{fingerprint}"}} -->',
         })
-        # WHEN: The current finding adds reviewer attribution and a citation.
-        entry = finding(body="A retained claim.\n\nRaised by: docs-reviewer\n\nRule: rule_01")
+        # WHEN: The current finding adds a structured source.
+        entry = finding()
         record = publish(github, [entry])
         # THEN: The URL stays authoritative even across report formats.
         self.assertEqual(record["findings"][0]["delivery"], "reused")
@@ -482,17 +541,18 @@ class FindingPublicationTest(unittest.TestCase):
 
     def test_visible_explanation_and_fix_preserve_attribution_and_finding_identity(self):
         bodies = (
-            "Claim.\n\nEvidence.\n\nRaised by: protocol-reviewer\n\nSuggested fix: use x.",
-            "Claim.\n\nExplanation: Evidence.\n\nSuggested fix: use x.\n\nRaised by: protocol-reviewer",
+            "Claim.\n\nEvidence.\n\nSuggested fix: use x.",
+            "Claim.\n\nExplanation: Evidence.\n\nSuggested fix: use x.",
         )
         for body in bodies:
             with self.subTest(body=body):
-                comment = format_finding(finding(body=body), head_sha=HEAD_SHA, main_url=RUN_URL)
+                entry = report([finding(body=body, sources=[source()])])["findings"][0]
+                comment = format_finding(entry, head_sha=HEAD_SHA, main_url=RUN_URL)
                 self.assertNotIn("<details>", comment)
                 self.assertIn("**Explanation:**", comment)
                 self.assertIn("Evidence.", comment)
                 self.assertIn("**Suggested fix:** use x.", comment)
-                self.assertIn("<sub>Raised by: protocol-reviewer · Reviewed", comment)
+                self.assertIn("<sub>Raised by: delta-protocol-reviewer · Reviewed", comment)
                 self.assertIn("</sub>\n<sub>Feedback:", comment)
                 self.assertEqual(canonical_finding_body(comment), canonical_finding_body(body))
                 previous_footer = comment.replace("</sub>\n<sub>Feedback:", "</sub><br>\n<sub>Feedback:")
@@ -500,8 +560,9 @@ class FindingPublicationTest(unittest.TestCase):
 
     def test_finding_fields_inside_code_examples_are_not_reformatted_or_moved(self):
         example = "```text\nRaised by: example\nSuggested fix: example\n```"
-        body = f"Claim.\n\n{example}\n\nSuggested fix: use x.\n\nRaised by: docs-reviewer"
-        comment = format_finding(finding(body=body), head_sha=HEAD_SHA, main_url=RUN_URL)
+        body = f"Claim.\n\n{example}\n\nSuggested fix: use x."
+        entry = report([finding(body=body)])["findings"][0]
+        comment = format_finding(entry, head_sha=HEAD_SHA, main_url=RUN_URL)
         self.assertIn(example, comment)
         self.assertIn("<sub>Raised by: docs-reviewer · Reviewed", comment)
         self.assertEqual(canonical_finding_body(comment), canonical_finding_body(body))
@@ -520,7 +581,7 @@ class FindingPublicationTest(unittest.TestCase):
                                     ("ShouldFix1", "Should Fix 1"), ("Nit1", "Nit 1")):
             with self.subTest(finding_id=finding_id):
                 payload = report([finding(finding_id)], "Assessment.")
-                entries = collect_findings(payload)
+                entries = payload["findings"]
                 self.assertEqual([item["id"] for item in entries], [finding_id])
                 check = complete_review(payload)
                 self.assertIn("## Overall assessment\n\nAssessment.", check)

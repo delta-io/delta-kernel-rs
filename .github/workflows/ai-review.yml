@@ -1250,7 +1250,8 @@ jobs:
           import sys
 
           sys.path.insert(0, ".github/omnigent")
-          from finding_publication import complete_review
+          from finding_publication import complete_review, finalize_report
+          from reviewer_result import observed_rules
           from inline_review import validate_report
           from review_incremental import publication_findings
           from review_events import record, roles
@@ -1327,6 +1328,7 @@ jobs:
                   f"(https://github.com/{repository}/compare/{review_base}...{head}).\n\n"
                   + report["assessment"]
               )
+          finalize_report(report, repository, os.environ["GITHUB_SHA"], observed_rules())
           pathlib.Path("/tmp/review_report.json").write_text(json.dumps(report))
           # Preserve a readable Check even if App authentication or publication fails.
           pathlib.Path("/tmp/review_output.txt").write_text(complete_review(report) + "\n")

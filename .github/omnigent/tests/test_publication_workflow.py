@@ -82,10 +82,17 @@ class PublicationWorkflowTest(unittest.TestCase):
                 "assessment": "The mode needs correction.",
                 "findings": [{
                     "id": "ShouldFix1", "path": "file.rs", "line": 1, "side": "RIGHT",
-                    "body": f"{claim}\n\nRaised by: {attribution}\nExplanation: Duplicate mode."
-                            "\nSuggested fix: Reuse the selected mode.\n\nRule: rule_01",
+                    "body": f"{claim}\n\nExplanation: Duplicate mode."
+                            "\nSuggested fix: Reuse the selected mode.",
+                    "sources": [
+                        {"reviewer": "maintainer-claude-reviewer", "rule_id": None},
+                        {"reviewer": "delta-protocol-reviewer", "rule_id": "ATOMIC_COMMIT"},
+                    ],
                 }],
-                "out_of_scope": [{"id": "OutOfScope1", "severity": "Should Fix", "body": note}],
+                "out_of_scope": [{
+                    "id": "OutOfScope1", "severity": "Should Fix", "body": note,
+                    "sources": [{"reviewer": "docs-reviewer", "rule_id": None}],
+                }],
             })
             (root / "review_scope.json").write_text('{"mode":"full"}')
             diff = (
@@ -97,6 +104,10 @@ class PublicationWorkflowTest(unittest.TestCase):
             (root / "trusted_bot_logins.json").write_text('["github-actions"]')
             output = root / "output"
             events = root / "events"
+            events.write_text(json.dumps({
+                "event": "result", "valid": True, "role": "delta-protocol-reviewer",
+                "attempt": "d" * 64, "rules": {"ATOMIC_COMMIT": 1},
+            }) + "\n")
             raw = root / "review_raw_output.txt"
 
             def run_step(name):
@@ -105,7 +116,7 @@ class PublicationWorkflowTest(unittest.TestCase):
                     cwd=repository, capture_output=True, text=True,
                     env={
                         "PATH": f"{root}:{os.environ['PATH']}", "FAKE_STATE": str(state),
-                        "HEAD_SHA": "a" * 40, "GITHUB_BASE_SHA": "b" * 40,
+                        "HEAD_SHA": "a" * 40, "GITHUB_BASE_SHA": "b" * 40, "GITHUB_SHA": "e" * 40,
                         "REVIEW_BASE_SHA": "b" * 40, "PR_NUMBER": "1", "REPO": "example/project",
                         "RUN_URL": "https://github.com/example/project/actions/runs/1",
                         "REVIEW_MARKER": marker, "GITHUB_OUTPUT": str(output),
@@ -151,15 +162,19 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertIn(finding["html_url"], main["body"])
             self.assertIn("ai-review-revision", main["body"])
             self.assertNotIn(note, finding["body"])
+            link = (f"[ATOMIC_COMMIT](https://github.com/example/project/blob/{'e' * 40}/"
+                    ".agents/rules/rule_atomic_commit.md)")
+            for body in (summary, finding["body"], main["body"]):
+                self.assertEqual(body.count(link), 1)
             for body in (summary, finding["body"]):
-                for value in (claim, "Rule: rule_01", attribution, "`file.rs:1` (head)"):
+                for value in (claim, attribution, "`file.rs:1` (head)"):
                     self.assertIn(value, body)
                 self.assertNotIn(marker, body)
                 self.assertNotIn('"findings":', body)
             observed = list(map(json.loads, events.read_text().splitlines()))
-            self.assertEqual(observed[0], dict(event="report", length=len(report), replays=1,
+            self.assertEqual(observed[1], dict(event="report", length=len(report), replays=1,
                                                findings=1, notes=1))
-            self.assertEqual(observed[2], dict(event="publication", complete=True))
+            self.assertEqual(observed[3], dict(event="publication", complete=True))
             self.assertEqual(observed[-1], dict(event="check", length=len(summary)))
             self.assertNotIn(claim, events.read_text())
             metrics = review_metrics.summary(observed)

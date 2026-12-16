@@ -11,7 +11,8 @@ from the trusted guidance snapshot.
   case. Link its lowercase `rule_<name>.md` file from the skill's `shared/` directory and include
   it once after `${applying_rules}` in the owning role. The independent Claude and Codex
   maintainers share ownership. Keep reviewer identity, common procedure, tool use and output
-  instructions outside the rule.
+  instructions outside the rule. Cite only an assigned rule that produced the finding. Python
+  links corroborated names to the reviewer revision.
 - Edit the [canonical role instructions](../../.agents/skills/delta-kernel-review/references/).
   Keep role-specific investigation and handoffs there. Share an instruction only when it applies
   to every role that includes it. Keep shared blocks free of nested includes.

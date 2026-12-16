@@ -590,7 +590,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 
 | Runner file | Writer | Consumer and purpose |
 | --- | --- | --- |
-| `$RUNNER_TEMP/ai-review.jsonl` | Preparation through publication | [Actions summary](../review_metrics.py) reports input sizes, attempts, validated output length, finding counts, Check length and publication status, then deletes the file. |
+| `$RUNNER_TEMP/ai-review.jsonl` | Preparation through publication | Validation checks observed rule counts. [Actions summary](../review_metrics.py) reports input sizes, attempts, validated output length, finding counts, Check length and publication status, then deletes the file. |
 | `/tmp/pr_meta.json` | GitHub fetch step | Task builder and range resolver read original metadata/description and commit identities. |
 | `/tmp/pr_history.json` | History fetch step | The selector checks completion markers. The formatter prepares untrusted history for all tasks. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
@@ -600,7 +600,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds root text and the scoped list for the two maintainer roles. |
 | `/tmp/review_raw_output.txt` | Model-run step | Validation step extracts the marked orchestrator report. |
-| `/tmp/review_report.json` | Validation step | Publication reads the validated report with any distinct stack range and adjusted deletion coordinates. |
+| `/tmp/review_report.json` | Validation step | Publication reads the validated report with resolved sources, any distinct stack range and adjusted deletion coordinates. |
 | `/tmp/review_output.txt` | Validation step | The Check reads the validated Markdown even if comment publication fails. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
 | `/tmp/check-summary.txt` | Range resolver or Check step | The unavailable Check and Conversation comment use the failure reason or a generic fallback. |
@@ -625,7 +625,7 @@ The main comment counts each final finding with a confirmed new or reused commen
 A comment URL establishes delivery, not correctness. Unconfirmed writes produce an explicit
 posting error instead of a successful count.
 
-The command writes finding IDs, severities, reviewed SHA, comment URLs and posting errors to
+The command writes finding IDs, severities, sources, revisions, comment URLs and posting errors to
 `/tmp/publication_record.json`. The Check Run includes all final findings from the validated
 report. Posting errors appear in the workflow log and main comment. The Check Run omits the
 comment-delivery summary.
@@ -650,7 +650,7 @@ hidden bot identifiers are omitted from this example.
 
 <details><summary>Key findings</summary>
 
-- **[Blocker 1]** [<one-line claim>](<finding comment URL>)
+- **[Blocker 1]** [<one-line claim>](<finding comment URL>) · Rule: [ATOMIC_COMMIT](<rule URL>)
 - **[Blocker 2]** [<one-line claim>](<finding comment URL>)
 - **[Should Fix 1]** [<one-line claim>](<finding comment URL>)
 
@@ -679,21 +679,28 @@ labels such as `[Should Fix 1]`.
 
 **Suggested fix:** <the proposed correction>
 
-Rule: LATEST_ACTION_PER_LOGICAL_FILE
-
 ---
-<sub>Raised by: <reviewer names> · Reviewed `<short SHA>` · [AI Review](<main URL>)</sub>
+<sub>Rule: [ATOMIC_COMMIT](<rule URL>)<br>Raised by: <reviewer names> · Reviewed `<short SHA>` · [AI Review](<main URL>)</sub>
 <sub>Feedback: react 👍 if helpful, 👎 if unhelpful or incorrect, or 👀 if out of scope.</sub>
 ```
 
-Rule-based findings cite the primary applicable rule by name. General findings omit it. Python preserves the citation from the finding `body` when rendering
-Markdown. Citations do not set severity, bypass checking, or establish
-that other rules passed. They are model-supplied references, without validation against a rule
-or its revision. Finding comparison ignores one trailing `Rule: rule_NN` line outside fenced
-code, after removing attribution and publication footers. Adding, changing, or removing that
-line therefore permits reuse of an existing comment. Reuse leaves the original comment body and
-citation unchanged; the current citation remains in the new report. A rule ID does not identify a
-defect; independent findings can cite the same rule.
+Each final finding and out-of-scope note has a `sources` array. Each entry pairs a first-pass
+`reviewer` with its primary `rule_id` or null. Python combines sources on duplicate findings and
+shows each reporter once. A general observation can contribute without a rule.
+
+The [result hook](../reviewer_result.py) counts distinct candidates for each assigned rule
+under the runtime sender. It records unassigned citations separately and accepts the underlying
+candidate. [Publication](../finding_publication.py) links a rule only if a single unambiguous
+valid reply supports enough distinct issues, including notes. Redeliveries count once. Missing
+evidence or excess claims suppress affected links without changing findings or severity. Counts
+cannot establish that the orchestrator matched the right issue or that the task completed.
+Lint recommendations belong in the assessment only.
+
+Links in discussions, key findings, notes and the Check open the canonical rule at the reviewer
+checkout SHA. The reviewed commit remains the PR head. The hidden finding marker includes a
+version, reviewer SHA and source pairs with their validation status. Discussion comparison ignores
+this metadata, the generated footer and one legacy trailing `Rule: rule_NN` line outside fenced
+code. Reuse leaves the discussion unchanged. The current summary and Check use this run's sources.
 
 ## Shared instruction blocks
 

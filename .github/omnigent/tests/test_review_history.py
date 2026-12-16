@@ -14,7 +14,7 @@ try:
     from review_incremental import latest_reviewed_revision, publication_findings, revision_marker
     from review_metrics import history_summary
     from review_publish import FINDING_FEEDBACK_PROMPT
-    from test_finding_publication import HEAD_SHA, FakeGitHub, finding, publish
+    from test_finding_publication import HEAD_SHA, PROTOCOL, RULE, FakeGitHub, finding, publish, source
 finally:
     sys.path.pop(0)
 
@@ -450,10 +450,11 @@ class ReviewHistoryTest(unittest.TestCase):
         for run in (1, 2):
             body = (
                 f"Claim {run}.\n\nExplanation: {link}\n\n{example}\n\n"
-                "Suggested fix: Check the path.\n\nRaised by: docs-reviewer\n\nRule: rule_01"
+                "Suggested fix: Check the path."
             )
             publish(
-                github, [finding("Blocker1", body, line=900)],
+                github, [finding("Blocker1", body, line=900, sources=[source(RULE)])],
+                observed={(PROTOCOL, RULE): 1},
                 run_url=f"https://github.com/example/project/actions/runs/{run}",
                 assessment=f"Assessment {run}.",
             )
@@ -469,14 +470,14 @@ class ReviewHistoryTest(unittest.TestCase):
         nodes.reverse()
         self.assertEqual(result, format_review_history(document))
 
-        # THEN: Preserve attribution, examples and citations while dropping publisher decoration.
+        # THEN: Preserve attribution and examples while dropping publisher decoration.
         self.assertEqual(result.stats["prior_runs"], 2)
         self.assertEqual(result.text.count("### Run "), 2)
         self.assertNotIn("main comment unavailable", result.text)
         self.assertLess(result.text.index("Claim 2."), result.text.index("Claim 1."))
-        for value in (example, link, "Check the path.", "docs-reviewer", "Rule: rule_01"):
+        for value in (example, link, "Check the path.", PROTOCOL):
             self.assertEqual(result.text.count(value), 2)
-        for value in ("fingerprint", "Feedback: react", "/actions/runs/", "ai-review-finding"):
+        for value in ("fingerprint", "Feedback: react", "/actions/runs/", "ai-review-finding", RULE):
             self.assertNotIn(value, result.text)
         self.assertLess(result.stats["cleaned_needed"], result.stats["raw"])
 

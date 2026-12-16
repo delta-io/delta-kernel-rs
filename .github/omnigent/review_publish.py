@@ -22,7 +22,7 @@ FINDING_FEEDBACK_PROMPT = (
 FINDING_FEEDBACK_FOOTER = f"\n\n---\n<sub>{FINDING_FEEDBACK_PROMPT}</sub>"
 REVIEW_HEADER = "## AI Review <sub>(draft - human review required)</sub>"
 _FINDING_FOOTER = re.compile(
-    r"\n+---\n<sub>(?:Raised by: ([^\n]+) · )?Reviewed `[0-9a-f]+` · "
+    r"\n+---\n<sub>(?:Rule: [^\n]+?<br>)?(?:Raised by: ([^\n]+) · )?Reviewed `[0-9a-f]+` · "
     r"\[AI Review\]\([^\n]+\)</sub>(?:<br>)?\n<sub>"
     + re.escape(FINDING_FEEDBACK_PROMPT) + "</sub>$"
 )
@@ -118,22 +118,28 @@ def finding_label(finding_id: str) -> str:
     return f"[{severity} {number}]"
 
 
+def format_attribution(finding: dict, *, rules_only: bool = False) -> str:
+    """Show each corroborated rule and reporting role once, in report order."""
+    links = ", ".join(f"[{name}]({url})" for name, url in finding["rule_links"].items())
+    rule = f"Rule: {links}" if links else ""
+    if rules_only:
+        return rule
+    reporters = dict.fromkeys(source["reviewer"] for source in finding["sources"])
+    return (rule + "<br>" if rule else "") + "Raised by: " + ", ".join(reporters)
+
+
 def format_finding(
     finding: dict[str, Any], *, head_sha: str, main_url: str
 ) -> str:
     """Keep finding text visible and put review metadata above the feedback prompt in a small footer."""
-    attribution = []
     lines = []
     for _, line, fence in markdown_lines(finding["body"].strip()):
         field = re.match(
-            r"^(?:\*\*)?(Explanation|Suggested fix|Raised by)(?:\*\*)?:[ \t]*"
+            r"^(?:\*\*)?(Explanation|Suggested fix)(?:\*\*)?:[ \t]*"
             r"(?:\*\*)?[ \t]*(.*)", line, re.I,
         ) if fence is None else None
         if field:
             label = field[1].casefold()
-            if label == "raised by":
-                attribution.append(field[2].strip())
-                continue
             label = "Explanation" if label == "explanation" else "Suggested fix"
             line = f"**{label}:** {field[2]}\n"
         lines.append(line)
@@ -144,10 +150,9 @@ def format_finding(
         if not detail.startswith(("**Explanation:**", "**Suggested fix:**")):
             detail = "**Explanation:**\n\n" + detail
         text += f"\n\n{detail}"
-    raised_by = f"Raised by: {', '.join(attribution)} · " if attribution else ""
     return (
         f"{text}\n\n---\n"
-        f"<sub>{raised_by}Reviewed `{head_sha[:8]}` · [AI Review]({main_url})</sub>\n"
+        f"<sub>{format_attribution(finding)} · Reviewed `{head_sha[:8]}` · [AI Review]({main_url})</sub>\n"
         f"<sub>{FINDING_FEEDBACK_PROMPT}</sub>"
     )
 
@@ -170,14 +175,17 @@ def strip_finding_footer(body: str) -> str:
     return claim
 
 
-def format_out_of_scope(notes: list[dict[str, str]]) -> str:
+def format_out_of_scope(notes: list[dict[str, Any]]) -> str:
     """Render existing issues separately from the findings that receive their own comments."""
     if not notes:
         return ""
     parts = [f"## Out of scope / existing issues ({len(notes)})"]
     for note in notes:
         number = note["id"].removeprefix("OutOfScope")
-        parts.append(f"### OutOfScope {number} ({note['severity']})\n\n{note['body']}")
+        parts.append(
+            f"### OutOfScope {number} ({note['severity']})\n\n{note['body']}"
+            f"\n\n{format_attribution(note)}"
+        )
     return "\n\n".join(parts)
 
 
@@ -211,8 +219,10 @@ def format_review_summary(
         claim = " ".join(finding["body"].split("\n\n", 1)[0].split())[:400]
         claim = claim.replace("[", "\\[").replace("]", "\\]")
         reused = " (existing thread)" if finding.get("delivery") == "reused" else ""
+        rules = format_attribution(finding, rules_only=True)
         rows.append(
             f"- **{finding_label(finding['id'])}** [{claim}]({finding['url']}){reused}"
+            + (f" · {rules}" if rules else "")
         )
     if rows:
         parts.append(

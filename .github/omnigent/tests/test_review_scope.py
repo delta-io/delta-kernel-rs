@@ -385,7 +385,8 @@ class ReviewScopeTest(unittest.TestCase):
         )
         script = validate_step["run"].rsplit("python3 - <<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
         marker = "1" * 32
-        deleted = {"id": "Nit1", "path": "file.rs", "line": 1, "side": "LEFT", "body": "Claim."}
+        deleted = {"id": "Nit1", "path": "file.rs", "line": 1, "side": "LEFT", "body": "Claim.",
+                   "sources": [{"reviewer": "docs-reviewer", "rule_id": None}]}
         review = {"assessment": "One deletion.", "findings": [deleted], "out_of_scope": []}
         for review_base in (GITHUB_BASE, PARENT):
             for mode, expected in (
@@ -410,7 +411,7 @@ class ReviewScopeTest(unittest.TestCase):
                         cwd=repo_root,
                         env={
                             **os.environ,
-                            "REVIEW_MARKER": marker,
+                            "REVIEW_MARKER": marker, "GITHUB_SHA": GITHUB_BASE,
                             "REVIEW_BASE_SHA": review_base,
                             "GITHUB_BASE_SHA": GITHUB_BASE,
                             "HEAD_SHA": HEAD,
@@ -427,10 +428,12 @@ class ReviewScopeTest(unittest.TestCase):
                         if review_base != GITHUB_BASE
                         else ""
                     )
-                    self.assertEqual(
-                        json.loads((root / "review_report.json").read_text()),
-                        dict(review, assessment=prefix + review["assessment"], findings=[expected]),
-                    )
+                    saved = json.loads((root / "review_report.json").read_text())
+                    self.assertEqual(saved["assessment"], prefix + review["assessment"])
+                    self.assertEqual(saved["reviewer_sha"], GITHUB_BASE)
+                    actual, = saved["findings"]
+                    for key in ("path", "line", "side", "previous_location", "body"):
+                        self.assertEqual(actual.get(key), expected.get(key))
 
     def test_workflow_distinguishes_empty_partial_and_failed_history(self) -> None:
         # GIVEN: Even a failed GraphQL request can return part of a trusted review.

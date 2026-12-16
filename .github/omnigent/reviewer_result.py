@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 import json
-from pathlib import PureWindowsPath
+import os
+from pathlib import Path, PureWindowsPath
 import re
 from typing import Any
 
@@ -123,6 +124,46 @@ def validate_reviewer_result(event: dict) -> dict:
     if gaps is None:
         return {"result": "DENY", "reason": "invalid_result"}
     return {"result": "ALLOW"}
+
+
+def observed_rules() -> dict[tuple[str, str], int]:
+    """Count corroborating candidates without pooling separate attempts by the same role."""
+    attempts = {}
+    ambiguous = set()
+    path = os.getenv("REVIEW_METRICS")
+    if not path:
+        return {}
+    try:
+        # Match the Actions summary read limits. A partial log can hide a conflicting retry.
+        with Path(path).open("rb") as stream:
+            for _ in range(2048):
+                line = stream.readline(16385)
+                if not line:
+                    break
+                if len(line) > 16384:
+                    return {}
+                event = decode_json(line.decode())
+                if not isinstance(event, dict):
+                    return {}
+                if event.get("event") != "result" or event.get("valid") is not True:
+                    continue
+                role = event.get("role")
+                attempt, counts = event.get("attempt"), event.get("rules")
+                if not isinstance(role, str) or role not in rule_assignments():
+                    return {}
+                if (not isinstance(attempt, str) or not re.fullmatch("[a-f0-9]{64}", attempt)
+                        or not isinstance(counts, dict)
+                        or attempts.setdefault(role, (attempt, counts)) != (attempt, counts)):
+                    ambiguous.add(role)
+            else:
+                return {}
+    except (OSError, ValueError):
+        return {}
+    return {
+        (role, name): count
+        for role, (_, counts) in attempts.items() if role not in ambiguous
+        for name, count in counts.items() if type(count) is int and count > 0
+    }
 
 
 def _text(value: Any) -> bool:
