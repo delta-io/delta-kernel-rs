@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::build_evolved_table_config;
-use crate::schema::diff::{FieldChangeType, FieldUpdate, SchemaDiff};
+use crate::schema::diff::{FieldChangeKind, SchemaDiff, UpdatedField};
 use crate::schema::validation::validate_schema;
 use crate::schema::{SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
@@ -73,7 +73,7 @@ fn evolve_schema(
     target: &StructType,
     context: &EvolutionContext,
 ) -> Result<SchemaRef> {
-    let diff = SchemaDiff::new(current, target)
+    let diff = SchemaDiff::try_new(current, target)
         .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
     validate_schema_diff(&diff)?;
     validate_unchanged_metadata(current, target)?;
@@ -117,42 +117,42 @@ fn validate_schema_diff(diff: &SchemaDiff) -> KernelResult<()> {
     Ok(())
 }
 
-fn validate_updated_field(update: &FieldUpdate) -> KernelResult<()> {
+fn validate_updated_field(update: &UpdatedField) -> KernelResult<()> {
     let path = &update.path;
-    for change in &update.change_types {
+    for change in &update.changes {
         match change {
-            FieldChangeType::ParentChanged => {
+            FieldChangeKind::ParentChanged => {
                 return Err(KernelError::schema(format!(
                     "Cannot move column '{path}' to a different parent field"
                 )));
             }
-            FieldChangeType::Renamed => {
+            FieldChangeKind::Renamed => {
                 return Err(KernelError::unsupported(format!(
                     "Cannot rename column '{path}' to '{}': renaming columns is not supported",
                     update.after.name()
                 )));
             }
-            FieldChangeType::NullabilityTightened => {
+            FieldChangeKind::NullabilityTightened => {
                 return Err(KernelError::schema(format!(
                     "Cannot change column '{path}' from nullable to non-nullable"
                 )));
             }
-            FieldChangeType::ContainerNullabilityTightened => {
+            FieldChangeKind::ContainerNullabilityTightened => {
                 return Err(KernelError::schema(format!(
                     "Cannot make the array elements or map values of column '{path}' \
                      non-nullable"
                 )));
             }
-            FieldChangeType::TypeChanged => {
+            FieldChangeKind::TypeChanged => {
                 return Err(KernelError::unsupported(format!(
                     "Cannot change the type of column '{path}': type changes are not supported"
                 )));
             }
             // `validate_unchanged_metadata` examines the metadata of all fields that stay,
             // including changes that the diff does not show.
-            FieldChangeType::MetadataChanged
-            | FieldChangeType::NullabilityLoosened
-            | FieldChangeType::ContainerNullabilityLoosened => {}
+            FieldChangeKind::MetadataChanged
+            | FieldChangeKind::NullabilityLoosened
+            | FieldChangeKind::ContainerNullabilityLoosened => {}
         }
     }
     Ok(())
