@@ -92,10 +92,30 @@ class RustKernelRevisionCheckTest(unittest.TestCase):
     def test_rejects_malformed_or_missing_sha(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             script, ancestor_sha, base_sha, _ = self._make_repo(Path(directory))
-            for bad in (ancestor_sha[:12], "main\n", "0" * 40 + "\n", ""):
+            for bad, expected_err in (
+                (ancestor_sha[:12], "40-char lowercase hex"),
+                ("main\n", "40-char lowercase hex"),
+                ("", "40-char lowercase hex"),
+            ):
                 with self.subTest(bad=bad):
                     result = self._run_check(script, bad, base_sha=base_sha)
                     self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected_err, result.stderr)
+
+    def test_rejects_unresolvable_revision_without_base_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            script, _, _, _ = self._make_repo(Path(directory))
+            result = self._run_check(script, "0" * 40 + "\n", base_sha="")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not resolve to a commit", result.stderr)
+
+    def test_rejects_unresolvable_base_sha_with_distinct_message(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            script, ancestor_sha, _, _ = self._make_repo(Path(directory))
+            result = self._run_check(script, f"{ancestor_sha}\n", base_sha="0" * 40)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("BASE_SHA", result.stderr)
+            self.assertIn("does not resolve to a commit", result.stderr)
 
     def test_allows_existing_commit_when_base_sha_is_empty(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -112,7 +132,10 @@ class RustKernelRevisionCheckTest(unittest.TestCase):
         self.assertLess(check_idx, build_idx)
         check_step = steps[check_idx]
         self.assertEqual(check_step["run"], "./check-rust-revision.sh")
-        self.assertIn("BASE_SHA", check_step["env"])
+        self.assertEqual(
+            check_step["env"]["BASE_SHA"],
+            "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}",
+        )
         self.assertNotIn("${{", check_step["run"])
 
 
