@@ -883,69 +883,49 @@ fn create_resolves_domain_metadata_after_all_feature_selection(
     Ok(())
 }
 
-#[test]
-fn test_create_table_with_variant_shredding_has_variant_feature() -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let schema = schema_ref! {
-        nullable "id": INTEGER,
-    };
-
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.feature.variantShredding", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
-
-    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-    let protocol = snapshot.table_configuration().protocol();
-    let reader_features = protocol
-        .reader_features()
-        .expect("reader features must be present");
-    let writer_features = protocol
-        .writer_features()
-        .expect("writer features must be present");
-
-    assert!(reader_features.contains(&TableFeature::VariantType));
-    assert!(reader_features.contains(&TableFeature::VariantShredding));
-    assert!(writer_features.contains(&TableFeature::VariantType));
-    assert!(writer_features.contains(&TableFeature::VariantShredding));
-
-    Ok(())
-}
-
 #[rstest]
-#[case::enabled("true", true)]
-#[case::disabled("false", false)]
-fn test_create_table_variant_shredding_property_enables_variant_shredding(
-    #[case] value: &str,
+#[case::signal(("delta.feature.variantShredding", "supported"), None, true, false)]
+#[case::property_true(("delta.enableVariantShredding", "true"), Some(true), true, true)]
+#[case::property_false(("delta.enableVariantShredding", "false"), Some(false), false, false)]
+fn test_create_table_variant_shredding_features(
+    #[case] property: (&str, &str),
+    #[case] stored_flag: Option<bool>,
     #[case] expect_features: bool,
+    #[case] expect_enabled: bool,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let _ = create_table(&table_path, simple_schema()?, "Test/1.0", true)
-        .with_table_properties([("delta.enableVariantShredding", value)])
+        .with_table_properties([property])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .commit(engine.as_ref())?
+        .unwrap_committed();
 
+    // A signal adds GA shredding and its variantType dependency; the property also enables it.
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let table_config = snapshot.table_configuration();
     assert_eq!(
         table_config.table_properties().enable_variant_shredding,
-        Some(expect_features)
+        stored_flag
     );
     let protocol = table_config.protocol();
     for feature in [TableFeature::VariantType, TableFeature::VariantShredding] {
-        for (list, name) in [
+        for (list, side) in [
             (protocol.reader_features(), "reader"),
             (protocol.writer_features(), "writer"),
         ] {
             assert_eq!(
                 list.is_some_and(|f| f.contains(&feature)),
                 expect_features,
-                "{feature} in {name} features with delta.enableVariantShredding={value}"
+                "{feature} in {side} features for {property:?}"
             );
         }
     }
     assert!(!table_config.is_feature_supported(&TableFeature::VariantShreddingPreview));
+    assert_eq!(
+        table_config.is_feature_enabled(&TableFeature::VariantShredding),
+        expect_enabled
+    );
     Ok(())
 }
 
