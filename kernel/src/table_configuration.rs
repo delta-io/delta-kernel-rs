@@ -1412,6 +1412,16 @@ impl TableConfiguration {
         }
     }
 
+    /// Returns every feature that is enabled on this table: supported by the protocol and turned
+    /// on by the table's properties or schema (see [`Self::is_feature_enabled`]).
+    pub(crate) fn enabled_features(&self) -> HashSet<TableFeature> {
+        self.protocol
+            .supported_features()
+            .into_iter()
+            .filter(|feature| self.is_feature_enabled(feature))
+            .collect()
+    }
+
     /// Returns true when the table requires every AddFile to carry a non-null
     /// `stats.numRecords`.
     pub(crate) fn requires_stats_num_records(&self) -> bool {

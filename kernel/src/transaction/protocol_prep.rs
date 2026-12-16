@@ -13,7 +13,7 @@
 //!   protocol. It then applies the metadata changes those features need and rejects changes an
 //!   existing table cannot take.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use strum::IntoEnumIterator as _;
 use uuid::Uuid;
@@ -134,7 +134,7 @@ pub(crate) fn prepare_protocol_for_update(
     let table_config =
         TableConfiguration::try_new_with_schema_and_protocol(before, metadata, schema, protocol)?;
     reject_column_mapping_mode_change(before, &table_config)?;
-    reject_frozen_feature_support_change(before, &table_config)?;
+    reject_frozen_feature_changes(before, &table_config)?;
     reject_newly_enabled_hudi_uniform(before, &table_config)?;
     reject_cdf_reserved_columns(before, &table_config)?;
     validate_universal_format(&table_config)?;
@@ -398,21 +398,36 @@ fn reject_column_mapping_mode_change(
     ))
 }
 
-/// Rejects adding or removing support for a feature whose [`ExistingTableUpgrade`] is
-/// [`Unsupported`](ExistingTableUpgrade::Unsupported). The property
-/// and signal checks catch requested toggles; this also catches a protocol change that would
-/// activate a dormant property, for example `delta.enableRowTracking=true` stored on a table whose
-/// protocol lacks `rowTracking`, whose existing files have no row IDs.
-fn reject_frozen_feature_support_change(
+/// Rejects a change to the support or enablement of a feature whose [`ExistingTableUpgrade`] is
+/// [`Unsupported`](ExistingTableUpgrade::Unsupported), comparing the read and proposed
+/// configurations.
+///
+/// The property and signal checks catch requested toggles. Comparing the resulting feature sets
+/// also catches indirect changes, for example a protocol change that activates
+/// `delta.enableRowTracking=true` stored on a table whose protocol lacks `rowTracking`, whose
+/// existing files have no row IDs.
+fn reject_frozen_feature_changes(
     before: &TableConfiguration,
     after: &TableConfiguration,
 ) -> KernelResult<()> {
+    let support_changes: HashSet<TableFeature> = before
+        .protocol()
+        .supported_features()
+        .symmetric_difference(&after.protocol().supported_features())
+        .cloned()
+        .collect();
+    let enablement_changes: HashSet<TableFeature> = before
+        .enabled_features()
+        .symmetric_difference(&after.enabled_features())
+        .cloned()
+        .collect();
+    // Iterate in declaration order so the reported feature does not depend on hash order.
     for feature in TableFeature::iter() {
         let ExistingTableUpgrade::Unsupported { name } = feature.info().existing_table_upgrade
         else {
             continue;
         };
-        if before.is_feature_supported(&feature) != after.is_feature_supported(&feature) {
+        if support_changes.contains(&feature) || enablement_changes.contains(&feature) {
             return Err(KernelError::unsupported(format!(
                 "Enabling or disabling {name} on an existing table is not supported"
             )));
@@ -911,7 +926,7 @@ mod tests {
         "row tracking"
     )]
     #[case::iceberg_compat_v2(&[TableFeature::IcebergCompatV2], "IcebergCompatV2")]
-    fn reject_frozen_feature_support_change_rejects_newly_supported_feature(
+    fn reject_frozen_feature_changes_rejects_newly_supported_feature(
         #[case] features: &[TableFeature],
         #[case] name: &str,
     ) {
@@ -920,10 +935,44 @@ mod tests {
             .with_protocol(MockProtocolBuilder::new().with_features(features).build())
             .build();
         assert_result_error_with_message(
-            reject_frozen_feature_support_change(&before, &after),
+            reject_frozen_feature_changes(&before, &after),
             &format!("Enabling or disabling {name} on an existing table is not supported"),
         );
-        reject_frozen_feature_support_change(&after, &after).unwrap();
+        reject_frozen_feature_changes(&after, &after).unwrap();
+    }
+
+    #[rstest]
+    #[case::enabling(false, true)]
+    #[case::disabling(true, false)]
+    fn reject_frozen_feature_changes_rejects_enablement_change_of_supported_feature(
+        #[case] enabled_before: bool,
+        #[case] enabled_after: bool,
+    ) {
+        // GIVEN: a protocol that already supports row tracking, so only enablement differs
+        let config = |enabled: bool| {
+            MockTableConfigurationBuilder::new()
+                .with_properties([(ENABLE_ROW_TRACKING, if enabled { "true" } else { "false" })])
+                .with_protocol(
+                    MockProtocolBuilder::new()
+                        .with_features(&[TableFeature::RowTracking, TableFeature::DomainMetadata])
+                        .build(),
+                )
+                .build()
+        };
+        let (before, after) = (config(enabled_before), config(enabled_after));
+        assert_eq!(
+            after
+                .enabled_features()
+                .contains(&TableFeature::RowTracking),
+            enabled_after
+        );
+
+        // WHEN / THEN: the enablement change is rejected; keeping it is not
+        assert_result_error_with_message(
+            reject_frozen_feature_changes(&before, &after),
+            "Enabling or disabling row tracking on an existing table is not supported",
+        );
+        reject_frozen_feature_changes(&before, &before).unwrap();
     }
 
     #[test]
