@@ -260,8 +260,8 @@ class InlineReviewTest(unittest.TestCase):
         for requirement in (
             "search sibling utility modules",
             "duplicated in two or more places within the diff",
-            "sibling signature consistency",
-            "`Handle<T>` passed by value vs. by reference",
+            "same ownership semantics (consume vs. borrow) agree on handle passing per `ffi/AGENTS.md`",
+            "parameter ordering matches sibling methods",
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
