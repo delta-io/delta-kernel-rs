@@ -156,13 +156,15 @@ absent, including `appendOnly` in `protocol.writerFeatures` does not impose this
 The `invariants` protocol feature can be listed, including for non-nullable columns, but schema
 annotations containing SQL expression invariants prevent writes and log maintenance. Creating a
 schema with those annotations is rejected. Listing the feature without expression invariants does
-not by itself block writes.
+not by itself block writes. For example, an SQL expression invariant `x > 0` stored in column `x`'s
+`delta.invariants` metadata requires that column's values to be positive.
 
 #### Check constraints
 
 [`checkConstraints`][constraints] reads are available. Existing-table writes need the experimental
-flag and connector acknowledgment described below. Creating constraints through table-property
-settings is unavailable, including when the flag is enabled.
+flag and connector acknowledgment described below. Kernel cannot create a table with CHECK
+constraints or add CHECK constraints to an existing table through table properties, even with the
+flag enabled.
 
 #### Column defaults
 
@@ -205,8 +207,10 @@ logical schemas.
 
 #### Row tracking: snapshot construction and CREATE TABLE
 
-`rowTracking` depends on `domainMetadata`. Creation initializes required tracking metadata when
-enabled. Kernel rejects any table with both `delta.enableRowTracking=true` and
+`rowTracking` depends on `domainMetadata`. Creating a table with this feature initializes the row ID
+allocation record (`rowIdHighWaterMark=-1` for an empty table) so later writes can assign fresh IDs.
+With `delta.enableRowTracking=true`, creation also records the physical column names for stable row
+IDs and row commit versions. Kernel rejects any table with both `delta.enableRowTracking=true` and
 `delta.rowTrackingSuspended=true`, including when loading a snapshot. The protocol recommends
 against combining the two properties.
 
@@ -309,7 +313,8 @@ the stable name, not the preview name.
 
 #### Type widening: CDF
 
-CDF cannot span datatype changes.
+CDF cannot span datatype changes, such as widening an `id` column from `INT` (32-bit) to `BIGINT`
+(64-bit), even with type widening enabled.
 
 #### Timestamp without time zone
 
