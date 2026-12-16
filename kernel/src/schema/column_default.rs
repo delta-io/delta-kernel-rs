@@ -14,33 +14,36 @@
 //! - Defaults may appear on nested struct fields, not just top-level columns, so validation
 //!   descends into nested fields. Kernel only *writes* top-level defaults (a kernel limitation),
 //!   but *loads* a snapshot of a table authored elsewhere that carries nested defaults.
-//! - Parsing is best-effort: unparseable SQL (e.g. `current_timestamp()`) is not an error; the
-//!   connector falls back to the raw SQL.
+//! - Parsing is best-effort: unparseable SQL (e.g. `current_date()`) is not an error; the connector
+//!   falls back to the raw SQL.
+//! - `CURRENT_TIMESTAMP`, `CURRENT_TIMESTAMP()` and `NOW()` on a `TIMESTAMP` column are recognized
+//!   but are not literals: `to_scalar` returns `None` for them, and `evaluate` gives them the time
+//!   of a caller-supplied [`ColumnDefaultEvaluationContext`].
 //! - On an IcebergCompatV3 table, kernel warns when its parser cannot verify that a default is a
 //!   literal.
 
 use crate::expressions::{Expression, Scalar, parse_sql};
 use crate::schema::{DataType, StructField, StructType};
 use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::{KernelError, KernelResult};
+use crate::utils::current_time_duration;
+use crate::{KernelError, KernelResult, Result};
 
 /// A column-level default parsed from the `CURRENT_DEFAULT` metadata key of a
 /// [`StructField`](crate::schema::StructField).
 ///
 /// Holds the raw SQL and the column's declared type. On construction the kernel parses the SQL
 /// with its built-in parser and caches the result. [`to_scalar`](Self::to_scalar) returns the
-/// parsed [`Scalar`], or `None` when the kernel could not parse the SQL (e.g.
-/// `current_timestamp()`), in which case a connector can evaluate [`raw_sql`](Self::raw_sql)
-/// itself.
+/// parsed literal. [`evaluate`](Self::evaluate) also evaluates `CURRENT_TIMESTAMP`. When neither
+/// applies (e.g. `current_date()`), a connector can evaluate [`raw_sql`](Self::raw_sql) itself.
 ///
 /// The declared type is borrowed from the logical schema, which outlives the carrier.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDefault<'a> {
     raw_sql: String,
     data_type: &'a DataType,
-    /// The default parsed as a kernel [`Expression`], or `None` if the kernel's
-    /// built-in SQL parser could not parse it.
-    parsed_sql: Option<Expression>,
+    /// The default in a form kernel can evaluate, or `None` if the kernel's built-in SQL parser
+    /// could not parse it.
+    parsed: Option<ParsedColumnDefault>,
 }
 
 impl<'a> ColumnDefault<'a> {
@@ -68,11 +71,17 @@ impl<'a> ColumnDefault<'a> {
                 "a File column's default must be NULL, got {raw_sql:?}"
             )));
         }
-        let parsed_sql = parse_sql(&raw_sql, data_type).ok();
+        let value = match parse_sql(&raw_sql, data_type) {
+            Ok(Expression::Literal(scalar)) => Some(ParsedDefaultValue::Literal(scalar)),
+            _ if data_type == &DataType::TIMESTAMP && is_current_timestamp_sql(&raw_sql) => {
+                Some(ParsedDefaultValue::CurrentTimestamp)
+            }
+            _ => None,
+        };
         Ok(Self {
             raw_sql,
             data_type,
-            parsed_sql,
+            parsed: value.map(|value| ParsedColumnDefault { value }),
         })
     }
 
@@ -86,32 +95,122 @@ impl<'a> ColumnDefault<'a> {
         self.data_type
     }
 
-    /// The default as a [`Scalar`], or `None` when the kernel could not parse the SQL.
+    /// The default as a [`Scalar`], or `None` when the default is not a literal.
     ///
-    /// On `None` the connector can evaluate [`raw_sql`](Self::raw_sql) with its own SQL engine.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the parsed default is not a literal. The parser only emits literals, so
-    /// this is defensive.
+    /// On `None` the connector can try [`evaluate`](Self::evaluate), or evaluate
+    /// [`raw_sql`](Self::raw_sql) with its own SQL engine.
     pub fn to_scalar(&self) -> KernelResult<Option<Scalar>> {
-        match &self.parsed_sql {
-            None => Ok(None),
-            Some(Expression::Literal(scalar)) => Ok(Some(scalar.clone())),
-            Some(other) => Err(KernelError::generic(format!(
-                "kernel cannot evaluate non-literal column default expression: {other:?}"
-            ))),
-        }
+        Ok(match &self.parsed {
+            Some(ParsedColumnDefault {
+                value: ParsedDefaultValue::Literal(scalar),
+            }) => Some(scalar.clone()),
+            _ => None,
+        })
+    }
+
+    /// The value of the default in `context`, or `None` when kernel cannot evaluate it.
+    ///
+    /// Defaults evaluated with the same context share one `CURRENT_TIMESTAMP`.
+    ///
+    /// ```
+    /// # use delta_kernel::expressions::Scalar;
+    /// # use delta_kernel::schema::{
+    /// #     ColumnDefaultEvaluationContext, ColumnMetadataKey, DataType, StructField,
+    /// # };
+    /// let field = StructField::nullable("created_at", DataType::TIMESTAMP)
+    ///     .with_metadata([(ColumnMetadataKey::CurrentDefault.as_ref(), "current_timestamp()")]);
+    /// let default = field.column_default()?.expect("the field has a default");
+    /// assert_eq!(default.to_scalar()?, None);
+    ///
+    /// let context = ColumnDefaultEvaluationContext::at(1_700_000_000_000_000);
+    /// assert_eq!(
+    ///     default.evaluate(&context),
+    ///     Some(Scalar::Timestamp(1_700_000_000_000_000))
+    /// );
+    /// # Ok::<(), delta_kernel::Error>(())
+    /// ```
+    pub fn evaluate(&self, context: &ColumnDefaultEvaluationContext) -> Option<Scalar> {
+        self.parsed.as_ref().map(|parsed| parsed.evaluate(context))
+    }
+
+    /// The default in a form that does not borrow the schema, or `None` when kernel cannot
+    /// evaluate it.
+    pub fn to_parsed(&self) -> Option<ParsedColumnDefault> {
+        self.parsed.clone()
     }
 
     /// Returns `true` iff the default parsed to a literal expression.
     ///
-    /// Returns `false` for SQL the kernel could not parse (e.g. arithmetic or function calls). Note
-    /// that NULL parses to a literal, so this is `true` for a NULL default regardless of the
-    /// column type.
+    /// Returns `false` for SQL the kernel could not parse (e.g. arithmetic or function calls) and
+    /// for `CURRENT_TIMESTAMP`. Note that NULL parses to a literal, so this is `true` for a NULL
+    /// default regardless of the column type.
     pub(crate) fn is_kernel_parsable_literal(&self) -> bool {
-        matches!(self.parsed_sql, Some(Expression::Literal(_)))
+        matches!(
+            self.parsed,
+            Some(ParsedColumnDefault {
+                value: ParsedDefaultValue::Literal(_)
+            })
+        )
     }
+}
+
+/// The values that non-literal column defaults evaluate to.
+///
+/// A connector creates one context for each set of rows that must share a `CURRENT_TIMESTAMP`, and
+/// passes it to every default it evaluates for those rows. Evaluation never reads the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnDefaultEvaluationContext {
+    current_timestamp_micros: i64,
+}
+
+impl ColumnDefaultEvaluationContext {
+    /// A context whose `CURRENT_TIMESTAMP` is the system clock, read once by this call.
+    pub fn now() -> Result<Self> {
+        let micros = i64::try_from(current_time_duration()?.as_micros())
+            .map_err(|_| KernelError::generic("Current timestamp exceeds i64 microsecond range"))?;
+        Ok(Self::at(micros))
+    }
+
+    /// A context whose `CURRENT_TIMESTAMP` is `current_timestamp_micros`, in microseconds since
+    /// the Unix epoch (UTC).
+    pub fn at(current_timestamp_micros: i64) -> Self {
+        Self {
+            current_timestamp_micros,
+        }
+    }
+}
+
+/// A column default that kernel can evaluate, owned so that it outlives the schema it came from.
+///
+/// Obtained from [`ColumnDefault::to_parsed`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedColumnDefault {
+    value: ParsedDefaultValue,
+}
+
+impl ParsedColumnDefault {
+    /// The value of the default in `context`.
+    pub fn evaluate(&self, context: &ColumnDefaultEvaluationContext) -> Scalar {
+        match &self.value {
+            ParsedDefaultValue::Literal(scalar) => scalar.clone(),
+            ParsedDefaultValue::CurrentTimestamp => {
+                Scalar::Timestamp(context.current_timestamp_micros)
+            }
+        }
+    }
+
+    /// Returns `true` iff the default is the `NULL` literal.
+    ///
+    /// A connector can reject a `NULL` default for a non-nullable column before it has rows.
+    pub fn is_null(&self) -> bool {
+        matches!(&self.value, ParsedDefaultValue::Literal(scalar) if scalar.is_null())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ParsedDefaultValue {
+    Literal(Scalar),
+    CurrentTimestamp,
 }
 
 /// Walks a schema and returns the parsed [`ColumnDefault`] of every field carrying
@@ -211,6 +310,25 @@ pub(crate) fn validate_column_defaults_metadata(schema: &StructType) -> KernelRe
     Ok(!try_collect_column_defaults(schema)?.is_empty())
 }
 
+/// Returns `true` iff `sql` is `CURRENT_TIMESTAMP`, `CURRENT_TIMESTAMP()` or `NOW()`, in any case,
+/// with optional whitespace around the name and inside the parentheses.
+fn is_current_timestamp_sql(sql: &str) -> bool {
+    let sql = sql.trim();
+    let name_len = sql
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(sql.len());
+    let (name, rest) = sql.split_at(name_len);
+    let rest = rest.trim_start();
+    let has_parentheses = match rest.strip_prefix('(') {
+        Some(inside) if inside.trim() == ")" => true,
+        Some(_) => return false,
+        None if rest.is_empty() => false,
+        None => return false,
+    };
+    name.eq_ignore_ascii_case("current_timestamp")
+        || (has_parentheses && name.eq_ignore_ascii_case("now"))
+}
+
 /// A nullable field named `name` carrying `raw_sql` as its `CURRENT_DEFAULT` metadata.
 ///
 /// Shared across the crate's column-default unit tests (here, `schema`, and `transaction`).
@@ -243,7 +361,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::expressions::col;
     use crate::schema::{ArrayType, MapType, StructField, schema};
 
     fn struct_ty() -> DataType {
@@ -434,20 +551,76 @@ mod tests {
         assert_eq!(path, expected_path.join("."));
     }
 
+    #[rstest]
+    #[case::bare("CURRENT_TIMESTAMP")]
+    #[case::call("current_timestamp()")]
+    #[case::mixed_case_and_spaces("  Current_Timestamp ( )  ")]
+    #[case::now("now()")]
+    #[case::now_upper_with_space("NOW( )")]
+    fn current_timestamp_evaluates_to_the_context_time(#[case] raw_sql: &str) {
+        let d = ColumnDefault::new(raw_sql.into(), &DataType::TIMESTAMP).unwrap();
+        assert_eq!(d.to_scalar().unwrap(), None);
+        assert!(!d.is_kernel_parsable_literal());
+        let context = ColumnDefaultEvaluationContext::at(1_234_567);
+        assert_eq!(d.evaluate(&context), Some(Scalar::Timestamp(1_234_567)));
+        let parsed = d.to_parsed().unwrap();
+        assert!(!parsed.is_null());
+        assert_eq!(parsed.evaluate(&context), Scalar::Timestamp(1_234_567));
+    }
+
+    #[rstest]
+    #[case::timestamp_ntz("current_timestamp()", DataType::TIMESTAMP_NTZ)]
+    #[case::date("current_timestamp()", DataType::DATE)]
+    #[case::string("current_timestamp()", DataType::STRING)]
+    #[case::now_without_parentheses("now", DataType::TIMESTAMP)]
+    #[case::argument("current_timestamp(1)", DataType::TIMESTAMP)]
+    #[case::arithmetic("current_timestamp() + INTERVAL 1 DAY", DataType::TIMESTAMP)]
+    #[case::current_date("current_date()", DataType::TIMESTAMP)]
+    fn unrecognized_function_default_is_not_evaluated(
+        #[case] raw_sql: &str,
+        #[case] data_type: DataType,
+    ) {
+        let d = ColumnDefault::new(raw_sql.into(), &data_type).unwrap();
+        assert_eq!(d.to_parsed(), None);
+        assert_eq!(d.evaluate(&ColumnDefaultEvaluationContext::at(1)), None);
+    }
+
+    #[rstest]
+    #[case::integer("42", DataType::INTEGER, Scalar::Integer(42))]
+    #[case::null("NULL", DataType::TIMESTAMP, Scalar::Null(DataType::TIMESTAMP))]
+    fn literal_default_ignores_the_context(
+        #[case] raw_sql: &str,
+        #[case] data_type: DataType,
+        #[case] expected: Scalar,
+    ) {
+        let parsed = ColumnDefault::new(raw_sql.into(), &data_type)
+            .unwrap()
+            .to_parsed()
+            .unwrap();
+        assert_eq!(parsed.is_null(), expected.is_null());
+        for micros in [0, 1_234_567] {
+            let context = ColumnDefaultEvaluationContext::at(micros);
+            assert_eq!(parsed.evaluate(&context), expected);
+        }
+    }
+
     #[test]
-    fn to_scalar_errors_on_non_literal_parsed_expression() {
-        // The parser only emits literals, so construct a non-literal directly to reach the
-        // defensive error arm.
-        let int_ty = DataType::INTEGER;
-        let d = ColumnDefault {
-            raw_sql: "x".into(),
-            data_type: &int_ty,
-            parsed_sql: Some(col!("x")),
+    fn now_reads_the_clock_once() {
+        // GIVEN: a CURRENT_TIMESTAMP default and a context created between two clock reads
+        let d = ColumnDefault::new("current_timestamp()".into(), &DataType::TIMESTAMP).unwrap();
+        let before = current_time_duration().unwrap().as_micros() as i64;
+        let context = ColumnDefaultEvaluationContext::now().unwrap();
+        let after = current_time_duration().unwrap().as_micros() as i64;
+
+        // WHEN: the default is evaluated twice with that context
+        let first = d.evaluate(&context);
+        let second = d.evaluate(&context);
+
+        // THEN: both evaluations return the one time read by `now`, inside the read window
+        let Some(Scalar::Timestamp(micros)) = first else {
+            panic!("expected a timestamp, got {first:?}");
         };
-        let err = d
-            .to_scalar()
-            .expect_err("non-literal parsed expression must error")
-            .to_string();
-        assert!(err.contains("non-literal"), "got: {err}");
+        assert!((before..=after).contains(&micros));
+        assert_eq!(first, second);
     }
 }

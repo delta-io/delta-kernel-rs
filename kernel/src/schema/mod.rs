@@ -31,7 +31,7 @@ use crate::utils::{CollectInto, require};
 use crate::{KernelError, KernelResult};
 
 pub(crate) mod column_default;
-pub use column_default::ColumnDefault;
+pub use column_default::{ColumnDefault, ColumnDefaultEvaluationContext, ParsedColumnDefault};
 pub(crate) use column_default::{try_collect_column_defaults, validate_column_defaults_metadata};
 pub(crate) mod compare;
 pub(crate) mod diff;
