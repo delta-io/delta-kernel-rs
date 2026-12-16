@@ -1007,13 +1007,19 @@ jobs:
           echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
           echo "head_repo=$head_repo" >> "$GITHUB_OUTPUT"
           if ! review_base_sha="$(python3 .github/omnigent/review_scope.py \
-            --metadata /tmp/pr_meta.json --repository "$REPO" 2>/tmp/review-scope.log)"; then
+            --metadata /tmp/pr_meta.json --repository "$REPO" \
+            --fallback-to-base --fallback-output /tmp/review-scope-fallback.txt \
+            2>/tmp/review-scope.log)"; then
             cat /tmp/review-scope.log
             cp /tmp/review-scope.log /tmp/check-summary.txt
-            echo "::error::Cannot select the PR review scope. Refresh the stack description or synchronize the stack; see diagnostics above."
+            echo "::error::Cannot select the PR review scope (empty child diff, invalid metadata, or API failure); see diagnostics above."
             exit 1
           fi
           cat /tmp/review-scope.log
+          scope_fallback="$(cat /tmp/review-scope-fallback.txt)"
+          if [ -n "$scope_fallback" ]; then
+            echo "::warning::Stack scope fallback: ${scope_fallback}. Reviewing full PR diff against GitHub base."
+          fi
           gh api "repos/${REPO}/compare/${review_base_sha}...${head_sha}" \
             -H "Accept: application/vnd.github.v3.diff" \
             > /tmp/pr_diff.txt
@@ -1086,19 +1092,34 @@ jobs:
               force_full=os.environ.get("FORCE_FULL_REVIEW") == "true",
           )
           print(f"Review scope: {selection.mode} ({selection.reason}) {selection.scope}")
-          pathlib.Path("/tmp/review_scope.json").write_text(
-              json.dumps({"mode": selection.mode})
-          )
-          review_scope = (
-              "## Review scope\n"
-              "This PR is part of a stack. Review defects introduced by this child's changes. "
-              "Changes inherited from ancestor PRs are context only. Check effects on unchanged "
-              "callers and use source tools for surrounding code. "
-              "The parent relationship is author supplied; the boundary comes from GitHub "
-              "ancestry.\n\n"
-              if review_base_sha != pr_metadata["base"]["sha"]
+          scope_fallback_path = pathlib.Path("/tmp/review-scope-fallback.txt")
+          scope_fallback = (
+              scope_fallback_path.read_text(encoding="utf-8").strip()
+              if scope_fallback_path.exists()
               else ""
           )
+          scope_payload = {"mode": selection.mode}
+          if scope_fallback:
+              scope_payload["fallback_reason"] = scope_fallback
+          pathlib.Path("/tmp/review_scope.json").write_text(json.dumps(scope_payload))
+          if scope_fallback:
+              review_scope = (
+                  "## Review scope\n"
+                  f"Stack scope could not be resolved ({scope_fallback}). "
+                  "Reviewing the full PR diff against the GitHub base instead; commits from "
+                  "unmerged ancestor PRs may appear in this diff.\n\n"
+              )
+          elif review_base_sha != pr_metadata["base"]["sha"]:
+              review_scope = (
+                  "## Review scope\n"
+                  "This PR is part of a stack. Review defects introduced by this child's changes. "
+                  "Changes inherited from ancestor PRs are context only. Check effects on unchanged "
+                  "callers and use source tools for surrounding code. "
+                  "The parent relationship is author supplied; the boundary comes from GitHub "
+                  "ancestry.\n\n"
+              )
+          else:
+              review_scope = ""
           review_scope += f"## Repeat-review scope ({selection.mode})\n{selection.scope}\n\n"
           guidance_root = pathlib.Path(os.environ["GUIDANCE_SOURCE_ROOT"])
           revision = os.environ["GITHUB_SHA"]
@@ -1265,10 +1286,12 @@ jobs:
           import json
           import os
           import pathlib
+          import re
           import sys
 
           sys.path.insert(0, ".github/omnigent")
           from inline_review import extract_inline_findings
+          from markdown_utils import markdown_lines
           from review_incremental import publication_findings, stamp_complete_review
           from review_metrics import record
           from review_publish import extract_marked_review
@@ -1352,6 +1375,29 @@ jobs:
           review_base = os.environ["REVIEW_BASE_SHA"]
           head = os.environ["HEAD_SHA"]
           repository = os.environ["REPO"]
+          fallback_reason = (scope.get("fallback_reason") or "").strip()
+          if fallback_reason:
+              notice = (
+                  f"Note: Could not scope review to stack parent ({fallback_reason}). "
+                  "Reviewed the full PR diff against the GitHub base; refresh the stack "
+                  "description or sync the stack to scope future reviews to child commits only."
+              )
+              summary_re = re.compile(
+                  r"^(?:#{1,4}\s+|\d+\.\s+\*\*)(?:Overall assessment|(?:(?:PR|Assessment) )?Summary)(?:\*\*)?\s*:?\s*$",
+                  re.I,
+              )
+              insert_at = next(
+                  (
+                      offset + len(line)
+                      for offset, line, fence in markdown_lines(body)
+                      if fence is None and summary_re.match(line.rstrip("\r\n"))
+                  ),
+                  None,
+              )
+              if insert_at is not None:
+                  body = body[:insert_at] + notice + "\n\n" + body[insert_at:]
+              else:
+                  body = notice + "\n\n" + body
           if review_base != os.environ["GITHUB_BASE_SHA"]:
               body = (
                   f"Reviewed range: [`{review_base}...{head}`]"
