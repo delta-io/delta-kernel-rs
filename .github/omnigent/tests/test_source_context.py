@@ -1,4 +1,8 @@
-"""Tests for the AI review source-context tools."""
+"""Exercise source reads, searches and listings on temporary trees and a local patch.
+
+Call the Python tools directly to verify path confinement, bounded output and per-call metrics
+without starting a reviewer session.
+"""
 
 from __future__ import annotations
 
@@ -186,12 +190,16 @@ class SourceContextTest(unittest.TestCase):
     def test_source_events_count_every_call_without_content_or_session_attribution(self):
         # GIVEN: A short targeted read and a literal query. No session identity is available.
         (self.roots["delta"] / "reference.md").write_text("first\nπ value\nthird\n")
+        (self.roots["pr"] / "loop").symlink_to("loop")
         events = self.root / "events"
         cases = (
             (source_context.read_source_file, "delta", ("reference.md", 2, 1), "cursor"),
             (source_context.read_source_file, "delta", ("reference.md", 3, 1), "eof"),
             (source_context.search_source_code, "delta", ("π value",), "ok"),
             (source_context.list_source_files, "delta", (), "ok"),
+            (source_context.read_source_file, "pr", ("loop",), "error"),
+            (source_context.list_source_files, "pr", ("loop",), "error"),
+            (source_context.search_source_code, "pr", ("secret", "loop"), "error"),
             (source_context.list_source_files, "pr", ("missing",), "error"),
             (source_context.search_source_code, "pr", ("secret", "missing"), "error"),
             (source_context.read_source_file, "invalid selector", ("missing",), "error"),
@@ -237,13 +245,27 @@ class SourceContextTest(unittest.TestCase):
 
         # THEN: A partial page retains its cursor and a rejected read remains an error.
         self.assertEqual(results[0], "1\thit\nNext line: 2")
-        self.assertEqual(results[3], "")
+        self.assertIn("Error: file exceeds the 2000000-byte search limit", results[3])
         self.assertIn("Search limit reached", results[-2])
         self.assertIn("Output truncated", results[-1])
         observed = [json.loads(line) for line in events.read_text().splitlines()]
         self.assertEqual([e["chars"] for e in observed], list(map(len, results)))
         self.assertTrue(all(e["limited"] for e in observed))
-        self.assertEqual([e["status"] for e in observed], ["cursor", "error", "error"] + ["ok"] * 6)
+        self.assertEqual([e["status"] for e in observed], ["cursor"] + ["error"] * 3 + ["ok"] * 5)
+
+    def test_directory_search_reports_skipped_files_once_even_without_matches(self):
+        root = self.roots["pr"]
+        (root / "small").write_text("hit")
+        for name in ("large", "larger"):
+            (root / name).write_text("too large")
+        search = source_context.search_source_code
+        with patch.object(source_context, "_MAX_FILE_BYTES", 3):
+            self.assertEqual(search("pr", "missing", "small"), "")
+            notice = "[Search incomplete: 2 files exceeded the file size limit.]"
+            self.assertEqual(search("pr", "missing"), notice)
+            matches = search("pr", "hit")
+            self.assertEqual(matches.count(notice), 1)
+            self.assertIn("small:1: hit", matches)
 
     def test_failed_telemetry_does_not_break_a_guidance_read(self):
         (self.roots["guidance"] / "AGENTS.md").write_text("rule\n", encoding="utf-8")
