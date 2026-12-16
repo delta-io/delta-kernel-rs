@@ -345,10 +345,11 @@ coincide.
 PR authors using git stack must keep the generated stack list and immediate-parent PR link up
 to date. Parent and child PRs must belong to the same repository; the declared parent may already
 be merged. Head branches can live in forks. An unmerged parent's current head must be an ancestor
-of the child. Otherwise the workflow
-stops model review and creates a neutral Check Run explaining the boundary problem. Follow that
-check's instructions to refresh the description or synchronize the stack, then retry.
-[`resolve_review_base`](../review_scope.py) selects the boundary and logs its decision.
+of the child. When stack metadata or ancestry cannot be resolved (for example, a stack parent has
+no PR link or parent and child histories diverged), the workflow falls back to reviewing the full
+PR diff against the GitHub base and adds a warning notice to both the model prompt and published
+summary; empty child scopes, invalid metadata, and API errors still stop the run.
+[`resolve_review_scope`](../review_scope.py) selects the boundary and logs its decision.
 
 The workflow selects a code patch separately for each review mode. Neither a fetched patch nor
 a model's successful return proves every changed line was examined.

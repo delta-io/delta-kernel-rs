@@ -9,6 +9,7 @@ import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 from markdown_utils import markdown_lines
 
@@ -29,6 +30,44 @@ _STACK_ITEM = re.compile(
     r"(?: \[(?:MERGED|CLOSED)\])?(?: (?:<-|←|-) _?this PR_?| _?\(this PR\)_?)?"
 )
 _LOG = logging.getLogger(__name__)
+
+
+class RecoverableScopeError(ValueError):
+    """Stack-description or ancestry issue where falling back to the GitHub base is possible."""
+
+
+class ReviewScope(NamedTuple):
+    """Resolved review base SHA and optional stack-scope fallback reason."""
+
+    base_sha: str
+    fallback_reason: str | None = None
+
+
+def resolve_review_scope(
+    metadata: dict,
+    repository: str,
+    get_json: Callable[[str], dict],
+    *,
+    fallback_to_base: bool = False,
+) -> ReviewScope:
+    """Resolve the review base SHA, optionally degrading recoverable stack errors to GitHub base.
+
+    Invalid repository/SHA metadata, empty child diffs, and GitHub API failures always raise.
+    When ``fallback_to_base`` is True, recoverable stack-description or ancestry errors fall back
+    to ``metadata["base"]["sha"]`` and record the reason in ``fallback_reason``.
+    """
+    try:
+        return ReviewScope(base_sha=resolve_review_base(metadata, repository, get_json))
+    except RecoverableScopeError as error:
+        if not fallback_to_base:
+            raise
+        github_base = _validate_sha(metadata["base"]["sha"], "PR base")
+        _LOG.warning(
+            "Review scope fallback: %s; reviewing full PR diff against GitHub base %s",
+            error,
+            github_base,
+        )
+        return ReviewScope(base_sha=github_base, fallback_reason=str(error))
 
 
 def resolve_review_base(
@@ -64,7 +103,9 @@ def resolve_review_base(
         rf"\]\(https://github\.com/{re.escape(repository)}/pull/([0-9]+)\)", entry[1]
     )
     if parent_link is None:
-        raise ValueError("stack parent has no PR link; refresh the stack description")
+        raise RecoverableScopeError(
+            "stack parent has no PR link; refresh the stack description"
+        )
     parent_number = parent_link[1]
     parent = get_json(f"repos/{repository}/pulls/{parent_number}")
     parent_head = _validate_sha(parent["head"]["sha"], "stack parent")
@@ -101,7 +142,7 @@ def resolve_review_base(
     if review_base == head_sha:
         raise ValueError("no child changes remain after the stack parent")
     if parent_comparison["status"] != "ahead" or review_base != parent_head:
-        raise ValueError(
+        raise RecoverableScopeError(
             "stack parent and child histories have diverged; sync the stack before reviewing"
         )
     boundary_fork = compare(github_base, review_base)["merge_base_commit"]["sha"]
@@ -112,7 +153,7 @@ def resolve_review_base(
         return github_base
     head_fork = compare(github_base, head_sha)["merge_base_commit"]["sha"]
     if head_fork != boundary_fork:
-        raise ValueError(
+        raise RecoverableScopeError(
             "child merged base-branch changes absent from its parent; refresh the stack"
         )
     _LOG.info("Review scope: inherited parent PR #%s head %s", parent_number, review_base)
@@ -182,18 +223,22 @@ def _stack_entry(body: str, repository: str, number: int) -> tuple[str, str | No
         if root_indent is None:
             root_indent = indent
         elif indent <= root_indent:
-            raise ValueError("ambiguous flat stack list; indent children beneath their parent")
+            raise RecoverableScopeError(
+                "ambiguous flat stack list; indent children beneath their parent"
+            )
         while parents and parents[-1][0] >= indent:
             parents.pop()
         if current_link.search(item[2]):
             if entry is not None:
-                raise ValueError("multiple stack entries for the current PR")
+                raise RecoverableScopeError("multiple stack entries for the current PR")
             entry = (item[2], parents[-1][1] if parents else None)
         parents.append((indent, item[2]))
     if fence_start in hidden_stack_fences:
-        raise ValueError("unclosed code fence hides a stack description; refresh the description")
+        raise RecoverableScopeError(
+            "unclosed code fence hides a stack description; refresh the description"
+        )
     if has_stack and entry is None:
-        raise ValueError("stack description has no entry for the current PR")
+        raise RecoverableScopeError("stack description has no entry for the current PR")
     return entry
 
 
@@ -216,14 +261,23 @@ def _main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metadata", type=Path, required=True)
     parser.add_argument("--repository", required=True)
+    parser.add_argument("--fallback-to-base", action="store_true")
+    parser.add_argument("--fallback-output", type=Path)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         metadata = json.loads(args.metadata.read_text())
-        review_base = resolve_review_base(metadata, args.repository, _github_json)
+        scope = resolve_review_scope(
+            metadata,
+            args.repository,
+            _github_json,
+            fallback_to_base=args.fallback_to_base,
+        )
     except (KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"Cannot resolve PR review scope: {error}") from error
-    print(review_base)
+    if args.fallback_output is not None:
+        args.fallback_output.write_text(scope.fallback_reason or "", encoding="utf-8")
+    print(scope.base_sha)
 
 
 if __name__ == "__main__":
