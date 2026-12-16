@@ -8,7 +8,7 @@ mod action_projector;
 mod builder;
 mod checkpoint_action_stream;
 mod checkpoint_sidecar;
-mod conditions;
+pub(crate) mod conditions;
 mod dv_conversion;
 mod file_metadata;
 mod reader;
@@ -142,10 +142,6 @@ pub(crate) struct DeletionVectorInfo {
     #[field_id = 149]
     pub(crate) key_metadata: Option<Bytes>,
 }
-
-/// The `deletion_vector.*` leaf columns of a content entry, in [`DeletionVectorInfo`] field order.
-pub(crate) static DV_INFO_COLUMNS: LazyLock<ColumnNamesAndTypes> =
-    LazyLock::new(|| DeletionVectorInfo::to_schema().leaves(DV_INFO));
 
 /// Sub-struct of ContentTreeNodeEntry that tracks details
 /// of the history of a file in the AMT (its current state,
