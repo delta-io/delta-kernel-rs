@@ -23,8 +23,8 @@ from prepare_reviewer import rule_assignments
 from review_history import canonical_finding_body
 from review_incremental import revision_marker
 from review_publish import (
-    BOT_MARKER, finding_label, format_attribution, format_finding, format_out_of_scope, format_review_summary,
-    parse_finding_id,
+    BOT_MARKER, finding_label, format_attribution, format_finding, format_out_of_scope,
+    format_review_summary, parse_finding_id, rule_definitions, rule_references,
 )
 
 _FINDING_MARKER = re.compile(r"<!-- ai-review-finding (\{[^\n]*\}) -->")
@@ -159,14 +159,16 @@ def _location(finding: dict) -> str:
 
 def complete_review(report: dict) -> str:
     """Render the Check from the validated report even when comment delivery fails."""
-    parts = [f"## Overall assessment\n\n{report['assessment']}"]
+    references = rule_references(report["findings"] + report["out_of_scope"])
+    parts = [rule_definitions(references)] if references else []
+    parts.append(f"## Overall assessment\n\n{report['assessment']}")
     parts.extend(
         f"### {finding_label(finding['id'])[1:-1]}\n\n{_location(finding)}{finding['body']}"
-        f"\n\n{format_attribution(finding)}"
+        f"\n\n{format_attribution(finding, references)}"
         for finding in report["findings"]
     )
     if report["out_of_scope"]:
-        parts.append(format_out_of_scope(report["out_of_scope"]))
+        parts.append(format_out_of_scope(report["out_of_scope"], references))
     return "\n\n".join(parts)
 
 
@@ -309,7 +311,7 @@ def publish_findings(
         overview=report["assessment"], head_sha=head_sha, findings=findings,
         run_url=run_url, errors=errors, counts_available=not errors,
         checks_url=f"https://github.com/{repository}/pull/{pr_number}/checks",
-        out_of_scope=format_out_of_scope(report["out_of_scope"]),
+        out_of_scope=report["out_of_scope"],
     )
     final_body = summary.replace(BOT_MARKER, f"{BOT_MARKER}\n{main_marker}", 1)
     if not errors and all(finding.get("url") for finding in findings):

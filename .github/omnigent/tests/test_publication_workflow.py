@@ -75,18 +75,19 @@ class PublicationWorkflowTest(unittest.TestCase):
             marker = "c" * 32
             start = f"<!-- AI_REVIEW_START_{marker} -->\n"
             end = f"\n<!-- AI_REVIEW_END_{marker} -->"
-            claim = "Derive the mode once."
+            claim = "Replay drops the replacement Add."
             attribution = "maintainer-claude-reviewer, delta-protocol-reviewer"
+            rule = "LATEST_ACTION_PER_LOGICAL_FILE"
             note = "The helper drops a read error on the base too."
             report = json.dumps({
-                "assessment": "The mode needs correction.",
+                "assessment": "Replay can lose a live file.",
                 "findings": [{
                     "id": "ShouldFix1", "path": "file.rs", "line": 1, "side": "RIGHT",
-                    "body": f"{claim}\n\nExplanation: Duplicate mode."
-                            "\nSuggested fix: Reuse the selected mode.",
+                    "body": f"{claim}\n\nExplanation: A path-only key hides an Add with a new DV."
+                            "\nSuggested fix: Include the DV identity.",
                     "sources": [
                         {"reviewer": "maintainer-claude-reviewer", "rule_id": None},
-                        {"reviewer": "delta-protocol-reviewer", "rule_id": "ATOMIC_COMMIT"},
+                        {"reviewer": "delta-protocol-reviewer", "rule_id": rule},
                     ],
                 }],
                 "out_of_scope": [{
@@ -106,7 +107,7 @@ class PublicationWorkflowTest(unittest.TestCase):
             events = root / "events"
             events.write_text(json.dumps({
                 "event": "result", "valid": True, "role": "delta-protocol-reviewer",
-                "attempt": "d" * 64, "rules": {"ATOMIC_COMMIT": 1},
+                "attempt": "d" * 64, "rules": {rule: 1},
             }) + "\n")
             raw = root / "review_raw_output.txt"
 
@@ -162,8 +163,8 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertIn(finding["html_url"], main["body"])
             self.assertIn("ai-review-revision", main["body"])
             self.assertNotIn(note, finding["body"])
-            link = (f"[ATOMIC_COMMIT](https://github.com/example/project/blob/{'e' * 40}/"
-                    ".agents/rules/rule_atomic_commit.md)")
+            link = (f"[{rule}](https://github.com/example/project/blob/{'e' * 40}/"
+                    ".agents/rules/rule_latest_action_per_logical_file.md)")
             for body in (summary, finding["body"], main["body"]):
                 self.assertEqual(body.count(link), 1)
             for body in (summary, finding["body"]):

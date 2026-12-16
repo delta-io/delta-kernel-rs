@@ -118,9 +118,26 @@ def finding_label(finding_id: str) -> str:
     return f"[{severity} {number}]"
 
 
-def format_attribution(finding: dict, *, rules_only: bool = False) -> str:
+def rule_references(entries: list[dict]) -> dict[str, str]:
+    """Share repeated URLs so a valid report fits in GitHub's Check and comment limits."""
+    counts = Counter(url for entry in entries for url in entry["rule_links"].values())
+    repeated = (url for url, count in counts.items() if count > 1)
+    return {url: f"ai-rule-{i}" for i, url in enumerate(repeated, 1)}
+
+
+def rule_definitions(references: dict[str, str]) -> str:
+    """Define generated links before any Markdown supplied by the model."""
+    return "".join(f"[{label}]: {url}\n" for url, label in references.items())
+
+
+def format_attribution(
+    finding: dict, references: dict[str, str], *, rules_only: bool = False,
+) -> str:
     """Show each corroborated rule and reporting role once, in report order."""
-    links = ", ".join(f"[{name}]({url})" for name, url in finding["rule_links"].items())
+    links = ", ".join(
+        f"[{name}][{references[url]}]" if url in references else f"[{name}]({url})"
+        for name, url in finding["rule_links"].items()
+    )
     rule = f"Rule: {links}" if links else ""
     if rules_only:
         return rule
@@ -152,7 +169,8 @@ def format_finding(
         text += f"\n\n{detail}"
     return (
         f"{text}\n\n---\n"
-        f"<sub>{format_attribution(finding)} · Reviewed `{head_sha[:8]}` · [AI Review]({main_url})</sub>\n"
+        f"<sub>{format_attribution(finding, {})} · Reviewed `{head_sha[:8]}` · "
+        f"[AI Review]({main_url})</sub>\n"
         f"<sub>{FINDING_FEEDBACK_PROMPT}</sub>"
     )
 
@@ -175,7 +193,7 @@ def strip_finding_footer(body: str) -> str:
     return claim
 
 
-def format_out_of_scope(notes: list[dict[str, Any]]) -> str:
+def format_out_of_scope(notes: list[dict], references: dict[str, str]) -> str:
     """Render existing issues separately from the findings that receive their own comments."""
     if not notes:
         return ""
@@ -184,7 +202,7 @@ def format_out_of_scope(notes: list[dict[str, Any]]) -> str:
         number = note["id"].removeprefix("OutOfScope")
         parts.append(
             f"### OutOfScope {number} ({note['severity']})\n\n{note['body']}"
-            f"\n\n{format_attribution(note)}"
+            f"\n\n{format_attribution(note, references)}"
         )
     return "\n\n".join(parts)
 
@@ -198,13 +216,17 @@ def format_review_summary(
     errors: list[str] | None = None,
     counts_available: bool = True,
     checks_url: str | None = None,
-    out_of_scope: str = "",
+    out_of_scope: list[dict] | None = None,
 ) -> str:
     """Build the main AI review Conversation comment from findings with confirmed comment URLs."""
     confirmed = [finding for finding in findings if finding.get("url")]
+    displayed = [finding for finding in confirmed if finding["severity"] != "Nit"]
+    references = rule_references(displayed + (out_of_scope or []))
     counts = Counter(finding["severity"] for finding in confirmed)
     headline = f"**{_finding_counts(counts)}**" if counts_available else "Finding counts unavailable."
     parts = [BOT_MARKER, f"## {AI_REVIEW_TITLE}", headline]
+    if references:
+        parts.append(rule_definitions(references))
     if errors:
         parts.append("Publication incomplete: " + " ".join(dict.fromkeys(errors)))
     parts.append(
@@ -213,13 +235,11 @@ def format_review_summary(
         + "\n\n</details>"
     )
     rows = []
-    for finding in confirmed:
-        if finding["severity"] == "Nit":
-            continue
+    for finding in displayed:
         claim = " ".join(finding["body"].split("\n\n", 1)[0].split())[:400]
         claim = claim.replace("[", "\\[").replace("]", "\\]")
         reused = " (existing thread)" if finding.get("delivery") == "reused" else ""
-        rules = format_attribution(finding, rules_only=True)
+        rules = format_attribution(finding, references, rules_only=True)
         rows.append(
             f"- **{finding_label(finding['id'])}** [{claim}]({finding['url']}){reused}"
             + (f" · {rules}" if rules else "")
@@ -231,7 +251,7 @@ def format_review_summary(
             + "\n\n</details>"
         )
     if out_of_scope:
-        parts.append(out_of_scope.strip())
+        parts.append(format_out_of_scope(out_of_scope, references))
     checks_url = checks_url or run_url
     parts.append(
         f"<sub>Reviewed `{head_sha[:8]}` · [Full AI review → Checks]({checks_url})"

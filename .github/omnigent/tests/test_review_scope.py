@@ -877,7 +877,8 @@ class GitReviewScopeTest(unittest.TestCase):
         pointer = ".agents/AGENTS.md"
         for path in (
             "AGENTS.md", "CHANGELOG.md", ".github/CLAUDE.md", "docs/user-guide/src/index.md",
-            ".agents/skills/delta-kernel-review/SKILL.md", ".agents/rules/rule_latest_action_per_logical_file.md",
+            ".agents/skills/delta-kernel-review/SKILL.md",
+            ".agents/rules/rule_latest_action_per_logical_file.md",
             f"{reviewer}/TESTING.md", f"{reviewer}/reviewer/REVIEW.md",
         ):
             file = self.root / path

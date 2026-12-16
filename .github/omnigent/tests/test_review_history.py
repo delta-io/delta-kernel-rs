@@ -14,7 +14,9 @@ try:
     from review_incremental import latest_reviewed_revision, publication_findings, revision_marker
     from review_metrics import history_summary
     from review_publish import FINDING_FEEDBACK_PROMPT
-    from test_finding_publication import HEAD_SHA, PROTOCOL, RULE, FakeGitHub, finding, publish, source
+    from test_finding_publication import (
+        HEAD_SHA, PROTOCOL, RULE, FakeGitHub, finding, publish, source,
+    )
 finally:
     sys.path.pop(0)
 
@@ -477,7 +479,8 @@ class ReviewHistoryTest(unittest.TestCase):
         self.assertLess(result.text.index("Claim 2."), result.text.index("Claim 1."))
         for value in (example, link, "Check the path.", PROTOCOL):
             self.assertEqual(result.text.count(value), 2)
-        for value in ("fingerprint", "Feedback: react", "/actions/runs/", "ai-review-finding", RULE):
+        for value in ("fingerprint", "Feedback: react", "/actions/runs/",
+                      "ai-review-finding", RULE):
             self.assertNotIn(value, result.text)
         self.assertLess(result.stats["cleaned_needed"], result.stats["raw"])
 

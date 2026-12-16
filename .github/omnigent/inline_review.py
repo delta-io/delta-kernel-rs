@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from typing import Any
 
+from markdown_utils import markdown_lines
 from prepare_reviewer import RULE_NAME, rule_assignments
 from review_diff import HUNK_HEADER, file_sections
 from review_publish import parse_finding_id
@@ -184,6 +185,20 @@ def diff_sections(diff: str) -> dict[str, str]:
 
 def _validate_finding(finding: dict) -> None:
     _validate_text(finding["body"], limit=_MAX_BODY_CHARS)
+    # Only the publisher supplies attribution. Keep citations quoted as technical evidence.
+    lines = []
+    trailing_rule = None
+    for _, line, fence in markdown_lines(finding["body"]):
+        if fence is None and re.match(r"^(?:\*\*)?Raised by(?:\*\*)?:", line, re.I):
+            continue
+        if line.strip():
+            citation = re.fullmatch(r"Rule: (?:rule_[0-9]+|[A-Z][A-Z0-9_]+|\[.*)", line.rstrip())
+            trailing_rule = len(lines) if fence is None and citation else None
+        lines.append(line)
+    body = "".join(lines[:trailing_rule]).rstrip()
+    if not body:
+        raise ValueError("Expected finding evidence")
+    finding["body"] = body
     sources = finding["sources"]
     if not isinstance(sources, list) or not sources:
         raise ValueError("Expected at least one reporting reviewer")

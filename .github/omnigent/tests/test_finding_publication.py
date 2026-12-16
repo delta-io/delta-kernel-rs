@@ -15,6 +15,7 @@ try:
     from finding_publication import (
         PublicationError, complete_review, finalize_report, publish_findings,
     )
+    from inline_review import validate_report
     from review_history import canonical_finding_body
     from review_incremental import revision_marker
     from review_publish import BOT_MARKER, format_finding, format_review_summary, strip_review_body
@@ -449,7 +450,8 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(marker["version"], 2)
         self.assertEqual(marker["reviewer_sha"], REVIEWER_SHA)
         self.assertEqual(marker["sources"], [
-            dict(source(RULE), status="observed"), dict(source("FILE_STATISTICS"), status="observed"),
+            dict(source(RULE), status="observed"),
+            dict(source("FILE_STATISTICS"), status="observed"),
             dict(source(role="maintainer-codex-reviewer"), status="general"),
         ])
         visible = comment["body"].split("-->\n")[-1]
@@ -491,6 +493,26 @@ class FindingPublicationTest(unittest.TestCase):
             for view in (github.issues[0]["body"], complete_review(payload)):
                 self.assertIn("OutOfScope 1 (Blocker)", view)
                 self.assertEqual(f"[{RULE}]" in view, not findings)
+
+    def test_repeated_rule_urls_fit_in_the_check_and_main_comment_at_the_report_limit(self):
+        # GIVEN: The report fits, but duplicating a full revision URL per note would overflow.
+        data = dict(assessment="", findings=[], out_of_scope=[
+            dict(id=f"OutOfScope{i}", severity="Nit", body=f"Existing defect {i}",
+                 sources=[source(RULE)]) for i in range(1, 61)
+        ])
+        data["assessment"] = "a" * (60_000 - len(json.dumps(data)))
+        payload = validate_report(json.dumps(data))
+        finalize_report(payload, "example/project", REVIEWER_SHA, {(PROTOCOL, RULE): 60})
+
+        # WHEN: Render both views with all notes.
+        github = FakeGitHub()
+        publish(github, [], report=payload)
+
+        # THEN: All links share one definition, leaving room for the workflow's Check wrapper.
+        for view in (complete_review(payload), github.issues[0]["body"]):
+            self.assertLess(len(view), 65_000)
+            self.assertEqual(view.count(f"[{RULE}][ai-rule-1]"), 60)
+            self.assertEqual(view.count(f"/blob/{REVIEWER_SHA}/"), 1)
 
     def test_prose_unknown_names_wrong_owner_and_lint_never_supply_links(self):
         for item in (source(), source("MADE_UP"), source(RULE, "docs-reviewer"),

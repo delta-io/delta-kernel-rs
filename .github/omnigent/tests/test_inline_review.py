@@ -198,7 +198,8 @@ class InlineReviewTest(unittest.TestCase):
             "evidence": "Removing (P, oldDV) hides the new Add (P, newDV) in the same commit.",
             "fix": "Key replay by path and deletion vector.",
         }
-        reporters = {"delta-protocol-reviewer": "LATEST_ACTION_PER_LOGICAL_FILE", "maintainer-claude-reviewer": None}
+        rule = "LATEST_ACTION_PER_LOGICAL_FILE"
+        reporters = {"delta-protocol-reviewer": rule, "maintainer-claude-reviewer": None}
         for rule_id in reporters.values():
             reply = {"findings": [dict(candidate, rule_id=rule_id)], "coverage_gaps": []}
             self.assertEqual(validate(json.dumps(reply)), reply)
@@ -229,8 +230,8 @@ class InlineReviewTest(unittest.TestCase):
         publisher = _load_module("finding_publication")
 
         # THEN: Only the merged replay defect gets a discussion. The Check keeps both issues.
-        publisher.finalize_report(report, "example/project", "b" * 40,
-                                  {("delta-protocol-reviewer", "LATEST_ACTION_PER_LOGICAL_FILE"): 1})
+        observed = {("delta-protocol-reviewer", rule): 1}
+        publisher.finalize_report(report, "example/project", "b" * 40, observed)
         findings = report["findings"]
         self.assertEqual([f["body"] for f in findings], [body])
         check = publisher.complete_review(report)
@@ -243,12 +244,25 @@ class InlineReviewTest(unittest.TestCase):
         source = GENERAL[0]
         for invalid in (None, {}, [], [None], [dict(source, url="untrusted")],
                         [{"reviewer": "docs-reviewer"}], [dict(source, reviewer=[])],
-                        [dict(source, reviewer="invented")], [dict(source, reviewer="disprove-reviewer")],
+                        [dict(source, reviewer="invented")],
+                        [dict(source, reviewer="disprove-reviewer")],
                         [dict(source, rule_id="rule_01")], [dict(source, rule_id=12)]):
             note = dict(id="OutOfScope1", severity="Nit", body="A note.", sources=invalid)
             report = dict(assessment="Review.", findings=[], out_of_scope=[note])
             with self.subTest(sources=invalid), self.assertRaises(ValueError):
                 self.inline_review.validate_report(json.dumps(report))
+
+    def test_model_cannot_supply_a_rule_footer_but_can_quote_one(self):
+        note = dict(id="OutOfScope1", severity="Nit", body="A note.", sources=GENERAL)
+        report = dict(assessment="Reviewed.", findings=[], out_of_scope=[note])
+        for field in ("Rule: ATOMIC_COMMIT", "Rule: [ATOMIC_COMMIT](https://example.org)",
+                      "Rule: rule_01", "Raised by: docs-reviewer"):
+            with self.subTest(field=field):
+                note["body"] = f"A typo.\n\n```text\n{field}\n```"
+                self.assertEqual(self.inline_review.validate_report(json.dumps(report)), report)
+                note["body"] = f"A typo.\n\n{field}"
+                checked = self.inline_review.validate_report(json.dumps(report))
+                self.assertEqual(checked["out_of_scope"][0]["body"], "A typo.")
 
     def test_reviewer_contract_matches_configured_prompt(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
@@ -706,7 +720,7 @@ class InlineReviewTest(unittest.TestCase):
         ):
             finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.",
                            sources=GENERAL)
-            note = dict(id="OutOfScope1", severity="Should Fix", body="Separate issue.", sources=GENERAL)
+            note = dict(id="OutOfScope1", severity="Nit", body="Separate issue.", sources=GENERAL)
             report = dict(assessment="Reviewed.", findings=[finding], out_of_scope=[note])
             for record, field in (
                 (report, "assessment"), (finding, "body"), (finding, "path"), (note, "body"),
@@ -720,7 +734,7 @@ class InlineReviewTest(unittest.TestCase):
     def test_malformed_record_rejects_the_entire_report(self) -> None:
         finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.",
                            sources=GENERAL)
-        note = dict(id="OutOfScope1", severity="Should Fix", body="Separate issue.", sources=GENERAL)
+        note = dict(id="OutOfScope1", severity="Nit", body="Separate issue.", sources=GENERAL)
         report = dict(assessment="Reviewed.", findings=[finding], out_of_scope=[note])
         bad_finding = [
             None, dict(finding, severity="Nit"), dict(finding, path="../unsafe"),
