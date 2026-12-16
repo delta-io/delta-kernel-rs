@@ -51,7 +51,7 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  helper itself to return `DeltaError`.
 5. **Check catchall errors across workspace crates.** Flag `Generic`, `Other`, arbitrary strings,
  or renamed equivalents used instead of a specific failure type, including in workspace crates
- outside `kernel/` (such as `unity-catalog-*` and `default-engine`).
+ outside `kernel/` (such as the Unity Catalog crates and `default-engine`).
  A blocking finding must identify a concrete correctness, diagnostic-loss, or compatibility problem.
  Keep error-type preferences non-blocking.
 6. **Prefer `Result<T>` for new public fallible APIs.** New public Kernel functions and methods
@@ -70,12 +70,14 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  Treat adoption as a non-blocking follow-up rather than a required PR change.
  Identify the affected signatures and callers rather than assuming that migration is broad.
 9. **Check FFI error mapping, error-selection determinism, and silent swallowing.**
- - Whenever a PR adds or modifies a `KernelError` variant or constructor, inspect `ffi/src/error.rs`
-   to verify it maps to an appropriate `FFIKernelError` rather than falling through to
+ - Whenever a PR adds a `KernelError` variant, or changes which variant a constructor or conversion
+   produces, inspect the `From<&KernelError> for FFIKernelError` match in `ffi/src/error.rs` to
+   verify it maps to an appropriate `FFIKernelError` rather than falling through to
    `_ => FFIKernelError::UnknownError`.
  - When validation or error selection iterates over an unordered collection (such as a `HashMap` or
    `HashSet`) and mixes multiple error classes or conditions, flag non-deterministic error selection
-   unless keys are sorted first.
+   unless error selection is deterministic (for example, through sorted iteration or a stable
+   selection rule).
  - Flag validation or parsing paths that silently ignore or swallow extra conflicting entries (for
    example, taking only `first()` or `next()` when more than one matching record is invalid).
 
