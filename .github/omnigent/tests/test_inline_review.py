@@ -252,6 +252,20 @@ class InlineReviewTest(unittest.TestCase):
                         "Summary"):
             self.assertIn(section, contract)
 
+    def test_architecture_reviewer_checks_helper_reuse_and_sibling_signatures(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/architecture-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "search sibling utility modules",
+            "duplicated in two or more places within the diff",
+            "sibling signature consistency",
+            "`Handle<T>` passed by value vs. by reference",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
     def test_error_reviewer_is_registered_with_capacity_for_the_primary_roster(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         config = yaml.safe_load((reviewer_dir / "config.yaml").read_text())
