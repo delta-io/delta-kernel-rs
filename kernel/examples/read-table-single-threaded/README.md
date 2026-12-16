@@ -6,10 +6,9 @@ This example shows a program that reads a table using a single thread. It uses t
 `Scan::execute` method, which simplifies reading, but does not allow for distributing the work of
 reading the table.
 
-`Scan::execute` returns batches of data along with a deletion vector mask. The data is in arrow
-format, since we're using the default client, which uses arrow. We therefore
-downcast into arrow, and use the arrow functions to filter out deleted rows, and then to print the
-final data.
+`Scan::execute` filters out rows marked as deleted by a deletion vector before returning each
+batch. The example uses the default engine, converts each batch to an Arrow `RecordBatch`, and
+prints the rows.
 
 You can run this example from anywhere in this repository by running `cargo run -p read-table-single-threaded -- [args]` or by navigating to this directory and running `cargo run -- [args]`.
 
