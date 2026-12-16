@@ -1,4 +1,6 @@
+use std::borrow::Borrow;
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::LazyLock;
 
 pub use column_mapping::ColumnMappingMode;
@@ -72,6 +74,46 @@ pub const SET_TABLE_FEATURE_SUPPORTED_PREFIX: &str = "delta.feature.";
 /// Example: `"delta.feature.deletionVectors" -> "supported"`
 pub const SET_TABLE_FEATURE_SUPPORTED_VALUE: &str = "supported";
 
+/// A borrowed Delta protocol feature name.
+///
+/// Names compare and hash by their case-sensitive string value. A name can represent a feature
+/// from a newer protocol, so the name alone does not establish whether Kernel supports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableFeatureName<'a>(&'a str);
+
+impl<'a> TableFeatureName<'a> {
+    /// The name of the column mapping feature.
+    pub const COLUMN_MAPPING: Self = Self::new("columnMapping");
+
+    /// The name of the deletion vectors feature.
+    pub const DELETION_VECTORS: Self = Self::new("deletionVectors");
+
+    /// The name of the V2 checkpoint feature.
+    pub const V2_CHECKPOINT: Self = Self::new("v2Checkpoint");
+
+    /// Borrows a name as supplied, without validation or normalization.
+    pub const fn new(name: &'a str) -> Self {
+        Self(name)
+    }
+
+    /// Returns the feature name as a string slice.
+    pub const fn as_str(&self) -> &'a str {
+        self.0
+    }
+}
+
+impl Borrow<str> for TableFeatureName<'_> {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for TableFeatureName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
 /// Table features represent protocol capabilities required to correctly read or write a given
 /// table.
 /// - Readers must implement all features required for correct table reads.
@@ -80,7 +122,6 @@ pub const SET_TABLE_FEATURE_SUPPORTED_VALUE: &str = "supported";
 /// Each variant corresponds to one such feature. A feature is either:
 /// - **ReaderWriter** (must be supported by both readers and writers), or
 /// - **WriterOnly** (applies only to writers).
-///
 /// There are no ReaderOnly features. See `TableFeature::feature_type` for the category of each.
 ///
 /// The kernel currently supports all reader features.
@@ -99,9 +140,11 @@ pub const SET_TABLE_FEATURE_SUPPORTED_VALUE: &str = "supported";
 )]
 #[strum(serialize_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
+#[internal_api]
 #[derive(EnumIter)]
-#[non_exhaustive]
-pub enum TableFeature {
+// ^^ We must derive EnumIter only after internal_api adjusts visibility. Otherwise, internal-api
+// builds will fail because the now-public `TableFeature::iter()` returns a pub(crate) type.
+pub(crate) enum TableFeature {
     //////////////////////////
     // Writer-only features //
     //////////////////////////
@@ -273,8 +316,8 @@ pub(crate) enum EnablementCheck {
 
 /// Represents the type of operation being performed on a table
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Operation {
+#[internal_api]
+pub(crate) enum Operation {
     /// Create a [`Snapshot`](crate::Snapshot) on the table.
     SnapshotLoad,
     /// Read operations on regular table data

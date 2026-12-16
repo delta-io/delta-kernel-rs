@@ -6,9 +6,7 @@ use delta_kernel::actions::{Metadata, Protocol, ReaderProtocol};
 use delta_kernel::engine::sync::SyncEngine;
 use delta_kernel::schema::{DataType, StructField, StructType};
 use delta_kernel::table_configuration::TableConfiguration;
-use delta_kernel::table_features::{
-    ColumnMappingMode, Operation, TableFeature, parse_clustering_columns,
-};
+use delta_kernel::table_features::{ColumnMappingMode, TableFeatureName, parse_clustering_columns};
 use delta_kernel::{KernelError, Snapshot};
 use rstest::rstest;
 use serde_json::json;
@@ -31,12 +29,12 @@ fn snapshot_exposes_protocol_metadata_and_column_mapping_facts() {
     assert_eq!(protocol.min_reader_version(), 3);
     assert_eq!(protocol.min_writer_version(), 7);
     assert_eq!(
-        protocol.reader_features(),
-        Some([TableFeature::ColumnMapping].as_slice())
+        protocol.reader_feature_names().unwrap().collect::<Vec<_>>(),
+        [TableFeatureName::COLUMN_MAPPING]
     );
     assert_eq!(
-        protocol.writer_features(),
-        Some([TableFeature::ColumnMapping].as_slice())
+        protocol.writer_feature_names().unwrap().collect::<Vec<_>>(),
+        [TableFeatureName::COLUMN_MAPPING]
     );
 
     let metadata = config.metadata();
@@ -74,9 +72,8 @@ fn table_configuration_validates_supplied_actions_as_a_snapshot_load_does() {
         snapshot.version(),
     )
     .unwrap();
-    config
-        .ensure_operation_supported(Operation::SnapshotLoad)
-        .unwrap();
+    config.ensure_snapshot_load_supported().unwrap();
+    config.ensure_scan_supported().unwrap();
     assert_eq!(config.column_mapping_mode(), ColumnMappingMode::Name);
 
     // A reader feature kernel does not support is refused for a snapshot load.
@@ -90,11 +87,10 @@ fn table_configuration_validates_supplied_actions_as_a_snapshot_load_does() {
     let config =
         TableConfiguration::try_new(loaded.metadata().clone(), protocol, url, snapshot.version())
             .unwrap();
-    assert!(
-        config
-            .ensure_operation_supported(Operation::SnapshotLoad)
-            .is_err()
-    );
+    assert!(config.ensure_snapshot_load_supported().is_err());
+    assert!(config.ensure_scan_supported().is_err());
+    assert!(config.ensure_cdf_supported().is_err());
+    assert!(config.ensure_write_supported().is_err());
 }
 
 #[test]
@@ -123,6 +119,7 @@ fn table_configuration_refuses_inconsistent_partition_columns() {
 #[case::legacy_v2(2, None, true)]
 #[case::features(3, Some(vec!["columnMapping", "deletionVectors"]), true)]
 #[case::unknown_feature(3, Some(vec!["someFutureFeature"]), true)]
+#[case::duplicate_features(3, Some(vec!["deletionVectors", "deletionVectors"]), true)]
 #[case::empty_features(3, Some(vec![]), true)]
 #[case::v3_without_features(3, None, false)]
 #[case::features_below_v3(2, Some(vec!["columnMapping"]), false)]
@@ -138,9 +135,10 @@ fn reader_protocol_applies_reader_side_rules(
         Ok(reader) => {
             assert!(valid, "expected a refusal");
             assert_eq!(reader.min_reader_version(), version);
-            let expected: Option<Vec<TableFeature>> =
-                features.map(|f| f.into_iter().map(Into::into).collect());
-            assert_eq!(reader.reader_features(), expected.as_deref());
+            let names = reader
+                .reader_feature_names()
+                .map(|names| names.map(|name| name.as_str()).collect::<Vec<_>>());
+            assert_eq!(names, features);
         }
         Err(error) => {
             assert!(!valid, "unexpected refusal: {error}");
@@ -154,15 +152,42 @@ fn reader_protocol_from_protocol_keeps_the_reader_half() {
     let protocol: Protocol = serde_json::from_value(json!({
         "minReaderVersion": 3,
         "minWriterVersion": 7,
-        "readerFeatures": ["deletionVectors"],
-        "writerFeatures": ["deletionVectors", "appendOnly"],
+        "readerFeatures": ["v2Checkpoint", "timestampWithoutTimezone", "deletionVectors"],
+        "writerFeatures": ["v2Checkpoint", "timestampWithoutTimezone", "deletionVectors", "appendOnly"],
     }))
     .unwrap();
     let reader = ReaderProtocol::from(&protocol);
     assert_eq!(reader.min_reader_version(), 3);
+    let expected_reader_names = [
+        TableFeatureName::V2_CHECKPOINT,
+        TableFeatureName::new("timestampNtz"),
+        TableFeatureName::DELETION_VECTORS,
+    ];
     assert_eq!(
-        reader.reader_features(),
-        Some([TableFeature::DeletionVectors].as_slice())
+        protocol.reader_feature_names().unwrap().collect::<Vec<_>>(),
+        expected_reader_names
+    );
+    assert_eq!(
+        reader.reader_feature_names().unwrap().collect::<Vec<_>>(),
+        expected_reader_names
+    );
+    assert_eq!(
+        protocol
+            .writer_feature_names()
+            .unwrap()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>(),
+        [
+            "v2Checkpoint",
+            "timestampNtz",
+            "deletionVectors",
+            "appendOnly"
+        ]
+    );
+    assert_eq!(
+        ReaderProtocol::try_new(reader.min_reader_version(), protocol.reader_feature_names())
+            .unwrap(),
+        reader
     );
 }
 

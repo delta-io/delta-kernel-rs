@@ -1,6 +1,7 @@
 //! Provides parsing and manipulation of the various actions defined in the [Delta
 //! specification](https://github.com/delta-io/delta/blob/master/PROTOCOL.md)
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
@@ -27,7 +28,7 @@ use crate::schema::{
 };
 use crate::table_features::{
     FeatureType, LEGACY_READER_FEATURES, MIN_VALID_RW_VERSION, TABLE_FEATURES_MIN_READER_VERSION,
-    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
+    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, TableFeatureName,
 };
 use crate::table_properties::TableProperties;
 use crate::utils::{require, to_file_size};
@@ -674,6 +675,20 @@ fn parse_features(
     Some(features.collect())
 }
 
+fn feature_names(
+    features: Option<&[TableFeature]>,
+) -> Option<impl ExactSizeIterator<Item = TableFeatureName<'_>>> {
+    let features = features?;
+    Some(features.iter().map(|feature| {
+        // AsRefStr uses the variant name for Unknown, so borrow its stored name directly.
+        let name: &str = match feature {
+            TableFeature::Unknown(name) => name,
+            known => known.as_ref(),
+        };
+        TableFeatureName::new(name)
+    }))
+}
+
 /// The reader half of a [`Protocol`]: its minimum reader version and reader features.
 ///
 /// A reader that needs only these facts, such as a check that it supports a table's reader
@@ -689,22 +704,27 @@ pub struct ReaderProtocol {
 impl ReaderProtocol {
     /// Validates a minimum reader version and reader feature list.
     ///
-    /// The version must be at least 1; the reader features must be present exactly when the
-    /// version is 3; and each listed feature must be a reader-writer feature or one kernel does not
-    /// know (which may be a reader-writer feature of a newer protocol). Whether kernel supports
-    /// reading the table is a separate check (see
-    /// [`TableConfiguration::ensure_operation_supported`]).
+    /// The version must be at least 1. Reader feature names must be present exactly when the
+    /// version is 3. Each name must describe a reader-writer feature or an unknown feature that
+    /// may be a reader-writer feature of a newer protocol. Pass strings or [`TableFeatureName`]
+    /// values.
+    ///
+    /// Check a table's support with [`TableConfiguration::ensure_snapshot_load_supported`].
     ///
     /// # Errors
     ///
     /// Returns [`KernelError::InvalidProtocol`] when a rule fails.
     ///
-    /// [`TableConfiguration::ensure_operation_supported`]: crate::table_configuration::TableConfiguration::ensure_operation_supported
+    /// [`TableConfiguration::ensure_snapshot_load_supported`]: crate::table_configuration::TableConfiguration::ensure_snapshot_load_supported
     pub fn try_new(
         min_reader_version: i32,
-        reader_features: Option<impl IntoIterator<Item = impl Into<TableFeature>>>,
+        reader_features: Option<impl IntoIterator<Item = impl Borrow<str>>>,
     ) -> KernelResult<Self> {
-        let reader_features = parse_features(reader_features);
+        let reader_features = parse_features(reader_features.map(|features| {
+            features
+                .into_iter()
+                .map(|name| TableFeature::from(name.borrow()))
+        }));
         validate_reader_version_and_features(min_reader_version, reader_features.as_deref())?;
         if let Some(offending) = reader_features
             .as_deref()
@@ -726,9 +746,13 @@ impl ReaderProtocol {
         self.min_reader_version
     }
 
-    /// The reader features, present exactly when the minimum reader version is 3.
-    pub fn reader_features(&self) -> Option<&[TableFeature]> {
-        self.reader_features.as_deref()
+    /// Borrows the explicit reader feature names in protocol order.
+    ///
+    /// See [`Protocol::reader_feature_names`] for how names and absent lists are represented.
+    pub fn reader_feature_names(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = TableFeatureName<'_>>> {
+        feature_names(self.reader_features.as_deref())
     }
 }
 
@@ -961,13 +985,50 @@ impl Protocol {
         self.min_writer_version
     }
 
-    /// The protocol's reader features, present exactly when the minimum reader version is 3.
-    pub fn reader_features(&self) -> Option<&[TableFeature]> {
+    /// Borrows the explicit reader feature names in protocol order.
+    ///
+    /// Known feature names use their canonical spelling. Unknown names are returned as recorded.
+    /// Returns `None` when `readerFeatures` is absent and an empty iterator for an explicit empty
+    /// list. Features implied by a legacy protocol version do not appear in this list.
+    ///
+    /// ```
+    /// use delta_kernel::actions::Protocol;
+    /// use delta_kernel::table_features::TableFeatureName;
+    ///
+    /// let protocol: Protocol = serde_json::from_str(r#"{
+    ///     "minReaderVersion": 3, "minWriterVersion": 7,
+    ///     "readerFeatures": ["deletionVectors"], "writerFeatures": ["deletionVectors"]
+    /// }"#)?;
+    /// assert!(protocol.reader_feature_names().is_some_and(|mut names| {
+    ///     names.any(|name| name == TableFeatureName::DELETION_VECTORS)
+    /// }));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    pub fn reader_feature_names(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = TableFeatureName<'_>>> {
+        feature_names(self.reader_features())
+    }
+
+    /// Borrows the explicit writer feature names in protocol order.
+    ///
+    /// Returns `None` when `writerFeatures` is absent. Name spelling and empty lists follow the
+    /// rules of [`Self::reader_feature_names`].
+    pub fn writer_feature_names(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = TableFeatureName<'_>>> {
+        feature_names(self.writer_features())
+    }
+
+    /// Get the reader features for the protocol
+    #[internal_api]
+    pub(crate) fn reader_features(&self) -> Option<&[TableFeature]> {
         self.reader_features.as_deref()
     }
 
-    /// The protocol's writer features, present exactly when the minimum writer version is 7.
-    pub fn writer_features(&self) -> Option<&[TableFeature]> {
+    /// Get the writer features for the protocol
+    #[internal_api]
+    pub(crate) fn writer_features(&self) -> Option<&[TableFeature]> {
         self.writer_features.as_deref()
     }
 
