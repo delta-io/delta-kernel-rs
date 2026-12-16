@@ -454,7 +454,7 @@ fn decode_single_field(schema: &EngineSchema) -> KernelResult<delta_kernel::sche
 ///
 /// # Safety
 ///
-/// `txn` and `engine` must be [valid][Handle#Validity] handles, and `app_id` must be a valid string
+/// `txn` and `engine` must be valid handles, and `app_id` must be a valid string
 /// slice. This call borrows `engine` and `app_id` for the call and unconditionally consumes `txn`,
 /// including on error. The caller must commit or free the returned handle.
 #[unsafe(no_mangle)]
