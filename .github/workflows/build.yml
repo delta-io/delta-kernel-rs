@@ -97,6 +97,8 @@ jobs:
           filters: |
             unified:
               - 'unified-kernel/**'
+              - '.github/workflows/build.yml'
+              - 'codecov.yml'
 
   unified-kernel:
     needs: unified-kernel-changes
@@ -123,9 +125,19 @@ jobs:
       - name: Build native libraries and run C ABI tests
         run: ./build-native.sh
       - name: Test and package Java bindings
-        run: mvn --batch-mode --no-transfer-progress verify
+        run: mvn --batch-mode --no-transfer-progress -Pcoverage install
       - name: Load the packaged native libraries
         run: ./verify-jar.sh
+      - name: Test benchmark helpers and generate Java coverage
+        run: mvn --batch-mode --no-transfer-progress -f benchmarks/pom.xml -Pcoverage verify
+      - name: Upload Java coverage to Codecov
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          files: unified-kernel/target/site/jacoco/jacoco.xml,unified-kernel/benchmarks/target/site/jacoco/jacoco.xml
+          flags: unified-java
+          fail_ci_if_error: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   ci-reuse:
     name: Find reusable PR build

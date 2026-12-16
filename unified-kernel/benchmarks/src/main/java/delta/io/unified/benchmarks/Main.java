@@ -8,6 +8,7 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /** Selects DAT workloads and forwards JMH options to the benchmark runner. */
 public final class Main {
@@ -15,6 +16,10 @@ public final class Main {
 
     /** Runs selected workloads, or lists them with {@code --list}. */
     public static void main(String[] args) throws Exception {
+        run(args, System.getenv());
+    }
+
+    static void run(String[] args, Map<String, String> environment) throws Exception {
         boolean list = false;
         String filter = "";
         List<String> jmhArgs = new ArrayList<>();
@@ -33,22 +38,21 @@ public final class Main {
         }
         Path root =
                 Path.of(
-                                System.getenv()
-                                        .getOrDefault(
-                                                "KERNEL_BENCH_WORKLOAD_DIR",
-                                                "benchmarks/workloads/benchmarks"))
+                                environment.getOrDefault(
+                                        "KERNEL_BENCH_WORKLOAD_DIR",
+                                        "benchmarks/workloads/benchmarks"))
                         .toAbsolutePath()
                         .normalize();
         Path registry =
                 Path.of(
-                                System.getenv()
-                                        .getOrDefault(
-                                                "KERNEL_BENCH_REGISTRY",
-                                                "benchmarks/bench-registry.json"))
+                                environment.getOrDefault(
+                                        "KERNEL_BENCH_REGISTRY", "benchmarks/bench-registry.json"))
                         .toAbsolutePath()
                         .normalize();
-        String tags = System.getenv().containsKey("KERNEL_BENCH_WORKLOAD_DIR")
-                ? "" : System.getenv().getOrDefault("BENCH_TAGS", "");
+        String tags =
+                environment.containsKey("KERNEL_BENCH_WORKLOAD_DIR")
+                        ? ""
+                        : environment.getOrDefault("BENCH_TAGS", "");
         String selection = filter;
         List<Workloads.Case> cases =
                 Workloads.load(root, registry, tags).stream()
@@ -70,12 +74,13 @@ public final class Main {
         List<String> forkArgs = new ArrayList<>();
         if (commandLine.getJvmArgsAppend().hasValue())
             forkArgs.addAll(commandLine.getJvmArgsAppend().get());
-        forkArgs.addAll(List.of(
-                "--add-opens=java.base/java.nio=ALL-UNNAMED",
-                "--enable-native-access=ALL-UNNAMED",
-                "-Dkernel.bench.workloads=" + root,
-                "-Dkernel.bench.registry=" + registry,
-                "-Dkernel.bench.tags=" + tags));
+        forkArgs.addAll(
+                List.of(
+                        "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                        "--enable-native-access=ALL-UNNAMED",
+                        "-Dkernel.bench.workloads=" + root,
+                        "-Dkernel.bench.registry=" + registry,
+                        "-Dkernel.bench.tags=" + tags));
         Options options =
                 new OptionsBuilder()
                         .parent(commandLine)

@@ -12,6 +12,8 @@ import delta.io.unified.schema.StructType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -37,6 +39,38 @@ class WorkloadsTest {
         Path path = root.resolve("registry.json");
         Files.writeString(path, json);
         return path;
+    }
+
+    @Test
+    void launcherFiltersCasesAndRejectsUnsafeMeasurementOptions() throws Exception {
+        // GIVEN: two local cases, with explicit workload roots disabling tag filtering.
+        createTable("table", "label", "[]", "{\"type\":\"read\"}");
+        createTable("other", "other", "[]", "{\"type\":\"snapshot\"}");
+        Map<String, String> environment =
+                Map.of(
+                        "KERNEL_BENCH_WORKLOAD_DIR", root.toString(),
+                        "KERNEL_BENCH_REGISTRY", registry("{}").toString(),
+                        "BENCH_TAGS", "unmatched");
+        PrintStream originalOut = System.out;
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(output));
+            // WHEN: listing a selected case without starting a timed JMH run.
+            Main.run(new String[] {"--list", "--filter", "label/"}, environment);
+            // THEN: only the requested case is listed, even with unmatched tags.
+            assertEquals("label/case/serial" + System.lineSeparator(), output.toString());
+        } finally {
+            System.setOut(originalOut);
+        }
+        // WHEN / THEN: invalid selections and unsafe fork/thread options fail before measurement.
+        for (String[] args :
+                List.of(
+                        new String[] {"--filter"},
+                        new String[] {"--filter", "missing"},
+                        new String[] {"-f", "0"},
+                        new String[] {"-t", "2"})) {
+            assertThrows(IllegalArgumentException.class, () -> Main.run(args, environment));
+        }
     }
 
     /**
@@ -147,7 +181,7 @@ class WorkloadsTest {
         Files.writeString(
                 table.resolve("specs/case.json"),
                 "{\"type\":\"read\",\"version\":42,\"predicate\":\"id <"
-                    + " 500\",\"expected\":{},\"error\":null}");
+                        + " 500\",\"expected\":{},\"error\":null}");
         var read = Workloads.load(root, registry, "base").get(0);
         assertEquals("label/case/serial", read.name());
         assertEquals(42L, read.version());

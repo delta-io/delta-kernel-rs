@@ -1,0 +1,18 @@
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 0
+        paths:
+          - "**/*.rs"
+      unified-java:
+        target: auto
+        threshold: 0
+        paths:
+          - "unified-kernel/**/*.java"
+flags:
+  unified-java:
+    paths:
+      - "unified-kernel/**/*.java"
+    carryforward: true
