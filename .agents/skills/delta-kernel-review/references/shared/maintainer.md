@@ -111,7 +111,11 @@ Strong bias toward fewer lines and simpler constructs:
 ### Module Organization & Clean Code (recurring review patterns)
 
 - **Code belongs where it logically lives:** Explain behavior where it is implemented, not in a helper it calls.
-- **Nomenclature consistency:** Catches naming clashes: "'state' as in 'state machine' vs 'information tracked'" -- suggests `step`. "'result' usually means std::result::Result"
+- **Nomenclature consistency:** Catches naming clashes and intra-PR terminology drift:
+  - Flag when a PR mixes competing terms for the same concept across modules, types, methods, or docs (pick one term and use it consistently).
+  - Flag names that diverge from sibling Rust, proto, FFI, or wire-format conventions (e.g., matching field/error names with sibling nodes or protocol/UC error codes).
+  - Flag asymmetric sibling variant/method pairs (e.g., pairing `Failed` with an inconsistent success name) or overly broad names that hide a check's actual scope.
+  - Classic clashes: "'state' as in 'state machine' vs 'information tracked'" -- suggests `step`; "'result' usually means std::result::Result".
 - **Domain jargon must be intentional:** "'driver' and 'executor' are spark jargon, do we want to intentionally adopt that in kernel?"
 - **New terminology must be defined:** "'leaf' being a term we intentionally introduce here? If so, we should make more clear that this is a definition"
 - **Separate concerns into separate PRs:** "This seems like a change to make in a separate prefactor PR at the bottom of the stack"

@@ -172,6 +172,7 @@ def format_review_summary(
     errors: list[str] | None = None,
     counts_available: bool = True,
     checks_url: str | None = None,
+    additional_conventions: str = "",
     out_of_scope: str = "",
 ) -> str:
     """Build the main AI review Conversation comment from findings with confirmed comment URLs."""
@@ -200,6 +201,12 @@ def format_review_summary(
         parts.append(
             "<details><summary>Key findings</summary>\n\n"
             + "\n".join(rows)
+            + "\n\n</details>"
+        )
+    if additional_conventions.strip():
+        parts.append(
+            "<details><summary>Additional convention and naming notes</summary>\n\n"
+            + additional_conventions.strip()
             + "\n\n</details>"
         )
     if out_of_scope:
