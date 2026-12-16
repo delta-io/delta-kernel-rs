@@ -14,7 +14,7 @@ Rust Kernel support by table feature. Use the revision matching your connector's
 | `generatedColumns` | ✅ | ✅ | ✅ | ❌ | [⚠️][gen-w] | [⚠️][gen-w] | [⚠️][gen-s] | [⚠️][gen-w] | ✅ | ✅ | ✅ |
 | `identityColumns` | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `inCommitTimestamp` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | [⚠️][ict] | ✅ |
-| `rowTracking` | ✅ | [⚠️][rt-s] | [⚠️][rt-c] | [⚠️][rt-n] | [⚠️][rt-w] | [⚠️][rt-w] | ✅ | [⚠️][rt-w] | ✅ | ✅ | ✅ |
+| `rowTracking` | [⚠️][rt-n] | [⚠️][rt-s] | [⚠️][rt-c] | [⚠️][rt-n] | [⚠️][rt-w] | [⚠️][rt-w] | ✅ | [⚠️][rt-w] | ✅ | ✅ | ✅ |
 | `domainMetadata` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `icebergCompatV1` | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `icebergCompatV2` | ✅ | ✅ | ✅ | [⚠️][ib2] | [⚠️][ib2] | [⚠️][ib2] | ❌ | [⚠️][ib2] | ✅ | ✅ | ✅ |
@@ -203,11 +203,12 @@ Schema changes must avoid the CDF-reserved top-level names `_change_type`, `_com
 `_commit_timestamp`, and the physical name `_change_type`. Ordinary CDF does not span differing
 logical schemas.
 
-#### Row tracking: CREATE TABLE
+#### Row tracking: snapshot construction and CREATE TABLE
 
 `rowTracking` depends on `domainMetadata`. Creation initializes required tracking metadata when
-enabled. Kernel rejects enabling row tracking while `delta.rowTrackingSuspended=true`; the protocol
-recommends against combining the two properties.
+enabled. Kernel rejects any table with both `delta.enableRowTracking=true` and
+`delta.rowTrackingSuspended=true`, including when loading a snapshot. The protocol recommends
+against combining the two properties.
 
 #### Row tracking: data writes
 
@@ -511,7 +512,7 @@ within those requirements; it is not a substitute for the protocol or a performa
 [gen-s]: operation-support.md#generated-columns-schema-changes
 [cdf-d]: operation-support.md#cdf-remove-files-and-update-dvs
 [cdf-s]: operation-support.md#cdf-schema-changes
-[rt-n]: operation-support.md#row-tracking-create-table
+[rt-n]: operation-support.md#row-tracking-snapshot-construction-and-create-table
 [rt-w]: operation-support.md#row-tracking-data-writes
 [rt-c]: operation-support.md#row-tracking-cdf
 [ib2]: operation-support.md#iceberg-v2

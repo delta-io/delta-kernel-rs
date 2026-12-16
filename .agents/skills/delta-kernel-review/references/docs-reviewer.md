@@ -43,7 +43,7 @@ Review all documentation touched by or relevant to recent code changes in the PR
    - Any doc that references renamed/removed/changed items
 
 5. **Check operation support changes**: Apply the operation support matrix maintenance policy in
-   `docs/user-guide/README.md#operation-support-matrix` at the reviewed PR revision.
+   `docs/user-guide/README.md#operation-support-matrix`.
 
 6. **Cross-reference consistency**: Check that documentation agrees across locations. If a concept
    is documented in multiple places, all instances should agree.
