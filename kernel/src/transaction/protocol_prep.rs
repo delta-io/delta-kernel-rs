@@ -1416,11 +1416,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fills_missing_ict_property(None, Ok(Some("true")))]
+    #[case::fills_missing_ict_property(None, Ok((Some("true"), true)))]
+    #[case::keeps_explicit_true(Some("true"), Ok((Some("true"), false)))]
     #[case::rejects_explicit_false(Some("false"), Err("explicitly set to 'false'"))]
     fn prepare_protocol_for_update_catalog_managed_requires_ict_property(
         #[case] ict_property: Option<&str>,
-        #[case] expected: std::result::Result<Option<&str>, &str>,
+        #[case] expected: std::result::Result<(Option<&str>, bool), &str>,
     ) {
         let protocol = MockProtocolBuilder::new()
             .with_features([
@@ -1443,9 +1444,9 @@ mod tests {
 
         let result = prepare(&before, after, &[]);
         match expected {
-            Ok(value) => {
+            Ok((value, side_effects)) => {
                 let result = result.unwrap();
-                assert!(result.metadata_side_effects);
+                assert_eq!(result.metadata_side_effects, side_effects);
                 assert_eq!(
                     result
                         .table_config
