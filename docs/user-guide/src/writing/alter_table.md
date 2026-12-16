@@ -153,8 +153,10 @@ and value-validated. Repeated calls merge. Two entries for the same `delta.*` ke
 
 Feature-enabling properties (for example `delta.enableChangeDataFeed` or
 `delta.enableDeletionVectors`) are accepted and may upgrade the protocol when the property turns a
-feature on. `delta.feature.*` signals, `delta.enableInCommitTimestamps`, unknown `delta.*` keys,
-and CHECK constraints are rejected. Re-setting a property to its current value still counts as an
+feature on. Kernel checks the resulting properties, so a property already stored on the table whose
+feature the protocol lacks, such as `delta.enableDeletionVectors=true`, gains support on the next
+metadata change. `delta.feature.*` signals, `delta.enableInCommitTimestamps`, unknown `delta.*`
+keys, and CHECK constraints are rejected. Re-setting a property to its current value still counts as an
 `ALTER TABLE` change.
 
 These transitions need a rewrite or backfill, so Kernel rejects them on existing tables: enabling or

@@ -456,16 +456,17 @@ impl TableConfiguration {
         Self::try_new_inner(metadata, protocol, table_root, version, logical_schema)
     }
 
-    /// Like [`try_new`](Self::try_new), but reuses `base`'s protocol, table root, and version
-    /// and takes a pre-parsed `logical_schema`.
-    pub(crate) fn try_new_with_schema(
+    /// Like [`try_new`](Self::try_new), but reuses `base`'s table root and version and takes a
+    /// pre-parsed `logical_schema`.
+    pub(crate) fn try_new_with_schema_and_protocol(
         base: &Self,
         metadata: Metadata,
         logical_schema: SchemaRef,
+        protocol: Protocol,
     ) -> Result<Self> {
         Self::try_new_inner(
             metadata,
-            base.protocol.clone(),
+            protocol,
             base.table_root.clone(),
             base.version,
             logical_schema,
