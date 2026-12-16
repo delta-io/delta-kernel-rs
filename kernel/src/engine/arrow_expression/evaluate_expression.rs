@@ -1903,12 +1903,7 @@ mod tests {
         let expr = Expr::struct_patch(patch).unwrap();
         let result =
             evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema.clone())));
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("reference invalid input field names")
-        );
+        assert_result_error_with_message(result, "reference invalid input field names");
 
         // Test unused insertion keys
         let insertion_patch =
@@ -1917,13 +1912,7 @@ mod tests {
         let expr2 = Expr::struct_patch(insertion_patch).unwrap();
         let result2 =
             evaluate_expression(&expr2, &batch, Some(&DataType::from(output_schema.clone())));
-        assert!(result2.is_err());
-        assert!(
-            result2
-                .unwrap_err()
-                .to_string()
-                .contains("reference invalid input field names")
-        );
+        assert_result_error_with_message(result2, "reference invalid input field names");
 
         // Test column count mismatch -- too many output schema fields
         let drop_patch = ExpressionStructPatchBuilder::new().drop("a");
@@ -1937,13 +1926,7 @@ mod tests {
         let expr3 = Expr::struct_patch(drop_patch).unwrap();
         let result3 =
             evaluate_expression(&expr3, &batch, Some(&DataType::from(wrong_output_schema)));
-        assert!(result3.is_err());
-        assert!(
-            result3
-                .unwrap_err()
-                .to_string()
-                .contains("Too many fields in output schema")
-        );
+        assert_result_error_with_message(result3, "Too many fields in output schema");
 
         // Test column count mismatch -- too few output schema fields
         let drop_patch = ExpressionStructPatchBuilder::new().drop("a");
@@ -1953,25 +1936,13 @@ mod tests {
         let expr3 = Expr::struct_patch(drop_patch).unwrap();
         let result3 =
             evaluate_expression(&expr3, &batch, Some(&DataType::from(wrong_output_schema)));
-        assert!(result3.is_err());
-        assert!(
-            result3
-                .unwrap_err()
-                .to_string()
-                .contains("Too few fields in output schema")
-        );
+        assert_result_error_with_message(result3, "Too few fields in output schema");
 
         // Test missing output schema
         let patch = ExpressionStructPatchBuilder::new();
         let expr4 = Expr::struct_patch(patch).unwrap();
         let result4 = evaluate_expression(&expr4, &batch, None);
-        assert!(result4.is_err());
-        assert!(
-            result4
-                .unwrap_err()
-                .to_string()
-                .contains("Data type is required")
-        );
+        assert_result_error_with_message(result4, "Data type is required");
     }
 
     #[test]
@@ -2039,12 +2010,7 @@ mod tests {
         };
         let expr = Expr::struct_patch(patch).unwrap();
         let result = evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema)));
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("reference invalid input field names")
-        );
+        assert_result_error_with_message(result, "reference invalid input field names");
     }
 
     #[test]
