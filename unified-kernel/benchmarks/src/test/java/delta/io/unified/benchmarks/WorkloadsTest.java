@@ -94,26 +94,97 @@ class WorkloadsTest {
         // WHEN / THEN: each unsupported spec fails for its own reason.
         for (String[] entry : specs) {
             Files.writeString(table.resolve("specs/case.json"), entry[0]);
-            assertTrue(assertThrows(IllegalArgumentException.class,
-                    () -> Workloads.load(root, registry, "")).getMessage().contains(entry[1]));
+            assertTrue(
+                    assertThrows(
+                                    IllegalArgumentException.class,
+                                    () -> Workloads.load(root, registry, ""))
+                            .getMessage()
+                            .contains(entry[1]));
         }
         Files.writeString(table.resolve("specs/case.json"), "{\"type\":\"read\"}");
         Files.writeString(registry, "{\"table\":{\"case\":[{\"name\":\"parallel\"}]}}");
-        assertTrue(assertThrows(IllegalArgumentException.class,
-                () -> Workloads.load(root, registry, "")).getMessage().contains("Unsupported config: parallel"));
+        assertTrue(
+                assertThrows(
+                                IllegalArgumentException.class,
+                                () -> Workloads.load(root, registry, ""))
+                        .getMessage()
+                        .contains("Unsupported config: parallel"));
         Files.writeString(registry, "{}");
-        for (String[] entry : new String[][] {
-            {"{\"name\":\"label\",\"catalogInfo\":{}}", "Catalog workloads"},
-            {"{\"name\":\"label\",\"tablePath\":\"s3://bucket/table\"}", "Only local file"}
-        }) {
+        for (String[] entry :
+                new String[][] {
+                    {"{\"name\":\"label\",\"catalogInfo\":{}}", "Catalog workloads"},
+                    {"{\"name\":\"label\",\"tablePath\":\"s3://bucket/table\"}", "Only local file"}
+                }) {
             Files.writeString(table.resolve("tableInfo.json"), entry[0]);
-            assertTrue(assertThrows(IllegalArgumentException.class,
-                    () -> Workloads.load(root, registry, "")).getMessage().contains(entry[1]));
+            assertTrue(
+                    assertThrows(
+                                    IllegalArgumentException.class,
+                                    () -> Workloads.load(root, registry, ""))
+                            .getMessage()
+                            .contains(entry[1]));
         }
         Files.writeString(table.resolve("tableInfo.json"), "{\"name\":\"label\"}");
         createTable("duplicate", "label", "[]", "{\"type\":\"read\"}");
-        assertTrue(assertThrows(IllegalArgumentException.class,
-                () -> Workloads.load(root, registry, "")).getMessage().contains("Duplicate case"));
+        assertTrue(
+                assertThrows(
+                                IllegalArgumentException.class,
+                                () -> Workloads.load(root, registry, ""))
+                        .getMessage()
+                        .contains("Duplicate case"));
+    }
+
+    /** Checks typed DAT specs and rejects scalar coercions that would change workload meaning. */
+    @Test
+    void typedSpecificationsPreserveDatValuesAndRejectInvalidTypes() throws Exception {
+        // GIVEN: one table with unused DAT metadata and a serial registry entry.
+        Path table = createTable("table", "label", "[\"base\"]", "{\"type\":\"read\"}");
+        Path registry = registry("{\"table\":{\"case\":[{\"name\":\"serial\"}]}}");
+        Files.writeString(
+                table.resolve("tableInfo.json"),
+                "{\"name\":\"label\",\"tags\":[\"base\"],\"schema\":{\"fields\":[]}}");
+
+        // WHEN / THEN: read versions and predicates bind without changing the workload name.
+        Files.writeString(
+                table.resolve("specs/case.json"),
+                "{\"type\":\"read\",\"version\":42,\"predicate\":\"id <"
+                    + " 500\",\"expected\":{},\"error\":null}");
+        var read = Workloads.load(root, registry, "base").get(0);
+        assertEquals("label/case/serial", read.name());
+        assertEquals(42L, read.version());
+        assertEquals("id < 500", read.predicate());
+
+        Files.writeString(registry, "{}");
+        for (String type : List.of("snapshot", "snapshotConstruction", "snapshot_construction")) {
+            Files.writeString(table.resolve("specs/case.json"), "{\"type\":\"" + type + "\"}");
+            assertEquals("label/case", Workloads.load(root, registry, "base").get(0).name());
+        }
+        for (String spec :
+                List.of(
+                        "{\"type\":\"read\",\"version\":-1}",
+                        "{\"type\":\"read\",\"version\":1.5}",
+                        "{\"type\":\"read\",\"version\":\"1\"}",
+                        "{\"type\":\"read\",\"version\":\"\"}",
+                        "{\"type\":\"read\",\"version\":true}",
+                        "{\"type\":\"read\",\"version\":9223372036854775808}",
+                        "{\"type\":\"read\",\"predicate\":1}")) {
+            Files.writeString(table.resolve("specs/case.json"), spec);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> Workloads.load(root, registry, "base"),
+                    spec);
+        }
+        Files.writeString(table.resolve("specs/case.json"), "{\"type\":\"read\"}");
+        for (String metadata :
+                List.of(
+                        "{\"name\":123}",
+                        "{\"name\":\"label\",\"tags\":[123]}",
+                        "{\"name\":\"label\",\"tags\":null}")) {
+            Files.writeString(table.resolve("tableInfo.json"), metadata);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> Workloads.load(root, registry, "base"),
+                    metadata);
+        }
     }
 
     /**
