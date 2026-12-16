@@ -128,7 +128,7 @@ MERGE_SHA=$(git rev-parse HEAD)
 printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
 if [[ "$SUITE" != unified ]]; then
   (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/changes/criterion" \
-    cargo bench --locked --bench workload_bench -- --save-baseline changes "$FILTER")
+    cargo bench --locked --bench workload_bench -- --save-baseline changes -- "$FILTER")
 else
   echo "Rust suite not selected at changes revision; skipping Criterion."
 fi
@@ -147,7 +147,7 @@ git checkout FETCH_HEAD
 printf 'Benchmark phase: base, commit: %s\n' "$(git rev-parse HEAD)"
 if [[ "$SUITE" != unified ]]; then
   (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
-    cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")
+    cargo bench --locked --bench workload_bench -- --save-baseline base -- "$FILTER")
 else
   echo "Rust suite not selected at base revision; skipping Criterion."
 fi

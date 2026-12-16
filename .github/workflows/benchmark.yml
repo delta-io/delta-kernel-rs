@@ -2,7 +2,7 @@
 # security model documented at ../SECURITY_MODEL.md. Anyone editing this
 # file -- or reviewing changes to it -- MUST read that document first.
 # Several constraints below (permissions blocks, save-if expressions, the
-# step ordering around actions/checkout, the bench-pr-number upload) look
+# step ordering around actions/checkout, the authorization metadata) look
 # like style choices but are load-bearing.
 #
 # Benchmarks run on four triggers:
@@ -33,6 +33,7 @@ on:
     types: [created, edited]
 
 name: Benchmarking PR performance
+run-name: Benchmark PR ${{ github.event.pull_request.number || github.event.issue.number || 'main' }}
 
 # Start from an empty default; each job opts into the minimum scopes it needs.
 # Adding a new job without thinking about permissions inherits zero, not full.
@@ -52,6 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    cache-mode: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -84,24 +86,25 @@ jobs:
     steps:
       - run: echo "Benchmark workflow is a no-op on merge queue events."
 
-  run-benchmark:
-    name: Run benchmarks
+  request:
+    name: Authorize benchmark request
     # Auto-trigger: PR push events, skipping drafts. Comment-trigger: a
     # literal /bench, optionally followed by args (e.g. /bench --tags base).
     if: >
       (github.event_name == 'pull_request' && github.event.pull_request.draft == false)
       || (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
           (github.event.comment.body == '/bench' || startsWith(github.event.comment.body, '/bench ')))
-    # Job-level (not workflow-level) so unrelated PR comments don't join the
-    # group and cancel an in-flight bench via cancel-in-progress.
-    concurrency:
-      group: bench-${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: true
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    cache-mode: none
     permissions:
       contents: read
     outputs:
       pr_number: ${{ steps.pr.outputs.pr_number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      merge_sha: ${{ steps.pr.outputs.merge_sha }}
+      base_ref: ${{ steps.pr.outputs.base_ref }}
+      ignore_failure: ${{ steps.pr.outputs.ignore_failure }}
     steps:
       - name: Get PR metadata
         id: pr
@@ -110,45 +113,60 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ACTOR: ${{ github.event.sender.login }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_MERGE_SHA: ${{ github.sha }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_NUMBER:   ${{ github.event.pull_request.number }}
         run: |
           # GitHub Actions runs bash with -eo pipefail by default; -u catches
-          # typos / unset variables. All four fields below are then validated
+          # typos / unset variables. The fields below are then validated
           # against strict allowlists before being used or emitted -- the PR
           # head sha and base ref are attacker-controllable (fork PR author),
           # and the issue/PR number is concatenated into a gh api URL.
           set -u
           if [[ "$EVENT_NAME" == "issue_comment" ]]; then
+            # Authorize before the execution job can join its cancellation group.
+            [[ "$COMMENT_ACTOR" =~ ^[a-zA-Z0-9-]+$ ]] || exit 1
+            PERMISSION=$(gh api "repos/$REPO/collaborators/$COMMENT_ACTOR/permission" --jq .permission)
+            case "$PERMISSION" in
+              admin|maintain|write) ;;
+              *) echo "Only repository writers may request benchmarks." >&2; exit 1 ;;
+            esac
             # /bench path: the issue_comment payload doesn't include the PR
             # head/base, so look it up via the API. Validate the number first
             # so a malformed value cannot inject path segments into the URL.
             [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]] \
               || { echo "Invalid ISSUE_NUMBER: $ISSUE_NUMBER" >&2; exit 1; }
             PR_DATA=$(gh api "repos/$REPO/pulls/$ISSUE_NUMBER")
+            [[ "$(jq -r .state <<< "$PR_DATA")" == open ]] || exit 1
             HEAD_SHA=$(echo "$PR_DATA" | jq -r .head.sha)
+            MERGE_SHA=$(echo "$PR_DATA" | jq -r .merge_commit_sha)
             BASE_REF=$(echo "$PR_DATA" | jq -r .base.ref)
             NUM="$ISSUE_NUMBER"
           else
             # Auto-trigger path: pull_request payload has everything.
             HEAD_SHA="$PR_HEAD_SHA"
+            MERGE_SHA="$PR_MERGE_SHA"
             BASE_REF="$PR_BASE_REF"
             NUM="$PR_NUMBER"
             [[ "$NUM" =~ ^[1-9][0-9]*$ ]] \
               || { echo "Invalid PR_NUMBER: $NUM" >&2; exit 1; }
           fi
-          # HEAD_SHA must be a hex Git SHA (40 char SHA-1 or 64 char SHA-256).
+          # GitHub currently uses 40-character hexadecimal commit IDs.
           # The allowlist also catches the empty-string case if jq somehow
           # returned no value.
-          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40,64}$ ]] \
+          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]] \
             || { echo "Invalid HEAD_SHA: $HEAD_SHA" >&2; exit 1; }
+          [[ "$MERGE_SHA" =~ ^[a-f0-9]{40}$ ]] \
+            || { echo "PR merge commit is unavailable." >&2; exit 1; }
           # BASE_REF is a Git ref name; standard ref-name allowlist (letters,
           # digits, slash, dot, dash, underscore). Both regexes exclude
           # newlines, so no separate newline check is needed.
           [[ "$BASE_REF" =~ ^[a-zA-Z0-9/_.-]+$ ]] \
             || { echo "Invalid BASE_REF: $BASE_REF" >&2; exit 1; }
           printf 'head_sha=%s\n' "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          printf 'merge_sha=%s\n' "$MERGE_SHA" >> "$GITHUB_OUTPUT"
           printf 'base_ref=%s\n'  "$BASE_REF"  >> "$GITHUB_OUTPUT"
           printf 'pr_number=%s\n' "$NUM"      >> "$GITHUB_OUTPUT"
           # Read labels here, in trusted pre-checkout context, so the
@@ -163,32 +181,28 @@ jobs:
           else
             printf 'ignore_failure=false\n' >> "$GITHUB_OUTPUT"
           fi
-      - name: Stash PR number for the post-comment workflow
-        # Written to /tmp/pr-number.txt and uploaded as its own artifact in
-        # the next step. The two-step shape (write then upload) keeps the
-        # value out of /tmp by the time PR-controlled code runs below; see
-        # the upload step for the security rationale.
-        env:
-          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
-        run: printf '%s\n' "$PR_NUMBER" > /tmp/pr-number.txt
-      - name: Upload PR number (trusted, pre-checkout)
-        # Uploaded BEFORE checking out the PR head so the artifact's contents
-        # cannot be tampered with by PR-controlled code that runs in later
-        # steps. Once stored on GitHub Actions storage the artifact is
-        # immutable, and this job's contents:read token has no actions:write
-        # scope, so the bench script cannot delete or replace it.
-        #
-        # The post-comment workflow trusts this artifact only for the
-        # `issue_comment` upstream path, where benchmark.yml itself is
-        # served from the default branch (trusted) -- the fork cannot
-        # influence what gets written. For `pull_request` upstream the
-        # workflow YAML is fork-controlled, so the post-comment workflow
-        # ignores this artifact and derives the PR number from the trusted
-        # workflow_run.head_branch instead.
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: bench-pr-number
-          path: /tmp/pr-number.txt
+      # The issue_comment workflow is served from the default branch. GitHub
+      # records this validated identity outside the PR execution job; the
+      # posting workflow reads this step metadata, never an untrusted artifact.
+      - name: Authorized benchmark PR ${{ steps.pr.outputs.pr_number }} head ${{ steps.pr.outputs.head_sha }}
+        run: ':'
+
+  run-benchmark:
+    name: Run benchmarks
+    needs: request
+    if: needs.request.result == 'success'
+    # Unauthorized comments never reach this group or cancel an existing run.
+    concurrency:
+      group: bench-${{ needs.request.outputs.pr_number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    # This caps the runtime cache credential, including for issue_comment runs
+    # in default-branch context. A cache action's save-if alone is insufficient.
+    cache-mode: read
+    steps:
       - name: Install Rust Criterion comparison tool
         # Installed before checkout so the PR's .cargo/config.toml cannot
         # redirect the registry to a malicious source. The runner's
@@ -219,8 +233,13 @@ jobs:
           # this measures the PR as it would land, not the raw head. An
           # unmergeable PR has no maintained merge ref, so the checkout fails
           # and the job stops (parity with build/test; see SECURITY_MODEL.md).
-          ref: refs/pull/${{ steps.pr.outputs.pr_number }}/merge
+          ref: ${{ needs.request.outputs.merge_sha }}
+          fetch-depth: 2
           persist-credentials: false
+      - name: Verify benchmarked PR head
+        env:
+          EXPECTED_HEAD: ${{ needs.request.outputs.head_sha }}
+        run: test "$(git rev-parse HEAD^2)" = "$EXPECTED_HEAD"
       - name: Set up Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
@@ -251,9 +270,9 @@ jobs:
         env:
           COMMENT:  ${{ github.event.comment.body }}
           TRIGGER:  ${{ github.event_name == 'issue_comment' && '/bench' || 'auto-push' }}
-          BASE_REF: ${{ steps.pr.outputs.base_ref }}
-          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          BENCH_IGNORE_FAILURE: ${{ steps.pr.outputs.ignore_failure }}
+          BASE_REF: ${{ needs.request.outputs.base_ref }}
+          HEAD_SHA: ${{ needs.request.outputs.head_sha }}
+          BENCH_IGNORE_FAILURE: ${{ needs.request.outputs.ignore_failure }}
           BENCH_JAVA17_HOME: ${{ steps.java17.outputs.path }}
           BENCH_JAVA25_HOME: ${{ steps.java25.outputs.path }}
         run: bash benchmarks/ci/run-benchmarks.sh
@@ -271,7 +290,7 @@ jobs:
         # out with the ignore-benchmark-failure label (resolved pre-checkout in
         # the trusted metadata step).
         env:
-          IGNORE_FAILURE: ${{ steps.pr.outputs.ignore_failure }}
+          IGNORE_FAILURE: ${{ needs.request.outputs.ignore_failure }}
         run: |
           set -u
           REGRESSED=$(tr -d '[:space:]' < /tmp/bench-regression.txt 2>/dev/null || echo false)

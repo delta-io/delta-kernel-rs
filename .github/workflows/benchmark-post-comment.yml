@@ -2,7 +2,7 @@
 # on data produced by benchmark.yml (which runs untrusted PR code). The
 # trust boundaries are non-obvious; see ../SECURITY_MODEL.md. Anyone
 # editing this file -- or reviewing changes to it -- MUST read that
-# document first. In particular, the `case "$EVENT"` resolver in each job
+# document first. In particular, the event-specific resolver
 # is load-bearing: trusting the wrong source per upstream event would let
 # a fork forge cross-PR comments.
 #
@@ -45,103 +45,118 @@ on:
 # Empty default; each job opts into the minimum scopes it needs.
 permissions: {}
 
-# Two rapid runs of workflow A (e.g., a quick push followed by a /bench
-# comment) can both complete near-simultaneously; without concurrency, both
-# instances of this workflow race on find-comment / create-or-update-comment
-# and may double-post. Key on the PR identity (head repo + head branch),
-# not workflow_run.id, since the latter is unique per upstream run and would
-# put every instance in its own group. For issue_comment upstream events
-# head_branch is the default branch, which over-serializes /bench comments
-# across different PRs through one group -- acceptable since posting is
-# fast and we don't cancel-in-progress here.
-concurrency:
-  group: bench-comment-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
-  cancel-in-progress: false
-
 jobs:
+  resolve:
+    name: Resolve benchmark request
+    if: >-
+      contains(fromJSON('["success","failure","timed_out"]'), github.event.workflow_run.conclusion)
+      && (github.event.workflow_run.event == 'pull_request'
+          || github.event.workflow_run.event == 'issue_comment')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    cache-mode: none
+    permissions:
+      pull-requests: read
+      actions: read
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+    steps:
+      - name: Validate originating workflow and PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ && "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || exit 1
+          RUN=$(gh api "repos/$REPO/actions/runs/$RUN_ID")
+          # A workflow name alone is not an identity. Also reject superseded attempts.
+          jq -e --arg repo "$REPO" --argjson attempt "$RUN_ATTEMPT" '
+            .repository.full_name == $repo and .run_attempt == $attempt
+            and .path == ".github/workflows/benchmark.yml"
+          ' <<< "$RUN" >/dev/null || exit 0
+          EVENT=$(jq -r .event <<< "$RUN")
+          HEAD_SHA=$(jq -r .head_sha <<< "$RUN")
+          HEAD_BRANCH=$(jq -r .head_branch <<< "$RUN")
+          HEAD_REPO=$(jq -r .head_repository.full_name <<< "$RUN")
+          case "$EVENT" in
+            pull_request)
+              # Never trust PR-authored run names or artifacts for this event.
+              NUM=$(jq -r '.pull_requests | if length == 1 then .[0].number else empty end' <<< "$RUN")
+              if [[ -z "$NUM" ]]; then
+                OWNER=$(jq -r .head_repository.owner.login <<< "$RUN")
+                NUM=$(gh pr view --repo "$REPO" --json number --jq .number -- "$OWNER:$HEAD_BRANCH" || true)
+              fi
+              ;;
+            issue_comment)
+              # Both run-name and this job's step metadata come from trusted
+              # default-branch YAML. PR code cannot modify GitHub's job records.
+              TITLE=$(jq -r .display_title <<< "$RUN")
+              [[ "$HEAD_REPO" == "$REPO" && "$TITLE" =~ ^Benchmark\ PR\ ([1-9][0-9]*)$ ]] || exit 0
+              NUM="${BASH_REMATCH[1]}"
+              REQUEST=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --paginate --jq '
+                .jobs[] | select(.name == "Authorize benchmark request") | .steps[]
+                | select(.conclusion == "success") | .name
+                | select(startswith("Authorized benchmark PR "))')
+              [[ "$REQUEST" =~ ^Authorized\ benchmark\ PR\ ([1-9][0-9]*)\ head\ ([a-f0-9]{40})$ ]] || exit 0
+              REQUEST_NUMBER="${BASH_REMATCH[1]}"
+              HEAD_SHA="${BASH_REMATCH[2]}"
+              [[ "$NUM" == "$REQUEST_NUMBER" ]] || exit 0
+              ;;
+            *) exit 0 ;;
+          esac
+          [[ "$NUM" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]] || exit 0
+          PR=$(gh api "repos/$REPO/pulls/$NUM")
+          jq -e --arg repo "$REPO" --arg sha "$HEAD_SHA" '
+            .state == "open" and .base.repo.full_name == $repo and .head.sha == $sha
+          ' <<< "$PR" >/dev/null || exit 0
+          if [[ "$EVENT" == pull_request ]]; then
+            jq -e --arg branch "$HEAD_BRANCH" --arg repo "$HEAD_REPO" '
+              .head.ref == $branch and .head.repo.full_name == $repo
+            ' <<< "$PR" >/dev/null || exit 0
+          fi
+          printf 'number=%s\nhead_sha=%s\n' "$NUM" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
   post-comment:
     name: Post benchmark results
     # Post when the upstream succeeded OR failed (a failure is usually the
     # regression gate tripping, and the result table still exists), and the
     # upstream event was a PR event with a conversation to post to.
     # `merge_group` and `push: main` runs of workflow A have no PR to comment on.
+    needs: resolve
     if: >
+      needs.resolve.outputs.number != '' &&
       contains(fromJSON('["success","failure","timed_out"]'), github.event.workflow_run.conclusion)
       && (github.event.workflow_run.event == 'pull_request'
           || github.event.workflow_run.event == 'issue_comment')
     runs-on: ubuntu-latest
+    cache-mode: none
+    concurrency:
+      group: bench-comment-${{ needs.resolve.outputs.number }}
+      cancel-in-progress: false
     permissions:
       pull-requests: write
       # download-artifact across workflows needs actions:read.
       actions: read
     steps:
-      - name: Download bench-pr-number (issue_comment upstream only)
-        # See SECURITY MODEL at the top of this file -- this artifact is
-        # trusted only on the issue_comment path. continue-on-error so an
-        # absent artifact (e.g., a non-/bench issue_comment that skipped
-        # run-benchmark) flows through to the resolve step rather than
-        # failing the whole workflow.
-        id: download-num
-        if: github.event.workflow_run.event == 'issue_comment'
-        continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: bench-pr-number
-          path: /tmp/
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-      - name: Resolve PR number
+      - name: Check current PR head
         id: pr
         env:
-          EVENT:    ${{ github.event.workflow_run.event }}
           GH_TOKEN: ${{ github.token }}
-          REPO:     ${{ github.repository }}
-          # Conditional `owner:branch` for fork PRs vs same-repo (copied from
-          # comment-on-title-failure.yml's resolver).
-          PR_BRANCH: |-
-            ${{
-              (github.event.workflow_run.head_repository.owner.login != github.event.workflow_run.repository.owner.login)
-                && format('{0}:{1}', github.event.workflow_run.head_repository.owner.login, github.event.workflow_run.head_branch)
-                || github.event.workflow_run.head_branch
-            }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.resolve.outputs.number }}
+          EXPECTED_HEAD: ${{ needs.resolve.outputs.head_sha }}
         run: |
-          set -u
-          # Step 1: pick the trusted source for the PR number based on which
-          # upstream event fired. See ../SECURITY_MODEL.md for why each
-          # branch is safe -- they trust different things for different reasons.
-          case "$EVENT" in
-            pull_request)
-              # Look up the PR by its head branch. head_branch and
-              # head_repository come from the workflow_run payload (set by
-              # GitHub, not the fork), so this lookup is trusted.
-              NUM=$(gh pr view --repo "$REPO" "$PR_BRANCH" --json number --jq .number || true)
-              ;;
-            issue_comment)
-              # Read the PR number from the bench-pr-number artifact. The
-              # upstream YAML uploaded this before PR-controlled code ran on
-              # the runner (for issue_comment events GitHub serves
-              # benchmark.yml from the default branch -- trusted).
-              if [[ ! -f /tmp/pr-number.txt ]]; then
-                echo "bench-pr-number artifact missing (likely a non-/bench comment that skipped run-benchmark); nothing to post." >&2
-                echo "skip=true" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              NUM=$(tr -d '[:space:]' < /tmp/pr-number.txt)
-              ;;
-            *)
-              echo "Unexpected upstream event: $EVENT" >&2
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
-          esac
-          # Step 2: validate before emitting -- catches gh-lookup failures
-          # (empty NUM) and any malformed artifact contents.
-          if [[ -z "$NUM" || ! "$NUM" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Could not resolve PR number ('$NUM'); skipping." >&2
+          set -euo pipefail
+          CURRENT=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '[.state, .head.sha] | join(" ")')
+          if [[ "$CURRENT" != "open $EXPECTED_HEAD" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            printf 'number=%s\n' "$NUM" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          printf 'number=%s\n' "$PR_NUMBER" >> "$GITHUB_OUTPUT"
       - name: Download bench comment
         # continue-on-error: a successful upstream run may still have skipped
         # run-benchmark (e.g., a draft PR push satisfies the `pull_request`
@@ -154,9 +169,19 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bench-comment
-          path: /tmp/
+          path: ${{ runner.temp }}/bench-comment
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
+      - name: Validate benchmark comment data
+        if: steps.pr.outputs.skip != 'true' && steps.download-body.outcome == 'success'
+        env:
+          REPORT_FILE: ${{ runner.temp }}/bench-comment/bench-comment.md
+        run: |
+          set -euo pipefail
+          [[ -f "$REPORT_FILE" && ! -L "$REPORT_FILE" ]] || exit 1
+          [[ $(wc -c < "$REPORT_FILE") -le 65000 ]] || exit 1
+          IFS= read -r FIRST_LINE < "$REPORT_FILE"
+          [[ "$FIRST_LINE" == '<!-- delta-kernel-bench-comment -->' ]]
       - name: Find existing bench comment
         id: find
         if: steps.pr.outputs.skip != 'true' && steps.download-body.outcome == 'success'
@@ -175,7 +200,7 @@ jobs:
           comment-id: ${{ steps.find.outputs.comment-id }}
           issue-number: ${{ steps.pr.outputs.number }}
           edit-mode: replace
-          body-path: /tmp/bench-comment.md
+          body-path: ${{ runner.temp }}/bench-comment/bench-comment.md
 
   post-failure-comment:
     name: Post benchmark failure note
@@ -184,78 +209,36 @@ jobs:
     # `timed_out` counts as failure for our purposes; we skip `cancelled` (a
     # superseding run will post its own update) and `skipped` (nothing
     # meaningful happened, e.g., draft).
+    needs: resolve
     if: >
+      needs.resolve.outputs.number != '' &&
       contains(fromJSON('["failure","timed_out"]'), github.event.workflow_run.conclusion)
       && (github.event.workflow_run.event == 'pull_request'
           || github.event.workflow_run.event == 'issue_comment')
     runs-on: ubuntu-latest
+    cache-mode: none
+    concurrency:
+      group: bench-comment-${{ needs.resolve.outputs.number }}
+      cancel-in-progress: false
     permissions:
       pull-requests: write
       actions: read
     steps:
-      - name: Download bench-pr-number (issue_comment upstream only)
-        # Same security rationale as the post-comment job. Trusted only on
-        # the issue_comment path. On the pull_request path we use gh pr view
-        # against the trusted workflow_run.head_branch instead.
-        id: download-num
-        if: github.event.workflow_run.event == 'issue_comment'
-        continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: bench-pr-number
-          path: /tmp/
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-      - name: Resolve PR number
+      - name: Check current PR head
         id: pr
         env:
-          EVENT:    ${{ github.event.workflow_run.event }}
           GH_TOKEN: ${{ github.token }}
-          REPO:     ${{ github.repository }}
-          PR_BRANCH: |-
-            ${{
-              (github.event.workflow_run.head_repository.owner.login != github.event.workflow_run.repository.owner.login)
-                && format('{0}:{1}', github.event.workflow_run.head_repository.owner.login, github.event.workflow_run.head_branch)
-                || github.event.workflow_run.head_branch
-            }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.resolve.outputs.number }}
+          EXPECTED_HEAD: ${{ needs.resolve.outputs.head_sha }}
         run: |
-          set -u
-          # Step 1: pick the trusted source for the PR number based on which
-          # upstream event fired. See ../SECURITY_MODEL.md for why each
-          # branch is safe -- they trust different things for different reasons.
-          case "$EVENT" in
-            pull_request)
-              # Look up the PR by its head branch. head_branch and
-              # head_repository come from the workflow_run payload (set by
-              # GitHub, not the fork), so this lookup is trusted.
-              NUM=$(gh pr view --repo "$REPO" "$PR_BRANCH" --json number --jq .number || true)
-              ;;
-            issue_comment)
-              # Read the PR number from the bench-pr-number artifact. The
-              # upstream YAML uploaded this before PR-controlled code ran on
-              # the runner (for issue_comment events GitHub serves
-              # benchmark.yml from the default branch -- trusted).
-              if [[ ! -f /tmp/pr-number.txt ]]; then
-                echo "bench-pr-number artifact missing; cannot post failure note." >&2
-                echo "skip=true" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              NUM=$(tr -d '[:space:]' < /tmp/pr-number.txt)
-              ;;
-            *)
-              echo "Unexpected upstream event: $EVENT" >&2
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
-          esac
-          # Step 2: validate before emitting -- catches gh-lookup failures
-          # (empty NUM) and any malformed artifact contents.
-          if [[ -z "$NUM" || ! "$NUM" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Could not resolve PR number ('$NUM'); skipping failure comment." >&2
+          set -euo pipefail
+          CURRENT=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '[.state, .head.sha] | join(" ")')
+          if [[ "$CURRENT" != "open $EXPECTED_HEAD" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            printf 'number=%s\n' "$NUM" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          printf 'number=%s\n' "$PR_NUMBER" >> "$GITHUB_OUTPUT"
       - name: Probe for bench comment artifact
         # Detect whether the bench produced a comment artifact; continue-on-error
         # so "absent" is a clean outcome rather than a job failure. The find/post
@@ -267,7 +250,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bench-comment
-          path: /tmp/
+          path: ${{ runner.temp }}/bench-comment
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
       - name: Find existing bench comment

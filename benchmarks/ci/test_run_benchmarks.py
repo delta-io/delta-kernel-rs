@@ -234,6 +234,7 @@ class BenchmarkScriptTests(unittest.TestCase):
                             "--",
                             "--save-baseline",
                             phase,
+                            "--",
                             "snapshotLatest|readMetadata",
                         ],
                     )
@@ -304,6 +305,7 @@ class BenchmarkScriptTests(unittest.TestCase):
             ("/bench --archive", "base", ""),
             ("/bench --archive --tags base,my-tag", "base,my-tag", ""),
             ("/bench --filter snapshotLatest --archive", None, "snapshotLatest"),
+            ("/bench --filter --literal-workload --archive", None, "--literal-workload"),
             (
                 "/bench --archive --tags base,my-tag --filter snapshotLatest",
                 "base,my-tag",
@@ -326,6 +328,7 @@ class BenchmarkScriptTests(unittest.TestCase):
                 for call in benchmarks:
                     self.assertEqual(call["tags"], tags)
                     self.assertEqual(call["arguments"][-1], filter_pattern)
+                    self.assertEqual(call["arguments"][-2], "--")
                     self.assertNotIn("--archive", call["arguments"])
 
     def test_benchmark_script_does_not_require_github_outputs(self):

@@ -1,61 +1,70 @@
 # Benchmark workflow security model
 
-Scope: [`benchmark.yml`](workflows/benchmark.yml) (runs bench on the PR merge
-commit -- PR head merged into base) and
-[`benchmark-post-comment.yml`](workflows/benchmark-post-comment.yml) (posts the
-result comment in base-branch context). Other workflows in this repo may follow
-different patterns -- this document is specific to the benchmark pair.
+Scope: [`benchmark.yml`](workflows/benchmark.yml) executes the PR merge commit;
+[`benchmark-post-comment.yml`](workflows/benchmark-post-comment.yml) updates its result comment.
+
+## Authorizing requests
+
+Automatic non-draft PR runs select Rust only. Manual `/bench` requests, including requests for
+fork PRs, require the comment event sender to currently have repository `write`, `maintain`, or
+`admin` permission. The authorization job checks the GitHub API before the execution job can join
+its cancellation group. An unauthorized comment therefore cannot start measurements or cancel an
+existing run. Comment author associations are not permission checks.
+
+The request job validates the PR number, head SHA, merge SHA, and base ref before emitting outputs.
+Execution checks out that immutable merge SHA and verifies its second parent is the authorized
+head before running PR code. A head update between authorization and checkout fails closed.
 
 ## Running untrusted PR code
 
-The `run-benchmark` job in `benchmark.yml` checks out the PR merge commit (PR
-head merged into base) and runs its build + bench harness. To bound what that
-code can do:
+PR build scripts, Cargo configuration, Maven plugins, native code, and benchmark formatters are
+untrusted. Benchmarking necessarily executes them on disposable GitHub-hosted runners.
 
-- Workflow-level `permissions: {}` is the default; each job opts in to the
-  minimum scope it needs. `run-benchmark` declares only `contents: read`,
-  so any leaked GITHUB_TOKEN has no write power. Fork PRs additionally get
-  a read-only token from GitHub by default under the `pull_request` event.
-- `actions/checkout` uses `persist-credentials: false` so the token isn't
-  left in the local git config after checkout.
-- `cargo install critcmp` runs *before* the PR merge-commit checkout, so the
-  PR's `.cargo/config.toml` cannot redirect the registry for that install.
+- Workflow permissions default to `{}`; execution grants only `contents: read` and receives no
+  repository secrets. Do not grant write permissions or pass other secrets to this job.
+- Checkout uses `persist-credentials: false`. Comparison tooling and JDK installation happen
+  before PR checkout.
+- Execution has a bounded job timeout. Comment arguments are data, not shell source; regex filters
+  also follow an end-of-options delimiter when passed to Criterion.
+- The execution job uses `cache-mode: read`. This is a server-enforced restriction on scoped cache
+  tokens, including for `issue_comment` runs in default-branch context. A cache action's `save-if`
+  setting alone is not an authorization boundary. Only the trusted `push: main` warming job uses
+  `cache-mode: write`. Authorization and posting jobs use `cache-mode: none`.
 
-Do not add other secrets or grant write permissions to `run-benchmark`.
+See GitHub's [cache access contract](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#controlling-cache-access-with-cache-mode).
+Do not remove these token restrictions or assume read-only `GITHUB_TOKEN` also restricts the
+separate runtime artifact/cache credentials. PR code can modify its own files, outputs, results,
+and artifacts; the performance gate is a regression signal, not a security attestation.
 
-## Rust-cache poisoning
+## Selecting the comment target
 
-`Swatinem/rust-cache` is configured with
-`save-if: github.event_name == 'push' && github.ref == 'refs/heads/main'`.
-PR runs read-restore from main's cache; they never save. The
-`github.event_name == 'push'` clause is the load-bearing half -- the
-benchmark workflow has no `push` trigger outside of `push: main` for the
-cache-warming job, so PR runs cannot match this condition and therefore
-cannot write the cache.
+The posting workflow runs trusted default-branch YAML. Its read-only resolver verifies the
+originating run's repository, workflow path, and attempt using the GitHub API before selecting a
+PR. A workflow name or artifact is insufficient proof of origin.
 
-Do not relax the `github.event_name == 'push'` clause. If you do, a PR-head
-run can land compile artifacts in main's cache scope (poisoning subsequent
-runs) or evict main's entries through the shared cache budget.
+- For `pull_request` runs, use GitHub's run/PR association, with a head-branch lookup fallback for
+  fork events that omit it. Verify the current PR's head SHA, repository, and branch match the
+  run, and its base repository is this repository. Ignore PR-authored run names and artifacts.
+- For `issue_comment` runs, the default-branch authorization job records the validated PR number
+  and head SHA in its step name. Read that GitHub-owned job record from the exact run attempt and
+  match its number to the trusted run name. PR execution runs in a different job and cannot edit
+  these records. Never use artifacts uploaded by the PR execution job to select a target,
+  regardless of when that job uploads them.
 
-## Cross-PR comment forgery
+Only an open PR with the expected current head proceeds. Posting rechecks that head after acquiring
+its per-PR concurrency group. Both success and failure paths share that group and create or replace
+one marker-identified comment. Canceled runs do not update it. There remains an unavoidable race if
+the head changes after the final API check and before the comment API call.
 
-`benchmark-post-comment.yml` runs in base-branch context with
-`pull-requests: write`. It must derive the target PR number from a source
-the fork cannot forge. The choice depends on which event triggered the
-upstream bench workflow:
+## Handling result artifacts
 
-- **`pull_request` upstream:** use `gh pr view --repo "$REPO" "owner:branch"`,
-  where `owner:branch` is built from `workflow_run.head_repository.owner.login`
-  and `workflow_run.head_branch`. Both fields are populated by GitHub from the
-  trusted workflow_run event payload, not from anything the fork wrote.
-- **`issue_comment` upstream:** trust the `bench-pr-number` artifact. For
-  `issue_comment` events GitHub serves `benchmark.yml` from the default
-  branch (not the PR head), so the "Stash PR number" + "Upload PR number"
-  steps run trusted code. The upload happens *before* `actions/checkout`
-  brings PR code onto the runner, so once the artifact is on GitHub's
-  storage it is immutable for the rest of the run -- the bench script
-  cannot alter it, and `contents: read` denies any API-level mutation.
+The write-capable posting jobs never check out or execute PR code. They download the report from
+only the validated originating run into a separate temporary directory, validate its size and
+stable marker, and pass a regular report file as comment data to pinned actions. Artifact contents,
+Markdown, workload names, and claimed benchmark results are
+untrusted; they never select the target PR or become shell commands. GitHub renders and sanitizes
+the Markdown, but PR authors can still forge their own report text or links. Treat it accordingly.
 
-`workflow_run` itself runs the post-comment workflow from the default
-branch (a GitHub guarantee), so a fork PR cannot modify the resolver to
-trust the wrong source.
+Changes to the `issue_comment` controller or the posting workflow take effect from the default
+branch. Local regression tests cover their authorization and resolution decisions before merge;
+PR-event runs can additionally validate the execution workflow on GitHub.
