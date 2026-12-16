@@ -184,6 +184,19 @@ def review_overview(review: str) -> str:
     return re.sub(r"(?im)^#{1,4}\s+(?:AI Review|Summary)\s*$", "", review[:end]).strip()
 
 
+def insert_into_overview(review: str, text: str) -> str:
+    """Insert ``text`` at the top of the unfenced Summary/Overall assessment section."""
+    for offset, line in _review_sections(review):
+        if _SUMMARY_HEADING.fullmatch(line):
+            insert_at = offset + len(line)
+            prefix = review[:insert_at]
+            if not prefix.endswith("\n"):
+                prefix += "\n"
+            rest = review[insert_at:].lstrip("\r\n")
+            return f"{prefix}{text}\n\n{rest}" if rest else f"{prefix}{text}\n"
+    return f"{text}\n\n{review}" if review else text
+
+
 def complete_review(review: str, findings: list[dict[str, Any]]) -> str:
     """Build the full Check Run review text from the assessment and final findings."""
     overview = review_overview(review)

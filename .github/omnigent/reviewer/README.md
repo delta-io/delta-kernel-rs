@@ -532,7 +532,8 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/pr_history.json` | History fetch step | The selector checks completion markers. The formatter prepares untrusted history for all tasks. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
-| `/tmp/review_scope.json` | Task builder | Dispatch and publication read the review mode. |
+| `/tmp/review-scope-fallback.txt` | Range resolver | Task builder records the fallback reason when stack scoping degrades to the GitHub base. |
+| `/tmp/review_scope.json` | Task builder | Dispatch and publication read the review mode and optional `fallback_reason`. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds root text and the scoped list for the two maintainer roles. |

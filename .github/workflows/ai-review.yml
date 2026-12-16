@@ -1106,8 +1106,8 @@ jobs:
               review_scope = (
                   "## Review scope\n"
                   f"Stack scope could not be resolved ({scope_fallback}). "
-                  "Reviewing the full PR diff against the GitHub base instead; commits from "
-                  "unmerged ancestor PRs may appear in this diff.\n\n"
+                  "The diff base fell back to the GitHub base instead of the stack parent; "
+                  "commits from unmerged ancestor PRs may appear in the base diff.\n\n"
               )
           elif review_base_sha != pr_metadata["base"]["sha"]:
               review_scope = (
@@ -1286,12 +1286,11 @@ jobs:
           import json
           import os
           import pathlib
-          import re
           import sys
 
           sys.path.insert(0, ".github/omnigent")
+          from finding_publication import insert_into_overview
           from inline_review import extract_inline_findings
-          from markdown_utils import markdown_lines
           from review_incremental import publication_findings, stamp_complete_review
           from review_metrics import record
           from review_publish import extract_marked_review
@@ -1379,25 +1378,11 @@ jobs:
           if fallback_reason:
               notice = (
                   f"Note: Could not scope review to stack parent ({fallback_reason}). "
-                  "Reviewed the full PR diff against the GitHub base; refresh the stack "
-                  "description or sync the stack to scope future reviews to child commits only."
+                  f"The diff base fell back to the GitHub base (review mode: {scope['mode']}); "
+                  "refresh the stack description or sync the stack to scope future reviews to "
+                  "child commits only."
               )
-              summary_re = re.compile(
-                  r"^(?:#{1,4}\s+|\d+\.\s+\*\*)(?:Overall assessment|(?:(?:PR|Assessment) )?Summary)(?:\*\*)?\s*:?\s*$",
-                  re.I,
-              )
-              insert_at = next(
-                  (
-                      offset + len(line)
-                      for offset, line, fence in markdown_lines(body)
-                      if fence is None and summary_re.match(line.rstrip("\r\n"))
-                  ),
-                  None,
-              )
-              if insert_at is not None:
-                  body = body[:insert_at] + notice + "\n\n" + body[insert_at:]
-              else:
-                  body = notice + "\n\n" + body
+              body = insert_into_overview(body, notice)
           if review_base != os.environ["GITHUB_BASE_SHA"]:
               body = (
                   f"Reviewed range: [`{review_base}...{head}`]"
@@ -1405,6 +1390,9 @@ jobs:
                   + body
               )
           body = stamp_complete_review(body, review_base, head)
+          if len(body) > 60_000:
+              print("::error::AI review exceeded the 60000-character publication limit.")
+              sys.exit(1)
           pathlib.Path("/tmp/review_output.txt").write_text(body + "\n")
           PYEOF
 

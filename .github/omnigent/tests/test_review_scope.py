@@ -297,6 +297,21 @@ class ReviewScopeTest(unittest.TestCase):
             )
         self.assertEqual(scope.base_sha, GITHUB_BASE)
         self.assertIn("diverged", scope.fallback_reason or "")
+        with self.assertRaises(self.module.RecoverableScopeError):
+            self.module.resolve_review_scope(
+                _metadata(body), REPOSITORY, self.get_json, fallback_to_base=False
+            )
+
+        self.responses[f"repos/{REPOSITORY}/compare/{PARENT}...{HEAD}"] = _comparison(PARENT)
+        self.responses[f"repos/{REPOSITORY}/compare/{GITHUB_BASE}...{HEAD}"] = _comparison(
+            ADVANCED, "diverged"
+        )
+        with self.assertLogs("review_scope", level="WARNING"):
+            scope = self.module.resolve_review_scope(
+                _metadata(body), REPOSITORY, self.get_json, fallback_to_base=True
+            )
+        self.assertEqual(scope.base_sha, GITHUB_BASE)
+        self.assertIn("base-branch changes", scope.fallback_reason or "")
 
     def test_resolve_review_scope_still_fails_on_hard_errors(self) -> None:
         self.responses[f"repos/{REPOSITORY}/compare/{PARENT}...{HEAD}"] = _comparison(
@@ -467,54 +482,73 @@ class ReviewScopeTest(unittest.TestCase):
         )
         script = validate_step["run"].rsplit("python3 - <<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
         marker = "2" * 32
-        review = (
-            "## Non-blocking notes\n"
-            "### Nit 1\nExample:\n```markdown\n## Summary\nFenced example.\n```\n\n"
-            "## Summary\nLooks good overall."
+        cases = (
+            (
+                "fenced_and_real_summary",
+                "full",
+                "## Non-blocking notes\n"
+                "### Nit 1\nExample:\n```markdown\n## Summary\nFenced example.\n```\n\n"
+                "## Summary\nLooks good overall.",
+                "Looks good overall.",
+            ),
+            (
+                "bare_trailing_summary_heading",
+                "metadata_only",
+                "## Non-blocking notes\n### Nit 1\nFix wording.\n\n## Summary",
+                None,
+            ),
+            (
+                "no_summary_heading",
+                "incremental",
+                "Overall assessment text without heading.",
+                "Overall assessment text without heading.",
+            ),
         )
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            inline = (
-                f"\n<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
-                '{"findings":[]}\n'
-                f"<!-- AI_REVIEW_INLINE_END_{marker} -->"
-            )
-            (root / "review_raw_output.txt").write_text(
-                f"<!-- AI_REVIEW_START_{marker} -->\n{review}{inline}\n"
-                f"<!-- AI_REVIEW_END_{marker} -->\n"
-            )
-            (root / "review_scope.json").write_text(
-                json.dumps({
-                    "mode": "full",
-                    "fallback_reason": "stack parent has no PR link; refresh the stack description",
-                })
-            )
-            result = subprocess.run(
-                [sys.executable, "-c", script.replace("/tmp/", f"{root}/")],
-                cwd=repo_root,
-                env={
-                    **os.environ,
-                    "REVIEW_MARKER": marker,
-                    "REVIEW_BASE_SHA": GITHUB_BASE,
-                    "GITHUB_BASE_SHA": GITHUB_BASE,
-                    "HEAD_SHA": HEAD,
-                    "REPO": REPOSITORY,
-                },
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            output = (root / "review_output.txt").read_text()
-            self.assertIn("Note: Could not scope review to stack parent (stack parent has no PR link", output)
-            self.assertIn("Looks good overall.", output)
-            sys.path.insert(0, str(Path(__file__).parents[1]))
-            try:
-                from finding_publication import review_overview
-            finally:
-                sys.path.pop(0)
-            overview = review_overview(output)
-            self.assertIn("Could not scope review to stack parent", overview)
-            self.assertIn("Looks good overall.", overview)
+        sys.path.insert(0, str(Path(__file__).parents[1]))
+        try:
+            from finding_publication import review_overview
+        finally:
+            sys.path.pop(0)
+        for case_name, mode, review, expected_extra in cases:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                inline = (
+                    f"\n<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
+                    '{"findings":[]}\n'
+                    f"<!-- AI_REVIEW_INLINE_END_{marker} -->"
+                )
+                (root / "review_raw_output.txt").write_text(
+                    f"<!-- AI_REVIEW_START_{marker} -->\n{review}{inline}\n"
+                    f"<!-- AI_REVIEW_END_{marker} -->\n"
+                )
+                (root / "review_scope.json").write_text(
+                    json.dumps({
+                        "mode": mode,
+                        "fallback_reason": "stack parent has no PR link; refresh the stack description",
+                    })
+                )
+                result = subprocess.run(
+                    [sys.executable, "-c", script.replace("/tmp/", f"{root}/")],
+                    cwd=repo_root,
+                    env={
+                        **os.environ,
+                        "REVIEW_MARKER": marker,
+                        "REVIEW_BASE_SHA": GITHUB_BASE,
+                        "GITHUB_BASE_SHA": GITHUB_BASE,
+                        "HEAD_SHA": HEAD,
+                        "REPO": REPOSITORY,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                output = (root / "review_output.txt").read_text()
+                self.assertIn(f"(review mode: {mode})", output)
+                overview = review_overview(output)
+                self.assertIn("Could not scope review to stack parent", overview)
+                self.assertIn(f"(review mode: {mode})", overview)
+                if expected_extra is not None:
+                    self.assertIn(expected_extra, overview)
 
     def test_workflow_distinguishes_empty_partial_and_failed_history(self) -> None:
         # GIVEN: Even a failed GraphQL request can return part of a trusted review.
@@ -813,6 +847,7 @@ class ReviewScopeTest(unittest.TestCase):
                                 prompt.index("untrusted review data"),
                             )
                     elif "unlinked parent" in body:
+                        self.assertIn("::warning::Stack scope fallback:", result.stdout)
                         self.assertIn("## Review scope", prompt)
                         self.assertIn("Stack scope could not be resolved", prompt)
                         self.assertIn("no PR link", prompt)

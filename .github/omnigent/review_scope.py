@@ -140,7 +140,9 @@ def resolve_review_base(
     parent_comparison = compare(parent_head, head_sha)
     review_base = parent_comparison["merge_base_commit"]["sha"]
     if review_base == head_sha:
-        raise ValueError("no child changes remain after the stack parent")
+        raise ValueError(
+            "no child changes remain after the stack parent; sync the stack or update the parent link"
+        )
     if parent_comparison["status"] != "ahead" or review_base != parent_head:
         raise RecoverableScopeError(
             "stack parent and child histories have diverged; sync the stack before reviewing"
