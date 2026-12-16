@@ -101,9 +101,10 @@ toward silence), and write one orchestrator report with these sections:
 2. **Non-blocking notes** -- Should Fix for a concrete advisory improvement, Nit for a smaller
    useful correction. Preserve the final severity after checking; both are nonblocking.
 3. **Additional convention and naming notes** (optional) -- overflow convention-only and naming
-   consistency notes beyond the inline limit, formatted as concise bullets (`- path:line -- note
-   and suggested fix`). Excluded from the JSON block and individual finding comments; rendered
-   collapsed in the main summary comment.
+   consistency notes beyond the individual-comment limit, formatted as concise bullets only (no
+   finding headings or IDs): `- path:line -- note; suggested fix (Rule: rule_<id> when citing a
+   rule)`. Excluded from the JSON block and individual finding comments; rendered collapsed in the
+   main summary comment.
 4. **Out of scope / existing issues** -- useful existing defects and unrelated suggestions,
    each with a scope rationale and an existing issue link when available. These are follow-ups,
    not required changes for this PR. Preserve validity, severity, and reviewer attribution.
@@ -113,16 +114,17 @@ and do NOT restate the diff. "No blocking issues" is a fine review.
 If a reviewer triaged supplied lint output, retain in-scope proposed fixes and rare exceptions
 with their reasons in the Summary only. Do not duplicate them as individual findings.
 
-Convention-only findings belong in **Non-blocking notes**, with the violated guidance rule cited.
-Keep only violations introduced or worsened by changes in the selected PR change patch. Omit
-issues already enforced by configured linters for the affected code. Merge convention findings by
-rule and publish at most three as individual inline findings (in **Non-blocking notes** and the
+Individual convention-only findings belong in **Non-blocking notes**, with the violated guidance
+rule cited. Keep only violations introduced or worsened by changes in the selected PR change patch.
+Omit issues already enforced by configured linters for the affected code. Merge convention findings
+by rule and publish at most three as individual finding comments (in **Non-blocking notes** and the
 JSON block). This overrides reviewer severity labels for convention-only findings. Up to five
-additional high-signal convention or naming consistency notes may appear as concise bullets under
+additional high-signal convention or naming consistency notes may appear as concise bullets (no
+finding headings or IDs, citing `Rule: rule_<id>` when applicable) under
 `## Additional convention and naming notes` (never in the JSON block), which renders collapsed in
-the summary comment without adding inline thread noise. Concrete correctness, protocol, or safety
-defects keep their severity and the disprove process. Include any reported gap in reading required
-guidance in the Summary.
+the summary comment without adding individual comment threads. Concrete correctness, protocol, or
+safety defects keep their severity and the disprove process. Include any reported gap in reading
+required guidance in the Summary.
 
 Each finding must include:
 - a stable ID (`Blocker1`, `ShouldFix1`, `Nit1`, ...), with numbering starting at 1 per severity;

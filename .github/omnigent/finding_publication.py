@@ -98,15 +98,21 @@ def collect_findings(review: str, structured: Any) -> tuple[list[dict[str, Any]]
     errors: list[str] = []
     entries: dict[str, dict[str, Any]] = {}
     boundaries = _review_sections(review)
-    non_inline_sections = (
-        _out_of_scope_sections(review) + _additional_conventions_sections(review)
-    )
-    excluded_ids: set[str] = set()
+    out_of_scope_sections = _out_of_scope_sections(review)
+    additional_conventions_sections = _additional_conventions_sections(review)
+    out_of_scope_ids: set[str] = set()
     for index, (offset, line) in enumerate(boundaries):
         match = _HEADING.match(line)
-        if any(start <= offset < end for start, end in non_inline_sections):
+        if any(start <= offset < end for start, end in out_of_scope_sections):
             if match:
-                excluded_ids.add(_identity(match[1])[0])
+                out_of_scope_ids.add(_identity(match[1])[0])
+            continue
+        if any(start <= offset < end for start, end in additional_conventions_sections):
+            if match or _FINDING_LIKE_HEADING.match(line):
+                errors.append(
+                    "Additional convention and naming notes must use bullets, "
+                    f"not finding heading: {line.strip()}."
+                )
             continue
         if match is None:
             if _FINDING_LIKE_HEADING.match(line):
@@ -132,7 +138,7 @@ def collect_findings(review: str, structured: Any) -> tuple[list[dict[str, Any]]
             if isinstance(entry.get("id"), str) and _OUT_OF_SCOPE_ID.fullmatch(entry["id"].strip()):
                 continue
             finding_id, severity = _identity(entry.get("id"))
-            if finding_id in excluded_ids:
+            if finding_id in out_of_scope_ids:
                 continue
             if finding_id in seen:
                 raise ValueError(f"duplicate ID {finding_id}")

@@ -136,59 +136,74 @@ class FindingPublicationTest(unittest.TestCase):
                 self.assertNotIn("2 Blockers", github.issues[0]["body"])
 
     def test_additional_conventions_render_collapsed_without_inline_comments(self):
-        github = FakeGitHub()
-        review = (
-            "## Non-blocking notes\n"
-            "### Nit 1\nUse `try_new` for consistency.\n"
-            "## Additional convention and naming notes\n"
-            "- `kernel/src/foo.rs:12` -- rename `load_resp` to `winning_commits` to match module terminology.\n"
-            "- `kernel/proto/plan.proto:40` -- rename field to `write_schema` to match `WriteParquetNode`.\n"
-            "## Summary\nOne nit and two additional naming notes."
+        headings = (
+            "## Additional convention and naming notes",
+            "# Additional convention and naming notes",
+            "4. **Additional Convention and Naming Notes**",
         )
-        record = publish(
-            github,
-            [finding("Nit1", "Use `try_new` for consistency.")],
-            review=review,
-        )
-        self.assertTrue(record["complete"], record["errors"])
-        self.assertEqual([item["id"] for item in record["findings"]], ["Nit1"])
-        self.assertEqual(len(github.inline), 1)
-        self.assertEqual(len(github.issues), 1)
-        main_body = github.issues[0]["body"]
-        self.assertIn(
-            "<details><summary>Additional convention and naming notes</summary>",
-            main_body,
-        )
-        self.assertIn("rename `load_resp` to `winning_commits`", main_body)
-        self.assertIn("rename field to `write_schema`", main_body)
-        self.assertIn("1 Nit", main_body)
-        self.assertNotIn("2 Nits", main_body)
-        check_body = publication_check(review, record)
-        self.assertIn("## Additional convention and naming notes", check_body)
-        self.assertIn("rename `load_resp` to `winning_commits`", check_body)
-        self.assertEqual(check_body.count("One nit and two additional naming notes."), 1)
+        for heading in headings:
+            with self.subTest(heading=heading):
+                github = FakeGitHub()
+                review = (
+                    "## Non-blocking notes\n"
+                    "### Nit 1\nUse `try_new` for consistency.\n"
+                    f"{heading}\n"
+                    "- `kernel/src/foo.rs:12` -- rename `load_resp` to `winning_commits` to match module terminology.\n"
+                    "- `kernel/proto/plan.proto:40` -- rename field to `write_schema` to match `WriteParquetNode`.\n"
+                    "## Summary\nOne nit and two additional naming notes."
+                )
+                record = publish(
+                    github,
+                    [finding("Nit1", "Use `try_new` for consistency.")],
+                    review=review,
+                )
+                self.assertTrue(record["complete"], record["errors"])
+                self.assertEqual([item["id"] for item in record["findings"]], ["Nit1"])
+                self.assertEqual(len(github.inline), 1)
+                self.assertEqual(len(github.issues), 1)
+                main_body = github.issues[0]["body"]
+                self.assertIn(
+                    "<details><summary>Additional convention and naming notes</summary>",
+                    main_body,
+                )
+                self.assertIn("rename `load_resp` to `winning_commits`", main_body)
+                self.assertIn("rename field to `write_schema`", main_body)
+                self.assertIn("1 Nit", main_body)
+                self.assertNotIn("2 Nits", main_body)
+                check_body = publication_check(review, record)
+                self.assertIn(heading, check_body)
+                self.assertIn("rename `load_resp` to `winning_commits`", check_body)
+                self.assertEqual(check_body.count("One nit and two additional naming notes."), 1)
 
-    def test_additional_conventions_excludes_nested_nit_headings_from_inline(self):
+    def test_additional_conventions_heading_reports_error_without_dropping_in_scope_nit(self):
         github = FakeGitHub()
         review = (
             "## Non-blocking notes\n"
             "### Nit 1\nPrimary nit.\n"
             "## Additional convention and naming notes\n"
-            "### Nit 2\nOverflow naming note.\n"
+            "### Nit 1\nAccidental collided heading in overflow.\n"
             "## Summary\nDone."
         )
         record = publish(
             github,
-            [
-                finding("Nit1", "Primary nit."),
-                finding("Nit2", "Overflow naming note.", line=2),
-            ],
+            [finding("Nit1", "Primary nit.", line=1)],
             review=review,
         )
-        self.assertTrue(record["complete"], record["errors"])
+        self.assertEqual(len(record["errors"]), 1)
+        self.assertIn("must use bullets", record["errors"][0])
         self.assertEqual([item["id"] for item in record["findings"]], ["Nit1"])
+        self.assertEqual(record["findings"][0]["path"], "file.rs")
+        self.assertEqual(record["findings"][0]["line"], 1)
         self.assertEqual(len(github.inline), 1)
-        self.assertIn("Overflow naming note.", github.issues[0]["body"])
+        self.assertIn("Accidental collided heading in overflow.", github.issues[0]["body"])
+
+    def test_review_overview_stops_before_additional_conventions_without_summary(self):
+        review = (
+            "Change context.\n"
+            "## Additional convention and naming notes\n"
+            "- `a.rs:1` -- rename `x`.\n"
+        )
+        self.assertEqual(review_overview(review), "Change context.")
 
     def test_return_to_in_scope_section_publishes_notes(self):
         github = FakeGitHub()

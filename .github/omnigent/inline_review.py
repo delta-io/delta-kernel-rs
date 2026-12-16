@@ -84,8 +84,9 @@ review, the outer review end marker must be the final line of your response.
 Use `## Blocking issues`, `## Non-blocking notes`, optional
 `## Additional convention and naming notes`, and `## Out of scope / existing issues` for the
 nonempty finding groups, followed by `## Summary`.
-Keep overflow convention/naming notes (at most five concise bullets) under
-`## Additional convention and naming notes` and exclude them from this JSON block.
+Keep overflow convention/naming notes (at most five concise bullets; bullets only, no finding
+headings or IDs) under `## Additional convention and naming notes` and exclude them from this JSON
+block.
 Keep out-of-scope findings under their own section with `### OutOfScope 1` headings and separate
 `OutOfScope1` IDs, even when in-scope findings move to individual comments. They must not appear
 in this JSON block or count as required fixes.

@@ -589,6 +589,13 @@ hidden bot identifiers are omitted from this example.
 
 </details>
 
+<!-- Optional: present only when overflow convention/naming notes exist -->
+<details><summary>Additional convention and naming notes</summary>
+
+- `<path:line>` -- <concise note and suggested fix>
+
+</details>
+
 <sub>Reviewed `<short SHA>` · [Full AI review → Checks](<PR checks URL>)
 · [Workflow run](<workflow run URL>)</sub>
 ```
@@ -822,9 +829,9 @@ every session it starts, so the workflow sets `project_doc_max_bytes = 0` in the
 
 A convention-only finding must cite a rule, concern a change visible in the diff, and omit issues
 that configured linters enforce. The orchestrator merges these findings by rule and publishes at
-most three as individual inline non-blocking notes; up to five additional convention or naming
-consistency notes may appear in a collapsed `Additional convention and naming notes` block inside
-the main summary comment without creating extra inline threads.
+most three as individual finding comments; up to five additional convention or naming consistency
+notes may appear as bullets in a collapsed `Additional convention and naming notes` block inside
+the main summary comment without creating extra individual finding threads.
 
 ## Running a reviewer locally
 
