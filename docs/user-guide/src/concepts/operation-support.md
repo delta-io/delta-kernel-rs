@@ -211,8 +211,8 @@ logical schemas.
 allocation record (`rowIdHighWaterMark=-1` for an empty table) so later writes can assign fresh IDs.
 With `delta.enableRowTracking=true`, creation also records the physical column names for stable row
 IDs and row commit versions. Kernel rejects any table with both `delta.enableRowTracking=true` and
-`delta.rowTrackingSuspended=true`, including when loading a snapshot. The protocol recommends
-against combining the two properties.
+`delta.rowTrackingSuspended=true`, including when loading a snapshot or reading changes over a range
+that contains such a version. The protocol recommends against combining the two properties.
 
 #### Row tracking: data writes
 
@@ -237,6 +237,8 @@ CDF reads can return table data columns and these CDF metadata columns:
 
 These CDF columns are distinct from row tracking's stable row ID and per-row commit version.
 Requesting either of those row-tracking metadata fields in a CDF scan is rejected.
+The [enabled/suspended configuration restriction][rt-n] also applies to intermediate versions in
+the CDF range.
 
 ### Iceberg compatibility
 
