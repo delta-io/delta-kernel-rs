@@ -80,8 +80,8 @@ pub(crate) struct UpdatedField {
 /// One change to an [`UpdatedField`].
 ///
 /// The changes inside the field's type stop at the next nested struct, whose fields have their
-/// own updates. `position` is the place of the change inside the field's type, as the `element`,
-/// `key`, and `value` steps from the field, empty for the field's own type. The changes inside a
+/// own updates. `position` is the place of the change inside the field's type, as the
+/// [`DataTypePathStep`]s from the field, empty for the field's own type. The changes inside a
 /// type are ordered so that the changes inside an array element, map key, or map value come
 /// before the change at the container: for an array, the changes inside the element, then the
 /// element's nullability; for a map, the changes inside the key, then those inside the value,
@@ -100,16 +100,39 @@ pub(crate) enum FieldChangeKind {
     /// primitive types or differ in kind (for example a struct and an array); a pair of arrays,
     /// maps, or structs is compared inside instead.
     TypeChanged {
-        position: Vec<&'static str>,
+        position: Vec<DataTypePathStep>,
         before: DataType,
         after: DataType,
     },
     /// The array element or map value at `position` became nullable.
-    ContainerNullabilityLoosened { position: Vec<&'static str> },
+    ContainerNullabilityLoosened { position: Vec<DataTypePathStep> },
     /// The array element or map value at `position` became non-nullable.
-    ContainerNullabilityTightened { position: Vec<&'static str> },
+    ContainerNullabilityTightened { position: Vec<DataTypePathStep> },
     /// The field moved to a different parent field or container position.
     ParentChanged,
+}
+
+/// One step from a type into an array's element or a map's key or value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataTypePathStep {
+    /// The element of an array.
+    ArrayElement,
+    /// The key of a map.
+    MapKey,
+    /// The value of a map.
+    MapValue,
+}
+
+impl DataTypePathStep {
+    #[allow(dead_code)]
+    /// Returns the name of this step in a column path: `element`, `key`, or `value`.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ArrayElement => "element",
+            Self::MapKey => "key",
+            Self::MapValue => "value",
+        }
+    }
 }
 
 /// Errors that can occur during schema diffing
@@ -682,13 +705,13 @@ fn check_field_nullability_change(
 fn compare_types(
     before: &DataType,
     after: &DataType,
-    position: &mut Vec<&'static str>,
+    position: &mut Vec<DataTypePathStep>,
     changes: &mut Vec<FieldChangeKind>,
 ) {
     match (before, after) {
         (DataType::Struct(_), DataType::Struct(_)) => {}
         (DataType::Array(before), DataType::Array(after)) => {
-            position.push("element");
+            position.push(DataTypePathStep::ArrayElement);
             compare_types(
                 before.element_type(),
                 after.element_type(),
@@ -704,10 +727,10 @@ fn compare_types(
             position.pop();
         }
         (DataType::Map(before), DataType::Map(after)) => {
-            position.push("key");
+            position.push(DataTypePathStep::MapKey);
             compare_types(before.key_type(), after.key_type(), position, changes);
             position.pop();
-            position.push("value");
+            position.push(DataTypePathStep::MapValue);
             compare_types(before.value_type(), after.value_type(), position, changes);
             push_container_nullability_change(
                 before.value_contains_null(),
@@ -729,7 +752,7 @@ fn compare_types(
 fn push_container_nullability_change(
     before: bool,
     after: bool,
-    position: &[&'static str],
+    position: &[DataTypePathStep],
     changes: &mut Vec<FieldChangeKind>,
 ) {
     match (before, after) {
@@ -775,6 +798,7 @@ mod tests {
 
     use rstest::rstest;
 
+    use super::DataTypePathStep::{ArrayElement, MapKey, MapValue};
     use super::*;
     use crate::expressions::column_name;
     use crate::schema::{ArrayType, DataType, MapType, StructField, schema};
@@ -795,7 +819,7 @@ mod tests {
     }
 
     fn type_changed(
-        position: &[&'static str],
+        position: &[DataTypePathStep],
         before: impl Into<DataType>,
         after: impl Into<DataType>,
     ) -> FieldChangeKind {
@@ -806,13 +830,13 @@ mod tests {
         }
     }
 
-    fn container_loosened(position: &[&'static str]) -> FieldChangeKind {
+    fn container_loosened(position: &[DataTypePathStep]) -> FieldChangeKind {
         FieldChangeKind::ContainerNullabilityLoosened {
             position: position.to_vec(),
         }
     }
 
-    fn container_tightened(position: &[&'static str]) -> FieldChangeKind {
+    fn container_tightened(position: &[DataTypePathStep]) -> FieldChangeKind {
         FieldChangeKind::ContainerNullabilityTightened {
             position: position.to_vec(),
         }
@@ -1739,7 +1763,7 @@ mod tests {
         assert_eq!(
             diff.updated_fields[0].changes,
             vec![type_changed(
-                &["element", "element"],
+                &[ArrayElement, ArrayElement],
                 DataType::INTEGER,
                 DataType::DOUBLE
             )]
@@ -1768,7 +1792,7 @@ mod tests {
         assert_eq!(
             diff.updated_fields[0].changes,
             vec![type_changed(
-                &["element"],
+                &[ArrayElement],
                 DataType::STRING,
                 DataType::INTEGER
             )]
@@ -1812,7 +1836,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("matrix"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_loosened(&["element"])]
+            vec![container_loosened(&[ArrayElement])]
         );
         assert!(!diff.has_breaking_changes()); // Loosening is safe
     }
@@ -1853,7 +1877,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("matrix"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_tightened(&["element"])]
+            vec![container_tightened(&[ArrayElement])]
         );
         assert!(diff.has_breaking_changes()); // Tightening is breaking
     }
@@ -1894,7 +1918,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("matrix"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_loosened(&["element", "element"])]
+            vec![container_loosened(&[ArrayElement, ArrayElement])]
         );
         assert!(!diff.has_breaking_changes()); // Loosening is safe
     }
@@ -1935,7 +1959,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("matrix"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_tightened(&["element", "element"])]
+            vec![container_tightened(&[ArrayElement, ArrayElement])]
         );
         assert!(diff.has_breaking_changes()); // Tightening is breaking
     }
@@ -1969,7 +1993,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("items"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_loosened(&["element"])]
+            vec![container_loosened(&[ArrayElement])]
         );
         assert!(!diff.has_breaking_changes()); // Loosening is safe
     }
@@ -2002,7 +2026,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("items"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_tightened(&["element"])]
+            vec![container_tightened(&[ArrayElement])]
         );
         assert!(diff.has_breaking_changes()); // Tightening is breaking
     }
@@ -2108,7 +2132,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("items"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_loosened(&["element"])]
+            vec![container_loosened(&[ArrayElement])]
         );
         assert!(!diff.has_breaking_changes()); // Loosening is safe
     }
@@ -2149,7 +2173,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("lookup"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_loosened(&["value"])]
+            vec![container_loosened(&[MapValue])]
         );
         assert!(!diff.has_breaking_changes());
     }
@@ -2194,7 +2218,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("items"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_tightened(&["element"])]
+            vec![container_tightened(&[ArrayElement])]
         );
         assert!(diff.has_breaking_changes()); // Tightening is breaking
     }
@@ -2235,7 +2259,7 @@ mod tests {
         assert_eq!(diff.updated_fields[0].path, column_name!("lookup"));
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_tightened(&["value"])]
+            vec![container_tightened(&[MapValue])]
         );
         assert!(diff.has_breaking_changes());
     }
@@ -2273,11 +2297,11 @@ mod tests {
         // Should have both TypeChanged and ContainerNullabilityLoosened
         let changes = &diff.updated_fields[0].changes;
         assert!(changes.contains(&type_changed(
-            &["element"],
+            &[ArrayElement],
             DataType::STRING,
             DataType::INTEGER
         )));
-        assert!(changes.contains(&container_loosened(&["element"])));
+        assert!(changes.contains(&container_loosened(&[ArrayElement])));
         assert!(diff.has_breaking_changes()); // Type change is breaking
     }
 
@@ -2873,7 +2897,7 @@ mod tests {
         );
         assert_eq!(
             diff.updated_fields[0].changes,
-            vec![container_tightened(&["element"])]
+            vec![container_tightened(&[ArrayElement])]
         );
         assert!(diff.has_breaking_changes());
     }
@@ -3276,8 +3300,8 @@ mod tests {
         field("f", array(DataType::INTEGER, false), 1),
         field("f", array(DataType::LONG, true), 1),
         vec![
-            type_changed(&["element"], DataType::INTEGER, DataType::LONG),
-            container_loosened(&["element"]),
+            type_changed(&[ArrayElement], DataType::INTEGER, DataType::LONG),
+            container_loosened(&[ArrayElement]),
         ],
         true,
     )]
@@ -3285,9 +3309,9 @@ mod tests {
         field("f", array(array(DataType::INTEGER, true), true), 1),
         field("f", array(array(DataType::LONG, false), false), 1),
         vec![
-            type_changed(&["element", "element"], DataType::INTEGER, DataType::LONG),
-            container_tightened(&["element", "element"]),
-            container_tightened(&["element"]),
+            type_changed(&[ArrayElement, ArrayElement], DataType::INTEGER, DataType::LONG),
+            container_tightened(&[ArrayElement, ArrayElement]),
+            container_tightened(&[ArrayElement]),
         ],
         true,
     )]
@@ -3295,9 +3319,9 @@ mod tests {
         field("f", map(array(DataType::INTEGER, true), DataType::INTEGER, false), 1),
         field("f", map(array(DataType::INTEGER, false), DataType::STRING, true), 1),
         vec![
-            container_tightened(&["key", "element"]),
-            type_changed(&["value"], DataType::INTEGER, DataType::STRING),
-            container_loosened(&["value"]),
+            container_tightened(&[MapKey, ArrayElement]),
+            type_changed(&[MapValue], DataType::INTEGER, DataType::STRING),
+            container_loosened(&[MapValue]),
         ],
         true,
     )]
@@ -3305,8 +3329,8 @@ mod tests {
         field("f", array(map(DataType::STRING, DataType::INTEGER, true), true), 1),
         field("f", array(map(DataType::STRING, DataType::LONG, true), false), 1),
         vec![
-            type_changed(&["element", "value"], DataType::INTEGER, DataType::LONG),
-            container_tightened(&["element"]),
+            type_changed(&[ArrayElement, MapValue], DataType::INTEGER, DataType::LONG),
+            container_tightened(&[ArrayElement]),
         ],
         true,
     )]
@@ -3348,7 +3372,7 @@ mod tests {
             &[],
             vec![(
                 "a.element.m",
-                vec![type_changed(&["value", "element"], DataType::INTEGER, DataType::LONG)],
+                vec![type_changed(&[MapValue, ArrayElement], DataType::INTEGER, DataType::LONG)],
             )],
             true,
         ),
