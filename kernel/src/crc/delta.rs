@@ -10,12 +10,14 @@ use tracing::warn;
 
 use super::file_stats::FileStatsDelta;
 use super::{
-    Crc, DomainMetadataState, FileSizeHistogram, FileStats, FileStatsState, SetTransactionState,
+    Crc, DeletedRecordCountsHistogram, DomainMetadataState, FileSizeHistogram, FileStats,
+    FileStatsState, SetTransactionState,
 };
-use crate::Version;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{DomainMetadata, Metadata, Protocol, SetTransaction};
+use crate::table_features::TableFeature;
+use crate::{KernelError, KernelResult, Version};
 
 /// CRC-relevant changes aggregated over commits `(X, Y]`.
 #[derive(Debug, Clone, Default)]
@@ -38,7 +40,8 @@ pub(crate) struct CrcDelta {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     pub(crate) last_manifest_commit: Option<LastManifestCommit>,
     /// Whether the file-stats portion of this delta can be applied incrementally. When `false`,
-    /// [`Crc::apply`] transitions [`FileStatsState`] to `Indeterminate`. Producers set this to
+    /// [`Crc::apply`] transitions [`FileStatsState`] to `Indeterminate` and makes the
+    /// deletion-vector totals unknown. Producers set this to
     /// `false` when file-stat changes cannot be tracked safely or their policy excludes
     /// incremental construction. Replay rejects unknown operations only when their commit
     /// contains file actions; transactions exclude custom operations even without file
@@ -56,12 +59,19 @@ impl CrcDelta {
     /// Because the delta covers the whole table, the resulting domain-metadata and
     /// set-transaction states are [`Complete`](DomainMetadataState::Complete) (authoritative).
     /// If the file-stats portion is not incremental-safe, file stats are
-    /// [`Indeterminate`](FileStatsState::Indeterminate).
+    /// [`Indeterminate`](FileStatsState::Indeterminate). Deletion-vector stats are computed only
+    /// when the table supports and enables deletion vectors, and are unknown otherwise.
     ///
     /// Returns `None` if protocol or metadata are missing (both are required for a valid CRC).
     pub(crate) fn into_complete_crc(self, version: Version) -> Option<Crc> {
         let protocol = self.protocol?;
         let metadata = self.metadata?;
+        let deletion_vector_stats = DeletionVectorStats::compute_complete(
+            &protocol,
+            &metadata,
+            &self.file_stats,
+            self.is_incremental_safe,
+        );
         // Drop tombstones (a from-scratch state has no prior domains to remove).
         let domain_metadata_state = DomainMetadataState::Complete(
             self.domain_metadata
@@ -99,6 +109,10 @@ impl CrcDelta {
             domain_metadata_state,
             set_transaction_state,
             in_commit_timestamp_opt: self.in_commit_timestamp,
+            num_deleted_records_opt: deletion_vector_stats.num_deleted_records_opt,
+            num_deletion_vectors_opt: deletion_vector_stats.num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt: deletion_vector_stats
+                .deleted_record_counts_histogram_opt,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit_opt: self.last_manifest_commit,
             ..Default::default()
@@ -117,6 +131,9 @@ impl Crc {
     ///   upsert by domain. Set transactions: upsert by app_id. The `Complete`/`Partial` variant is
     ///   preserved in both cases.
     /// - File stats: governed by the [`FileStatsState`] state machine.
+    /// - Deletion-vector totals: each known total advances by the delta's net change. A total
+    ///   becomes unknown when the base total or the delta's change is unknown, and never becomes
+    ///   negative.
     pub(crate) fn apply(mut self, delta: CrcDelta, new_version: Version) -> Self {
         debug_assert!(
             new_version > self.version,
@@ -156,6 +173,22 @@ impl Crc {
             self.last_manifest_commit_opt = delta.last_manifest_commit;
         }
 
+        let deletion_vector_stats = transition_deletion_vector_stats(
+            DeletionVectorStats {
+                num_deleted_records_opt: self.num_deleted_records_opt,
+                num_deletion_vectors_opt: self.num_deletion_vectors_opt,
+                deleted_record_counts_histogram_opt: self
+                    .deleted_record_counts_histogram_opt
+                    .take(),
+            },
+            &delta.file_stats,
+            delta.is_incremental_safe,
+        );
+        self.num_deleted_records_opt = deletion_vector_stats.num_deleted_records_opt;
+        self.num_deletion_vectors_opt = deletion_vector_stats.num_deletion_vectors_opt;
+        self.deleted_record_counts_histogram_opt =
+            deletion_vector_stats.deleted_record_counts_histogram_opt;
+
         self.file_stats_state = transition_file_stats(
             &self.file_stats_state,
             &delta.file_stats,
@@ -167,9 +200,6 @@ impl Crc {
         // replay. Keeping them would make the advanced CRC expose stale state.
         self.txn_id = None;
         self.all_files = None;
-        self.num_deleted_records_opt = None;
-        self.num_deletion_vectors_opt = None;
-        self.deleted_record_counts_histogram_opt = None;
 
         self.version = new_version;
         self
@@ -189,6 +219,65 @@ pub(crate) fn merge_domain_metadata(
             base.insert(domain, dm);
         }
     }
+}
+
+/// The CRC deletion-vector stats. `None` means unknown; the default has every stat unknown.
+#[derive(Debug, Default)]
+struct DeletionVectorStats {
+    num_deleted_records_opt: Option<i64>,
+    num_deletion_vectors_opt: Option<i64>,
+    deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogram>,
+}
+
+impl DeletionVectorStats {
+    /// The stats of a table rebuilt from scratch by `delta`. Delta records them only for tables
+    /// it can write deletion vectors to.
+    fn compute_complete(
+        protocol: &Protocol,
+        metadata: &Metadata,
+        delta: &FileStatsDelta,
+        is_incremental_safe: bool,
+    ) -> Self {
+        let table_has_dvs = protocol.has_table_feature(&TableFeature::DeletionVectors)
+            && metadata.parse_table_properties().enable_deletion_vectors == Some(true);
+        if !table_has_dvs {
+            return Self::default();
+        }
+        let empty = Self {
+            num_deleted_records_opt: Some(0),
+            num_deletion_vectors_opt: Some(0),
+            deleted_record_counts_histogram_opt: Some(
+                DeletedRecordCountsHistogram::create_default(),
+            ),
+        };
+        transition_deletion_vector_stats(empty, delta, is_incremental_safe)
+    }
+}
+
+/// Applies `delta` to a known CRC stat with `apply`. Returns `None`, which drops the stat, when the
+/// base or delta is unknown or `apply` fails.
+fn apply_stat_delta<B, D, T>(
+    name: &str,
+    base: Option<B>,
+    delta: Option<D>,
+    apply: impl FnOnce(B, D) -> KernelResult<T>,
+) -> Option<T> {
+    apply(base?, delta?)
+        .inspect_err(|e| warn!("Dropping {name}: {e}"))
+        .ok()
+}
+
+/// Adds a net change to a non-negative CRC total. A negative result means the base and delta
+/// disagree.
+fn add_to_total(total: i64, net: i64) -> KernelResult<i64> {
+    total
+        .checked_add(net)
+        .filter(|total| *total >= 0)
+        .ok_or_else(|| {
+            KernelError::internal_error(format!(
+                "total {total} plus net change {net} is not a valid total"
+            ))
+        })
 }
 
 /// Compute the next [`FileStatsState`] given the current state and an incoming delta.
@@ -223,32 +312,47 @@ fn transition_file_stats(
             FileStatsState::Complete(FileStats {
                 num_files,
                 table_size_bytes,
-                // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
-                file_size_histogram: merge_histogram(
+                file_size_histogram: apply_stat_delta(
+                    "file size histogram",
                     stats.file_size_histogram.as_ref(),
                     delta.net_histogram.as_ref(),
+                    FileSizeHistogram::try_apply_delta,
                 ),
             })
         }
     }
 }
 
-/// Merge a base histogram with a delta histogram. Returns `Some(merged)` only when both are
-/// present and [`FileSizeHistogram::try_apply_delta`] succeeds; otherwise returns `None`.
-/// `try_apply_delta` fails on boundary mismatch, per-bin overflow, or negative per-bin sums.
-fn merge_histogram(
-    base: Option<&FileSizeHistogram>,
-    delta: Option<&FileSizeHistogram>,
-) -> Option<FileSizeHistogram> {
-    match (base, delta) {
-        (Some(base_hist), Some(delta_hist)) => match base_hist.try_apply_delta(delta_hist) {
-            Ok(merged) => Some(merged),
-            Err(e) => {
-                warn!("Histogram merge failed, dropping file size histogram: {e}");
-                None
-            }
-        },
-        _ => None,
+/// Compute the next [`DeletionVectorStats`] given the current stats and an incoming delta.
+///
+/// Each known stat advances by the delta's net change. A stat becomes unknown when it or its
+/// change is unknown, or when the result is invalid. A delta that is not incremental-safe may
+/// count file actions wrongly (for example, re-adds of existing files), so its change is unknown.
+fn transition_deletion_vector_stats(
+    current: DeletionVectorStats,
+    delta: &FileStatsDelta,
+    is_incremental_safe: bool,
+) -> DeletionVectorStats {
+    let delta = delta.deletion_vector_stats.filter(|_| is_incremental_safe);
+    DeletionVectorStats {
+        num_deleted_records_opt: apply_stat_delta(
+            "numDeletedRecordsOpt",
+            current.num_deleted_records_opt,
+            delta.map(|delta| delta.net_deleted_records),
+            add_to_total,
+        ),
+        num_deletion_vectors_opt: apply_stat_delta(
+            "numDeletionVectorsOpt",
+            current.num_deletion_vectors_opt,
+            delta.map(|delta| delta.net_deletion_vectors),
+            add_to_total,
+        ),
+        deleted_record_counts_histogram_opt: apply_stat_delta(
+            "deletedRecordCountsHistogramOpt",
+            current.deleted_record_counts_histogram_opt,
+            delta.map(|delta| delta.net_histogram),
+            |base, delta| base.try_apply_delta(&delta),
+        ),
     }
 }
 
@@ -261,9 +365,10 @@ mod tests {
     use super::*;
     use crate::actions::{Add, DomainMetadata, Metadata, Protocol};
     use crate::crc::{
-        DeletedRecordCountsHistogram, FileSizeHistogram, SetTransactionState,
-        is_incremental_safe_operation,
+        DeletedRecordCountsHistogram, DeletionVectorStatsDelta, FileSizeHistogram,
+        SetTransactionState, is_incremental_safe_operation,
     };
+    use crate::table_features::TableFeature;
 
     fn base_crc() -> Crc {
         Crc {
@@ -392,8 +497,6 @@ mod tests {
         let crc = Crc {
             txn_id: Some("txn".to_string()),
             all_files: Some(vec![Add::default()]),
-            num_deleted_records_opt: Some(0),
-            num_deletion_vectors_opt: Some(0),
             deleted_record_counts_histogram_opt: Some(
                 DeletedRecordCountsHistogram::try_new(vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
             ),
@@ -403,9 +506,148 @@ mod tests {
 
         assert_eq!(crc.txn_id, None);
         assert_eq!(crc.all_files, None);
-        assert_eq!(crc.num_deleted_records_opt, None);
-        assert_eq!(crc.num_deletion_vectors_opt, None);
         assert_eq!(crc.deleted_record_counts_histogram_opt, None);
+    }
+
+    /// A delta whose only change is the given net `(deletion vectors, deleted records)`, or an
+    /// unknown change for `None`.
+    fn deletion_vector_delta(change: Option<(i64, i64)>, is_incremental_safe: bool) -> CrcDelta {
+        CrcDelta {
+            file_stats: FileStatsDelta {
+                deletion_vector_stats: change.map(|(net_deletion_vectors, net_deleted_records)| {
+                    DeletionVectorStatsDelta {
+                        net_deletion_vectors,
+                        net_deleted_records,
+                        ..Default::default()
+                    }
+                }),
+                ..Default::default()
+            },
+            is_incremental_safe,
+            ..Default::default()
+        }
+    }
+
+    fn deletion_vector_totals(crc: &Crc) -> (Option<i64>, Option<i64>) {
+        (crc.num_deletion_vectors_opt, crc.num_deleted_records_opt)
+    }
+
+    #[rstest]
+    #[case::no_change_keeps_totals(Some(2), Some(10), Some((0, 0)), true, (Some(2), Some(10)))]
+    #[case::known_zero_stays_zero(Some(0), Some(0), Some((0, 0)), true, (Some(0), Some(0)))]
+    #[case::adds_deletion_vector(Some(2), Some(10), Some((1, 5)), true, (Some(3), Some(15)))]
+    #[case::removes_deletion_vector(Some(2), Some(10), Some((-1, -4)), true, (Some(1), Some(6)))]
+    #[case::replaces_deletion_vector(Some(2), Some(10), Some((0, 3)), true, (Some(2), Some(13)))]
+    #[case::removes_last_deletion_vector(Some(1), Some(4), Some((-1, -4)), true, (Some(0), Some(0)))]
+    #[case::missing_baseline_stays_unknown(None, None, Some((1, 5)), true, (None, None))]
+    #[case::unpaired_baseline(Some(2), None, Some((1, 5)), true, (Some(3), None))]
+    #[case::unknown_change(Some(2), Some(10), None, true, (None, None))]
+    #[case::unsafe_delta(Some(2), Some(10), Some((0, 0)), false, (None, None))]
+    #[case::negative_total(Some(1), Some(4), Some((-2, -5)), true, (None, None))]
+    #[case::overflow(Some(1), Some(i64::MAX), Some((0, 1)), true, (Some(1), None))]
+    fn apply_advances_deletion_vector_totals(
+        #[case] base_deletion_vectors: Option<i64>,
+        #[case] base_deleted_records: Option<i64>,
+        #[case] change: Option<(i64, i64)>,
+        #[case] is_incremental_safe: bool,
+        #[case] expected: (Option<i64>, Option<i64>),
+    ) {
+        let crc = Crc {
+            num_deletion_vectors_opt: base_deletion_vectors,
+            num_deleted_records_opt: base_deleted_records,
+            ..base_crc()
+        }
+        .apply(deletion_vector_delta(change, is_incremental_safe), 1);
+        assert_eq!(deletion_vector_totals(&crc), expected);
+    }
+
+    fn histogram(counts: &[i64]) -> DeletedRecordCountsHistogram {
+        let mut bins = vec![0; DeletedRecordCountsHistogram::BIN_BOUNDARIES.len()];
+        bins[..counts.len()].copy_from_slice(counts);
+        DeletedRecordCountsHistogram::try_new(bins).unwrap()
+    }
+
+    #[rstest]
+    #[case::moves_files_between_bins(Some(&[3, 1][..]), Some(&[-1, 1][..]), true, Some(&[2, 2][..]))]
+    #[case::no_change(Some(&[3, 1][..]), Some(&[][..]), true, Some(&[3, 1][..]))]
+    #[case::missing_baseline_stays_unknown(None, Some(&[1][..]), true, None)]
+    #[case::unknown_change(Some(&[3, 1][..]), None, true, None)]
+    #[case::unsafe_delta(Some(&[3, 1][..]), Some(&[][..]), false, None)]
+    #[case::negative_bin(Some(&[1][..]), Some(&[-2][..]), true, None)]
+    fn apply_advances_deleted_record_histogram(
+        #[case] base: Option<&[i64]>,
+        #[case] change: Option<&[i64]>,
+        #[case] is_incremental_safe: bool,
+        #[case] expected: Option<&[i64]>,
+    ) {
+        // GIVEN: a delta whose histogram change is `change`, and a CRC with `base` bins
+        let mut delta = deletion_vector_delta(change.map(|_| (0, 0)), is_incremental_safe);
+        if let (Some(stats), Some(change)) =
+            (delta.file_stats.deletion_vector_stats.as_mut(), change)
+        {
+            stats.net_histogram[..change.len()].copy_from_slice(change);
+        }
+
+        // WHEN: applying the delta
+        let crc = Crc {
+            num_deletion_vectors_opt: Some(1),
+            num_deleted_records_opt: Some(1),
+            deleted_record_counts_histogram_opt: base.map(histogram),
+            ..base_crc()
+        }
+        .apply(delta, 1);
+
+        // THEN: the bins advance by the change, or are unknown
+        assert_eq!(
+            crc.deleted_record_counts_histogram_opt,
+            expected.map(histogram)
+        );
+    }
+
+    #[rstest]
+    #[case::known(Some((2, 10)), true, true, (Some(2), Some(10)))]
+    #[case::known_zero(Some((0, 0)), true, true, (Some(0), Some(0)))]
+    #[case::unknown(None, true, true, (None, None))]
+    #[case::unsafe_delta(Some((2, 10)), false, true, (None, None))]
+    #[case::negative(Some((-1, -3)), true, true, (None, None))]
+    #[case::deletion_vectors_not_enabled(Some((2, 10)), true, false, (None, None))]
+    fn into_complete_crc_derives_deletion_vector_totals(
+        #[case] change: Option<(i64, i64)>,
+        #[case] is_incremental_safe: bool,
+        #[case] deletion_vectors_enabled: bool,
+        #[case] expected: (Option<i64>, Option<i64>),
+    ) {
+        let dv = vec![TableFeature::DeletionVectors];
+        let configuration = HashMap::from([(
+            "delta.enableDeletionVectors".to_string(),
+            deletion_vectors_enabled.to_string(),
+        )]);
+        let mut delta = CrcDelta {
+            protocol: Some(Protocol::new_unchecked(3, 7, Some(dv.clone()), Some(dv))),
+            metadata: Some(Metadata::new_unchecked(
+                "id",
+                None,
+                None,
+                Default::default(),
+                "",
+                vec![],
+                None,
+                configuration,
+            )),
+            ..deletion_vector_delta(change, is_incremental_safe)
+        };
+        // One file without a DV, so the derived histogram has a nonzero bin.
+        if let Some(stats) = delta.file_stats.deletion_vector_stats.as_mut() {
+            stats.net_histogram[0] = 1;
+        }
+        let crc = delta.into_complete_crc(0).unwrap();
+        assert_eq!(deletion_vector_totals(&crc), expected);
+        // The histogram is checked separately from the totals.
+        let histogram_known = change.is_some() && is_incremental_safe && deletion_vectors_enabled;
+        assert_eq!(
+            crc.deleted_record_counts_histogram_opt,
+            histogram_known.then(|| histogram(&[1]))
+        );
     }
 
     /// Applies multiple commit deltas sequentially.
@@ -804,6 +1046,7 @@ mod tests {
                 gross_add_bytes: add_sizes.iter().sum::<i64>() as u64,
                 gross_remove_bytes: remove_sizes.iter().sum::<i64>() as u64,
                 net_histogram: Some(hist),
+                ..Default::default()
             },
             is_incremental_safe: true,
             ..Default::default()
@@ -955,6 +1198,7 @@ mod tests {
                 gross_add_bytes: 1600,
                 gross_remove_bytes: 150,
                 net_histogram: Some(delta_hist),
+                ..Default::default()
             },
             is_incremental_safe: true,
             ..Default::default()
