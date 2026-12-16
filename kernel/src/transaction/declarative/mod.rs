@@ -913,12 +913,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duplicate_adds(true, false, "multiple AddFile actions")]
-    #[case::duplicate_removes(false, true, "multiple RemoveFile actions")]
-    #[case::same_identity(true, true, "without a deletion vector")]
+    #[case::duplicate_adds(true, false, "add", "multiple AddFile actions")]
+    #[case::duplicate_removes(false, true, "remove", "multiple RemoveFile actions")]
+    #[case::same_identity(true, true, "add/remove", "add DV None, remove DV None")]
     fn duplicate_file_actions_prevent_commit(
         #[case] add_files: bool,
         #[case] remove_files: bool,
+        #[case] expected_action_type: &str,
         #[case] expected_error: &str,
         #[values(false, true)] skip_dedup: bool,
     ) -> Result<()> {
@@ -978,6 +979,18 @@ mod tests {
             assert_eq!(
                 error.condition(),
                 crate::DeltaErrorCondition::DeltaDuplicateActionsFound
+            );
+            assert_eq!(
+                error
+                    .parameters()
+                    .iter()
+                    .map(|parameter| (parameter.name(), parameter.value()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("actionType", expected_action_type),
+                    ("path", "same.parquet"),
+                    ("conflictingPath", "same.parquet"),
+                ]
             );
             let source = std::error::Error::source(&error).unwrap().to_string();
             assert!(source.contains(expected_error), "{source}");

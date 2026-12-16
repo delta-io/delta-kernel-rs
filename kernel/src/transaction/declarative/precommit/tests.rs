@@ -755,7 +755,7 @@ fn uniqueness_respects_deletion_vectors(
             "multiple RemoveFile actions with the same path 'same'"
         })
     } else if with_opposite_action && descriptor.is_null() {
-        Some("without a deletion vector")
+        Some("add DV None, remove DV None")
     } else {
         None
     };
@@ -763,7 +763,7 @@ fn uniqueness_respects_deletion_vectors(
 }
 
 #[rstest]
-#[case::both_absent(Value::Null, Value::Null, Some("without a deletion vector"))]
+#[case::both_absent(Value::Null, Value::Null, Some("add DV None, remove DV None"))]
 #[case::one_absent(Value::Null, dv("u", DV_PATH, Some(1)), None)]
 #[case::same(
     dv("u", DV_PATH, Some(1)),
@@ -815,10 +815,26 @@ fn uniqueness_compares_dv_identities(
     let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
 
     // THEN: only equal identities conflict, including two absent DVs.
-    assert_result(
-        validate_result(executor.execute_plan_into(plan)?, &checks),
-        error,
-    )
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+    if error.is_some() {
+        let actual = result.as_ref().unwrap_err();
+        let Error::Delta(actual) = actual else {
+            panic!("{actual}");
+        };
+        assert_eq!(
+            actual
+                .parameters()
+                .iter()
+                .map(|parameter| (parameter.name(), parameter.value()))
+                .collect::<Vec<_>>(),
+            [
+                ("actionType", "add/remove"),
+                ("path", "same"),
+                ("conflictingPath", "same"),
+            ]
+        );
+    }
+    assert_result(result, error)
 }
 
 #[rstest]
@@ -833,14 +849,12 @@ fn uniqueness_compares_dv_identities(
     not(feature = "adaptive-metadata-in-dev"),
     case::unsupported_relative(json!({"storageType": "r"}), "unsupported storageType")
 )]
-fn invalid_dv_fields_are_reported_by_row_check(
+fn invalid_dv_fields_reject_staged_actions(
     #[case] fields: Value,
     #[case] expected_error: &str,
     #[values(false, true)] is_add: bool,
-    #[values(false, true)] duplicate: bool,
-    #[values(false, true)] check_uniqueness: bool,
 ) -> Result<()> {
-    // GIVEN: a descriptor rejected by the constructor, after a valid row and optionally repeated.
+    // GIVEN: a descriptor rejected by the constructor, after a valid row.
     let executor = SyncPlanExecutor::default();
     let mut descriptor = dv("u", DV_PATH, None);
     descriptor
@@ -850,29 +864,82 @@ fn invalid_dv_fields_are_reported_by_row_check(
     assert!(serde_json::from_value::<DeletionVectorDescriptor>(descriptor.clone()).is_err());
     let row = json!({"path": "same", "size": 1, "modificationTime": 1,
         "partitionValues": {}, "deletionVector": descriptor});
-    let mut rows = vec![json!({"path": "good", "size": 1, "modificationTime": 1,
-        "partitionValues": {}, "deletionVector": dv("u", DV_PATH, None)})];
-    rows.extend(vec![row; if duplicate { 2 } else { 1 }]);
+    let rows = [
+        json!({"path": "good", "size": 1, "modificationTime": 1,
+            "partitionValues": {}, "deletionVector": dv("u", DV_PATH, None)}),
+        row,
+    ];
     let source = stage_rows(&executor, file_action_with_dv_schema(), rows)?;
     let (adds, removes) = if is_add {
         (vec![source], vec![])
     } else {
         (vec![], vec![source])
     };
-    let mut checks: CheckList = vec![Box::new(DeletionVectorFieldsCheck)];
-    if check_uniqueness {
-        checks.push(Box::new(FileActionUniquenessCheck));
-    }
+    let checks: CheckList = vec![Box::new(DeletionVectorFieldsCheck)];
 
-    // WHEN: the row check runs with or without aggregate uniqueness validation.
+    // WHEN: the row check validates the staged descriptors.
     let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
     let result = validate_result(executor.execute_plan_into(plan)?, &checks);
 
-    // THEN: the row check reports the invalid field with file context, even if duplicates fail too.
+    // THEN: the row check reports the invalid field with file context.
     assert_result_error_with_message(
         result,
         &format!("DeletionVector for 'same': {expected_error}"),
     );
+    Ok(())
+}
+
+#[rstest]
+#[case::short_relative(
+    dv("u", "abc", None),
+    "persisted-relative DV path must be at least 20 bytes"
+)]
+#[case::invalid_z85(
+    dv("u", "~~~~~~~~~~~~~~~~~~~~", None),
+    "persisted-relative DV path must end with a z85-encoded UUID"
+)]
+#[case::invalid_absolute(
+    dv("p", "relative/path", None),
+    "persisted-absolute DV path must parse as a URL"
+)]
+fn invalid_dv_diagnostic_can_fail_before_row_checks(
+    #[case] descriptor: Value,
+    #[case] expected_decode_error: &str,
+    #[values(false, true)] is_add: bool,
+    #[values(false, true)] duplicate: bool,
+) -> Result<()> {
+    // GIVEN: a negative file size and a malformed DV path, optionally repeated to fail uniqueness.
+    let executor = SyncPlanExecutor::default();
+    let row = json!({"path": "same", "size": -1, "modificationTime": 1,
+        "partitionValues": {}, "deletionVector": descriptor});
+    let source = stage_rows(
+        &executor,
+        file_action_with_dv_schema(),
+        vec![row; if duplicate { 2 } else { 1 }],
+    )?;
+    let (adds, removes) = if is_add {
+        (vec![source], vec![])
+    } else {
+        (vec![], vec![source])
+    };
+    let checks: CheckList = vec![
+        Box::new(AddFileFieldsCheck),
+        Box::new(RemoveFileFieldsCheck),
+        Box::new(DeletionVectorFieldsCheck),
+        Box::new(FileActionUniquenessCheck),
+    ];
+
+    // WHEN: the summary is decoded before checks are evaluated in selection order.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+    let summary = executor.execute_plan_into::<CheckResults>(plan);
+
+    // THEN: a malformed DV in a duplicate diagnostic rejects the commit during decoding, even
+    // though the size check precedes uniqueness. Without duplicates, the size check rejects it.
+    if duplicate {
+        assert_result_error_with_message(summary, expected_decode_error);
+    } else {
+        assert_result(validate_result(summary?, &checks), Some("negative size -1"))?;
+    }
     Ok(())
 }
 

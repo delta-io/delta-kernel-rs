@@ -217,7 +217,8 @@ impl DeltaError {
 
     /// Reports conflicting file operations in a single commit.
     ///
-    /// `action_type` identifies the repeated or conflicting action, such as `add` or `remove`.
+    /// `action_type` is `add` or `remove` for repeated actions, or `add/remove` for a conflicting
+    /// add/remove pair.
     /// The paths identify the operation being rejected and the operation it conflicts with.
     pub fn duplicate_file_actions(
         action_type: &str,
@@ -919,9 +920,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn duplicate_file_actions_reports_catalog_metadata() {
-        let error = DeltaError::duplicate_file_actions("add", "part", "./part", None);
+    #[rstest]
+    fn duplicate_file_actions_reports_catalog_metadata(
+        #[values("add", "remove", "add/remove")] action_type: &str,
+    ) {
+        let error = DeltaError::duplicate_file_actions(action_type, "part", "./part", None);
         assert_eq!(
             error.condition(),
             DeltaErrorCondition::DeltaDuplicateActionsFound
@@ -934,17 +937,19 @@ mod tests {
                 .map(|parameter| (parameter.name(), parameter.value()))
                 .collect::<Vec<_>>(),
             [
-                ("actionType", "add"),
+                ("actionType", action_type),
                 ("path", "part"),
                 ("conflictingPath", "./part")
             ],
         );
         assert_eq!(
             error.message(),
-            "File operation 'add' for path part was specified several times.\n\
+            format!(
+                "File operation '{action_type}' for path part was specified several times.\n\
              It conflicts with ./part. \n\
              It is not valid for multiple file operations with the same path to exist in a \
              single commit."
+            )
         );
     }
 

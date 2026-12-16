@@ -5,7 +5,7 @@ use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorSt
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
-use crate::schema::{DataType, SchemaRef, ToSchema as _};
+use crate::schema::{DataType, SchemaRef};
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
 use crate::{DeltaError, Error, KernelError, KernelResult, Result};
@@ -334,8 +334,8 @@ impl StagedDataCheck for FileActionUniquenessCheck {
                 col!("path"),
                 col!("numAdds"),
                 col!("numRemoves"),
-                project_deletion_vector("addDv"),
-                project_deletion_vector("removeDv"),
+                col!("addDv"),
+                col!("removeDv"),
             ],
             Expression::from(failed),
         )
@@ -358,7 +358,13 @@ impl StagedDataCheck for FileActionUniquenessCheck {
                 sample.add_dv, sample.remove_dv,
             )
         };
-        let action_type = if sample.num_adds > 1 { "add" } else { "remove" };
+        let action_type = if sample.num_adds > 1 {
+            "add"
+        } else if sample.num_removes > 1 {
+            "remove"
+        } else {
+            "add/remove"
+        };
         Ok(DeltaError::duplicate_file_actions(
             action_type,
             path,
@@ -367,43 +373,6 @@ impl StagedDataCheck for FileActionUniquenessCheck {
         )
         .into())
     }
-}
-
-// Map DVs with invalid field values to NULL so FileActionUniquenessCheck does not hit a descriptor
-// decode error that would hide the row-level DV check's diagnostic.
-fn project_deletion_vector(column: &str) -> Expression {
-    let storage_type = Expression::column([column, "storageType"]);
-    let offset = Expression::column([column, "offset"]);
-    let valid_fields = Predicate::and_from([
-        Predicate::or_from([
-            storage_type
-                .clone()
-                .eq(lit(DeletionVectorStorageType::PersistedRelative)),
-            storage_type
-                .clone()
-                .eq(lit(DeletionVectorStorageType::Inline)),
-            storage_type
-                .clone()
-                .eq(lit(DeletionVectorStorageType::PersistedAbsolute)),
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            storage_type
-                .clone()
-                .eq(lit(DeletionVectorStorageType::PersistedUnencodedRelative)),
-        ]),
-        Expression::column([column, "sizeInBytes"]).ge(lit(0i32)),
-        Expression::column([column, "cardinality"]).ge(lit(0i64)),
-        Predicate::or(
-            offset.clone().is_null(),
-            Predicate::and(
-                offset.ge(lit(0i32)),
-                storage_type.ne(lit(DeletionVectorStorageType::Inline)),
-            ),
-        ),
-    ]);
-    Expression::case_when(
-        [(valid_fields, Expression::column([column]))],
-        null_lit(DeletionVectorDescriptor::to_schema()),
-    )
 }
 
 /// Rejects every staged remove when selected for an append-only, data-changing transaction.

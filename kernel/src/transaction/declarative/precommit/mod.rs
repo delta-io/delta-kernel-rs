@@ -23,6 +23,7 @@
 //! The plan output is decoded into [`CheckResults`]. A null error struct means the check passed;
 //! a present error struct means it failed, even when all its fields are null. [`validate_result`]
 //! examines the summary in selected-check order and returns the first failing check's error.
+//! Invalid DV descriptors in failure payloads can fail decoding before check order is applied.
 
 mod checks;
 
