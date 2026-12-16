@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 MOCK_TOOL = """\
 import json
 import os
@@ -121,6 +123,7 @@ class BenchmarkScriptTests(unittest.TestCase):
             source_directory / "run-unified-benchmarks.sh",
             self.root / "run-unified-benchmarks.sh",
         )
+        shutil.copyfile(source_directory / "unified_benchmarks.py", self.root / "unified_benchmarks.py")
         script = (source_directory / "run-benchmarks.sh").read_text()
         self.assertIn("} > /tmp/bench-comment.md", script)
         self.assertIn("export BENCH_REGRESSION_FILE=/tmp/bench-regression.txt", script)
@@ -242,6 +245,8 @@ class BenchmarkScriptTests(unittest.TestCase):
                 self.assertEqual(stale.read_text(), "stale cache output")
                 self.assertFalse((self.root / "old-criterion").exists())
                 self.assertIn("mock_workload", self.comment_file.read_text())
+                self.assertIn(f"Changes: `{self.changes_sha[:12]}`", self.comment_file.read_text())
+                self.assertIn(f"Base: `{self.base_sha[:12]}`", self.comment_file.read_text())
                 self.assertEqual(self.outputs()["archive_results"], "false")
                 previous_results = results
 
@@ -457,6 +462,26 @@ class BenchmarkScriptTests(unittest.TestCase):
                 self.assertEqual(self.regression_file.read_text(), "true")
                 self.assertEqual(self.outputs()["archive_results"], "true")
                 self.assertIn("slowdown ignored" if ignored == "true" else "Fail", self.comment_file.read_text())
+
+
+class BenchmarkCommentWorkflowTests(unittest.TestCase):
+    def test_result_and_failure_comments_are_created_for_each_run(self):
+        # GIVEN: a completed benchmark run with or without a result artifact.
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/benchmark-post-comment.yml"
+        jobs = yaml.safe_load(workflow.read_text())["jobs"]
+        for job_name, artifact_step, artifact_outcome in (
+            ("post-comment", "download-body", "== 'success'"),
+            ("post-failure-comment", "probe-body", "!= 'success'"),
+        ):
+            with self.subTest(job=job_name):
+                # WHEN: that job posts its result or its early-failure note.
+                steps = jobs[job_name]["steps"]
+                post = next(step for step in steps if "create-or-update-comment@" in step.get("uses", ""))
+                # THEN: it targets the trusted resolved PR and creates a fresh comment.
+                self.assertEqual(post["with"]["issue-number"], "${{ steps.pr.outputs.number }}")
+                self.assertNotIn("comment-id", post["with"])
+                self.assertIn("steps.pr.outputs.skip != 'true'", post["if"])
+                self.assertIn(f"steps.{artifact_step}.outcome {artifact_outcome}", post["if"])
 
 
 if __name__ == "__main__":

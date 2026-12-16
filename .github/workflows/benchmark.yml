@@ -15,7 +15,7 @@
 # Comment posting lives in a separate workflow_run-triggered workflow at
 # .github/workflows/benchmark-post-comment.yml (mirroring the pr-validator /
 # comment-on-title-failure split). This workflow uploads /tmp/bench-comment.md
-# as an artifact; that workflow downloads it and posts/updates the PR comment
+# as an artifact; that workflow downloads it and posts a PR comment
 # in base-branch context (which has the write scope this workflow lacks under
 # pull_request from a fork).
 #

@@ -110,8 +110,6 @@ class UnifiedBenchmarkTests(unittest.TestCase):
         return subprocess.run(
             [
                 "bash",
-                "-euo",
-                "pipefail",
                 "-c",
                 'source "$1"; run_unified_benchmarks "$2"',
                 "test",
@@ -125,6 +123,7 @@ class UnifiedBenchmarkTests(unittest.TestCase):
                 "BENCH_JAVA17_HOME": str(self.root / "17"),
                 "BENCH_JAVA25_HOME": str(self.root / "25"),
                 "BENCH_RESULTS_DIR": str(self.results),
+                "UNIFIED_BENCH_HELPER": str(self.script.with_name("unified_benchmarks.py")),
                 "FILTER": pattern,
                 "BENCH_TAGS": "base,my-tag",
                 "CALLS": str(self.calls),
@@ -212,6 +211,17 @@ class UnifiedBenchmarkTests(unittest.TestCase):
                 self.assertIn("failed", (self.results / "unified/base/build.log").read_text())
                 calls = self.calls.read_text() if self.calls.exists() else ""
                 self.assertNotIn('"tool": "java"', calls)
+
+    def test_invalid_pom_stops_before_java_discovery(self):
+        # GIVEN: packaging succeeded but the benchmark coordinates are missing.
+        self.pom.write_text('<project xmlns="http://maven.apache.org/POM/4.0.0"/>')
+        # WHEN: the runner is sourced by a shell without preconfigured strict mode.
+        completed = self.run_phase()
+        # THEN: helper failure stops the phase before attempting Java discovery.
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("must declare artifactId and version", completed.stderr)
+        calls = self.calls.read_text()
+        self.assertNotIn('"tool": "java"', calls)
 
     def test_empty_tag_selection_is_reported_without_measurement(self):
         result = self.run_phase(EMPTY_TAGS="true")

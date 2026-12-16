@@ -2,6 +2,8 @@
 # Sourced before run-benchmarks.sh switches revisions, so the same runner also
 # handles a base revision that predates the Unified Kernel benchmark module.
 
+set -euo pipefail
+
 run_unified_benchmarks() {
   local phase="$1"
   if [[ ! -f unified-kernel/benchmarks/pom.xml ]]; then
@@ -42,20 +44,7 @@ run_unified_benchmarks() {
 
   # Resolve each revision's coordinates so older bases can retain their artifact name.
   local jar
-  jar=$(python3 - <<'PYJAR'
-from pathlib import Path
-import xml.etree.ElementTree as ET
-
-module = Path("unified-kernel/benchmarks")
-pom = ET.parse(module / "pom.xml").getroot()
-namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
-artifact = pom.findtext("m:artifactId", namespaces=namespace)
-version = pom.findtext("m:version", namespaces=namespace)
-if not artifact or not version:
-    raise ValueError("Benchmark POM must declare artifactId and version")
-print((module / "target" / f"{artifact}-{version}.jar").resolve())
-PYJAR
-  )
+  jar=$(python3 "$UNIFIED_BENCH_HELPER" jar unified-kernel/benchmarks)
   # --list is supported by the original suite. Select exact JMH parameters
   # here rather than requiring a newer launcher option on the base revision.
   if ! "$BENCH_JAVA17_HOME/bin/java" -jar "$jar" --list > "$output/cases.txt" 2> "$output/list-error.log"; then
@@ -68,18 +57,7 @@ PYJAR
     return 1
   fi
   local selected
-  selected=$(python3 - "$FILTER" "$output/cases.txt" <<'PY'
-from pathlib import Path
-import re
-import sys
-
-pattern = re.compile(sys.argv[1])
-names = [name for name in Path(sys.argv[2]).read_text().splitlines() if pattern.search(name)]
-if any("," in name for name in names):
-    raise ValueError("JMH case names containing commas cannot be selected by CI")
-print(",".join(names))
-PY
-  )
+  selected=$(python3 "$UNIFIED_BENCH_HELPER" select -- "$FILTER" "$output/cases.txt")
   if [[ -z "$selected" ]]; then
     echo "No Unified Kernel workloads matched the selection at $phase revision."
     touch "$output/no-matches.txt"

@@ -121,6 +121,9 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   printf 'results_dir=%s\narchive_results=true\n' "$BENCH_RESULTS_DIR" >> "$GITHUB_OUTPUT"
 fi
 BENCH_COMPARISON_DIR=$(mktemp -d "$RUNNER_TEMP/bench-comparison.XXXXXX")
+# Keep the PR runner's helper available after checking out the base revision.
+UNIFIED_BENCH_HELPER="$BENCH_COMPARISON_DIR/unified_benchmarks.py"
+cp "$(dirname "${BASH_SOURCE[0]}")/unified_benchmarks.py" "$UNIFIED_BENCH_HELPER"
 MERGE_SHA=$(git rev-parse HEAD)
 printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
 if [[ "$SUITE" != unified ]]; then
@@ -141,7 +144,8 @@ fi
 # ---------------------------------------------------------------------------
 git fetch origin -- "$BASE_REF"
 git checkout FETCH_HEAD
-printf 'Benchmark phase: base, commit: %s\n' "$(git rev-parse HEAD)"
+BASE_SHA=$(git rev-parse HEAD)
+printf 'Benchmark phase: base, commit: %s\n' "$BASE_SHA"
 if [[ "$SUITE" != unified ]]; then
   (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
     cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")
@@ -216,18 +220,13 @@ else
   VERDICT=$(BENCH_COMBINED_REGRESSED="$REGRESSED" PYTHONPATH=benchmarks/ci python3 -c 'import os; from parse_critcmp import render_verdict; print(render_verdict(os.environ["BENCH_COMBINED_REGRESSED"] == "true", os.environ.get("BENCH_IGNORE_FAILURE") == "true"))')
 fi
 
-# Metadata footer shows commit + what fired this run + the active tags/filter +
-# when the comment was last refreshed, so a reviewer can tell at a glance which
-# configuration produced the displayed numbers (the same comment is reused
-# across auto-trigger and /bench runs).
-SUMMARY="Suite: \`${SUITE}\` &middot; Commit: \`${SHORT_SHA}\` &middot; Trigger: ${TRIGGER:-auto-push}"
+# Identify both measured trees as well as the PR head and selection.
+SUMMARY="Suite: \`${SUITE}\` &middot; PR head: \`${SHORT_SHA}\` &middot; Changes: \`${MERGE_SHA:0:12}\` &middot; Base: \`${BASE_SHA:0:12}\` &middot; Trigger: ${TRIGGER:-auto-push}"
 [[ -n "$TAGS" ]]   && SUMMARY+=" &middot; Tags: \`${TAGS}\`"
 [[ -n "$FILTER" ]] && SUMMARY+=" &middot; Filter: \`${FILTER}\`"
-SUMMARY+=" &middot; Updated: $(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')"
+SUMMARY+=" &middot; Measured: $(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')"
 
-# Leading marker is an HTML comment, invisible to readers; the post-comment
-# job uses it as a stable identifier for find-and-update so each push reuses
-# the same comment instead of stacking new ones.
+# Retain the marker for compatibility with the post workflow on the default branch.
 {
   echo "<!-- delta-kernel-bench-comment -->"
   echo "## Benchmark results: $VERDICT"
