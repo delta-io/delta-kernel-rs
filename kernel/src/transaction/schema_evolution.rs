@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 
+use crate::actions::Metadata;
 use crate::error::KernelError;
 use crate::expressions::ColumnName;
 use crate::schema::validation::validate_schema;
@@ -17,7 +18,6 @@ use crate::table_features::{
     try_assign_flat_column_mapping_info, validate_column_mapping_id,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
-use crate::transaction::protocol_prep::protocol_with_timestamp_ntz;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::FoldWithOption as _;
 use crate::{KernelResult, Result};
@@ -159,11 +159,11 @@ pub(crate) fn apply_schema_operations(
     for op in operations {
         let mut root = DataType::from(schema);
         match op {
-            // Protocol feature checks for the field's data type (e.g. `variantType`) happen later
-            // when the caller builds a new TableConfiguration from the evolved schema -- the
-            // alter is rejected if the table doesn't already have the required feature enabled.
-            // This matches Spark's `DELTA_FEATURES_REQUIRE_MANUAL_ENABLEMENT`. `timestampNtz` is
-            // the exception: `evolve_table_config` adds it to the protocol.
+            // Protocol feature checks for the field's data type (e.g. `variantType`) happen when
+            // the caller validates the evolved schema against the prepared protocol. A
+            // feature that UPDATE TABLE cannot add from the schema, such as
+            // `variantType`, needs a feature signal in the same transaction, matching
+            // Spark's `DELTA_FEATURES_REQUIRE_MANUAL_ENABLEMENT`.
             SchemaOperation::AddColumn { parent, field } => {
                 reject_generated_or_identity_metadata(&field)?;
                 if field.is_metadata_column() {
@@ -199,7 +199,7 @@ pub(crate) fn apply_schema_operations(
                     // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
                     try_assign_flat_column_mapping_info(&field, id)?
                 } else {
-                    // `evolve_table_config` strips column-mapping annotations introduced into a
+                    // `evolve_metadata` strips column-mapping annotations introduced into a
                     // mapping-disabled table whose original schema had none. Existing residual
                     // annotations are preserved.
                     field
@@ -249,16 +249,18 @@ pub(crate) fn apply_schema_operations(
     })
 }
 
-/// Applies schema changes and validates the resulting table configuration.
+/// Applies schema changes and returns the evolved metadata and logical schema.
+///
+/// The result is not checked against the table protocol: the caller first adds the features the
+/// evolved schema may require, then validates the schema, metadata and protocol together.
 ///
 /// # Errors
 ///
-/// Returns an error when an operation is invalid, the evolved schema violates Delta schema
-/// rules, or the evolved metadata is incompatible with the table protocol.
-pub(crate) fn evolve_table_config(
+/// Returns an error when an operation is invalid or the evolved schema violates Delta schema rules.
+pub(crate) fn evolve_metadata(
     table_config: &TableConfiguration,
     operations: Vec<SchemaOperation>,
-) -> Result<TableConfiguration> {
+) -> Result<(Metadata, SchemaRef)> {
     let schema = Arc::unwrap_or_clone(table_config.logical_schema());
     let column_mapping_mode = table_config.column_mapping_mode();
     let current_max_column_id = table_config.table_properties().column_mapping_max_column_id;
@@ -297,20 +299,7 @@ pub(crate) fn evolve_table_config(
             evolved_metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
         });
 
-    // Adds `timestampNtz` to the protocol when the evolved schema needs it, then validates the
-    // evolved metadata against the protocol, which must carry every other feature the schema
-    // requires.
-    match protocol_with_timestamp_ntz(table_config.protocol(), &evolved_schema)? {
-        Some(protocol) => TableConfiguration::try_new_with_schema_and_protocol(
-            table_config,
-            evolved_metadata,
-            evolved_schema,
-            protocol,
-        ),
-        None => {
-            TableConfiguration::try_new_with_schema(table_config, evolved_metadata, evolved_schema)
-        }
-    }
+    Ok((evolved_metadata, evolved_schema))
 }
 
 #[cfg(test)]

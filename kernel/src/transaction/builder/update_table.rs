@@ -7,9 +7,10 @@ use delta_kernel_derive::internal_api;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
+use crate::actions::Metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
-use crate::schema::StructField;
+use crate::schema::{SchemaRef, StructField};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
@@ -25,7 +26,7 @@ use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::protocol_prep::{
     prepare_protocol_for_update, resolve_feature_signal_batch, validate_feature_signal_values,
 };
-use crate::transaction::schema_evolution::{SchemaOperation, evolve_table_config};
+use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
 use crate::transaction::{
     ExecutionMode, Imperative, Transaction, UpdateTable, UpdateTableOperation,
 };
@@ -167,6 +168,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// When a property change needs protocol support the table lacks, [`build`](Self::build) adds
     /// that support to the transaction. For example, `delta.enableDeletionVectors=true` adds the
     /// `deletionVectors` feature, and deletion vectors are enabled once the transaction commits.
+    /// The check covers the resulting properties, so a stored property whose feature the protocol
+    /// lacks can gain support from any metadata change, including a repeated SET on a data write.
     ///
     /// To add protocol support without setting a property, pass `delta.feature.<name>=supported`
     /// for any feature that CREATE TABLE also accepts as a signal. For example,
@@ -250,6 +253,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// The field must not already exist in the schema, using a case-insensitive comparison, and
     /// must be nullable because existing data files do not contain it. On column-mapping tables,
     /// Kernel assigns or preserves column-mapping IDs and physical names.
+    ///
+    /// If the field's type needs a protocol feature the table lacks, [`build`](Self::build) adds
+    /// `timestampNtz` for a `TIMESTAMP_NTZ` field. Other features, such as `variantType`, need a
+    /// `delta.feature.<name>=supported` signal in the same transaction, or `build` fails.
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build).
     pub fn add_column(mut self, field: StructField) -> Self {
@@ -489,16 +496,15 @@ fn try_new_update_table<MODE: ExecutionMode>(
     );
 
     let read_table_config = read_snapshot.table_configuration().clone();
-    let mut effective_table_config = read_table_config.clone();
 
     validate_iceberg_compat_if_needed(
-        &effective_table_config,
+        &read_table_config,
         &V2_VALIDATOR,
         IcebergCompatValidationContext::Write,
     )?;
 
     validate_iceberg_compat_if_needed(
-        &effective_table_config,
+        &read_table_config,
         &V3_VALIDATOR,
         IcebergCompatValidationContext::Write,
     )?;
@@ -512,21 +518,26 @@ fn try_new_update_table<MODE: ExecutionMode>(
         )
         .into());
     }
+    // The proposed metadata and schema are validated together with the prepared protocol below,
+    // so a schema change can rely on features this transaction adds.
     let has_schema_changes = schema_changes.is_some();
-    effective_table_config = match schema_changes {
-        Some(changes) => apply_schema_changes(effective_table_config, changes)?,
-        None => effective_table_config,
+    let (metadata, schema) = match schema_changes {
+        Some(changes) => apply_schema_changes(&read_table_config, changes)?,
+        None => (
+            read_table_config.metadata().clone(),
+            read_table_config.logical_schema(),
+        ),
     };
+    // Feature selection sees every requested add, so repeating the SET of a dormant property can
+    // still add the feature it requires.
+    let has_requested_adds = !validated_properties_added.is_empty();
     // ALTER TABLE always keeps requested adds (Spark always rewrites Metadata for SET
     // TBLPROPERTIES). Data operations drop identical values so Metadata is emitted only when
     // a value actually changes.
     let properties_added = if is_alter {
         validated_properties_added
     } else {
-        filter_out_unchanged_properties(
-            effective_table_config.metadata().configuration(),
-            validated_properties_added,
-        )
+        filter_out_unchanged_properties(metadata.configuration(), validated_properties_added)
     };
     let has_property_adds = !properties_added.is_empty();
     // ALTER TABLE always keeps requested removals (Spark always rewrites Metadata for UNSET
@@ -535,41 +546,31 @@ fn try_new_update_table<MODE: ExecutionMode>(
     let properties_removed = if properties_removed.is_empty() || is_alter {
         properties_removed
     } else {
-        filter_absent_property_removals(
-            effective_table_config.metadata().configuration(),
-            properties_removed,
-        )
+        filter_absent_property_removals(metadata.configuration(), properties_removed)
     };
     let has_property_removes = !properties_removed.is_empty();
     let mut should_emit_metadata = has_schema_changes || has_property_adds || has_property_removes;
-    if has_property_adds || has_property_removes {
-        effective_table_config = apply_table_property_changes(
-            effective_table_config,
-            properties_added,
-            properties_removed,
-        )?;
-    }
+    let metadata = apply_table_property_changes(metadata, properties_added, properties_removed);
 
-    // Property-driven feature enablement may upgrade the protocol and apply metadata side effects.
-    // Plain data writes skip it so they never touch the protocol.
+    // Feature enablement may upgrade the protocol and apply metadata side effects. Plain data
+    // writes skip it so they never touch the protocol.
     let mut should_emit_protocol = false;
-    if has_schema_changes
-        || has_property_adds
+    let effective_table_config = if has_schema_changes
+        || has_requested_adds
         || has_property_removes
         || !feature_signals.is_empty()
     {
-        let protocol_prep = prepare_protocol_for_update(
-            &read_table_config,
-            effective_table_config,
-            &feature_signals,
-        )?;
-        effective_table_config = protocol_prep.table_config;
+        let protocol_prep =
+            prepare_protocol_for_update(&read_table_config, metadata, schema, &feature_signals)?;
         should_emit_metadata |= protocol_prep.metadata_side_effects;
         should_emit_protocol = protocol_prep.should_emit_protocol;
         if should_emit_protocol {
             should_emit_metadata = true;
         }
-    }
+        protocol_prep.table_config
+    } else {
+        read_table_config
+    };
     if operation == UpdateTableOperation::AlterTable && !should_emit_metadata {
         return Err(KernelError::invalid_transaction_state(
             "ALTER TABLE requires at least one table change",
@@ -596,9 +597,9 @@ fn try_new_update_table<MODE: ExecutionMode>(
 }
 
 fn apply_schema_changes(
-    table_config: TableConfiguration,
+    table_config: &TableConfiguration,
     changes: Vec<SchemaOperation>,
-) -> Result<TableConfiguration> {
+) -> Result<(Metadata, SchemaRef)> {
     let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .into_iter()
         .find(|feature| table_config.is_feature_enabled(feature));
@@ -620,7 +621,7 @@ fn apply_schema_changes(
         )
         .into());
     }
-    evolve_table_config(&table_config, changes)
+    evolve_metadata(table_config, changes)
 }
 
 /// Drops entries from `new_properties` that already match `current` exactly.
@@ -656,21 +657,20 @@ fn filter_absent_property_removals(
 /// Callers must validate/canonicalize adds and filter no-ops first. Adds and removes must not
 /// overlap.
 fn apply_table_property_changes(
-    table_config: TableConfiguration,
+    metadata: Metadata,
     properties_added: HashMap<String, String>,
     properties_removed: HashSet<String>,
-) -> Result<TableConfiguration> {
+) -> Metadata {
     let metadata = properties_added
         .into_iter()
-        .fold(table_config.metadata().clone(), |metadata, (key, value)| {
+        .fold(metadata, |metadata, (key, value)| {
             metadata.with_configuration_entry(key, value)
         });
-    let metadata = if properties_removed.is_empty() {
+    if properties_removed.is_empty() {
         metadata
     } else {
         metadata.with_configuration_keys_unset(properties_removed)
-    };
-    TableConfiguration::try_new_with_schema(&table_config, metadata, table_config.logical_schema())
+    }
 }
 
 /// Splits each add-batch into table properties and `delta.feature.*` signals, canonicalizes both
@@ -756,8 +756,6 @@ mod tests {
         DELETED_FILE_RETENTION_DURATION, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
         LOG_RETENTION_DURATION,
     };
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use crate::table_properties::{ENABLE_DELETION_VECTORS, ENABLE_IN_COMMIT_TIMESTAMPS};
     use crate::transaction::create_table::create_table;
     use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
@@ -1728,6 +1726,8 @@ mod tests {
         let config = &transaction.effective_table_config;
         assert!(config.is_feature_supported(&TableFeature::VariantShredding));
         assert!(config.is_feature_supported(&TableFeature::VariantType));
+        // Support alone does not enable shredded writes: that takes the flag.
+        assert!(!config.is_feature_enabled(&TableFeature::VariantShredding));
         Ok(())
     }
 
@@ -1784,6 +1784,79 @@ mod tests {
         assert!(config.is_feature_supported(&TableFeature::VariantShredding));
         assert!(config.is_feature_supported(&TableFeature::VariantType));
         assert!(!config.is_feature_supported(&TableFeature::VariantShreddingPreview));
+        assert!(config.is_feature_enabled(&TableFeature::VariantShredding));
+        Ok(())
+    }
+
+    #[test]
+    fn alter_table_adds_first_variant_column_with_variant_type_signal() -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .add_column(StructField::nullable("v", DataType::unshredded_variant()))
+            .with_table_properties_added([("delta.feature.variantType", "supported")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+
+        let config = &transaction.effective_table_config;
+        assert!(config.is_feature_supported(&TableFeature::VariantType));
+        assert!(config.logical_schema().field("v").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn alter_table_rejects_first_variant_column_without_variant_type_signal() -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let result = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .add_column(StructField::nullable("v", DataType::unshredded_variant()))
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        assert_result_error_with_message(result, "required 'variantType' feature");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::repeated_set_adds_support(true)]
+    #[case::plain_write_leaves_protocol(false)]
+    fn data_write_with_repeated_set_of_dormant_property_adds_feature_support(
+        #[case] repeat_set: bool,
+    ) -> Result<()> {
+        // GIVEN: `delta.enableDeletionVectors=true` is stored on a (1,2) table whose protocol lacks
+        // `deletionVectors`, so deletion vectors are disabled
+        let (table_root, _tempdir) = copy_test_table("table-without-dv-small")?;
+        let commit = table_root
+            .to_file_path()
+            .unwrap()
+            .join("_delta_log/00000000000000000000.json");
+        let log = std::fs::read_to_string(&commit).unwrap().replace(
+            r#""configuration":{}"#,
+            r#""configuration":{"delta.enableDeletionVectors":"true"}"#,
+        );
+        std::fs::write(&commit, log).unwrap();
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
+        assert!(
+            !snapshot
+                .table_configuration()
+                .is_feature_enabled(&TableFeature::DeletionVectors)
+        );
+
+        // WHEN: a data write repeats the stored value, or sets nothing
+        let mut builder = snapshot.update_table(UpdateTableOperation::Write, "test-engine", true);
+        if repeat_set {
+            builder =
+                builder.with_table_properties_added([("delta.enableDeletionVectors", "true")]);
+        }
+        let transaction = builder.build(&engine, Box::new(FileSystemCommitter::new()))?;
+
+        // THEN: only the repeated SET goes through feature selection and adds support
+        assert_eq!(transaction.should_emit_protocol, repeat_set);
+        assert_eq!(transaction.should_emit_metadata, repeat_set);
+        assert_eq!(
+            transaction
+                .effective_table_config
+                .is_feature_enabled(&TableFeature::DeletionVectors),
+            repeat_set
+        );
         Ok(())
     }
 
@@ -1862,48 +1935,12 @@ mod tests {
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
-    fn with_table_properties_added_enables_iceberg_native_v4_fills_dv_and_ict() -> Result<()> {
+    fn with_table_properties_added_rejects_enabling_iceberg_native_v4() -> Result<()> {
         let engine = Arc::new(SyncEngine::in_memory());
         let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
             .with_table_properties([
                 ("delta.columnMapping.mode", "id"),
                 ("delta.enableRowTracking", "true"),
-            ])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
-            .unwrap_post_commit_snapshot();
-
-        let transaction = snapshot
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-            .with_table_properties_added([("delta.enableIcebergNativeV4", "true")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-
-        let config = &transaction.effective_table_config;
-        let props = config.metadata().configuration();
-        assert_eq!(
-            props.get(ENABLE_DELETION_VECTORS).map(String::as_str),
-            Some("true")
-        );
-        assert_eq!(
-            props.get(ENABLE_IN_COMMIT_TIMESTAMPS).map(String::as_str),
-            Some("true")
-        );
-        assert!(config.is_feature_enabled(&TableFeature::DeletionVectors));
-        assert!(config.is_feature_enabled(&TableFeature::InCommitTimestamp));
-        assert!(config.is_feature_supported(&TableFeature::IcebergNativeV4Preview));
-        assert!(config.is_feature_supported(&TableFeature::AdaptiveMetadataPreview));
-        Ok(())
-    }
-
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    #[test]
-    fn with_table_properties_added_rejects_iceberg_native_v4_with_dv_disabled() -> Result<()> {
-        let engine = Arc::new(SyncEngine::in_memory());
-        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
-            .with_table_properties([
-                ("delta.columnMapping.mode", "id"),
-                ("delta.enableRowTracking", "true"),
-                ("delta.enableDeletionVectors", "false"),
             ])
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
             .commit(engine.as_ref())?
@@ -1915,7 +1952,7 @@ mod tests {
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
         assert_result_error_with_message(
             result,
-            "IcebergNativeV4 requires 'delta.enableDeletionVectors' to be 'true', got 'false'",
+            "Enabling or disabling IcebergNativeV4 on an existing table is not supported",
         );
         Ok(())
     }
