@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 use itertools::Itertools;
-use strum::IntoEnumIterator as _;
 use url::Url;
 use uuid::Uuid;
 
@@ -48,7 +47,8 @@ use crate::table_properties::{
 use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::protocol_prep::{
-    resolve_feature_signal_batch, validate_feature_signal_values,
+    FeatureSelection, resolve_feature_signal_batch, select_feature_requests,
+    validate_feature_signal_values,
 };
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
 use crate::utils::{current_time_ms, try_parse_uri};
@@ -411,14 +411,11 @@ fn maybe_enable_ict_for_catalog_managed(
 
 /// Adds the features `schema` and the table properties require, then their prerequisites.
 ///
-/// A feature is added when its [`FeatureInfo::metadata_requires_feature`] holds, independently of
-/// whether it accepts a `delta.feature.*` signal. Prerequisites come from
-/// [`expand_feature_dependencies`], at the level each selected feature's metadata requires. Only
-/// prerequisites that need support alone are added: one that must also be enabled needs metadata
-/// this step does not set, so it is left for validation to name, unless the dedicated helpers
-/// already added it.
-///
-/// [`FeatureInfo::metadata_requires_feature`]: crate::table_features::FeatureInfo::metadata_requires_feature
+/// Selection follows the rules CREATE TABLE shares with UPDATE TABLE (see
+/// [`select_feature_requests`]), treating the features already selected for the new table as
+/// signals. Prerequisites come from [`expand_feature_dependencies`]. Only prerequisites that need
+/// support alone are added: one that must also be enabled needs metadata this step does not set,
+/// so it is left for validation to name, unless the dedicated helpers already added it.
 fn select_create_table_features(
     schema: &Schema,
     validated: &mut ValidatedTableProperties,
@@ -430,30 +427,19 @@ fn select_create_table_features(
         validated.reader_features.clone(),
         validated.writer_features.clone(),
     )?;
-    let requires = |feature: &TableFeature| {
-        feature
-            .info()
-            .metadata_requires_feature(&protocol, &properties, schema)
-    };
     let selected = validated
         .reader_features
         .iter()
         .chain(&validated.writer_features)
         .cloned()
         .collect::<Vec<_>>();
-    let required = TableFeature::iter().filter(|feature| requires(feature));
-    let requests = selected
-        .into_iter()
-        .chain(required)
-        .map(|feature| {
-            let level = if requires(&feature) {
-                FeatureLevel::Enabled
-            } else {
-                FeatureLevel::Supported
-            };
-            (feature, level)
-        })
-        .collect::<Vec<_>>();
+    let requests = select_feature_requests(
+        &protocol,
+        &properties,
+        schema,
+        &selected,
+        FeatureSelection::CreateTable,
+    );
     let requested = requests
         .iter()
         .map(|(feature, _)| feature.clone())
