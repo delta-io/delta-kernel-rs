@@ -38,6 +38,7 @@ pub(crate) mod diff;
 pub(crate) mod generated_column;
 pub use generated_column::GeneratedColumn;
 mod metadata_key;
+pub(crate) use metadata_key::EXISTS_DEFAULT;
 pub use metadata_key::MetadataKey;
 
 pub(crate) mod collation_utils;

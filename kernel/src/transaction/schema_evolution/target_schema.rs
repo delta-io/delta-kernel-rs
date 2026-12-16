@@ -24,7 +24,7 @@ use std::sync::Arc;
 use super::build_evolved_table_config;
 use crate::schema::diff::{FieldChangeKind, SchemaDiff, UnmatchedField, UpdatedField};
 use crate::schema::validation::validate_schema;
-use crate::schema::{ColumnMetadataKey, SchemaRef, StructField, StructType};
+use crate::schema::{ColumnMetadataKey, EXISTS_DEFAULT, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
@@ -49,10 +49,6 @@ const REJECTED_ON_ADD: &[ColumnMetadataKey] = &[
     ColumnMetadataKey::MetadataSpec,
     ColumnMetadataKey::TypeChanges,
 ];
-
-/// The Spark existence-default annotation. [`ColumnMetadataKey`] does not include it. Kernel
-/// rejects it on an added field.
-const EXISTS_DEFAULT: &str = "EXISTS_DEFAULT";
 
 /// Changes the schema of `table_config` to `target` and returns the new table configuration.
 pub(crate) fn evolve_to_target_schema(
