@@ -897,13 +897,6 @@ impl Protocol {
         self.writer_features.as_deref()
     }
 
-    /// True if this protocol has the requested feature
-    pub(crate) fn has_table_feature(&self, feature: &TableFeature) -> bool {
-        // Since each reader features is a subset of writer features, we only check writer feature
-        self.writer_features()
-            .is_some_and(|features| features.contains(feature))
-    }
-
     #[cfg(test)]
     pub(crate) fn new_unchecked(
         min_reader_version: i32,

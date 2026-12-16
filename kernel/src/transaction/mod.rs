@@ -2813,7 +2813,7 @@ mod tests {
             snapshot
                 .table_configuration()
                 .protocol()
-                .has_table_feature(&TableFeature::MaterializePartitionColumns),
+                .supports_feature(&TableFeature::MaterializePartitionColumns),
             materialized
         );
 

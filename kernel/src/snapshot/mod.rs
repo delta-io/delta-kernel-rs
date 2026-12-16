@@ -1294,7 +1294,7 @@ impl Snapshot {
         if !self
             .table_configuration
             .protocol()
-            .has_table_feature(&TableFeature::ClusteredTable)
+            .supports_feature(&TableFeature::ClusteredTable)
         {
             return Ok(None);
         }
