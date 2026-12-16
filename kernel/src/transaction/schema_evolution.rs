@@ -1,5 +1,6 @@
 //! This module defines the [`SchemaOperation`] enum and functions that validate and
-//! apply schema changes to produce an evolved schema.
+//! apply schema changes to produce an evolved schema. The `target_schema` submodule changes the
+//! schema to a complete target schema instead.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -20,6 +21,9 @@ use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::FoldWithOption as _;
 use crate::{KernelResult, Result};
+
+mod target_schema;
+pub(crate) use target_schema::evolve_to_target_schema;
 
 /// A schema evolution operation to be applied to a table.
 ///
@@ -289,6 +293,17 @@ pub(crate) fn evolve_table_config(
         evolved_schema
     };
 
+    build_evolved_table_config(table_config, evolved_schema, new_max_column_id)
+}
+
+/// Returns a new configuration with `evolved_schema` and, if given, the new
+/// `delta.columnMapping.maxColumnId` in its metadata, and validates it against the protocol. This
+/// only builds the configuration in memory. It does not write anything.
+fn build_evolved_table_config(
+    table_config: &TableConfiguration,
+    evolved_schema: SchemaRef,
+    new_max_column_id: Option<i64>,
+) -> Result<TableConfiguration> {
     let evolved_metadata = table_config
         .metadata()
         .clone()
@@ -297,7 +312,6 @@ pub(crate) fn evolve_table_config(
             evolved_metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
         });
 
-    // Validates the evolved metadata against the protocol.
     TableConfiguration::try_new_with_schema(table_config, evolved_metadata, evolved_schema)
 }
 

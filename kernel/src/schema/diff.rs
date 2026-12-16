@@ -26,9 +26,6 @@
 //! `s.x`, `a.element` and `m.value`. This is the same meaning as in [`ColumnName`]. It is not
 //! related to a log segment.
 
-// Nothing outside this module uses it yet. Suppress unused-code warnings.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 
 use super::{
@@ -99,8 +96,6 @@ pub(crate) enum FieldChangeType {
 /// Errors that can occur during schema diffing
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SchemaDiffError {
-    #[error("Schema diffing is not yet implemented")]
-    Unsupported,
     #[error("Field at path '{path}' is missing column mapping ID")]
     MissingFieldId { path: ColumnName },
     #[error("Duplicate field ID {id} found at paths '{path1}' and '{path2}'")]
@@ -130,6 +125,7 @@ impl SchemaDiff {
         compute_schema_diff(before, after)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Returns true if there are no differences between the schemas
     pub(crate) fn is_empty(&self) -> bool {
         self.added_fields.is_empty()
@@ -137,26 +133,20 @@ impl SchemaDiff {
             && self.updated_fields.is_empty()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Returns the total number of changes
     pub(crate) fn change_count(&self) -> usize {
         self.added_fields.len() + self.removed_fields.len() + self.updated_fields.len()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Returns true if the diff has an added non-nullable field, or an update with a breaking
     /// change type (see `is_breaking_change_type`).
     pub(crate) fn has_breaking_changes(&self) -> bool {
         self.breaking_changes
     }
 
-    /// Get all changes (both top-level and nested)
-    pub(crate) fn all_changes(&self) -> (&[FieldChange], &[FieldChange], &[FieldUpdate]) {
-        (
-            &self.added_fields,
-            &self.removed_fields,
-            &self.updated_fields,
-        )
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Get all changes at the top level only (fields with path length of 1)
     pub(crate) fn top_level_changes(
         &self,
@@ -179,6 +169,7 @@ impl SchemaDiff {
         (added, removed, updated)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Get all changes at nested levels only (fields with path length > 1)
     pub(crate) fn nested_changes(
         &self,
