@@ -431,7 +431,10 @@ preserved. Review-range selection uses the complete original description before 
 feedback, including headings and omission notices. Each finding or standalone assessment can
 use at most 6,000 characters. These limits are separate from patch and response sizes.
 Python groups marked findings by review run and strips publication details such as feedback
-prompts. It prioritizes Blockers, Should Fixes and Nits in that order, newest first within
+prompts. It compares text and historical location, using the publisher's fingerprint when
+available to distinguish otherwise identical Conversation findings. If clipping cuts through
+a fenced example, the space it frees is available to other findings. Python prioritizes
+Blockers, Should Fixes and Nits in that order, newest first within
 each severity. Unclassified feedback stays separate. Historical locations describe an earlier
 revision. Check current source before treating an issue as fixed or still present.
 
