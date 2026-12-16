@@ -10,6 +10,7 @@ use super::state::TransactionBuilderState;
 use crate::actions::Metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
+use crate::schema::compare::schemas_identical;
 use crate::schema::{SchemaRef, StructField};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
@@ -23,7 +24,9 @@ use crate::table_properties::{
 };
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::protocol_prep::prepare_protocol_for_update;
-use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
+use crate::transaction::schema_evolution::{
+    SchemaOperation, evolve_metadata, evolve_to_target_schema,
+};
 use crate::transaction::{
     ExecutionMode, Imperative, Transaction, UpdateTable, UpdateTableOperation,
 };
@@ -49,6 +52,10 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// [`UpdateTableOperation::Write`], and configure the schema changes on the same builder. The same
 /// builder also accepts table-property updates alongside a write.
 ///
+/// Give schema changes in one of two ways. Incremental changes, such as `add_column`, apply in
+/// call order. `with_schema` gives the complete target schema, and Kernel finds the changes. A
+/// transaction can use only one of them.
+///
 /// In both workflows, configure schema operations and property updates before `build()`, which
 /// validates and applies them. For schema evolution, stage data-file changes on the returned
 /// [`Transaction`], using the evolved schema provided by [`Transaction::write_state`].
@@ -68,7 +75,11 @@ pub type UpdateTableTransactionBuilder<MODE = Imperative> = TransactionBuilder<U
 pub struct UpdateTableBuilderState {
     snapshot: SnapshotRef,
     operation: UpdateTableOperation,
+    /// Incremental schema changes, such as from `add_column`, in call order. Mutually exclusive
+    /// with `target_schema`.
     schema_changes: Option<Vec<SchemaOperation>>,
+    /// The complete target schema from `with_schema`. Mutually exclusive with `schema_changes`.
+    target_schema: Option<SchemaRef>,
     /// Property-add batches in call order. Each inner vec is one
     /// [`with_table_properties_added`](UpdateTableTransactionBuilder::with_table_properties_added)
     /// call; later calls override earlier values for the same canonical key at build.
@@ -85,7 +96,11 @@ impl UpdateTableBuilderState {
     }
 
     fn has_metadata_changes(&self) -> bool {
-        self.schema_changes.is_some() || self.has_property_changes()
+        self.has_schema_changes() || self.has_property_changes()
+    }
+
+    fn has_schema_changes(&self) -> bool {
+        self.schema_changes.is_some() || self.target_schema.is_some()
     }
 }
 
@@ -97,6 +112,10 @@ impl<MODE: ExecutionMode> std::fmt::Debug for TransactionBuilder<UpdateTable, MO
             .field(
                 "schema_change_count",
                 &self.local_state.schema_changes.as_ref().map_or(0, Vec::len),
+            )
+            .field(
+                "has_target_schema",
+                &self.local_state.target_schema.is_some(),
             )
             .field(
                 "properties_added_count",
@@ -128,6 +147,7 @@ impl TransactionBuilder<UpdateTable> {
                 snapshot,
                 operation,
                 schema_changes: None,
+                target_schema: None,
                 properties_added: Vec::new(),
                 properties_removed: HashSet::new(),
                 domain_metadata_removals: Vec::new(),
@@ -139,6 +159,42 @@ impl TransactionBuilder<UpdateTable> {
 }
 
 impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
+    /// Sets the complete target schema for the table.
+    ///
+    /// Kernel matches each field of `schema` to the current schema by its column mapping ID, not
+    /// by its name. By name, a rename looks the same as a drop and an add. So the table must use
+    /// column mapping, in `name` or `id` mode. Both modes give each field an ID. Each field of the
+    /// current schema must also be in `schema`, with the same ID.
+    ///
+    /// [`build`](Self::build) validates the target, and the commit writes the new schema in the
+    /// Metadata action. For a data operation, [`Transaction::write_state`] uses the new schema. A
+    /// second call replaces the first target. This method cannot be combined with incremental
+    /// schema changes such as [`add_column`](Self::add_column).
+    ///
+    /// This method is experimental. It needs the `schema-diff` feature.
+    ///
+    /// # Supported changes
+    ///
+    /// - Make a field, an array element, or a map value nullable.
+    /// - Reorder fields.
+    ///
+    /// A field that stays must have the same metadata as in the current schema, for example the
+    /// same comment, default value, and `delta.typeChanges`.
+    ///
+    /// # Temporary limitations
+    ///
+    /// Adds, drops, renames, and type changes are rejected.
+    ///
+    /// # Table feature limitations
+    ///
+    /// Tables with `icebergCompatV2`, `icebergCompatV3`, enabled `allowColumnDefaults`, or
+    /// generated columns reject `with_schema`, even with the current schema.
+    #[cfg(feature = "schema-diff")]
+    pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+        self.local_state.target_schema = Some(schema);
+        self
+    }
+
     /// Marks the transaction as a blind append assertion.
     ///
     /// Blind appends add new files without depending on existing table state. Commit validation
@@ -243,7 +299,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// must be nullable because existing data files do not contain it. On column-mapping tables,
     /// Kernel assigns or preserves column-mapping IDs and physical names.
     ///
-    /// Schema changes are applied in call order and validated by [`build`](Self::build).
+    /// Schema changes are applied in call order and validated by [`build`](Self::build). They
+    /// cannot be combined with `with_schema`.
     pub fn add_column(mut self, field: StructField) -> Self {
         self.local_state
             .schema_changes
@@ -260,7 +317,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// sibling. On column-mapping tables, Kernel assigns or preserves column-mapping IDs and
     /// physical names.
     ///
-    /// Schema changes are applied in call order and validated by [`build`](Self::build).
+    /// Schema changes are applied in call order and validated by [`build`](Self::build). They
+    /// cannot be combined with `with_schema`.
     pub fn add_column_at(mut self, parent: ColumnName, field: StructField) -> Self {
         self.local_state
             .schema_changes
@@ -361,7 +419,12 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 "blind append requires data_change to be true",
             ));
         }
-        if self.local_state.is_blind_append && self.local_state.schema_changes.is_some() {
+        if self.local_state.target_schema.is_some() && self.local_state.schema_changes.is_some() {
+            return Err(KernelError::invalid_transaction_state(
+                "with_schema cannot be combined with incremental schema changes",
+            ));
+        }
+        if self.local_state.is_blind_append && self.local_state.has_schema_changes() {
             return Err(KernelError::invalid_transaction_state(
                 "blind append cannot include schema changes",
             ));
@@ -434,6 +497,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         snapshot: read_snapshot,
         operation,
         schema_changes,
+        target_schema,
         properties_added: _,
         properties_removed,
         domain_metadata_removals,
@@ -482,15 +546,23 @@ fn try_new_update_table<MODE: ExecutionMode>(
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
     // The proposed metadata and schema are validated together with the prepared protocol below,
-    // so a schema change can rely on features this transaction adds.
-    let has_schema_changes = schema_changes.is_some();
-    let (metadata, schema) = match schema_changes {
-        Some(changes) => apply_schema_changes(&read_table_config, changes)?,
-        None => (
+    // so a schema change can rely on features this transaction adds. `validate` already rejects
+    // combining incremental schema changes with a target schema.
+    let has_incremental_schema_changes = schema_changes.is_some();
+    let has_target_schema = target_schema.is_some();
+    let (metadata, schema) = match (schema_changes, target_schema) {
+        (Some(changes), _) => apply_schema_changes(&read_table_config, changes)?,
+        (None, Some(target)) => apply_target_schema(&read_table_config, &target)?,
+        (None, None) => (
             read_table_config.metadata().clone(),
             read_table_config.logical_schema(),
         ),
     };
+    // ALTER TABLE always emits Metadata. A data operation emits it for a target schema only if
+    // the schema changes.
+    let has_target_schema_changes = has_target_schema
+        && (is_alter || !schemas_identical(&read_table_config.logical_schema(), &schema));
+    let has_schema_changes = has_incremental_schema_changes || has_target_schema_changes;
     // Feature selection sees every requested add, so repeating the SET of a dormant property can
     // still add the feature it requires.
     let has_requested_adds = !validated_properties_added.is_empty();
@@ -559,6 +631,23 @@ fn apply_schema_changes(
     table_config: &TableConfiguration,
     changes: Vec<SchemaOperation>,
 ) -> Result<(Metadata, SchemaRef)> {
+    validate_schema_change_supported(table_config)?;
+    evolve_metadata(table_config, changes)
+}
+
+/// Applies a complete target schema from `with_schema` and returns the evolved metadata and
+/// logical schema. The supported target changes need no new table features, so the result is
+/// already validated against the current protocol.
+fn apply_target_schema(
+    table_config: &TableConfiguration,
+    target: &SchemaRef,
+) -> Result<(Metadata, SchemaRef)> {
+    validate_schema_change_supported(table_config)?;
+    let evolved = evolve_to_target_schema(table_config, target)?;
+    Ok((evolved.metadata().clone(), evolved.logical_schema()))
+}
+
+fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result<()> {
     let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .into_iter()
         .find(|feature| table_config.is_feature_enabled(feature));
@@ -580,7 +669,7 @@ fn apply_schema_changes(
         )
         .into());
     }
-    evolve_metadata(table_config, changes)
+    Ok(())
 }
 
 /// Drops entries from `new_properties` that already match `current` exactly.
@@ -1735,9 +1824,10 @@ mod tests {
             let error = result.unwrap_err();
             let expected =
                 format!("Schema changes are not yet supported on tables with {feature} enabled");
-            assert!(
-                matches!(&error, Error::Kernel(KernelError::Unsupported(message)) if message == &expected)
-            );
+            assert!(matches!(
+                &error,
+                Error::Kernel(KernelError::Unsupported(message)) if message == &expected
+            ));
         } else {
             let transaction = result.expect("supported schema changes must build successfully");
             assert_eq!(transaction.operation, operation.into());
@@ -1832,6 +1922,7 @@ mod tests {
         AlterTableBlindAppend,
         BlindAppendWithoutDataChange,
         BlindAppendWithSchemaChange,
+        BlindAppendWithTargetSchema,
         AlterTableWithDataChange,
     }
 
@@ -1846,6 +1937,10 @@ mod tests {
     )]
     #[case::blind_append_with_schema_change(
         InvalidIntent::BlindAppendWithSchemaChange,
+        "cannot include schema changes"
+    )]
+    #[case::blind_append_with_target_schema(
+        InvalidIntent::BlindAppendWithTargetSchema,
         "cannot include schema changes"
     )]
     #[case::alter_with_data_change(
@@ -1864,7 +1959,9 @@ mod tests {
             _ => UpdateTableOperation::Write,
         };
         let data_change = !matches!(intent, InvalidIntent::BlindAppendWithoutDataChange);
-        let builder = snapshot.update_table(operation, "test-engine", data_change);
+        let builder = snapshot
+            .clone()
+            .update_table(operation, "test-engine", data_change);
         let builder = match intent {
             InvalidIntent::AlterTableBlindAppend => builder
                 .add_column(StructField::nullable("new_column", DataType::STRING))
@@ -1873,6 +1970,9 @@ mod tests {
             InvalidIntent::BlindAppendWithSchemaChange => builder
                 .add_column(StructField::nullable("new_column", DataType::STRING))
                 .with_blind_append(),
+            InvalidIntent::BlindAppendWithTargetSchema => {
+                builder.with_schema(snapshot.schema()).with_blind_append()
+            }
             InvalidIntent::AlterTableWithDataChange => {
                 builder.add_column(StructField::nullable("new_column", DataType::STRING))
             }
@@ -2184,6 +2284,28 @@ mod tests {
         assert_eq!(error.parameters()[0].name(), "domainNames");
         assert_eq!(error.parameters()[0].value(), "delta.rowTracking");
         Ok(())
+    }
+
+    #[test]
+    fn with_schema_is_rejected_on_tables_with_column_defaults() {
+        // GIVEN: a table with allowColumnDefaults enabled
+        let (engine, snapshot, _tempdir) =
+            create_schema_validation_table(Some(&TableFeature::AllowColumnDefaults), true);
+
+        // WHEN: ALTER TABLE sets the current schema as the target
+        let result = snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_schema(snapshot.schema())
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+        // THEN: the feature gate rejects it
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, Error::Kernel(error) if matches!(error.without_backtrace(),
+                KernelError::Unsupported(message) if message.contains("allowColumnDefaults"))),
+            "{error}"
+        );
     }
 
     fn create_schema_validation_table(
