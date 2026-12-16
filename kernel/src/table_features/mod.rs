@@ -1847,14 +1847,6 @@ mod tests {
         assert!(writers.contains(&TableFeature::ChangeDataFeed));
     }
 
-    #[test]
-    fn supported_writer_features_returns_empty_for_unknown_writer_version() {
-        // Writer version 8 is valid to construct but outside legacy (1..=6) and table-features (7).
-        let protocol =
-            Protocol::try_new(1, 8, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap();
-        assert!(protocol.supported_writer_features().is_empty());
-    }
-
     #[rstest]
     #[case::already_implied_by_legacy_version(TableFeature::AppendOnly, false)]
     #[case::missing(TableFeature::DeletionVectors, true)]
@@ -1990,6 +1982,32 @@ mod tests {
         };
         for level in [FeatureLevel::Supported, FeatureLevel::Enabled] {
             assert_eq!(always_enabled.direct_requirements(level).count(), 5);
+        }
+    }
+
+    #[rstest]
+    #[case::reader_version_above_table_features(4, 2)]
+    #[case::writer_version_above_table_features(1, 8)]
+    fn supported_feature_lists_are_empty_for_unknown_versions(
+        #[case] reader_version: i32,
+        #[case] writer_version: i32,
+    ) {
+        let protocol = Protocol::try_new(
+            reader_version,
+            writer_version,
+            None::<Vec<TableFeature>>,
+            None::<Vec<TableFeature>>,
+        )
+        .unwrap();
+        let (reader, writer) = (
+            protocol.supported_reader_features(),
+            protocol.supported_writer_features(),
+        );
+        if reader_version > TABLE_FEATURES_MIN_READER_VERSION {
+            assert!(reader.is_empty());
+        }
+        if writer_version > TABLE_FEATURES_MIN_WRITER_VERSION {
+            assert!(writer.is_empty());
         }
     }
 

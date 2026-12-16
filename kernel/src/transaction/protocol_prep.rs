@@ -627,6 +627,7 @@ mod tests {
         SET_TABLE_FEATURE_SUPPORTED_VALUE,
         "during UPDATE TABLE"
     )]
+    #[case::not_a_signal(ENABLE_DELETION_VECTORS, "true", "is not a feature signal")]
     fn feature_signal_resolution_rejects_invalid_inputs(
         #[case] key: &str,
         #[case] value: &str,
