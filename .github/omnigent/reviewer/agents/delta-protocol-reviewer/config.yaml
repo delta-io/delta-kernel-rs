@@ -7,7 +7,7 @@ tool_groups:
 executor:
   type: omnigent
   model: default
-  reasoning_effort: medium
+  reasoning_effort: high
   config:
     harness: claude-sdk
 instructions: REVIEW.md
