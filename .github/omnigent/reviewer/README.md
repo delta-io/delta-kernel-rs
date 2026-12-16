@@ -222,7 +222,7 @@ Blocker, Should Fix and out-of-scope correctness claim. Ordinary Nits can skip c
 Incomplete reviews produce no success markers or new baseline. Python validates the report
 format. The orchestrator assesses coverage and checker decisions.
 
-### First-pass reviewer results
+### First-pass reviewer and Checker results
 
 Each first-pass reviewer returns one final message following the
 [shared result contract](shared/reviewer_result.md). An empty review with no coverage gaps
@@ -235,14 +235,15 @@ task with an accepted, usable result can count toward quorum.
 Omnigent limits inbox previews to 12,000 characters. Only if an accepted, completed response
 was clipped, the orchestrator retrieves that same final message with `sys_session_get_history`.
 It starts at character zero because the preview can trim trailing whitespace. An ambiguous or
-inaccessible message requires a retry. The Actions summary counts each observed child session
-once, separates response and preview sizes, and reports validation and gap counts. The policy
-cannot see task status or tell whether a gap prevented the assignment.
+inaccessible first-pass message requires a retry. The Actions summary counts each observed child
+session once, separates response and preview sizes, and reports validation and gap counts.
+The policy cannot see task status or tell whether a gap prevented the assignment.
 
 The orchestrator merges overlapping issues and retains each reporting role from the runtime.
-Disprove returns one set of verdicts for the required checks. The orchestrator verifies the
-candidate IDs, verdicts and scope before deciding what to publish. Missing, repeated or unknown
-IDs fail the gate.
+The same completion and paging rules apply to the Checker's single batch of verdicts. If the
+task fails or the full reply is unavailable, the gate fails even if the preview contains valid
+verdicts. The orchestrator checks each candidate ID, verdict and scope in the complete reply.
+Missing, repeated or unknown IDs fail the gate.
 
 ### Source reads during model review
 
