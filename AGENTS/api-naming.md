@@ -1,12 +1,15 @@
 # API naming conventions
 
+Use function names and rustdoc to tell callers what a Kernel operation returns, what it changes,
+and when it reads or writes data. The tables and examples cover data access and caching, operations
+on values, and planning and writing.
+
 Use verb phrases for actions, noun phrases for properties and collections, and predicates for
-boolean queries. Prefer `features_that_accept_signals()` over `signal_accepting_features()`
-so readers don't mistake `signal` for a command.
+boolean queries. For example, prefer `features_that_accept_signals()` over
+`signal_accepting_features()` so readers don't mistake `signal` for a command.
 
 In rustdoc, distinguish returning a value from modifying the input.
-For `evolve_table_config`, write "Returns a new, validated table configuration with the
-requested schema changes."
+For example, document `StructField::with_name` as "Returns a copy of the field with the given name."
 
 In these tables, `*` stands for one or more words. For example, `validate_*` matches
 `validate_schema_column_mapping`. Parentheses mark exact method names such as `build()`.
@@ -29,8 +32,9 @@ Keep accessors inexpensive. Document possible I/O and costly scans or copies, ev
 | `parse_*` | No | Interprets supplied text or bytes as a typed value. |
 | `extract_*` | No | Selects part of the supplied structured data. |
 
-Omit `get_` for properties. Kernel uses it for lookups that check availability without loading,
-such as `get_if_present(key)` on a cache or `Snapshot::get_file_stats_if_present()`.
+Use the property name directly, as in `version()`. Kernel uses `get_` for lookups that check
+availability without loading, such as `get_if_present(key)` on a cache or
+`Snapshot::get_file_stats_if_present()`.
 
 Caching means Kernel retains the requested result. When relevant, document the cache lifetime,
 whether concurrent calls share a load, and whether Kernel caches missing values or errors.
@@ -72,4 +76,5 @@ and [`as_*`, `to_*`, and `into_*`](https://rust-lang.github.io/api-guidelines/na
 | `write_*` | Send data to a named destination, possibly a buffer. |
 | `persist_*` | Store data for retrieval after the operation ends. |
 
-`PlanBuilder::write_json` builds a plan. The executor writes the file when it runs the plan.
+For example, `PlanBuilder::write_json` builds a plan. The executor writes the file when it runs
+the plan.
