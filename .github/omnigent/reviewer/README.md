@@ -441,10 +441,11 @@ The first match determines the review mode.
 
 A comparison at GitHub's 300-file limit or missing a patch for changed files is incomplete.
 Dependency and wire-format checks cover `Cargo.toml`, `Cargo.lock` and `.proto`.
-The selector checks the file list against the patch headers and counts additions and removals
-across all files. Only changed lines in `.rs` files are checked for Rust declarations, including
-private functions and tests. The Actions summary shows the first deciding reason, the update
-size when known and the kind of declaration that triggered a full review.
+The selector checks the file list against the patch headers. For each file, it compares the
+parsed hunks with any counts GitHub supplies for additions, deletions and total changes. A
+mismatch triggers a full review. Only changed lines in `.rs` files are checked for declarations,
+including private functions and tests. The Actions summary shows the first deciding reason,
+the update size when known and the kind of declaration that triggered a full review.
 
 Assuming all other eligibility checks pass, adding or removing one line has these effects.
 

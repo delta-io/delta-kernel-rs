@@ -1059,7 +1059,9 @@ jobs:
           print(
               f"PR description: {len(pr_description):,} characters after GitStack navigation cleanup."
           )
-          full_diff = pathlib.Path("/tmp/pr_diff.txt").read_text(errors="replace")
+          full_diff = pathlib.Path("/tmp/pr_diff.txt").read_bytes().decode(
+              "utf-8", errors="replace"
+          )
           selection = select_review_diff(
               metadata=pr_metadata, history=history_document, full_diff=full_diff,
               review_base_sha=review_base_sha, trusted_bot_logins=trusted_bot_logins,
@@ -1195,7 +1197,7 @@ jobs:
               "run",
               ".github/omnigent/reviewer/",
               "-p",
-              Path("/tmp/orchestrator_task.md").read_text(encoding="utf-8"),
+              Path("/tmp/orchestrator_task.md").read_bytes().decode("utf-8"),
               "--no-session",
           ]
           sys.exit(main())
