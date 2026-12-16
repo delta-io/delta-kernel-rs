@@ -258,11 +258,13 @@ class InlineReviewTest(unittest.TestCase):
             _configured_prompt(reviewer_dir / "agents/docs-reviewer/config.yaml").split()
         )
         for requirement in (
-            "newly introduced `pub` items",
+            "newly introduced public items (externally reachable `pub`",
             "omitted non-obvious runtime semantics",
             "vague or dangling prose",
             "copy-paste doc drift",
+            "contract-wording mismatches (internal/private helpers phrased as external caller obligations)",
             "verbatim trait-method doc comments duplicated onto `impl` blocks",
+            "caveats repeated verbatim in multiple places",
             "sibling public symbols with the same concept or prefix remain unmentioned",
         ):
             with self.subTest(requirement=requirement):

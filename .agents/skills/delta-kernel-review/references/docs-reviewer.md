@@ -33,8 +33,8 @@ For code reviews, check documentation touched by or relevant to the selected cha
    whether sibling public symbols with the same concept or prefix remain unmentioned.
 
 2. **Review doc comments on changed items**: For every function, struct, enum, trait, method, or module that was changed or introduced:
-   - Flag newly introduced `pub` items (structs, enums, traits, functions, methods, error
-     constructors, and modules) that have no doc comment at all
+   - Flag newly introduced public items (externally reachable `pub` structs, enums, traits,
+     functions, methods, error constructors, and modules) that have no doc comment at all
    - Verify the doc comment accurately describes current behavior
    - Check that parameter descriptions match actual parameters (names, types, semantics)
    - Check that return value descriptions match actual return types and semantics
