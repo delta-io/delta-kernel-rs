@@ -7,7 +7,7 @@ pub mod json_read_capture;
 pub mod log_compaction;
 pub mod table_builder;
 
-pub use delta_kernel::test_support::{delta_path_for_version, staged_commit_path_for_version};
+pub use delta_kernel::{delta_path_for_version, staged_commit_path_for_version};
 
 /// Helper macro to extract a typed column from a RecordBatch or StructArray.
 #[macro_export]
@@ -457,11 +457,10 @@ pub fn generate_simple_batch() -> KernelResult<RecordBatch, ArrowError> {
 
 /// Creates a log descriptor, panicking on invalid fixture input.
 ///
-/// See [`delta_kernel::test_support::create_log_path`] for the fallible constructor and metadata
+/// See [`delta_kernel::create_log_path`] for the fallible constructor and metadata
 /// defaults.
 pub fn create_log_path(table_root: impl AsRef<str>, commit_path: Path) -> LogPath {
-    delta_kernel::test_support::create_log_path(table_root, commit_path)
-        .expect("Failed to create LogPath")
+    delta_kernel::create_log_path(table_root, commit_path).expect("Failed to create LogPath")
 }
 
 /// get an ObjectStore path for a compressed log file, based on the start/end versions

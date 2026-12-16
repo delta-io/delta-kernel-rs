@@ -123,11 +123,6 @@ pub mod table_changes;
 pub mod table_configuration;
 pub mod table_features;
 pub mod table_properties;
-#[cfg(all(
-    feature = "test-utils",
-    any(feature = "arrow-59", feature = "arrow-60")
-))]
-pub mod test_support;
 pub mod transaction;
 pub mod transforms;
 pub(crate) mod uri_reference;
@@ -135,6 +130,11 @@ mod winning_commits;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
+#[cfg(all(
+    feature = "test-utils",
+    any(feature = "arrow-59", feature = "arrow-60")
+))]
+pub use log_path::{create_log_path, delta_path_for_version, staged_commit_path_for_version};
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 pub use winning_commits::{WinningCommit, WinningCommits};
 
