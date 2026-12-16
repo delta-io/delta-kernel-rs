@@ -34,7 +34,7 @@ async fn test_write_and_checkpoint_on_geospatial_table() -> delta_kernel::Result
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "Test/1.0", true)
         .build(engine.as_ref())?;
-    txn.add_files(create_add_files_metadata(
+    txn.stage_file_additions(create_add_files_metadata(
         txn.add_files_schema(),
         vec![("geo.parquet", 1024, 1_000_000, Some(3))],
     )?);

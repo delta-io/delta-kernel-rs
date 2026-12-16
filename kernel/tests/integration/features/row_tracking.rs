@@ -116,7 +116,7 @@ async fn write_data_to_table(
 
     for meta in add_files_metadata {
         let metadata = meta?;
-        txn.add_files(metadata);
+        txn.stage_file_additions(metadata);
     }
 
     // Commit the transaction
@@ -789,8 +789,8 @@ async fn test_row_tracking_parallel_transactions_conflict() -> delta_kernel::Res
         .write_parquet(&ArrowEngineData::new(data2), &write_context2)
         .await?;
 
-    txn1.add_files(metadata1);
-    txn2.add_files(metadata2);
+    txn1.stage_file_additions(metadata1);
+    txn2.stage_file_additions(metadata2);
 
     // Commit the first transaction - this should succeed
     let result1 = txn1.commit(engine1.as_ref(), &FileSystemCommitter)?;
@@ -1360,7 +1360,7 @@ async fn test_read_row_tracking_metadata_stable_across_deletion_vector_update(
     let file_path = read_add_infos(snapshot.as_ref(), engine.as_ref())?[0]
         .path
         .clone();
-    txn.update_deletion_vectors(
+    txn.stage_deletion_vector_updates(
         HashMap::from([(file_path, dv_descriptor)]),
         get_scan_files(snapshot.clone(), engine.as_ref())?
             .into_iter()

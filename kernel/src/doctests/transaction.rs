@@ -7,7 +7,7 @@
 /// use delta_kernel::transaction::{CreateTable, Transaction};
 ///
 /// fn remove(txn: &mut Transaction<CreateTable>, data: FilteredEngineData) {
-///     txn.remove_files(data);
+///     txn.stage_file_removals(data);
 /// }
 /// ```
 pub struct CreateRemove;
@@ -39,7 +39,7 @@ pub struct GenericModeCommit;
 ///     txn: &mut Transaction<UpdateTable, MODE>,
 ///     data: Box<dyn EngineData>,
 /// ) {
-///     txn.add_files(data);
+///     txn.stage_file_additions(data);
 /// }
 /// ```
 pub struct GenericModeAdd;
@@ -54,7 +54,7 @@ pub struct GenericModeAdd;
 ///     txn: &mut Transaction<UpdateTable, MODE>,
 ///     data: FilteredEngineData,
 /// ) {
-///     txn.remove_files(data);
+///     txn.stage_file_removals(data);
 /// }
 /// ```
 pub struct GenericModeRemove;
@@ -106,10 +106,10 @@ pub struct SharedConfiguration;
 ///     existing_data_files: impl ResultIterator<FilteredEngineData>,
 /// ) -> Result<CommitResult> {
 ///     let mut txn: Transaction<UpdateTable, Imperative> = txn;
-///     txn.add_files(add_metadata);
-///     txn.remove_files(remove_metadata);
+///     txn.stage_file_additions(add_metadata);
+///     txn.stage_file_removals(remove_metadata);
 ///     #[cfg(feature = "internal-api")]
-///     txn.update_deletion_vectors(new_dv_descriptors, existing_data_files)?;
+///     txn.stage_deletion_vector_updates(new_dv_descriptors, existing_data_files)?;
 ///     txn.commit(engine, committer)
 /// }
 /// ```
@@ -180,8 +180,8 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 ///         .with_execution_mode::<Declarative>()
 ///         .with_transaction_id("app", 1)
 ///         .build(engine)?;
-///     txn.add_files_ref(adds)?;
-///     txn.remove_files_ref(removes)?;
+///     txn.stage_file_additions_ref(adds)?;
+///     txn.stage_file_removals_ref(removes)?;
 ///     Ok(txn.commit_declarative(engine, &FileSystemCommitter)?)
 /// }
 /// ```
@@ -208,7 +208,7 @@ pub struct DeclarativeCommit;
 ///         .with_execution_mode::<Declarative>()
 ///         .with_table_properties([("app.version", "1")])
 ///         .build(engine)?;
-///     txn.add_files_ref(adds)?;
+///     txn.stage_file_additions_ref(adds)?;
 ///     Ok(txn.commit_declarative(engine, &FileSystemCommitter)?)
 /// }
 /// ```
@@ -240,7 +240,7 @@ pub struct DeclarativeTxnWithImperativeCommit;
 /// use delta_kernel::EngineData;
 ///
 /// fn add(txn: &mut Transaction<UpdateTable, Declarative>, data: Box<dyn EngineData>) {
-///     txn.add_files_ref(data);
+///     txn.stage_file_additions_ref(data);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -253,7 +253,7 @@ pub struct DeclarativeWithEngineData;
 /// use delta_kernel::transaction::{CreateTable, Declarative, Transaction};
 ///
 /// fn remove(txn: &mut Transaction<CreateTable, Declarative>, files: RelationRef) {
-///     txn.remove_files_ref(files);
+///     txn.stage_file_removals_ref(files);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -270,7 +270,7 @@ pub struct DeclarativeCreateTableCannotRemove;
 ///     descriptors: RelationRef,
 ///     files: RelationRef,
 /// ) {
-///     txn.update_deletion_vectors_ref(descriptors, files);
+///     txn.stage_deletion_vector_updates_ref(descriptors, files);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -283,7 +283,7 @@ pub struct DeclarativeCreateTableCannotUpdateDVs;
 /// use delta_kernel::EngineData;
 ///
 /// fn add(txn: &mut Transaction<UpdateTable, Declarative>, data: Box<dyn EngineData>) {
-///     txn.add_files(data);
+///     txn.stage_file_additions(data);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -296,7 +296,7 @@ pub struct DeclarativeCannotAddFiles;
 /// use delta_kernel::transaction::{Declarative, Transaction, UpdateTable};
 ///
 /// fn remove(txn: &mut Transaction<UpdateTable, Declarative>, data: FilteredEngineData) {
-///     txn.remove_files(data);
+///     txn.stage_file_removals(data);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -317,7 +317,7 @@ pub struct DeclarativeCannotRemoveFiles;
 ///     descriptors: HashMap<String, DeletionVectorDescriptor>,
 ///     files: impl Iterator<Item = Result<FilteredEngineData>>,
 /// ) {
-///     txn.update_deletion_vectors(descriptors, files);
+///     txn.stage_deletion_vector_updates(descriptors, files);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -330,7 +330,7 @@ pub struct DeclarativeCannotUpdateDeletionVectors;
 /// use delta_kernel::transaction::Transaction;
 ///
 /// fn add(txn: &mut Transaction, files: RelationRef) {
-///     txn.add_files_ref(files);
+///     txn.stage_file_additions_ref(files);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -343,7 +343,7 @@ pub struct ImperativeCannotAddFilesRef;
 /// use delta_kernel::transaction::Transaction;
 ///
 /// fn remove(txn: &mut Transaction, files: RelationRef) {
-///     txn.remove_files_ref(files);
+///     txn.stage_file_removals_ref(files);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -356,7 +356,7 @@ pub struct ImperativeCannotRemoveFilesRef;
 /// use delta_kernel::transaction::Transaction;
 ///
 /// fn update_dvs(txn: &mut Transaction, descriptors: RelationRef, files: RelationRef) {
-///     txn.update_deletion_vectors_ref(descriptors, files);
+///     txn.stage_deletion_vector_updates_ref(descriptors, files);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]

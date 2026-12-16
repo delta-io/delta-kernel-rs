@@ -237,9 +237,10 @@ pub struct UpdateTable;
 #[derive(Debug)]
 pub struct CreateTable;
 
-/// A transaction represents an in-progress write to a table. After creating a transaction, changes
-/// to the table may be staged via the transaction methods before calling `commit` to commit the
-/// changes to the table.
+/// A transaction collects pending changes to a table.
+///
+/// Staging leaves the current table version unchanged. Only a
+/// [`CommitResult::Committed`] outcome confirms that the changes became a new table version.
 ///
 /// The type parameter `STATE` controls which table operations are available:
 /// - [`UpdateTable`] (default): Full API for modifying existing tables.
@@ -387,7 +388,7 @@ enum ManifestWrite {
     /// [`with_root_manifest_file`](Transaction::with_root_manifest_file).
     RootFile(RootManifestFile),
     /// In-progress manifest (content-tree) commit, staged via
-    /// [`with_manifest_commit`](Transaction::with_manifest_commit).
+    /// [`stage_manifest_commit`](Transaction::stage_manifest_commit).
     Commit(ManifestCommitState),
 }
 
@@ -519,10 +520,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// The base schema that the [`Engine`]'s [`ParquetHandler`] is expected to use when reporting
     /// information about a Parquet write operation back to Kernel.
     ///
-    /// Concretely, it is the expected schema for [`EngineData`] passed to [`add_files`], as it is
-    /// the base for constructing an add_file. Each row represents metadata about a
-    /// file to be added to the table. Kernel takes this information and extends it to the full
-    /// add_file action schema, adding internal fields (e.g., baseRowID) as necessary.
+    /// Each row of the [`EngineData`] passed to [`stage_file_additions`] describes one data file.
+    /// Kernel extends that metadata with any internal fields needed for the full add action.
     ///
     /// The `stats` field contains file-level statistics. The schema returned here shows the base
     /// structure; the actual stats written by `DefaultEngine::write_parquet` include dynamically
@@ -530,8 +529,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// data schema and table configuration. See [`stats_schema`] for the table-specific expected
     /// stats schema.
     ///
-    /// The returned schema contains the required metadata columns. Batches passed to [`add_files`]
-    /// may append nullable [`tags`](TAGS_NAME) (`map<string, string>`, with nullable values) and/or
+    /// The returned schema contains the required metadata columns. Staged batches may append
+    /// nullable [`tags`](TAGS_NAME) (`map<string, string>`, with nullable values) and/or
     /// [`clusteringProvider`](CLUSTERING_PROVIDER_NAME) (`string`) columns, in that order.
     /// Each value is copied into the file's Add action. An absent column or null value leaves
     /// the field unset; batches may differ in which optional columns they include.
@@ -542,7 +541,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// the file as unclustered, so a later clustering run may pick it up. A non-null value
     /// requires the `clustering` writer feature, and the commit fails without it.
     ///
-    /// [`add_files`]: crate::transaction::Transaction::add_files
+    /// [`stage_file_additions`]: crate::transaction::Transaction::stage_file_additions
     /// [`ParquetHandler`]: crate::ParquetHandler
     /// [`stats_schema`]: Transaction::stats_schema
     pub fn add_files_schema(&self) -> &'static SchemaRef {
@@ -720,8 +719,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// produce valid files.
     ///
     /// We perform this same check during [`commit`](Transaction::commit) as defense-in-depth, for
-    /// callers that directly use [`add_files`](Transaction::add_files) without going through
-    /// [`write_state`](Self::write_state)
+    /// callers that use [`Transaction::stage_file_additions`] without calling
+    /// [`write_state`](Self::write_state).
     fn validate_for_data_write(&self) -> KernelResult<()> {
         validate_schema_for_write(&self.effective_table_config.logical_schema())
     }
@@ -3010,7 +3009,7 @@ mod tests {
         Ok(())
     }
 
-    /// Tests that update_deletion_vectors validates table protocol requirements.
+    /// Tests that stage_deletion_vector_updates validates table protocol requirements.
     /// Validates that attempting DV updates on unsupported tables returns protocol error.
     #[test]
     fn test_update_deletion_vectors_unsupported_table() -> Result<()> {
@@ -3018,7 +3017,7 @@ mod tests {
         let mut txn = create_dv_transaction(snapshot, &engine)?;
 
         let dv_map = HashMap::new();
-        let result = txn.update_deletion_vectors(dv_map, std::iter::empty());
+        let result = txn.stage_deletion_vector_updates(dv_map, std::iter::empty());
 
         let err = result.expect_err("Should fail on table without DV support");
         let err_msg = err.to_string();
@@ -3036,7 +3035,7 @@ mod tests {
         let mut txn = create_dv_transaction(snapshot, engine.as_ref())?;
 
         let err = txn
-            .update_deletion_vectors(HashMap::new(), std::iter::empty())
+            .stage_deletion_vector_updates(HashMap::new(), std::iter::empty())
             .expect_err("DV updates should require delta.enableDeletionVectors=true");
 
         assert!(
@@ -3050,7 +3049,7 @@ mod tests {
         Ok(())
     }
 
-    /// Tests that update_deletion_vectors validates DV descriptors match scan files.
+    /// Tests that stage_deletion_vector_updates validates DV descriptors match scan files.
     /// Validates detection of mismatch between provided DV descriptors and actual files.
     #[test]
     fn test_update_deletion_vectors_mismatch_count() -> Result<()> {
@@ -3061,7 +3060,7 @@ mod tests {
         let descriptor = create_test_dv_descriptor("non_existent");
         dv_map.insert("non_existent_file.parquet".to_string(), descriptor);
 
-        let result = txn.update_deletion_vectors(dv_map, std::iter::empty());
+        let result = txn.stage_deletion_vector_updates(dv_map, std::iter::empty());
 
         assert!(
             result.is_err(),
@@ -3100,7 +3099,7 @@ mod tests {
             create_test_dv_descriptor("missing"),
         );
 
-        let result = txn.update_deletion_vectors(
+        let result = txn.stage_deletion_vector_updates(
             dv_map,
             scan_metadata
                 .into_iter()
@@ -3144,7 +3143,7 @@ mod tests {
         let mut dv_map = HashMap::new();
         dv_map.insert(existing_path, create_test_dv_descriptor("matched"));
 
-        let result = txn.update_deletion_vectors(
+        let result = txn.stage_deletion_vector_updates(
             dv_map,
             scan_metadata
                 .into_iter()
@@ -3163,7 +3162,7 @@ mod tests {
         Ok(())
     }
 
-    /// Tests that update_deletion_vectors handles empty DV updates correctly as a no-op.
+    /// Tests that stage_deletion_vector_updates handles empty DV updates correctly as a no-op.
     /// This edge case occurs when a DELETE operation matches no rows.
     #[test]
     fn test_update_deletion_vectors_empty_inputs() -> Result<()> {
@@ -3171,7 +3170,7 @@ mod tests {
         let mut txn = create_dv_transaction(snapshot, &engine)?;
 
         let dv_map = HashMap::new();
-        let result = txn.update_deletion_vectors(dv_map, std::iter::empty());
+        let result = txn.stage_deletion_vector_updates(dv_map, std::iter::empty());
 
         assert!(
             result.is_ok(),
@@ -3186,7 +3185,7 @@ mod tests {
         let (engine, snapshot) = setup_dv_enabled_table();
         let mut txn = create_dv_transaction(snapshot.clone(), &engine)?;
         let scan = snapshot.scan_builder().build()?;
-        txn.update_deletion_vectors(
+        txn.stage_deletion_vector_updates(
             HashMap::new(),
             Transaction::scan_metadata_to_engine_data(scan.scan_metadata(&engine)?),
         )?;
@@ -3221,7 +3220,7 @@ mod tests {
     // ============================================================================
     fn add_dummy_file<STATE: 'static>(txn: &mut Transaction<STATE>) {
         let batch = create_valid_add_file_batch(false /* all_nullable */);
-        txn.add_files(Box::new(ArrowEngineData::new(batch)));
+        txn.stage_file_additions(Box::new(ArrowEngineData::new(batch)));
     }
 
     type ExistingTableTransaction<M = Imperative> = (
@@ -3451,7 +3450,7 @@ mod tests {
             .next()
             .expect("test table has scan metadata")?
             .scan_files;
-        helper.remove_files(&mut txn, remove_data, &state)?;
+        helper.stage_file_removals(&mut txn, remove_data, &state)?;
 
         // WHEN: Blind-append validation inspects the staged actions.
         let result = txn.validate_blind_append_semantics();
@@ -4295,7 +4294,11 @@ mod tests {
                 Arc::new(Int64Array::from(vec![-1]));
             let invalid =
                 RecordBatch::try_new(batch.schema(), columns).map_err(KernelError::from)?;
-            helper.add_files(&mut txn, Box::new(ArrowEngineData::new(invalid)), &state)?;
+            helper.stage_file_additions(
+                &mut txn,
+                Box::new(ArrowEngineData::new(invalid)),
+                &state,
+            )?;
         }
 
         // WHEN: Commit validates the transaction and its staged file actions.

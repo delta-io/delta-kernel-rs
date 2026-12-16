@@ -63,7 +63,7 @@ pub(super) fn checkpoint_table(
             .with_domain_metadata("test", r#"{"version":1}"#)
             .build(&engine)?;
         for metadata in scan.scan_metadata(&engine)? {
-            transaction.remove_files(metadata?.scan_files);
+            transaction.stage_file_removals(metadata?.scan_files);
         }
         snapshot = transaction
             .commit(&engine, &FileSystemCommitter)?

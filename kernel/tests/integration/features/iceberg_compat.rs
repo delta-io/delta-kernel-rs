@@ -328,7 +328,7 @@ async fn iceberg_compat_commit_validates_num_records(
         vec![("part-fake.parquet", 1024, 1_000_000, num_records)],
     )
     .unwrap();
-    txn.add_files(add_files);
+    txn.stage_file_additions(add_files);
 
     if num_records.is_some() {
         let committed = txn

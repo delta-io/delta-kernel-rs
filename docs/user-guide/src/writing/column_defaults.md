@@ -181,7 +181,7 @@ async fn append_with_defaults(
             .map_err(KernelError::from)?;
         let data = ArrowEngineData::new(output_batch);
         let file_metadata = engine.write_parquet(&data, &write_context).await?;
-        txn.add_files(file_metadata);
+        txn.stage_file_additions(file_metadata);
     }
 
     // 5. Commit every file written by this transaction.

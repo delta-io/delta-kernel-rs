@@ -70,7 +70,7 @@ async fn generate_and_add_data_file(
     let file_meta = engine
         .write_parquet(&ArrowEngineData::new(data), &write_context)
         .await?;
-    txn.add_files(file_meta);
+    txn.stage_file_additions(file_meta);
     Ok(())
 }
 

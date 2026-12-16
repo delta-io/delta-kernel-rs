@@ -562,7 +562,7 @@ async fn compaction_without_adds_preserves_state(
                     .build()?
                     .scan_metadata(engine.as_ref())?
                 {
-                    txn.remove_files(batch?.scan_files);
+                    txn.stage_file_removals(batch?.scan_files);
                 }
             }
             "empty" => (),

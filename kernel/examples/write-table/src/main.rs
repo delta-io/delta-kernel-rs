@@ -99,7 +99,7 @@ async fn try_main() -> delta_kernel::Result<()> {
     let file_metadata = engine.write_parquet(&sample_data, &write_context).await?;
 
     // Add the file metadata to the transaction
-    txn.add_files(file_metadata);
+    txn.stage_file_additions(file_metadata);
 
     // Commit the transaction (in a simple retry loop)
     let mut retries = 0;

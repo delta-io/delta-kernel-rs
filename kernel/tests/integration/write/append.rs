@@ -279,7 +279,7 @@ async fn test_append_partitioned(
 
         let add_files_metadata = futures::future::join_all(tasks).await.into_iter().flatten();
         for meta in add_files_metadata {
-            txn.add_files(meta?);
+            txn.stage_file_additions(meta?);
         }
 
         // commit!
@@ -467,7 +467,7 @@ async fn commit_rejects_add_missing_required_field() -> delta_kernel::Result<()>
 
         // Corrupt the addFile at the second batch.
         let valid_meta = engine.write_parquet(&data, &write_context).await?;
-        txn.add_files(valid_meta);
+        txn.stage_file_additions(valid_meta);
         let to_be_corrupted_meta = engine.write_parquet(&data, &write_context).await?;
 
         let batch = into_record_batch(to_be_corrupted_meta);
@@ -487,7 +487,7 @@ async fn commit_rejects_add_missing_required_field() -> delta_kernel::Result<()>
         columns[index] = new_null_array(nullable_schema.field(index).data_type(), batch.num_rows());
         let corrupted =
             RecordBatch::try_new(nullable_schema, columns).map_err(KernelError::from)?;
-        txn.add_files(Box::new(ArrowEngineData::new(corrupted)));
+        txn.stage_file_additions(Box::new(ArrowEngineData::new(corrupted)));
 
         let err = txn
             .commit(engine.as_ref(), &FileSystemCommitter)
@@ -600,7 +600,7 @@ async fn commit_rejects_add_with_invalid_partition_keys(
     let write_state = txn.write_state()?;
     let add = make_add(&write_state, "b", 6)?;
     let corrupted = modify_add_file_partition_keys(into_record_batch(add), &modifications);
-    txn.add_files(Box::new(ArrowEngineData::new(corrupted)));
+    txn.stage_file_additions(Box::new(ArrowEngineData::new(corrupted)));
     assert_result_error_with_message(
         txn.commit(engine.as_ref(), &FileSystemCommitter),
         "partitionValues keys",

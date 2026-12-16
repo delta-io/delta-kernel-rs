@@ -128,9 +128,8 @@ impl<S> Transaction<S, Declarative> {
         )
     }
 
-    /// Add files to include in this transaction. This API generally enables the engine to
-    /// add/append/insert data (files) to the table. Note that this API can be called multiple times
-    /// to add multiple relations.
+    /// Checks the schema and stages a relation describing file additions.
+    /// Each successful call retains another relation for the commit.
     ///
     /// The schema must equal [`Transaction::add_files_schema`], with the `stats` field replaced
     /// by [`Transaction::stats_schema`] and optional nullable `tags` and `clusteringProvider`
@@ -142,7 +141,7 @@ impl<S> Transaction<S, Declarative> {
     ///
     /// Staging does not execute the relation or validate its rows. See [`Declarative`] for
     /// relation lifetime requirements.
-    pub fn add_files_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
+    pub fn stage_file_additions_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
         let actual = add_metadata.schema();
         let expected = SchemaStructPatchBuilder::new()
             .replace(
@@ -262,9 +261,9 @@ impl<S> Transaction<S, Declarative> {
 }
 
 impl Transaction<UpdateTable, Declarative> {
-    /// Remove files from the table in this transaction. This API generally enables the engine to
-    /// delete data (at file-level granularity) from the table. Note that this API can be called
-    /// multiple times to remove multiple relations.
+    /// Checks the schema and stages a relation describing file removals.
+    /// Each successful call retains another relation for the commit. The data files remain in
+    /// storage after removal from the table.
     ///
     /// The schema for `remove_metadata` must equal [`scan_row_schema`], optionally extended with
     /// nullable `stats_parsed` and `partitionValues_parsed` structs emitted by the scan. Their
@@ -272,7 +271,7 @@ impl Transaction<UpdateTable, Declarative> {
     /// structs. Schema errors leave the staged relations unchanged.
     /// The relation must contain only the rows selected for removal. Staging does not execute
     /// the relation or validate its rows. See [`Declarative`] for relation lifetime requirements.
-    pub fn remove_files_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
+    pub fn stage_file_removals_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
         let actual = remove_metadata.schema();
         let expected = scan_row_schema_with_parsed_columns(
             parsed_column_schema(actual, STATS_PARSED_NAME)?,
@@ -283,11 +282,10 @@ impl Transaction<UpdateTable, Declarative> {
         Ok(())
     }
 
-    /// Update deletion vectors for files in the table.
+    /// Stages a pair of relations describing deletion vector updates.
     ///
-    /// This method can be called multiple times to update deletion vectors for different sets of
-    /// files. It stages relations to match by file path and generate remove/add actions at commit.
-    /// Staging does not execute the relations or validate their rows.
+    /// Each call retains both relations without executing them or validating their rows.
+    /// Committing declarative deletion vector updates is unsupported.
     ///
     /// # Arguments
     ///
@@ -298,7 +296,7 @@ impl Transaction<UpdateTable, Declarative> {
     ///   `stats.numRecords` value.
     ///
     /// See [`Declarative`] for the lifetime requirements of both relations.
-    pub fn update_deletion_vectors_ref(
+    pub fn stage_deletion_vector_updates_ref(
         &mut self,
         new_dv_descriptors: RelationRef,
         existing_data_files: RelationRef,
@@ -508,18 +506,18 @@ mod tests {
         if !is_valid {
             let existing = RelationRef::new("existing", schema.clone());
             if is_add {
-                txn.add_files_ref(existing)?;
+                txn.stage_file_additions_ref(existing)?;
             } else {
-                txn.remove_files_ref(existing)?;
+                txn.stage_file_removals_ref(existing)?;
             }
         }
 
         // WHEN: The ref is submitted without being materialized by an executor.
         let candidate = RelationRef::new("candidate", patch.build(&schema)?);
         let result = if is_add {
-            txn.add_files_ref(candidate)
+            txn.stage_file_additions_ref(candidate)
         } else {
-            txn.remove_files_ref(candidate)
+            txn.stage_file_removals_ref(candidate)
         };
 
         // THEN: Valid schemas are accepted and rejected refs leave the existing staging unchanged.
@@ -602,7 +600,11 @@ mod tests {
                 schema.field(PARTITION_VALUES_PARSED_NAME),
                 expected_partitions.as_ref()
             );
-            txn.remove_files_ref(executor.create_ref("removes", Arc::new(schema), batch)?)?;
+            txn.stage_file_removals_ref(executor.create_ref(
+                "removes",
+                Arc::new(schema),
+                batch,
+            )?)?;
             batch_count += 1;
         }
 
@@ -722,7 +724,7 @@ mod tests {
             ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
             nullable "stats": (txn.stats_schema()?),
         };
-        txn.add_files_ref(RelationRef::new("adds", source_schema))?;
+        txn.stage_file_additions_ref(RelationRef::new("adds", source_schema))?;
         precommit::build_plan(
             &txn.staged_data_changes.add_files,
             &txn.staged_data_changes.remove_files,
@@ -778,7 +780,7 @@ mod tests {
         });
         let executor = SyncPlanExecutor::default();
         let adds = stage_rows(&executor, schema, [row])?;
-        txn.add_files_ref(adds)?;
+        txn.stage_file_additions_ref(adds)?;
 
         // WHEN: the transaction validates its staged file actions.
         let result = txn.validate_file_actions(&executor);
@@ -846,7 +848,7 @@ mod tests {
             row["clusteringProvider"] = json!(provider);
         }
         let executor = SyncPlanExecutor::default();
-        txn.add_files_ref(stage_rows(&executor, schema, [row])?)?;
+        txn.stage_file_additions_ref(stage_rows(&executor, schema, [row])?)?;
 
         // WHEN: the transaction validates its staged file actions.
         let result = txn.validate_file_actions(&executor);
@@ -885,13 +887,13 @@ mod tests {
                 ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
                 nullable "stats": (txn.stats_schema()?),
             };
-            txn.add_files_ref(RelationRef::new("adds", schema))?;
+            txn.stage_file_additions_ref(RelationRef::new("adds", schema))?;
         }
         if remove_files {
-            txn.remove_files_ref(RelationRef::new("removes", scan_row_schema()))?;
+            txn.stage_file_removals_ref(RelationRef::new("removes", scan_row_schema()))?;
         }
         if update_dvs {
-            txn.update_deletion_vectors_ref(
+            txn.stage_deletion_vector_updates_ref(
                 RelationRef::new(
                     "dvs",
                     schema_ref! {
@@ -907,6 +909,12 @@ mod tests {
         assert_eq!(txn.staged_data_changes.has_removes(), remove_files);
         assert_eq!(txn.staged_data_changes.has_dv_inputs(), update_dvs);
         assert_eq!(txn.staged_data_changes.has_dv_updates(), update_dvs);
+        if update_dvs {
+            assert_result_error_with_message(
+                txn.commit_declarative(engine.as_ref(), &FileSystemCommitter),
+                "Declarative validation of staged DV updates",
+            );
+        }
         Ok(())
     }
 
@@ -1083,7 +1091,7 @@ mod tests {
         match failure {
             "relation" => {
                 let other_executor = SyncPlanExecutor::default();
-                txn.add_files_ref(stage_rows(&other_executor, schema, [row])?)?;
+                txn.stage_file_additions_ref(stage_rows(&other_executor, schema, [row])?)?;
             }
             "commit_info" => {
                 let schema = schema_ref! { nullable "custom": STRING };

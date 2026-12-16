@@ -60,9 +60,12 @@ async fn main() -> KernelResult<(), Box<dyn std::error::Error>> {
         StructField::nullable("name", DataType::STRING),
     ])?);
 
-    create_table(url.as_str(), schema.clone(), "quick-start/1.0", /* data_change */ true)
+    let result = create_table(url.as_str(), schema.clone(), "quick-start/1.0", /* data_change */ true)
         .build(&engine)?
         .commit(&engine, &FileSystemCommitter)?;
+    if !result.is_committed() {
+        return Err("table creation did not commit".into());
+    }
     println!("Created table at {url}");
 
     // 2. Write data
@@ -87,14 +90,14 @@ async fn main() -> KernelResult<(), Box<dyn std::error::Error>> {
         ],
     )?;
 
-    // Write Parquet and add file metadata to the transaction
+    // Write Parquet and stage its metadata for the commit
     let write_state = txn.write_state()?;
     let write_context = write_state.write_context_builder().build()?;
     let data = ArrowEngineData::new(batch);
     let file_metadata = engine
         .write_parquet(&data, &write_context)
         .await?;
-    txn.add_files(file_metadata);
+    txn.stage_file_additions(file_metadata);
 
     // Commit
     match txn.commit(&engine, &FileSystemCommitter)? {
@@ -134,9 +137,12 @@ let schema = Arc::new(StructType::try_new(vec![
     StructField::nullable("name", DataType::STRING),
 ])?);
 
-create_table(url.as_str(), schema.clone(), "quick-start/1.0", /* data_change */ true)
+let result = create_table(url.as_str(), schema.clone(), "quick-start/1.0", /* data_change */ true)
     .build(&engine)?
     .commit(&engine, &FileSystemCommitter)?;
+if !result.is_committed() {
+    return Err("table creation did not commit".into());
+}
 ```
 
 `create_table` returns a builder. You provide:
@@ -144,9 +150,9 @@ create_table(url.as_str(), schema.clone(), "quick-start/1.0", /* data_change */ 
 - A schema (using kernel's `StructType`)
 - An engine info string (identifies your application)
 
-`.commit()` takes the engine and a `Committer`, and writes version 0 of the table (the initial
-Protocol and Metadata actions). For local filesystem tables, use `FileSystemCommitter`. For
-catalog-managed tables, you provide your own committer.
+`.commit()` takes the engine and a `Committer`. A successful creation writes version 0 of the
+table with the initial Protocol and Metadata actions. For local filesystem tables, use
+`FileSystemCommitter`. For catalog-managed tables, provide your own committer.
 [Catalog-Managed Tables](../catalog_managed/overview.md) covers that topic.
 
 ### 2. Write data
@@ -185,14 +191,14 @@ let write_context = write_state.write_context_builder().build()?;
 let file_metadata = engine
     .write_parquet(&data, &write_context)
     .await?;
-txn.add_files(file_metadata);
+txn.stage_file_additions(file_metadata);
 ```
 
 `write_state()` captures the transaction's table-wide write configuration.
 `write_context_builder().build()` binds that state into a `BoundWriteContext` with the target
 directory, schema, and stats configuration.
 `write_parquet` writes a Parquet file and returns metadata (path, size, stats) that the
-transaction needs. `add_files` registers that metadata with the transaction.
+transaction needs. `stage_file_additions` stages that metadata for the commit.
 
 **Commit:**
 ```rust,ignore
@@ -203,8 +209,7 @@ match txn.commit(&engine, &FileSystemCommitter)? {
 }
 ```
 
-`commit()` returns a `CommitResult` with three variants. For blind appends to a table with no
-concurrent writers, you'll always get `CommitResult::Committed`.
+Only `CommitResult::Committed` confirms that your files are part of a new table version.
 
 ## Run it
 

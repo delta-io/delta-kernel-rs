@@ -223,7 +223,7 @@ mod tests {
             if !data.is_empty() {
                 let mut selection = vec![false; data.len()];
                 selection[0] = true;
-                transaction.remove_files(FilteredEngineData::try_new(data, selection)?);
+                transaction.stage_file_removals(FilteredEngineData::try_new(data, selection)?);
                 break;
             }
         }

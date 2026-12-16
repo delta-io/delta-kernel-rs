@@ -224,9 +224,9 @@ fn dv_descriptor_map_insert_impl(
 /// Stage deletion-vector update actions on the transaction. For every entry in `dv_map`
 /// the kernel emits a Remove + Add action pair on commit (the Add carries the new DV
 /// descriptor; row-level statistics from the original Add are preserved).
-/// Every descriptor path must match a selected scan row. Matched scan metadata must have an
-/// accurate `numRecords` statistic and valid AddFile fields, including a non-empty path,
-/// non-negative size, and exact physical partition keys.
+/// During staging, every descriptor path must match a selected scan row with an accurate
+/// `numRecords` statistic. Commit validates required AddFile fields, including a non-empty
+/// path, non-negative size, and exact physical partition keys.
 ///
 /// Consumes both `dv_map` and `scan_iter`. The engine should pass an iterator that covers
 /// at least every file path mentioned in the map; extra files are ignored. If the map
@@ -266,7 +266,7 @@ fn update_table_txn_update_deletion_vectors_impl(
 ) -> Result<()> {
     let mut guard = scan_iter.lock_iter()?;
     let files_iter = Transaction::scan_metadata_to_engine_data(&mut **guard);
-    txn.update_deletion_vectors(dv_map.inner, files_iter)
+    txn.stage_deletion_vector_updates(dv_map.inner, files_iter)
 }
 
 #[cfg(test)]

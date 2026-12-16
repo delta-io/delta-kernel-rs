@@ -199,7 +199,7 @@ async fn write_rows(
     let adds = engine
         .write_parquet(&ArrowEngineData::new(batch), &context)
         .await?;
-    txn.add_files(adds);
+    txn.stage_file_additions(adds);
     Ok(txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot())

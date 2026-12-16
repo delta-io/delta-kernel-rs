@@ -390,7 +390,7 @@ mod row_tracking_preservation {
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .build(engine.as_ref())?;
-        txn.remove_files(scan_files);
+        txn.stage_file_removals(scan_files);
         if test_case.acknowledges_preservation() {
             txn.ack_row_tracking_preservation();
         }
@@ -446,7 +446,7 @@ mod row_tracking_preservation {
         let file_path = read_add_infos(snapshot.as_ref(), engine.as_ref())?[0]
             .path
             .clone();
-        txn.update_deletion_vectors(
+        txn.stage_deletion_vector_updates(
             HashMap::from([(file_path, descriptor)]),
             get_scan_files(snapshot, engine.as_ref())?
                 .into_iter()
@@ -623,7 +623,7 @@ mod row_tracking_preservation {
         let file_path = read_add_infos(source_snapshot.as_ref(), engine.as_ref())?[0]
             .path
             .clone();
-        txn.update_deletion_vectors(
+        txn.stage_deletion_vector_updates(
             HashMap::from([(file_path, descriptor)]),
             get_scan_files(source_snapshot, engine.as_ref())?
                 .into_iter()
@@ -698,13 +698,13 @@ mod row_tracking_preservation {
                 row_commit_version_col_name: Some("row_commit_version"),
             })
             .build()?;
-        txn.add_files(
+        txn.stage_file_additions(
             engine
                 .write_parquet(&ArrowEngineData::new(batch), &write_context)
                 .await?,
         );
         for files in source_files {
-            txn.remove_files(files);
+            txn.stage_file_removals(files);
         }
         txn.ack_row_tracking_preservation();
         Ok(txn

@@ -104,7 +104,7 @@ async fn test_create_table_with_row_tracking(
         let add_files = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
-        txn.add_files(add_files);
+        txn.stage_file_additions(add_files);
     }
 
     let committed = txn
@@ -242,8 +242,8 @@ async fn test_create_table_with_multiple_files_and_row_tracking() -> delta_kerne
         .write_parquet(&ArrowEngineData::new(batch2), &write_context)
         .await?;
 
-    txn.add_files(adds1);
-    txn.add_files(adds2);
+    txn.stage_file_additions(adds1);
+    txn.stage_file_additions(adds2);
 
     let committed = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
@@ -360,7 +360,7 @@ async fn test_create_table_with_row_tracking_and_clustering_and_data() -> delta_
     let add_files = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    txn.add_files(add_files);
+    txn.stage_file_additions(add_files);
 
     let committed = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?

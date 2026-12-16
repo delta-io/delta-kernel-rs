@@ -89,7 +89,7 @@ fn stage_one_file(txn: &mut Transaction) -> KernelResult<()> {
         txn.add_files_schema(),
         vec![("part-00000.parquet", 1024, 1_000_000, Some(1))],
     )?;
-    txn.add_files(add);
+    txn.stage_file_additions(add);
     Ok(())
 }
 
@@ -233,7 +233,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
             let found_files = !scan_files.is_empty();
             assert!(found_files);
             for scan_file in scan_files {
-                txn.remove_files(scan_file);
+                txn.stage_file_removals(scan_file);
             }
         }
         GatedOp::MetadataOnlyCommit | GatedOp::WriteState => {}

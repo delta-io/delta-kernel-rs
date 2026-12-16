@@ -137,8 +137,7 @@ async fn empty_update_commit_preserves_explicit_data_change(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Result<()> {
-    // num_add_files counts added FILES, not add_files() batches: two batches of two files each
-    // must report 4. A regression to add_files_metadata.len() (a batch count) would report 2.
+    // Two batches of two files each must report four added files.
     let (_temp_dir, table_url) = setup_empty_table()?;
     let reporter = Arc::new(LastCommitSuccess::default());
     let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
@@ -154,7 +153,6 @@ async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Resu
         |builder| builder,
     )?;
     let add_files_schema = txn.add_files_schema();
-    // Two separate add_files() calls -> two batches, four files total.
     let batches = vec![
         vec![
             ("f0.parquet", 1024, 1_000_000, Some(3)),
@@ -168,7 +166,7 @@ async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Resu
     for batch in batches {
         let metadata = create_add_files_metadata(add_files_schema, batch)
             .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
-        txn.add_files(metadata);
+        txn.stage_file_additions(metadata);
     }
     txn.commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
@@ -339,7 +337,7 @@ async fn commit_success_carries_table_type(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_kernel::Result<()> {
-    // Three files get a new deletion vector in a single update_deletion_vectors call.
+    // Three files get a new deletion vector in a single stage_deletion_vector_updates call.
     // num_dv_updates must be the count of updated FILES (3), not the number of scan-metadata
     // batches they arrive in -- a single batch carrying all three would otherwise report 1.
     let schema = schema_ref! {
@@ -367,7 +365,7 @@ async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_
     paths_with_unmatched.push("missing.parquet".to_string());
     let mut scan_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
     assert_result_error_with_message(
-        txn.update_deletion_vectors(
+        txn.stage_deletion_vector_updates(
             sequential_dv_descriptors(&paths_with_unmatched),
             scan_files.drain(..).map(Ok),
         ),
@@ -377,7 +375,7 @@ async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_
     // A failed call with an unmatched path must not contribute its three matched files.
     let mut scan_files = get_scan_files(snapshot, engine.as_ref())?;
     let dv_map = sequential_dv_descriptors(&file_paths);
-    txn.update_deletion_vectors(dv_map, scan_files.drain(..).map(Ok))?;
+    txn.stage_deletion_vector_updates(dv_map, scan_files.drain(..).map(Ok))?;
     txn.commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
@@ -388,8 +386,7 @@ async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_dv_update_accumulates_file_count_across_calls() -> delta_kernel::Result<()> {
-    // num_dv_updates must accumulate (`+=`) across multiple update_deletion_vectors calls on one
-    // transaction: two calls updating one file each must report 2, not the last call's 1.
+    // Both staged batches contribute to num_dv_updates in the commit report.
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "value": STRING,
@@ -417,7 +414,7 @@ async fn commit_dv_update_accumulates_file_count_across_calls() -> delta_kernel:
     for path in &file_paths {
         let mut scan_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
         let dv_map = std::iter::once((path.clone(), all_descriptors[path].clone())).collect();
-        txn.update_deletion_vectors(dv_map, scan_files.drain(..).map(Ok))?;
+        txn.stage_deletion_vector_updates(dv_map, scan_files.drain(..).map(Ok))?;
     }
     txn.commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();

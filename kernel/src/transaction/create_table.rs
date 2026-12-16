@@ -49,8 +49,8 @@ use crate::transaction::{CreateTable, Imperative, Transaction};
 ///
 /// - **`with_domain_metadata_removed()`** — Cannot remove domain metadata from a table that doesn't
 ///   exist yet.
-/// - **`remove_files()`** — Cannot remove files from a table that has no files.
-/// - **`update_deletion_vectors()`** — Deletion vectors require an existing table.
+/// - **`stage_file_removals()`** — Cannot remove files from a table that has no files.
+/// - **`stage_deletion_vector_updates()`** — Deletion vectors require an existing table.
 ///
 /// # Example
 ///

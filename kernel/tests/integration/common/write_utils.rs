@@ -281,7 +281,7 @@ pub async fn write_data_and_check_result_and_stats(
 
     let add_files_metadata = futures::future::join_all(tasks).await.into_iter().flatten();
     for meta in add_files_metadata {
-        txn.add_files(meta?);
+        txn.stage_file_additions(meta?);
     }
 
     // commit!
@@ -470,7 +470,7 @@ pub async fn create_dv_table_with_files(
             &modifications,
         )))
     };
-    txn.add_files(metadata);
+    txn.stage_file_additions(metadata);
 
     let _ = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
 

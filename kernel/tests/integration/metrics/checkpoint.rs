@@ -87,7 +87,7 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
         .update_table(UpdateTableOperation::Write, "checkpoint-metrics-test", true)
         .build(engine.as_ref())?;
     for files in get_scan_files(first_data, engine.as_ref())? {
-        transaction.remove_files(files);
+        transaction.stage_file_removals(files);
     }
     let snapshot = transaction
         .commit(engine.as_ref(), &FileSystemCommitter)?
