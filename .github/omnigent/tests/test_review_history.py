@@ -311,6 +311,26 @@ class ReviewHistoryTest(unittest.TestCase):
                     self.assertIn("Later claim.\n[detail omitted]\n\n### ", result.text)
                     self.assertIn("Earlier claim.", result.text)
 
+    def test_discarded_examples_leave_room_for_lower_priority_findings(self):
+        # GIVEN: Five examples exceed the total budget. Only the larger ones exceed the item cap.
+        for size in (7000, 5400):
+            with self.subTest(size=size):
+                blockers = [
+                    f"**Blocker{i}** Claim {i}.\n~~~\n" + "x" * size + "\n~~~"
+                    for i in range(1, 6)
+                ]
+                nit = "**Nit1** Typo. " + "y" * 1000
+
+                # WHEN: Clip examples at the item cap or the remaining budget.
+                result = format_review_history(_comments(*blockers, nit))
+
+                # THEN: Only the examples that fit consume space ahead of the Nit.
+                self.assertEqual(result.stats["total_exceeded"], size == 5400)
+                self.assertEqual(result.stats["selected_blocker"], 5)
+                self.assertEqual(result.stats["omitted"], 0)
+                self.assertIn(nit, result.text)
+                self.assertLessEqual(len(result.text), review_history.MAX_HISTORY_CHARS)
+
     def test_pressure_keeps_short_serious_claims_and_counts_unavoidable_losses(self) -> None:
         # GIVEN: Each serious claim fits, while the supporting details cannot all fit.
         claims = [f"**[Blocker {i}]** Failure {i}.\n\n" for i in range(1, 31)]
@@ -386,6 +406,30 @@ class ReviewHistoryTest(unittest.TestCase):
         example = "```md\nSample" + review_history.FINDING_FEEDBACK_FOOTER
         history = format_review_history(_comments("**Nit1** Broken example.\n" + example))
         self.assertIn(example, history.text)
+
+    def test_identical_claims_on_different_lines_survive_conversation_fallback(self):
+        # GIVEN: Neither changed line has an inline anchor in the fixture patch.
+        github = FakeGitHub()
+        publish(github, [finding("Blocker1", line=77), finding("Blocker2", line=98)])
+        bodies = [item["body"].removeprefix(BOT_MARKER).lstrip() for item in github.issues
+                  if "ai-review-finding" in item["body"]]
+        self.assertEqual(len(bodies), 2)
+
+        # WHEN: The next fetch includes a duplicate of one discussion.
+        result = format_review_history(_comments(*bodies, bodies[0]))
+
+        # THEN: The publisher's identities distinguish the claims without entering the prompt.
+        self.assertEqual(result.stats["available_blocker"], 2)
+        self.assertEqual(result.text.count("A retained claim."), 2)
+        self.assertNotIn("fingerprint", result.text)
+
+    def test_history_uses_text_and_location_when_fingerprints_are_invalid(self):
+        records = [
+            '<!-- ai-review-finding {"fingerprint": ' + value + '} -->\n**Nit1** Same.'
+            for value in ('"invalid"', '42', 'null')
+        ]
+        result = format_review_history(_comments(*records, "**Nit2** Same."))
+        self.assertEqual(result.stats["available_nit"], 1)
 
     def test_real_publication_groups_by_run_and_keeps_technical_evidence(self) -> None:
         # GIVEN: Two runs on one head. Each main comment and finding has the same timestamp.

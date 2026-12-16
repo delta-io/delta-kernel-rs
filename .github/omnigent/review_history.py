@@ -41,6 +41,7 @@ class _Entry(NamedTuple):
     timestamp: str
     comment_id: str
     category: str
+    fingerprint: str
     location: str
     text: str
 
@@ -51,7 +52,7 @@ def format_review_history(
     *,
     fetch_ok: bool = True,
 ) -> HistorySelection:
-    """Select distinct claims for the prompt independently of baseline and publication identity."""
+    """Select distinct historical claims without changing the review baseline."""
     pages = _upstream_more(document) if fetch_ok else "unknown"
     entries, raw = _history_entries(document if fetch_ok else {}, trusted_bot_logins)
     stats = {
@@ -99,60 +100,69 @@ def _select(entries: list[_Entry], header: str, stats: dict) -> str:
     entries.sort(key=lambda e: _CATEGORIES.index(e.category))
     distinct = {}
     for entry in entries:
-        distinct.setdefault((entry.location, _FINDING_PREFIX.sub("", entry.text)), entry)
+        # Conversation comments lose their inline coordinates. The fingerprint distinguishes
+        # identical claims on different lines, while the text preserves differing rule citations.
+        key = (entry.fingerprint, entry.location, _FINDING_PREFIX.sub("", entry.text))
+        distinct.setdefault(key, entry)
     entries = [e._replace(text=e.location + e.text) for e in distinct.values()]
     for entry in entries:
         stats[f"available_{entry.category}"] += 1
     overhead = len(header) + sum(len(h) + 2 for h in {e.heading for e in entries})
     stats["cleaned_needed"] = overhead + sum(len(e.text) + 2 for e in entries)
     stats["item_clips"] = sum(len(e.text) > MAX_ENTRY_CHARS for e in entries)
-    sizes = [min(len(e.text), MAX_ENTRY_CHARS) for e in entries]
-    stats["total_exceeded"] = overhead + sum(size + 2 for size in sizes) > MAX_HISTORY_CHARS
+    rendered = [_clip_entry(e.text, MAX_ENTRY_CHARS) for e in entries]
+    stats["total_exceeded"] = overhead + sum(len(text) + 2 for text in rendered) > MAX_HISTORY_CHARS
     if stats["total_exceeded"]:
         header += "\nSome prior findings or details were omitted to fit the history limit."
-        # Reserve space for serious claims and their locations before expanding the evidence.
         budget = MAX_HISTORY_CHARS - len(header)
         headings = set()
-        allocations = [0] * len(entries)
+        allocations = [""] * len(entries)
+
+        def include(i: int, text: str) -> None:
+            nonlocal budget
+            heading = entries[i].heading
+            cost = len(text) + 2 + (0 if heading in headings else len(heading) + 2)
+            if cost <= budget:
+                budget -= cost
+                headings.add(heading)
+                allocations[i] = text
+
+        # Reserve serious claims before expanding any evidence. A cut through a code block
+        # can discard the whole example, so charge only the text that survives each cut.
         for i, entry in enumerate(entries):
             if entry.category not in ("blocker", "should_fix"):
                 break
-            size = min(sizes[i], 300)
-            cost = size + 2 + (0 if entry.heading in headings else len(entry.heading) + 2)
-            if cost <= budget:
-                budget -= cost
-                headings.add(entry.heading)
-                allocations[i] = size
-        for i, entry in enumerate(entries):
-            if allocations[i]:
-                extra = min(sizes[i] - allocations[i], budget)
-                budget -= extra
-                allocations[i] += extra
+            include(i, _clip_entry(rendered[i], 300))
+        for i, current in enumerate(allocations):
+            if current:
+                expanded = _clip_entry(rendered[i], len(current) + budget)
+                budget -= len(expanded) - len(current)
+                allocations[i] = expanded
             else:
-                cost = sizes[i] + 2 + (0 if entry.heading in headings else len(entry.heading) + 2)
-                if cost <= budget:
-                    budget -= cost
-                    headings.add(entry.heading)
-                    allocations[i] = sizes[i]
-        sizes = allocations
+                include(i, rendered[i])
+        rendered = allocations
     groups = {}
-    for entry, size in zip(entries, sizes):
-        if not size:
+    for entry, text in zip(entries, rendered):
+        if not text:
             stats["omitted"] += 1
             stats[f"omitted_{entry.category}"] += 1
             continue
-        text = entry.text
-        if size < len(text):
-            prefix = text[:size - len(_CLIP)]
-            # Keep the omission notice and later run headings outside truncated examples.
-            fence = None
-            for _, _, fence in markdown_lines(prefix):
-                pass
-            text = prefix[:fence].rstrip() + _CLIP
+        if len(text) < len(entry.text):
             stats["shortened"] += 1
         stats[f"selected_{entry.category}"] += 1
         groups.setdefault(entry.heading, [entry.heading]).append(text)
     return "\n\n".join([header, *("\n\n".join(group) for group in groups.values())])
+
+
+def _clip_entry(text: str, limit: int) -> str:
+    """Keep the omission notice and later run headings outside truncated examples."""
+    if len(text) <= limit:
+        return text
+    prefix = text[:limit - len(_CLIP)]
+    fence = None
+    for _, _, fence in markdown_lines(prefix):
+        pass
+    return prefix[:fence].rstrip() + _CLIP
 
 
 def canonical_finding_body(body: str) -> str:
@@ -212,7 +222,7 @@ def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Ent
             raw += len(body)
             body = _sanitize(body).strip().removeprefix(BOT_MARKER).lstrip()
             marker = _MARKER.match(body)
-            run, head = _run_identity(marker)
+            run, head, fingerprint = _marker_identity(marker)
             if marker:
                 body = body[marker.end():]
             if run:
@@ -253,7 +263,7 @@ def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Ent
             entries.append(_Entry(
                 run, heading, _timestamp(record, "createdAt") or timestamp,
                 str(record.get("id") or record.get("fullDatabaseId") or ""),
-                category, location, body,
+                category, fingerprint, location, body,
             ))
     for index, entry in enumerate(entries):
         if entry.run in findings and entry.run not in mains:
@@ -261,20 +271,24 @@ def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Ent
     return entries, raw
 
 
-def _run_identity(marker: re.Match | None) -> tuple[str, str]:
-    if marker:
-        try:
-            data = json.loads(marker[2])
-        except (ValueError, RecursionError):
-            return "", ""
-        url, head = data.get("run_url"), data.get("head_sha")
-        if (
-            isinstance(url, str)
-            and re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+", url)
-            and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)
-        ):
-            return url, head
-    return "", ""
+def _marker_identity(marker: re.Match | None) -> tuple[str, str, str]:
+    if not marker:
+        return "", "", ""
+    try:
+        data = json.loads(marker[2])
+    except (ValueError, RecursionError):
+        return "", "", ""
+    fingerprint = data.get("fingerprint") if marker[1] == "finding" else None
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        fingerprint = ""
+    url, head = data.get("run_url"), data.get("head_sha")
+    if (
+        isinstance(url, str)
+        and re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+", url)
+        and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)
+    ):
+        return url, head, fingerprint
+    return "", "", fingerprint
 
 
 def _trusted_inline_comments(
