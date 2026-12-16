@@ -151,6 +151,25 @@ pub(crate) fn write_manifest_without_tags(
     write_batch(engine, location, Box::new(ArrowEngineData::new(batch)))
 }
 
+/// Writes an entry batch with a dynamically typed, field-ID-bearing partition tuple column.
+pub(crate) fn write_manifest_with_partition(
+    engine: &dyn Engine,
+    location: Url,
+    entries: Box<dyn EngineData>,
+    partition_field: StructField,
+    partitions: Vec<Scalar>,
+) -> FileMeta {
+    let column_type = ArrayType::new(partition_field.data_type().clone(), true);
+    let column = ArrayData::try_new(column_type, partitions).unwrap();
+    let data = entries
+        .append_columns(
+            Arc::new(StructType::new_unchecked([partition_field])),
+            vec![column],
+        )
+        .unwrap();
+    write_batch(engine, location, data)
+}
+
 /// Writes `entries` like [`write_manifest`], followed by a `content_stats` column of type
 /// `content_stats` holding `stats[i]` for entry `i`.
 pub(crate) fn write_manifest_with_stats(

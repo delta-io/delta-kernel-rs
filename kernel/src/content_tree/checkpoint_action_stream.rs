@@ -5,6 +5,7 @@ use std::iter;
 use super::action_projector::ActionProjector;
 use super::checkpoint_sidecar::read_sidecar_actions;
 use super::file_metadata::FileMetadataFieldIds;
+use super::partition::PartitionLayout;
 use super::reader::{
     AmtStatsRequest, FileMetadataRead, ReadContext, StatsRead, read_add_actions_from_amt,
 };
@@ -118,11 +119,12 @@ fn read_tree_adds(
     read_schema: SchemaRef,
     stats_request: Option<&AmtStatsRequest<'_>>,
 ) -> Result<Box<dyn KernelResultIterator<ActionsBatch>>> {
-    // TODO(#3320): the content tree does not yet carry partition values, so its adds would read
-    // with empty `partitionValues`.
+    let layout = PartitionLayout::try_new(checkpoint.metadata(), checkpoint.protocol())?;
+    // TODO(#3320): the content tree reader does not yet convert partition tuples to
+    // `partitionValues`.
     let partition_columns = checkpoint.metadata().partition_columns();
     require!(
-        partition_columns.is_empty(),
+        layout.is_empty(),
         KernelError::unsupported(format!(
             "reading adds from a partitioned adaptiveMetadata checkpoint action is not yet \
              supported; partition columns: {partition_columns:?}"
@@ -134,6 +136,7 @@ fn read_tree_adds(
         // TODO(#2866): inherit each file's commit timestamp instead of a non-zero constant.
         modification_time: 1,
         data_change: false,
+        partition_field: layout.partition_field(),
         stats: stats_request
             .map(|request| StatsRead::try_new(checkpoint, request))
             .transpose()?,
@@ -598,6 +601,32 @@ mod tests {
             "partitioned adaptiveMetadata checkpoint action is not yet supported; partition \
              columns: [\"id\"]",
         );
+    }
+
+    #[test]
+    fn invalid_partition_layout_errors_before_partitioned_read_rejection() {
+        // GIVEN: a checkpoint whose partition column is absent from its schema.
+        let engine = SyncEngine::in_memory();
+        let (protocol, metadata) =
+            adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["missing"]);
+        let checkpoint = CheckpointAction {
+            protocol,
+            metadata,
+            ..checkpoint_action_with_root(ROOT_PATH, 1, 1).unwrap()
+        };
+
+        // WHEN: reading the checkpoint's add actions.
+        let result = read_checkpoint_action(
+            &engine,
+            &checkpoint,
+            &log_root(),
+            CHECKPOINT_READ_SCHEMA.clone(),
+            None,
+        );
+
+        // THEN: the layout error is returned instead of the generic partitioned read rejection.
+        assert!(matches!(&result, Err(Error::Delta(_))));
+        assert_result_error_with_message(result, "missing");
     }
 
     #[test]

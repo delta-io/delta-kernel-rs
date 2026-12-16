@@ -93,7 +93,7 @@ pub(crate) fn read_add_actions_from_amt(
 ) -> Result<Box<dyn KernelResultIterator<FilteredEngineData>>> {
     let table_root = &ctx.table_root;
     let root = checkpoint.root_filemeta(table_root)?;
-    let kind = ManifestKind::root(ctx.content_stats());
+    let kind = ManifestKind::root(ctx.content_stats(), ctx.partition_field.clone());
     let converter = make_root_entry_converter(engine, ctx, &kind)?;
     let leaf_filter = ctx
         .stats
@@ -138,6 +138,8 @@ pub(crate) struct ReadContext {
     pub(crate) modification_time: i64,
     /// Emitted as `Add.dataChange`.
     pub(crate) data_change: bool,
+    /// The partition tuple field derived from the checkpoint's table metadata, if partitioned.
+    pub(crate) partition_field: Option<StructField>,
     /// The Delta stats to emit as `Add.stats_parsed`, or `None` to emit no `stats_parsed`. Must
     /// be built for the checkpoint being read.
     pub(crate) stats: Option<StatsRead>,
@@ -466,14 +468,11 @@ struct ManifestKind {
 }
 
 impl ManifestKind {
-    /// A root manifest, read as [`ContentTreeNodeEntry::to_schema_with_content_stats`] with
-    /// `content_stats`. `Add.baseRowId` is the entry's `tracking.first_row_id`, which a root entry
-    /// must carry.
-    fn root(content_stats: Option<StructType>) -> Self {
+    /// A root manifest with optional `content_stats` and partition tuple fields. `Add.baseRowId`
+    /// is the entry's `tracking.first_row_id`, which a root entry must carry.
+    fn root(content_stats: Option<StructType>, partition_field: Option<StructField>) -> Self {
         Self {
-            read_schema: Arc::new(ContentTreeNodeEntry::to_schema_with_content_stats(
-                content_stats,
-            )),
+            read_schema: Self::entry_schema(content_stats, partition_field),
             base_row_id: col!(TRACKING, FIRST_ROW_ID),
             default_row_commit_version: col!(TRACKING, SEQUENCE_NUMBER),
             helpers: schema_ref! {},
@@ -483,8 +482,8 @@ impl ManifestKind {
     /// A leaf manifest: the root read schema plus the [`LEAF_FILE_PATH_COLUMN`] and
     /// [`LEAF_ROW_INDEX_COLUMN`] metadata columns that address entries by position. `Add.baseRowId`
     /// is the `first_row_id` the reader resolves for each entry.
-    fn leaf(content_stats: Option<StructType>) -> Self {
-        let entries = ContentTreeNodeEntry::to_schema_with_content_stats(content_stats);
+    fn leaf(content_stats: Option<StructType>, partition_field: Option<StructField>) -> Self {
+        let entries = Self::entry_schema(content_stats, partition_field);
         let metadata = [
             StructField::create_metadata_column(
                 LEAF_FILE_PATH_COLUMN,
@@ -504,6 +503,17 @@ impl ManifestKind {
             )),
             helpers: LEAF_HELPER_SCHEMA.clone(),
         }
+    }
+
+    /// The entry schema shared by root and leaf reads, including dynamic fields.
+    fn entry_schema(
+        content_stats: Option<StructType>,
+        partition_field: Option<StructField>,
+    ) -> SchemaRef {
+        let entries = ContentTreeNodeEntry::to_schema_with_content_stats(content_stats);
+        Arc::new(StructType::new_unchecked(
+            entries.into_fields().chain(partition_field),
+        ))
     }
 }
 
@@ -761,7 +771,7 @@ impl LeafToAddActions {
             )));
         }
         let mut converter: Option<EntryConverter> = None;
-        let kind = ManifestKind::leaf(ctx.content_stats());
+        let kind = ManifestKind::leaf(ctx.content_stats(), ctx.partition_field.clone());
         let (pending, files): (HashMap<_, _>, Vec<_>) = leaves
             .into_iter()
             .filter(|leaf| !leaf.skipped)
@@ -1396,17 +1406,19 @@ mod tests {
     use crate::arrow::compute::concat_batches;
     use crate::arrow::datatypes::Int64Type;
     use crate::content_tree::dv_conversion::extract_deletion_vector_content;
+    use crate::content_tree::partition::{PARTITION_FIELD_ID, PartitionLayout};
     use crate::content_tree::stats::{MAX_DATA_FIELD_ID, field_with_id};
     use crate::content_tree::test_utils::{
         CLUSTERING_FIELD_ID, action_paths, added_data_entry, content_stats_value_with_clustering,
         content_stats_with_clustering, data_manifest_entry, entry_batch, entry_batch_with_stats,
         mumbling_bitmap, struct_batch, test_dv_info, with_clustering_stats, with_field,
-        write_manifest, write_manifest_with_stats, write_manifest_without_tags, x_full_stats,
-        x_full_stats_value, x_stats, x_upper_bound_stats,
+        write_manifest, write_manifest_with_partition, write_manifest_with_stats,
+        write_manifest_without_tags, x_full_stats, x_full_stats_value, x_stats,
+        x_upper_bound_stats,
     };
     use crate::content_tree::{
         DeletionVectorInfo, LOWER_BOUND, ManifestInfo, NAN_VALUE_COUNT, NULL_VALUE_COUNT,
-        UPPER_BOUND, VALUE_COUNT,
+        PARTITION, UPPER_BOUND, VALUE_COUNT,
     };
     use crate::engine::arrow_conversion::TryFromArrow as _;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
@@ -1415,9 +1427,14 @@ mod tests {
     use crate::expressions::{Predicate as Pred, StructData};
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
-    use crate::unit_test_utils::adaptive_metadata_fixtures::checkpoint_action_with_root;
+    use crate::unit_test_utils::adaptive_metadata_fixtures::{
+        adaptive_metadata_pm, checkpoint_action_with_root,
+    };
     use crate::unit_test_utils::shaped_parquet::{self, ReadShape};
-    use crate::unit_test_utils::{TestCancellationToken, assert_result_error_with_message};
+    use crate::unit_test_utils::{
+        TestCancellationToken, assert_result_error_with_message,
+        test_schema_flat_with_column_mapping,
+    };
 
     /// The [`ReadContext`] the tests read against; [`expected_add_row`] reads its values back.
     /// Non-default values so a hard-coded `modificationTime` / `dataChange` would fail.
@@ -1426,6 +1443,7 @@ mod tests {
             table_root: table_root(),
             modification_time: 1234,
             data_change: false,
+            partition_field: None,
             stats: None,
             file_metadata: no_file_metadata(),
         }
@@ -1447,7 +1465,7 @@ mod tests {
     fn leaf_kind() -> ManifestKind {
         ManifestKind {
             read_schema: leaf_schema(),
-            ..ManifestKind::leaf(None)
+            ..ManifestKind::leaf(None, None)
         }
     }
 
@@ -1497,7 +1515,7 @@ mod tests {
         entries: &dyn EngineData,
         ctx: &ReadContext,
     ) -> KernelResult<FilteredEngineData> {
-        let converter = make_root_entry_converter(engine, ctx, &ManifestKind::root(None))?;
+        let converter = make_root_entry_converter(engine, ctx, &ManifestKind::root(None, None))?;
         converter.convert(entries, |_| Ok(vec![]))
     }
 
@@ -1733,13 +1751,26 @@ mod tests {
     // === Manifest read schemas ===
 
     #[rstest]
-    fn manifest_read_schema_adds_content_stats_and_leaf_metadata_columns(
+    fn manifest_read_schema_adds_dynamic_fields_and_leaf_metadata_columns(
         #[values(false, true)] with_stats: bool,
+        #[values(false, true)] with_partition: bool,
     ) {
         let content_stats = with_stats.then(x_upper_bound_stats);
-        let root = ContentTreeNodeEntry::to_schema_with_content_stats(content_stats.clone());
-        assert_eq!(*ManifestKind::root(content_stats.clone()).read_schema, root);
-        let leaf_read_schema = ManifestKind::leaf(content_stats).read_schema;
+        let (protocol, metadata) =
+            adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id", "name"]);
+        let partition = with_partition.then(|| {
+            PartitionLayout::try_new(&metadata, &protocol)
+                .unwrap()
+                .partition_field()
+                .unwrap()
+        });
+        let entries = ContentTreeNodeEntry::to_schema_with_content_stats(content_stats.clone());
+        let root = StructType::new_unchecked(entries.into_fields().chain(partition.clone()));
+        assert_eq!(
+            *ManifestKind::root(content_stats.clone(), partition.clone()).read_schema,
+            root
+        );
+        let leaf_read_schema = ManifestKind::leaf(content_stats, partition).read_schema;
         let leaf: Vec<_> = leaf_read_schema.fields().collect();
         let (entries, metadata) = leaf.split_at(leaf.len() - 2);
         assert_eq!(entries, root.fields().collect::<Vec<_>>());
@@ -1769,7 +1800,7 @@ mod tests {
             .parquet_handler()
             .read_parquet_files(
                 slice::from_ref(&file),
-                ManifestKind::leaf(None).read_schema,
+                ManifestKind::leaf(None, None).read_schema,
                 None,
             )
             .unwrap()
@@ -1785,6 +1816,162 @@ mod tests {
         assert_eq!(files, vec![location.to_string(); 2]);
         let rows = column(LEAF_ROW_INDEX_COLUMN);
         assert_eq!(rows.as_primitive::<Int64Type>().values(), &[0, 1]);
+    }
+
+    #[rstest]
+    fn manifest_partition_tuples_resolve_by_field_id(
+        #[values(false, true)] in_leaf: bool,
+        #[values(false, true)] renamed: bool,
+        #[values(false, true)] swapped: bool,
+        #[values(false, true)] with_stats: bool,
+    ) {
+        // GIVEN: a partitioned layout and a manifest whose tuple names and order may differ from
+        // that layout. The final row has a null tuple; the second has a null child. The manifest
+        // also holds content stats when they are requested.
+        let engine = SyncEngine::in_memory();
+        let (protocol, metadata) =
+            adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id", "name"]);
+        let layout = PartitionLayout::try_new(&metadata, &protocol).unwrap();
+        let id = field_with_id(
+            if renamed { "disk_id" } else { "phys_id" },
+            DataType::LONG,
+            true,
+            1000,
+        );
+        let name = field_with_id(
+            if renamed { "disk_name" } else { "phys_name" },
+            DataType::STRING,
+            true,
+            1001,
+        );
+        let fields = if swapped { [name, id] } else { [id, name] };
+        let disk_tuple = StructType::new_unchecked(fields);
+        let disk_partition = field_with_id(
+            if renamed { "disk_partition" } else { PARTITION },
+            disk_tuple.clone().into(),
+            true,
+            PARTITION_FIELD_ID,
+        );
+        let tuple = |id: Scalar, name: Scalar| {
+            let values = if swapped {
+                vec![name, id]
+            } else {
+                vec![id, name]
+            };
+            Scalar::Struct(StructData::try_new(Arc::new(disk_tuple.clone()), values).unwrap())
+        };
+        let partitions = vec![
+            tuple(7i64.into(), "east".into()),
+            tuple(21i64.into(), Scalar::Null(DataType::STRING)),
+            Scalar::Null(DataType::from(disk_tuple)),
+        ];
+        let entries = [
+            added_data_entry("a.parquet", 1, 10, 0, 5),
+            added_data_entry("b.parquet", 1, 10, 10, 5),
+            added_data_entry("c.parquet", 1, 10, 20, 5),
+        ];
+        let path = if in_leaf {
+            "metadata/leaf.parquet"
+        } else {
+            ROOT_PATH
+        };
+        let batch = if with_stats {
+            entry_batch_with_stats(
+                &engine,
+                &entries,
+                &x_full_stats(),
+                vec![x_full_stats_value(); entries.len()],
+            )
+        } else {
+            entry_batch(&engine, &entries)
+        };
+        let file = write_manifest_with_partition(
+            &engine,
+            table_root().join(path).unwrap(),
+            batch,
+            disk_partition,
+            partitions,
+        );
+        let root = if in_leaf {
+            let mut leaf = data_manifest_entry(path, file.size as i64, TrackingStatus::Added);
+            leaf.tracking = parent_tracking(Some(1), Some(5), Some(5), Some(0));
+            write_manifest(&engine, table_root().join(ROOT_PATH).unwrap(), &[leaf])
+        } else {
+            file.clone()
+        };
+        let checkpoint = CheckpointAction {
+            protocol,
+            metadata,
+            ..checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
+        };
+        let stats_schema = phys_id_stats_schema();
+        let request = skipping_request(
+            &stats_schema,
+            Pred::gt(col!("phys_id"), lit(0i64)),
+            "phys_id",
+        );
+        let ctx = ReadContext {
+            partition_field: layout.partition_field(),
+            stats: with_stats.then(|| StatsRead::try_new(&checkpoint, &request).unwrap()),
+            ..read_ctx()
+        };
+        let kind = if in_leaf {
+            ManifestKind::leaf(ctx.content_stats(), ctx.partition_field.clone())
+        } else {
+            ManifestKind::root(ctx.content_stats(), ctx.partition_field.clone())
+        };
+
+        // WHEN: reading the manifest with the real reader schema and then reading the whole tree.
+        let batches: Vec<RecordBatch> = engine
+            .parquet_handler()
+            .read_parquet_files(slice::from_ref(&file), kind.read_schema, None)
+            .unwrap()
+            .map(|batch| batch.unwrap().try_into_record_batch().unwrap())
+            .collect();
+        let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let actions = read_tree_with(&engine, &checkpoint, &ctx).unwrap();
+
+        // THEN: tuple fields are projected by ID, including nulls, and the extra column does not
+        // disturb visitors or Add conversion. This bypasses the partitioned checkpoint guard.
+        let partition = batch.column_by_name(PARTITION).unwrap().as_struct();
+        assert_eq!(partition.null_count(), 1);
+        assert!(partition.is_null(2));
+        let ids = partition
+            .column_by_name("phys_id")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        let names = partition
+            .column_by_name("phys_name")
+            .unwrap()
+            .as_string::<i32>();
+        assert_eq!(
+            ids.iter().collect::<Vec<_>>(),
+            vec![Some(7), Some(21), None]
+        );
+        assert_eq!(
+            names.iter().collect::<Vec<_>>(),
+            vec![Some("east"), None, None]
+        );
+        let paths: Vec<_> = actions
+            .iter()
+            .flat_map(|batch| action_paths(batch, ADD_NAME))
+            .collect();
+        assert_eq!(paths, ["a.parquet", "b.parquet", "c.parquet"]);
+        if with_stats {
+            for batch in actions.iter().filter(|batch| batch.num_rows() > 0) {
+                let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
+                let stats = add.column_by_name(STATS_PARSED).unwrap().as_struct();
+                let max = stats.column_by_name(MAX_VALUES).unwrap().as_struct();
+                let ids = max
+                    .column_by_name("phys_id")
+                    .unwrap()
+                    .as_primitive::<Int64Type>();
+                assert_eq!(
+                    ids.iter().collect::<Vec<_>>(),
+                    vec![Some(9); batch.num_rows()]
+                );
+            }
+        }
     }
 
     // === Content-tree read ===
@@ -2489,7 +2676,7 @@ mod tests {
             None if cancelled => Err(KernelError::Cancelled),
             None => Err(KernelError::generic("read error")),
         };
-        let kind = ManifestKind::leaf(None);
+        let kind = ManifestKind::leaf(None, None);
         let contexts = [a, b].map(|file| {
             let context = LeafReadContext::new(&valid_parent(), || {
                 make_entry_converter(&engine, &read_ctx(), &kind, Predicate::FALSE)
@@ -2907,7 +3094,8 @@ mod tests {
     fn root_entry_converter_is_reusable_across_batches() {
         let engine = SyncEngine::new();
         let converter =
-            make_root_entry_converter(&engine, &read_ctx(), &ManifestKind::root(None)).unwrap();
+            make_root_entry_converter(&engine, &read_ctx(), &ManifestKind::root(None, None))
+                .unwrap();
         let mut deleted = added_data_entry("deleted.parquet", 1, 1, 0, 0);
         deleted.tracking.status = TrackingStatus::Deleted;
         let batches = [
@@ -3675,7 +3863,7 @@ mod tests {
             &content_stats,
             vec![leaf_stats(&content_stats, stats.as_ref())],
         );
-        let root_schema = ManifestKind::root(Some(content_stats)).read_schema;
+        let root_schema = ManifestKind::root(Some(content_stats), None).read_schema;
         let filter = stats_read.leaf_filter(&engine, root_schema).unwrap();
         let keep = filter.apply(batch.as_ref()).unwrap();
         match keep.as_slice() {

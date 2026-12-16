@@ -268,10 +268,8 @@ pub(super) struct ContentTreeNodeEntry {
     #[field_id = 141]
     pub(crate) spec_id: Option<i32>,
 
-    /// Partition data tuple, schema based on the partition spec. Optional per the Iceberg v4
-    /// spec: null (absent) for unpartitioned files. The schema is dynamically generated based
-    /// on the partition spec. When `None` in Rust,
-    /// a struct with null-valued fields is produced during serialization.
+    /// Partition data tuple, null or absent for unpartitioned files. The derived entry schema and
+    /// serialization omit this field; readers project it with the table's partition layout.
     #[skip_schema]
     #[field_id = 102]
     pub(crate) partition: Option<StructData>,
