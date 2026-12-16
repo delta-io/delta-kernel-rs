@@ -1777,7 +1777,131 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::schema::{StructField, StructType};
     use crate::unit_test_utils::MockProtocolBuilder;
+
+    fn schema_with(data_type: DataType) -> StructType {
+        StructType::try_new([StructField::nullable("c", data_type)]).unwrap()
+    }
+
+    fn properties(entries: &[(&str, &str)]) -> TableProperties {
+        TableProperties::from(entries.iter().copied())
+    }
+
+    #[rstest]
+    #[case::append_only(TableFeature::AppendOnly, &[("delta.appendOnly", "true")], None)]
+    #[case::change_data_feed(
+        TableFeature::ChangeDataFeed,
+        &[("delta.enableChangeDataFeed", "true")],
+        None
+    )]
+    #[case::in_commit_timestamps(
+        TableFeature::InCommitTimestamp,
+        &[("delta.enableInCommitTimestamps", "true")],
+        None
+    )]
+    #[case::row_tracking(TableFeature::RowTracking, &[("delta.enableRowTracking", "true")], None)]
+    #[case::iceberg_compat_v1(
+        TableFeature::IcebergCompatV1,
+        &[("delta.enableIcebergCompatV1", "true")],
+        None
+    )]
+    #[case::iceberg_compat_v2(
+        TableFeature::IcebergCompatV2,
+        &[("delta.enableIcebergCompatV2", "true")],
+        None
+    )]
+    #[case::iceberg_compat_v3(
+        TableFeature::IcebergCompatV3,
+        &[("delta.enableIcebergCompatV3", "true")],
+        None
+    )]
+    #[case::iceberg_native_v4(
+        TableFeature::IcebergNativeV4Preview,
+        &[("delta.enableIcebergNativeV4", "true")],
+        None
+    )]
+    #[case::column_mapping_name(
+        TableFeature::ColumnMapping,
+        &[("delta.columnMapping.mode", "name")],
+        None
+    )]
+    #[case::column_mapping_id(
+        TableFeature::ColumnMapping,
+        &[("delta.columnMapping.mode", "id")],
+        None
+    )]
+    #[case::deletion_vectors(
+        TableFeature::DeletionVectors,
+        &[("delta.enableDeletionVectors", "true")],
+        None
+    )]
+    #[case::v2_checkpoint(TableFeature::V2Checkpoint, &[("delta.checkpointPolicy", "v2")], None)]
+    #[case::type_widening(TableFeature::TypeWidening, &[("delta.enableTypeWidening", "true")], None)]
+    #[case::variant_shredding(
+        TableFeature::VariantShredding,
+        &[("delta.enableVariantShredding", "true")],
+        None
+    )]
+    #[case::timestamp_ntz(
+        TableFeature::TimestampWithoutTimezone,
+        &[],
+        Some(DataType::TIMESTAMP_NTZ)
+    )]
+    #[case::variant_type(TableFeature::VariantType, &[], Some(DataType::unshredded_variant()))]
+    fn metadata_requires_feature_only_for_its_property_or_column_type(
+        #[case] feature: TableFeature,
+        #[case] entries: &[(&str, &str)],
+        #[case] column_type: Option<DataType>,
+    ) {
+        let protocol = MockProtocolBuilder::new().build();
+        let schema = schema_with(column_type.unwrap_or(DataType::INTEGER));
+        let info = feature.info();
+        assert!(info.metadata_requires_feature(&protocol, &properties(entries), &schema));
+        let plain = schema_with(DataType::INTEGER);
+        assert!(!info.metadata_requires_feature(&protocol, &properties(&[]), &plain));
+    }
+
+    #[rstest]
+    #[case::type_widening(
+        TableFeature::TypeWidening,
+        TableFeature::TypeWideningPreview,
+        &[("delta.enableTypeWidening", "true")],
+        DataType::INTEGER
+    )]
+    #[case::variant_type(
+        TableFeature::VariantType,
+        TableFeature::VariantTypePreview,
+        &[],
+        DataType::unshredded_variant()
+    )]
+    #[case::variant_shredding(
+        TableFeature::VariantShredding,
+        TableFeature::VariantShreddingPreview,
+        &[("delta.enableVariantShredding", "true")],
+        DataType::INTEGER
+    )]
+    fn metadata_requires_preview_name_only_when_the_protocol_supports_it(
+        #[case] stable: TableFeature,
+        #[case] preview: TableFeature,
+        #[case] entries: &[(&str, &str)],
+        #[case] column_type: DataType,
+    ) {
+        let (properties, schema) = (properties(entries), schema_with(column_type));
+        let requires = |feature: &TableFeature, protocol: &Protocol| {
+            feature
+                .info()
+                .metadata_requires_feature(protocol, &properties, &schema)
+        };
+        let without_preview = MockProtocolBuilder::new().build();
+        let with_preview = MockProtocolBuilder::new()
+            .with_features([preview.clone()])
+            .build();
+        assert!(requires(&stable, &without_preview));
+        assert!(!requires(&preview, &without_preview));
+        assert!(requires(&preview, &with_preview));
+        assert!(!requires(&stable, &with_preview));
+    }
     #[rstest]
     #[case::column_mapping_legacy(
         2,
