@@ -367,16 +367,22 @@ fn validate_universal_format(table_config: &TableConfiguration) -> KernelResult<
 fn apply_catalog_managed_ict_property(
     before: &TableConfiguration,
     metadata: &mut Metadata,
-) -> KernelResult<bool> {
+) -> Result<bool> {
     if !before.is_feature_supported(&TableFeature::CatalogManaged) {
         return Ok(false);
     }
     match TableProperties::from(metadata.configuration().iter()).enable_in_commit_timestamps {
         Some(true) => Ok(false),
-        Some(false) => Err(KernelError::generic(format!(
-            "Catalog-managed tables require '{ENABLE_IN_COMMIT_TIMESTAMPS}=true', but it was \
-             explicitly set to 'false'"
-        ))),
+        Some(false) => {
+            let source = KernelError::generic(format!(
+                "Catalog-managed tables require '{ENABLE_IN_COMMIT_TIMESTAMPS}=true', but it was \
+                 explicitly set to 'false'"
+            ));
+            Err(
+                DeltaError::cannot_modify_catalog_managed_dependencies(Some(Box::new(source)))
+                    .into(),
+            )
+        }
         None => {
             *metadata = metadata
                 .clone()
@@ -389,7 +395,7 @@ fn apply_catalog_managed_ict_property(
 fn apply_ict_disablement_cleanup(
     before: &TableConfiguration,
     metadata: &mut Metadata,
-) -> KernelResult<bool> {
+) -> Result<bool> {
     let was_enabled = before.is_feature_enabled(&TableFeature::InCommitTimestamp);
     let now_enabled = metadata
         .configuration()
@@ -401,9 +407,11 @@ fn apply_ict_disablement_cleanup(
     if before.is_feature_supported(&TableFeature::CatalogManaged)
         || before.is_feature_supported(&TableFeature::CatalogOwnedPreview)
     {
-        return Err(KernelError::generic(
-            "Cannot disable inCommitTimestamp on a catalogManaged table",
-        ));
+        let source =
+            KernelError::generic("Cannot disable inCommitTimestamp on a catalogManaged table");
+        return Err(
+            DeltaError::cannot_modify_catalog_managed_dependencies(Some(Box::new(source))).into(),
+        );
     }
     *metadata = metadata.clone().with_configuration_keys_unset([
         IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
@@ -1399,7 +1407,21 @@ mod tests {
                     value
                 );
             }
-            Err(message) => assert_result_error_with_message(result, message),
+            Err(message) => {
+                let Err(crate::Error::Delta(error)) = result else {
+                    panic!("expected a Delta error")
+                };
+                assert_eq!(
+                    error.name(),
+                    "DELTA_CANNOT_MODIFY_CATALOG_MANAGED_DEPENDENCIES"
+                );
+                assert!(
+                    std::error::Error::source(&error)
+                        .unwrap()
+                        .to_string()
+                        .contains(message)
+                );
+            }
         }
     }
 

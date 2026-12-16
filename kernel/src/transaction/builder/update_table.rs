@@ -178,6 +178,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// feature name match case-insensitively, the same feature signaled twice in one call is
     /// rejected, and the signal key is not stored in table metadata.
     ///
+    /// Enabling in-commit timestamps reads the previous commit file's modification time from
+    /// storage when the transaction commits, because the first in-commit timestamp must be later.
+    /// The commit fails if that file is unavailable, for example when log cleanup left only a
+    /// checkpoint at the read version.
+    ///
     /// [`build`](Self::build) rejects unknown `delta.*` keys and CHECK constraints. It also rejects
     /// changes that existing data files cannot follow without a rewrite or backfill, whether
     /// requested through a property or a feature signal: for example toggling row tracking or
@@ -514,7 +519,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
     // which Kernel does not emit yet.
     if feature_signals.contains(&TableFeature::CatalogManaged) {
         return Err(KernelError::unsupported(
-            "Enabling catalogManaged on an existing table is not supported yet",
+            "catalogManaged feature signals are not supported on existing tables",
         )
         .into());
     }
@@ -1746,7 +1751,7 @@ mod tests {
             .build(engine.as_ref(), Box::new(PublishingCatalogCommitter));
         assert_result_error_with_message(
             result,
-            "Enabling catalogManaged on an existing table is not supported",
+            "catalogManaged feature signals are not supported on existing tables",
         );
         Ok(())
     }
@@ -1903,7 +1908,7 @@ mod tests {
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
         assert_result_error_with_message(
             result,
-            "Enabling catalogManaged on an existing table is not supported",
+            "catalogManaged feature signals are not supported on existing tables",
         );
         Ok(())
     }
@@ -1926,9 +1931,18 @@ mod tests {
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([("delta.enableInCommitTimestamps", "false")])
             .build(engine.as_ref(), Box::new(PublishingCatalogCommitter));
-        assert_result_error_with_message(
-            result,
-            "Cannot disable inCommitTimestamp on a catalogManaged table",
+        let Err(Error::Delta(error)) = result else {
+            panic!("expected a Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_CANNOT_MODIFY_CATALOG_MANAGED_DEPENDENCIES"
+        );
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .to_string()
+                .contains("Cannot disable inCommitTimestamp on a catalogManaged table")
         );
         Ok(())
     }
