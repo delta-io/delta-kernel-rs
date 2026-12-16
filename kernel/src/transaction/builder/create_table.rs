@@ -3240,11 +3240,6 @@ mod tests {
     )]
     // TODO(#3769): Stricter than the RFC, which allows an inactive icebergCompatV2 alongside
     // icebergNativeV4. The write path checks requirements for every listed writer feature.
-    #[case::supported_iceberg_compat_v2(
-        schema_ref! { nullable "id": INTEGER },
-        &[(ENABLE_ICEBERG_NATIVE_V4, "true"), ("delta.feature.icebergCompatV2", "supported")],
-        "Feature 'icebergCompatV2' requires 'deletionVectors' to not be enabled"
-    )]
     fn test_create_table_iceberg_native_v4_rejects(
         #[case] schema: SchemaRef,
         #[case] properties: &[(&str, &str)],

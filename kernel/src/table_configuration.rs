@@ -37,11 +37,11 @@ use crate::table_features::V4_VALIDATOR;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::table_features::validate_geospatial_feature_support;
 use crate::table_features::{
-    ColumnMappingMode, EnablementCheck, FeatureRequirement, IcebergCompatValidationContext,
-    KernelSupport, MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION, Operation, TableFeature,
-    V2_VALIDATOR, V3_VALIDATOR, check_reader_version_range, column_mapping_mode,
-    get_any_level_column_physical_name, snapshot_load_only, validate_iceberg_compat_if_needed,
-    validate_timestamp_ntz_feature_support,
+    ColumnMappingMode, EnablementCheck, FeatureLevel, FeatureRequirement,
+    IcebergCompatValidationContext, KernelSupport, MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION,
+    Operation, TableFeature, V2_VALIDATOR, V3_VALIDATOR, check_reader_version_range,
+    column_mapping_mode, get_any_level_column_physical_name, snapshot_load_only,
+    validate_iceberg_compat_if_needed, validate_timestamp_ntz_feature_support,
 };
 use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
 use crate::transforms::SchemaTransform as _;
@@ -1135,7 +1135,12 @@ impl TableConfiguration {
 
     /// Validates that all feature requirements for a given feature are satisfied.
     fn validate_feature_requirements(&self, feature: &TableFeature) -> Result<()> {
-        for req in feature.info().feature_requirements {
+        let level = if self.is_feature_enabled(feature) {
+            FeatureLevel::Enabled
+        } else {
+            FeatureLevel::Supported
+        };
+        for req in feature.info().direct_requirements(level) {
             match req {
                 FeatureRequirement::Supported(dep) => {
                     require!(
@@ -4622,11 +4627,18 @@ mod test {
             TableFeature::IcebergCompatV3 => ENABLE_ICEBERG_COMPAT_V3,
             ref other => panic!("unexpected feature in iceberg-compat exclusion test: {other:?}"),
         };
-        // V3 also requires Column mapping and RowTracking enabled; enable them unconditionally so
-        // V3 cases reach the mutual-exclusion check.
+        // Exclusions apply to an enabled feature. V3 also requires Column mapping and RowTracking
+        // enabled; enable them unconditionally so V3 cases reach the mutual-exclusion check.
+        let enable_property = match feature_to_enable {
+            TableFeature::IcebergCompatV1 => ENABLE_ICEBERG_COMPAT_V1,
+            TableFeature::IcebergCompatV2 => ENABLE_ICEBERG_COMPAT_V2,
+            TableFeature::IcebergCompatV3 => ENABLE_ICEBERG_COMPAT_V3,
+            ref other => panic!("unexpected feature in iceberg-compat exclusion test: {other:?}"),
+        };
         let config = MockTableConfigurationBuilder::new()
             .with_schema(test_schema_flat_with_column_mapping())
             .with_properties([
+                (enable_property, "true"),
                 (conflicting_enable_property, "true"),
                 (ENABLE_ROW_TRACKING, "true"),
             ])
@@ -4650,14 +4662,33 @@ mod test {
         );
     }
 
-    // V2's feature_requirements: ColumnMapping enabled, and V1/V3/DeletionVectors not enabled.
+    // Supported V2 needs columnMapping support. Enabled V2 also needs columnMapping enabled and
+    // V1/V3/DeletionVectors not enabled.
     #[rstest]
     #[case::column_mapping_not_supported(
         &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
         None,
         vec![],
         vec![TableFeature::IcebergCompatV2],
-        Some("requires 'columnMapping' to be enabled"),
+        Some("requires 'columnMapping' to be supported"),
+    )]
+    #[case::disabled_without_column_mapping_support(
+        &[],
+        None,
+        vec![],
+        vec![TableFeature::IcebergCompatV2],
+        Some("requires 'columnMapping' to be supported"),
+    )]
+    #[case::disabled_with_column_mapping_supported_but_disabled(
+        &[(ENABLE_DELETION_VECTORS, "true")],
+        None,
+        vec![TableFeature::ColumnMapping, TableFeature::DeletionVectors],
+        vec![
+            TableFeature::IcebergCompatV2,
+            TableFeature::ColumnMapping,
+            TableFeature::DeletionVectors,
+        ],
+        None,
     )]
     #[case::column_mapping_mode_none(
         &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
