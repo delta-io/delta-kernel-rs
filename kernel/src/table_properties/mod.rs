@@ -173,9 +173,10 @@ pub struct TableProperties {
     /// When enabled, table content metadata is kept in the Adaptive Metadata Tree (AMT).
     pub enable_iceberg_native_v4: Option<bool>,
 
-    /// Whether Iceberg writer compatibility V1 is enabled for this table. When `true`, writers
-    /// must keep the table safe to read and write as an Apache Iceberg table: column mapping in
-    /// `id` mode with physical names `col-<id>`, on top of IcebergCompatV2. See the
+    /// Whether Iceberg writer compatibility V1 is enabled for this table. When `true` and the
+    /// protocol lists `icebergWriterCompatV1`, writers must keep the table safe to read and write
+    /// as an Apache Iceberg table: column mapping in `id` mode with physical names `col-<id>`, on
+    /// top of IcebergCompatV2. Kernel parses this flag but does not enforce these rules. See the
     /// [IcebergWriterCompatV1 RFC].
     ///
     /// [IcebergWriterCompatV1 RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/iceberg-writer-compat-v1.md
@@ -186,8 +187,9 @@ pub struct TableProperties {
     pub enable_iceberg_writer_compat_v3: Option<bool>,
 
     /// Whether variant shredding is enabled for this table. When `true` and the protocol lists
-    /// `variantShredding`, writers may write variant columns in shredded form; otherwise they must
-    /// write them unshredded. See [variant shredding] in the protocol.
+    /// `variantShredding` or `variantShredding-preview`, writers may write variant columns in
+    /// shredded form; otherwise they must write them unshredded. See [variant shredding] in the
+    /// protocol.
     ///
     /// [variant shredding]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#variant-shredding
     pub enable_variant_shredding: Option<bool>,

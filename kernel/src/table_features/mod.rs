@@ -854,9 +854,9 @@ static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::AlwaysIfSupported,
 };
 
-// Preview shredding carries no static variant-type requirement, mirroring delta-spark: a table may
-// list `variantShredding-preview` alongside `variantType-preview` without GA `variantType`, and
-// such tables must still load. GA `variantShredding` requires GA `variantType` on reads and writes.
+// Shredded variant data needs the variant type, so GA `variantShredding` requires GA `variantType`.
+// Preview shredding has no such requirement, so tables that list only the preview features still
+// load.
 static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
