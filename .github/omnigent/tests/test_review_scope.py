@@ -390,7 +390,9 @@ class ReviewScopeTest(unittest.TestCase):
         for review_base in (GITHUB_BASE, PARENT):
             for mode, expected in (
                 ("full", deleted),
-                ("incremental", dict(deleted, path=None, line=None, side=None)),
+                ("incremental", dict(
+                    deleted, path=None, line=None, side=None, previous_location=["file.rs", 1],
+                )),
             ):
                 with (
                     self.subTest(review_base=review_base, mode=mode),

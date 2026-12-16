@@ -210,16 +210,21 @@ def select_review_diff(
 
 
 def publication_findings(findings: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
-    """Keep PR text findings and previous-head deletions in Conversation."""
-    # A line cited as evidence for a title or description error is not the subject of the fix.
-    # Incremental LEFT lines refer to the previous reviewed head, not GitHub's PR base.
-    return [
-        {**finding, "path": None, "line": None, "side": None}
-        if isinstance(finding, dict) and (
-            mode == "metadata_only" or (mode == "incremental" and finding.get("side") == "LEFT")
-        ) else finding
-        for finding in findings
-    ]
+    """Prepare validated findings for placement without changing the model's report."""
+    result = []
+    for finding in findings:
+        if mode == "metadata_only":
+            # The fix belongs in the PR text even if Docs cites a changed line as evidence.
+            finding = dict(finding, path=None, line=None, side=None)
+        elif mode == "incremental" and finding["side"] == "LEFT":
+            # GitHub's LEFT side is the PR base. Keep the previous head's coordinates for
+            # discussion identity and display, but never use them as an inline anchor.
+            finding = dict(
+                finding, previous_location=[finding["path"], finding["line"]],
+                path=None, line=None, side=None,
+            )
+        result.append(finding)
+    return result
 
 
 def _compare(repository: str, base: str, head: str, diff: bool) -> Any:
