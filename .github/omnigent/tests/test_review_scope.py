@@ -401,6 +401,87 @@ class ReviewScopeTest(unittest.TestCase):
                         + f"<!-- ai-review-revision base={review_base} head={HEAD} -->\n",
                     )
 
+    def test_workflow_distinguishes_empty_partial_and_failed_history(self) -> None:
+        # GIVEN: Even a failed GraphQL request can return part of a trusted review.
+        repo_root = Path(__file__).resolve().parents[3]
+        workflow = yaml.safe_load((repo_root / ".github/workflows/ai-review.yml").read_text())
+        script = next(
+            step["run"] for job in workflow["jobs"].values() for step in job["steps"]
+            if step.get("id") == "context"
+        )
+        fake_github = r"""
+        gh() {
+          echo "$2" >> "$TEST_ROOT/calls"
+          case "$2" in
+            */pulls/2) echo "$PR_METADATA" ;;
+            graphql)
+              echo "$*" > "$TEST_ROOT/query"
+              echo "$HISTORY_RESPONSE"
+              return "$HISTORY_STATUS" ;;
+            */compare/*) echo '+change()' ;;
+            *) return 1 ;;
+          esac
+        }
+        """
+        review = {
+            "author": {"login": "github-actions", "__typename": "Bot"},
+            "body": "<!-- ai-review-bot -->\nPrior claim.\n"
+                    f"<!-- ai-review-revision base={GITHUB_BASE} head={HEAD} -->",
+            "commit": {"oid": HEAD}, "submittedAt": "2026-11-13T00:00:00Z",
+            "comments": {"nodes": [], "pageInfo": {"hasNextPage": True}},
+        }
+        for fetch, more, mode, notice in (
+            ("ok", "no", "full", "No previous AI review findings were found."),
+            ("ok", "yes", "metadata_only", "History may be incomplete"),
+            ("failed", "unknown", "full", "Previous AI review history is unavailable."),
+        ):
+            with self.subTest(fetch=fetch, more=more), tempfile.TemporaryDirectory() as directory:
+                temp = Path(directory)
+                (temp / "python3").symlink_to(sys.executable)
+                (temp / "AGENTS.md").write_text("Test project rules.\n")
+                pr = {
+                    "comments": {"nodes": [], "pageInfo": {"hasPreviousPage": False}},
+                    "reviews": {
+                        "nodes": [] if more == "no" else [review],
+                        "pageInfo": {"hasPreviousPage": False},
+                    },
+                }
+                response = {"data": {"repository": {"pullRequest": pr}}}
+                # WHEN: Run the entire collection step, including the shell fetch and exit status.
+                result = subprocess.run(
+                    ["bash", "-c", fake_github + script.replace("/tmp/", f"{temp}/")],
+                    cwd=repo_root, capture_output=True, text=True,
+                    env={
+                        "PATH": f"{temp}:{os.environ['PATH']}",
+                        "TEST_ROOT": directory, "PR_METADATA": json.dumps(_metadata()),
+                        "HISTORY_RESPONSE": json.dumps(response),
+                        "HISTORY_STATUS": "1" if fetch == "failed" else "0",
+                        "GITHUB_OUTPUT": str(temp / "github-output"),
+                        "REVIEW_METRICS": str(temp / "events"),
+                        "GUIDANCE_SOURCE_ROOT": directory, "GITHUB_SHA": GITHUB_BASE,
+                        "PR_NUMBER": "2", "REPO": REPOSITORY,
+                    },
+                )
+                # THEN: A failed fetch cannot establish a baseline. Pagination keeps fetched claims.
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"Review scope: {mode}", result.stdout)
+                self.assertNotIn("/comments", (temp / "calls").read_text())
+                query = (temp / "query").read_text()
+                self.assertEqual(query.count("hasPreviousPage"), 2)
+                self.assertIn("hasNextPage", query)
+                events = (temp / "events").read_text()
+                self.assertNotIn("Prior claim.", events + result.stdout)
+                history = [
+                    (e["fetch"], e["upstream_more"])
+                    for e in map(json.loads, events.splitlines()) if e["event"] == "history"
+                ]
+                self.assertEqual(history, [(fetch, more)])
+                self.assertEqual("::warning::" in result.stdout, more != "no")
+                for path in ("orchestrator_task.md", "child_task_pr_data.md"):
+                    task = (temp / path).read_text()
+                    self.assertEqual("Prior claim." in task, more == "yes")
+                    self.assertIn(notice, task)
+
     def test_workflow_diff_and_all_reviewer_prompts_use_the_resolved_scope(self) -> None:
         # GIVEN: Review ordinary and stacked PRs in all modes, with patches up to one megabyte.
         repo_root = Path(__file__).resolve().parents[3]
@@ -456,7 +537,6 @@ class ReviewScopeTest(unittest.TestCase):
                     "commit": {"oid": baseline}, "submittedAt": "2026-11-13T00:00:00Z",
                 }]}}}}} if reason != "no_baseline" else {}
                 (temp / "pr_history.json").write_text(json.dumps(history))
-                (temp / "pr_review_comments.json").write_text("[]")
                 (temp / "github-output").touch()
                 (temp / "python3").symlink_to(sys.executable)
                 responses = json.dumps(self.responses)

@@ -425,6 +425,27 @@ The workflow removes a complete recognized leading GitStack navigation block and
 remaining description in full to the orchestrator and child reviewers. Unrecognized text is
 preserved. Review-range selection uses the complete original description before this cleanup.
 
+### Previous findings
+
+[History selection](../review_history.py) budgets 24,000 characters per task for previous bot
+feedback, including headings and omission notices. Each finding or standalone assessment can
+use at most 6,000 characters. These limits are separate from patch and response sizes.
+Python groups marked findings by review run and strips publication details such as feedback
+prompts. It compares text and historical location, using the publisher's fingerprint when
+available to distinguish otherwise identical Conversation findings. If clipping cuts through
+a fenced example, the space it frees is available to other findings. Python prioritizes
+Blockers, Should Fixes and Nits in that order, newest first within
+each severity. Unclassified feedback stays separate. Historical locations describe an earlier
+revision. Check current source before treating an issue as fixed or still present.
+
+The Actions summary shows how much history fit once and how many copies went into tasks.
+Compare selected and available counts with the fetch status. GitHub supplies the last 30
+Conversation comments and last 30 reviews, with up to 50 inline comments per review. Missing
+pages can hide findings even when everything fetched fits. If retrieval fails, the review
+uses the full patch and reports that history is unavailable. Neither shortening history nor
+omitting a finding changes the trusted baseline or the publisher's separate lookup for existing
+discussions.
+
 ## GitHub comments and Checks
 
 In [step 4](#from-request-to-publication), the workflow publishes the review on GitHub.
@@ -507,8 +528,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | --- | --- | --- |
 | `$RUNNER_TEMP/ai-review.jsonl` | Preparation, dispatch and validation | [Actions summary](../review_metrics.py) reports sizes, attempts and reported failures, then deletes the file. |
 | `/tmp/pr_meta.json` | GitHub fetch step | Task builder and range resolver read original metadata/description and commit identities. |
-| `/tmp/pr_history.json` | History fetch step | History code prepares earlier AI review text for the orchestrator. |
-| `/tmp/pr_review_comments.json` | Review-comment fetch step | History code associates earlier inline comments with diff sides. |
+| `/tmp/pr_history.json` | History fetch step | The selector checks completion markers. The formatter prepares untrusted history for all tasks. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
 | `/tmp/review_scope.json` | Task builder | Dispatch and publication read the review mode. |

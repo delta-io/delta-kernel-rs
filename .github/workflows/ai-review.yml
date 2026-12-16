@@ -912,14 +912,17 @@ jobs:
 
           owner="${REPO%%/*}"
           name="${REPO#*/}"
+          export HISTORY_FETCH_OK=true
           if ! gh api graphql \
             -f query='query($owner: String!, $name: String!, $number: Int!) {
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $number) {
                   comments(last: 30) {
+                    pageInfo { hasPreviousPage }
                     nodes { id url author { __typename login } body createdAt }
                   }
                   reviews(last: 30) {
+                    pageInfo { hasPreviousPage }
                     nodes {
                       id
                       url
@@ -928,7 +931,11 @@ jobs:
                       body
                       submittedAt
                       comments(first: 50) {
-                        nodes { fullDatabaseId url author { __typename login } path line originalLine body }
+                        pageInfo { hasNextPage }
+                        nodes {
+                          id url createdAt author { __typename login }
+                          path line originalLine body
+                        }
                       }
                     }
                   }
@@ -939,14 +946,8 @@ jobs:
             -f name="$name" \
             -F number="$PR_NUMBER" \
             > /tmp/pr_history.json; then
-            echo "::warning::Previous AI review history is unavailable; continuing without cross-run deduplication."
+            export HISTORY_FETCH_OK=false
             printf '{}\n' > /tmp/pr_history.json
-          fi
-          if ! gh api \
-            "repos/${REPO}/pulls/${PR_NUMBER}/comments?per_page=100&sort=created&direction=desc" \
-            > /tmp/pr_review_comments.json; then
-            echo "::warning::Review-comment locations are unavailable; continuing without exact inline deduplication."
-            printf '[]\n' > /tmp/pr_review_comments.json
           fi
 
           read -r base_sha head_sha head_repo < <(
@@ -1005,33 +1006,36 @@ jobs:
           from review_incremental import select_review_diff
           from review_history import (
               DEFAULT_TRUSTED_BOT_LOGINS,
-              attach_inline_comment_sides,
               format_review_history,
           )
           from child_task import build_pr_data, build_root_guidance
-          from review_metrics import record_preparation, record_task
+          from review_metrics import record, record_preparation, record_task
           from review_scope import strip_stack_navigation
 
           review_marker = os.environ["REVIEW_MARKER"]
           review_base_sha = os.environ["REVIEW_BASE_SHA"]
           output_contract = inline_prompt_instructions(review_marker)
           pr_metadata = json.loads(pathlib.Path("/tmp/pr_meta.json").read_text())
-          history_path = pathlib.Path("/tmp/pr_history.json")
-          history_document = json.loads(history_path.read_text())
-          review_comments = json.loads(
-              pathlib.Path("/tmp/pr_review_comments.json").read_text()
-          )
-          attach_inline_comment_sides(history_document, review_comments)
-          history_path.write_text(json.dumps(history_document))
+          history_document = json.loads(pathlib.Path("/tmp/pr_history.json").read_text())
+          fetch_ok = os.environ.get("HISTORY_FETCH_OK", "true") == "true"
+          if not fetch_ok:
+              history_document = {}
           trusted_bot_logins = list(DEFAULT_TRUSTED_BOT_LOGINS)
           if omnigent_bot_login := os.environ.get("OMNIGENT_BOT_LOGIN", "").strip():
               trusted_bot_logins.append(omnigent_bot_login)
           pathlib.Path("/tmp/trusted_bot_logins.json").write_text(
               json.dumps(trusted_bot_logins)
           )
-          prior_ai_review_text = format_review_history(
-              history_document, trusted_bot_logins
+          history = format_review_history(
+              history_document, trusted_bot_logins, fetch_ok=fetch_ok
           )
+          record("history", **history.stats)
+          if not fetch_ok:
+              print("::warning::Previous AI review history is unavailable.")
+          elif history.stats["upstream_more"] != "no":
+              print("::warning::Previous AI review history may be incomplete.")
+          if history.stats["omitted_blocker"] or history.stats["omitted_should_fix"]:
+              print("::warning::Some previous Blocker or Should Fix findings did not fit.")
           raw_pr_description = pr_metadata.get("body") or ""
           pr_description = strip_stack_navigation(raw_pr_description)
           print(
@@ -1065,14 +1069,14 @@ jobs:
           common = review_scope + build_pr_data(
               meta=pr_metadata, review_base_sha=review_base_sha,
               body=pr_description, diff=None if selection.mode == "metadata_only" else selection.diff,
-              review_history=prior_ai_review_text,
+              review_history=history.text,
           )
           pathlib.Path("/tmp/child_task_root_guidance.md").write_text(root_guidance, encoding="utf-8")
           pathlib.Path("/tmp/child_task_pr_data.md").write_text(common, encoding="utf-8")
           record_preparation(
               selection, base=review_base_sha, head=pr_metadata["head"]["sha"],
               github_base=pr_metadata["base"]["sha"], full=full_diff,
-              description=pr_description, history=prior_ai_review_text, root=root_guidance,
+              description=pr_description, history=history.text, root=root_guidance,
           )
 
           assignment = f"""Orchestrate a review of this pull request.
