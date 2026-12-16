@@ -4,7 +4,7 @@
 //! - Read-side: Mode detection and schema validation
 //! - Write-side: Schema transformation for assigning IDs and physical names
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString};
@@ -390,13 +390,14 @@ pub(crate) fn get_column_mapping_mode_from_properties(
 /// requirement and would break Parquet column resolution, and a negative id is rejected so
 /// `(*max_id).max(n)` cannot silently no-op below the allocator's seed.
 ///
-/// Pre-populated `delta.columnMapping.nested.ids` and `parquet.field.nested.ids` annotations
-/// are always rejected: those payloads are kernel-managed and only emitted by the nested-ids
-/// assignment pass below.
+/// Supplied `delta.columnMapping.nested.ids` entries are kept. Each key must be an
+/// `element`, `key`, or `value` path of the field's type, and each ID must be a 32-bit
+/// non-negative integer that no other field or nested ID uses. `parquet.field.nested.ids` is
+/// rejected.
 ///
 /// When `assign_nested_field_ids` is `true`, after the per-field flat assignment this function
 /// also allocates fresh parquet field ids for the synthetic `Array.element`,
-/// `Map.key`, and `Map.value` slots and stores them under
+/// `Map.key`, and `Map.value` slots that have no supplied ID, and stores them under
 /// `delta.columnMapping.nested.ids` on the nearest ancestor `StructField`. Allocating these
 /// nested ids is a hard requirement for IcebergCompatV2/3.
 ///
@@ -456,16 +457,60 @@ pub(crate) fn assign_column_mapping_metadata(
     // Assign CM id + physical name to every StructField (top-level and nested).
     // `delta.columnMapping.nested.ids` is assigned later separately, this is to
     // align with delta-spark's behavior.
+    let with_flat_cm_info = assign_flat_cm_info(schema, max_id)?;
+    // Then keep the supplied `delta.columnMapping.nested.ids` and, if asked, assign the missing
+    // ones.
+    let assigned = assign_nested_cm_ids(&with_flat_cm_info, max_id, assign_nested_field_ids)?;
+    ensure_unique_nested_ids(&assigned)?;
+    Ok(assigned)
+}
+
+fn assign_flat_cm_info(schema: &StructType, max_id: &mut i64) -> KernelResult<StructType> {
     let new_fields: Vec<StructField> = schema
         .fields()
         .map(|field| try_assign_flat_column_mapping_info(field, max_id))
         .collect::<KernelResult<Vec<_>>>()?;
-    let with_flat_cm_info = StructType::try_new(new_fields)?;
-    if !assign_nested_field_ids {
-        return Ok(with_flat_cm_info);
+    StructType::try_new(new_fields)
+}
+
+/// Rejects a schema in which a nested ID equals a field ID or another nested ID.
+fn ensure_unique_nested_ids(schema: &StructType) -> KernelResult<()> {
+    fn collect(
+        data_type: &DataType,
+        field_ids: &mut HashSet<i64>,
+        nested: &mut Vec<(String, i64)>,
+    ) -> KernelResult<()> {
+        match data_type {
+            DataType::Struct(inner) => {
+                for field in inner.fields() {
+                    field_ids.extend(field.column_mapping_id());
+                    for (key, id) in nested_column_mapping_ids(field)?.into_iter().flatten() {
+                        nested.extend(id.as_i64().map(|id| (key.clone(), id)));
+                    }
+                    collect(field.data_type(), field_ids, nested)?;
+                }
+                Ok(())
+            }
+            DataType::Array(array) => collect(array.element_type(), field_ids, nested),
+            DataType::Map(map) => {
+                collect(map.key_type(), field_ids, nested)?;
+                collect(map.value_type(), field_ids, nested)
+            }
+            _ => Ok(()),
+        }
     }
-    // Then populate `delta.columnMapping.nested.ids` per StructField.
-    assign_nested_cm_ids(&with_flat_cm_info, max_id)
+    let mut field_ids = HashSet::new();
+    let mut nested = Vec::new();
+    collect(&DataType::from(schema.clone()), &mut field_ids, &mut nested)?;
+    let mut seen = HashSet::new();
+    for (key, id) in nested {
+        if field_ids.contains(&id) || !seen.insert(id) {
+            return Err(KernelError::schema(format!(
+                "Nested ID {id} for `{key}` is used more than once in the schema"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// JSON object holding [`ColumnMetadataKey::ColumnMappingNestedIds`] entries for an Array/Map
@@ -578,18 +623,14 @@ pub(crate) fn try_assign_flat_column_mapping_info(
     field: &StructField,
     max_id: &mut i64,
 ) -> KernelResult<StructField> {
-    for key in [
-        ColumnMetadataKey::ColumnMappingNestedIds,
-        ColumnMetadataKey::ParquetFieldNestedIds,
-    ] {
-        if field.get_config_value(&key).is_some() {
-            return Err(KernelError::generic(format!(
-                "Field '{}' has pre-populated `{}` metadata; this annotation is \
-                 kernel-managed and must not be supplied on input fields.",
-                field.name,
-                key.as_ref(),
-            )));
-        }
+    let key = ColumnMetadataKey::ParquetFieldNestedIds;
+    if field.get_config_value(&key).is_some() {
+        return Err(KernelError::generic(format!(
+            "Field '{}' has deprecated `{}` metadata; use `{}` instead.",
+            field.name,
+            key.as_ref(),
+            ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
+        )));
     }
 
     let ExistingColumnMappingAnnotations { id, physical_name } =
@@ -649,12 +690,7 @@ fn flat_cm_info_for_nested_data_type(
     max_id: &mut i64,
 ) -> KernelResult<DataType> {
     match data_type {
-        DataType::Struct(inner) => {
-            let new_inner = assign_column_mapping_metadata(
-                inner, max_id, /* assign_nested_field_ids */ false,
-            )?;
-            Ok(DataType::from(new_inner))
-        }
+        DataType::Struct(inner) => Ok(DataType::from(assign_flat_cm_info(inner, max_id)?)),
         DataType::Array(array_type) => {
             let new_element_type =
                 flat_cm_info_for_nested_data_type(array_type.element_type(), max_id)?;
@@ -698,41 +734,83 @@ fn flat_cm_info_for_nested_data_type(
 ///   "<phys>.value":       4
 /// }
 /// ```
-fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<StructType> {
+fn assign_nested_cm_ids(
+    schema: &StructType,
+    max_id: &mut i64,
+    assign_missing: bool,
+) -> KernelResult<StructType> {
+    /// Keeps the supplied ID for the slot at `key`, or assigns a new one if `assign_missing`.
+    fn slot_id(
+        key: String,
+        slot_type: &DataType,
+        supplied: &NestedFieldIds,
+        assign_missing: bool,
+        max_id: &mut i64,
+        nested_ids: &mut NestedFieldIds,
+    ) -> KernelResult<String> {
+        let id = match supplied.get(&key).and_then(|id| id.as_i64()) {
+            Some(id) => {
+                validate_column_mapping_id(id)
+                    .map_err(|e| KernelError::schema(format!("Nested ID for `{key}`: {e}")))?;
+                *max_id = (*max_id).max(id);
+                id
+            }
+            None if assign_missing => next_column_mapping_id(max_id)?,
+            None => return Ok(key),
+        };
+        nested_ids.insert(key.clone(), serde_json::Value::from(id));
+        reserve_file_subfield_ids(slot_type, id, max_id)?;
+        Ok(key)
+    }
+
     fn walk(
         data_type: &DataType,
         max_id: &mut i64,
         path: &str,
+        supplied: &NestedFieldIds,
+        assign_missing: bool,
         nested_ids: &mut NestedFieldIds,
     ) -> KernelResult<DataType> {
         match data_type {
-            DataType::Struct(inner) => Ok(DataType::from(assign_nested_cm_ids(inner, max_id)?)),
+            DataType::Struct(inner) => Ok(DataType::from(assign_nested_cm_ids(
+                inner,
+                max_id,
+                assign_missing,
+            )?)),
             DataType::Array(array_type) => {
-                let element_path = format!("{path}.element");
-                *max_id += 1;
-                nested_ids.insert(element_path.clone(), serde_json::Value::from(*max_id));
-                let slot_id = *max_id;
-                reserve_file_subfield_ids(array_type.element_type(), slot_id, max_id)?;
+                let element = array_type.element_type();
+                let path = format!("{path}.element");
+                let path = slot_id(path, element, supplied, assign_missing, max_id, nested_ids)?;
                 let new_element =
-                    walk(array_type.element_type(), max_id, &element_path, nested_ids)?;
+                    walk(element, max_id, &path, supplied, assign_missing, nested_ids)?;
                 Ok(DataType::from(ArrayType::new(
                     new_element,
                     array_type.contains_null(),
                 )))
             }
             DataType::Map(map_type) => {
+                let (key, value) = (map_type.key_type(), map_type.value_type());
                 let key_path = format!("{path}.key");
+                let key_path =
+                    slot_id(key_path, key, supplied, assign_missing, max_id, nested_ids)?;
+                let new_key = walk(key, max_id, &key_path, supplied, assign_missing, nested_ids)?;
                 let value_path = format!("{path}.value");
-                *max_id += 1;
-                nested_ids.insert(key_path.clone(), serde_json::Value::from(*max_id));
-                let slot_id = *max_id;
-                reserve_file_subfield_ids(map_type.key_type(), slot_id, max_id)?;
-                let new_key = walk(map_type.key_type(), max_id, &key_path, nested_ids)?;
-                *max_id += 1;
-                nested_ids.insert(value_path.clone(), serde_json::Value::from(*max_id));
-                let slot_id = *max_id;
-                reserve_file_subfield_ids(map_type.value_type(), slot_id, max_id)?;
-                let new_value = walk(map_type.value_type(), max_id, &value_path, nested_ids)?;
+                let value_path = slot_id(
+                    value_path,
+                    value,
+                    supplied,
+                    assign_missing,
+                    max_id,
+                    nested_ids,
+                )?;
+                let new_value = walk(
+                    value,
+                    max_id,
+                    &value_path,
+                    supplied,
+                    assign_missing,
+                    nested_ids,
+                )?;
                 Ok(DataType::from(MapType::new(
                     new_key,
                     new_value,
@@ -751,8 +829,33 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<S
         .fields()
         .map(|field| {
             let physical = expect_physical_name(field)?;
+            let supplied = nested_column_mapping_ids(field)?
+                .cloned()
+                .unwrap_or_default();
+            let mut slots = Vec::new();
+            nested_id_slots(&physical, field.data_type(), &mut slots);
+            if let Some(key) = supplied
+                .keys()
+                .find(|key| !slots.iter().any(|(slot, _)| slot == *key))
+            {
+                let expected: Vec<_> = slots.iter().map(|(slot, _)| slot.as_str()).collect();
+                return Err(KernelError::schema(format!(
+                    "Field '{}' has the `{}` key `{key}`, which does not match its type. \
+                     The possible keys are [{}]",
+                    field.name(),
+                    ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
+                    expected.join(", ")
+                )));
+            }
             let mut nested_ids = NestedFieldIds::new();
-            let new_dt = walk(&field.data_type, max_id, &physical, &mut nested_ids)?;
+            let new_dt = walk(
+                &field.data_type,
+                max_id,
+                &physical,
+                &supplied,
+                assign_missing,
+                &mut nested_ids,
+            )?;
             let mut new_field = field.clone();
             new_field.data_type = new_dt;
             if !nested_ids.is_empty() {
@@ -765,20 +868,70 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<S
 }
 
 /// Returns `field` with `delta.columnMapping.nested.ids` set on each array or map field in its
-/// subtree. The new IDs start after `max_id`, and `max_id` advances to the last new ID. Each struct
-/// field in the subtree must have a physical name. Nested IDs that are already present are
-/// replaced, so use this function only on a field that does not have nested IDs yet.
+/// subtree. Supplied nested IDs are kept, and each must be a 32-bit non-negative integer at an
+/// `element`, `key`, or `value` path of the field's type. If `assign_missing` is `true`, a slot
+/// without a supplied ID gets a new ID after `max_id`. `max_id` advances past all of the nested
+/// IDs. Each struct field in the subtree must have a physical name.
 pub(crate) fn assign_nested_column_mapping_ids(
     field: &StructField,
     max_id: &mut i64,
+    assign_missing: bool,
 ) -> KernelResult<StructField> {
-    let schema = assign_nested_cm_ids(&StructType::try_new([field.clone()])?, max_id)?;
+    let schema = assign_nested_cm_ids(
+        &StructType::try_new([field.clone()])?,
+        max_id,
+        assign_missing,
+    )?;
     schema.fields().next().cloned().ok_or_else(|| {
         KernelError::internal_error(format!(
             "Nested ID assignment removed field '{}'",
             field.name()
         ))
     })
+}
+
+/// Adds the nested-ID key and the type of each array element, map key, and map value in
+/// `data_type` to `out`, down to the next struct. `prefix` is the physical name of the field.
+pub(crate) fn nested_id_slots<'t>(
+    prefix: &str,
+    data_type: &'t DataType,
+    out: &mut Vec<(String, &'t DataType)>,
+) {
+    let slots = match data_type {
+        DataType::Array(array) => vec![("element", array.element_type())],
+        DataType::Map(map) => vec![("key", map.key_type()), ("value", map.value_type())],
+        _ => return,
+    };
+    for (slot, slot_type) in slots {
+        let key = format!("{prefix}.{slot}");
+        nested_id_slots(&key, slot_type, out);
+        out.push((key, slot_type));
+    }
+}
+
+/// Returns the `delta.columnMapping.nested.ids` annotation of `field`, if it has one. Rejects an
+/// annotation that is not an object of integer IDs.
+pub(crate) fn nested_column_mapping_ids(
+    field: &StructField,
+) -> KernelResult<Option<&serde_json::Map<String, serde_json::Value>>> {
+    let key = ColumnMetadataKey::ColumnMappingNestedIds;
+    let Some(value) = field.get_config_value(&key) else {
+        return Ok(None);
+    };
+    let invalid = || {
+        KernelError::schema(format!(
+            "Field '{}' has an invalid `{}` annotation: {value}",
+            field.name(),
+            key.as_ref()
+        ))
+    };
+    let MetadataValue::Other(serde_json::Value::Object(entries)) = value else {
+        return Err(invalid());
+    };
+    if !entries.values().all(|id| id.as_i64().is_some()) {
+        return Err(invalid());
+    }
+    Ok(Some(entries))
 }
 
 // Get the physical name for a field. Error if the field is missing the physical name annotation.
@@ -1989,6 +2142,80 @@ mod tests {
 
     /// Each case supplies a (possibly partial, possibly malformed) annotation pair and asserts
     /// the error names both the offending key and the kind of violation.
+    /// A map field with its own ID and physical name, and `nested_ids` as its nested IDs.
+    fn map_field_with_nested_ids(nested_ids: serde_json::Value) -> StructType {
+        let field =
+            StructField::nullable("m", MapType::new(DataType::STRING, DataType::INTEGER, true))
+                .add_metadata([
+                    (
+                        ColumnMetadataKey::ColumnMappingId.as_ref(),
+                        MetadataValue::Number(1),
+                    ),
+                    (
+                        ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                        MetadataValue::String("col-m".to_string()),
+                    ),
+                    (
+                        ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
+                        MetadataValue::Other(nested_ids),
+                    ),
+                ]);
+        StructType::try_new([field]).unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::assigns_the_missing_value_id(
+        true,
+        serde_json::json!({"col-m.key": 8, "col-m.value": 9})
+    )]
+    #[case::keeps_only_the_supplied_key_id(false, serde_json::json!({"col-m.key": 8}))]
+    fn test_assign_column_mapping_metadata_keeps_supplied_nested_ids(
+        #[case] assign_nested_field_ids: bool,
+        #[case] expected: serde_json::Value,
+    ) {
+        // GIVEN: a map field with a supplied nested ID for its key but not for its value
+        let schema = map_field_with_nested_ids(serde_json::json!({"col-m.key": 8}));
+        let mut max_id = find_max_column_id_in_schema(&schema).unwrap_or(0);
+
+        // WHEN: column mapping metadata is assigned
+        let result =
+            assign_column_mapping_metadata(&schema, &mut max_id, assign_nested_field_ids).unwrap();
+
+        // THEN: the supplied ID stays, and a missing one is assigned only if asked
+        let field = result.field("m").unwrap();
+        assert_eq!(
+            field.get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds),
+            Some(&MetadataValue::Other(expected.clone()))
+        );
+        let largest = expected
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|id| id.as_i64())
+            .max();
+        assert_eq!(Some(max_id), largest);
+    }
+
+    #[rstest::rstest]
+    #[case::key_not_in_the_type(serde_json::json!({"col-m.element": 8}), "does not match its type")]
+    #[case::same_as_a_field_id(serde_json::json!({"col-m.key": 1}), "used more than once")]
+    #[case::same_as_another_nested_id(
+        serde_json::json!({"col-m.key": 8, "col-m.value": 8}),
+        "used more than once"
+    )]
+    #[case::above_32_bits(serde_json::json!({"col-m.key": 2_147_483_648_i64}), "Nested ID for")]
+    fn test_assign_column_mapping_metadata_rejects_invalid_nested_ids(
+        #[case] nested_ids: serde_json::Value,
+        #[case] error_contains: &str,
+    ) {
+        let schema = map_field_with_nested_ids(nested_ids);
+        let mut max_id = 0;
+        let err = assign_column_mapping_metadata(&schema, &mut max_id, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(error_contains), "{err}");
+    }
+
     #[rstest::rstest]
     #[case::id_wrong_type_string(
         Some(MetadataValue::String("not-a-number".to_string())),

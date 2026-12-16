@@ -200,16 +200,13 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// # Nested IDs
     ///
-    /// On `icebergCompatV2`, `icebergCompatV3`, and `icebergNativeV4-preview` tables, a new array
-    /// or map field also needs nested IDs in `delta.columnMapping.nested.ids`. Kernel gives them to
-    /// a field without annotations. The Iceberg compatibility checks for writes also apply.
-    ///
-    /// A new field with its own ID can also have its own nested IDs, on any table. Then the
-    /// annotation must have exactly the keys `<physical name>.element`, `.key`, and `.value` that
-    /// the type of the field needs. Each nested ID must be a 32-bit ID that is larger than
-    /// `delta.columnMapping.maxColumnId` and is not used by another new field. A `file` element,
-    /// key, or value also uses the six IDs after its nested ID. `parquet.field.nested.ids` is
-    /// rejected.
+    /// A new field keeps the nested IDs in `delta.columnMapping.nested.ids` that you give. On
+    /// `icebergCompatV2`, `icebergCompatV3`, and `icebergNativeV4-preview` tables, Kernel assigns
+    /// the missing ones, and the Iceberg compatibility checks for writes also apply. Each key
+    /// must be a `<physical name>.element`, `.key`, or `.value` path of the field's type. Each
+    /// nested ID must be a 32-bit ID that is larger than `delta.columnMapping.maxColumnId` and is
+    /// not used by another new field. A `file` element, key, or value also uses the six IDs after
+    /// its nested ID. `parquet.field.nested.ids` is rejected.
     ///
     /// # Type widening
     ///

@@ -1193,9 +1193,8 @@ async fn with_schema_does_not_add_nested_ids_without_iceberg_compat() -> Result<
 
 #[rstest]
 #[tokio::test]
-async fn with_schema_rejects_missing_or_wrong_nested_ids_on_iceberg_compat_tables(
+async fn with_schema_keeps_supplied_nested_ids_and_assigns_missing_ones_on_iceberg_compat_tables(
     #[values("delta.enableIcebergCompatV2", "delta.enableIcebergCompatV3")] feature_property: &str,
-    #[values(None, Some("wrong.element"))] nested_id_key: Option<&str>,
 ) -> Result<()> {
     // GIVEN: an Iceberg compatibility table
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -1206,22 +1205,34 @@ async fn with_schema_rejects_missing_or_wrong_nested_ids_on_iceberg_compat_table
         &[(feature_property, "true")],
     )?;
 
-    // WHEN: an added array column has no nested IDs, or a nested ID with the wrong key
+    // WHEN: an added map column has its own ID and a nested ID for its key, but not its value
     let id = max_column_id(&v0) + 1;
-    let mut field = new_field("arr", ArrayType::new(DataType::INTEGER, true), true, id);
-    if let Some(key) = nested_id_key {
-        field = field.add_metadata([(
-            ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
-            MetadataValue::Other(json!({ key: id + 1 })),
-        )]);
-    }
-    let target = with_field_appended(&v0.schema(), field);
+    let field = new_field(
+        "m",
+        MapType::new(DataType::STRING, DataType::INTEGER, true),
+        true,
+        id,
+    )
+    .add_metadata([(
+        ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
+        MetadataValue::Other(json!({ format!("col-new-{id}.key"): id + 1 })),
+    )]);
+    let v1 = alter_to(
+        &v0,
+        with_field_appended(&v0.schema(), field),
+        engine.as_ref(),
+    )?;
 
-    // THEN: the target is rejected
-    assert_result_error_with_message(
-        build_alter(&v0, target, engine.as_ref()),
-        "must have exactly the keys [col-new-",
+    // THEN: Kernel keeps the key ID and assigns the value ID
+    let m = v1.schema().field("m").cloned().expect("added column");
+    assert_eq!(
+        m.get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds),
+        Some(&MetadataValue::Other(json!({
+            format!("col-new-{id}.key"): id + 1,
+            format!("col-new-{id}.value"): id + 2,
+        })))
     );
+    assert_eq!(max_column_id(&v1), id + 2);
     Ok(())
 }
 
@@ -1414,6 +1425,20 @@ fn add_nested_id_above_32_bits(schema: &StructType, max_id: i64) -> StructType {
     )
 }
 
+fn add_nested_id_with_wrong_key(schema: &StructType, max_id: i64) -> StructType {
+    let field = new_field(
+        "arr",
+        ArrayType::new(DataType::INTEGER, true),
+        true,
+        max_id + 1,
+    )
+    .add_metadata([(
+        ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
+        MetadataValue::Other(json!({ "wrong.element": max_id + 2 })),
+    )]);
+    with_field_appended(schema, field)
+}
+
 fn add_legacy_nested_ids(schema: &StructType, max_id: i64) -> StructType {
     let field = new_field(
         "arr",
@@ -1549,6 +1574,7 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 )]
 #[case::add_nested_id_above_32_bits(add_nested_id_above_32_bits, "32-bit")]
 #[case::add_legacy_nested_ids(add_legacy_nested_ids, "parquet.field.nested.ids")]
+#[case::add_nested_id_with_wrong_key(add_nested_id_with_wrong_key, "does not match its type")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
 #[case::change_string_to_int(change_string_to_int, "does not allow this type change")]
 #[case::widen_without_feature(widen_without_feature, "typeWidening")]
