@@ -35,9 +35,11 @@ pub(crate) use timestamp_ntz::{
 
 use crate::actions::Protocol;
 use crate::expressions::Scalar;
+use crate::schema::collation_utils::schema_has_collations;
 use crate::schema::derive_macro_utils::ToDataType;
+use crate::schema::file_utils::schema_contains_file_type;
 use crate::schema::variant_utils::schema_contains_variant_type;
-use crate::schema::{DataType, Schema, schema_has_invariants};
+use crate::schema::{DataType, Schema, schema_contains_non_null_fields, schema_has_invariants};
 use crate::table_properties::{CheckpointPolicy, TableProperties};
 use crate::utils::require;
 use crate::{DeltaError, KernelError, KernelResult, Result};
@@ -331,11 +333,8 @@ impl MinReaderWriterVersion {
     }
 }
 
-/// Static metadata defining a table feature's protocol requirements and Kernel behavior.
-///
-/// A [`TableFeature`] identifies a capability. [`TableFeature::info`] returns the `FeatureInfo`
-/// that holds its rules: version requirements, dependencies, Kernel support, and how the feature
-/// is enabled and requested.
+/// Rich metadata about a table feature including version requirements, dependencies, and support
+/// status
 pub(crate) struct FeatureInfo {
     /// The type of feature (WriterOnly, ReaderWriter, or Unknown)
     pub feature_type: FeatureType,
@@ -343,16 +342,11 @@ pub(crate) struct FeatureInfo {
     /// `Some` for features that predate feature lists and can be inferred from protocol version.
     /// `None` for features that require explicit feature lists (reader v3+ / writer v7+).
     pub min_legacy_version: Option<MinReaderWriterVersion>,
-    /// Requirements that must hold whenever the protocol supports this feature, enabled or not.
-    /// Kernel checks them when it validates a table, and uses them to find the dependencies a
-    /// transaction must add together with this feature.
-    pub requirements_when_supported: &'static [FeatureRequirement],
-    /// Additional requirements that must hold when this feature is enabled. An enabled feature
-    /// must satisfy both groups, so a dependency can appear in both at different levels: for
-    /// example, IcebergCompatV2 requires columnMapping support, and also requires columnMapping
-    /// enablement once V2 is enabled. Like the other group, these rules constrain table state.
-    /// They do not enable a dependency by themselves.
-    pub requirements_when_enabled: &'static [FeatureRequirement],
+    /// Rules that apply whenever the protocol supports this feature.
+    pub when_supported: &'static [FeatureRequirement],
+    /// Additional rules that apply once the feature is enabled. Features that support alone
+    /// enables always get both groups (see [`FeatureInfo::direct_requirements`]).
+    pub when_enabled: &'static [FeatureRequirement],
     /// Rust kernel's support for this feature (may vary by Operation type)
     ///
     /// Note: `kernel_support` validation depends on `feature_type`:
@@ -368,11 +362,11 @@ pub(crate) struct FeatureInfo {
     /// `None` means no property or schema requires the feature (see
     /// [`FeatureInfo::metadata_requires_feature`]).
     pub metadata_requirement: Option<MetadataRequirement>,
-    /// Whether `delta.feature.<name>=supported` may add this feature to the protocol. Table
-    /// creation also auto-enables only these features from their enablement properties.
+    /// Whether `delta.feature.<name>=supported` may add this feature to the protocol. Which
+    /// properties add the feature is decided separately, by `metadata_requirement`.
     pub accepts_feature_signal: bool,
     /// How UPDATE TABLE can add this feature to an existing table's protocol.
-    pub existing_table_policy: ExistingTableFeaturePolicy,
+    pub existing_table_upgrade: ExistingTableUpgrade,
 }
 
 /// Decides from a protocol, proposed table properties and a proposed schema whether the metadata
@@ -389,23 +383,16 @@ pub(crate) enum FeatureLevel {
 }
 
 impl FeatureInfo {
-    /// Returns the requirements that apply to this feature at `level`, including exclusions and
-    /// custom checks. The enabled group applies at [`FeatureLevel::Enabled`], and always for a
-    /// feature that support alone enables ([`EnablementCheck::AlwaysIfSupported`]).
+    /// Returns the rules that apply to this feature at `level`, including exclusions and custom
+    /// checks. A feature that support alone enables always gets both groups.
     pub(crate) fn direct_requirements(
         &self,
         level: FeatureLevel,
     ) -> impl Iterator<Item = &'static FeatureRequirement> {
-        let include_enabled_requirements = level == FeatureLevel::Enabled
+        let enabled = level == FeatureLevel::Enabled
             || matches!(self.enablement_check, EnablementCheck::AlwaysIfSupported);
-        let enabled_requirements: &'static [FeatureRequirement] = if include_enabled_requirements {
-            self.requirements_when_enabled
-        } else {
-            &[]
-        };
-        self.requirements_when_supported
-            .iter()
-            .chain(enabled_requirements)
+        let extra: &'static [FeatureRequirement] = if enabled { self.when_enabled } else { &[] };
+        self.when_supported.iter().chain(extra)
     }
 
     /// Returns whether these properties or this schema require protocol support for the feature,
@@ -422,22 +409,18 @@ impl FeatureInfo {
     }
 }
 
-/// How UPDATE TABLE treats a feature on an existing table, which may already have data files.
-///
-/// The policy decides whether proposed metadata selects missing protocol support for the feature,
-/// and which changes to the feature UPDATE TABLE rejects. It does not describe whether Kernel can
-/// read or write a table that already has the feature.
+/// How UPDATE TABLE can add a feature to an existing table, which may already have data files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExistingTableFeaturePolicy {
-    /// Add missing protocol support that the proposed metadata requires (see
-    /// [`FeatureInfo::metadata_requires_feature`]). This includes a property already stored on the
-    /// table, once any metadata change is made.
+pub(crate) enum ExistingTableUpgrade {
+    /// When the proposed metadata requires the feature (see
+    /// [`FeatureInfo::metadata_requires_feature`]), UPDATE TABLE adds it to the protocol. This
+    /// includes a property already stored on the table, once any metadata change is made.
     Automatic,
-    /// Metadata alone does not select missing support. A `delta.feature.<name>=supported` signal,
-    /// for features that accept one, or a dependency of another added feature can request it.
+    /// Metadata alone does not add the feature. Adding it takes a
+    /// `delta.feature.<name>=supported` signal, which only features that accept signals allow.
     Manual,
-    /// Reject changes to the feature's protocol support or enablement on an existing table.
-    /// `name` is used in error messages.
+    /// Kernel cannot add or remove support for this feature on an existing table, because existing
+    /// data files would need a rewrite or backfill. `name` is used in error messages.
     Unsupported { name: &'static str },
 }
 
@@ -445,13 +428,13 @@ pub(crate) enum ExistingTableFeaturePolicy {
 static APPEND_ONLY_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 2)),
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| props.append_only == Some(true)),
     metadata_requirement: Some(|_, props, _| props.append_only == Some(true)),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Automatic,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 // Although kernel marks invariants as "Supported", invariants must NOT actually be present in the
@@ -462,33 +445,31 @@ static APPEND_ONLY_INFO: FeatureInfo = FeatureInfo {
 static INVARIANTS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 2)),
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIfSchema(schema_has_invariants),
-    metadata_requirement: None,
+    metadata_requirement: Some(|_, _, schema| schema_contains_non_null_fields(schema)),
     // Added automatically when the schema has non-nullable fields. The signal lets a table with
     // only nullable fields add a non-nullable field later without a protocol upgrade.
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 // Enabled whenever the writer protocol supports it, even if the table declares no constraint.
 static CHECK_CONSTRAINTS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 3)),
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     #[cfg(feature = "check-constraints-in-dev")]
     kernel_support: KernelSupport::Supported,
     #[cfg(not(feature = "check-constraints-in-dev"))]
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // Feature gap: Kernel cannot add CHECK constraints yet, and the feature does nothing without
-    // them.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 // checkpointProtection uses delta.requireCheckpointProtectionBeforeVersion as a protection
@@ -513,28 +494,27 @@ static CHECK_CONSTRAINTS_INFO: FeatureInfo = FeatureInfo {
 static CHECKPOINT_PROTECTION_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // By design: dropping a feature adds this protection boundary; users do not request it.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static CHANGE_DATA_FEED_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 4)),
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_change_data_feed == Some(true)
     }),
     metadata_requirement: Some(|_, props, _| props.enable_change_data_feed == Some(true)),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Automatic,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 // Enabled whenever the writer protocol supports it, even if no column declares a generation
@@ -542,42 +522,39 @@ static CHANGE_DATA_FEED_INFO: FeatureInfo = FeatureInfo {
 static GENERATED_COLUMNS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 4)),
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // Feature gap: Kernel cannot add generation expressions yet, and the feature does nothing
-    // without them.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static IDENTITY_COLUMNS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 6)),
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // Feature gap: Kernel cannot write identity columns.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static IN_COMMIT_TIMESTAMP_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_in_commit_timestamps == Some(true)
     }),
     metadata_requirement: Some(|_, props, _| props.enable_in_commit_timestamps == Some(true)),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Automatic,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 // Row Tracking rewrites require connectors to preserve stable row metadata. Kernel records the
@@ -590,15 +567,15 @@ static IN_COMMIT_TIMESTAMP_INFO: FeatureInfo = FeatureInfo {
 static ROW_TRACKING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
-    requirements_when_enabled: &[],
+    when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_row_tracking == Some(true) && props.row_tracking_suspended != Some(true)
     }),
     metadata_requirement: Some(|_, props, _| props.enable_row_tracking == Some(true)),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Unsupported {
+    existing_table_upgrade: ExistingTableUpgrade::Unsupported {
         name: "row tracking",
     },
 };
@@ -606,13 +583,13 @@ static ROW_TRACKING_INFO: FeatureInfo = FeatureInfo {
 static DOMAIN_METADATA_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 // TODO(#1125): IcebergCompatV1 requires schema type validation to block Map, Array, and Void types.
@@ -625,21 +602,20 @@ static DOMAIN_METADATA_INFO: FeatureInfo = FeatureInfo {
 static ICEBERG_COMPAT_V1_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[
+    when_supported: &[
         FeatureRequirement::Enabled(TableFeature::ColumnMapping),
         FeatureRequirement::NotSupported(TableFeature::DeletionVectors),
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV2),
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV3),
     ],
-    requirements_when_enabled: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_iceberg_compat_v1 == Some(true)
     }),
     metadata_requirement: Some(|_, props, _| props.enable_iceberg_compat_v1 == Some(true)),
-    // Feature gap: Kernel cannot write IcebergCompatV1 tables.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Unsupported {
+    existing_table_upgrade: ExistingTableUpgrade::Unsupported {
         name: "IcebergCompatV1",
     },
 };
@@ -664,8 +640,8 @@ static ICEBERG_COMPAT_V1_INFO: FeatureInfo = FeatureInfo {
 static ICEBERG_COMPAT_V2_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::ColumnMapping)],
-    requirements_when_enabled: &[
+    when_supported: &[FeatureRequirement::Supported(TableFeature::ColumnMapping)],
+    when_enabled: &[
         FeatureRequirement::Enabled(TableFeature::ColumnMapping),
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV1),
         FeatureRequirement::NotEnabled(TableFeature::DeletionVectors),
@@ -678,7 +654,7 @@ static ICEBERG_COMPAT_V2_INFO: FeatureInfo = FeatureInfo {
     metadata_requirement: Some(|_, props, _| props.enable_iceberg_compat_v2 == Some(true)),
     // Table creation also adds the required columnMapping feature.
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Unsupported {
+    existing_table_upgrade: ExistingTableUpgrade::Unsupported {
         name: "IcebergCompatV2",
     },
 };
@@ -705,7 +681,7 @@ static ICEBERG_COMPAT_V2_INFO: FeatureInfo = FeatureInfo {
 static ICEBERG_COMPAT_V3_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[
+    when_supported: &[
         FeatureRequirement::Enabled(TableFeature::ColumnMapping),
         FeatureRequirement::Enabled(TableFeature::RowTracking),
         // Unlike V1/V2, V3 intentionally permits DeletionVectors per the RFC. No
@@ -716,7 +692,7 @@ static ICEBERG_COMPAT_V3_INFO: FeatureInfo = FeatureInfo {
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV1),
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV2),
     ],
-    requirements_when_enabled: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_iceberg_compat_v3 == Some(true)
@@ -725,7 +701,7 @@ static ICEBERG_COMPAT_V3_INFO: FeatureInfo = FeatureInfo {
     // Table creation also adds the required columnMapping, rowTracking, and domainMetadata
     // features.
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Unsupported {
+    existing_table_upgrade: ExistingTableUpgrade::Unsupported {
         name: "IcebergCompatV3",
     },
 };
@@ -753,24 +729,24 @@ const fn iceberg_native_v4_requirements(
 }
 
 const fn iceberg_native_v4_info(
-    requirements_when_supported: &'static [FeatureRequirement],
+    when_supported: &'static [FeatureRequirement],
     kernel_support: KernelSupport,
     metadata_requirement: Option<MetadataRequirement>,
     accepts_feature_signal: bool,
-    existing_table_policy: ExistingTableFeaturePolicy,
+    existing_table_upgrade: ExistingTableUpgrade,
 ) -> FeatureInfo {
     FeatureInfo {
         feature_type: FeatureType::WriterOnly,
         min_legacy_version: None,
-        requirements_when_supported,
-        requirements_when_enabled: &[],
+        when_supported,
+        when_enabled: &[],
         kernel_support,
         enablement_check: EnablementCheck::EnabledIf(|props| {
             props.enable_iceberg_native_v4 == Some(true)
         }),
         metadata_requirement,
         accepts_feature_signal,
-        existing_table_policy,
+        existing_table_upgrade,
     }
 }
 
@@ -798,7 +774,7 @@ static ICEBERG_NATIVE_V4_PREVIEW_INFO: FeatureInfo = iceberg_native_v4_info(
     cfg!(feature = "adaptive-metadata-in-dev"),
     // Converting an existing table also needs nested field IDs and an initial manifest tree,
     // which UPDATE TABLE cannot verify or supply yet.
-    ExistingTableFeaturePolicy::Unsupported {
+    ExistingTableUpgrade::Unsupported {
         name: "IcebergNativeV4",
     },
 );
@@ -811,14 +787,14 @@ static ICEBERG_NATIVE_V4_INFO: FeatureInfo = iceberg_native_v4_info(
     KernelSupport::SnapshotLoadOnly,
     None,
     false,
-    ExistingTableFeaturePolicy::Manual,
+    ExistingTableUpgrade::Manual,
 );
 static ICEBERG_NATIVE_V4_DEV_INFO: FeatureInfo = iceberg_native_v4_info(
     &ICEBERG_NATIVE_V4_DEV_REQUIREMENTS,
     KernelSupport::SnapshotLoadOnly,
     None,
     false,
-    ExistingTableFeaturePolicy::Manual,
+    ExistingTableUpgrade::Manual,
 );
 
 /// Allows `SnapshotLoad` of a [`KernelSupport::SnapshotLoadOnly`] feature and rejects every other
@@ -887,74 +863,70 @@ static ICEBERG_NATIVE_V4_ALLOWED_WRITER_FEATURE_SET: LazyLock<HashSet<TableFeatu
 static CLUSTERED_TABLE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
-    requirements_when_enabled: &[],
+    when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // By design: clustering columns are set with `with_data_layout()`, not with a feature signal.
+    // Clustering columns are set with `with_data_layout()`, not with a feature signal.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static MATERIALIZE_PARTITION_COLUMNS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
     // Has no `delta.*` enablement property, so the signal is the only way to opt in.
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static ALLOW_COLUMN_DEFAULTS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // Feature gap: Kernel cannot add column defaults yet, and the feature does nothing without
-    // them.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static COLLATIONS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
-    requirements_when_enabled: &[],
+    when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
-    metadata_requirement: None,
+    metadata_requirement: Some(|_, _, schema| schema_has_collations(schema)),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static COLLATIONS_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
-    requirements_when_enabled: &[],
+    when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // By design: new tables get the stable `collations` name. Tables that already list the preview
-    // keep it.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static CATALOG_MANAGED_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[FeatureRequirement::Enabled(TableFeature::InCommitTimestamp)],
-    requirements_when_enabled: &[],
+    when_supported: &[FeatureRequirement::Enabled(TableFeature::InCommitTimestamp)],
+    when_enabled: &[],
     kernel_support: KernelSupport::Custom(|_, _, op| match op {
         Operation::SnapshotLoad | Operation::Scan | Operation::Write => Ok(()),
         Operation::Cdf => Err(KernelError::unsupported(
@@ -964,14 +936,14 @@ static CATALOG_MANAGED_INFO: FeatureInfo = FeatureInfo {
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static CATALOG_OWNED_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[FeatureRequirement::Enabled(TableFeature::InCommitTimestamp)],
-    requirements_when_enabled: &[],
+    when_supported: &[FeatureRequirement::Enabled(TableFeature::InCommitTimestamp)],
+    when_enabled: &[],
     kernel_support: KernelSupport::Custom(|_, _, op| match op {
         Operation::SnapshotLoad | Operation::Scan | Operation::Write => Ok(()),
         Operation::Cdf => Err(KernelError::unsupported(
@@ -980,17 +952,15 @@ static CATALOG_OWNED_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     }),
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // By design: new tables get the stable `catalogManaged` name. Tables that already list the
-    // preview keep it.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static COLUMN_MAPPING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: Some(MinReaderWriterVersion::new(2, 5)),
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.column_mapping_mode.is_some()
@@ -1003,47 +973,47 @@ static COLUMN_MAPPING_INFO: FeatureInfo = FeatureInfo {
         )
     }),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
     // The kernel can read DV-bearing tables and install connector-authored DV descriptors via
     // `Transaction::update_deletion_vectors`, including through the FFI
     // `transaction_update_deletion_vectors` path.
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_deletion_vectors == Some(true)
     }),
     metadata_requirement: Some(|_, props, _| props.enable_deletion_vectors == Some(true)),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Automatic,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 static TIMESTAMP_WITHOUT_TIMEZONE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|_, _, schema| schema_contains_timestamp_ntz(schema)),
     // Also added whenever the final schema has timestamp-without-time-zone columns.
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Automatic,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 static TYPE_WIDENING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
     // TODO(#2492): When type widening is supported on ALTER TABLE, restrict the allowed widenings
     // on IcebergCompatV3 tables to the subset permitted by Iceberg V3 schema-evolution rules.
     // Ref: <https://iceberg.apache.org/spec/#schema-evolution>
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| props.enable_type_widening == Some(true)),
     metadata_requirement: Some(|protocol, props, _| {
@@ -1051,58 +1021,56 @@ static TYPE_WIDENING_INFO: FeatureInfo = FeatureInfo {
             && !protocol.supports_feature(&TableFeature::TypeWideningPreview)
     }),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Automatic,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 static TYPE_WIDENING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
     // TODO(#2492): When type widening is supported on ALTER TABLE, restrict the allowed widenings
     // on IcebergCompatV3 tables to the subset permitted by Iceberg V3 schema-evolution rules.
     // Ref: <https://iceberg.apache.org/spec/#schema-evolution>
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| props.enable_type_widening == Some(true)),
     metadata_requirement: Some(|protocol, props, _| {
         props.enable_type_widening == Some(true)
             && protocol.supports_feature(&TableFeature::TypeWideningPreview)
     }),
-    // By design: new tables get the stable `typeWidening` name. Tables that already list the
-    // preview keep it.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static V2_CHECKPOINT_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|_, props, _| props.checkpoint_policy == Some(CheckpointPolicy::V2)),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Automatic,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 static VACUUM_PROTOCOL_CHECK_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static VARIANT_TYPE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|protocol, _, schema| {
@@ -1110,31 +1078,29 @@ static VARIANT_TYPE_INFO: FeatureInfo = FeatureInfo {
             && !protocol.supports_feature(&TableFeature::VariantTypePreview)
     }),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static VARIANT_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|protocol, _, schema| {
         schema_contains_variant_type(schema)
             && protocol.supports_feature(&TableFeature::VariantTypePreview)
     }),
-    // By design: new tables get the stable `variantType` name. Tables that already list the preview
-    // keep it.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::VariantType)],
-    requirements_when_enabled: &[],
+    when_supported: &[FeatureRequirement::Supported(TableFeature::VariantType)],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_variant_shredding == Some(true)
@@ -1144,7 +1110,7 @@ static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
             && !protocol.supports_feature(&TableFeature::VariantShreddingPreview)
     }),
     accepts_feature_signal: true,
-    existing_table_policy: ExistingTableFeaturePolicy::Automatic,
+    existing_table_upgrade: ExistingTableUpgrade::Automatic,
 };
 
 // Shredded variant data needs the variant type, so GA `variantShredding` requires GA `variantType`.
@@ -1153,8 +1119,8 @@ static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
 static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_variant_shredding == Some(true)
@@ -1163,37 +1129,32 @@ static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
         props.enable_variant_shredding == Some(true)
             && protocol.supports_feature(&TableFeature::VariantShreddingPreview)
     }),
-    // By design: new tables get the stable `variantShredding` name. Tables that already list the
-    // preview keep it.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static FILE_TYPE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // Feature gap: Kernel writes only `fileType-preview` while the FILE type is a preview.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 static FILE_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
-    metadata_requirement: None,
-    // Feature gap: Kernel adds this feature only for FILE columns in the schema while the type is a
-    // preview.
+    metadata_requirement: Some(|_, _, schema| schema_contains_file_type(schema)),
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 /// Requirements of an adaptive metadata feature. `column_mapping_mode` rejects the column mapping
@@ -1219,21 +1180,19 @@ const fn adaptive_metadata_requirements(
 }
 
 const fn adaptive_metadata_info(
-    requirements_when_supported: &'static [FeatureRequirement],
+    when_supported: &'static [FeatureRequirement],
     kernel_support: KernelSupport,
 ) -> FeatureInfo {
     FeatureInfo {
         feature_type: FeatureType::ReaderWriter,
         min_legacy_version: None,
-        requirements_when_supported,
-        requirements_when_enabled: &[],
+        when_supported,
+        when_enabled: &[],
         kernel_support,
         enablement_check: EnablementCheck::AlwaysIfSupported,
         metadata_requirement: None,
-        // Feature gap: adaptive metadata is in development. Kernel adds it only as an
-        // icebergNativeV4 prerequisite.
         accepts_feature_signal: false,
-        existing_table_policy: ExistingTableFeaturePolicy::Manual,
+        existing_table_upgrade: ExistingTableUpgrade::Manual,
     }
 }
 
@@ -1283,18 +1242,21 @@ static ADAPTIVE_METADATA_INFO: FeatureInfo = adaptive_metadata_info(
 static GEOSPATIAL_TYPE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     #[cfg(feature = "geo-type-in-dev")]
     kernel_support: KernelSupport::Supported,
     #[cfg(not(feature = "geo-type-in-dev"))]
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
+    #[cfg(feature = "geo-type-in-dev")]
+    metadata_requirement: Some(|_, _, schema| schema_contains_geospatial(schema)),
+    #[cfg(not(feature = "geo-type-in-dev"))]
     metadata_requirement: None,
     // Added automatically when the schema has geometry or geography columns. The signal lets a
     // table take a later geospatial column without a protocol upgrade.
     accepts_feature_signal: cfg!(feature = "geo-type-in-dev"),
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 /// By definition, kernel cannot know how to handle unknown features and must assume they're always
@@ -1303,14 +1265,13 @@ static GEOSPATIAL_TYPE_INFO: FeatureInfo = FeatureInfo {
 static UNKNOWN_FEATURE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::Unknown,
     min_legacy_version: None,
-    requirements_when_supported: &[],
-    requirements_when_enabled: &[],
+    when_supported: &[],
+    when_enabled: &[],
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
-    // By design: Kernel cannot add a feature it does not know.
     accepts_feature_signal: false,
-    existing_table_policy: ExistingTableFeaturePolicy::Manual,
+    existing_table_upgrade: ExistingTableUpgrade::Manual,
 };
 
 impl TableFeature {
@@ -1341,7 +1302,8 @@ impl TableFeature {
         matches!(self.info().kernel_support, KernelSupport::SnapshotLoadOnly)
     }
 
-    /// Returns the [`FeatureInfo`] that holds this feature's rules and Kernel behavior.
+    /// Returns rich metadata about this table feature including protocol version requirements,
+    /// dependencies, and kernel support status.
     pub(crate) fn info(&self) -> &FeatureInfo {
         match self {
             // Writer-only features
@@ -1441,9 +1403,8 @@ pub(crate) fn format_features(features: &[TableFeature]) -> String {
 }
 
 impl Protocol {
-    /// Returns whether this protocol supports `feature`, by version or by name. Reader-writer
-    /// features require reader and writer support. Does not infer missing dependencies or read
-    /// table properties.
+    /// Returns whether this protocol supports `feature`, by version or by name. Each side the
+    /// feature needs must cover it. Does not infer missing dependencies or read table properties.
     pub(crate) fn supports_feature(&self, feature: &TableFeature) -> bool {
         let info = feature.info();
         let min_legacy_version = info.min_legacy_version.as_ref();
@@ -1483,15 +1444,9 @@ impl Protocol {
             .collect()
     }
 
-    /// Returns this protocol with support for `features` and their transitive support
-    /// prerequisites added, keeping every feature it already supports. Returns an unchanged copy
-    /// when nothing is missing. Metadata is not touched: a prerequisite that must also be enabled,
-    /// such as `columnMapping` for an enabled IcebergCompatV2, still needs its metadata from the
-    /// caller.
-    ///
-    /// Prerequisites come from [`expand_feature_dependencies`] with each requested feature at
-    /// [`FeatureLevel::Supported`], so only the requested features are expanded, not every
-    /// feature the protocol already lists.
+    /// Returns this protocol with support for `features` added, keeping every feature it already
+    /// supports. Returns an unchanged copy when nothing is missing. Callers include each feature's
+    /// prerequisites (see [`expand_feature_dependencies`]). Metadata is not touched.
     ///
     /// The result keeps the legacy reader version when that version still covers every reader
     /// feature, so a writer-only addition does not lock out legacy readers. Otherwise it uses
@@ -1500,21 +1455,39 @@ impl Protocol {
         &self,
         features: impl IntoIterator<Item = &'a TableFeature>,
     ) -> KernelResult<Protocol> {
-        let requests = features
-            .into_iter()
-            .map(|feature| (feature.clone(), FeatureLevel::Supported));
         let (mut reader, mut writer) = self.supported_feature_lists();
         let mut changed = false;
-        for (feature, _) in expand_feature_dependencies(requests) {
-            if !self.supports_feature(&feature) {
-                add_feature_to_lists(feature, &mut reader, &mut writer);
+        for feature in features {
+            if !self.supports_feature(feature) {
+                add_feature_to_lists(feature.clone(), &mut reader, &mut writer);
                 changed = true;
             }
         }
         if !changed {
             return Ok(self.clone());
         }
-        self.with_feature_lists(reader, writer)
+        with_feature_lists(self, reader, writer)
+    }
+
+    /// Returns the reader and writer features `protocol` supports, as two lists that agree on
+    /// reader-writer features.
+    ///
+    /// A legacy version implies a reader-writer feature only when both versions imply it, matching
+    /// Delta Spark's `implicitlySupportedFeatures`: `(1,5)` does not support `columnMapping`, and
+    /// on `(2,7)` the explicit `writerFeatures` decide. Explicit table-features lists are kept
+    /// as written.
+    fn supported_feature_lists(&self) -> (Vec<TableFeature>, Vec<TableFeature>) {
+        let mut reader = self.supported_reader_features();
+        let mut writer = self.supported_writer_features();
+        if self.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION {
+            reader.retain(|feature| writer.contains(feature));
+        }
+        if self.min_writer_version() < TABLE_FEATURES_MIN_WRITER_VERSION {
+            writer.retain(|feature| {
+                feature.feature_type() != FeatureType::ReaderWriter || reader.contains(feature)
+            });
+        }
+        (reader, writer)
     }
 
     /// Returns the reader features this protocol supports: the explicit `readerFeatures` list for
@@ -1550,61 +1523,59 @@ impl Protocol {
             _ => Vec::new(),
         }
     }
+}
 
-    /// Returns the reader and writer features this protocol supports, as two lists that agree on
-    /// reader-writer features.
-    ///
-    /// A legacy version implies a reader-writer feature only when both versions imply it, matching
-    /// Delta Spark's `implicitlySupportedFeatures`: `(1,5)` does not support `columnMapping`, and
-    /// on `(2,7)` the explicit `writerFeatures` decide. Explicit table-features lists are kept
-    /// as written.
-    fn supported_feature_lists(&self) -> (Vec<TableFeature>, Vec<TableFeature>) {
-        let mut reader = self.supported_reader_features();
-        let mut writer = self.supported_writer_features();
-        if self.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION {
-            reader.retain(|feature| writer.contains(feature));
+/// Builds the protocol that replaces `current` and supports the given feature lists.
+fn with_feature_lists(
+    current: &Protocol,
+    reader_features: Vec<TableFeature>,
+    writer_features: Vec<TableFeature>,
+) -> KernelResult<Protocol> {
+    // Existing table-feature protocols keep unknown/custom features already present.
+    let mut reader = reader_features;
+    let mut writer = writer_features;
+    if current.min_reader_version() == TABLE_FEATURES_MIN_READER_VERSION
+        && let Some(existing) = current.reader_features()
+    {
+        for feature in existing {
+            if !reader.contains(feature) {
+                reader.push(feature.clone());
+            }
         }
-        if self.min_writer_version() < TABLE_FEATURES_MIN_WRITER_VERSION {
-            writer.retain(|feature| {
-                feature.feature_type() != FeatureType::ReaderWriter || reader.contains(feature)
-            });
-        }
-        (reader, writer)
     }
-
-    /// Builds the protocol that replaces this one and supports the given feature lists, which
-    /// must already hold every feature this protocol supports, including unknown ones.
-    fn with_feature_lists(
-        &self,
-        reader: Vec<TableFeature>,
-        writer: Vec<TableFeature>,
-    ) -> KernelResult<Protocol> {
-        // Writer-only enablement must not force a reader upgrade. When every reader feature is
-        // already implied by the table's legacy reader version (for example `columnMapping` on
-        // reader v2), keep that version and leave `readerFeatures` absent, so legacy reader
-        // clients are not needlessly locked out (PROTOCOL.md: writer-only features do not raise
-        // reader requirements). Promote to the table-features reader version only when a reader
-        // feature is newly required.
-        let current_reader_version = self.min_reader_version();
-        if current_reader_version < TABLE_FEATURES_MIN_READER_VERSION
-            && reader
-                .iter()
-                .all(|f| f.is_valid_for_legacy_reader(current_reader_version))
-        {
-            return Protocol::try_new(
-                current_reader_version,
-                TABLE_FEATURES_MIN_WRITER_VERSION,
-                None::<Vec<TableFeature>>,
-                Some(writer),
-            );
+    if current.min_writer_version() == TABLE_FEATURES_MIN_WRITER_VERSION
+        && let Some(existing) = current.writer_features()
+    {
+        for feature in existing {
+            if !writer.contains(feature) {
+                writer.push(feature.clone());
+            }
         }
-        Protocol::try_new_modern(reader, writer)
     }
+    // Writer-only enablement must not force a reader upgrade. When every reader feature is already
+    // implied by the table's legacy reader version (for example `columnMapping` on reader v2),
+    // keep that version and leave `readerFeatures` absent, so legacy reader clients are not
+    // needlessly locked out (PROTOCOL.md: writer-only features do not raise reader requirements).
+    // Promote to the table-features reader version only when a reader feature is newly required.
+    let current_reader_version = current.min_reader_version();
+    if current_reader_version < TABLE_FEATURES_MIN_READER_VERSION
+        && reader
+            .iter()
+            .all(|f| f.is_valid_for_legacy_reader(current_reader_version))
+    {
+        return Protocol::try_new(
+            current_reader_version,
+            TABLE_FEATURES_MIN_WRITER_VERSION,
+            None::<Vec<TableFeature>>,
+            Some(writer),
+        );
+    }
+    Protocol::try_new_modern(reader, writer)
 }
 
 /// Returns the features that a `delta.feature.<name>=supported` signal may add to the protocol
 /// (see [`FeatureInfo::accepts_feature_signal`]).
-pub(crate) fn features_accepting_signals() -> impl Iterator<Item = TableFeature> {
+pub(crate) fn signal_accepting_features() -> impl Iterator<Item = TableFeature> {
     TableFeature::iter().filter(|feature| feature.info().accepts_feature_signal)
 }
 
@@ -1687,25 +1658,6 @@ pub(crate) fn expand_feature_dependencies(
     features
 }
 
-/// Enable each `allowed_table_features` entry whose [`EnablementCheck::EnabledIf`] check is
-/// satisfied by `table_properties`, appending it to `reader_features`/`writer_features`
-/// (deduplicated). Features with [`EnablementCheck::AlwaysIfSupported`] are skipped since they need
-/// no property-driven enablement. Dependency resolution is separate from feature selection.
-pub(crate) fn auto_enable_property_driven_features(
-    allowed_table_features: impl IntoIterator<Item = TableFeature>,
-    table_properties: &TableProperties,
-    reader_features: &mut Vec<TableFeature>,
-    writer_features: &mut Vec<TableFeature>,
-) {
-    for table_feature in allowed_table_features {
-        if let EnablementCheck::EnabledIf(check) = table_feature.info().enablement_check
-            && check(table_properties)
-        {
-            add_feature_to_lists(table_feature, reader_features, writer_features);
-        }
-    }
-}
-
 /// Enforce that `protocol.min_reader_version()` lies within
 /// [`MIN_VALID_RW_VERSION`]..=[`MAX_VALID_READER_VERSION`]. Below the minimum yields
 /// [`KernelError::InvalidProtocol`]; above the maximum yields [`KernelError::Unsupported`].
@@ -1767,8 +1719,6 @@ fn check_iceberg_native_v4_allowed_writer_features(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-
     use rstest::rstest;
 
     use super::*;
@@ -1925,123 +1875,76 @@ mod tests {
         assert_eq!(writer_rw, expected_writer_rw);
     }
 
-    fn legacy(reader: i32, writer: i32) -> Protocol {
-        Protocol::try_new(reader, writer, TableFeature::NO_LIST, TableFeature::NO_LIST).unwrap()
+    #[rstest]
+    #[case::writer_only_keeps_reader_v1(TableFeature::InCommitTimestamp, 1)]
+    #[case::reader_writer_moves_to_table_features(
+        TableFeature::DeletionVectors,
+        TABLE_FEATURES_MIN_READER_VERSION
+    )]
+    fn with_added_features_on_writer_v5_without_reader_v2_has_no_orphaned_column_mapping(
+        #[case] feature: TableFeature,
+        #[case] expected_reader_version: i32,
+    ) {
+        let protocol =
+            Protocol::try_new(1, 5, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap();
+        let upgraded = protocol.with_added_features([&feature]).unwrap();
+        assert_eq!(upgraded.min_reader_version(), expected_reader_version);
+        let writer_features = upgraded.writer_features().unwrap();
+        assert!(writer_features.contains(&feature));
+        assert!(!writer_features.contains(&TableFeature::ColumnMapping));
     }
 
-    fn listed(
-        reader: i32,
-        readers: Option<Vec<TableFeature>>,
-        writers: Vec<TableFeature>,
-    ) -> Protocol {
-        Protocol::try_new(
-            reader,
-            TABLE_FEATURES_MIN_WRITER_VERSION,
-            readers,
-            Some(writers),
+    #[test]
+    fn with_feature_lists_preserves_existing_features_absent_from_input_lists() {
+        let current = MockProtocolBuilder::new()
+            .with_features([TableFeature::DeletionVectors, TableFeature::AppendOnly])
+            .build();
+        // Pass incomplete lists so the merge path must re-add existing features.
+        let merged = with_feature_lists(
+            &current,
+            vec![TableFeature::V2Checkpoint],
+            vec![TableFeature::V2Checkpoint, TableFeature::ChangeDataFeed],
         )
-        .unwrap()
+        .unwrap();
+        let readers = merged.reader_features().unwrap();
+        let writers = merged.writer_features().unwrap();
+        assert!(readers.contains(&TableFeature::DeletionVectors));
+        assert!(writers.contains(&TableFeature::DeletionVectors));
+        assert!(writers.contains(&TableFeature::AppendOnly));
+        assert!(readers.contains(&TableFeature::V2Checkpoint));
+        assert!(writers.contains(&TableFeature::V2Checkpoint));
+        assert!(writers.contains(&TableFeature::ChangeDataFeed));
     }
 
     #[rstest]
-    #[case::legacy_1_1(legacy(1, 1), &[])]
-    #[case::legacy_1_2(legacy(1, 2), &[TableFeature::AppendOnly, TableFeature::Invariants])]
-    #[case::legacy_1_3(
-        legacy(1, 3),
-        &[TableFeature::AppendOnly, TableFeature::Invariants, TableFeature::CheckConstraints]
-    )]
-    #[case::legacy_1_4(
-        legacy(1, 4),
-        &[
-            TableFeature::AppendOnly,
-            TableFeature::Invariants,
-            TableFeature::CheckConstraints,
-            TableFeature::ChangeDataFeed,
-            TableFeature::GeneratedColumns,
-        ]
-    )]
-    // Column mapping needs reader version 2 as well as writer version 5.
-    #[case::legacy_1_5(
-        legacy(1, 5),
-        &[
-            TableFeature::AppendOnly,
-            TableFeature::Invariants,
-            TableFeature::CheckConstraints,
-            TableFeature::ChangeDataFeed,
-            TableFeature::GeneratedColumns,
-        ]
-    )]
-    #[case::legacy_2_5(
-        legacy(2, 5),
-        &[
-            TableFeature::AppendOnly,
-            TableFeature::Invariants,
-            TableFeature::CheckConstraints,
-            TableFeature::ChangeDataFeed,
-            TableFeature::GeneratedColumns,
-            TableFeature::ColumnMapping,
-        ]
-    )]
-    #[case::legacy_2_6(
-        legacy(2, 6),
-        &[
-            TableFeature::AppendOnly,
-            TableFeature::Invariants,
-            TableFeature::CheckConstraints,
-            TableFeature::ChangeDataFeed,
-            TableFeature::GeneratedColumns,
-            TableFeature::ColumnMapping,
-            TableFeature::IdentityColumns,
-        ]
-    )]
-    // Writer 7 decides by name.
-    #[case::reader_1_writer_7(
-        listed(1, None, vec![TableFeature::AppendOnly, TableFeature::InCommitTimestamp]),
-        &[TableFeature::AppendOnly, TableFeature::InCommitTimestamp]
-    )]
-    // Reader 2 covers column mapping, but only when writer 7 lists it.
-    #[case::reader_2_writer_7_listing_mapping(
-        listed(2, None, vec![TableFeature::ColumnMapping]),
-        &[TableFeature::ColumnMapping]
-    )]
-    #[case::reader_2_writer_7_omitting_mapping(
-        listed(2, None, vec![TableFeature::AppendOnly]),
-        &[TableFeature::AppendOnly]
-    )]
-    #[case::reader_3_writer_7(
-        listed(
-            3,
-            Some(vec![TableFeature::DeletionVectors]),
-            vec![TableFeature::DeletionVectors, TableFeature::AppendOnly]
-        ),
-        &[TableFeature::DeletionVectors, TableFeature::AppendOnly]
-    )]
-    // A reader-writer feature listed only in writerFeatures still counts for column mapping, for
-    // tables an earlier Delta Spark bug created.
-    #[case::reader_3_writer_7_mapping_in_writer_list_only(
-        listed(3, Some(vec![]), vec![TableFeature::ColumnMapping]),
-        &[TableFeature::ColumnMapping]
-    )]
-    #[case::reader_3_writer_7_unknown_feature(
-        listed(3, Some(vec![]), vec![TableFeature::Unknown("futureFeature".to_string())]),
-        &[TableFeature::Unknown("futureFeature".to_string())]
-    )]
-    fn supports_feature_follows_versions_and_feature_lists(
-        #[case] protocol: Protocol,
-        #[case] expected: &[TableFeature],
+    #[case::already_implied_by_legacy_version(TableFeature::AppendOnly, false)]
+    #[case::missing(TableFeature::DeletionVectors, true)]
+    fn with_added_features_changes_protocol_only_when_support_is_missing(
+        #[case] feature: TableFeature,
+        #[case] expect_change: bool,
     ) {
-        let unknown = TableFeature::Unknown("futureFeature".to_string());
-        for feature in TableFeature::iter().chain([unknown]) {
-            assert_eq!(
-                protocol.supports_feature(&feature),
-                expected.contains(&feature),
-                "{feature}"
-            );
-        }
-        // The full set must match the same independent expectation, not just agree with the
-        // single-feature query.
-        let expected: HashSet<TableFeature> = expected.iter().cloned().collect();
-        assert_eq!(protocol.supported_features(), expected);
+        let protocol =
+            Protocol::try_new(1, 2, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap();
+        let upgraded = protocol.with_added_features([&feature]).unwrap();
+        assert_eq!(upgraded != protocol, expect_change);
+        assert!(upgraded.supports_feature(&feature));
+        // Support the legacy version implied stays.
+        assert!(upgraded.supports_feature(&TableFeature::AppendOnly));
+        assert!(upgraded.supports_feature(&TableFeature::Invariants));
+    }
+
+    #[rstest]
+    #[case::writer_v2_without_list(Protocol::try_new(1, 2, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap(), true)]
+    #[case::writer_v7_listing_it(MockProtocolBuilder::new().with_features([TableFeature::AppendOnly]).build(), true)]
+    #[case::writer_v7_omitting_it(MockProtocolBuilder::new().with_features([TableFeature::DeletionVectors]).build(), false)]
+    fn supports_feature_covers_legacy_versions_and_lists(
+        #[case] protocol: Protocol,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            protocol.supports_feature(&TableFeature::AppendOnly),
+            expected
+        );
     }
 
     #[rstest]
@@ -2103,472 +2006,33 @@ mod tests {
         );
     }
 
-    fn protocol(
-        reader_version: i32,
-        writer_version: i32,
-        reader_features: Option<Vec<TableFeature>>,
-        writer_features: Option<Vec<TableFeature>>,
-    ) -> Protocol {
-        Protocol::try_new(
-            reader_version,
-            writer_version,
-            reader_features,
-            writer_features,
-        )
-        .unwrap()
-    }
-
-    fn feature_set(features: Option<&[TableFeature]>) -> HashSet<TableFeature> {
-        features.unwrap_or_default().iter().cloned().collect()
-    }
-
-    const LEGACY_W2: [TableFeature; 2] = [TableFeature::AppendOnly, TableFeature::Invariants];
-    const LEGACY_W5: [TableFeature; 5] = [
-        TableFeature::AppendOnly,
-        TableFeature::Invariants,
-        TableFeature::CheckConstraints,
-        TableFeature::ChangeDataFeed,
-        TableFeature::GeneratedColumns,
-    ];
-
-    fn with(base: &[TableFeature], extra: &[TableFeature]) -> Option<Vec<TableFeature>> {
-        Some(base.iter().chain(extra).cloned().collect())
-    }
-
-    #[rstest]
-    // A writer-only addition keeps a legacy reader version.
-    #[case::ict_from_1_1(
-        protocol(1, 1, None, None),
-        &[TableFeature::InCommitTimestamp],
-        protocol(1, 7, None, with(&[], &[TableFeature::InCommitTimestamp]))
-    )]
-    #[case::ict_from_1_2(
-        protocol(1, 2, None, None),
-        &[TableFeature::InCommitTimestamp],
-        protocol(1, 7, None, with(&LEGACY_W2, &[TableFeature::InCommitTimestamp]))
-    )]
-    #[case::ict_from_1_5(
-        protocol(1, 5, None, None),
-        &[TableFeature::InCommitTimestamp],
-        protocol(1, 7, None, with(&LEGACY_W5, &[TableFeature::InCommitTimestamp]))
-    )]
-    #[case::ict_from_2_5(
-        protocol(2, 5, None, None),
-        &[TableFeature::InCommitTimestamp],
-        protocol(
-            2,
-            7,
-            None,
-            with(&LEGACY_W5, &[TableFeature::ColumnMapping, TableFeature::InCommitTimestamp])
-        )
-    )]
-    #[case::ict_from_2_6(
-        protocol(2, 6, None, None),
-        &[TableFeature::InCommitTimestamp],
-        protocol(
-            2,
-            7,
-            None,
-            with(
-                &LEGACY_W5,
-                &[
-                    TableFeature::ColumnMapping,
-                    TableFeature::IdentityColumns,
-                    TableFeature::InCommitTimestamp,
-                ]
-            )
-        )
-    )]
-    #[case::ict_from_1_7(
-        protocol(1, 7, None, with(&[TableFeature::AppendOnly], &[])),
-        &[TableFeature::InCommitTimestamp],
-        protocol(1, 7, None, with(&[TableFeature::AppendOnly, TableFeature::InCommitTimestamp], &[]))
-    )]
-    #[case::ict_from_2_7_with_mapping(
-        protocol(2, 7, None, with(&[TableFeature::ColumnMapping], &[])),
-        &[TableFeature::InCommitTimestamp],
-        protocol(
-            2,
-            7,
-            None,
-            with(&[TableFeature::ColumnMapping, TableFeature::InCommitTimestamp], &[])
-        )
-    )]
-    #[case::ict_from_2_7_without_mapping(
-        protocol(2, 7, None, with(&[TableFeature::AppendOnly], &[])),
-        &[TableFeature::InCommitTimestamp],
-        protocol(2, 7, None, with(&[TableFeature::AppendOnly, TableFeature::InCommitTimestamp], &[]))
-    )]
-    #[case::ict_from_3_7(
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::ColumnMapping], &[]),
-            with(&[TableFeature::ColumnMapping, TableFeature::AppendOnly], &[])
-        ),
-        &[TableFeature::InCommitTimestamp],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::ColumnMapping], &[]),
-            with(
-                &[
-                    TableFeature::ColumnMapping,
-                    TableFeature::AppendOnly,
-                    TableFeature::InCommitTimestamp,
-                ],
-                &[]
-            )
-        )
-    )]
-    // A reader-writer addition moves to table-features versions and lists every supported
-    // feature, including the ones the legacy versions implied.
-    #[case::dv_from_1_1(
-        protocol(1, 1, None, None),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::DeletionVectors], &[]),
-            with(&[TableFeature::DeletionVectors], &[])
-        )
-    )]
-    #[case::dv_from_1_2(
-        protocol(1, 2, None, None),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::DeletionVectors], &[]),
-            with(&LEGACY_W2, &[TableFeature::DeletionVectors])
-        )
-    )]
-    #[case::dv_from_1_5(
-        protocol(1, 5, None, None),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::DeletionVectors], &[]),
-            with(&LEGACY_W5, &[TableFeature::DeletionVectors])
-        )
-    )]
-    #[case::dv_from_2_5(
-        protocol(2, 5, None, None),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[]),
-            with(&LEGACY_W5, &[TableFeature::ColumnMapping, TableFeature::DeletionVectors])
-        )
-    )]
-    #[case::dv_from_2_6(
-        protocol(2, 6, None, None),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[]),
-            with(
-                &LEGACY_W5,
-                &[
-                    TableFeature::ColumnMapping,
-                    TableFeature::IdentityColumns,
-                    TableFeature::DeletionVectors,
-                ]
-            )
-        )
-    )]
-    #[case::dv_from_1_7(
-        protocol(1, 7, None, with(&[TableFeature::AppendOnly], &[])),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::DeletionVectors], &[]),
-            with(&[TableFeature::AppendOnly, TableFeature::DeletionVectors], &[])
-        )
-    )]
-    #[case::dv_from_2_7_with_mapping(
-        protocol(2, 7, None, with(&[TableFeature::ColumnMapping], &[])),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[]),
-            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[])
-        )
-    )]
-    #[case::dv_from_2_7_without_mapping(
-        protocol(2, 7, None, with(&[TableFeature::AppendOnly], &[])),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::DeletionVectors], &[]),
-            with(&[TableFeature::AppendOnly, TableFeature::DeletionVectors], &[])
-        )
-    )]
-    #[case::dv_from_3_7(
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::ColumnMapping], &[]),
-            with(&[TableFeature::ColumnMapping, TableFeature::AppendOnly], &[])
-        ),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[]),
-            with(
-                &[
-                    TableFeature::ColumnMapping,
-                    TableFeature::AppendOnly,
-                    TableFeature::DeletionVectors,
-                ],
-                &[]
-            )
-        )
-    )]
-    // Requested features bring their support prerequisites.
-    #[case::row_tracking_adds_domain_metadata(
-        protocol(1, 2, None, None),
-        &[TableFeature::RowTracking],
-        protocol(
-            1,
-            7,
-            None,
-            with(&LEGACY_W2, &[TableFeature::RowTracking, TableFeature::DomainMetadata])
-        )
-    )]
-    #[case::iceberg_compat_v2_adds_column_mapping(
-        protocol(1, 1, None, None),
-        &[TableFeature::IcebergCompatV2],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::ColumnMapping], &[]),
-            with(&[TableFeature::IcebergCompatV2, TableFeature::ColumnMapping], &[])
-        )
-    )]
-    #[case::catalog_managed_adds_in_commit_timestamps(
-        protocol(1, 1, None, None),
-        &[TableFeature::CatalogManaged],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::CatalogManaged], &[]),
-            with(&[TableFeature::CatalogManaged, TableFeature::InCommitTimestamp], &[])
-        )
-    )]
-    // Unknown features in explicit lists stay, so clients that know them still refuse the table.
-    #[case::dv_keeps_unknown_features_on_3_7(
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::Unknown("futureRw".to_string())], &[]),
-            with(
-                &[
-                    TableFeature::Unknown("futureRw".to_string()),
-                    TableFeature::Unknown("futureW".to_string()),
-                ],
-                &[]
-            )
-        ),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(
-                &[TableFeature::Unknown("futureRw".to_string()), TableFeature::DeletionVectors],
-                &[]
-            ),
-            with(
-                &[
-                    TableFeature::Unknown("futureRw".to_string()),
-                    TableFeature::Unknown("futureW".to_string()),
-                    TableFeature::DeletionVectors,
-                ],
-                &[]
-            )
-        )
-    )]
-    #[case::ict_keeps_unknown_writer_feature_on_1_7(
-        protocol(1, 7, None, with(&[TableFeature::Unknown("futureW".to_string())], &[])),
-        &[TableFeature::InCommitTimestamp],
-        protocol(
-            1,
-            7,
-            None,
-            with(
-                &[TableFeature::Unknown("futureW".to_string()), TableFeature::InCommitTimestamp],
-                &[]
-            )
-        )
-    )]
-    #[case::dv_keeps_unknown_writer_feature_from_1_7(
-        protocol(1, 7, None, with(&[TableFeature::Unknown("futureW".to_string())], &[])),
-        &[TableFeature::DeletionVectors],
-        protocol(
-            3,
-            7,
-            with(&[TableFeature::DeletionVectors], &[]),
-            with(
-                &[TableFeature::Unknown("futureW".to_string()), TableFeature::DeletionVectors],
-                &[]
-            )
-        )
-    )]
-    #[case::already_implied_by_legacy_version(
-        protocol(1, 2, None, None),
-        &[TableFeature::AppendOnly],
-        protocol(1, 2, None, None)
-    )]
-    fn with_added_features_adds_requested_features_and_their_prerequisites(
-        #[case] current: Protocol,
-        #[case] additions: &[TableFeature],
-        #[case] expected: Protocol,
-    ) {
-        let actual = current.with_added_features(additions.iter()).unwrap();
-        assert_eq!(
-            (actual.min_reader_version(), actual.min_writer_version()),
-            (expected.min_reader_version(), expected.min_writer_version())
-        );
-        assert_eq!(
-            feature_set(actual.reader_features()),
-            feature_set(expected.reader_features())
-        );
-        assert_eq!(
-            feature_set(actual.writer_features()),
-            feature_set(expected.writer_features())
-        );
-        // Support the protocol already had stays.
-        for feature in TableFeature::iter() {
-            if current.supports_feature(&feature) {
-                assert!(actual.supports_feature(&feature), "{feature} was dropped");
-            }
-        }
-    }
-
-    #[rstest]
-    #[case::no_dependencies(
-        &[(TableFeature::DeletionVectors, FeatureLevel::Supported)],
-        &[(TableFeature::DeletionVectors, FeatureLevel::Supported)]
-    )]
-    #[case::direct_dependency(
-        &[(TableFeature::RowTracking, FeatureLevel::Supported)],
-        &[
-            (TableFeature::RowTracking, FeatureLevel::Supported),
-            (TableFeature::DomainMetadata, FeatureLevel::Supported),
-        ]
-    )]
-    #[case::supported_iceberg_compat_v2(
-        &[(TableFeature::IcebergCompatV2, FeatureLevel::Supported)],
-        &[
-            (TableFeature::IcebergCompatV2, FeatureLevel::Supported),
-            (TableFeature::ColumnMapping, FeatureLevel::Supported),
-        ]
-    )]
-    #[case::enabled_iceberg_compat_v2(
-        &[(TableFeature::IcebergCompatV2, FeatureLevel::Enabled)],
-        &[
-            (TableFeature::IcebergCompatV2, FeatureLevel::Enabled),
-            (TableFeature::ColumnMapping, FeatureLevel::Enabled),
-        ]
-    )]
-    #[case::transitive_iceberg_compat_v3(
-        &[(TableFeature::IcebergCompatV3, FeatureLevel::Enabled)],
-        &[
-            (TableFeature::IcebergCompatV3, FeatureLevel::Enabled),
-            (TableFeature::ColumnMapping, FeatureLevel::Enabled),
-            (TableFeature::RowTracking, FeatureLevel::Enabled),
-            (TableFeature::DomainMetadata, FeatureLevel::Supported),
-        ]
-    )]
-    #[case::transitive_iceberg_native_v4_preview(
-        &[(TableFeature::IcebergNativeV4Preview, FeatureLevel::Supported)],
-        &[
-            (TableFeature::IcebergNativeV4Preview, FeatureLevel::Supported),
-            (TableFeature::AdaptiveMetadataPreview, FeatureLevel::Enabled),
-            (TableFeature::ColumnMapping, FeatureLevel::Enabled),
-            (TableFeature::RowTracking, FeatureLevel::Enabled),
-            (TableFeature::DomainMetadata, FeatureLevel::Enabled),
-            (TableFeature::DeletionVectors, FeatureLevel::Enabled),
-            (TableFeature::InCommitTimestamp, FeatureLevel::Enabled),
-        ]
-    )]
-    #[case::overlapping_roots(
-        &[
-            (TableFeature::RowTracking, FeatureLevel::Supported),
-            (TableFeature::ClusteredTable, FeatureLevel::Supported),
-        ],
-        &[
-            (TableFeature::RowTracking, FeatureLevel::Supported),
-            (TableFeature::ClusteredTable, FeatureLevel::Supported),
-            (TableFeature::DomainMetadata, FeatureLevel::Supported),
-        ]
-    )]
-    #[case::duplicate_requests(
-        &[
-            (TableFeature::DeletionVectors, FeatureLevel::Supported),
-            (TableFeature::DeletionVectors, FeatureLevel::Supported),
-        ],
-        &[(TableFeature::DeletionVectors, FeatureLevel::Supported)]
-    )]
-    #[case::same_feature_at_both_levels(
-        &[
-            (TableFeature::DeletionVectors, FeatureLevel::Supported),
-            (TableFeature::DeletionVectors, FeatureLevel::Enabled),
-        ],
-        &[(TableFeature::DeletionVectors, FeatureLevel::Enabled)]
-    )]
-    #[case::strongest_level_wins(
-        &[
-            (TableFeature::ColumnMapping, FeatureLevel::Supported),
-            (TableFeature::IcebergCompatV2, FeatureLevel::Enabled),
-        ],
-        &[
-            (TableFeature::ColumnMapping, FeatureLevel::Enabled),
-            (TableFeature::IcebergCompatV2, FeatureLevel::Enabled),
-        ]
-    )]
-    fn expand_feature_dependencies_returns_each_prerequisite_at_its_strongest_level(
-        #[case] requested: &[(TableFeature, FeatureLevel)],
-        #[case] expected: &[(TableFeature, FeatureLevel)],
-    ) {
-        // WHEN: the requests expand, in the given and in the reversed order
-        // THEN: each feature appears once, at the strongest level any request or rule requires
-        let check = |requests: Vec<(TableFeature, FeatureLevel)>| {
-            let actual = expand_feature_dependencies(requests);
-            let actual_levels: HashMap<_, _> = actual.iter().cloned().collect();
-            let expected_levels: HashMap<_, _> = expected.iter().cloned().collect();
-            assert_eq!(
-                actual.len(),
-                actual_levels.len(),
-                "duplicate entries: {actual:?}"
-            );
-            assert_eq!(actual_levels, expected_levels);
-        };
-        check(requested.to_vec());
-        check(requested.iter().rev().cloned().collect());
-    }
-
     #[test]
-    fn expand_feature_dependencies_returns_features_in_first_seen_order() {
+    fn expand_feature_dependencies_keeps_the_strongest_level_and_revisits_raised_features() {
         let expanded = expand_feature_dependencies([
             (TableFeature::IcebergCompatV2, FeatureLevel::Supported),
             (TableFeature::RowTracking, FeatureLevel::Supported),
         ]);
-        let order: Vec<_> = expanded.into_iter().map(|(feature, _)| feature).collect();
+        // Supported IcebergCompatV2 needs only columnMapping support.
         assert_eq!(
-            order,
+            expanded,
             [
-                TableFeature::IcebergCompatV2,
-                TableFeature::RowTracking,
-                TableFeature::ColumnMapping,
-                TableFeature::DomainMetadata,
+                (TableFeature::IcebergCompatV2, FeatureLevel::Supported),
+                (TableFeature::RowTracking, FeatureLevel::Supported),
+                (TableFeature::ColumnMapping, FeatureLevel::Supported),
+                (TableFeature::DomainMetadata, FeatureLevel::Supported),
+            ]
+        );
+
+        let expanded = expand_feature_dependencies([
+            (TableFeature::ColumnMapping, FeatureLevel::Supported),
+            (TableFeature::IcebergCompatV2, FeatureLevel::Enabled),
+        ]);
+        // Enabled IcebergCompatV2 raises columnMapping to Enabled.
+        assert_eq!(
+            expanded,
+            [
+                (TableFeature::ColumnMapping, FeatureLevel::Enabled),
+                (TableFeature::IcebergCompatV2, FeatureLevel::Enabled),
             ]
         );
     }

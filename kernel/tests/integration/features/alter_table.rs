@@ -41,6 +41,55 @@ fn committer() -> Box<FileSystemCommitter> {
     Box::new(FileSystemCommitter::new())
 }
 
+/// Returns the features a protocol lists, as a set.
+fn listed_features(snapshot: &Snapshot) -> HashSet<String> {
+    let protocol = snapshot.table_configuration().protocol();
+    protocol
+        .reader_features()
+        .into_iter()
+        .flatten()
+        .chain(protocol.writer_features().into_iter().flatten())
+        .map(|feature| feature.to_string())
+        .collect()
+}
+
+#[rstest]
+#[case::deletion_vectors("delta.enableDeletionVectors", "true")]
+#[case::change_data_feed("delta.enableChangeDataFeed", "true")]
+#[case::append_only("delta.appendOnly", "true")]
+#[case::type_widening("delta.enableTypeWidening", "true")]
+#[case::v2_checkpoint("delta.checkpointPolicy", "v2")]
+#[case::variant_shredding("delta.enableVariantShredding", "true")]
+#[case::in_commit_timestamps("delta.enableInCommitTimestamps", "true")]
+fn create_table_and_alter_table_select_the_same_features_for_a_property(
+    #[case] key: &str,
+    #[case] value: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: one table created with the property, and one created without it.
+    let (_created_dir, created_path, engine) = test_table_setup()?;
+    let created = create_table_and_load_snapshot(
+        &created_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[(key, value)],
+    )?;
+    let (_altered_dir, altered_path, _) = test_table_setup()?;
+    let plain =
+        create_table_and_load_snapshot(&altered_path, simple_schema(), engine.as_ref(), &[])?;
+
+    // WHEN: ALTER TABLE sets the property on the second table.
+    let altered = plain
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([(key, value)])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    // THEN: both builders select the same protocol features.
+    assert_eq!(listed_features(&created), listed_features(&altered));
+    Ok(())
+}
+
 #[rstest]
 #[tokio::test]
 async fn schema_evolution_while_writing_round_trips_new_column(

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 use itertools::Itertools;
+use strum::IntoEnumIterator as _;
 use url::Url;
 use uuid::Uuid;
 
@@ -23,31 +24,23 @@ use crate::committer::Committer;
 use crate::expressions::ColumnName;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::schema::PrimitiveType;
-use crate::schema::collation_utils::schema_has_collations;
-use crate::schema::file_utils::schema_contains_file_type;
 use crate::schema::validation::validate_schema;
-use crate::schema::variant_utils::schema_contains_variant_type;
 use crate::schema::{
-    DataType, SchemaRef, StructType, normalize_column_names_to_schema_casing,
-    schema_contains_non_null_fields,
+    DataType, Schema, SchemaRef, StructType, normalize_column_names_to_schema_casing,
 };
 use crate::table_configuration::TableConfiguration;
-#[cfg(feature = "geo-type-in-dev")]
-use crate::table_features::schema_contains_geospatial;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, TableFeature, V2_VALIDATOR,
-    add_feature_to_lists, assign_column_mapping_metadata, auto_enable_property_driven_features,
-    features_accepting_signals, find_max_column_id_in_schema, get_any_level_column_physical_name,
-    get_column_mapping_mode_from_properties, schema_contains_timestamp_ntz,
-    strip_stray_column_mapping_metadata, validate_iceberg_compat_if_needed,
+    ColumnMappingMode, FeatureLevel, IcebergCompatValidationContext, TableFeature, V2_VALIDATOR,
+    add_feature_to_lists, assign_column_mapping_metadata, expand_feature_dependencies,
+    find_max_column_id_in_schema, get_any_level_column_physical_name,
+    get_column_mapping_mode_from_properties, strip_stray_column_mapping_metadata,
+    validate_iceberg_compat_if_needed,
 };
-#[cfg(test)]
-use crate::table_features::{FeatureLevel, expand_feature_dependencies};
 use crate::table_properties::{
-    CHECKPOINT_POLICY, COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, CheckpointPolicy,
-    ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
-    ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4,
-    ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+    COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, ENABLE_CHANGE_DATA_FEED,
+    ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
+    ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
+    ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
     MATERIALIZED_ROW_ID_COLUMN_NAME, ROW_TRACKING_SUSPENDED, TableProperties,
     canonicalize_property_batch_for_create, is_table_feature_signal_key,
     validate_log_and_deleted_file_retention, validate_property_values_for_create,
@@ -177,8 +170,14 @@ fn validate_clustering_and_make_domain_metadata(
 ) -> KernelResult<DomainMetadata> {
     validate_clustering_columns(logical_schema, logical_columns)?;
 
-    let requests = [(TableFeature::ClusteredTable, FeatureLevel::Supported)];
-    for (feature, _) in expand_feature_dependencies(requests) {
+    add_feature_to_lists(
+        TableFeature::ClusteredTable,
+        reader_features,
+        writer_features,
+    );
+    for (feature, _) in
+        expand_feature_dependencies([(TableFeature::ClusteredTable, FeatureLevel::Supported)])
+    {
         add_feature_to_lists(feature, reader_features, writer_features);
     }
 
@@ -345,106 +344,6 @@ fn apply_data_layout(
     }
 }
 
-/// Conditionally adds the `variantType` feature to the protocol when the schema contains Variant
-/// columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-fn maybe_enable_variant_type(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_contains_variant_type(schema) {
-        add_feature_to_lists(
-            TableFeature::VariantType,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `fileType-preview` feature to the protocol when the schema contains File
-/// columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-///
-/// The stable `fileType` feature is deliberately not written: the protocol change is still only
-/// proposed, and a stable feature name is permanent once it is in a table's protocol.
-fn maybe_enable_file_type_preview(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_contains_file_type(schema) {
-        add_feature_to_lists(
-            TableFeature::FileTypePreview,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `timestampNtz` feature to the protocol when the schema contains
-/// TimestampNTZ columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-fn maybe_enable_timestamp_ntz(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_contains_timestamp_ntz(schema) {
-        add_feature_to_lists(
-            TableFeature::TimestampWithoutTimezone,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Adds the stable collation feature for annotated schemas.
-fn maybe_enable_collations(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_has_collations(schema) {
-        add_feature_to_lists(
-            TableFeature::Collations,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `geospatial` feature to the protocol when the schema contains geometry
-/// or geography columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-#[cfg(feature = "geo-type-in-dev")]
-fn maybe_enable_geospatial(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_contains_geospatial(schema) {
-        add_feature_to_lists(
-            TableFeature::GeospatialType,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `invariants` writer feature to the protocol when the schema contains
-/// any non-null column (`nullable: false`) anywhere in the tree.
-///
-/// Delta-Spark treats `nullable: false` as an implicit column invariant and requires the
-/// `invariants` writer feature to be listed in the protocol's `writerFeatures` to read/write
-/// such tables. Auto-enabling ensures kernel-created tables with non-null columns are
-/// compatible with Spark readers/writers.
-///
-/// Explicit `delta.invariants` metadata annotations are rejected by
-/// `validate_schema`, so this only flips on the feature for nullability-driven
-/// invariants. Kernel does not itself enforce the null mask at write time -- it relies on
-/// the engine's `ParquetHandler` to do so. Kernel's default `ParquetHandler` uses
-/// `arrow-rs`, whose `RecordBatch::try_new` rejects null values in fields marked
-/// `nullable: false`. Other engine implementations must provide an equivalent guarantee
-/// in their write path.
-fn maybe_enable_invariants(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_contains_non_null_fields(schema) {
-        add_feature_to_lists(
-            TableFeature::Invariants,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Auto-enables allowed property-driven features from the table properties (see
-/// [`auto_enable_property_driven_features`]).
-fn maybe_auto_enable_property_driven_features(validated: &mut ValidatedTableProperties) {
-    let table_properties = TableProperties::from(validated.properties.iter());
-    auto_enable_property_driven_features(
-        features_accepting_signals(),
-        &table_properties,
-        &mut validated.reader_features,
-        &mut validated.writer_features,
-    );
-}
-
 /// Sets materialized column name properties when row tracking is enabled.
 ///
 /// Writes `delta.rowTracking.materializedRowIdColumnName` and
@@ -510,34 +409,65 @@ fn maybe_enable_ict_for_catalog_managed(
     Ok(())
 }
 
-fn maybe_enable_v2_checkpoint_for_policy(validated: &mut ValidatedTableProperties) {
-    let is_v2_policy = validated
-        .properties
-        .get(CHECKPOINT_POLICY)
-        .and_then(|v| CheckpointPolicy::try_from(v.as_str()).ok())
-        == Some(CheckpointPolicy::V2);
-    if is_v2_policy {
-        add_feature_to_lists(
-            TableFeature::V2Checkpoint,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Adds `variantType` when `delta.enableVariantShredding=true` has added GA `variantShredding`,
-/// which requires it. The property-driven auto-enablement adds only the feature itself.
-fn maybe_enable_variant_type_for_variant_shredding(validated: &mut ValidatedTableProperties) {
-    if validated
+/// Adds the features `schema` and the table properties require, then their prerequisites.
+///
+/// A feature is added when its [`FeatureInfo::metadata_requires_feature`] holds, independently of
+/// whether it accepts a `delta.feature.*` signal. Prerequisites come from
+/// [`expand_feature_dependencies`], at the level each selected feature's metadata requires. Only
+/// prerequisites that need support alone are added: one that must also be enabled needs metadata
+/// this step does not set, so it is left for validation to name, unless the dedicated helpers
+/// already added it.
+///
+/// [`FeatureInfo::metadata_requires_feature`]: crate::table_features::FeatureInfo::metadata_requires_feature
+fn select_create_table_features(
+    schema: &Schema,
+    validated: &mut ValidatedTableProperties,
+) -> KernelResult<()> {
+    let properties = TableProperties::from(validated.properties.iter());
+    // A new table's protocol holds only what this builder selected, which decides between preview
+    // and stable names.
+    let protocol = Protocol::try_new_modern(
+        validated.reader_features.clone(),
+        validated.writer_features.clone(),
+    )?;
+    let requires = |feature: &TableFeature| {
+        feature
+            .info()
+            .metadata_requires_feature(&protocol, &properties, schema)
+    };
+    let selected = validated
         .reader_features
-        .contains(&TableFeature::VariantShredding)
-    {
-        add_feature_to_lists(
-            TableFeature::VariantType,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
+        .iter()
+        .chain(&validated.writer_features)
+        .cloned()
+        .collect::<Vec<_>>();
+    let required = TableFeature::iter().filter(|feature| requires(feature));
+    let requests = selected
+        .into_iter()
+        .chain(required)
+        .map(|feature| {
+            let level = if requires(&feature) {
+                FeatureLevel::Enabled
+            } else {
+                FeatureLevel::Supported
+            };
+            (feature, level)
+        })
+        .collect::<Vec<_>>();
+    let requested = requests
+        .iter()
+        .map(|(feature, _)| feature.clone())
+        .collect::<Vec<_>>();
+    for (feature, level) in expand_feature_dependencies(requests) {
+        if level == FeatureLevel::Supported || requested.contains(&feature) {
+            add_feature_to_lists(
+                feature,
+                &mut validated.reader_features,
+                &mut validated.writer_features,
+            );
+        }
     }
+    Ok(())
 }
 
 /// Column mapping modes IcebergCompatV2 and IcebergCompatV3 accept.
@@ -796,8 +726,8 @@ fn maybe_apply_column_mapping_for_table_create(
 /// Note: This function does not auto-set enablement properties. A feature signal like
 /// `delta.feature.deletionVectors=supported` adds the feature to the protocol but does
 /// not insert `delta.enableDeletionVectors=true` into the properties. Property-driven
-/// auto-enablement is handled separately by [`maybe_auto_enable_property_driven_features`]
-/// called after validation.
+/// auto-enablement is handled separately by [`select_create_table_features`] called after
+/// validation.
 fn validate_extract_table_features_and_properties(
     property_batches: Vec<Vec<(String, String)>>,
 ) -> Result<ValidatedTableProperties> {
@@ -818,15 +748,6 @@ fn validate_extract_table_features_and_properties(
     }
 
     for feature in validate_feature_signal_values(feature_signals)? {
-        // VariantShredding requires VariantType as a dependency
-        if feature == TableFeature::VariantShredding {
-            add_feature_to_lists(
-                TableFeature::VariantType,
-                &mut reader_features,
-                &mut writer_features,
-            );
-        }
-
         add_feature_to_lists(feature, &mut reader_features, &mut writer_features);
     }
 
@@ -1063,13 +984,13 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         // When IcebergCompatV2 is enabled, fill in / validate required dependencies before column
         // mapping is applied so the CM mode is in place. This must run before
         // `maybe_apply_column_mapping_for_table_create`,
-        // `maybe_auto_enable_property_driven_features`, and
+        // `select_create_table_features`, and
         // `maybe_set_materialized_row_tracking_column_name_properties`.
         maybe_enable_iceberg_compat_v2_dependencies(&mut validated)?;
 
         // When IcebergCompatV3 is enabled, fill in and validate its column-mapping and row-tracking
         // dependencies. This must run before `maybe_apply_column_mapping_for_table_create`,
-        // `maybe_auto_enable_property_driven_features`, and
+        // `select_create_table_features`, and
         // `maybe_set_materialized_row_tracking_column_name_properties`.
         maybe_enable_iceberg_compat_v3_dependencies(&mut validated)?;
 
@@ -1105,41 +1026,18 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
             &mut validated,
         )?;
 
-        // Schema-driven auto-enablement: detect types or annotations that require a feature
-        maybe_enable_variant_type(&effective_schema, &mut validated);
-        maybe_enable_file_type_preview(&effective_schema, &mut validated);
-        maybe_enable_timestamp_ntz(&effective_schema, &mut validated);
-        maybe_enable_collations(&effective_schema, &mut validated);
-        #[cfg(feature = "geo-type-in-dev")]
-        maybe_enable_geospatial(&effective_schema, &mut validated);
-        maybe_enable_invariants(&effective_schema, &mut validated);
-
-        // Property-driven auto-enablement: check enablement properties
-        maybe_auto_enable_property_driven_features(&mut validated);
+        // Add the features the schema and properties require, with their prerequisites.
+        select_create_table_features(&effective_schema, &mut validated)?;
 
         // Auto-enable inCommitTimestamp for catalogManaged tables
         maybe_enable_ict_for_catalog_managed(&mut validated)?;
 
-        // Auto-enable v2Checkpoint when checkpointPolicy=v2
-        maybe_enable_v2_checkpoint_for_policy(&mut validated);
-
-        // Add variantType when delta.enableVariantShredding=true added variantShredding
-        maybe_enable_variant_type_for_variant_shredding(&mut validated);
-
         // Set materialized row tracking column names when row tracking is enabled.
         maybe_set_materialized_row_tracking_column_name_properties(&mut validated);
 
-        // Create the Protocol action. Adding the selected features again also adds their missing
-        // support prerequisites, such as `domainMetadata` for clustering or row tracking.
-        let selected = validated
-            .reader_features
-            .iter()
-            .chain(&validated.writer_features)
-            .cloned()
-            .collect::<Vec<_>>();
+        // Create Protocol action with table features support
         let protocol =
-            Protocol::try_new_modern(validated.reader_features, validated.writer_features)?
-                .with_added_features(&selected)?;
+            Protocol::try_new_modern(validated.reader_features, validated.writer_features)?;
 
         // Create Metadata action with filtered properties (feature signals removed)
         // Use effective_schema which includes column mapping annotations if enabled
@@ -1254,6 +1152,11 @@ mod tests {
         field_with_generation_expression, install_thread_local_metrics_reporter,
     };
     use crate::{Error, KernelError, Result};
+
+    /// Runs the shared feature selection for properties alone, with an empty schema.
+    fn select_for_properties(validated: &mut ValidatedTableProperties) {
+        select_create_table_features(&StructType::try_new([]).unwrap(), validated).unwrap();
+    }
 
     /// Validates `properties` as a single `with_table_properties` call.
     fn validate_properties(
@@ -1657,7 +1560,7 @@ mod tests {
             .collect();
         let mut validated = validate_properties(properties).unwrap();
 
-        maybe_enable_v2_checkpoint_for_policy(&mut validated);
+        select_for_properties(&mut validated);
 
         assert_eq!(
             validated
@@ -2087,9 +1990,12 @@ mod tests {
             writer_features: vec![],
         };
 
-        maybe_enable_variant_type(&schema, &mut validated);
-        maybe_enable_file_type_preview(&schema, &mut validated);
-        maybe_enable_timestamp_ntz(&schema, &mut validated);
+        select_create_table_features(&schema, &mut validated).unwrap();
+        // Non-null fields also add the writer-only `invariants` feature, which
+        // `test_invariants_selected_for_non_null_fields` covers.
+        validated
+            .writer_features
+            .retain(|feature| *feature != TableFeature::Invariants);
 
         for feature in expected_features {
             assert!(
@@ -2132,14 +2038,17 @@ mod tests {
         schema_ref! { nullable "id": INTEGER, nullable "v": (DataType::unshredded_variant()) },
         false,
     )]
-    fn test_maybe_enable_invariants(#[case] schema: SchemaRef, #[case] expect_invariants: bool) {
+    fn test_invariants_selected_for_non_null_fields(
+        #[case] schema: SchemaRef,
+        #[case] expect_invariants: bool,
+    ) {
         let mut validated = ValidatedTableProperties {
             properties: HashMap::new(),
             reader_features: vec![],
             writer_features: vec![],
         };
 
-        maybe_enable_invariants(&schema, &mut validated);
+        select_create_table_features(&schema, &mut validated).unwrap();
 
         assert_eq!(
             validated
@@ -2149,8 +2058,10 @@ mod tests {
             "Expected Invariants feature presence = {expect_invariants}"
         );
         assert!(
-            validated.reader_features.is_empty(),
-            "Invariants is writer-only; reader_features should be empty"
+            !validated
+                .reader_features
+                .contains(&TableFeature::Invariants),
+            "Invariants is writer-only"
         );
     }
 
@@ -2170,7 +2081,7 @@ mod tests {
             .collect();
         let mut validated = validate_properties(properties).unwrap();
 
-        maybe_auto_enable_property_driven_features(&mut validated);
+        select_for_properties(&mut validated);
 
         assert_eq!(
             validated
@@ -2258,7 +2169,8 @@ mod tests {
             "delta.feature.variantShredding".to_string(),
             "supported".to_string(),
         )]);
-        let validated = validate_properties(properties).unwrap();
+        let mut validated = validate_properties(properties).unwrap();
+        select_for_properties(&mut validated);
 
         assert!(
             validated
@@ -2516,7 +2428,7 @@ mod tests {
             "supported".to_string(),
         )]);
         let mut validated = validate_properties(properties).unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        select_for_properties(&mut validated);
         maybe_enable_ict_for_catalog_managed(&mut validated).unwrap();
 
         assert!(
@@ -2545,7 +2457,7 @@ mod tests {
             ),
         ]);
         let mut validated = validate_properties(properties).unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        select_for_properties(&mut validated);
         maybe_enable_ict_for_catalog_managed(&mut validated).unwrap();
 
         assert!(
@@ -2573,7 +2485,7 @@ mod tests {
         #[case] expect_enablement_property: bool,
     ) {
         let mut validated = validate_properties(properties).unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        select_for_properties(&mut validated);
 
         assert!(
             validated
@@ -2582,10 +2494,10 @@ mod tests {
             "Expected RowTracking in writer_features"
         );
         assert!(
-            !validated
+            validated
                 .writer_features
                 .contains(&TableFeature::DomainMetadata),
-            "Feature selection must leave domain dependency resolution to build"
+            "rowTracking requires domainMetadata support"
         );
         assert_eq!(
             validated.properties.contains_key(ENABLE_ROW_TRACKING),
@@ -2626,7 +2538,7 @@ mod tests {
         let mut validated =
             validate_properties(HashMap::from([(input_key.to_string(), value.to_string())]))
                 .unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        select_for_properties(&mut validated);
 
         assert!(validated.writer_features.contains(&feature));
         assert_eq!(
@@ -2656,7 +2568,7 @@ mod tests {
             ),
         ]);
         let mut validated = validate_properties(properties).unwrap();
-        maybe_auto_enable_property_driven_features(&mut validated);
+        select_for_properties(&mut validated);
         let err = maybe_enable_ict_for_catalog_managed(&mut validated).unwrap_err();
         assert!(
             err.to_string().contains("enableInCommitTimestamps"),
@@ -2818,8 +2730,7 @@ mod tests {
         );
 
         // === Property-driven feature enablement + Invariants ===
-        maybe_enable_invariants(&effective_schema, &mut validated);
-        maybe_auto_enable_property_driven_features(&mut validated);
+        select_create_table_features(&effective_schema, &mut validated).unwrap();
 
         for f in expected_features {
             assert!(
@@ -3001,8 +2912,7 @@ mod tests {
         );
 
         // IcebergCompatV2 + ColumnMapping only
-        maybe_enable_invariants(&effective_schema, &mut validated);
-        maybe_auto_enable_property_driven_features(&mut validated);
+        select_create_table_features(&effective_schema, &mut validated).unwrap();
         for f in [TableFeature::IcebergCompatV2, TableFeature::ColumnMapping] {
             assert!(
                 validated.writer_features.contains(&f) || validated.reader_features.contains(&f),
@@ -3254,12 +3164,10 @@ mod tests {
     )]
     // TODO(#3769): Stricter than the RFC, which places no requirements on a supported but not
     // enabled icebergNativeV4. The write path checks every listed writer feature.
-    // Adding icebergNativeV4 also adds its adaptiveMetadata prerequisite, so the error names the
-    // next unmet rule.
     #[case::supported_but_not_enabled(
         schema_ref! { nullable "id": INTEGER },
         &[("delta.feature.icebergNativeV4-preview", "supported")],
-        "Feature 'adaptiveMetadata-preview' requires 'columnMapping' to be enabled"
+        "Feature 'icebergNativeV4-preview' requires 'adaptiveMetadata-preview' to be enabled"
     )]
     fn test_create_table_iceberg_native_v4_rejects(
         #[case] schema: SchemaRef,
