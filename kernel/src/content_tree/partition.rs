@@ -4,9 +4,10 @@
 //! identity partitioning. When `adaptiveMetadata` is enabled, the `partition` struct (Parquet
 //! field ID 102) on each DATA entry derives its schema deterministically from `partitionColumns`:
 //! the i-th column (0-based) is assigned partition field ID `1000 + i` and typed as that column's
-//! type; see the [Delta Iceberg V4 metadata RFC]. Readers map tuple children back to partition
-//! columns by field ID. Delta `partitionValues` keys and Parquet columns use physical column
-//! names, so the tuple children are named by physical name.
+//! type; see the [Delta Iceberg V4 metadata RFC]. Tuple children are named after the logical
+//! columns for informational purposes. Readers must resolve children by field ID, not rely on
+//! Parquet name fallback. The layout retains physical names for mapping to Delta `partitionValues`
+//! keys.
 //!
 //! [`PartitionLayout`] derives that assignment from [`Metadata`] and [`Protocol`], so the layout
 //! always matches the `partitionColumns` recorded in the table metadata the writer used.
@@ -29,14 +30,15 @@ pub(crate) const PARTITION_FIELD_ID: i32 = 102;
 
 /// Partition field ID of the first partition column's tuple child: the i-th column (0-based) is
 /// assigned `1000 + i`.
-const FIRST_TUPLE_FIELD_ID: i64 = 1000;
+const FIRST_TUPLE_FIELD_ID: i32 = 1000;
 
 /// One partition column's assignment within the AMT `partition` tuple.
+///
+/// Tuple child names are informational; readers must use `tuple_field_id` to resolve children.
+/// `physical_name` maps the resolved value to the corresponding `partitionValues` key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartitionColumn {
-    /// 0-based position of this column in `metadata.partition_columns()`.
-    pub(crate) index: usize,
-    /// Logical (table-facing) column name.
+    /// Logical (table-facing) column name, also the informational tuple child name.
     pub(crate) logical_name: String,
     /// Physical column name, the name `partitionValues` keys and Parquet file columns use.
     pub(crate) physical_name: String,
@@ -70,7 +72,7 @@ impl PartitionLayout {
         let partition_columns = metadata.partition_columns();
         let mut columns = Vec::with_capacity(partition_columns.len());
         let mut seen_logical: HashSet<&str> = HashSet::with_capacity(partition_columns.len());
-        let mut physical_owner: HashMap<&str, &str> =
+        let mut physical_owner: HashMap<String, &str> =
             HashMap::with_capacity(partition_columns.len());
         for (index, logical_name) in partition_columns.iter().enumerate() {
             if !seen_logical.insert(logical_name) {
@@ -79,18 +81,6 @@ impl PartitionLayout {
             let field = schema.field(logical_name).ok_or_else(|| {
                 DeltaError::partition_column_not_found(logical_name, &schema, None)
             })?;
-            let physical_name = field.physical_name(mode);
-            if let Some(owner) = physical_owner.insert(physical_name, logical_name) {
-                let source = KernelError::generic(format!(
-                    "partition columns '{owner}' and '{logical_name}' resolve to the same \
-                     physical name '{physical_name}'"
-                ));
-                return Err(DeltaError::duplicate_partition_column(
-                    physical_name,
-                    Some(Box::new(source)),
-                )
-                .into());
-            }
             let DataType::Primitive(_) = field.data_type() else {
                 return Err(DeltaError::invalid_partition_column_type(
                     logical_name,
@@ -99,10 +89,17 @@ impl PartitionLayout {
                 )
                 .into());
             };
+            let physical_name = field.make_physical(mode)?.name().to_owned();
+            if let Some(owner) = physical_owner.insert(physical_name.clone(), logical_name) {
+                return Err(KernelError::schema(format!(
+                    "Duplicate `delta.columnMapping.physicalName` '{physical_name}' \
+                     assigned to both '{owner}' and '{logical_name}'"
+                ))
+                .into());
+            }
             columns.push(PartitionColumn {
-                index,
                 logical_name: logical_name.clone(),
-                physical_name: physical_name.to_owned(),
+                physical_name,
                 data_type: field.data_type().clone(),
                 tuple_field_id: tuple_field_id(index)?,
             });
@@ -121,13 +118,14 @@ impl PartitionLayout {
     }
 
     /// The `partition` tuple's child schema: one nullable child per partition column, named by
-    /// physical name and carrying partition field ID `1000 + i`. Empty for an unpartitioned
-    /// table.
+    /// logical name and carrying partition field ID `1000 + i`. Names are informational; readers
+    /// must resolve children by field ID, not rely on Parquet name fallback. Empty for an
+    /// unpartitioned table.
     pub(crate) fn tuple_type(&self) -> StructType {
-        // The physical names were validated for uniqueness in `try_new`.
+        // Logical names are validated for uniqueness in `try_new`.
         StructType::new_unchecked(self.columns.iter().map(|column| {
             field_with_id(
-                &column.physical_name,
+                &column.logical_name,
                 column.data_type.clone(),
                 true,
                 column.tuple_field_id,
@@ -151,19 +149,17 @@ impl PartitionLayout {
     /// The partition column assigned tuple field ID `field_id`, or `None` if no partition column
     /// has that ID.
     pub(crate) fn column_by_tuple_field_id(&self, field_id: i32) -> Option<&PartitionColumn> {
-        self.columns
-            .iter()
-            .find(|column| column.tuple_field_id == field_id)
+        let index = usize::try_from(field_id.checked_sub(FIRST_TUPLE_FIELD_ID)?).ok()?;
+        self.columns.get(index)
     }
 }
 
 /// The partition field ID of the `index`-th (0-based) partition column, `1000 + index`, or an
 /// error if it does not fit in `i32`.
 fn tuple_field_id(index: usize) -> KernelResult<i32> {
-    i64::try_from(index)
+    i32::try_from(index)
         .ok()
         .and_then(|index| FIRST_TUPLE_FIELD_ID.checked_add(index))
-        .and_then(|id| i32::try_from(id).ok())
         .ok_or_else(|| {
             KernelError::schema(format!(
                 "Partition field id for partition column index {index} overflows i32"
@@ -192,8 +188,7 @@ mod tests {
         mode: Option<ColumnMappingMode>,
     ) -> (Protocol, Metadata) {
         let configuration = mode
-            .map(|mode| [(COLUMN_MAPPING_MODE.to_string(), mode.to_string())])
-            .unwrap_or_default()
+            .map(|mode| (COLUMN_MAPPING_MODE.to_string(), mode.to_string()))
             .into_iter()
             .collect();
         let protocol = match mode {
@@ -239,45 +234,33 @@ mod tests {
         let columns = layout.columns();
         assert_eq!(columns.len(), 2);
         assert_eq!(columns[0].logical_name, "city");
-        assert_eq!(columns[0].index, 0);
         assert_eq!(columns[0].tuple_field_id, 1000);
         assert_eq!(columns[1].logical_name, "id");
-        assert_eq!(columns[1].index, 1);
         assert_eq!(columns[1].tuple_field_id, 1001);
     }
 
     #[rstest]
-    // No column mapping: physical names are the logical names.
-    #[case::none(test_schema_flat(), None, "id", "name")]
-    // Name and id modes: tuple children use the physical names, not the logical names.
-    #[case::name(
-        test_schema_flat_with_column_mapping(),
-        Some(ColumnMappingMode::Name),
-        "phys_id",
-        "phys_name"
-    )]
-    #[case::id(
-        test_schema_flat_with_column_mapping(),
-        Some(ColumnMappingMode::Id),
-        "phys_id",
-        "phys_name"
-    )]
-    fn tuple_children_use_physical_names_and_partition_field_ids(
+    #[case::none(test_schema_flat(), None)]
+    #[case::name(test_schema_flat_with_column_mapping(), Some(ColumnMappingMode::Name))]
+    #[case::id(test_schema_flat_with_column_mapping(), Some(ColumnMappingMode::Id))]
+    fn tuple_children_use_logical_names_and_partition_field_ids(
         #[case] schema: SchemaRef,
         #[case] mode: Option<ColumnMappingMode>,
-        #[case] id_child_name: &str,
-        #[case] name_child_name: &str,
     ) {
+        // GIVEN: a table whose partition column physical names may differ from logical names
         let (protocol, metadata) = pm(schema, &["id", "name"], mode);
-        let layout = PartitionLayout::try_new(&metadata, &protocol).unwrap();
 
+        // WHEN: the partition tuple schema is built
+        let layout = PartitionLayout::try_new(&metadata, &protocol).unwrap();
         let tuple = layout.tuple_type();
+
+        // THEN: the tuple uses logical names and partition field IDs in partitionColumns order
         let children: Vec<_> = tuple.fields().collect();
         assert_eq!(children.len(), 2);
-        assert_eq!(children[0].name(), id_child_name);
+        assert_eq!(children[0].name(), "id");
         assert_eq!(children[0].data_type(), &DataType::LONG);
         assert_eq!(field_id(children[0]), Some(1000));
-        assert_eq!(children[1].name(), name_child_name);
+        assert_eq!(children[1].name(), "name");
         assert_eq!(children[1].data_type(), &DataType::STRING);
         assert_eq!(field_id(children[1]), Some(1001));
 
@@ -331,6 +314,74 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::name(ColumnMappingMode::Name)]
+    #[case::id(ColumnMappingMode::Id)]
+    fn missing_or_invalid_physical_name_errors(
+        #[case] mode: ColumnMappingMode,
+        #[values(false, true)] wrong_type: bool,
+    ) {
+        // GIVEN: a mapped partition column with a missing or non-string physical name
+        let field = StructField::nullable("id", DataType::LONG).with_metadata([(
+            ColumnMetadataKey::ColumnMappingId.as_ref(),
+            MetadataValue::Number(1),
+        )]);
+        let field = if wrong_type {
+            field.add_metadata([(
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::Number(42),
+            )])
+        } else {
+            field
+        };
+        let (protocol, metadata) = pm(schema_ref! { (field), }, &["id"], Some(mode));
+
+        // WHEN: resolving the partition layout
+        let result = PartitionLayout::try_new(&metadata, &protocol);
+
+        // THEN: invalid annotations are rejected instead of falling back to the logical name
+        let message = if wrong_type {
+            "delta.columnMapping.physicalName annotation on field 'id' must be a string"
+        } else {
+            "field 'id' lacks the delta.columnMapping.physicalName annotation"
+        };
+        assert_result_error_with_message(result, message);
+    }
+
+    #[rstest]
+    #[case::name(ColumnMappingMode::Name)]
+    #[case::id(ColumnMappingMode::Id)]
+    fn duplicate_partition_physical_names_error(#[case] mode: ColumnMappingMode) {
+        // GIVEN: distinct mapped partition columns sharing a physical name
+        let field = |name, id| {
+            StructField::nullable(name, DataType::STRING).with_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(id),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String("shared".into()),
+                ),
+            ])
+        };
+        let schema = schema_ref! {
+            (field("first", 1)),
+            (field("second", 2)),
+        };
+        let (protocol, metadata) = pm(schema, &["first", "second"], Some(mode));
+
+        // WHEN: resolving the partition layout
+        let result = PartitionLayout::try_new(&metadata, &protocol);
+
+        // THEN: the error identifies the shared name and both logical columns
+        assert_result_error_with_message(
+            result,
+            "Duplicate `delta.columnMapping.physicalName` 'shared' assigned to both 'first' \
+             and 'second'",
+        );
+    }
+
     #[test]
     fn non_primitive_partition_column_errors() {
         let (protocol, metadata) = pm(test_schema_nested(), &["info"], None);
@@ -348,15 +399,16 @@ mod tests {
         let id_column = layout.column_by_tuple_field_id(1000).unwrap();
         assert_eq!(id_column.logical_name, "id");
         assert_eq!(id_column.physical_name, "id");
-        assert_eq!(id_column.index, 0);
         assert_eq!(id_column.data_type, DataType::LONG);
 
         let name_column = layout.column_by_tuple_field_id(1001).unwrap();
         assert_eq!(name_column.logical_name, "name");
 
         // Ids outside the assigned range resolve to nothing.
+        assert_eq!(layout.column_by_tuple_field_id(i32::MIN), None);
         assert_eq!(layout.column_by_tuple_field_id(999), None);
         assert_eq!(layout.column_by_tuple_field_id(1002), None);
+        assert_eq!(layout.column_by_tuple_field_id(i32::MAX), None);
     }
 
     #[test]
@@ -382,6 +434,9 @@ mod tests {
 
     #[test]
     fn tuple_field_id_overflow_errors() {
+        let max_index = (i32::MAX - FIRST_TUPLE_FIELD_ID) as usize;
+        assert_eq!(tuple_field_id(max_index).unwrap(), i32::MAX);
+        assert_result_error_with_message(tuple_field_id(max_index + 1), "overflows");
         assert_result_error_with_message(tuple_field_id(usize::MAX), "overflows");
     }
 }

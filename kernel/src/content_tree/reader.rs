@@ -1833,13 +1833,13 @@ mod tests {
             adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id", "name"]);
         let layout = PartitionLayout::try_new(&metadata, &protocol).unwrap();
         let id = field_with_id(
-            if renamed { "disk_id" } else { "phys_id" },
+            if renamed { "disk_id" } else { "id" },
             DataType::LONG,
             true,
             1000,
         );
         let name = field_with_id(
-            if renamed { "disk_name" } else { "phys_name" },
+            if renamed { "disk_name" } else { "name" },
             DataType::STRING,
             true,
             1001,
@@ -1937,13 +1937,10 @@ mod tests {
         assert_eq!(partition.null_count(), 1);
         assert!(partition.is_null(2));
         let ids = partition
-            .column_by_name("phys_id")
+            .column_by_name("id")
             .unwrap()
             .as_primitive::<Int64Type>();
-        let names = partition
-            .column_by_name("phys_name")
-            .unwrap()
-            .as_string::<i32>();
+        let names = partition.column_by_name("name").unwrap().as_string::<i32>();
         assert_eq!(
             ids.iter().collect::<Vec<_>>(),
             vec![Some(7), Some(21), None]

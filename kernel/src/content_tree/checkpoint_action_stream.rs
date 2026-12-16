@@ -120,8 +120,7 @@ fn read_tree_adds(
     stats_request: Option<&AmtStatsRequest<'_>>,
 ) -> Result<Box<dyn KernelResultIterator<ActionsBatch>>> {
     let layout = PartitionLayout::try_new(checkpoint.metadata(), checkpoint.protocol())?;
-    // TODO(#3320): the content tree reader does not yet convert partition tuples to
-    // `partitionValues`.
+    // Reading partitioned trees requires converting partition tuples to `partitionValues`.
     let partition_columns = checkpoint.metadata().partition_columns();
     require!(
         layout.is_empty(),
