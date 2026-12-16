@@ -762,14 +762,16 @@ mod tests {
         LOG_RETENTION_DURATION,
     };
     use crate::transaction::create_table::create_table;
-    use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
-    use crate::transaction::{SchemaOperation, UpdateTableOperation};
+    use crate::transaction::test_utils::{
+        FailingCommitter, TransactionTestHelper, test_all_txn_modes,
+    };
+    use crate::transaction::{CommitResult, SchemaOperation, Transaction, UpdateTableOperation};
     use crate::unit_test_utils::{
         assert_result_error_with_message, copy_test_table, load_test_table, test_schema_flat,
     };
     use crate::{
         Engine, Error, FileMeta, KernelError, KernelResult, KernelResultIterator, Result,
-        SnapshotRef,
+        SnapshotRef, Version,
     };
 
     /// Writes catalog-managed commits to the published log path so unit tests can create such
@@ -1790,6 +1792,107 @@ mod tests {
         assert!(config.is_feature_supported(&TableFeature::VariantType));
         assert!(!config.is_feature_supported(&TableFeature::VariantShreddingPreview));
         assert!(config.is_feature_enabled(&TableFeature::VariantShredding));
+        Ok(())
+    }
+
+    /// Enables in-commit timestamps on `snapshot` with an ALTER TABLE transaction.
+    fn enable_ict(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+        committer: Box<dyn Committer>,
+    ) -> Result<Transaction> {
+        snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([("delta.enableInCommitTimestamps", "true")])
+            .build(engine, committer)
+    }
+
+    /// Asserts that `snapshot` and a snapshot reloaded from the log both stamp ICT enablement at
+    /// `version` with the commit's own in-commit timestamp, and returns that timestamp.
+    fn assert_ict_enabled_at(
+        snapshot: &SnapshotRef,
+        engine: &dyn Engine,
+        version: Version,
+    ) -> Result<i64> {
+        let reloaded = Snapshot::builder_for(snapshot.table_root().clone()).build(engine)?;
+        assert_eq!(reloaded.version(), version);
+        let props = reloaded.table_properties();
+        assert_eq!(props.in_commit_timestamp_enablement_version, Some(version));
+        let commit_ict = reloaded
+            .reader()
+            .get_in_commit_timestamp(engine)?
+            .expect("the enablement commit should carry an in-commit timestamp");
+        assert_eq!(
+            props.in_commit_timestamp_enablement_timestamp,
+            Some(commit_ict)
+        );
+        assert_eq!(snapshot.table_properties(), props);
+        Ok(commit_ict)
+    }
+
+    #[test]
+    fn alter_table_enabling_ict_retried_with_returned_transaction_stamps_the_commit() -> Result<()>
+    {
+        // GIVEN: a table without in-commit timestamps and a committer whose first submission
+        // fails with a retryable IO error
+        let (table_root, _tempdir) = copy_test_table("table-without-dv-small")?;
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
+        let read_version = snapshot.version();
+        let transaction = enable_ict(
+            snapshot,
+            &engine,
+            Box::new(FailingCommitter::io(false).succeed_on_retry()),
+        )?;
+
+        // WHEN: the first submission fails and the returned transaction is committed again
+        let CommitResult::Retryable(retryable) = transaction.commit(&engine)? else {
+            panic!("the first submission should be retryable");
+        };
+        let committed = retryable
+            .transaction
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+
+        // THEN: the retried commit is the enablement commit, and the log and the returned
+        // snapshot agree on its stamp
+        assert_ict_enabled_at(&committed, &engine, read_version + 1)?;
+        Ok(())
+    }
+
+    #[test]
+    fn alter_table_enabling_ict_after_conflict_rebuilds_from_a_fresh_snapshot() -> Result<()> {
+        // GIVEN: a transaction that enables ICT, and another writer that commits first
+        let (table_root, _tempdir) = copy_test_table("table-without-dv-small")?;
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
+        let read_version = snapshot.version();
+        let transaction = enable_ict(
+            snapshot.clone(),
+            &engine,
+            Box::new(FileSystemCommitter::new()),
+        )?;
+        snapshot
+            .update_table(UpdateTableOperation::AlterTable, "other-engine", false)
+            .with_table_properties_added([("user.key", "value")])
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_committed();
+
+        // WHEN: the stale transaction conflicts and the writer rebuilds from a fresh snapshot
+        let CommitResult::Conflicted(conflicted) = transaction.commit(&engine)? else {
+            panic!("the stale transaction should conflict");
+        };
+        assert_eq!(conflicted.conflict_version(), read_version + 1);
+        let fresh = Snapshot::builder_for(table_root).build(&engine)?;
+        let previous_commit_time = fresh.latest_commit_file_storage_modification_time(&engine)?;
+        let committed = enable_ict(fresh, &engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+
+        // THEN: enablement is stamped at the rebuilt commit, after the other writer's commit
+        let commit_ict = assert_ict_enabled_at(&committed, &engine, read_version + 2)?;
+        assert!(commit_ict > previous_commit_time);
         Ok(())
     }
 
