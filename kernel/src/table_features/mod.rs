@@ -345,11 +345,16 @@ pub(crate) struct FeatureInfo {
     /// `Some` for features that predate feature lists and can be inferred from protocol version.
     /// `None` for features that require explicit feature lists (reader v3+ / writer v7+).
     pub min_legacy_version: Option<MinReaderWriterVersion>,
-    /// Rules that apply whenever the protocol supports this feature.
-    pub when_supported: &'static [FeatureRequirement],
-    /// Additional rules that apply once the feature is enabled. Features that support alone
-    /// enables always get both groups (see [`FeatureInfo::direct_requirements`]).
-    pub when_enabled: &'static [FeatureRequirement],
+    /// Requirements that must hold whenever the protocol supports this feature, enabled or not.
+    /// Kernel checks them when it validates a table, and uses them to find the dependencies a
+    /// transaction must add together with this feature.
+    pub requirements_when_supported: &'static [FeatureRequirement],
+    /// Additional requirements that must hold when this feature is enabled. An enabled feature
+    /// must satisfy both groups, so a dependency can appear in both at different levels: for
+    /// example, IcebergCompatV2 requires columnMapping support, and also requires columnMapping
+    /// enablement once V2 is enabled. Like the other group, these rules constrain table state.
+    /// They do not enable a dependency by themselves.
+    pub requirements_when_enabled: &'static [FeatureRequirement],
     /// Rust kernel's support for this feature (may vary by Operation type)
     ///
     /// Note: `kernel_support` validation depends on `feature_type`:
@@ -386,16 +391,23 @@ pub(crate) enum FeatureLevel {
 }
 
 impl FeatureInfo {
-    /// Returns the rules that apply to this feature at `level`, including exclusions and custom
-    /// checks. A feature that support alone enables always gets both groups.
+    /// Returns the requirements that apply to this feature at `level`, including exclusions and
+    /// custom checks. The enabled group applies at [`FeatureLevel::Enabled`], and always for a
+    /// feature that support alone enables ([`EnablementCheck::AlwaysIfSupported`]).
     pub(crate) fn direct_requirements(
         &self,
         level: FeatureLevel,
     ) -> impl Iterator<Item = &'static FeatureRequirement> {
-        let enabled = level == FeatureLevel::Enabled
+        let include_enabled_requirements = level == FeatureLevel::Enabled
             || matches!(self.enablement_check, EnablementCheck::AlwaysIfSupported);
-        let extra: &'static [FeatureRequirement] = if enabled { self.when_enabled } else { &[] };
-        self.when_supported.iter().chain(extra)
+        let enabled_requirements: &'static [FeatureRequirement] = if include_enabled_requirements {
+            self.requirements_when_enabled
+        } else {
+            &[]
+        };
+        self.requirements_when_supported
+            .iter()
+            .chain(enabled_requirements)
     }
 
     /// Returns whether these properties or this schema require protocol support for the feature,
@@ -431,8 +443,8 @@ pub(crate) enum ExistingTableUpgrade {
 static APPEND_ONLY_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 2)),
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| props.append_only == Some(true)),
     metadata_requirement: Some(|_, props, _| props.append_only == Some(true)),
@@ -448,8 +460,8 @@ static APPEND_ONLY_INFO: FeatureInfo = FeatureInfo {
 static INVARIANTS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 2)),
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIfSchema(schema_has_invariants),
     metadata_requirement: Some(|_, _, schema| schema_contains_non_null_fields(schema)),
@@ -463,8 +475,8 @@ static INVARIANTS_INFO: FeatureInfo = FeatureInfo {
 static CHECK_CONSTRAINTS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 3)),
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     #[cfg(feature = "check-constraints-in-dev")]
     kernel_support: KernelSupport::Supported,
     #[cfg(not(feature = "check-constraints-in-dev"))]
@@ -499,8 +511,8 @@ static CHECK_CONSTRAINTS_INFO: FeatureInfo = FeatureInfo {
 static CHECKPOINT_PROTECTION_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -512,8 +524,8 @@ static CHECKPOINT_PROTECTION_INFO: FeatureInfo = FeatureInfo {
 static CHANGE_DATA_FEED_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 4)),
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_change_data_feed == Some(true)
@@ -528,8 +540,8 @@ static CHANGE_DATA_FEED_INFO: FeatureInfo = FeatureInfo {
 static GENERATED_COLUMNS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 4)),
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -542,8 +554,8 @@ static GENERATED_COLUMNS_INFO: FeatureInfo = FeatureInfo {
 static IDENTITY_COLUMNS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 6)),
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -555,8 +567,8 @@ static IDENTITY_COLUMNS_INFO: FeatureInfo = FeatureInfo {
 static IN_COMMIT_TIMESTAMP_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_in_commit_timestamps == Some(true)
@@ -576,8 +588,8 @@ static IN_COMMIT_TIMESTAMP_INFO: FeatureInfo = FeatureInfo {
 static ROW_TRACKING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
-    when_enabled: &[],
+    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_row_tracking == Some(true) && props.row_tracking_suspended != Some(true)
@@ -592,8 +604,8 @@ static ROW_TRACKING_INFO: FeatureInfo = FeatureInfo {
 static DOMAIN_METADATA_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -611,13 +623,13 @@ static DOMAIN_METADATA_INFO: FeatureInfo = FeatureInfo {
 static ICEBERG_COMPAT_V1_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[
+    requirements_when_supported: &[
         FeatureRequirement::Enabled(TableFeature::ColumnMapping),
         FeatureRequirement::NotSupported(TableFeature::DeletionVectors),
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV2),
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV3),
     ],
-    when_enabled: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_iceberg_compat_v1 == Some(true)
@@ -650,8 +662,8 @@ static ICEBERG_COMPAT_V1_INFO: FeatureInfo = FeatureInfo {
 static ICEBERG_COMPAT_V2_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[FeatureRequirement::Supported(TableFeature::ColumnMapping)],
-    when_enabled: &[
+    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::ColumnMapping)],
+    requirements_when_enabled: &[
         FeatureRequirement::Enabled(TableFeature::ColumnMapping),
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV1),
         FeatureRequirement::NotEnabled(TableFeature::DeletionVectors),
@@ -691,7 +703,7 @@ static ICEBERG_COMPAT_V2_INFO: FeatureInfo = FeatureInfo {
 static ICEBERG_COMPAT_V3_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[
+    requirements_when_supported: &[
         FeatureRequirement::Enabled(TableFeature::ColumnMapping),
         FeatureRequirement::Enabled(TableFeature::RowTracking),
         // Unlike V1/V2, V3 intentionally permits DeletionVectors per the RFC. No
@@ -702,7 +714,7 @@ static ICEBERG_COMPAT_V3_INFO: FeatureInfo = FeatureInfo {
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV1),
         FeatureRequirement::NotEnabled(TableFeature::IcebergCompatV2),
     ],
-    when_enabled: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_iceberg_compat_v3 == Some(true)
@@ -739,7 +751,7 @@ const fn iceberg_native_v4_requirements(
 }
 
 const fn iceberg_native_v4_info(
-    when_supported: &'static [FeatureRequirement],
+    requirements_when_supported: &'static [FeatureRequirement],
     kernel_support: KernelSupport,
     metadata_requirement: Option<MetadataRequirement>,
     accepts_feature_signal: bool,
@@ -748,8 +760,8 @@ const fn iceberg_native_v4_info(
     FeatureInfo {
         feature_type: FeatureType::WriterOnly,
         min_legacy_version: None,
-        when_supported,
-        when_enabled: &[],
+        requirements_when_supported,
+        requirements_when_enabled: &[],
         kernel_support,
         enablement_check: EnablementCheck::EnabledIf(|props| {
             props.enable_iceberg_native_v4 == Some(true)
@@ -873,8 +885,8 @@ static ICEBERG_NATIVE_V4_ALLOWED_WRITER_FEATURE_SET: LazyLock<HashSet<TableFeatu
 static CLUSTERED_TABLE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
-    when_enabled: &[],
+    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -886,8 +898,8 @@ static CLUSTERED_TABLE_INFO: FeatureInfo = FeatureInfo {
 static MATERIALIZE_PARTITION_COLUMNS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -899,8 +911,8 @@ static MATERIALIZE_PARTITION_COLUMNS_INFO: FeatureInfo = FeatureInfo {
 static ALLOW_COLUMN_DEFAULTS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -913,8 +925,8 @@ static ALLOW_COLUMN_DEFAULTS_INFO: FeatureInfo = FeatureInfo {
 static COLLATIONS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
-    when_enabled: &[],
+    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|_, _, schema| schema_has_collations(schema)),
@@ -925,8 +937,8 @@ static COLLATIONS_INFO: FeatureInfo = FeatureInfo {
 static COLLATIONS_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::WriterOnly,
     min_legacy_version: None,
-    when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
-    when_enabled: &[],
+    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -939,8 +951,8 @@ static COLLATIONS_PREVIEW_INFO: FeatureInfo = FeatureInfo {
 static CATALOG_MANAGED_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[FeatureRequirement::Enabled(TableFeature::InCommitTimestamp)],
-    when_enabled: &[],
+    requirements_when_supported: &[FeatureRequirement::Enabled(TableFeature::InCommitTimestamp)],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Custom(|_, _, op| match op {
         Operation::SnapshotLoad | Operation::Scan | Operation::Write => Ok(()),
         Operation::Cdf => Err(KernelError::unsupported(
@@ -956,8 +968,8 @@ static CATALOG_MANAGED_INFO: FeatureInfo = FeatureInfo {
 static CATALOG_OWNED_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[FeatureRequirement::Enabled(TableFeature::InCommitTimestamp)],
-    when_enabled: &[],
+    requirements_when_supported: &[FeatureRequirement::Enabled(TableFeature::InCommitTimestamp)],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Custom(|_, _, op| match op {
         Operation::SnapshotLoad | Operation::Scan | Operation::Write => Ok(()),
         Operation::Cdf => Err(KernelError::unsupported(
@@ -975,8 +987,8 @@ static CATALOG_OWNED_PREVIEW_INFO: FeatureInfo = FeatureInfo {
 static COLUMN_MAPPING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: Some(MinReaderWriterVersion::new(2, 5)),
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.column_mapping_mode.is_some()
@@ -995,11 +1007,11 @@ static COLUMN_MAPPING_INFO: FeatureInfo = FeatureInfo {
 static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     // The kernel can read DV-bearing tables and install connector-authored DV descriptors via
     // `Transaction::update_deletion_vectors`, including through the FFI
     // `transaction_update_deletion_vectors` path.
-    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_deletion_vectors == Some(true)
@@ -1012,8 +1024,8 @@ static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
 static TIMESTAMP_WITHOUT_TIMEZONE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|_, _, schema| schema_contains_timestamp_ntz(schema)),
@@ -1025,11 +1037,11 @@ static TIMESTAMP_WITHOUT_TIMEZONE_INFO: FeatureInfo = FeatureInfo {
 static TYPE_WIDENING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     // TODO(#2492): When type widening is supported on ALTER TABLE, restrict the allowed widenings
     // on IcebergCompatV3 tables to the subset permitted by Iceberg V3 schema-evolution rules.
     // Ref: <https://iceberg.apache.org/spec/#schema-evolution>
-    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| props.enable_type_widening == Some(true)),
     metadata_requirement: Some(|protocol, props, _| {
@@ -1043,11 +1055,11 @@ static TYPE_WIDENING_INFO: FeatureInfo = FeatureInfo {
 static TYPE_WIDENING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     // TODO(#2492): When type widening is supported on ALTER TABLE, restrict the allowed widenings
     // on IcebergCompatV3 tables to the subset permitted by Iceberg V3 schema-evolution rules.
     // Ref: <https://iceberg.apache.org/spec/#schema-evolution>
-    when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| props.enable_type_widening == Some(true)),
     metadata_requirement: Some(|protocol, props, _| {
@@ -1063,8 +1075,8 @@ static TYPE_WIDENING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
 static V2_CHECKPOINT_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|_, props, _| props.checkpoint_policy == Some(CheckpointPolicy::V2)),
@@ -1075,8 +1087,8 @@ static V2_CHECKPOINT_INFO: FeatureInfo = FeatureInfo {
 static VACUUM_PROTOCOL_CHECK_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -1087,8 +1099,8 @@ static VACUUM_PROTOCOL_CHECK_INFO: FeatureInfo = FeatureInfo {
 static VARIANT_TYPE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|protocol, _, schema| {
@@ -1102,8 +1114,8 @@ static VARIANT_TYPE_INFO: FeatureInfo = FeatureInfo {
 static VARIANT_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|protocol, _, schema| {
@@ -1119,8 +1131,8 @@ static VARIANT_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
 static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[FeatureRequirement::Supported(TableFeature::VariantType)],
-    when_enabled: &[],
+    requirements_when_supported: &[FeatureRequirement::Supported(TableFeature::VariantType)],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_variant_shredding == Some(true)
@@ -1139,8 +1151,8 @@ static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
 static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
         props.enable_variant_shredding == Some(true)
@@ -1158,8 +1170,8 @@ static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
 static FILE_TYPE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
@@ -1171,8 +1183,8 @@ static FILE_TYPE_INFO: FeatureInfo = FeatureInfo {
 static FILE_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: Some(|_, _, schema| schema_contains_file_type(schema)),
@@ -1205,14 +1217,14 @@ const fn adaptive_metadata_requirements(
 }
 
 const fn adaptive_metadata_info(
-    when_supported: &'static [FeatureRequirement],
+    requirements_when_supported: &'static [FeatureRequirement],
     kernel_support: KernelSupport,
 ) -> FeatureInfo {
     FeatureInfo {
         feature_type: FeatureType::ReaderWriter,
         min_legacy_version: None,
-        when_supported,
-        when_enabled: &[],
+        requirements_when_supported,
+        requirements_when_enabled: &[],
         kernel_support,
         enablement_check: EnablementCheck::AlwaysIfSupported,
         metadata_requirement: None,
@@ -1269,8 +1281,8 @@ static ADAPTIVE_METADATA_INFO: FeatureInfo = adaptive_metadata_info(
 static GEOSPATIAL_TYPE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     #[cfg(feature = "geo-type-in-dev")]
     kernel_support: KernelSupport::Supported,
     #[cfg(not(feature = "geo-type-in-dev"))]
@@ -1292,8 +1304,8 @@ static GEOSPATIAL_TYPE_INFO: FeatureInfo = FeatureInfo {
 static UNKNOWN_FEATURE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::Unknown,
     min_legacy_version: None,
-    when_supported: &[],
-    when_enabled: &[],
+    requirements_when_supported: &[],
+    requirements_when_enabled: &[],
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
     metadata_requirement: None,
