@@ -2,13 +2,17 @@
 
 use std::time::Duration;
 
-const NANOS_PER_MICROSECOND: i128 = 1_000;
+use self::arithmetic::{
+    NANOS_PER_MICROSECOND, checked_add_days_and_time, checked_add_scaled_field,
+    checked_add_time_nanos, duration_parts_from_nanos,
+};
+
+mod arithmetic;
+
 const MICROS_PER_MILLISECOND: i64 = 1_000;
 const MICROS_PER_SECOND: i64 = 1_000 * MICROS_PER_MILLISECOND;
 const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
 const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
-const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
-const NANOS_PER_SECOND: i128 = MICROS_PER_SECOND as i128 * NANOS_PER_MICROSECOND;
 
 /// Why a retention interval could not be parsed.
 ///
@@ -120,12 +124,11 @@ pub(super) fn parse_interval(
             }
             "year" => {
                 // Spark narrows the running month total after adding the scaled year value.
-                months = i32::try_from(i128::from(months) + i128::from(whole) * 12)
-                    .map_err(|_| unsupported_interval())?;
+                months =
+                    checked_add_scaled_field(months, whole, 12).ok_or_else(unsupported_interval)?;
             }
             "week" => {
-                days = i32::try_from(i128::from(days) + i128::from(whole) * 7)
-                    .map_err(|_| unsupported_interval())?;
+                days = checked_add_scaled_field(days, whole, 7).ok_or_else(unsupported_interval)?;
             }
             "nanosecond" if allow_nanos => {
                 time_nanos = checked_add_time_nanos(time_nanos, i128::from(whole))
@@ -153,11 +156,9 @@ pub(super) fn parse_interval(
     if months != 0 {
         return Err(unsupported_interval());
     }
-    let day_nanos = i128::from(days) * i128::from(MICROS_PER_DAY) * NANOS_PER_MICROSECOND;
     // Spark bounds days separately from time; combining them must not reapply the time bound.
-    let fixed_nanos = day_nanos
-        .checked_add(time_nanos)
-        .ok_or_else(unsupported_interval)?;
+    let fixed_nanos =
+        checked_add_days_and_time(days, time_nanos).ok_or_else(unsupported_interval)?;
     if fixed_nanos < 0 {
         return Err(ParseIntervalError::NegativeInterval(value.to_owned()));
     }
@@ -173,13 +174,6 @@ pub(super) fn parse_interval_for_read(value: &str) -> Option<Duration> {
     })
 }
 
-/// Retains a nanosecond remainder within Spark's signed-microsecond time accumulator range.
-fn checked_add_time_nanos(total: i128, component: i128) -> Option<i128> {
-    let total = total.checked_add(component)?;
-    i64::try_from(total.div_euclid(NANOS_PER_MICROSECOND)).ok()?;
-    Some(total)
-}
-
 fn fixed_unit_micros(unit: &str) -> Option<i64> {
     Some(match unit {
         "microsecond" => 1,
@@ -192,8 +186,7 @@ fn fixed_unit_micros(unit: &str) -> Option<i64> {
 }
 
 fn duration_from_nanos(nanos: i128) -> Option<Duration> {
-    let seconds = u64::try_from(nanos / NANOS_PER_SECOND).ok()?;
-    let subsec_nanos = u32::try_from(nanos % NANOS_PER_SECOND).ok()?;
+    let (seconds, subsec_nanos) = duration_parts_from_nanos(nanos)?;
     Some(Duration::new(seconds, subsec_nanos))
 }
 
