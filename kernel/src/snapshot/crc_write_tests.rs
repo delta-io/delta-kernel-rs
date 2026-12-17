@@ -189,8 +189,8 @@ fn checkpoint_crc_keeps_its_origin_after_write_and_replay_until_imported_as_a_hi
     created.checkpoint(&engine, None)?;
     let commit = |s: SnapshotRef| -> Result<SnapshotRef> {
         Ok(s.update_table(UpdateTableOperation::Write, "test", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?
-            .commit(&engine)?
+            .build(&engine)?
+            .commit(&engine, &FileSystemCommitter)?
             .unwrap_post_commit_snapshot())
     };
     commit(created)?;
