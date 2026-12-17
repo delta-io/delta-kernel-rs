@@ -315,12 +315,7 @@ async fn run_ctas_test(
         "Target row count should match source"
     );
 
-    let row_numbers = tgt_combined
-        .column_by_name("row_number")
-        .expect("should have 'row_number'")
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("row_number should be Int64");
+    let row_numbers = test_utils::get_column!(tgt_combined, "row_number", Int64Array);
     // Scan order is non-deterministic, so sort before comparing
     let vals = {
         let mut v: Vec<i64> = (0..row_numbers.len())
@@ -335,18 +330,8 @@ async fn run_ctas_test(
         "row_number values should be 1..={source_row_count}"
     );
 
-    let address = tgt_combined
-        .column_by_name("address")
-        .expect("should have 'address'")
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .expect("address should be a struct");
-    let streets = address
-        .column_by_name("street")
-        .expect("address should have 'street'")
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("street should be String");
+    let address = test_utils::get_column!(tgt_combined, "address", StructArray);
+    let streets = test_utils::get_column!(address, "street", StringArray);
     let street_vals = {
         let mut v: Vec<&str> = (0..streets.len()).map(|i| streets.value(i)).collect();
         v.sort();

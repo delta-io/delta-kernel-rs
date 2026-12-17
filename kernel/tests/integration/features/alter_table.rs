@@ -845,19 +845,9 @@ async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
     let batches = test_utils::read_scan(&scan, engine.clone())?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 1);
-    let a_col = batches[0]
-        .column_by_name("a")
-        .expect("column a")
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("a is string");
+    let a_col = test_utils::get_column!(batches[0], "a", StringArray);
     assert_eq!(a_col.value(0), "val_a");
-    let b_col = batches[0]
-        .column_by_name("b")
-        .expect("column b")
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .expect("b is int");
+    let b_col = test_utils::get_column!(batches[0], "b", Int32Array);
     assert_eq!(b_col.value(0), 100);
 
     Ok(())
@@ -1430,12 +1420,7 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     let batches = test_utils::read_scan(&scan, engine.clone())?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 1);
-    let col = batches[0]
-        .column_by_name(col_name)
-        .expect("layout column")
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("layout column is string");
+    let col = test_utils::get_column!(batches[0], col_name, StringArray);
     assert_eq!(col.value(0), col_value);
     Ok(())
 }

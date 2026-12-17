@@ -9,12 +9,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
-    Array, ArrayRef, AsArray, Int64Array, RecordBatch, StringArray, StructArray,
+    Array, ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray, StructArray,
+    TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::compute::{concat_batches, sort_to_indices, take};
-use delta_kernel::arrow::datatypes::{
-    DataType as ArrowDataType, Field, Int64Type, Schema as ArrowSchema, TimestampMicrosecondType,
-};
+use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use delta_kernel::expressions::{Predicate, Scalar, expr};
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::memory::InMemory;
@@ -176,25 +175,15 @@ async fn test_checkpoint_stats_config_with_real_data(
 
     assert_eq!(sorted.num_rows(), 6, "All 6 rows should be readable");
 
-    let ids: Vec<i64> = sorted
-        .column_by_name("id")
-        .unwrap()
-        .as_primitive::<Int64Type>()
+    let ids: Vec<i64> = test_utils::get_column!(sorted, "id", Int64Array)
         .values()
         .iter()
         .copied()
         .collect();
     assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
 
-    let names: Vec<&str> = (0..6)
-        .map(|i| {
-            sorted
-                .column_by_name("name")
-                .unwrap()
-                .as_string::<i32>()
-                .value(i)
-        })
-        .collect();
+    let name_col = test_utils::get_column!(sorted, "name", StringArray);
+    let names: Vec<&str> = (0..6).map(|i| name_col.value(i)).collect();
     assert_eq!(
         names,
         vec!["Alice", "Bob", "Charlie", "Diana", "Eve", "Frank"]
@@ -354,28 +343,15 @@ async fn test_checkpoint_partitioned_with_real_data(
         assert_eq!(add_rows.len(), 2, "should have 2 add actions");
 
         // Verify tag (binary) partition values
-        let tag_col = pv_parsed
-            .column_by_name("tag")
-            .expect("partitionValues_parsed should have tag");
-        let mut tag_values: Vec<&[u8]> = add_rows
-            .iter()
-            .map(|&i| tag_col.as_binary::<i32>().value(i))
-            .collect();
+        let tag_col = test_utils::get_column!(pv_parsed, "tag", BinaryArray);
+        let mut tag_values: Vec<&[u8]> = add_rows.iter().map(|&i| tag_col.value(i)).collect();
         tag_values.sort();
         assert_eq!(tag_values, vec![b"hello", b"world"]);
 
         // Verify created_at (timestamp) partition values
-        let created_at_col = pv_parsed
-            .column_by_name("created_at")
-            .expect("partitionValues_parsed should have created_at");
-        let mut ts_values: Vec<i64> = add_rows
-            .iter()
-            .map(|&i| {
-                created_at_col
-                    .as_primitive::<TimestampMicrosecondType>()
-                    .value(i)
-            })
-            .collect();
+        let created_at_col =
+            test_utils::get_column!(pv_parsed, "created_at", TimestampMicrosecondArray);
+        let mut ts_values: Vec<i64> = add_rows.iter().map(|&i| created_at_col.value(i)).collect();
         ts_values.sort();
         // 2024-01-15 10:30:00 UTC and 2025-03-01 09:15:30.123456 UTC in microseconds
         assert_eq!(ts_values, vec![1705314600000000, 1740820530123456]);
@@ -401,18 +377,15 @@ async fn test_checkpoint_partitioned_with_real_data(
     assert_eq!(sorted.num_rows(), 4, "All 4 rows should be readable");
 
     // Verify partition values are correctly round-tripped
-    let ids: Vec<i64> = sorted
-        .column_by_name("id")
-        .unwrap()
-        .as_primitive::<Int64Type>()
+    let ids: Vec<i64> = test_utils::get_column!(sorted, "id", Int64Array)
         .values()
         .iter()
         .copied()
         .collect();
     assert_eq!(ids, vec![1, 2, 3, 4]);
 
-    let tags = sorted.column_by_name("tag").unwrap();
-    let tags: Vec<&[u8]> = (0..4).map(|i| tags.as_binary::<i32>().value(i)).collect();
+    let tags = test_utils::get_column!(sorted, "tag", BinaryArray);
+    let tags: Vec<&[u8]> = (0..4).map(|i| tags.value(i)).collect();
     // Rows 1,2 have tag=hello; rows 3,4 have tag=world
     assert_eq!(tags, vec![b"hello", b"hello", b"world", b"world"]);
 
@@ -507,12 +480,7 @@ async fn test_checkpoint_partition_values_parsed_with_column_mapping() -> delta_
 
     let add_col = test_utils::get_column!(ckpt_merged, "add", StructArray);
 
-    let pv_parsed = add_col
-        .column_by_name("partitionValues_parsed")
-        .expect("checkpoint should have partitionValues_parsed")
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap();
+    let pv_parsed = test_utils::get_column!(add_col, "partitionValues_parsed", StructArray);
 
     // Should use physical name "col-category-phys", NOT logical name "category"
     assert!(
@@ -528,8 +496,8 @@ async fn test_checkpoint_partition_values_parsed_with_column_mapping() -> delta_
     let add_row = (0..ckpt_merged.num_rows())
         .find(|&i| add_col.is_valid(i))
         .expect("should have an add action");
-    let category_col = pv_parsed.column_by_name("col-category-phys").unwrap();
-    let category_value = category_col.as_string::<i32>().value(add_row);
+    let category_col = test_utils::get_column!(pv_parsed, "col-category-phys", StringArray);
+    let category_value = category_col.value(add_row);
     assert_eq!(category_value, "books");
 
     // Also verify data round-trips correctly through scan

@@ -2,10 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel::actions::deletion_vector_writer::KernelDeletionVector;
-use delta_kernel::arrow::array::{Array, AsArray, Int32Array, Int64Array, StringArray};
-use delta_kernel::arrow::datatypes::{
-    DataType as ArrowDataType, Field, Int32Type, Int64Type, Schema as ArrowSchema,
-};
+use delta_kernel::arrow::array::{Array, Int32Array, Int64Array, StringArray};
+use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
@@ -1067,34 +1065,22 @@ fn generated_row_tracking_and_partition_columns_preserve_scan_schema_order(
             expected_names,
         );
         row_ids.extend(
-            batch
-                .column_by_name("row_id")
-                .expect("row_id column not found")
-                .as_primitive::<Int64Type>()
+            test_utils::get_column!(batch, "row_id", Int64Array)
                 .iter()
                 .map(|value| value.expect("row_id must not be null")),
         );
         row_commit_versions.extend(
-            batch
-                .column_by_name("row_commit_version")
-                .expect("row_commit_version column not found")
-                .as_primitive::<Int64Type>()
+            test_utils::get_column!(batch, "row_commit_version", Int64Array)
                 .iter()
                 .map(|value| value.expect("row_commit_version must not be null")),
         );
         part_a_values.extend(
-            batch
-                .column_by_name("part_a")
-                .expect("part_a column not found")
-                .as_string::<i32>()
+            test_utils::get_column!(batch, "part_a", StringArray)
                 .iter()
                 .map(|value| value.expect("part_a must not be null").to_string()),
         );
         part_b_values.extend(
-            batch
-                .column_by_name("part_b")
-                .expect("part_b column not found")
-                .as_string::<i32>()
+            test_utils::get_column!(batch, "part_b", StringArray)
                 .iter()
                 .map(|value| value.expect("part_b must not be null").to_string()),
         );
@@ -1181,14 +1167,8 @@ async fn test_read_row_commit_versions_use_add_action_defaults(
 
     let mut actual = HashMap::new();
     for batch in batches? {
-        let numbers = batch
-            .column_by_name("number")
-            .expect("number column not found")
-            .as_primitive::<Int32Type>();
-        let row_commit_versions = batch
-            .column_by_name("row_commit_version")
-            .expect("row_commit_version column not found")
-            .as_primitive::<Int64Type>();
+        let numbers = test_utils::get_column!(batch, "number", Int32Array);
+        let row_commit_versions = test_utils::get_column!(batch, "row_commit_version", Int64Array);
         for row in 0..batch.num_rows() {
             assert!(
                 !actual.contains_key(&numbers.value(row)),
@@ -1251,14 +1231,8 @@ async fn test_read_row_commit_versions_prefer_materialized_values() -> delta_ker
     let batches = read_row_commit_version_scan(snapshot, engine)?;
     let mut actual = HashMap::new();
     for batch in batches {
-        let numbers = batch
-            .column_by_name("number")
-            .expect("number column not found")
-            .as_primitive::<Int32Type>();
-        let row_commit_versions = batch
-            .column_by_name("row_commit_version")
-            .expect("row_commit_version column not found")
-            .as_primitive::<Int64Type>();
+        let numbers = test_utils::get_column!(batch, "number", Int32Array);
+        let row_commit_versions = test_utils::get_column!(batch, "row_commit_version", Int64Array);
         for row in 0..batch.num_rows() {
             actual.insert(numbers.value(row), row_commit_versions.value(row));
         }
@@ -1272,14 +1246,8 @@ async fn test_read_row_commit_versions_prefer_materialized_values() -> delta_ker
 fn collect_number_to_column(batches: &[RecordBatch], column_name: &str) -> HashMap<i32, i64> {
     let mut map = HashMap::new();
     for batch in batches {
-        let numbers = batch
-            .column_by_name("number")
-            .expect("number column not found")
-            .as_primitive::<Int32Type>();
-        let values = batch
-            .column_by_name(column_name)
-            .unwrap_or_else(|| panic!("{column_name} column not found"))
-            .as_primitive::<Int64Type>();
+        let numbers = test_utils::get_column!(batch, "number", Int32Array);
+        let values = test_utils::get_column!(batch, column_name, Int64Array);
         for i in 0..batch.num_rows() {
             map.insert(numbers.value(i), values.value(i));
         }
@@ -1441,10 +1409,7 @@ async fn test_read_row_ids_multiple_files_one_commit() -> delta_kernel::Result<(
 
     // Each batch's IDs must form a contiguous block starting at its baseRowId.
     for batch in &batches {
-        let ids: Vec<i64> = batch
-            .column_by_name("row_id")
-            .expect("row_id column not found")
-            .as_primitive::<Int64Type>()
+        let ids: Vec<i64> = test_utils::get_column!(batch, "row_id", Int64Array)
             .values()
             .to_vec();
         let min = *ids.iter().min().unwrap();
@@ -1541,10 +1506,7 @@ async fn test_read_row_tracking_values_after_checkpoint() -> delta_kernel::Resul
         read_row_commit_version_scan(fresh_snapshot, mt_engine.clone())?;
     assert!(!row_commit_version_batches.is_empty());
     for batch in row_commit_version_batches {
-        let row_commit_versions = batch
-            .column_by_name("row_commit_version")
-            .expect("row_commit_version column not found")
-            .as_primitive::<Int64Type>();
+        let row_commit_versions = test_utils::get_column!(batch, "row_commit_version", Int64Array);
         assert!(row_commit_versions.iter().all(|version| version == Some(1)));
     }
 
@@ -1611,16 +1573,10 @@ async fn test_read_row_ids_coexist_with_row_index() -> delta_kernel::Result<()> 
             "Expected number | row_id | row_index"
         );
 
-        let row_ids: Vec<i64> = batch
-            .column_by_name("row_id")
-            .expect("row_id column not found")
-            .as_primitive::<Int64Type>()
+        let row_ids: Vec<i64> = test_utils::get_column!(batch, "row_id", Int64Array)
             .values()
             .to_vec();
-        let row_indexes: Vec<i64> = batch
-            .column_by_name("row_index")
-            .expect("row_index column not found")
-            .as_primitive::<Int64Type>()
+        let row_indexes: Vec<i64> = test_utils::get_column!(batch, "row_index", Int64Array)
             .values()
             .to_vec();
 

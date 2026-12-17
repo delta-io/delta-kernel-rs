@@ -1255,7 +1255,6 @@ mod file_tests {
     use super::*;
     use crate::arrow::array::{BinaryArray, Int64Array, ListArray, StringArray};
     use crate::arrow::buffer::{NullBuffer, OffsetBuffer};
-    use crate::arrow::datatypes::Int64Type;
     use crate::engine::arrow_conversion::TryIntoArrow as _;
     use crate::schema::StructType;
 
@@ -1322,14 +1321,8 @@ mod file_tests {
     fn assert_canonical(file: &StructArray) {
         let expected_type: ArrowDataType = (&DataType::file_type()).try_into_arrow().unwrap();
         assert_eq!(file.data_type(), &expected_type);
-        let offset = file
-            .column_by_name("offset")
-            .unwrap()
-            .as_primitive::<Int64Type>();
-        let size = file
-            .column_by_name("size")
-            .unwrap()
-            .as_primitive::<Int64Type>();
+        let offset = test_utils::get_column!(file, "offset", Int64Array);
+        let size = test_utils::get_column!(file, "size", Int64Array);
         assert_eq!((offset.value(0), size.value(0)), (4, 10));
         assert_eq!(file.column(0).as_string::<i32>().value(0), "s3://b/a");
         assert!(

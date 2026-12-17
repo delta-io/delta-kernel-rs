@@ -15,7 +15,7 @@ use crate::action_reconciliation::{
 };
 use crate::actions::{Add, Metadata, Protocol};
 use crate::arrow::array::{
-    Array, AsArray, Int64Array, MapArray, RecordBatch, StructArray, create_array,
+    Array, Int64Array, MapArray, RecordBatch, StringArray, StructArray, create_array,
 };
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::checkpoint::{
@@ -186,12 +186,8 @@ async fn test_create_checkpoint_metadata_batch() -> Result<()> {
     assert_eq!(record_batch.num_rows(), 1);
 
     // Verify the checkpointMetadata action carries the expected tags and version
-    let checkpoint_metadata = record_batch
-        .column_by_name("checkpointMetadata")
-        .expect("Schema should have checkpointMetadata field")
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .expect("checkpointMetadata must be a struct");
+    let checkpoint_metadata =
+        test_utils::get_column!(record_batch, "checkpointMetadata", StructArray);
     let tags = checkpoint_metadata
         .column_by_name("tags")
         .expect("checkpointMetadata must carry a tags field");
@@ -200,12 +196,7 @@ async fn test_create_checkpoint_metadata_batch() -> Result<()> {
         "tags must be a map"
     );
     assert!(tags.is_null(0), "tags should be written null");
-    let version = checkpoint_metadata
-        .column_by_name("version")
-        .expect("checkpointMetadata must carry a version field")
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("version must be an int64");
+    let version = test_utils::get_column!(checkpoint_metadata, "version", Int64Array);
     assert_eq!(version.value(0), snapshot_version as i64);
 
     // Verify action counts
@@ -1374,10 +1365,8 @@ async fn test_stats_config_round_trip_partitioned(
                 found_add = true;
                 let pv_parsed =
                     test_utils::get_column!(add_col, "partitionValues_parsed", StructArray);
-                let category_col = pv_parsed
-                    .column_by_name("category")
-                    .expect("partitionValues_parsed should have category field");
-                assert_eq!(category_col.as_string::<i32>().value(row), "books");
+                let category_col = test_utils::get_column!(pv_parsed, "category", StringArray);
+                assert_eq!(category_col.value(row), "books");
             }
         }
         assert!(found_add, "should have found an add action");

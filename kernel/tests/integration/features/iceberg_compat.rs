@@ -1139,18 +1139,9 @@ fn verify_scan_contents(
     for res in scan.execute(engine).unwrap() {
         let batch = into_record_batch(res.unwrap());
 
-        let region_arr = batch
-            .column_by_name("region")
-            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-            .expect("region column missing or wrong type");
-        let int_arr = batch
-            .column_by_name("int_col")
-            .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
-            .expect("int_col column missing or wrong type");
-        let bool_arr = batch
-            .column_by_name("bool_col")
-            .and_then(|c| c.as_any().downcast_ref::<BooleanArray>())
-            .expect("bool_col column missing or wrong type");
+        let region_arr = test_utils::get_column!(batch, "region", StringArray);
+        let int_arr = test_utils::get_column!(batch, "int_col", Int32Array);
+        let bool_arr = test_utils::get_column!(batch, "bool_col", BooleanArray);
         let variant_arr = batch
             .column_by_name("variant_col")
             .expect("variant_col column missing");
