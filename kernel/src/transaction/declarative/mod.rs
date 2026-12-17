@@ -910,10 +910,17 @@ mod tests {
         assert_eq!(txn.staged_data_changes.has_dv_inputs(), update_dvs);
         assert_eq!(txn.staged_data_changes.has_dv_updates(), update_dvs);
         if update_dvs {
-            assert_result_error_with_message(
-                txn.commit_declarative(engine.as_ref(), &FileSystemCommitter),
-                "Declarative validation of staged DV updates",
+            let error = txn
+                .commit_declarative(engine.as_ref(), &FileSystemCommitter)
+                .unwrap_err();
+            let expected = "Declarative validation of staged DV updates";
+            let is_unsupported = matches!(
+                &error,
+                crate::Error::Kernel(err)
+                    if matches!(err.without_backtrace(), KernelError::Unsupported(_))
             );
+            assert!(is_unsupported, "{error}");
+            assert!(error.to_string().contains(expected), "{error}");
         }
         Ok(())
     }
@@ -961,11 +968,11 @@ mod tests {
                     .build(txn.add_files_schema())?,
             );
             let rows = vec![row.clone(); if remove_files { 1 } else { 2 }];
-            txn.add_files_ref(stage_rows(&executor, schema, rows)?)?;
+            txn.stage_file_additions_ref(stage_rows(&executor, schema, rows)?)?;
         }
         if remove_files {
             let rows = vec![row; if add_files { 1 } else { 2 }];
-            txn.remove_files_ref(stage_rows(&executor, scan_row_schema(), rows)?)?;
+            txn.stage_file_removals_ref(stage_rows(&executor, scan_row_schema(), rows)?)?;
         }
 
         // WHEN: the declarative transaction attempts to commit.
