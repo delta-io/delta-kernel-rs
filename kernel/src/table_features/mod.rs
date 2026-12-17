@@ -2028,6 +2028,13 @@ mod tests {
         ],
         &[(TableFeature::DeletionVectors, FeatureLevel::Supported)]
     )]
+    #[case::same_feature_at_both_levels(
+        &[
+            (TableFeature::DeletionVectors, FeatureLevel::Supported),
+            (TableFeature::DeletionVectors, FeatureLevel::Enabled),
+        ],
+        &[(TableFeature::DeletionVectors, FeatureLevel::Enabled)]
+    )]
     #[case::strongest_level_wins(
         &[
             (TableFeature::ColumnMapping, FeatureLevel::Supported),
