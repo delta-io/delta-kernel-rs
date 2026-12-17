@@ -32,7 +32,7 @@ Snapshot ──> Scan ──> scan_metadata()
                           │
                     txn.remove_files(modified_scan_files)
                           │
-                    txn.commit(engine)
+                    txn.commit(engine, &committer)
 ```
 
 ## Getting file metadata with scan_metadata()
@@ -151,7 +151,7 @@ let snapshot = Snapshot::builder_for(url).build(&engine)?;
 let mut txn = snapshot
     .clone()
     .update_table(UpdateTableOperation::Delete, "my-app/1.0", /* data_change */ true)
-    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    .build(&engine)?;
 
 // 3. Build a scan and get file metadata
 let scan = snapshot.scan_builder().build()?;
@@ -177,7 +177,7 @@ for metadata in scan.scan_metadata(&engine)? {
 }
 
 // 6. Commit the transaction
-match txn.commit(&engine)? {
+match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(committed) => {
         println!("Committed version {}", committed.commit_version());
     }

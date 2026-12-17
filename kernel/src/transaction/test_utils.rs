@@ -57,7 +57,6 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         &self,
         builder: TransactionBuilder<T>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<T, Self>>;
 
     /// Stages an add-file metadata batch in the selected execution mode.
@@ -81,10 +80,13 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         state: &Self::State,
     ) -> Result<SnapshotRef> {
         let root = txn.effective_table_config.table_root().clone();
-        let committed = self.commit(txn, engine, state)?.unwrap_committed();
+        let committed = self
+            .commit(txn, engine, committer, state)?
+            .unwrap_committed();
         Snapshot::builder_for(root)
             .at_version(committed.commit_version())
             .build(engine)
@@ -95,6 +97,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         state: &Self::State,
     ) -> Result<CommitResult<S, Self>>;
 }
@@ -108,9 +111,8 @@ impl TransactionTestHelper for Imperative {
         &self,
         builder: TransactionBuilder<T>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<T, Self>> {
-        T::build(builder, engine, committer)
+        T::build(builder, engine)
     }
 
     fn add_files<S: 'static>(
@@ -137,10 +139,13 @@ impl TransactionTestHelper for Imperative {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         state: &Self::State,
     ) -> Result<SnapshotRef> {
         let root = txn.effective_table_config.table_root().clone();
-        let committed = self.commit(txn, engine, state)?.unwrap_committed();
+        let committed = self
+            .commit(txn, engine, committer, state)?
+            .unwrap_committed();
         let snapshot = committed
             .post_commit_snapshot()
             .expect("imperative commits must return a post-commit snapshot")
@@ -157,9 +162,10 @@ impl TransactionTestHelper for Imperative {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         _state: &Self::State,
     ) -> Result<CommitResult<S, Self>> {
-        txn.commit(engine)
+        txn.commit(engine, committer)
     }
 }
 
@@ -175,9 +181,8 @@ impl TransactionTestHelper for Declarative {
         &self,
         builder: TransactionBuilder<T>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<T, Self>> {
-        T::build(builder.with_execution_mode::<Self>(), engine, committer)
+        T::build(builder.with_execution_mode::<Self>(), engine)
     }
 
     fn add_files<S: 'static>(
@@ -208,6 +213,7 @@ impl TransactionTestHelper for Declarative {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         state: &Self::State,
     ) -> Result<CommitResult<S, Self>> {
         let commit_engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
@@ -216,7 +222,7 @@ impl TransactionTestHelper for Declarative {
             .with_json_handler(engine.json_handler())
             .with_parquet_handler(engine.parquet_handler())
             .with_plan_executor(Arc::new(state.clone()));
-        txn.commit_declarative(&commit_engine)
+        txn.commit_declarative(&commit_engine, committer)
     }
 }
 
@@ -226,7 +232,6 @@ pub(super) trait TestTransactionType: TransactionType + Sized {
     fn build<M: ExecutionMode>(
         builder: TransactionBuilder<Self, M>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<Self, M>>;
 }
 
@@ -234,9 +239,8 @@ impl TestTransactionType for CreateTable {
     fn build<M: ExecutionMode>(
         builder: TransactionBuilder<Self, M>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<Self, M>> {
-        builder.build(engine, committer)
+        builder.build(engine)
     }
 }
 
@@ -244,9 +248,8 @@ impl TestTransactionType for UpdateTable {
     fn build<M: ExecutionMode>(
         builder: TransactionBuilder<Self, M>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<Self, M>> {
-        builder.build(engine, committer)
+        builder.build(engine)
     }
 }
 

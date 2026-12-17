@@ -54,8 +54,8 @@ fn setup_empty_table() -> delta_kernel::Result<(tempfile::TempDir, Url)> {
     let (temp_dir, table_path, setup_engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     create_table(&table_path, simple_schema(), "Test/1.0", true)
-        .build(setup_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(setup_engine.as_ref())?
+        .build(setup_engine.as_ref())?
+        .commit(setup_engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     Ok((temp_dir, table_url))
 }
@@ -120,8 +120,8 @@ async fn empty_update_commit_preserves_explicit_data_change(
         builder = builder.add_column(StructField::nullable("added", DataType::STRING));
     }
     builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let success = reporter.take_success();
@@ -170,7 +170,8 @@ async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Resu
             .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
         txn.add_files(metadata);
     }
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    txn.commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
 
     let success = reporter.take_success();
     assert_eq!(success.num_add_files, 4);
@@ -186,8 +187,8 @@ async fn commit_success_carries_correlation_id() -> delta_kernel::Result<()> {
 
     create_table(&table_path, simple_schema(), "Test/1.0", true)
         .with_correlation_id("commit-req-1")
-        .build(setup_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(setup_engine.as_ref())?
+        .build(setup_engine.as_ref())?
+        .commit(setup_engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let success = reporter.take_success();
@@ -217,8 +218,8 @@ async fn create_table_builder_carries_correlation_id(
         builder = builder.with_correlation_id(id);
     }
     builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let success = reporter.take_success();
@@ -240,8 +241,8 @@ async fn alter_table_builder_carries_correlation_id(
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     create_table(&table_path, simple_schema(), "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     // Install the reporter after the create commit so the captured event is the alter commit.
@@ -256,8 +257,8 @@ async fn alter_table_builder_carries_correlation_id(
     }
     builder
         .add_column(StructField::nullable("extra", DataType::STRING))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let success = reporter.take_success();
@@ -377,7 +378,8 @@ async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_
     let mut scan_files = get_scan_files(snapshot, engine.as_ref())?;
     let dv_map = sequential_dv_descriptors(&file_paths);
     txn.update_deletion_vectors(dv_map, scan_files.drain(..).map(Ok))?;
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    txn.commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
 
     let success = reporter.take_success();
     assert_eq!(success.num_dv_updates, 3);
@@ -417,7 +419,8 @@ async fn commit_dv_update_accumulates_file_count_across_calls() -> delta_kernel:
         let dv_map = std::iter::once((path.clone(), all_descriptors[path].clone())).collect();
         txn.update_deletion_vectors(dv_map, scan_files.drain(..).map(Ok))?;
     }
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    txn.commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
 
     let success = reporter.take_success();
     assert_eq!(success.num_dv_updates, 2);

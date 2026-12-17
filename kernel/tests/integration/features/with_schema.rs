@@ -33,10 +33,6 @@ use test_utils::{
 
 type TestEngine = Arc<DefaultEngine<TokioBackgroundExecutor>>;
 
-fn committer() -> Box<FileSystemCommitter> {
-    Box::new(FileSystemCommitter::new())
-}
-
 fn base_schema() -> SchemaRef {
     schema_ref! {
         nullable "id": INTEGER,
@@ -109,7 +105,7 @@ fn build_alter(
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_schema(Arc::new(schema))
-        .build(engine, committer())
+        .build(engine)
 }
 
 fn alter_to(
@@ -118,7 +114,7 @@ fn alter_to(
     engine: &dyn Engine,
 ) -> Result<SnapshotRef> {
     Ok(build_alter(snapshot, schema, engine)?
-        .commit(engine)?
+        .commit(engine, &FileSystemCommitter)?
         .unwrap_post_commit_snapshot())
 }
 
@@ -185,7 +181,7 @@ async fn write_rows(
     if let Some(target) = target {
         builder = builder.with_schema(Arc::new(target));
     }
-    let mut txn = builder.build(engine.as_ref(), committer())?;
+    let mut txn = builder.build(engine.as_ref())?;
     let context = txn.write_state()?.write_context_builder().build()?;
     let arrow_schema: ArrowSchemaRef = Arc::new(
         context
@@ -204,7 +200,9 @@ async fn write_rows(
         .write_parquet(&ArrowEngineData::new(batch), &context)
         .await?;
     txn.add_files(adds);
-    Ok(txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot())
+    Ok(txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot())
 }
 
 /// Reads `columns` of all rows in the latest version, as JSON objects sorted by their text.
@@ -335,12 +333,14 @@ async fn with_schema_during_write_exposes_new_schema_to_write_state() -> Result<
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_schema(Arc::new(target))
-        .build(engine.as_ref(), committer())?;
+        .build(engine.as_ref())?;
 
     // THEN: the write context and the committed snapshot have the new column
     let write_context = txn.write_state()?.write_context_builder().build()?;
     assert!(write_context.logical_data_schema().contains("country"));
-    let post = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+    let post = txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
     assert!(post.schema().contains("country"));
     Ok(())
 }
@@ -495,8 +495,8 @@ async fn with_schema_with_the_current_schema_writes_metadata_only_for_alter_tabl
         .clone()
         .update_table(operation, "test-engine", data_change)
         .with_schema(v0.schema())
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     // THEN: only ALTER TABLE writes a Metadata action
@@ -832,8 +832,8 @@ async fn with_schema_rejects_dropping_or_renaming_a_layout_column(
     create_table(&table_path, base_schema(), "Test/1.0", true)
         .with_data_layout(layout.clone())
         .with_table_properties([("delta.columnMapping.mode", "name")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
@@ -861,8 +861,8 @@ async fn with_schema_renames_a_clustering_column() -> Result<()> {
     create_table(&table_path, base_schema(), "Test/1.0", true)
         .with_data_layout(DataLayout::clustered(["name"]))
         .with_table_properties([("delta.columnMapping.mode", "name")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
@@ -994,7 +994,7 @@ async fn with_schema_cannot_be_combined_with_add_column() -> Result<()> {
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_schema(v0.schema())
         .add_column(StructField::nullable("c", DataType::STRING))
-        .build(engine.as_ref(), committer());
+        .build(engine.as_ref());
     assert_result_error_with_message(result, "cannot be combined");
     Ok(())
 }

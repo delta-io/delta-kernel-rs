@@ -7,9 +7,9 @@
 //! # Example
 //!
 //! ```rust,no_run
+//! use delta_kernel::committer::FileSystemCommitter;
 //! use delta_kernel::transaction::create_table::create_table;
 //! use delta_kernel::schema::{StructType, StructField, DataType};
-//! use delta_kernel::committer::FileSystemCommitter;
 //! use std::sync::Arc;
 //! # use delta_kernel::Engine;
 //! # fn example(engine: &dyn Engine) -> delta_kernel::Result<()> {
@@ -20,8 +20,8 @@
 //!
 //! let result = create_table("/path/to/table", schema, "MyApp/1.0", /* data_change */ true)
 //!     .with_table_properties([("myapp.version", "1.0")])
-//!     .build(engine, Box::new(FileSystemCommitter::new()))?
-//!     .commit(engine)?;
+//!     .build(engine)?
+//!     .commit(engine, &FileSystemCommitter)?;
 //! # Ok(())
 //! # }
 //! ```
@@ -55,9 +55,9 @@ use crate::transaction::{CreateTable, Imperative, Transaction};
 /// # Example
 ///
 /// ```rust,no_run
+/// use delta_kernel::committer::FileSystemCommitter;
 /// use delta_kernel::transaction::create_table::create_table;
 /// use delta_kernel::schema::{StructType, StructField, DataType};
-/// use delta_kernel::committer::FileSystemCommitter;
 /// use std::sync::Arc;
 /// # use delta_kernel::Engine;
 /// # fn example(engine: &dyn Engine) -> delta_kernel::Result<()> {
@@ -67,8 +67,8 @@ use crate::transaction::{CreateTable, Imperative, Transaction};
 /// ])?);
 ///
 /// let result = create_table("/path/to/table", schema, "MyApp/1.0", /* data_change */ true)
-///     .build(engine, Box::new(FileSystemCommitter::new()))?
-///     .commit(engine)?;
+///     .build(engine)?
+///     .commit(engine, &FileSystemCommitter)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -120,9 +120,9 @@ pub type CreateTableTransaction<MODE = Imperative> = Transaction<CreateTable, MO
 ///
 /// ```no_run
 /// use std::sync::Arc;
+/// use delta_kernel::committer::FileSystemCommitter;
 /// use delta_kernel::transaction::create_table::create_table;
 /// use delta_kernel::schema::{DataType, StructField, StructType};
-/// use delta_kernel::committer::FileSystemCommitter;
 /// use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 /// use test_utils::delta_kernel_default_engine::storage::store_from_url;
 ///
@@ -136,10 +136,10 @@ pub type CreateTableTransaction<MODE = Imperative> = Transaction<CreateTable, MO
 /// let engine = DefaultEngineBuilder::new(store_from_url(&url)?).build();
 ///
 /// let transaction = create_table("/tmp/my_table", schema, "MyApp/1.0", /* data_change */ true)
-///     .build(&engine, Box::new(FileSystemCommitter::new()))?;
+///     .build(&engine)?;
 ///
 /// // Commit the transaction to create the table
-/// transaction.commit(&engine)?;
+/// transaction.commit(&engine, &FileSystemCommitter)?;
 /// # Ok(())
 /// # }
 /// ```

@@ -19,7 +19,6 @@ use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
 use crate::actions::{DomainMetadata, Metadata, Protocol};
 use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
-use crate::committer::Committer;
 use crate::expressions::ColumnName;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::schema::PrimitiveType;
@@ -1096,7 +1095,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// # Arguments
     ///
     /// * `engine` - The engine instance to use for validation
-    /// * `committer` - The committer to use for the transaction
     ///
     /// # Errors
     ///
@@ -1118,11 +1116,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// Invalid retention intervals return [`KernelError::ParseIntervalError`], preserving the
     /// property name, raw value, and parser reason.
     #[internal_api]
-    pub(crate) fn build(
-        self,
-        engine: &dyn Engine,
-        committer: Box<dyn Committer>,
-    ) -> Result<CreateTableTransaction<MODE>> {
+    pub(crate) fn build(self, engine: &dyn Engine) -> Result<CreateTableTransaction<MODE>> {
         self.common_state.validate()?;
 
         // Validate path
@@ -1250,7 +1244,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         // Create Transaction<CreateTable> with the effective table configuration
         let transaction = try_new_create_table(
             table_configuration,
-            committer,
             data_layout_result.system_domain_metadata,
             data_layout_result.clustering_columns,
             self.common_state,
@@ -1262,7 +1255,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
 
 fn try_new_create_table<MODE: ExecutionMode>(
     effective_table_config: TableConfiguration,
-    committer: Box<dyn Committer>,
     system_domain_metadata: Vec<DomainMetadata>,
     clustering_columns: Option<Vec<ColumnName>>,
     common_state: TransactionBuilderState,
@@ -1290,7 +1282,6 @@ fn try_new_create_table<MODE: ExecutionMode>(
         ..Transaction::new(
             common_state,
             effective_table_config,
-            committer,
             CommitOperation::CreateTable,
             span,
             commit_timestamp,
@@ -1383,7 +1374,7 @@ mod tests {
         if skip_dedup_validation {
             builder = builder.without_dedup_validation();
         }
-        let transaction = builder.build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let transaction = builder.build(&engine)?;
 
         assert_eq!(transaction.skip_dedup_validation, skip_dedup_validation);
         assert_eq!(transaction.engine_info, "test-engine");
@@ -1402,7 +1393,9 @@ mod tests {
             Some(transaction.commit_timestamp)
         );
         assert_eq!(transaction.data_change, expected_data_change);
-        let committed = transaction.commit(&engine)?.unwrap_committed();
+        let committed = transaction
+            .commit(&engine, &FileSystemCommitter)?
+            .unwrap_committed();
         assert_eq!(committed.commit_version(), 0);
         let metrics = reporter
             .events()
@@ -1439,7 +1432,7 @@ mod tests {
             true,
         )
         .with_commit_info(commit_info, commit_info_schema)
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
+        .build(&SyncEngine::new())
         .unwrap_err();
         assert!(
             error
@@ -1463,7 +1456,7 @@ mod tests {
         )
         .with_transaction_id("app", 1)
         .with_transaction_id("app", 2)
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
+        .build(&SyncEngine::new())
         .unwrap_err();
         assert!(
             error
@@ -1502,9 +1495,7 @@ mod tests {
         }
 
         // WHEN: the create-table transaction is built.
-        let error = builder
-            .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
+        let error = builder.build(&SyncEngine::new()).unwrap_err();
         // THEN: missing support preserves the Kernel cause, while reserved names stay Kernel
         // errors.
         assert!(error.to_string().contains(expected), "{error}");
@@ -1543,7 +1534,7 @@ mod tests {
         )
         .with_data_layout(DataLayout::clustered(["id"]))
         .with_domain_metadata("delta.clustering", "{}")
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
+        .build(&SyncEngine::new())
         .unwrap_err();
 
         assert!(error.to_string().contains("system controlled"), "{error}");
@@ -1622,7 +1613,7 @@ mod tests {
             "test-engine",
             true,
         )
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()));
+        .build(&SyncEngine::new());
 
         let is_unsupported = matches!(&result, Err(Error::Kernel(KernelError::Unsupported(_))));
         assert!(is_unsupported);
@@ -3201,7 +3192,7 @@ mod tests {
             true,
         )
         .with_table_properties(properties.iter().copied())
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
+        .build(&SyncEngine::new())
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]

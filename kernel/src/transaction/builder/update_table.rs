@@ -7,7 +7,6 @@ use delta_kernel_derive::internal_api;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
-use crate::committer::Committer;
 use crate::expressions::ColumnName;
 use crate::schema::compare::schemas_identical;
 use crate::schema::{SchemaRef, StructField};
@@ -35,9 +34,8 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 ///
 /// This builder does not create or replace tables. Construct it with
 /// [`Snapshot::update_table`](crate::Snapshot::update_table); operation, engine info, and
-/// `data_change` cannot be changed afterward.
-/// [`build`](UpdateTableTransactionBuilder::build) validates the accumulated intent and constructs
-/// the transaction.
+/// `data_change` cannot be changed afterward. [`build`](UpdateTableTransactionBuilder::build)
+/// validates the accumulated intent and constructs the transaction.
 ///
 /// # Schema changes
 ///
@@ -381,7 +379,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// # Parameters
     ///
     /// - `engine`: Provides table-state reads needed during validation.
-    /// - `committer`: Executes the eventual atomic commit.
     ///
     /// For clustered tables, building performs log replay to load clustering columns from domain
     /// metadata and may therefore incur additional I/O.
@@ -397,13 +394,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Schema changes are rejected when `icebergCompatV2`, `icebergCompatV3`, or
     /// `allowColumnDefaults` is enabled, or when the table has generated columns. This applies to
     /// standalone ALTER TABLE transactions and schema evolution during data-changing writes.
-    pub fn build(
-        self,
-        engine: &dyn Engine,
-        committer: Box<dyn Committer>,
-    ) -> Result<Transaction<UpdateTable, MODE>> {
+    pub fn build(self, engine: &dyn Engine) -> Result<Transaction<UpdateTable, MODE>> {
         let properties_added = self.validate()?;
-        let transaction = try_new_update_table(self, committer, engine, properties_added)?;
+        let transaction = try_new_update_table(self, engine, properties_added)?;
         transaction.validate_domain_metadata_operations()?;
         Ok(transaction)
     }
@@ -502,7 +495,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
 
 fn try_new_update_table<MODE: ExecutionMode>(
     builder: UpdateTableTransactionBuilder<MODE>,
-    committer: Box<dyn Committer>,
     engine: &dyn Engine,
     validated_properties_added: HashMap<String, String>,
 ) -> Result<Transaction<UpdateTable, MODE>> {
@@ -629,7 +621,6 @@ fn try_new_update_table<MODE: ExecutionMode>(
         ..Transaction::new(
             common_state,
             effective_table_config,
-            committer,
             operation.into(),
             span,
             commit_timestamp,
@@ -813,7 +804,7 @@ mod tests {
             .with_operation_parameters([("mode", Some("Append"))])
             .with_operation_metrics([("numFiles", Some("3"))])
             .with_transaction_id("app", 7)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert_eq!(transaction.operation, operation.into());
         assert_eq!(transaction.engine_info, "test-engine");
@@ -846,7 +837,7 @@ mod tests {
             .with_operation_parameters([("second", Some("value"))])
             .with_operation_metrics([("first", Some("value"))])
             .with_operation_metrics([("second", Some("value"))])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert_eq!(transaction.operation, UpdateTableOperation::Delete.into());
         assert_eq!(transaction.engine_info, "second-engine");
@@ -901,7 +892,7 @@ mod tests {
                 StructField::nullable("new_column", DataType::STRING),
             )])
             .expect("non-empty schema changes must be accepted by the setter")
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         transaction.ack_column_defaults();
         transaction.ack_row_tracking_preservation();
         transaction = transaction.with_row_tracking_high_water_mark(17)?;
@@ -940,7 +931,7 @@ mod tests {
         let error = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_commit_info(commit_info, commit_info_schema)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
         assert!(
             error
@@ -975,7 +966,7 @@ mod tests {
         let transaction = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable("new_column", DataType::STRING))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert_eq!(
             transaction.operation,
@@ -1001,7 +992,7 @@ mod tests {
                 true,
             )
             .add_column(StructField::nullable("new_column", DataType::STRING))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert!(transaction.should_emit_metadata);
         Ok(())
@@ -1020,7 +1011,7 @@ mod tests {
                 "test-engine",
                 data_change,
             )
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
 
         assert!(
@@ -1035,7 +1026,7 @@ mod tests {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let error = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
 
         assert!(
@@ -1052,7 +1043,7 @@ mod tests {
         let transaction = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([("app.owner", "kernel")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert!(transaction.should_emit_metadata);
         assert_eq!(
@@ -1099,7 +1090,7 @@ mod tests {
         let transaction = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_table_properties_added([(key, value)])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         let after = transaction
             .effective_table_config
@@ -1115,22 +1106,22 @@ mod tests {
         let engine = Arc::new(SyncEngine::in_memory());
         let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
             .with_table_properties([("app.owner", "kernel"), ("app.team", "delta")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
 
         let unchanged = snapshot
             .clone()
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_table_properties_added([("app.owner", "kernel")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         assert!(!unchanged.should_emit_metadata);
 
         let alter_unchanged = snapshot
             .clone()
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([("app.owner", "kernel")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         assert!(alter_unchanged.should_emit_metadata);
         assert_eq!(
             alter_unchanged
@@ -1145,7 +1136,7 @@ mod tests {
         let mixed = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_table_properties_added([("app.owner", "kernel"), ("app.region", "eu")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         let after = mixed.effective_table_config.metadata().configuration();
         assert!(mixed.should_emit_metadata);
         assert_eq!(after.get("app.owner").map(String::as_str), Some("kernel"));
@@ -1161,7 +1152,7 @@ mod tests {
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_table_properties_added([("DELTA.checkpointInterval", "1")])
             .with_table_properties_added([("delta.checkpointInterval", "42")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         let after = transaction
             .effective_table_config
@@ -1183,7 +1174,7 @@ mod tests {
                 ("DELTA.checkpointInterval", "1"),
                 ("delta.checkpointInterval", "42"),
             ])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
 
         assert!(
@@ -1202,7 +1193,7 @@ mod tests {
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([("app.owner", "kernel")])
             .with_table_properties_removed(["App.Owner"])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert_eq!(
             transaction
@@ -1222,7 +1213,7 @@ mod tests {
         let transaction = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_removed(["app.missing"])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert!(transaction.should_emit_metadata);
         assert!(
@@ -1240,22 +1231,22 @@ mod tests {
         let engine = Arc::new(SyncEngine::in_memory());
         let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
             .with_table_properties([("app.owner", "kernel"), ("app.team", "delta")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
 
         let absent_only = snapshot
             .clone()
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_table_properties_removed(["app.missing"])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         assert!(!absent_only.should_emit_metadata);
 
         let present = snapshot
             .clone()
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_table_properties_removed(["app.owner"])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         assert!(present.should_emit_metadata);
         assert!(
             !present
@@ -1277,7 +1268,7 @@ mod tests {
         let mixed = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_table_properties_removed(["app.owner", "app.missing"])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         assert!(mixed.should_emit_metadata);
         assert!(
             !mixed
@@ -1298,15 +1289,15 @@ mod tests {
                 ("app.team", "delta"),
                 ("app.region", "eu"),
             ])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
 
         let transaction = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_removed(["app.owner"])
             .with_table_properties_removed(["app.team"])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         let after = transaction
             .effective_table_config
@@ -1327,7 +1318,7 @@ mod tests {
             .with_table_properties_removed(["app.owner"])
             .with_table_properties_added([("app.region", "eu")])
             .with_table_properties_added([("app.owner", "kernel")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
         assert!(matches!(
             &error,
@@ -1342,15 +1333,15 @@ mod tests {
         let engine = Arc::new(SyncEngine::in_memory());
         let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
             .with_table_properties([("app.owner", "kernel")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
 
         let transaction = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable("new_column", DataType::STRING))
             .with_table_properties_removed(["app.owner"])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert!(transaction.should_emit_metadata);
         assert!(
@@ -1377,7 +1368,7 @@ mod tests {
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_blind_append()
             .with_table_properties_removed(["app.owner"])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
 
         assert!(matches!(
@@ -1404,7 +1395,7 @@ mod tests {
         let error = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([(key, value)])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
 
         assert!(
@@ -1428,7 +1419,7 @@ mod tests {
                 (LOG_RETENTION_DURATION, log),
                 (DELETED_FILE_RETENTION_DURATION, deleted),
             ])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
 
         assert!(
@@ -1448,14 +1439,14 @@ mod tests {
                 (LOG_RETENTION_DURATION, "interval 3 days"),
                 (DELETED_FILE_RETENTION_DURATION, "interval 1 days"),
             ])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
 
         let error = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([(DELETED_FILE_RETENTION_DURATION, "interval 7 days")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
 
         assert!(
@@ -1474,7 +1465,7 @@ mod tests {
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_blind_append()
             .with_table_properties_added([("app.owner", "kernel")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
 
         assert!(matches!(
@@ -1582,7 +1573,7 @@ mod tests {
             .clone()
             .update_table(operation.clone(), "test-engine", true);
         assert!(builder.local_state.schema_changes.is_none());
-        let result = builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        let result = builder.build(engine.as_ref());
         if operation == UpdateTableOperation::AlterTable {
             let error = result.unwrap_err();
             assert!(
@@ -1624,7 +1615,7 @@ mod tests {
             builder.local_state.schema_changes.as_ref().unwrap().len(),
             1
         );
-        let result = builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        let result = builder.build(engine.as_ref());
         if let Some(feature) = feature.filter(|_| feature_enabled) {
             assert!(
                 snapshot
@@ -1720,7 +1711,7 @@ mod tests {
                 && second_column == &StructField::nullable("another_column", DataType::INTEGER)
         ));
         let transaction = builder
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .expect("schema changes must build in call order");
         assert!(transaction.should_emit_metadata);
         let schema = transaction.effective_table_config.logical_schema();
@@ -1789,9 +1780,7 @@ mod tests {
             }
         };
 
-        let error = builder
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
+        let error = builder.build(engine.as_ref()).unwrap_err();
         assert!(matches!(
             &error,
             Error::Kernel(KernelError::InvalidTransactionState(_))
@@ -1824,7 +1813,7 @@ mod tests {
         let mut transaction = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable("new_column", DataType::STRING))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert!(!transaction.data_change);
 
@@ -1853,7 +1842,9 @@ mod tests {
             }
         }
         assert!(!transaction.data_change);
-        let error = transaction.commit(engine.as_ref()).unwrap_err();
+        let error = transaction
+            .commit(engine.as_ref(), &FileSystemCommitter)
+            .unwrap_err();
         assert!(
             matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
             if message == "ALTER TABLE cannot include data-file actions")
@@ -1876,7 +1867,7 @@ mod tests {
             .update_table(UpdateTableOperation::AlterTable, "test-engine", data_change)
             .add_column(StructField::nullable("new_column", DataType::STRING));
         // WHEN: Build validates whether the ALTER changes table data.
-        let result = helper.build_txn(builder, &engine, Box::new(FileSystemCommitter::new()));
+        let result = helper.build_txn(builder, &engine);
         // THEN: Data-changing ALTERs fail, while metadata-only ALTERs persist the schema.
         if data_change {
             let error = result.unwrap_err();
@@ -1887,7 +1878,8 @@ mod tests {
         } else {
             let transaction = result?;
             assert!(!transaction.data_change);
-            let snapshot = helper.commit_and_reload(transaction, &engine, &state)?;
+            let snapshot =
+                helper.commit_and_reload(transaction, &engine, &FileSystemCommitter, &state)?;
             assert_eq!(snapshot.version(), version + 1);
             assert!(snapshot.schema().contains("new_column"));
         }
@@ -1906,12 +1898,11 @@ mod tests {
                 .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
                 .add_column(StructField::nullable("new_column", DataType::STRING)),
             engine.as_ref(),
-            Box::new(FileSystemCommitter::new()),
         )?;
         // WHEN: Internal state is changed to claim that ALTER modifies table data.
         transaction.data_change = true;
         let error = helper
-            .commit(transaction, engine.as_ref(), &state)
+            .commit(transaction, engine.as_ref(), &FileSystemCommitter, &state)
             .unwrap_err();
         // THEN: Commit rejects the invalid transaction before submission.
         assert!(
@@ -1933,7 +1924,7 @@ mod tests {
                 data_change,
             )
             .add_column(StructField::nullable("new_column", DataType::STRING))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         assert_eq!(transaction.data_change, data_change);
 
@@ -1986,9 +1977,7 @@ mod tests {
             builder = builder.with_transaction_id(*app_id, 1);
         }
 
-        let error = builder
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
+        let error = builder.build(engine.as_ref()).unwrap_err();
         assert!(matches!(
             &error,
             Error::Kernel(KernelError::InvalidTransactionState(_))
@@ -2003,7 +1992,7 @@ mod tests {
         let error = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_domain_metadata("app.config", "{}")
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .build(engine.as_ref())
             .unwrap_err();
 
         let Error::Delta(error) = error else {
@@ -2041,7 +2030,7 @@ mod tests {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let mut transaction = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         for domain in additions {
             transaction = transaction.with_domain_metadata((*domain).to_string(), "{}".to_string());
         }
@@ -2079,7 +2068,7 @@ mod tests {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let transaction = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .build(engine.as_ref())?
             .with_row_tracking_high_water_mark(17)?;
 
         // WHEN: domain metadata operations are validated.
@@ -2108,7 +2097,7 @@ mod tests {
             .clone()
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_schema(snapshot.schema())
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+            .build(engine.as_ref());
 
         // THEN: the feature gate rejects it
         let error = result.unwrap_err();
@@ -2146,9 +2135,9 @@ mod tests {
                 let engine = Arc::new(SyncEngine::in_memory());
                 let snapshot = create_table("memory:///", test_schema_flat(), "test", true)
                     .with_table_properties(properties)
-                    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+                    .build(engine.as_ref())
                     .expect("valid table properties")
-                    .commit(engine.as_ref())
+                    .commit(engine.as_ref(), &FileSystemCommitter)
                     .expect("create schema-validation table")
                     .unwrap_post_commit_snapshot();
                 (engine, snapshot, None)
