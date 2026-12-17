@@ -37,9 +37,9 @@ use crate::table_features::schema_contains_geospatial;
 use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, TableFeature, V2_VALIDATOR,
     add_feature_to_lists, assign_column_mapping_metadata, auto_enable_property_driven_features,
-    ensure_domain_metadata_dependency, find_max_column_id_in_schema,
+    ensure_domain_metadata_dependency, features_accepting_signals, find_max_column_id_in_schema,
     get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
-    schema_contains_timestamp_ntz, signal_accepting_features, strip_stray_column_mapping_metadata,
+    schema_contains_timestamp_ntz, strip_stray_column_mapping_metadata,
     validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
@@ -439,7 +439,7 @@ fn maybe_enable_invariants(schema: &SchemaRef, validated: &mut ValidatedTablePro
 fn maybe_auto_enable_property_driven_features(validated: &mut ValidatedTableProperties) {
     let table_properties = TableProperties::from(validated.properties.iter());
     auto_enable_property_driven_features(
-        signal_accepting_features(),
+        features_accepting_signals(),
         &table_properties,
         &mut validated.reader_features,
         &mut validated.writer_features,
