@@ -43,17 +43,15 @@ For code reviews, check documentation touched by or relevant to the selected cha
      completion-order output, null-equivalent values such as empty strings/bytes, skip conditions)
    - Check that examples (if present) still compile and are correct
    - Flag any doc comments that reference old names, removed parameters, or changed behavior
-   - Flag vague or dangling prose where a reader cannot tell what a noun refers to (e.g., "writes
-     the schema" without saying where, or "the response"/"the property" without naming which one),
-     and copy-paste doc drift that references symbols or concepts absent from the enclosing item
+   - Flag copy-paste doc drift that references symbols or concepts absent from the enclosing item
+     when it causes a misleading inference (see `rule_15`)
    - Flag contract-wording mismatches (internal/private helpers phrased as external caller
      obligations) and verbatim trait-method doc comments duplicated onto `impl` blocks
 
 3. **Review inline comments**: For comments within changed code:
    - Verify comments still accurately describe what the code does
    - Flag comments that restate what the code self-documents (violates project style)
-   - Flag vague comments that leave readers guessing which invariant, property, or type is meant,
-     and caveats repeated verbatim in multiple places where stating it once suffices
+   - Flag caveats repeated verbatim in multiple places where stating them once suffices
    - Ensure comments explain "why" not "what" where appropriate
    - Check for temporal references ("previously", "used to", "was changed") which are prohibited
    - Check for emoji or unicode that emulates emoji, which is prohibited
@@ -111,5 +109,11 @@ For each finding, provide:
 - **Suggested fix**: concrete suggestion for how to fix it
 
 If everything looks good, say so explicitly — don't manufacture issues.
+
+## Rules
+
+${applying_rules}
+
+${rule_15}
 
 ${ci_environment}

@@ -260,7 +260,8 @@ class InlineReviewTest(unittest.TestCase):
         for requirement in (
             "newly introduced public items (externally reachable `pub`",
             "omitted non-obvious runtime semantics",
-            "vague or dangling prose",
+            "### rule_15: comment clarity and misleading inferences",
+            "What a reader could infer from the comment wording",
             "copy-paste doc drift",
             "contract-wording mismatches (internal/private helpers phrased as external caller obligations)",
             "verbatim trait-method doc comments duplicated onto `impl` blocks",
