@@ -28,24 +28,9 @@ impl TableProperties {
     {
         let mut props = Self::default();
         for (key, value) in unparsed {
-            let retention = match key.as_ref() {
-                DELETED_FILE_RETENTION_DURATION => &mut props.deleted_file_retention_duration,
-                LOG_RETENTION_DURATION => &mut props.log_retention_duration,
-                SET_TRANSACTION_RETENTION_DURATION => &mut props.set_transaction_retention_duration,
-                _ => {
-                    if try_parse(&mut props, key.as_ref(), value.as_ref()).is_none() {
-                        props.unknown_properties.insert(key.into(), value.into());
-                    }
-                    continue;
-                }
-            };
-            *retention = Some(parse_interval(value.as_ref(), true).map_err(|source| {
-                KernelError::from(ParseIntervalError::InvalidProperty {
-                    key: key.into(),
-                    value: value.into(),
-                    source: Box::new(source),
-                })
-            })?);
+            if try_parse(&mut props, key.as_ref(), value.as_ref())?.is_none() {
+                props.unknown_properties.insert(key.into(), value.into());
+            }
         }
         // The configuration has no defined order, so sort to make equal configurations parse equal.
         props
@@ -55,88 +40,146 @@ impl TableProperties {
     }
 }
 
-// Parses properties whose unrecognized values are passed through to connectors.
-fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
-    // Table property key constants are imported via `use super::*` at the top of this file.
-
-    // NOTE!! we do Some(parse(v)?) instead of just parse(v) because we want to return None if the
-    // parsing fails. If we simply call 'parse(v)', then we would (incorrectly) return Some(()) and
-    // just set the property to None.
-    match k {
-        APPEND_ONLY => props.append_only = Some(parse_bool(v)?),
-        AUTO_COMPACT => props.auto_compact = Some(parse_bool(v)?),
-        OPTIMIZE_WRITE => props.optimize_write = Some(parse_bool(v)?),
-        CHECKPOINT_INTERVAL => props.checkpoint_interval = Some(parse_positive_int(v)?),
+// Returns `Ok(None)` for unrecognized keys or values passed through to connectors.
+// Invalid retention intervals return an error.
+fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Result<Option<()>> {
+    let parse_retention_interval_fn = || {
+        parse_interval(v, true).map_err(|source| {
+            KernelError::from(ParseIntervalError::InvalidProperty {
+                key: k.into(),
+                value: v.into(),
+                source: Box::new(source),
+            })
+        })
+    };
+    Ok(match k {
+        APPEND_ONLY => parse_bool(v).map(|value| props.append_only = Some(value)),
+        AUTO_COMPACT => parse_bool(v).map(|value| props.auto_compact = Some(value)),
+        OPTIMIZE_WRITE => parse_bool(v).map(|value| props.optimize_write = Some(value)),
+        CHECKPOINT_INTERVAL => {
+            parse_positive_int(v).map(|value| props.checkpoint_interval = Some(value))
+        }
         CHECKPOINT_WRITE_STATS_AS_JSON => {
-            props.checkpoint_write_stats_as_json = Some(parse_bool(v)?)
+            parse_bool(v).map(|value| props.checkpoint_write_stats_as_json = Some(value))
         }
         CHECKPOINT_WRITE_STATS_AS_STRUCT => {
-            props.checkpoint_write_stats_as_struct = Some(parse_bool(v)?)
+            parse_bool(v).map(|value| props.checkpoint_write_stats_as_struct = Some(value))
         }
-        COLUMN_MAPPING_MODE => {
-            props.column_mapping_mode = Some(ColumnMappingMode::try_from(v).ok()?)
-        }
+        COLUMN_MAPPING_MODE => ColumnMappingMode::try_from(v)
+            .ok()
+            .map(|value| props.column_mapping_mode = Some(value)),
         COLUMN_MAPPING_MAX_COLUMN_ID => {
-            props.column_mapping_max_column_id = Some(parse_non_negative(v)?)
+            parse_non_negative(v).map(|value| props.column_mapping_max_column_id = Some(value))
         }
         DATA_SKIPPING_NUM_INDEXED_COLS => {
-            props.data_skipping_num_indexed_cols = DataSkippingNumIndexedCols::try_from(v).ok()
+            props.data_skipping_num_indexed_cols = DataSkippingNumIndexedCols::try_from(v).ok();
+            Some(())
         }
         DATA_SKIPPING_STATS_COLUMNS => {
-            props.data_skipping_stats_columns = Some(parse_column_names(v)?)
+            parse_column_names(v).map(|value| props.data_skipping_stats_columns = Some(value))
         }
-        ENABLE_CHANGE_DATA_FEED => props.enable_change_data_feed = Some(parse_bool(v)?),
-        ENABLE_DELETION_VECTORS => props.enable_deletion_vectors = Some(parse_bool(v)?),
-        ENABLE_TYPE_WIDENING => props.enable_type_widening = Some(parse_bool(v)?),
-        ENABLE_ICEBERG_COMPAT_V1 => props.enable_iceberg_compat_v1 = Some(parse_bool(v)?),
-        ENABLE_ICEBERG_COMPAT_V2 => props.enable_iceberg_compat_v2 = Some(parse_bool(v)?),
-        ENABLE_ICEBERG_COMPAT_V3 => props.enable_iceberg_compat_v3 = Some(parse_bool(v)?),
-        ENABLE_ICEBERG_NATIVE_V4 => props.enable_iceberg_native_v4 = Some(parse_bool(v)?),
+        DELETED_FILE_RETENTION_DURATION => {
+            props.deleted_file_retention_duration = Some(parse_retention_interval_fn()?);
+            Some(())
+        }
+        ENABLE_CHANGE_DATA_FEED => {
+            parse_bool(v).map(|value| props.enable_change_data_feed = Some(value))
+        }
+        ENABLE_DELETION_VECTORS => {
+            parse_bool(v).map(|value| props.enable_deletion_vectors = Some(value))
+        }
+        ENABLE_TYPE_WIDENING => parse_bool(v).map(|value| props.enable_type_widening = Some(value)),
+        ENABLE_ICEBERG_COMPAT_V1 => {
+            parse_bool(v).map(|value| props.enable_iceberg_compat_v1 = Some(value))
+        }
+        ENABLE_ICEBERG_COMPAT_V2 => {
+            parse_bool(v).map(|value| props.enable_iceberg_compat_v2 = Some(value))
+        }
+        ENABLE_ICEBERG_COMPAT_V3 => {
+            parse_bool(v).map(|value| props.enable_iceberg_compat_v3 = Some(value))
+        }
+        ENABLE_ICEBERG_NATIVE_V4 => {
+            parse_bool(v).map(|value| props.enable_iceberg_native_v4 = Some(value))
+        }
         ENABLE_ICEBERG_WRITER_COMPAT_V1 => {
-            props.enable_iceberg_writer_compat_v1 = Some(parse_bool(v)?)
+            parse_bool(v).map(|value| props.enable_iceberg_writer_compat_v1 = Some(value))
         }
         ENABLE_ICEBERG_WRITER_COMPAT_V3 => {
-            props.enable_iceberg_writer_compat_v3 = Some(parse_bool(v)?)
+            parse_bool(v).map(|value| props.enable_iceberg_writer_compat_v3 = Some(value))
         }
-        ENABLE_VARIANT_SHREDDING => props.enable_variant_shredding = Some(parse_bool(v)?),
-        ISOLATION_LEVEL => props.isolation_level = IsolationLevel::try_from(v).ok(),
-        ENABLE_EXPIRED_LOG_CLEANUP => props.enable_expired_log_cleanup = Some(parse_bool(v)?),
-        RANDOMIZE_FILE_PREFIXES => props.randomize_file_prefixes = Some(parse_bool(v)?),
-        RANDOM_PREFIX_LENGTH => props.random_prefix_length = Some(parse_positive_int(v)?),
-        TARGET_FILE_SIZE => props.target_file_size = Some(parse_positive_int(v)?),
-        TUNE_FILE_SIZES_FOR_REWRITES => props.tune_file_sizes_for_rewrites = Some(parse_bool(v)?),
-        CHECKPOINT_POLICY => props.checkpoint_policy = CheckpointPolicy::try_from(v).ok(),
-        ENABLE_ROW_TRACKING => props.enable_row_tracking = Some(parse_bool(v)?),
+        ENABLE_VARIANT_SHREDDING => {
+            parse_bool(v).map(|value| props.enable_variant_shredding = Some(value))
+        }
+        ISOLATION_LEVEL => {
+            props.isolation_level = IsolationLevel::try_from(v).ok();
+            Some(())
+        }
+        LOG_RETENTION_DURATION => {
+            props.log_retention_duration = Some(parse_retention_interval_fn()?);
+            Some(())
+        }
+        ENABLE_EXPIRED_LOG_CLEANUP => {
+            parse_bool(v).map(|value| props.enable_expired_log_cleanup = Some(value))
+        }
+        RANDOMIZE_FILE_PREFIXES => {
+            parse_bool(v).map(|value| props.randomize_file_prefixes = Some(value))
+        }
+        RANDOM_PREFIX_LENGTH => {
+            parse_positive_int(v).map(|value| props.random_prefix_length = Some(value))
+        }
+        SET_TRANSACTION_RETENTION_DURATION => {
+            props.set_transaction_retention_duration = Some(parse_retention_interval_fn()?);
+            Some(())
+        }
+        TARGET_FILE_SIZE => parse_positive_int(v).map(|value| props.target_file_size = Some(value)),
+        TUNE_FILE_SIZES_FOR_REWRITES => {
+            parse_bool(v).map(|value| props.tune_file_sizes_for_rewrites = Some(value))
+        }
+        CHECKPOINT_POLICY => {
+            props.checkpoint_policy = CheckpointPolicy::try_from(v).ok();
+            Some(())
+        }
+        ENABLE_ROW_TRACKING => parse_bool(v).map(|value| props.enable_row_tracking = Some(value)),
         MATERIALIZED_ROW_ID_COLUMN_NAME => {
-            props.materialized_row_id_column_name = Some(v.to_string())
+            props.materialized_row_id_column_name = Some(v.to_string());
+            Some(())
         }
         MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME => {
-            props.materialized_row_commit_version_column_name = Some(v.to_string())
+            props.materialized_row_commit_version_column_name = Some(v.to_string());
+            Some(())
         }
-        ROW_TRACKING_SUSPENDED => props.row_tracking_suspended = Some(parse_bool(v)?),
-        PARQUET_FORMAT_VERSION => props.parquet_format_version = Some(v.to_string()),
-        FILE_TYPE_WRITE_LOCATION => props.file_type_write_location = Some(v.to_string()),
+        ROW_TRACKING_SUSPENDED => {
+            parse_bool(v).map(|value| props.row_tracking_suspended = Some(value))
+        }
+        PARQUET_FORMAT_VERSION => {
+            props.parquet_format_version = Some(v.to_string());
+            Some(())
+        }
+        FILE_TYPE_WRITE_LOCATION => {
+            props.file_type_write_location = Some(v.to_string());
+            Some(())
+        }
         PARQUET_COMPRESSION_CODEC => {
             // Preserve unrecognized codecs in `unknown_properties` so connectors can fall back
             // themselves.
-            props.parquet_compression_codec = Some(ParquetCompressionCodec::try_from(v).ok()?)
+            ParquetCompressionCodec::try_from(v)
+                .ok()
+                .map(|value| props.parquet_compression_codec = Some(value))
         }
-        ENABLE_IN_COMMIT_TIMESTAMPS => props.enable_in_commit_timestamps = Some(parse_bool(v)?),
-        IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION => {
-            props.in_commit_timestamp_enablement_version = Some(parse_non_negative(v)?)
+        ENABLE_IN_COMMIT_TIMESTAMPS => {
+            parse_bool(v).map(|value| props.enable_in_commit_timestamps = Some(value))
         }
-        IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP => {
-            props.in_commit_timestamp_enablement_timestamp = Some(parse_non_negative(v)?)
-        }
-        _ => {
-            let name = strip_check_constraint_prefix(k)?;
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION => parse_non_negative(v)
+            .map(|value| props.in_commit_timestamp_enablement_version = Some(value)),
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP => parse_non_negative(v)
+            .map(|value| props.in_commit_timestamp_enablement_timestamp = Some(value)),
+        _ => strip_check_constraint_prefix(k).map(|name| {
             props.check_constraints.push(CheckConstraint {
                 name: name.to_string(),
                 raw_sql: v.to_string(),
             });
-        }
-    }
-    Some(())
+        }),
+    })
 }
 
 /// Deserialize a string representing a positive (> 0) integer into an `Option<u64>`. Returns `Some`
