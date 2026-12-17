@@ -592,8 +592,10 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                 UnaryExpressionOp::ToJson {
                     full_precision_timestamps,
                 } => full_precision_timestamps,
-                UnaryExpressionOp::UriEncodeFileLocation => false,
-                UnaryExpressionOp::MapLen => false,
+                UnaryExpressionOp::UriEncodeFileLocation
+                | UnaryExpressionOp::MapLen
+                | UnaryExpressionOp::ResolveFilePath
+                | UnaryExpressionOp::DeletionVectorPath => false,
             },
         }
     }
@@ -735,6 +737,10 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
                 proto_expr::UnaryExpressionOp::UriEncodeFileLocation
             }
             UnaryExpressionOp::MapLen => proto_expr::UnaryExpressionOp::MapLen,
+            UnaryExpressionOp::ResolveFilePath => proto_expr::UnaryExpressionOp::ResolveFilePath,
+            UnaryExpressionOp::DeletionVectorPath => {
+                proto_expr::UnaryExpressionOp::DeletionVectorPath
+            }
         }
     }
 }
@@ -2696,6 +2702,14 @@ mod tests {
         proto_expr::UnaryExpressionOp::UriEncodeFileLocation
     )]
     #[case(UnaryExpressionOp::MapLen, proto_expr::UnaryExpressionOp::MapLen)]
+    #[case(
+        UnaryExpressionOp::ResolveFilePath,
+        proto_expr::UnaryExpressionOp::ResolveFilePath
+    )]
+    #[case(
+        UnaryExpressionOp::DeletionVectorPath,
+        proto_expr::UnaryExpressionOp::DeletionVectorPath
+    )]
     fn from_unary_expression_op(
         #[case] op: UnaryExpressionOp,
         #[case] expected: proto_expr::UnaryExpressionOp,
