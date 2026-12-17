@@ -63,8 +63,8 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     ///   transaction in case of a conflict so the user can retry, etc.)
     /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
     ///
-    /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
-    /// staged. Empty or fully unselected data-file batches are also rejected.
+    /// `ALTER TABLE` and `ADD COLUMNS` reject staged manifest writes and data-file batches,
+    /// including empty or fully unselected batches.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -133,6 +133,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
 
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
+            commit_version,
             commit_info: kernel_commit_info,
             dm_changes,
             num_dv_updates: self.staged_data_changes.num_dv_updates as u64,
