@@ -13,7 +13,7 @@ use crate::actions::{
 use crate::committer::{
     CommitMetadata, CommitProtocolMetadata, CommitResponse, CommitType, Committer,
 };
-use crate::crc::{CrcDelta, FileStatsDelta};
+use crate::crc::{CrcDelta, CrcWithProvenance, FileStatsDelta};
 use crate::error::{DeltaError, KernelError};
 use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
@@ -1501,7 +1501,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                         Snapshot::new_with_crc(
                             log_segment,
                             self.effective_table_config,
-                            Some(Arc::new(crc)),
+                            CrcWithProvenance::from_create_table(Arc::new(crc)),
                             true,  /* built_as_latest */
                             false, /* skipped_new_checkpoints */
                         )?
