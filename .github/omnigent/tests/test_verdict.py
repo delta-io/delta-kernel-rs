@@ -1058,6 +1058,12 @@ class FinalReviewTest(unittest.TestCase):
             if "uses" in step:
                 self.assertRegex(step["uses"].split()[0], r"@[0-9a-f]{40}$")
         self.assertIn("FINAL_REVIEW_APP_KEY", json.dumps(approve))
+        token = next(step for step in approve["steps"] if step.get("id") == "final-app")
+        self.assertEqual(token["with"], {
+            "client-id": "${{ vars.FINAL_REVIEW_APP_ID }}",
+            "private-key": "${{ secrets.FINAL_REVIEW_APP_KEY }}",
+            "permission-pull-requests": "write",
+        })
         final = approve["steps"][-1]
         self.assertEqual(final["run"], "python3 .github/omnigent/verdict.py approve")
         self.assertEqual(final["env"]["OMNIGENT_BOT_LOGIN"], "${{ vars.OMNIGENT_BOT_LOGIN }}")

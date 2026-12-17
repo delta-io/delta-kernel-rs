@@ -36,11 +36,12 @@ atomically freeze PR discussion or approvals until the PR lands.
 
 ### Administrator setup
 
-Create a `merge-queue` environment restricted to the default branch and store a dedicated GitHub
-App private key there as `MERGE_QUEUE_APP_KEY`. Set repository variable `MERGE_QUEUE_APP_ID` to its
-App client ID. Install the App on this repository with Contents and Pull requests write and
-Actions, Checks, and Commit statuses read. Keep this key separate from `FINAL_REVIEW_APP_KEY`.
-Configure the existing AI review and verdict credentials as described in their workflows.
+The merge command reuses the final review App and the `final-review` environment described under
+[AI PR Verdict](#ai-pr-verdict-verdict). Restrict that environment to the default branch. The App
+installation must grant Contents and Pull requests write and Actions, Checks, and Commit statuses
+read. An installation administrator must approve any added permissions. The enqueue job requests
+these permissions in its repository-scoped token; the verdict job requests only Pull requests
+write. Validate the installation and queue integration before enabling the command.
 
 Set repository variable `MERGE_REQUIRED_CHECKS` to a nonempty JSON array of all required check
 names and their GitHub Actions workflow names, for example
@@ -151,15 +152,15 @@ Missing measurements stay unknown and do not affect publication.
 ## AI PR Verdict (`/verdict`)
 
 [`ai-verdict.yml`](../../workflows/ai-verdict.yml) approves a PR once it has completed AI review
-and all feedback has been addressed. It never reruns the review. A maintainer registers a dedicated
-GitHub App (for example, `delta-kernel-final-review`) with webhooks disabled and **Pull requests:
+and all feedback has been addressed. It never reruns the review. A maintainer configures a GitHub
+App (for example, `kaptain-kernel`) with webhooks disabled and **Pull requests:
 Read and write**, installed on this repository. Set the Actions variable `FINAL_REVIEW_APP_ID` to
 the App's **client ID**. Create the GitHub Environment `final-review`, restrict its deployment
 branches to the default branch, and store the App's PEM private key there as
-`FINAL_REVIEW_APP_KEY`. Only the `approve` job runs in that Environment. The workflow reuses the AI
-gateway configuration and `AI_REVIEW_ALLOWLIST`. Enable stale approval dismissal in branch
-protection if a new push should invalidate approvals (this repository does not enforce this as it
-breaks the "approval with nits" workflow); code-owner review is still required.
+`FINAL_REVIEW_APP_KEY`. The verdict approval and merge enqueue jobs use that Environment. The
+workflow reuses the AI gateway configuration and `AI_REVIEW_ALLOWLIST`. Enable stale approval
+dismissal in branch protection if a new push should invalidate approvals (this repository does not
+enforce this as it breaks the "approval with nits" workflow); code-owner review is still required.
 
 Post `/verdict` on its own line (requires write-or-higher permission or an allowlist entry), or
 dispatch the workflow with `pr` (requires write-or-higher permission). Both fail at once if

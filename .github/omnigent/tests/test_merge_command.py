@@ -170,7 +170,23 @@ class MergeCommandTest(unittest.TestCase):
         self.assertEqual(jobs["prepare"]["needs"], "human")
         self.assertIn("needs.verdict.outputs.approved == 'true'", jobs["enqueue"]["if"])
         self.assertIn("needs.verdict.outputs.fingerprint != ''", jobs["enqueue"]["if"])
-        self.assertEqual(jobs["enqueue"]["environment"], "merge-queue")
+        enqueue = jobs["enqueue"]
+        self.assertEqual(enqueue["environment"], "final-review")
+        self.assertIn("github.event.repository.default_branch", enqueue["if"])
+        self.assertNotIn("FINAL_REVIEW_APP_KEY", json.dumps({
+            name: job for name, job in jobs.items() if name != "enqueue"}))
+        token = next(step for step in enqueue["steps"] if step.get("id") == "app")
+        self.assertEqual(token["with"], {
+            "client-id": "${{ vars.FINAL_REVIEW_APP_ID }}",
+            "private-key": "${{ secrets.FINAL_REVIEW_APP_KEY }}",
+            "permission-actions": "read",
+            "permission-checks": "read",
+            "permission-contents": "write",
+            "permission-pull-requests": "write",
+            "permission-statuses": "read",
+        })
+        self.assertEqual(enqueue["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        self.assertFalse(enqueue["steps"][0]["with"]["persist-credentials"])
         self.assertIn("expectedHeadOid", merge.ENQUEUE)
         self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
 

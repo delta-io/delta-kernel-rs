@@ -13,7 +13,7 @@
 #   MODEL                 Claude model for the verifier.
 #   FINAL_REVIEW_APP_ID   Client ID of the App that submits the approval.
 # Environment "final-review" (restricted to the default branch):
-#   FINAL_REVIEW_APP_KEY  The App's private key. Only the approve job reads it.
+#   FINAL_REVIEW_APP_KEY  The App's private key, used by approval and merge queue jobs.
 # Optional repository variables:
 #   AI_REVIEW_ALLOWLIST  JSON array of trusted GitHub logins allowed to request a verdict.
 #   OMNIGENT_BOT_APP_ID, OMNIGENT_BOT_LOGIN  The named bot that authors AI review comments.
@@ -396,8 +396,8 @@ jobs:
           printf '%s' "$body" | jq '{body: .}' \
             | gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" --input - --silent
 
-  # Holds the only job that can read FINAL_REVIEW_APP_KEY. Restrict the "final-review"
-  # Environment to the default branch so no other ref can mint the App token.
+  # Restrict the "final-review" Environment to the default branch so no other ref can
+  # mint the App token. The merge command's enqueue job uses the same environment.
   approve:
     name: Approve the verified revision
     runs-on: ubuntu-latest
