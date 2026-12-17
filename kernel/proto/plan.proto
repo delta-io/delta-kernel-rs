@@ -81,18 +81,21 @@ message FilterNode {
 
 message UnionAllNode {}
 
-// A named aggregate over all input rows of a write; output columns follow file metadata.
+// A named aggregate over the rows written to one output file.
 message StatsAgg {
+  // The statistic's output column name in the write's resolved output schema.
   string name = 1;
   Agg agg = 2;
 }
 
 message WriteJsonNode {
   string file_path = 1;
-  // The common schema of all inputs; resolved by PlanBuilder::write_json.
+  // Schema of the first supplied input, even when absent; all inputs must match its field
+  // names, order, types, and nullability at every nesting level. Field metadata may differ.
   delta.kernel.schema.StructType write_schema = 2;
   bool overwrite = 3;
   bool ordered = 4;
+  // Results follow file metadata in this list's order.
   repeated StatsAgg stats_agg = 5;
   // FILE_META_SCHEMA followed by the stats_agg output fields; resolved by PlanBuilder::write_json.
   delta.kernel.schema.StructType output_schema = 6;
@@ -104,6 +107,7 @@ message WriteParquetNode {
   delta.kernel.schema.StructType write_schema = 2;
   bool overwrite = 3;
   bool ordered = 4;
+  // Results follow file metadata in this list's order.
   repeated StatsAgg stats_agg = 5;
   // Output schema of the relation containing file descriptors (location, size, last_modified)
   // and configured aggregate statistics; resolved by PlanBuilder::write_parquet.

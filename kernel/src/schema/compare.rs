@@ -31,6 +31,13 @@ pub(crate) fn schemas_identical(left: &StructType, right: &StructType) -> bool {
     std::ptr::eq(left, right) || (left == right && structs_equal_ignoring_metadata(left, right))
 }
 
+impl StructType {
+    /// Compares ordered schema fields recursively, ignoring field metadata.
+    pub(crate) fn equals_ignoring_metadata(&self, other: &StructType) -> bool {
+        structs_equal_ignoring_metadata(self, other)
+    }
+}
+
 /// Compares field names, nullability, and ordered types, ignoring field metadata recursively.
 pub(crate) fn fields_equal_ignoring_metadata(left: &StructField, right: &StructField) -> bool {
     left.name() == right.name()
@@ -47,9 +54,7 @@ pub(crate) fn data_types_equal_ignoring_metadata(left: &DataType, right: &DataTy
     match (left, right) {
         (DataType::Struct(left), DataType::Struct(right))
         | (DataType::Variant(left), DataType::Variant(right))
-        | (DataType::File(left), DataType::File(right)) => {
-            structs_equal_ignoring_metadata(left, right)
-        }
+        | (DataType::File(left), DataType::File(right)) => left.equals_ignoring_metadata(right),
         (DataType::Array(left), DataType::Array(right)) => {
             left.contains_null() == right.contains_null()
                 && data_types_equal_ignoring_metadata(left.element_type(), right.element_type())
@@ -662,31 +667,36 @@ mod tests {
     #[rstest]
     #[case::same(
         schema! { nullable "a": LONG, nullable "s": { nullable "x": LONG, nullable "y": LONG } },
-        true
+        true, true
     )]
     #[case::reordered(
         schema! { nullable "s": { nullable "x": LONG, nullable "y": LONG }, nullable "a": LONG },
-        false
+        false, false
     )]
     #[case::reordered_nested(
         schema! { nullable "a": LONG, nullable "s": { nullable "y": LONG, nullable "x": LONG } },
-        false
+        false, false
     )]
     #[case::different_metadata(
         crate::schema::StructType::try_new([
             StructField::nullable("a", DataType::LONG).with_metadata([("k", "v")]),
             StructField::nullable("s", schema! { nullable "x": LONG, nullable "y": LONG }),
         ]).unwrap(),
-        false
+        false, true
     )]
-    fn schemas_identical_requires_field_order_and_metadata(
+    fn schema_comparison_checks_field_order_and_metadata(
         #[case] other: crate::schema::StructType,
         #[case] expected: bool,
+        #[case] expected_ignoring_metadata: bool,
     ) {
         let schema = schema! {
             nullable "a": LONG,
             nullable "s": { nullable "x": LONG, nullable "y": LONG },
         };
         assert_eq!(schemas_identical(&schema, &other), expected);
+        assert_eq!(
+            schema.equals_ignoring_metadata(&other),
+            expected_ignoring_metadata
+        );
     }
 }
