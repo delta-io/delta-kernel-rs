@@ -228,6 +228,8 @@ impl<'a, Y: Send + 'a, O> GeneratorBody<'a, Y, O> {
         }
     }
 
+    /// Returns the next queued yield. Once no yields remain, returns the terminal result if the
+    /// body has finished.
     fn take_ready_step(&mut self) -> Option<KernelResult<GeneratorStep<Y, O>>> {
         if let Some(result) = self.yields.pop().transpose() {
             return Some(result.map(GeneratorStep::Yield));
@@ -235,6 +237,8 @@ impl<'a, Y: Send + 'a, O> GeneratorBody<'a, Y, O> {
         Some(self.terminal.take()?.map(GeneratorStep::Done))
     }
 
+    /// Returns a ready step if one is queued. Otherwise polls the body once and returns the step
+    /// it produced, or `Pending`. Queued yields always drain before the terminal result.
     fn poll_step(&mut self, context: &mut Context<'_>) -> Poll<KernelResult<GeneratorStep<Y, O>>> {
         if let Some(result) = self.take_ready_step() {
             return Poll::Ready(result);
@@ -436,6 +440,10 @@ pub(crate) struct GeneratorChannel<'a, P: Send + 'static, Y: Send> {
     yields: Arc<YieldQueue<Y>>,
 }
 
+/// Yielded items waiting for the parent to take them.
+///
+/// Each item carries the waker of the poll that yielded it. `pop` wakes that waker after it
+/// releases the queue lock.
 #[doc(hidden)]
 #[internal_api]
 pub(crate) struct YieldQueue<Y>(Mutex<VecDeque<(Y, Waker)>>);
@@ -494,6 +502,9 @@ impl<'a, P: Send + 'static, Y: Send> GeneratorChannel<'a, P, Y> {
 }
 
 /// Hidden expansion state for [`generator!`].
+///
+/// `span` captures the caller's current tracing span when the body is created. The body future
+/// runs inside that span, so its events stay under the `generator!` call site.
 #[doc(hidden)]
 #[internal_api]
 pub(crate) struct BodyFn<F, P, Y, O> {

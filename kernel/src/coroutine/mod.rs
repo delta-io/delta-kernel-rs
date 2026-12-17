@@ -24,18 +24,9 @@
 //! output (often but not always `()`). A [`Workflow`] is a specialized kind of coroutine that never
 //! yields and completes with one final output (usually not `()`).
 //!
-//! ```text
-//!   connector              kernel operation
-//!       |                          |
-//!       |----- advance/poll ------>|
-//!       |<------- Request ---------|
-//!       |                     (suspended)
-//!  (handle request)                |
-//!       |------ Reply::send ------>|
-//!       |       (wake async driver)|
-//!       |----- advance/poll ------>|
-//!       |<------ output -----------|
-//! ```
+//! The workflow cycle, with its failure off-ramps:
+//!
+#![doc = include_str!("doc/workflow-cycle.drawio.svg")]
 //!
 //! Because the channel surfaces every connector operation, the driver may handle requests
 //! synchronously, await them one at a time, schedule them concurrently, or even move them across a

@@ -32,6 +32,23 @@
 //! abandon requests through failed speculative execution or unneeded prefetching. If a request is
 //! abandoned while still in the channel, its weak reference expires and [`Channel::pop`] skips it.
 //! If it was already delivered to the connector, [`Reply::send`] silently drops the response.
+//!
+//! # Ownership
+//!
+//! The diagram shows which types own each part of a request. Box titles link to their rustdoc
+//! pages. The numbered notes explain the callouts.
+//!
+#![doc = include_str!("doc/ownership-graph.drawio.svg")]
+//!
+//! 1. [`Channel<P>`](Channel): `P` is the request vocabulary enum. Each variant carries outbound
+//!    data and a [`Reply`].
+//! 2. [`Exchange`]: one allocation behind `Arc<Mutex<_>>`, seen through two trait-object lenses,
+//!    `dyn Accept<P>` for the channel and `dyn Complete<In>` for the reply. [`Wait`] holds the
+//!    only strong reference, so dropping it expires both weak references.
+//! 3. `Reply<In>`: minted by `Accept::accept` when the channel pops the exchange. The connector
+//!    consumes it once with [`Reply::send`], or it rejects the request on drop.
+//! 4. `GeneratorChannel<P, Y>`: bundles the two-way request channel with the one-way
+//!    `YieldQueue<Y>`. A yield creates no [`Exchange`].
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -189,20 +206,37 @@ impl<P: Send + 'static> ChannelExchange<P> for Channel<P> {
     }
 }
 
+/// Offers an outbound [`Exchange`] to a [`Channel`] driver.
+///
+/// `accept` moves the exchange from `Outbound` to `Waiting` and builds the vocabulary request
+/// around a new [`Reply`]. It returns `None` if the exchange is no longer outbound.
 trait Accept<P>: Send + Sync {
     fn accept(self: Arc<Self>) -> Option<P>;
 }
 
+/// Completes an [`Exchange`] that a [`Reply`] refers to.
+///
+/// `complete` stores `result` and wakes the executor task that last polled the [`Wait`]. It does
+/// nothing unless the exchange is `Waiting`.
 trait Complete<In>: Send + Sync {
     fn complete(&self, result: KernelResult<In>);
 }
 
+/// Lifecycle of an [`Exchange`].
+///
+/// - `Outbound` holds the request until a driver pops it from the [`Channel`].
+/// - `Waiting` marks the request as offered to the connector.
+/// - `Inbound` holds the connector's result until the [`Wait`] polls it.
 enum ExchangeState<Out, In, Make> {
     Outbound(Out, Make),
     Waiting,
     Inbound(KernelResult<In>),
 }
 
+/// Shared state of one request and reply round trip.
+///
+/// The [`Wait`] future holds the only strong reference, behind `Arc<Mutex<_>>`. The channel and
+/// the [`Reply`] hold `Weak` references, so dropping the `Wait` expires both.
 struct Exchange<Out, In, Make, P> {
     state: ExchangeState<Out, In, Make>,
     waker: Option<Waker>,
@@ -260,8 +294,10 @@ where
     }
 }
 
-/// A custom [`Future`] that propagates a kernel request through a channel for its driver to
-/// retrieve.
+/// Future returned by [`ChannelExchange::exchange`].
+///
+/// The first poll offers the exchange to the [`Channel`] and returns `Poll::Pending`. Each later
+/// poll stores the current waker, then returns `Poll::Ready` once the connector replies.
 pub(super) struct Wait<'a, P: 'static, Out, In, Make> {
     channel: &'a Channel<P>,
     exchange: Arc<Mutex<Exchange<Out, In, Make, P>>>,
@@ -310,6 +346,10 @@ where
     }
 }
 
+/// Locks an [`Exchange`], returning `None` if the mutex is poisoned.
+///
+/// Kernel never runs connector code while it holds an exchange lock, so the poisoned case is
+/// unreachable in practice.
 fn lock_exchange<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     mutex.lock().ok().or_else(|| {
         debug_assert!(false, "coroutine exchange mutex was poisoned");
