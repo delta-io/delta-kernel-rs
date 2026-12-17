@@ -193,16 +193,35 @@ pub(crate) fn select_feature_requests(
     let signaled = feature_signals
         .iter()
         .map(|feature| (feature.clone(), FeatureLevel::Supported));
-    let required = TableFeature::iter()
+    let required = features_required_by_metadata(protocol, properties, schema)
+        .into_iter()
         .filter(|feature| {
-            let info = feature.info();
-            (!existing_table || info.existing_table_policy == ExistingTableFeaturePolicy::Automatic)
-                && info.metadata_requires_feature(protocol, properties, schema)
+            !existing_table
+                || feature.info().existing_table_policy == ExistingTableFeaturePolicy::Automatic
         })
         .map(|feature| (feature, FeatureLevel::Enabled));
     signaled
         .chain(required)
         .filter(|(feature, _)| !existing_table || !protocol.supports_feature(feature))
+        .collect()
+}
+
+/// Returns the features `properties` and `schema` require, whether or not `protocol` supports
+/// them or a transaction may add them (see [`FeatureInfo::metadata_requires_feature`]). `protocol`
+/// only decides between preview and stable names.
+///
+/// [`FeatureInfo::metadata_requires_feature`]: crate::table_features::FeatureInfo::metadata_requires_feature
+pub(crate) fn features_required_by_metadata(
+    protocol: &Protocol,
+    properties: &TableProperties,
+    schema: &Schema,
+) -> Vec<TableFeature> {
+    TableFeature::iter()
+        .filter(|feature| {
+            feature
+                .info()
+                .metadata_requires_feature(protocol, properties, schema)
+        })
         .collect()
 }
 
@@ -1122,6 +1141,7 @@ mod tests {
         &[
             (TableFeature::ChangeDataFeed, FeatureLevel::Supported),
             (TableFeature::AppendOnly, FeatureLevel::Enabled),
+            (TableFeature::Invariants, FeatureLevel::Enabled),
             (TableFeature::RowTracking, FeatureLevel::Enabled),
             (TableFeature::DeletionVectors, FeatureLevel::Enabled),
             (TableFeature::TimestampWithoutTimezone, FeatureLevel::Enabled),
@@ -1141,9 +1161,12 @@ mod tests {
             ]
             .into_iter(),
         );
+        // The non-null column requires invariants. Only CREATE requests it, because UPDATE never
+        // adds invariants automatically.
         let schema = StructType::try_new([
             StructField::nullable("ntz", DataType::TIMESTAMP_NTZ),
             StructField::nullable("v", DataType::unshredded_variant()),
+            StructField::not_null("id", DataType::INTEGER),
         ])
         .unwrap();
         let requests = select_feature_requests(
@@ -1153,7 +1176,6 @@ mod tests {
             &[TableFeature::ChangeDataFeed],
             selection,
         );
-        // The signal requests support.
         assert_eq!(requests, expected);
     }
 

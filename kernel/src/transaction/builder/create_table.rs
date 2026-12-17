@@ -413,10 +413,12 @@ fn maybe_enable_ict_for_catalog_managed(
 ///
 /// Selection follows the rules CREATE TABLE shares with UPDATE TABLE (see
 /// [`select_feature_requests`]), treating the features already selected for the new table as
-/// signals. Prerequisites come from [`expand_feature_dependencies`]. This step adds those that
-/// need support alone. Building the protocol adds the others (see
-/// [`Protocol::with_added_features`]), whose metadata validation names unless a dedicated helper
-/// sets it.
+/// signals. Prerequisites come from [`expand_feature_dependencies`]. This step adds those required
+/// only at the supported level, and the ones requested directly. Building the protocol adds the
+/// rest (see [`Protocol::with_added_features`]). A prerequisite required at the enabled level may
+/// still need metadata. The IcebergCompat helpers, which run before this step, set it for column
+/// mapping and row tracking, and the catalog-managed helper, which runs after it, sets it for
+/// in-commit timestamps. Otherwise validation names what is missing.
 fn select_create_table_features(
     schema: &Schema,
     validated: &mut ValidatedTableProperties,
@@ -1013,7 +1015,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
             &mut validated,
         )?;
 
-        // Add the features the schema and properties require, with their prerequisites.
+        // Add the features the schema and properties require, with their prerequisites. Must run
+        // after every step that adds features with prerequisites, including `apply_data_layout`.
+        // Later steps may only add features without prerequisites.
         select_create_table_features(&effective_schema, &mut validated)?;
 
         // Auto-enable inCommitTimestamp for catalogManaged tables

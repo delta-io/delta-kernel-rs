@@ -54,16 +54,21 @@ fn listed_features(snapshot: &Snapshot) -> HashSet<String> {
 }
 
 #[rstest]
-#[case::deletion_vectors("delta.enableDeletionVectors", "true")]
-#[case::change_data_feed("delta.enableChangeDataFeed", "true")]
-#[case::append_only("delta.appendOnly", "true")]
-#[case::type_widening("delta.enableTypeWidening", "true")]
-#[case::v2_checkpoint("delta.checkpointPolicy", "v2")]
-#[case::variant_shredding("delta.enableVariantShredding", "true")]
-#[case::in_commit_timestamps("delta.enableInCommitTimestamps", "true")]
+#[case::deletion_vectors("delta.enableDeletionVectors", "true", &["deletionVectors"])]
+#[case::change_data_feed("delta.enableChangeDataFeed", "true", &["changeDataFeed"])]
+#[case::append_only("delta.appendOnly", "true", &["appendOnly"])]
+#[case::type_widening("delta.enableTypeWidening", "true", &["typeWidening"])]
+#[case::v2_checkpoint("delta.checkpointPolicy", "v2", &["v2Checkpoint"])]
+#[case::variant_shredding(
+    "delta.enableVariantShredding",
+    "true",
+    &["variantShredding", "variantType"]
+)]
+#[case::in_commit_timestamps("delta.enableInCommitTimestamps", "true", &["inCommitTimestamp"])]
 fn create_table_and_alter_table_select_the_same_features_for_a_property(
     #[case] key: &str,
     #[case] value: &str,
+    #[case] expected: &[&str],
 ) -> delta_kernel::Result<()> {
     // GIVEN: one table created with the property, and one created without it.
     let (_created_dir, created_path, engine) = test_table_setup()?;
@@ -85,8 +90,16 @@ fn create_table_and_alter_table_select_the_same_features_for_a_property(
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
 
-    // THEN: both builders select the same protocol features.
-    assert_eq!(listed_features(&created), listed_features(&altered));
+    // THEN: both builders select the same protocol features, including the ones the property
+    // requires.
+    let (created, altered) = (listed_features(&created), listed_features(&altered));
+    assert_eq!(created, altered);
+    for feature in expected {
+        assert!(
+            created.contains(*feature),
+            "{feature} missing from {created:?}"
+        );
+    }
     Ok(())
 }
 
