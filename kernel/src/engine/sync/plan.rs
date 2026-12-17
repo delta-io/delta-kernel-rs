@@ -1419,7 +1419,11 @@ mod tests {
     #[case::list_view(|field| ArrowDataType::ListView(field))]
     #[case::large_list_view(|field| ArrowDataType::LargeListView(field))]
     #[case::fixed_size_list(|field| ArrowDataType::FixedSizeList(field, 3))]
-    #[case::map(|field| ArrowDataType::Map(field, false))]
+    #[case::map_value(|field| ArrowDataType::Map(
+        Field::new("entries", ArrowDataType::Struct(vec![
+            Field::new("key", ArrowDataType::Int64, false).into(), field,
+        ].into()), false).into(), false,
+    ))]
     #[case::struct_(|field| ArrowDataType::Struct(vec![field].into()))]
     fn arrow_schema_comparison_recurses_containers(
         #[case] container: fn(FieldRef) -> ArrowDataType,
@@ -1436,6 +1440,17 @@ mod tests {
         assert!(!SyncPlanExecutor::arrow_data_types_equal_ignoring_metadata(
             &container(plain("a")),
             &container(plain("b")),
+        ));
+        let nested = |names: [&str; 2]| {
+            FieldRef::from(Field::new(
+                "s",
+                ArrowDataType::Struct(names.map(plain).to_vec().into()),
+                true,
+            ))
+        };
+        assert!(!SyncPlanExecutor::arrow_data_types_equal_ignoring_metadata(
+            &container(nested(["a", "b"])),
+            &container(nested(["b", "a"])),
         ));
     }
 
