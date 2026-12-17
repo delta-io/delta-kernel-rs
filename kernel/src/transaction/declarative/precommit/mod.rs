@@ -221,6 +221,7 @@ fn build_input(
     );
     let add_type = schema.field_at(&ColumnName::new(["add"]))?.data_type();
     let remove_type = schema.field_at(&ColumnName::new(["remove"]))?.data_type();
+    let dv_field = schema.field_at(&ColumnName::new(["deletionVector"]))?;
     let (DataType::Struct(add_fields), DataType::Struct(remove_fields)) = (add_type, remove_type)
     else {
         return Err(KernelError::internal_error("Expected an action struct"));
@@ -231,6 +232,7 @@ fn build_input(
             project_action(relation, add_fields),
             null_lit(remove_type.clone()),
             col!("path"),
+            project_field(relation, dv_field),
         ]);
         inputs.push(relation_input(
             relation,
@@ -245,6 +247,7 @@ fn build_input(
             null_lit(add_type.clone()),
             project_action(relation, remove_fields),
             col!("path"),
+            project_field(relation, dv_field),
         ]);
         inputs.push(relation_input(
             relation,
@@ -263,13 +266,15 @@ fn build_input(
 
 /// Projects each action field from the relation. A field the relation omits projects NULL.
 fn project_action(relation: &RelationRef, action: &StructType) -> Expression {
-    Expression::struct_from(action.fields().map(|field| {
-        if relation.schema().contains(field.name()) {
-            Expression::column([field.name()])
-        } else {
-            null_lit(field.data_type().clone())
-        }
-    }))
+    Expression::struct_from(action.fields().map(|field| project_field(relation, field)))
+}
+
+fn project_field(relation: &RelationRef, field: &StructField) -> Expression {
+    if relation.schema().contains(field.name()) {
+        Expression::column([field.name()])
+    } else {
+        null_lit(field.data_type().clone())
+    }
 }
 
 /// Validates a relation's action columns against the input schema and projects its action row.
@@ -308,6 +313,8 @@ fn invalid_summary(message: impl AsRef<str>) -> KernelError {
 }
 
 /// Common action fields. Plan construction replaces `add.stats` with the table's statistics schema.
+/// Top-level `path` and `deletionVector` come from the staged add or remove.
+// DV fields are nullable here so invalid descriptors reach the row check.
 static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "add": {
         nullable "path": STRING,
@@ -316,14 +323,24 @@ static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         nullable "modificationTime": LONG,
         nullable "stats": { nullable "numRecords": LONG },
         nullable CLUSTERING_PROVIDER_NAME: STRING,
-        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+        nullable "deletionVector": {
+            ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
+                StructField::nullable(field.name(), field.data_type().clone()))),
+        },
     },
     nullable "remove": {
         nullable "path": STRING,
         nullable "size": LONG,
-        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+        nullable "deletionVector": {
+            ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
+                StructField::nullable(field.name(), field.data_type().clone()))),
+        },
     },
     nullable "path": STRING,
+    nullable "deletionVector": {
+        ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
+            StructField::nullable(field.name(), field.data_type().clone()))),
+    },
 };
 
 #[cfg(test)]

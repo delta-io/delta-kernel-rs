@@ -150,7 +150,7 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
     }
 }
 
-/// Validates DV storage types, non-negative values, and inline DV offsets.
+/// Validates required DV fields, storage types, non-negative values, and inline DV offsets.
 pub(in crate::transaction::declarative) struct DeletionVectorFieldsCheck;
 
 /// The file and reason its descriptor failed the DV field check.
@@ -169,76 +169,76 @@ impl StagedDataCheck for DeletionVectorFieldsCheck {
         results.deletion_vector_fields.as_ref()
     }
 
-    // With dv = COALESCE(add.deletionVector, remove.deletionVector), the failure predicate is:
-    // dv.storageType IS NOT NULL AND (
+    // With dv = deletionVector, the failure predicate is:
+    // dv IS NOT NULL AND (
+    //   dv.storageType IS NULL OR dv.pathOrInlineDv IS NULL OR
+    //   dv.sizeInBytes IS NULL OR dv.cardinality IS NULL OR
     //   dv.storageType NOT IN ('u', 'i', 'p') OR
     //   dv.sizeInBytes < 0 OR dv.cardinality < 0 OR dv.offset < 0 OR
     //   (dv.storageType = 'i' AND dv.offset IS NOT NULL)
     // )
     // The allowed storage types also include 'r' when adaptive-metadata-in-dev is enabled.
     fn project_error(&self) -> Expression {
-        let storage_type = Expression::coalesce([
-            col!("add.deletionVector.storageType"),
-            col!("remove.deletionVector.storageType"),
-        ]);
-        let offset = Expression::coalesce([
-            col!("add.deletionVector.offset"),
-            col!("remove.deletionVector.offset"),
-        ]);
         // Persisted path validation needs z85 decoding and URL parsing support in expressions.
         let message = Expression::case_when(
             [
                 (
+                    col!("deletionVector.storageType").is_null(),
+                    lit("missing required field 'storageType'"),
+                ),
+                (
+                    col!("deletionVector.pathOrInlineDv").is_null(),
+                    lit("missing required field 'pathOrInlineDv'"),
+                ),
+                (
+                    col!("deletionVector.sizeInBytes").is_null(),
+                    lit("missing required field 'sizeInBytes'"),
+                ),
+                (
+                    col!("deletionVector.cardinality").is_null(),
+                    lit("missing required field 'cardinality'"),
+                ),
+                (
                     Predicate::not(Predicate::or_from([
-                        storage_type
-                            .clone()
+                        col!("deletionVector.storageType")
                             .eq(lit(DeletionVectorStorageType::PersistedRelative)),
-                        storage_type
-                            .clone()
+                        col!("deletionVector.storageType")
                             .eq(lit(DeletionVectorStorageType::Inline)),
-                        storage_type
-                            .clone()
+                        col!("deletionVector.storageType")
                             .eq(lit(DeletionVectorStorageType::PersistedAbsolute)),
                         #[cfg(feature = "adaptive-metadata-in-dev")]
-                        storage_type
-                            .clone()
+                        col!("deletionVector.storageType")
                             .eq(lit(DeletionVectorStorageType::PersistedUnencodedRelative)),
                     ])),
                     lit("unsupported storageType"),
                 ),
                 (
-                    Expression::coalesce([
-                        col!("add.deletionVector.sizeInBytes"),
-                        col!("remove.deletionVector.sizeInBytes"),
-                    ])
-                    .lt(lit(0i32)),
+                    col!("deletionVector.sizeInBytes").lt(lit(0i32)),
                     lit("size_in_bytes must be non-negative"),
                 ),
                 (
-                    Expression::coalesce([
-                        col!("add.deletionVector.cardinality"),
-                        col!("remove.deletionVector.cardinality"),
-                    ])
-                    .lt(lit(0i64)),
+                    col!("deletionVector.cardinality").lt(lit(0i64)),
                     lit("cardinality must be non-negative"),
                 ),
                 (
-                    offset.clone().lt(lit(0i32)),
+                    col!("deletionVector.offset").lt(lit(0i32)),
                     lit("offset must be non-negative"),
                 ),
                 (
                     Predicate::and(
-                        storage_type
-                            .clone()
+                        col!("deletionVector.storageType")
                             .eq(lit(DeletionVectorStorageType::Inline)),
-                        offset.is_not_null(),
+                        col!("deletionVector.offset").is_not_null(),
                     ),
                     lit("inline deletion vectors must not carry an offset"),
                 ),
             ],
             null_lit(DataType::STRING),
         );
-        let failed = Predicate::and(storage_type.is_not_null(), message.clone().is_not_null());
+        let failed = Predicate::and(
+            col!("deletionVector").is_not_null(),
+            message.clone().is_not_null(),
+        );
         Expression::struct_with_nullability_from([col!("path"), message], Expression::from(failed))
     }
 

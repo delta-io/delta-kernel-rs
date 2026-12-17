@@ -812,6 +812,12 @@ fn uniqueness_compares_dv_identities(
 }
 
 #[rstest]
+#[case::null_storage(json!({"storageType": null}), "missing required field 'storageType'")]
+#[case::null_path(json!({"pathOrInlineDv": null}), "missing required field 'pathOrInlineDv'")]
+#[case::null_size(json!({"sizeInBytes": null}), "missing required field 'sizeInBytes'")]
+#[case::null_cardinality(json!({"cardinality": null}), "missing required field 'cardinality'")]
+#[case::all_null(json!({"storageType": null, "pathOrInlineDv": null,
+    "sizeInBytes": null, "cardinality": null}), "missing required field 'storageType'")]
 #[case::unknown_storage(json!({"storageType": "x"}), "unsupported storageType")]
 #[case::empty_storage(json!({"storageType": ""}), "unsupported storageType")]
 #[case::negative_size(json!({"sizeInBytes": -1}), "size_in_bytes must be non-negative")]
@@ -843,7 +849,16 @@ fn invalid_dv_fields_reject_staged_actions(
             "partitionValues": {}, "deletionVector": dv("u", DV_PATH, None)}),
         row,
     ];
-    let source = stage_rows(&executor, file_action_with_dv_schema(), rows)?;
+    // Nullable input fields let malformed descriptors reach the row check instead of failing JSON
+    // parsing on the schema's nullability constraints.
+    let schema = schema_ref! {
+        ..(add_schema(STATS_SCHEMA.clone()).fields()),
+        nullable "deletionVector": {
+            ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
+                StructField::nullable(field.name(), field.data_type().clone()))),
+        },
+    };
+    let source = stage_rows(&executor, schema, rows)?;
     let (adds, removes) = if is_add {
         (vec![source], vec![])
     } else {
@@ -935,7 +950,7 @@ fn valid_dv_fields_are_accepted(
     #[values(0, i64::MAX)] cardinality: i64,
     #[values(false, true)] is_add: bool,
 ) -> KernelResult<()> {
-    // GIVEN: constructor-valid descriptors at numeric boundaries for each supported storage type.
+    // GIVEN: a constructor-valid descriptor at numeric boundaries, plus absent and null DVs.
     let executor = SyncPlanExecutor::default();
     let mut descriptor = dv(storage_type, path, offset);
     descriptor["sizeInBytes"] = json!(size);
@@ -944,8 +959,14 @@ fn valid_dv_fields_are_accepted(
     let source = stage_rows(
         &executor,
         file_action_with_dv_schema(),
-        [json!({"path": "valid", "size": 1, "modificationTime": 1,
-            "partitionValues": {}, "deletionVector": descriptor})],
+        [
+            json!({"path": "valid", "size": 1, "modificationTime": 1,
+                "partitionValues": {}, "deletionVector": descriptor}),
+            json!({"path": "absent-dv", "size": 1, "modificationTime": 1,
+                "partitionValues": {}}),
+            json!({"path": "null-dv", "size": 1, "modificationTime": 1,
+                "partitionValues": {}, "deletionVector": null}),
+        ],
     )?;
     let (adds, removes) = if is_add {
         (vec![source], vec![])
@@ -957,7 +978,7 @@ fn valid_dv_fields_are_accepted(
     // WHEN: the row check validates the staged descriptor.
     let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
 
-    // THEN: the declarative field rules accept it as the constructor does.
+    // THEN: valid descriptors and files without DVs pass the field check.
     validate_result(executor.execute_plan_into(plan)?, &checks)
 }
 
