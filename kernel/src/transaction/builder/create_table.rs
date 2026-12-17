@@ -3284,8 +3284,8 @@ mod tests {
         assert!(config.is_feature_supported(&feature));
     }
 
-    // A supported but disabled IcebergCompatV2 places no rules on the table, so its
-    // deletion-vector exclusion does not block icebergNativeV4.
+    // Disabled IcebergCompatV2 does not apply its deletion-vector exclusion, so it can coexist
+    // with enabled icebergNativeV4.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn test_create_table_iceberg_native_v4_with_iceberg_compat_v2_signal_leaves_v2_disabled() {

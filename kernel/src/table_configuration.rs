@@ -1146,7 +1146,7 @@ impl TableConfiguration {
                 // An enabled feature that also needs `dep` enabled reports that stronger rule.
                 FeatureRequirement::Supported(dep)
                     if level == FeatureLevel::Enabled
-                        && info.when_enabled.iter().any(
+                        && info.requirements_when_enabled.iter().any(
                             |rule| matches!(rule, FeatureRequirement::Enabled(d) if d == dep),
                         ) => {}
                 FeatureRequirement::Supported(dep) => {
@@ -1294,9 +1294,8 @@ impl TableConfiguration {
             ))));
         }
 
-        // Check all enabled writer features have kernel support
-        // TODO(#3769): This validates requirements of supported-but-not-enabled features too,
-        // which is stricter than the protocol.
+        // TODO(#3769): Move enablement-only requirements from `requirements_when_supported` to
+        // `requirements_when_enabled`.
         for feature in self.protocol.supported_writer_features() {
             self.check_feature_support(&feature, Operation::Write)?;
         }
@@ -4222,8 +4221,8 @@ mod test {
         }
     }
 
-    // `validate_feature_requirements` reads only the `when_supported` and `when_enabled` rules,
-    // which are compiled
+    // `validate_feature_requirements` reads only the `requirements_when_supported` and
+    // `requirements_when_enabled` rules, which are compiled
     // regardless of the `adaptive-metadata-in-dev` gate, so these cases run in the default build.
     // See the adaptiveMetadata RFC (delta-io/delta#6978) for the enablement rules being checked.
     #[rstest]
@@ -4687,7 +4686,7 @@ mod test {
         vec![TableFeature::IcebergCompatV2],
         Some("requires 'columnMapping' to be supported"),
     )]
-    #[case::disabled_with_column_mapping_supported_but_disabled(
+    #[case::disabled_v2_allows_enabled_deletion_vectors_with_mapping_disabled(
         &[(ENABLE_DELETION_VECTORS, "true")],
         None,
         vec![TableFeature::ColumnMapping, TableFeature::DeletionVectors],
@@ -4798,10 +4797,8 @@ mod test {
         assert_result_error_with_message(result, "does not support type");
     }
 
-    /// IcebergCompatV2 implies partition-column materialization and the `numRecords` stat
-    /// requirement, matching V3.
     #[test]
-    fn test_iceberg_compat_v2_implies_materialization_and_num_records() {
+    fn test_enabled_iceberg_compat_v2_requires_materialization_and_num_records() {
         let v2 = MockTableConfigurationBuilder::new()
             .with_schema(test_schema_flat_with_column_mapping())
             .with_properties([(ENABLE_ICEBERG_COMPAT_V2, "true")])
