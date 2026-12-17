@@ -37,9 +37,10 @@ Changes since 0.2.0.
   its handlers and plan executor must share a storage backend, and repeated executor access must
   preserve retained relations. An engine without an executor fails before staging side effects.
   ([#3676], [#4445], [#4502])
-- Return `CommitResponse::Conflict` only for a confirmed typed conflict matching the submitted
-  nonzero commit version; unknown request outcomes remain errors rather than safe retry
-  signals. ([#4346])
+- For versions 1 and above, return `CommitResponse::Conflict` only for a confirmed typed UC
+  conflict matching the submitted version; unknown request outcomes remain errors rather than
+  safe retry signals. Version-0 creates still return `Conflict { version: 0 }` when the published
+  commit file already exists. ([#4346])
 - Accept published as well as staged filenames in `log_tail_from_commits`, and validate each
   commit's declared version against its filename. ([#3681])
 
