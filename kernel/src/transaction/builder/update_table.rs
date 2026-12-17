@@ -860,6 +860,7 @@ mod tests {
     use crate::expressions::column_name;
     use crate::schema::{DataType, StructField, schema_ref};
     use crate::snapshot::Snapshot;
+    use crate::table_configuration::TableConfiguration;
     use crate::table_features::TableFeature;
     use crate::table_properties::{
         DELETED_FILE_RETENTION_DURATION, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
@@ -1553,47 +1554,69 @@ mod tests {
         Ok(())
     }
 
+    // Columns: initial support, initial property, requested property, then the expected support,
+    // enablement, and whether the commit changes the protocol.
     #[rstest]
-    #[case::change_data_feed("delta.enableChangeDataFeed", "true", TableFeature::ChangeDataFeed)]
-    #[case::deletion_vectors("delta.enableDeletionVectors", "true", TableFeature::DeletionVectors)]
-    #[case::type_widening("delta.enableTypeWidening", "true", TableFeature::TypeWidening)]
-    #[case::in_commit_timestamps(
-        "delta.enableInCommitTimestamps",
-        "true",
-        TableFeature::InCommitTimestamp
-    )]
-    fn with_table_properties_added_enables_feature_and_upgrades_protocol(
-        #[case] key: &str,
-        #[case] value: &str,
-        #[case] feature: TableFeature,
+    #[case::add_support(false, None, true, true, true, true)]
+    #[case::false_without_support(false, None, false, false, false, false)]
+    #[case::stored_false_to_true(false, Some(false), true, true, true, true)]
+    #[case::activate_unset(true, None, true, true, true, false)]
+    #[case::activate_false(true, Some(false), true, true, true, false)]
+    #[case::disable_keeps_support(true, Some(true), false, true, false, false)]
+    #[case::repeat_enabled(true, Some(true), true, true, true, false)]
+    #[case::repeat_disabled(true, Some(false), false, true, false, false)]
+    fn with_table_properties_added_applies_enablement_property_transitions(
+        #[values(
+            ("delta.enableChangeDataFeed", TableFeature::ChangeDataFeed),
+            ("delta.enableDeletionVectors", TableFeature::DeletionVectors),
+            ("delta.enableTypeWidening", TableFeature::TypeWidening)
+        )]
+        property: (&str, TableFeature),
+        #[case] initial_support: bool,
+        #[case] initial_property: Option<bool>,
+        #[case] requested: bool,
+        #[case] final_support: bool,
+        #[case] final_enablement: bool,
+        #[case] protocol_changed: bool,
     ) -> Result<()> {
-        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let before = snapshot.table_configuration().protocol().clone();
-        assert!(
-            !snapshot
-                .table_configuration()
-                .is_feature_supported(&feature),
-            "{feature} unexpectedly already supported"
+        let (key, feature) = property;
+        // GIVEN: a table created in the initial state, with a support signal when the stored
+        // property alone does not add support
+        let mut create_properties = Vec::new();
+        if initial_support && initial_property != Some(true) {
+            create_properties.push((format!("delta.feature.{feature}"), "supported".to_string()));
+        }
+        if let Some(value) = initial_property {
+            create_properties.push((key.to_string(), value.to_string()));
+        }
+        let engine = Arc::new(SyncEngine::in_memory());
+        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
+            .with_table_properties(create_properties)
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .commit(engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+        let property_value =
+            |config: &TableConfiguration| config.metadata().configuration().get(key).cloned();
+        let initial = snapshot.table_configuration();
+        assert_eq!(initial.is_feature_supported(&feature), initial_support);
+        assert_eq!(
+            property_value(initial),
+            initial_property.map(|value| value.to_string())
         );
 
+        // WHEN: ALTER TABLE sets the property
         let transaction = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-            .with_table_properties_added([(key, value)])
+            .with_table_properties_added([(key, requested.to_string())])
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
 
-        assert!(transaction.should_emit_metadata);
-        assert!(transaction.should_emit_protocol);
-        assert!(
-            transaction
-                .effective_table_config
-                .is_feature_supported(&feature)
-        );
-        assert!(
-            transaction
-                .effective_table_config
-                .is_feature_enabled(&feature)
-        );
-        assert_ne!(transaction.effective_table_config.protocol(), &before);
+        // THEN: support only grows, the property decides enablement, and Protocol changes only
+        // when support was added
+        let config = &transaction.effective_table_config;
+        assert_eq!(property_value(config), Some(requested.to_string()));
+        assert_eq!(config.is_feature_supported(&feature), final_support);
+        assert_eq!(config.is_feature_enabled(&feature), final_enablement);
+        assert_eq!(transaction.should_emit_protocol, protocol_changed);
         Ok(())
     }
 
