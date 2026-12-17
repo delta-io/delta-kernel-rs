@@ -2393,10 +2393,9 @@ mod tests {
     use super::{commit, *};
     use crate::actions::{DomainMetadata, Protocol};
     use crate::arrow::array::StringArray;
-    use crate::arrow::record_batch::RecordBatch;
     use crate::committer::{CommitMetadata, CommitResponse, FileSystemCommitter};
     use crate::engine::CountingEngine;
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::SyncEngine;
     use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::log_segment::LogSegment;
@@ -3808,8 +3807,7 @@ mod tests {
             string_array_to_engine_data(json_strings),
             crate::actions::get_commit_schema().clone(),
         )?;
-        let checkpoint = ArrowEngineData::try_from_engine_data(parsed)?;
-        let checkpoint: RecordBatch = checkpoint.into();
+        let checkpoint = parsed.try_into_record_batch()?;
 
         let mut buffer = vec![];
         let mut writer = ArrowWriter::try_new(&mut buffer, checkpoint.schema(), None)

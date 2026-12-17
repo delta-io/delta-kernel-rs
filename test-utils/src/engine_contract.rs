@@ -28,7 +28,7 @@ use itertools::Itertools;
 use tempfile::{NamedTempFile, tempdir};
 use url::Url;
 
-use crate::delta_path_for_version;
+use crate::{delta_path_for_version, into_record_batch};
 
 // ===========================================================================
 // Shared file-setup helpers
@@ -313,11 +313,7 @@ pub fn test_parquet_handler_write_always_overwrites(handler: &dyn ParquetHandler
     let batches: Vec<RecordBatch> = handler
         .read_parquet_files(&[file_meta], schema, None)
         .unwrap()
-        .map(|r| {
-            ArrowEngineData::try_from_engine_data(r.unwrap())
-                .unwrap()
-                .into()
-        })
+        .map(|result| into_record_batch(result.unwrap()))
         .collect();
 
     assert_eq!(batches.len(), 1);
@@ -389,11 +385,7 @@ pub fn test_parquet_handler_reads_file_with_arrow_schema(handler: &dyn ParquetHa
     let batches: Vec<RecordBatch> = handler
         .read_parquet_files(&[file_meta], schema, None)
         .unwrap()
-        .map(|r| {
-            ArrowEngineData::try_from_engine_data(r.unwrap())
-                .unwrap()
-                .into()
-        })
+        .map(|result| into_record_batch(result.unwrap()))
         .collect();
 
     assert_eq!(batches.len(), 1);

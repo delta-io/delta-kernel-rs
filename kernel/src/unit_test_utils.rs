@@ -32,7 +32,7 @@ use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use crate::arrow::compute::concat_batches;
 use crate::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use crate::engine::arrow_conversion::{TryIntoArrow as _, parquet_field_id_metadata};
-use crate::engine::arrow_data::ArrowEngineData;
+use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::engine::sync::SyncEngine;
 use crate::metrics::{MetricEvent, MetricsReporter, WithMetricsReporterLayer as _};
 use crate::object_store::ObjectStoreExt as _;
@@ -283,16 +283,14 @@ impl LocalMockTable {
     }
 }
 
-/// Try to convert an `EngineData` into a `RecordBatch`. Panics if not using `ArrowEngineData`
-/// from the default module
+/// Converts an owned Arrow `EngineData` into a `RecordBatch`, panicking on other data types.
+#[track_caller]
 fn into_record_batch(engine_data: Box<dyn EngineData>) -> RecordBatch {
-    ArrowEngineData::try_from_engine_data(engine_data)
-        .unwrap()
-        .into()
+    engine_data.try_into_record_batch().unwrap()
 }
 
-/// Checks that two `EngineData` objects are equal by converting them to `RecordBatch` and
-/// comparing
+/// Checks that two `EngineData` objects are equal by comparing their Arrow batches.
+#[track_caller]
 pub(crate) fn assert_batch_matches(actual: Box<dyn EngineData>, expected: Box<dyn EngineData>) {
     assert_eq!(into_record_batch(actual), into_record_batch(expected));
 }

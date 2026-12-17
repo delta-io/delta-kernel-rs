@@ -1758,7 +1758,7 @@ mod tests {
     use crate::arrow::record_batch::RecordBatch;
     use crate::committer::{CommitResponse, FileSystemCommitter, PublishMetadata};
     use crate::engine::arrow_conversion::{TryFromArrow, TryIntoArrow};
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::arrow_expression::ArrowEvaluationHandler;
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::FilteredEngineData;
@@ -2784,10 +2784,9 @@ mod tests {
             l2p,
             physical_schema.clone().into(),
         )?;
-        let result = ArrowEngineData::try_from_engine_data(
-            evaluator.evaluate(&ArrowEngineData::new(batch))?,
-        )?;
-        Ok(result.record_batch().clone())
+        evaluator
+            .evaluate(&ArrowEngineData::new(batch))
+            .try_into_record_batch()
     }
 
     #[rstest]
@@ -3699,9 +3698,7 @@ mod tests {
             logical_to_physical_expression.clone(),
             physical_schema.clone().into(),
         )?;
-        let result = evaluator.evaluate(data.as_ref())?;
-        let result = ArrowEngineData::try_from_engine_data(result)?;
-        let result_batch = result.record_batch();
+        let result_batch = evaluator.evaluate(data.as_ref()).try_into_record_batch()?;
 
         // Verify: all field names, types, and metadata match the physical schema
         let expected_arrow_schema: ArrowSchema = physical_schema

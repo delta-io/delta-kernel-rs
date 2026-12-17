@@ -26,7 +26,7 @@ use crate::checkpoint::{
 use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::DelegatingEngine;
-use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
+use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
 use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
@@ -164,8 +164,7 @@ async fn test_create_checkpoint_metadata_batch() -> Result<()> {
 
     // Verify the underlying EngineData contains the expected fields
     let (underlying_data, _) = checkpoint_batch.filtered_data.into_parts();
-    let arrow_engine_data = ArrowEngineData::try_from_engine_data(underlying_data)?;
-    let record_batch = arrow_engine_data.record_batch();
+    let record_batch = underlying_data.try_into_record_batch()?;
 
     // Verify the schema has the expected fields
     let schema = record_batch.schema();
@@ -225,8 +224,7 @@ fn test_create_last_checkpoint_data() -> KernelResult<()> {
     )?;
 
     // Verify the underlying EngineData contains the expected `LastCheckpointInfo` schema and data
-    let arrow_engine_data = ArrowEngineData::try_from_engine_data(last_checkpoint_batch)?;
-    let record_batch = arrow_engine_data.record_batch();
+    let record_batch = last_checkpoint_batch.try_into_record_batch()?;
 
     // Build the expected RecordBatch
     let expected_schema = Arc::new(Schema::new(vec![
@@ -248,7 +246,7 @@ fn test_create_last_checkpoint_data() -> KernelResult<()> {
     )
     .unwrap();
 
-    assert_eq!(*record_batch, expected);
+    assert_eq!(record_batch, expected);
     Ok(())
 }
 
