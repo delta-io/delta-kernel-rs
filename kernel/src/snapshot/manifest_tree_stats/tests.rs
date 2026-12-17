@@ -116,6 +116,12 @@ fn latest(engine: &SyncEngine, table_root: &Url) -> SnapshotRef {
         .unwrap()
 }
 
+/// The root entries of one root manifest commit, and the path and entries of each leaf it writes.
+type TreeCommit = (
+    Vec<ContentTreeNodeEntry>,
+    Vec<(&'static str, Vec<ContentTreeNodeEntry>)>,
+);
+
 /// Commits a root manifest file of `root` entries on the latest snapshot, after writing `leaves`.
 /// Returns the post-commit snapshot.
 fn commit_tree(
@@ -281,6 +287,103 @@ fn post_commit_checksum_reuses_the_commits_checkpoint_action() {
     assert_eq!(result, ChecksumWriteResult::Written);
     let stats = written.get_file_stats_if_present().unwrap();
     assert_eq!(stats.num_files(), 3);
+}
+
+#[rstest]
+fn checksum_after_append_only_manifest_commits_counts_every_file(
+    #[values(false, true)] checksum_every_commit: bool,
+) {
+    // GIVEN: a table with no files at version 0 and appends by root manifest commits: version 1
+    // adds two files inline, version 2 adds a leaf of two files, version 3 spills the inline files
+    // into a new leaf with one more file, and version 4 compacts both leaves into one and adds a
+    // file inline. Moved files keep their entries and become `Existing`.
+    let (engine, table_root) = setup_adaptive_metadata_table();
+    if checksum_every_commit {
+        latest(&engine, &table_root)
+            .write_checksum(&engine)
+            .unwrap();
+    }
+    let existing =
+        |path, size, version| data(path, size, TrackingStatus::Existing, version, version);
+    let added = |path, size, version| data(path, size, TrackingStatus::Added, version, version);
+    let added_leaf = |path, added_files: i32, existing_files: i32, version| {
+        let mut entry = leaf(path, added_files, TrackingStatus::Added, version, version);
+        let info = entry.manifest_info.as_mut().unwrap();
+        (info.added_files_count, info.existing_files_count) = (added_files, existing_files);
+        entry
+    };
+    let (l2, l3, l4) = (
+        "metadata/leaf-v2.parquet",
+        "metadata/leaf-v3.parquet",
+        "metadata/leaf-v4.parquet",
+    );
+    let commits: Vec<TreeCommit> = vec![
+        (
+            vec![added("a.parquet", 100, 1), added("b.parquet", 200, 1)],
+            vec![],
+        ),
+        (
+            vec![
+                existing("a.parquet", 100, 1),
+                existing("b.parquet", 200, 1),
+                added_leaf(l2, 2, 0, 2),
+            ],
+            vec![(
+                l2,
+                vec![leaf_data("c.parquet", 10), leaf_data("d.parquet", 20)],
+            )],
+        ),
+        (
+            vec![
+                leaf(l2, 2, TrackingStatus::Existing, 2, 2),
+                added_leaf(l3, 1, 2, 3),
+            ],
+            vec![(
+                l3,
+                vec![
+                    existing("a.parquet", 100, 1),
+                    existing("b.parquet", 200, 1),
+                    leaf_data("e.parquet", 30),
+                ],
+            )],
+        ),
+        (
+            vec![
+                leaf(l2, 2, TrackingStatus::Deleted, 2, 4),
+                added_leaf(l4, 0, 5, 4),
+                added("f.parquet", 40, 4),
+            ],
+            vec![(
+                l4,
+                vec![
+                    existing("a.parquet", 100, 1),
+                    existing("b.parquet", 200, 1),
+                    existing("c.parquet", 10, 2),
+                    existing("d.parquet", 20, 2),
+                    existing("e.parquet", 30, 3),
+                ],
+            )],
+        ),
+    ];
+    for (root, leaves) in &commits {
+        let snapshot = commit_tree(&engine, &table_root, root, leaves);
+        if checksum_every_commit {
+            // WHEN/THEN: each manifest commit's checksum matches a full scan.
+            let (result, written) = snapshot.write_checksum(&engine).unwrap();
+            assert_eq!(result, ChecksumWriteResult::Written);
+            let expected = scanned_file_stats(&engine, snapshot.clone());
+            assert_eq!(written.get_file_stats_if_present(), Some(expected));
+        }
+    }
+
+    // WHEN: the latest snapshot, loaded fresh, writes its checksum, or finds it written.
+    let fresh = latest(&engine, &table_root);
+    let (_, written) = fresh.write_checksum(&engine).unwrap();
+
+    // THEN: it counts all six files, matching a full scan.
+    let expected = scanned_file_stats(&engine, fresh);
+    assert_eq!(expected.num_files(), 6);
+    assert_eq!(written.get_file_stats_if_present(), Some(expected));
 }
 
 #[rstest]
