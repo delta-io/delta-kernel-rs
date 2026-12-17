@@ -174,9 +174,10 @@ not sent to it. Python enforces these checks deterministically:
   feedback requires patch or source evidence. An inline Nit from a trusted AI review with Docs
   as its sole reporter can cite the PR description only if a separate model check confirms that
   the whole finding asks solely for a PR description edit. That check sees only the original
-  finding, not the PR title, description, or code. Python also checks that the evidence cites
-  the description and the commented file's patch verbatim. The code quote's relevance is
-  judged by the verifier model.
+  finding, not the PR title, description, or code. Shorter wording such as "Mention in the
+  description that" is only a candidate; the scope check must rule out rustdoc or ambiguous
+  intent. Python checks that the quotes match the description and the commented file's patch
+  verbatim. The verifier model judges whether the code quote supports the described change.
 - A `withdrawn` decision must cite a strictly later comment by the same reviewer, in the same
   thread for inline comments.
 - A `nit_declined` decision needs a Nit, and a strictly later reply in the same thread with a

@@ -722,10 +722,11 @@ class FinalReviewTest(unittest.TestCase):
                       "inline_patch_quote": "return Err(error);"}
 
     def docs_finding(self, fix=PROSE_FIX, reviewer="docs-reviewer", finding_id="Nit1", *, explanation=""):
+        suggested_fix = f"**Suggested fix:** {fix}\n" if fix is not None else ""
         rendered = format_finding({
             "id": finding_id,
             "body": f"The PR description omits the error behavior.\n\n{explanation}"
-                    f"**Suggested fix:** {fix}\nRaised by: {reviewer}",
+                    f"{suggested_fix}Raised by: {reviewer}",
         }, head_sha=HEAD, main_url="https://github.com/o/r/pull/1#issuecomment-2")
         body = f'{BOT_MARKER}\n<!-- ai-review-finding {{"id": "{finding_id}"}} -->\n{rendered}'
         return self.entry(1, "inline", author="github-actions[bot]", author_type="Bot",
@@ -740,6 +741,7 @@ class FinalReviewTest(unittest.TestCase):
         self.assertTrue(gate.quoted("return Err(other);", self.PROSE_PATCH, "patch"))
         for name, result, allowed, expected in (
                 ("unconfirmed scope", decision, (), "requires code evidence"),
+                ("other id confirmed", decision, ("inline-2",), "requires code evidence"),
                 ("description alone", dict(decision, inline_patch_quote=""), scope, "requires code evidence"),
                 ("wrong file", dict(decision, inline_patch_quote="return Err(other);"), scope,
                  "requires code evidence"),
@@ -753,9 +755,11 @@ class FinalReviewTest(unittest.TestCase):
 
     def test_only_trusted_inline_docs_nits_with_one_unfenced_description_fix_are_candidates(self):
         inline = self.docs_finding()
-        fenced = "**Explanation:** Here is an example:\n\n```markdown\n" \
-                 "**Suggested fix:** Update the PR description.\n```\n\n"
-        self.assertTrue(gate.is_inline_description_candidate(inline, gate.trusted_logins()))
+        trusted = gate.trusted_logins()
+        fenced = "**Explanation:** Here is an example:\n\n```markdown\n**Suggested fix:** {}\n```\n\n"
+        self.assertTrue(gate.is_inline_description_candidate(inline, trusted))
+        self.assertTrue(gate.is_inline_description_candidate(
+            self.docs_finding(explanation=fenced.format("Remove the panic.")), trusted))
         for name, comment in (
                 ("human", dict(inline, author="reviewer", author_type="User")),
                 ("untrusted bot", dict(inline, author="other[bot]")),
@@ -764,31 +768,50 @@ class FinalReviewTest(unittest.TestCase):
                 ("code request", self.docs_finding("Remove the panic.")),
                 ("rustdoc", self.docs_finding("Update the description in the doc comment.")),
                 ("description then code", self.docs_finding("Update the PR description and add a regression test.")),
-                ("fenced example", self.docs_finding("Remove the panic.", explanation=fenced)),
+                ("only fenced fix", self.docs_finding(None, explanation=fenced.format(
+                    "Update the PR description to explain the error."))),
                 ("multiple fix fields", self.docs_finding(self.PROSE_FIX + "\n**Suggested fix:** Add a test.")),
                 ("code reviewer", self.docs_finding(reviewer="architecture-reviewer")),
                 ("merged reporters", self.docs_finding(reviewer="docs-reviewer, maintainer-claude-reviewer")),
                 ("blocker", self.docs_finding(finding_id="Blocker1"))):
             with self.subTest(name=name):
-                self.assertFalse(gate.is_inline_description_candidate(comment, gate.trusted_logins()))
+                self.assertFalse(gate.is_inline_description_candidate(comment, trusted))
 
     def test_assess_keeps_scope_check_isolated_and_rejects_description_first_mixed_requests(self):
+        # GIVEN: The evidence check accepts two quotes, but the scope check may disagree.
         mixed = self.docs_finding("Mention in the description that it returns an error, and remove the panic.")
         for name, comment, confirmed in (
                 ("description only", self.docs_finding(), ["inline-1"]),
                 ("mixed fix", mixed, []),
+                ("ambiguous description", self.docs_finding("Mention in the description that it may be empty."), []),
                 ("unrecognized ID", mixed, ["inline-404"]),
-                ("duplicate ID", mixed, ["inline-1", "inline-1"])):
+                ("duplicate ID", mixed, ["inline-1", "inline-1"]),
+                ("malformed ID", mixed, [1])):
             with self.subTest(name=name), patch.object(gate, "source_excerpts", return_value={}), \
                  patch.object(gate, "run_verifier", side_effect=[[self.PROSE_DECISION], confirmed]) as run, \
                  contextlib.redirect_stdout(io.StringIO()):
                 discussion = dict(self.discussion, body=self.PROSE_DECISION["quote"], comments=[comment])
+                # WHEN: The verdict runs its evidence and scope checks.
                 result = gate.assess(discussion, self.PROSE_PATCH)
+                # THEN: Only the original finding goes to the scope check; invalid results fail closed.
                 self.assertEqual(run.call_count, 2)
                 self.assertEqual(run.call_args.args[2], {"inline-1": comment["body"]})
                 self.assertEqual(result is None, name == "description only")
-                if name == "mixed fix":
+                if name in ("mixed fix", "ambiguous description"):
                     self.assertIn("requires code evidence", result[1][0])
+                elif name.endswith(" ID"):
+                    self.assertEqual(result, ("the verifier returned invalid inline description classifications.", []))
+
+    def test_assess_withholds_when_the_inline_scope_check_times_out(self):
+        discussion = dict(self.discussion, body=self.PROSE_DECISION["quote"], comments=[self.docs_finding()])
+        first = CompletedProcess([], 0, json.dumps({
+            "is_error": False, "structured_output": {"decisions": [self.PROSE_DECISION]},
+        }), "")
+        with patch.dict(os.environ, {"MODEL": "m"}), patch.object(gate, "source_excerpts", return_value={}), \
+             patch.object(gate.subprocess, "run", side_effect=[first, subprocess.TimeoutExpired([], 300)]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = gate.assess(discussion, self.PROSE_PATCH)
+        self.assertEqual(result, ("the verifier model timed out.", []))
 
     def test_withdrawal_requires_a_later_comment_by_the_same_reviewer_in_the_same_thread(self):
         request = self.entry(1, "inline", path="a.rs", line=1)

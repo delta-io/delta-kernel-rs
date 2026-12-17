@@ -60,11 +60,9 @@ an evidence_comment_id and a reason:
 - fixed: the evidence demonstrates every requested change or an agreed equivalent. Set source
   to "patch" or "source" for any code, test, config or file change. Set source to "title" or
   "description" ONLY for a request to change the PR title or PR description. NEVER accept PR title or
-  description text as evidence for a code, test, config or file change. For a trusted inline AI
-  Nit attributed solely to Docs with a single Suggested fix starting "Mention in the [PR]
-  description that" or "Update the PR description to", also set inline_patch_quote to whole lines
-  from the patch for the commented file that substantiate the described change. Only do this if
-  the entire finding asks exclusively to change the PR description, not any files.
+  description text as evidence for a code, test, config or file change. For an inline description
+  fix, set inline_patch_quote to whole lines from the commented file's patch that substantiate
+  the code change described.
   Each quote must be verbatim, whole contiguous line(s) from the selected source, not a single
   token. A reply claiming a fix, an outdated diff hunk, a resolved thread, or an attempted change
   is not evidence. For a requested deletion, an excerpt marked absent is evidence.
@@ -470,6 +468,8 @@ def verification_problems(comments, evidence, decisions, *, description_only=())
     `comments` is in chronological order. `evidence` maps "patch", "title" and "description"
     to text and "source" to a list of excerpts. A quote is only checked against the evidence
     its decision names. Withdrawals and declined Nits are checked against the cited comment.
+    `description_only` holds IDs confirmed by the separate scope check; those inline fixes
+    also need a quote from the commented file's patch.
     """
     if not isinstance(decisions, list):
         return ["The verifier returned no decisions."]
