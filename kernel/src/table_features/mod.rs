@@ -1343,28 +1343,7 @@ impl Protocol {
         if !changed {
             return Ok(self.clone());
         }
-        with_feature_lists(self, reader, writer)
-    }
-
-    /// Returns the reader and writer features `protocol` supports, as two lists that agree on
-    /// reader-writer features.
-    ///
-    /// A legacy version implies a reader-writer feature only when both versions imply it, matching
-    /// Delta Spark's `implicitlySupportedFeatures`: `(1,5)` does not support `columnMapping`, and
-    /// on `(2,7)` the explicit `writerFeatures` decide. Explicit table-features lists are kept
-    /// as written.
-    fn supported_feature_lists(&self) -> (Vec<TableFeature>, Vec<TableFeature>) {
-        let mut reader = self.supported_reader_features();
-        let mut writer = self.supported_writer_features();
-        if self.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION {
-            reader.retain(|feature| writer.contains(feature));
-        }
-        if self.min_writer_version() < TABLE_FEATURES_MIN_WRITER_VERSION {
-            writer.retain(|feature| {
-                feature.feature_type() != FeatureType::ReaderWriter || reader.contains(feature)
-            });
-        }
-        (reader, writer)
+        self.with_feature_lists(reader, writer)
     }
 
     /// Returns the reader features this protocol supports: the explicit `readerFeatures` list for
@@ -1399,6 +1378,56 @@ impl Protocol {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Returns the reader and writer features this protocol supports, as two lists that agree on
+    /// reader-writer features.
+    ///
+    /// A legacy version implies a reader-writer feature only when both versions imply it, matching
+    /// Delta Spark's `implicitlySupportedFeatures`: `(1,5)` does not support `columnMapping`, and
+    /// on `(2,7)` the explicit `writerFeatures` decide. Explicit table-features lists are kept
+    /// as written.
+    fn supported_feature_lists(&self) -> (Vec<TableFeature>, Vec<TableFeature>) {
+        let mut reader = self.supported_reader_features();
+        let mut writer = self.supported_writer_features();
+        if self.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION {
+            reader.retain(|feature| writer.contains(feature));
+        }
+        if self.min_writer_version() < TABLE_FEATURES_MIN_WRITER_VERSION {
+            writer.retain(|feature| {
+                feature.feature_type() != FeatureType::ReaderWriter || reader.contains(feature)
+            });
+        }
+        (reader, writer)
+    }
+
+    /// Builds the protocol that replaces this one and supports the given feature lists, which
+    /// must already hold every feature this protocol supports, including unknown ones.
+    fn with_feature_lists(
+        &self,
+        reader: Vec<TableFeature>,
+        writer: Vec<TableFeature>,
+    ) -> KernelResult<Protocol> {
+        // Writer-only enablement must not force a reader upgrade. When every reader feature is
+        // already implied by the table's legacy reader version (for example `columnMapping` on
+        // reader v2), keep that version and leave `readerFeatures` absent, so legacy reader
+        // clients are not needlessly locked out (PROTOCOL.md: writer-only features do not raise
+        // reader requirements). Promote to the table-features reader version only when a reader
+        // feature is newly required.
+        let current_reader_version = self.min_reader_version();
+        if current_reader_version < TABLE_FEATURES_MIN_READER_VERSION
+            && reader
+                .iter()
+                .all(|f| f.is_valid_for_legacy_reader(current_reader_version))
+        {
+            return Protocol::try_new(
+                current_reader_version,
+                TABLE_FEATURES_MIN_WRITER_VERSION,
+                None::<Vec<TableFeature>>,
+                Some(writer),
+            );
+        }
+        Protocol::try_new_modern(reader, writer)
     }
 }
 
@@ -1448,54 +1477,6 @@ pub(crate) fn auto_enable_property_driven_features(
             add_feature_to_lists(table_feature, reader_features, writer_features);
         }
     }
-}
-
-/// Builds the protocol that replaces `current` and supports the given feature lists.
-fn with_feature_lists(
-    current: &Protocol,
-    reader_features: Vec<TableFeature>,
-    writer_features: Vec<TableFeature>,
-) -> KernelResult<Protocol> {
-    // Existing table-feature protocols keep unknown/custom features already present.
-    let mut reader = reader_features;
-    let mut writer = writer_features;
-    if current.min_reader_version() == TABLE_FEATURES_MIN_READER_VERSION
-        && let Some(existing) = current.reader_features()
-    {
-        for feature in existing {
-            if !reader.contains(feature) {
-                reader.push(feature.clone());
-            }
-        }
-    }
-    if current.min_writer_version() == TABLE_FEATURES_MIN_WRITER_VERSION
-        && let Some(existing) = current.writer_features()
-    {
-        for feature in existing {
-            if !writer.contains(feature) {
-                writer.push(feature.clone());
-            }
-        }
-    }
-    // Writer-only enablement must not force a reader upgrade. When every reader feature is already
-    // implied by the table's legacy reader version (for example `columnMapping` on reader v2),
-    // keep that version and leave `readerFeatures` absent, so legacy reader clients are not
-    // needlessly locked out (PROTOCOL.md: writer-only features do not raise reader requirements).
-    // Promote to the table-features reader version only when a reader feature is newly required.
-    let current_reader_version = current.min_reader_version();
-    if current_reader_version < TABLE_FEATURES_MIN_READER_VERSION
-        && reader
-            .iter()
-            .all(|f| f.is_valid_for_legacy_reader(current_reader_version))
-    {
-        return Protocol::try_new(
-            current_reader_version,
-            TABLE_FEATURES_MIN_WRITER_VERSION,
-            None::<Vec<TableFeature>>,
-            Some(writer),
-        );
-    }
-    Protocol::try_new_modern(reader, writer)
 }
 
 /// Returns the requested features and all their prerequisites, each at the strongest level any
@@ -1620,7 +1601,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::unit_test_utils::MockProtocolBuilder;
 
     #[rstest]
     #[case::column_mapping_legacy(
@@ -1648,28 +1628,6 @@ mod tests {
             .filter(|f| f.feature_type() == FeatureType::ReaderWriter)
             .collect();
         assert_eq!(writer_rw, expected_writer_rw);
-    }
-
-    #[test]
-    fn with_feature_lists_preserves_existing_features_absent_from_input_lists() {
-        let current = MockProtocolBuilder::new()
-            .with_features([TableFeature::DeletionVectors, TableFeature::AppendOnly])
-            .build();
-        // Pass incomplete lists so the merge path must re-add existing features.
-        let merged = with_feature_lists(
-            &current,
-            vec![TableFeature::V2Checkpoint],
-            vec![TableFeature::V2Checkpoint, TableFeature::ChangeDataFeed],
-        )
-        .unwrap();
-        let readers = merged.reader_features().unwrap();
-        let writers = merged.writer_features().unwrap();
-        assert!(readers.contains(&TableFeature::DeletionVectors));
-        assert!(writers.contains(&TableFeature::DeletionVectors));
-        assert!(writers.contains(&TableFeature::AppendOnly));
-        assert!(readers.contains(&TableFeature::V2Checkpoint));
-        assert!(writers.contains(&TableFeature::V2Checkpoint));
-        assert!(writers.contains(&TableFeature::ChangeDataFeed));
     }
 
     fn protocol(
@@ -1932,6 +1890,64 @@ mod tests {
             with(&[TableFeature::CatalogManaged, TableFeature::InCommitTimestamp], &[])
         )
     )]
+    // Unknown features in explicit lists stay, so clients that know them still refuse the table.
+    #[case::dv_keeps_unknown_features_on_3_7(
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::Unknown("futureRw".to_string())], &[]),
+            with(
+                &[
+                    TableFeature::Unknown("futureRw".to_string()),
+                    TableFeature::Unknown("futureW".to_string()),
+                ],
+                &[]
+            )
+        ),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(
+                &[TableFeature::Unknown("futureRw".to_string()), TableFeature::DeletionVectors],
+                &[]
+            ),
+            with(
+                &[
+                    TableFeature::Unknown("futureRw".to_string()),
+                    TableFeature::Unknown("futureW".to_string()),
+                    TableFeature::DeletionVectors,
+                ],
+                &[]
+            )
+        )
+    )]
+    #[case::ict_keeps_unknown_writer_feature_on_1_7(
+        protocol(1, 7, None, with(&[TableFeature::Unknown("futureW".to_string())], &[])),
+        &[TableFeature::InCommitTimestamp],
+        protocol(
+            1,
+            7,
+            None,
+            with(
+                &[TableFeature::Unknown("futureW".to_string()), TableFeature::InCommitTimestamp],
+                &[]
+            )
+        )
+    )]
+    #[case::dv_keeps_unknown_writer_feature_from_1_7(
+        protocol(1, 7, None, with(&[TableFeature::Unknown("futureW".to_string())], &[])),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::DeletionVectors], &[]),
+            with(
+                &[TableFeature::Unknown("futureW".to_string()), TableFeature::DeletionVectors],
+                &[]
+            )
+        )
+    )]
     #[case::already_implied_by_legacy_version(
         protocol(1, 2, None, None),
         &[TableFeature::AppendOnly],
@@ -2049,6 +2065,8 @@ mod tests {
         #[case] requested: &[(TableFeature, FeatureLevel)],
         #[case] expected: &[(TableFeature, FeatureLevel)],
     ) {
+        // WHEN: the requests expand, in the given and in the reversed order
+        // THEN: each feature appears once, at the strongest level any request or rule requires
         let check = |requests: Vec<(TableFeature, FeatureLevel)>| {
             let actual = expand_feature_dependencies(requests);
             let actual_levels: HashMap<_, _> = actual.iter().cloned().collect();
