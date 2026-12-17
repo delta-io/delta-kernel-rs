@@ -15,7 +15,9 @@ mod row_tracking;
 mod timestamp_ntz;
 mod variant;
 
+use std::error::Error as StdError;
 use std::sync::Arc;
+use std::time::Duration;
 
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
@@ -25,13 +27,19 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
 };
-use delta_kernel::table_properties::{ParquetCompressionCodec, TableProperties};
+use delta_kernel::table_properties::{
+    ParquetCompressionCodec, ParseIntervalError, TableProperties,
+};
+use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::{CreateTableTransaction, create_table};
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{KernelError, KernelResult};
+use delta_kernel::{Error, KernelError, KernelResult};
 use rstest::rstest;
 use serde_json::Value;
-use test_utils::{assert_result_error_with_message, test_table_setup, test_table_setup_mt};
+use test_utils::{
+    assert_result_error_with_message, create_table_and_load_snapshot, test_table_setup,
+    test_table_setup_mt,
+};
 
 /// Helper to create a simple two-column schema for tests.
 /// Shared with sub-modules.
@@ -295,7 +303,11 @@ async fn test_create_table_already_exists() -> delta_kernel::Result<()> {
 
     assert!(matches!(
         result,
-        Err(delta_kernel::Error::Kernel(KernelError::TableAlreadyExistsAtPath(path))) if path == table_path
+        Err(delta_kernel::Error::Delta(ref error))
+            if error.condition() == delta_kernel::DeltaErrorCondition::DeltaTableAlreadyExists
+                && error.parameters()[0].value() == table_path
+                && matches!(std::error::Error::source(error).unwrap().downcast_ref::<KernelError>().unwrap().without_backtrace(),
+                    KernelError::TableAlreadyExistsAtPath(path) if path == &table_path)
     ));
 
     Ok(())
@@ -671,8 +683,8 @@ async fn test_create_table_txn_debug() -> delta_kernel::Result<()> {
 )]
 #[case("v2Checkpoint", TableFeature::V2Checkpoint, true, true, false)]
 #[case("variantType", TableFeature::VariantType, true, true, false)]
-#[case("variantShredding", TableFeature::VariantShredding, true, true, false)]
 // ReaderWriter features (EnabledIf -- feature signal alone does not enable)
+#[case("variantShredding", TableFeature::VariantShredding, true, false, false)]
 #[case("deletionVectors", TableFeature::DeletionVectors, true, false, false)]
 #[case("typeWidening", TableFeature::TypeWidening, true, false, false)]
 // WriterOnly features (EnabledIf -- feature signal alone does not enable)
@@ -870,6 +882,212 @@ fn test_create_table_checkpoint_policy_auto_enables_v2_checkpoint(
     Ok(())
 }
 
+#[test]
+fn test_compound_retention_round_trips_after_create_and_update() -> delta_kernel::Result<()> {
+    // GIVEN: a location for a new Delta table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+
+    // WHEN: CREATE commits compound values for the log and deleted-file retention properties
+    create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([
+            ("delta.logRetentionDuration", "interval 4 weeks 2 days"),
+            (
+                "delta.deletedFileRetentionDuration",
+                "interval 7 days 1 hour",
+            ),
+        ])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the snapshot reads the sum of all components for each property
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let properties = snapshot.table_properties();
+    assert_eq!(
+        properties.log_retention_duration,
+        Some(Duration::from_secs(30 * 86_400))
+    );
+    assert_eq!(
+        properties.deleted_file_retention_duration,
+        Some(Duration::from_secs(169 * 3_600))
+    );
+
+    // WHEN: ALTER TABLE commits a signed compound duration and a fractional duration
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added([
+            ("delta.deletedFileRetentionDuration", "8 DAYS -1 HOUR"),
+            (
+                "delta.setTransactionRetentionDuration",
+                "1 minute 0.123456789 seconds",
+            ),
+        ])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the snapshot reads the signed sum and the fractional seconds at microsecond precision
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let properties = snapshot.table_properties();
+    assert_eq!(
+        properties.deleted_file_retention_duration,
+        Some(Duration::from_secs(191 * 3_600))
+    );
+    assert_eq!(
+        properties.set_transaction_retention_duration,
+        Some(Duration::new(60, 123_456_000))
+    );
+    Ok(())
+}
+
+#[rstest]
+fn test_create_and_alter_reject_invalid_retention(
+    #[values(
+        "delta.logRetentionDuration",
+        "delta.deletedFileRetentionDuration",
+        "delta.setTransactionRetentionDuration"
+    )]
+    key: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a malformed value and a location for a new table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let value = "interval 7 days foo";
+    let expected = ParseIntervalError::InvalidProperty {
+        key: key.into(),
+        value: value.into(),
+        source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
+    };
+
+    // WHEN: CREATE tries to set the property
+    let create = create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([(key, value)])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+    // THEN: the error retains the property, raw value, and typed parser reason
+    let error = create.expect_err("CREATE accepted an invalid retention interval");
+    let Error::Kernel(kernel_error) = &error else {
+        panic!("unexpected CREATE error: {error}");
+    };
+    let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace() else {
+        panic!("unexpected CREATE error: {error}");
+    };
+    assert_eq!(parse_error, &expected);
+    assert_eq!(
+        parse_error.to_string(),
+        format!(
+            "Invalid value '{value}' for table property '{key}': Unable to parse 'foo' as a number"
+        )
+    );
+    assert_eq!(
+        StdError::source(parse_error)
+            .expect("missing interval parser cause")
+            .to_string(),
+        "Unable to parse 'foo' as a number"
+    );
+
+    // WHEN: ALTER tries to set the property on a valid table
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema()?, engine.as_ref(), &[])?;
+    let alter = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added([(key, value)])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+    // THEN: ALTER exposes the same typed diagnostic
+    let error = alter.expect_err("ALTER accepted an invalid retention interval");
+    let Error::Kernel(kernel_error) = &error else {
+        panic!("unexpected ALTER error: {error}");
+    };
+    let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace() else {
+        panic!("unexpected ALTER error: {error}");
+    };
+    assert_eq!(parse_error, &expected);
+    assert_eq!(
+        parse_error.to_string(),
+        format!(
+            "Invalid value '{value}' for table property '{key}': Unable to parse 'foo' as a number"
+        )
+    );
+    assert_eq!(
+        StdError::source(parse_error)
+            .expect("missing interval parser cause")
+            .to_string(),
+        "Unable to parse 'foo' as a number"
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::same_millisecond(1000, 1001, true)]
+#[case::different_milliseconds(999, 1000, false)]
+fn test_create_and_alter_retention_ordering_uses_whole_milliseconds(
+    #[case] log_micros: u64,
+    #[case] deleted_micros: u64,
+    #[case] accepted: bool,
+) -> delta_kernel::Result<()> {
+    // GIVEN: retention values that either share a millisecond or cross its boundary
+    let (_create_dir, create_path, create_engine) = test_table_setup()?;
+    let (_alter_dir, alter_path, alter_engine) = test_table_setup()?;
+    let log = format!("interval {log_micros} microseconds");
+    let deleted = format!("interval {deleted_micros} microseconds");
+    let properties = [
+        ("delta.logRetentionDuration", log.as_str()),
+        ("delta.deletedFileRetentionDuration", deleted.as_str()),
+    ];
+    let assert_precision = |snapshot: &Snapshot| {
+        assert_eq!(
+            snapshot.table_properties().log_retention_duration,
+            Some(Duration::from_micros(log_micros))
+        );
+        assert_eq!(
+            snapshot.table_properties().deleted_file_retention_duration,
+            Some(Duration::from_micros(deleted_micros))
+        );
+        assert_eq!(
+            snapshot.metadata_configuration()["delta.logRetentionDuration"],
+            log
+        );
+        assert_eq!(
+            snapshot.metadata_configuration()["delta.deletedFileRetentionDuration"],
+            deleted
+        );
+    };
+
+    // WHEN: CREATE validates the pair
+    let create = create_table(&create_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties(properties)
+        .build(create_engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+    // THEN: ordering uses whole milliseconds while an accepted pair retains its full precision
+    if accepted {
+        let snapshot = create?
+            .commit(create_engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+        assert_precision(snapshot.as_ref());
+    } else {
+        assert_result_error_with_message(create, "needs to be greater than or equal to");
+    }
+
+    // WHEN: ALTER applies the same pair to an independent table with default retention
+    let snapshot =
+        create_table_and_load_snapshot(&alter_path, simple_schema()?, alter_engine.as_ref(), &[])?;
+    let alter = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added(properties)
+        .build(alter_engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+    // THEN: ALTER enforces the same boundary without rounding the properties
+    if accepted {
+        let snapshot = alter?
+            .commit(alter_engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+        assert_precision(snapshot.as_ref());
+    } else {
+        assert_result_error_with_message(alter, "needs to be greater than or equal to");
+    }
+    Ok(())
+}
+
 #[rstest]
 fn test_create_table_with_checkpoint_stats_properties(
     #[values(true, false)] write_stats_as_json: bool,
@@ -1059,5 +1277,56 @@ fn test_create_table_special_char_column_name(
         );
     }
 
+    Ok(())
+}
+
+#[rstest]
+#[case::known_feature("domainMetadata", true)]
+#[case::unknown_feature("unknownFeature", false)]
+fn invalid_feature_status_preserves_feature_validation_order(
+    #[case] feature: &str,
+    #[case] known_feature: bool,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a known or unknown feature with an invalid status.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let key = format!("delta.feature.{feature}");
+    // WHEN: the public create-table builder validates its properties.
+    let error = create_table(&table_path, simple_schema()?, "test", true)
+        .with_table_properties([(key.as_str(), "invalid")])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .unwrap_err();
+    // THEN: unknown features are rejected before status validation.
+    if !known_feature {
+        let delta_kernel::Error::Kernel(error) = error else {
+            panic!("expected Kernel error")
+        };
+        assert!(matches!(error.without_backtrace(), KernelError::Generic(_)));
+        assert!(error.to_string().contains(&format!(
+            "Enabling feature '{feature}' via '{key}' is not supported during CREATE TABLE"
+        )));
+        return Ok(());
+    }
+    // THEN: a known feature with an invalid status preserves the Generic cause in a Delta error.
+    let delta_kernel::Error::Delta(error) = error else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(error.name(), "DELTA_UNSUPPORTED_FEATURE_STATUS");
+    assert_eq!(error.sql_state(), Some("0AKDE"));
+    assert_eq!(
+        error
+            .parameters()
+            .iter()
+            .map(|p| (p.name(), p.value()))
+            .collect::<Vec<_>>(),
+        [("feature", feature), ("status", "invalid")]
+    );
+    assert!(matches!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap()
+            .without_backtrace(),
+        KernelError::Generic(_)
+    ));
     Ok(())
 }

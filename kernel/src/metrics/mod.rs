@@ -113,11 +113,10 @@ pub use events::{
     LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent, MetricId,
     ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
     ProtocolMetadataSource, PublishCompleted, PublishOutcome, PublishPhaseMetrics,
-    PublishPhaseOutcome, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,
-    SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType,
-    StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,
-    TransactionCommitFailure, TransactionCommitSuccess, emit_json_read_completed,
-    emit_parquet_read_completed,
+    PublishPhaseOutcome, ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildFailure,
+    SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted,
+    StorageListCompleted, StorageReadCompleted, TableType, TransactionCommitFailure,
+    TransactionCommitSuccess, emit_json_read_completed, emit_parquet_read_completed,
 };
 pub(crate) use events::{
     emit_log_segment_load, emit_log_segment_load_failure, emit_protocol_metadata_load,

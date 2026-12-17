@@ -20,6 +20,11 @@ FINDING_FEEDBACK_PROMPT = (
 )
 FINDING_FEEDBACK_FOOTER = f"\n\n---\n<sub>{FINDING_FEEDBACK_PROMPT}</sub>"
 REVIEW_HEADER = "## AI Review <sub>(draft - human review required)</sub>"
+_FINDING_FOOTER = re.compile(
+    r"\n+---\n<sub>(?:Raised by: ([^\n]+) · )?Reviewed `[0-9a-f]+` · "
+    r"\[AI Review\]\([^\n]+\)</sub>(?:<br>)?\n<sub>"
+    + re.escape(FINDING_FEEDBACK_PROMPT) + "</sub>$"
+)
 _REVIEW_FOOTER = re.compile(
     r"\n+---\n+<sub>Automated review - \[workflow run\]\([^\n]+\)</sub>\s*$"
 )
@@ -138,6 +143,24 @@ def format_finding(
         f"<sub>{raised_by}Reviewed `{head_sha[:8]}` · [AI Review]({main_url})</sub>\n"
         f"<sub>{FINDING_FEEDBACK_PROMPT}</sub>"
     )
+
+
+def strip_finding_footer(body: str) -> str:
+    """Remove the publication footer and retain reviewer attribution as plain text."""
+    footer = _FINDING_FOOTER.search(body)
+    if footer:
+        start = footer.start()
+    elif body.endswith(FINDING_FEEDBACK_FOOTER):
+        start = len(body) - len(FINDING_FEEDBACK_FOOTER)
+    else:
+        return body
+    # A reviewer can quote a publication footer in an unfinished code sample.
+    if any(fence is not None for pos, _, fence in markdown_lines(body) if pos >= start):
+        return body
+    claim = body[:start].rstrip()
+    if footer and footer[1]:
+        claim += "\nRaised by: " + footer[1]
+    return claim
 
 
 def format_review_summary(

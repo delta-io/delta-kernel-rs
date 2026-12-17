@@ -61,9 +61,9 @@ fn write_metadata_input_schema() -> KernelResult<SchemaRef> {
 /// The write-metadata leaf columns this path requires to be non-null on every row, in leaf order:
 /// `stats.numRecords`, `baseRowId`, `defaultRowCommitVersion`. The evaluator does not enforce
 /// input-schema non-nullability, so [`RequiredFieldsNonNullVisitor`] rejects nulls up front:
-/// otherwise a null would land in a root-manifest entry field the manifest requires (`recordCount`,
-/// `firstRowId`, `sequenceNumber`, `fileSequenceNumber`). `path`/`size` are exempt because the
-/// upstream add-file writer always populates them.
+/// otherwise a null would land in a root-manifest entry field the manifest requires
+/// (`record_count`, `first_row_id`, `sequence_number`, `file_sequence_number`). `path`/`size` are
+/// exempt because the upstream add-file writer always populates them.
 static REQUIRED_NON_NULL_COLUMNS: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
     StructType::new_unchecked([
         StructField::not_null(
@@ -80,9 +80,9 @@ static REQUIRED_NON_NULL_COLUMNS: LazyLock<ColumnNamesAndTypes> = LazyLock::new(
 /// (one `Data` entry per input row), suitable for serializing as an AMT root manifest.
 ///
 /// Each input row is a newly added file, producing an [`TrackingStatus::Added`] `Data` entry
-/// (`fileFormat` parquet, `specId` null -- unpartitioned tables only). Both `sequenceNumber` and
-/// `fileSequenceNumber` take the input `defaultRowCommitVersion`; remaining entry fields are null,
-/// and statistics and partition values are omitted from the output schema.
+/// (`file_format` parquet, `spec_id` null -- unpartitioned tables only). Both `sequence_number` and
+/// `file_sequence_number` take the input `defaultRowCommitVersion`; remaining entry fields are
+/// null, and statistics and partition values are omitted from the output schema.
 ///
 /// This path is only valid for AMT tables, which always have row tracking enabled, so every input
 /// row carries an assigned `baseRowId` and `defaultRowCommitVersion`.
@@ -110,7 +110,7 @@ pub(crate) fn convert_append_metadata_to_root_entry_batch(
     // TODO(#2866): This method doesn't allow for caching standard checks and expressions.
     // we should have some sort of struct wrapper to avoid reconstruction.
 
-    // Iceberg V4 requires a null `specId` and no partition tuple for an unpartitioned file, which
+    // Iceberg V4 requires a null `spec_id` and no partition tuple for an unpartitioned file, which
     // is all this path produces, so reject partitioned tables until this path supports them.
     if !partition_columns.is_empty() {
         return Err(KernelError::unsupported(format!(
@@ -121,7 +121,7 @@ pub(crate) fn convert_append_metadata_to_root_entry_batch(
 
     // Row tracking guarantees these are assigned, but the evaluator does not enforce the input
     // schema's non-nullability, so a missing assignment would otherwise emit a root entry with a
-    // null sequence/firstRowId (invalid for a root manifest). Reject it up front.
+    // null sequence/first_row_id (invalid for a root manifest). Reject it up front.
     let mut validator = RequiredFieldsNonNullVisitor;
     validator.visit_rows_of(write_metadata)?;
 
@@ -184,17 +184,17 @@ fn require_non_null<'a>(getter: &'a dyn GetData<'a>, row: usize, field: &str) ->
 /// Per-field expressions driving [`build_content_tree_entry_expression`].
 struct ContentTreeEntryProjections {
     status: TrackingStatus,
-    // TODO(#3321): root-manifest entries always carry an explicit `snapshotId` and
-    // `sequenceNumber`. Leaf entries may instead inherit both from their manifest (a null value
+    // TODO(#3321): root-manifest entries always carry an explicit `snapshot_id` and
+    // `sequence_number`. Leaf entries may instead inherit both from their manifest (a null value
     // meaning "inherit"), so this becomes optional once leaf writing is supported.
     snapshot_id: i64,
     location: Expression,
     file_size_in_bytes: Expression,
-    /// The `defaultRowCommitVersion` of the added files, used for both `sequenceNumber` and
-    /// `fileSequenceNumber`.
+    /// The `defaultRowCommitVersion` of the added files, used for both `sequence_number` and
+    /// `file_sequence_number`.
     sequence_number: Expression,
     record_count: Expression,
-    /// The `baseRowId` of the added files, used for `firstRowId`.
+    /// The `baseRowId` of the added files, used for `first_row_id`.
     first_row_id: Expression,
 }
 
@@ -209,7 +209,7 @@ fn build_content_tree_entry_expression(
         LOCATION => Some(projections.location.clone()),
         FILE_FORMAT => Some(lit(DataFileFormat::Parquet)),
         TRACKING => Some(tracking.clone()),
-        // `specId` falls through to null, as Iceberg V4 requires for an unpartitioned file; the
+        // `spec_id` falls through to null, as Iceberg V4 requires for an unpartitioned file; the
         // caller rejects partitioned tables. TODO(#3320): carry the table's spec id once the write
         // path supports partitioned AMT tables.
         RECORD_COUNT => Some(projections.record_count.clone()),

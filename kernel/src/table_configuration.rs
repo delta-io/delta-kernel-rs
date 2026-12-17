@@ -175,8 +175,8 @@ impl<'a> StatsSchemaBuilder<'a> {
     }
 
     /// Sets the columns whose min/max bounds appear in `statsWithCollation`, by collation
-    /// identifier. Only non-partition STRING columns that record bounds appear, whatever the
-    /// table's stats-column properties select. By default, no bounds appear.
+    /// identifier. Only non-partition STRING columns outside File columns that record bounds
+    /// appear, whatever the table's stats-column properties select. By default, no bounds appear.
     pub(crate) fn with_collation_stats(
         mut self,
         physical_columns: &'a BTreeMap<String, Vec<ColumnName>>,
@@ -1543,9 +1543,14 @@ fn collation_stats_field(
         let columns: Vec<_> = columns
             .iter()
             .filter(|column| {
-                data_schema
-                    .field_at(column)
-                    .is_ok_and(|field| field.data_type() == &DataType::STRING)
+                data_schema.fields_of_path(column).is_ok_and(|fields| {
+                    !fields
+                        .iter()
+                        .any(|field| matches!(field.data_type(), DataType::File(_)))
+                        && fields
+                            .last()
+                            .is_some_and(|field| field.data_type() == &DataType::STRING)
+                })
             })
             .cloned()
             .collect();
@@ -1556,7 +1561,6 @@ fn collation_stats_field(
             #[cfg(feature = "geo-type-in-dev")]
             false,
         )?;
-        // Some STRING columns, such as a file checksum, record no bounds.
         let (Some(min), Some(max)) = (bounds.field(MIN_VALUES), bounds.field(MAX_VALUES)) else {
             continue;
         };
@@ -1593,7 +1597,7 @@ mod test {
     use crate::table_properties::{
         ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
         ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-        ENABLE_ROW_TRACKING, TableProperties,
+        ENABLE_ROW_TRACKING, ENABLE_VARIANT_SHREDDING, TableProperties,
     };
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -3125,6 +3129,64 @@ mod test {
             config.ensure_operation_supported(Operation::SnapshotLoad),
             "Feature 'catalogManaged' requires 'inCommitTimestamp' to be enabled",
         );
+    }
+
+    #[rstest]
+    #[case::no_variant_type(&[TableFeature::VariantShredding], false)]
+    #[case::only_preview_variant_type(
+        &[TableFeature::VariantTypePreview, TableFeature::VariantShredding],
+        false
+    )]
+    #[case::ga_variant_type(&[TableFeature::VariantType, TableFeature::VariantShredding], true)]
+    #[case::preview_shredding_with_preview_variant_type(
+        &[TableFeature::VariantTypePreview, TableFeature::VariantShreddingPreview],
+        true
+    )]
+    fn ga_variant_shredding_requires_ga_variant_type(
+        #[case] features: &[TableFeature],
+        #[case] supported: bool,
+        #[values(Operation::SnapshotLoad, Operation::Scan, Operation::Write)] operation: Operation,
+    ) {
+        let config = MockTableConfigurationBuilder::new()
+            .with_protocol(MockProtocolBuilder::new().with_features(features).build())
+            .build();
+
+        let result = config.ensure_operation_supported(operation);
+        if supported {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert_result_error_with_message(
+                result,
+                "Feature 'variantShredding' requires 'variantType' to be supported",
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::flag_unset(None, false)]
+    #[case::flag_false(Some("false"), false)]
+    #[case::flag_true(Some("true"), true)]
+    fn variant_shredding_is_enabled_only_with_its_flag(
+        #[case] flag: Option<&str>,
+        #[case] expected: bool,
+        #[values(TableFeature::VariantShredding, TableFeature::VariantShreddingPreview)]
+        shredding: TableFeature,
+    ) {
+        let variant_type = if shredding == TableFeature::VariantShredding {
+            TableFeature::VariantType
+        } else {
+            TableFeature::VariantTypePreview
+        };
+        let config = MockTableConfigurationBuilder::new()
+            .with_properties(flag.map(|value| (ENABLE_VARIANT_SHREDDING, value)))
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([variant_type, shredding.clone()])
+                    .build(),
+            )
+            .build();
+        assert!(config.is_feature_supported(&shredding));
+        assert_eq!(config.is_feature_enabled(&shredding), expected);
     }
 
     #[test]

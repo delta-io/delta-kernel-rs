@@ -717,6 +717,35 @@ fn with_root_manifest_file_impl(
     Ok(Box::new(txn.with_root_manifest_file(delta_file)?).into())
 }
 
+/// Returns the expected file-statistics schema, including the requested collation bounds.
+///
+/// An empty identifier list returns the ordinary statistics schema. Identifiers and statistics
+/// columns are validated by [`Transaction::stats_schema_with_collations`]. The returned schema
+/// is independently owned and must be released with [`crate::free_schema`]. The transaction
+/// remains owned by the caller on success and error.
+///
+/// # Safety
+///
+/// `engine` must be a valid borrowed handle. A non-null `txn` must point to a valid transaction
+/// handle, borrowed for this call; null returns an error. `collations` and its string payloads
+/// must remain valid for this call and follow the [`crate::FfiSlice`] contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn update_table_txn_stats_schema_with_collations(
+    txn: *const Handle<ExclusiveUpdateTableTransaction>,
+    collations: FfiStringArray,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<Handle<crate::SharedSchema>> {
+    let engine = unsafe { engine.as_ref() };
+    let result = crate::panic::catch_panic(|| -> KernelResult<_> {
+        let txn = unsafe { txn.as_ref() }
+            .ok_or_else(|| delta_kernel::KernelError::generic("transaction must not be null"))?;
+        let collations = unsafe { collations.try_to_strings() }?;
+        let schema = unsafe { txn.as_ref() }.stats_schema_with_collations(&collations)?;
+        Ok(schema.into())
+    });
+    unsafe { result.into_extern_result(&engine) }
+}
+
 /// Add file metadata to the transaction for files that have been written. The metadata contains
 /// information about files written during the transaction that will be added to the Delta log
 /// during commit.

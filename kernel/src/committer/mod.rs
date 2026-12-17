@@ -40,7 +40,8 @@ pub use publish_types::{CatalogCommit, PublishMetadata};
 use url::Url;
 
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{PlanExecutor, RelationRef};
+use crate::plans::RelationRef;
+pub use crate::winning_commits::{list_published_commits, merge_published_and_ratified_commits};
 use crate::{
     Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
     WinningCommits,
@@ -77,15 +78,17 @@ pub trait Committer: Send {
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse>;
 
-    /// Commits `actions`, at the version in `commit_metadata`, using a declarative plan `executor`.
+    /// Commits `actions`, at the version in `commit_metadata`, using the engine's plan executor.
     ///
-    /// `actions` provides the relations to commit, in order. They must share a schema, and the
-    /// caller must ensure they are readable through `executor` throughout the commit.
-    /// Implementations must also provide the same atomicity and conflict behavior as `commit`.
+    /// `actions` provides the relations to commit, in order. They must share a schema and remain
+    /// readable through [`Engine::require_plan_executor`] throughout the commit. The engine's
+    /// handlers and executor must resolve table URLs to the same storage backend. Implementations
+    /// can use the handlers for metadata I/O and must provide the same atomicity and conflict
+    /// behavior as [`Self::commit`]. Engines without a plan executor are unsupported.
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        _executor: &dyn PlanExecutor,
+        _engine: &dyn Engine,
         _actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         _commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {

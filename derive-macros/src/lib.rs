@@ -133,6 +133,9 @@ fn validate_single_segment(segment: &str, span: Span) -> Result<(), Error> {
 /// action (this macro allows the use of standard rust snake_case, and will convert to the correct
 /// delta schema camelCase version).
 ///
+/// `#[schema_snake_case]` keeps a struct's Rust field names instead of converting them to
+/// camelCase. `IntoStructData` and `TryFromStructData` derived on the same struct follow it.
+///
 /// `#[schema_rename = "name"]` overrides an enum variant's lower-camel field name.
 /// Enum variants each wrap one struct, with one nullable schema field per variant.
 ///
@@ -157,6 +160,7 @@ fn validate_single_segment(segment: &str, span: Span) -> Result<(), Error> {
         allow_null_container_values,
         field_id,
         nested_field_id,
+        schema_snake_case,
         skip_schema,
         schema_rename
     )
@@ -168,7 +172,11 @@ pub fn derive_to_schema(input: proc_macro::TokenStream) -> proc_macro::TokenStre
         Data::Enum(_) => {
             enum_derives::variants(&input).map(|variants| enum_derives::schema_fields(&variants))
         }
-        _ => gen_schema_fields(&input.data, struct_ident.span()),
+        _ => gen_schema_fields(
+            &input.data,
+            struct_ident.span(),
+            has_schema_snake_case(&input.attrs),
+        ),
     };
     let schema_fields = match schema_fields {
         Ok(fields) => fields,
@@ -202,7 +210,15 @@ pub fn derive_to_schema(input: proc_macro::TokenStream) -> proc_macro::TokenStre
     proc_macro::TokenStream::from(output)
 }
 
-// turn our struct name into the schema name, goes from snake_case to camelCase
+fn schema_field_name(name: &Ident, snake_case: bool) -> Ident {
+    if snake_case {
+        name.clone()
+    } else {
+        get_schema_name(name)
+    }
+}
+
+// Convert Rust snake_case names to Delta schema camelCase names.
 fn get_schema_name(name: &Ident) -> Ident {
     let snake_name = name.to_string();
     let mut next_caps = false;
@@ -301,8 +317,8 @@ fn has_named_attr(attrs: &[Attribute], name: &str) -> bool {
     })
 }
 
-fn gen_schema_field(field: &Field) -> TokenStream {
-    let name = get_schema_name(field.ident.as_ref().unwrap());
+fn gen_schema_field(field: &Field, snake_case: bool) -> TokenStream {
+    let name = schema_field_name(field.ident.as_ref().unwrap(), snake_case);
     let have_schema_null = has_named_attr(&field.attrs, "allow_null_container_values");
 
     match field.ty {
@@ -396,6 +412,10 @@ fn has_skip_schema(field: &Field) -> bool {
     has_named_attr(&field.attrs, "skip_schema")
 }
 
+fn has_schema_snake_case(struct_attrs: &[Attribute]) -> bool {
+    has_named_attr(struct_attrs, "schema_snake_case")
+}
+
 /// Schema-facing fields of a named struct, in declaration order, with `#[skip_schema]` dropped.
 ///
 /// Shared by all derives that walk a struct's fields, so they cannot disagree on which fields
@@ -443,9 +463,9 @@ fn try_from_struct_data_fields<'a>(
     Ok(fields)
 }
 
-fn gen_schema_fields(data: &Data, span: Span) -> Result<TokenStream, Error> {
+fn gen_schema_fields(data: &Data, span: Span, snake_case: bool) -> Result<TokenStream, Error> {
     let fields = schema_fields(data, "ToSchema", span)?;
-    let fields = fields.iter().map(|f| gen_schema_field(f));
+    let fields = fields.iter().map(|f| gen_schema_field(f, snake_case));
     Ok(quote! { #(#fields),* })
 }
 
@@ -461,7 +481,12 @@ fn gen_schema_fields(data: &Data, span: Span) -> Result<TokenStream, Error> {
 /// Enum variants each wrap one struct; inactive variants become typed nulls.
 #[proc_macro_derive(
     IntoStructData,
-    attributes(allow_null_container_values, skip_schema, schema_rename)
+    attributes(
+        allow_null_container_values,
+        skip_schema,
+        schema_rename,
+        schema_snake_case
+    )
 )]
 pub fn into_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -543,7 +568,12 @@ fn struct_data_encoder(
 /// Enum variants each wrap one struct, and exactly one variant must be non-null.
 #[proc_macro_derive(
     TryFromStructData,
-    attributes(allow_null_container_values, skip_schema, schema_rename)
+    attributes(
+        allow_null_container_values,
+        schema_snake_case,
+        skip_schema,
+        schema_rename
+    )
 )]
 pub fn try_from_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -560,12 +590,16 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
     }
     let struct_name = &input.ident;
     let fields = try_from_struct_data_fields(&input.data, "TryFromStructData", struct_name.span())?;
+    let snake_case = has_schema_snake_case(&input.attrs);
     let field_idents = fields.iter().map(|field| &field.ident);
     let fields_binding = quote! { fields };
     let (field_types, field_values): (Vec<_>, Vec<_>) = fields
         .iter()
         .map(|field| {
-            let name = field.ident.as_ref().map(get_schema_name);
+            let name = field
+                .ident
+                .as_ref()
+                .map(|ident| schema_field_name(ident, snake_case));
             let ty = &field.ty;
             let drop_nulls = has_named_attr(&field.attrs, "allow_null_container_values");
             let conversion_type = if drop_nulls {
@@ -1073,7 +1107,8 @@ mod tests {
     /// input itself failed to parse as a `DeriveInput`.
     fn schema_fields_tokens(input: &str) -> Result<String, String> {
         let input = syn::parse_str::<DeriveInput>(input).map_err(|e| e.to_string())?;
-        let tokens = gen_schema_fields(&input.data, input.ident.span())
+        let snake_case = has_schema_snake_case(&input.attrs);
+        let tokens = gen_schema_fields(&input.data, input.ident.span(), snake_case)
             .unwrap_or_else(|e| e.to_compile_error());
         Ok(tokens.to_string())
     }
@@ -1144,6 +1179,18 @@ mod tests {
             expect_parquet_field_id,
             "found: {tokens}"
         );
+    }
+
+    #[test]
+    fn schema_snake_case_keeps_field_names() {
+        let input = "#[schema_snake_case] struct S { \
+                     #[nested_field_id = 133] split_offsets: Vec<i64> }";
+        let tokens = schema_fields_tokens(input).unwrap();
+        assert!(
+            tokens.contains("stringify ! (split_offsets)"),
+            "found: {tokens}"
+        );
+        assert!(tokens.contains("split_offsets.element"), "found: {tokens}");
     }
 
     #[rstest]

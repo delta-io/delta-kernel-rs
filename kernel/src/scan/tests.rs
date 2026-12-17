@@ -1992,13 +1992,9 @@ fn surviving_ids(parquet_bytes: Bytes, pred: &Pred) -> Vec<i64> {
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .unwrap();
-            let stats = struct_field(add, "stats_parsed");
-            let min = struct_field(stats, MIN_VALUES);
-            min.column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
+            let stats = get_column!(add, "stats_parsed", StructArray);
+            let min = get_column!(stats, MIN_VALUES, StructArray);
+            get_column!(min, "id", Int64Array)
                 .iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -2006,15 +2002,6 @@ fn surviving_ids(parquet_bytes: Bytes, pred: &Pred) -> Vec<i64> {
         .collect();
     ids.sort_unstable();
     ids
-}
-
-fn struct_field<'a>(parent: &'a StructArray, name: &str) -> &'a StructArray {
-    parent
-        .column_by_name(name)
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap()
 }
 
 fn standard_multi_rg() -> Bytes {
@@ -3263,8 +3250,6 @@ mod scan_metadata_completed_tests {
         )));
     }
 
-    // The parallel-scan paths (both sequential and parallel phase events) are covered by
-    // `parallel_scan_metadata_phases_carry_correlation_id` in `parallel::parallel_phase`.
     #[rstest]
     #[case::with_id(Some("scan-req-1"))]
     #[case::without_id(None)]

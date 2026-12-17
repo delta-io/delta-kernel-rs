@@ -19,10 +19,7 @@ use delta_kernel::object_store::DynObjectStore;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::parquet::arrow::ArrowWriter;
 use delta_kernel::scan::state::ScanFile;
-use delta_kernel::scan::{
-    AfterSequentialScanMetadata, ParallelScanMetadata, ParsedColumnSource, PartitionValuesOptions,
-    ScanMetadata, StatsOptions,
-};
+use delta_kernel::scan::{ParsedColumnSource, PartitionValuesOptions, ScanMetadata, StatsOptions};
 use delta_kernel::schema::{DataType, StructField, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
 use delta_kernel::transaction::create_table::create_table;
@@ -283,47 +280,6 @@ fn scan_metadata_partition_values_source_follows_emitted_column(
     );
 }
 
-/// Parallel scan metadata derives `partitionValues_parsed` from the string map even when the
-/// checkpoint has a native column, in both the sequential and the parallel phase.
-#[test]
-fn parallel_scan_metadata_reports_derived_partition_values_source() {
-    let (engine, snapshot, _table) = test_context!(
-        LogState::with_latest_version(2)
-            .with_checkpoint_at([1])
-            .with_sidecars_if_enabled(Some(1)),
-        FeatureSet::new().v2_checkpoint(),
-        partitioned(),
-        TableConfig::new().write_stats_as_struct(true),
-        version_latest(),
-    );
-    let scan = snapshot
-        .scan_builder()
-        .with_partition_values(PartitionValuesOptions::with_struct())
-        .build()
-        .unwrap();
-    let engine = Arc::new(engine);
-    let mut sequential = scan.parallel_scan_metadata(engine.clone()).unwrap();
-
-    assert_batch_sources(
-        batch_partition_values_sources(sequential.by_ref()),
-        &[Some(ParsedColumnSource::Derived)],
-    );
-
-    let AfterSequentialScanMetadata::Parallel { state, files } = sequential.finish().unwrap()
-    else {
-        panic!("expected a parallel checkpoint phase");
-    };
-    assert!(!files.is_empty());
-    let parallel = ParallelScanMetadata::try_new(engine, Arc::from(state), files).unwrap();
-
-    // Checked separately so that a `Derived` commit batch from the sequential phase cannot
-    // satisfy the assertion for the sidecar batches.
-    assert_batch_sources(
-        batch_partition_values_sources(parallel),
-        &[Some(ParsedColumnSource::Derived)],
-    );
-}
-
 // === Foreign-writer literal empty-string partition values ===
 //
 // The kernel never persists a literal "" partition value (it serializes its own empty and null
@@ -456,12 +412,9 @@ async fn parsed_partition_values_read_foreign_empty_string(
         let batch = filter_record_batch(&batch, &BooleanArray::from(selection)).unwrap();
         let pv = get_column!(batch, "partitionValues_parsed", StructArray);
 
-        let p_str = pv.column_by_name("p_str").unwrap();
-        let p_str = p_str.as_any().downcast_ref::<StringArray>().unwrap();
-        let p_bin = pv.column_by_name("p_bin").unwrap();
-        let p_bin = p_bin.as_any().downcast_ref::<BinaryArray>().unwrap();
-        let p_int = pv.column_by_name("p_int").unwrap();
-        let p_int = p_int.as_any().downcast_ref::<Int32Array>().unwrap();
+        let p_str = get_column!(pv, "p_str", StringArray);
+        let p_bin = get_column!(pv, "p_bin", BinaryArray);
+        let p_int = get_column!(pv, "p_int", Int32Array);
 
         // Identical whether read from the map (JSON commit) or the checkpoint's native column.
         assert!(!p_str.is_null(0), "string \"\" reconstructs as \"\"");
@@ -940,7 +893,7 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
     );
 }
 
-// Parallel scan, declarative scan, and scan.execute() require timezone support when the table is
+// Declarative scan and scan.execute() require timezone support when the table is
 // timestamp partitioned.
 #[rstest]
 #[case::unpartitioned(vec![])]
@@ -1026,16 +979,10 @@ fn different_scans_require_timezone_support_only_for_timestamp_partitions(
             assert!(checkpoint.source.is_none());
         }
     }
-    let parallel_result = scan.parallel_scan_metadata(engine.clone());
     let execute_result = scan.execute(engine);
     if timestamp_partitioned {
-        assert_result_error_with_message(
-            parallel_result,
-            "with_timestamp_timezone in parallel_scan_metadata",
-        );
         assert_result_error_with_message(execute_result, "row transforms are disabled");
     } else {
-        parallel_result.unwrap();
         let batches = execute_result
             .unwrap()
             .collect::<Result<Vec<_>, _>>()

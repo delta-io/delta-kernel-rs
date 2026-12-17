@@ -47,7 +47,7 @@ use super::{
     CollationStats, CollationTable, annotated_field, create_fixture, generated_table,
     physical_path, simple_batch,
 };
-use crate::common::read_utils::{collect_scan_metadata, collect_scan_paths};
+use crate::common::read_utils::collect_scan_paths;
 
 const SYNTHETIC_ID: &str = "test.ASCII_CI.1";
 
@@ -615,16 +615,14 @@ fn collation_bounds(
     Ok(bounds)
 }
 
-/// The `stats_parsed` column of the files that `scan` keeps in sequential or parallel scan
-/// metadata.
+/// The `stats_parsed` column of the files that `scan` keeps in scan metadata.
 fn scan_metadata_stats(
     scan: &Scan,
-    engine: Arc<dyn Engine>,
-    parallel: bool,
+    engine: &dyn Engine,
 ) -> Result<Vec<StructArray>, Box<dyn std::error::Error>> {
     let mut stats = Vec::new();
-    for metadata in collect_scan_metadata(scan, engine, parallel)? {
-        let batch = into_record_batch(metadata.scan_files.apply_selection_vector()?);
+    for metadata in scan.scan_metadata(engine)? {
+        let batch = into_record_batch(metadata?.scan_files.apply_selection_vector()?);
         let stats_parsed = batch
             .column_by_name("stats_parsed")
             .ok_or("no stats_parsed")?;
@@ -731,13 +729,8 @@ async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
     all.sort();
     let kept = if with_predicate { kept } else { all.clone() };
     let scan = builder.build()?;
-    let returned = scan_metadata_stats(&scan, engine.clone(), false)?;
+    let returned = scan_metadata_stats(&scan, engine.as_ref())?;
     assert_eq!(collation_bounds(&returned)?, kept);
-    // Parallel scan metadata reads only the JSON stats of a checkpoint.
-    if checkpoint.is_none() || !struct_stats {
-        let returned = scan_metadata_stats(&scan, engine.clone(), true)?;
-        assert_eq!(collation_bounds(&returned)?, kept);
-    }
 
     // THEN: a declarative metadata plan returns the bounds too, without skipping files by them.
     #[cfg(feature = "declarative-plans")]
@@ -787,7 +780,7 @@ async fn scan_metadata_returns_no_collation_bounds_in_struct_stats_with_json_sta
             .iter()
             .all(|stats| stats.column_by_name("statsWithCollation").is_none())
     };
-    let returned = scan_metadata_stats(&scan, engine.clone(), false)?;
+    let returned = scan_metadata_stats(&scan, engine.as_ref())?;
     assert!(no_bounds(&returned));
     #[cfg(feature = "declarative-plans")]
     assert!(no_bounds(&declarative_metadata_stats(&scan)?));
@@ -827,9 +820,9 @@ async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parallel_scan_metadata()
--> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: a V2 checkpoint with one sidecar per file, which parallel workers read.
+async fn opaque_predicates_prune_checkpoint_sidecar_files() -> Result<(), Box<dyn std::error::Error>>
+{
+    // GIVEN: a V2 checkpoint with one sidecar per data file.
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
     let properties = [("delta.feature.v2Checkpoint", "supported")];
@@ -838,6 +831,8 @@ async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parall
         file_actions_per_sidecar_hint: Some(1),
     });
     snapshot.checkpoint(engine.as_ref(), Some(&sidecars))?;
+
+    // WHEN: a scan requests collation bounds and filters for a case-insensitive match.
     let stats =
         StatsOptions::json_only().with_collation_stats(SYNTHETIC_ID, [column_name!("name")]);
     let scan = Snapshot::builder_for(&path)
@@ -848,14 +843,10 @@ async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parall
             Filter::CaseInsensitiveEqual("alice").kernel_predicate(),
         ))
         .build()?;
-    // WHEN: the same scan runs through sequential and through parallel scan metadata.
-    let mut sequential = collect_scan_paths(&scan, engine.clone(), false)?;
-    let mut parallel = collect_scan_paths(&scan, engine, true)?;
-    // THEN: both keep the same two of the four files.
-    sequential.sort();
-    parallel.sort();
-    assert_eq!(sequential.len(), 2);
-    assert_eq!(parallel, sequential);
+    let paths = collect_scan_paths(&scan, engine.as_ref())?;
+
+    // THEN: the scan keeps only the two files whose bounds do not rule out a match.
+    assert_eq!(paths.len(), 2);
     Ok(())
 }
 
@@ -877,7 +868,7 @@ async fn opaque_predicate_keeps_every_file_in_table_changes_and_incremental_scan
         .with_stats(stats)
         .with_predicate(predicate.clone())
         .build()?;
-    assert!(collect_scan_paths(&scan, engine.clone(), false)?.len() < fixture.files.len());
+    assert!(collect_scan_paths(&scan, engine.as_ref())?.len() < fixture.files.len());
 
     // WHEN: table changes and incremental scans run the same predicate.
     // THEN: they read no bounds, so they keep every file.

@@ -300,6 +300,15 @@ pub enum KernelError {
         source: BoxedError,
     },
 
+    /// A catalog operation failed or returned an invalid response.
+    ///
+    /// Use the source to decide whether retrying is appropriate.
+    #[error("Catalog error: {source}")]
+    CatalogError {
+        /// The original catalog request or response validation error.
+        source: BoxedError,
+    },
+
     /// An error involving the maximum catalog-ratified version when building a snapshot.
     #[error("Max catalog version error: {0}")]
     MaxCatalogVersion(String),
@@ -535,7 +544,7 @@ pub enum KernelError {
     #[error("Checksum write unsupported: {0}")]
     ChecksumWriteUnsupported(String),
 
-    /// Parsing error when attempting to deserialize an interval
+    /// A retention table property has a malformed or unsupported interval.
     #[error(transparent)]
     ParseIntervalError(#[from] ParseIntervalError),
 
