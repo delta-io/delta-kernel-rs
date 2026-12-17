@@ -32,7 +32,7 @@ pub(crate) fn validate_geospatial_feature_support(tc: &TableConfiguration) -> Ke
     if schema_contains_geospatial(&tc.logical_schema()) {
         require!(
             tc.protocol()
-                .has_table_feature(&TableFeature::GeospatialType),
+                .supports_feature(&TableFeature::GeospatialType),
             KernelError::unsupported(
                 "Table contains geometry or geography columns but does not have the required 'geospatial' feature in reader and writer features"
             )

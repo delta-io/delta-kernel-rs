@@ -786,7 +786,7 @@ impl PmCandidate {
         let (Some((_, protocol)), Some((_, metadata))) = (&self.protocol, &self.metadata) else {
             return false;
         };
-        protocol.has_table_feature(&TableFeature::InCommitTimestamp)
+        protocol.supports_feature(&TableFeature::InCommitTimestamp)
             && metadata
                 .parse_table_properties()
                 .enable_in_commit_timestamps
