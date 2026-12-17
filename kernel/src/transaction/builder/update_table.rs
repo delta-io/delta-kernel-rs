@@ -166,8 +166,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Kernel matches each field of `schema` to the current schema by its column mapping ID, not
     /// by its name. By name, a rename looks the same as a drop and an add. So the table must use
-    /// column mapping, in `name` or `id` mode. Both modes give each field an ID. Each field of the
-    /// current schema must also be in `schema`, with the same ID.
+    /// column mapping, in `name` or `id` mode. Both modes give each field an ID. A field of the
+    /// current schema whose ID is not in `schema` is dropped.
     ///
     /// [`build`](Self::build) validates the target, and the commit writes the new schema in the
     /// Metadata action. For a data operation, [`Transaction::write_state`] uses the new schema. A
@@ -179,6 +179,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// # Supported changes
     ///
     /// - Add nullable columns.
+    /// - Drop and rename columns, except protected columns. A rename keeps the physical name, so
+    ///   old data files still read.
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
@@ -197,9 +199,22 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// A new field, and each field nested in it, cannot have defaults, generation expressions,
     /// identity, invariants, nested IDs, or `delta.typeChanges`.
     ///
+    /// # Protected columns
+    ///
+    /// Kernel rejects a drop of a partition column, a clustering column, or a struct that contains
+    /// one of them. It rejects a rename of a partition column.
+    ///
+    /// A drop or rename of a column in `delta.dataSkippingStatsColumns` updates the property in
+    /// the same commit: a renamed column keeps its place under its new name, and a dropped column
+    /// leaves the list. Kernel keeps collecting stats for the same columns. If the transaction
+    /// also sets `delta.dataSkippingStatsColumns`, the value it sets wins.
+    ///
     /// # Temporary limitations
     ///
-    /// Drops, renames, and type changes are rejected.
+    /// - Type changes are rejected.
+    /// - A column with collations cannot be renamed.
+    /// - Drops and renames are rejected on tables with CHECK constraints, because Kernel cannot
+    ///   check the constraint expressions.
     ///
     /// # Table feature limitations
     ///
@@ -609,7 +624,9 @@ fn try_new_update_table<MODE: ExecutionMode>(
     let has_target_schema = target_schema.is_some();
     let (metadata, schema) = match (schema_changes, target_schema) {
         (Some(changes), _) => apply_schema_changes(&read_table_config, changes)?,
-        (None, Some(target)) => apply_target_schema(&read_table_config, &target)?,
+        (None, Some(target)) => {
+            apply_target_schema(&read_table_config, &target, clustering_columns.as_deref())?
+        }
         (None, None) => (
             read_table_config.metadata().clone(),
             read_table_config.logical_schema(),
@@ -698,13 +715,15 @@ fn apply_schema_changes(
 
 /// Applies a complete target schema from `with_schema` and returns the evolved metadata and
 /// logical schema. The supported target changes need no new table features, so the result is
-/// already validated against the current protocol.
+/// already validated against the current protocol. `physical_clustering_columns` are the physical
+/// paths of the clustering columns, if the table has any.
 fn apply_target_schema(
     table_config: &TableConfiguration,
     target: &SchemaRef,
+    physical_clustering_columns: Option<&[ColumnName]>,
 ) -> Result<(Metadata, SchemaRef)> {
     validate_schema_change_supported(table_config)?;
-    let evolved = evolve_to_target_schema(table_config, target)?;
+    let evolved = evolve_to_target_schema(table_config, target, physical_clustering_columns)?;
     Ok((evolved.metadata().clone(), evolved.logical_schema()))
 }
 
