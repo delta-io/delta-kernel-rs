@@ -3405,8 +3405,8 @@ mod tests {
         storage: &InMemory,
         table_root: &str,
         operations: &[&str],
-    ) -> KernelResult<()> {
-        seed_v1_table(storage, table_root, 0).await?;
+    ) {
+        seed_v1_table(storage, table_root, 0).await.unwrap();
         for (i, operation) in operations.iter().enumerate() {
             let commit_info = format!(
                 r#"{{"commitInfo":{{"timestamp":1587968586154,"operation":"{operation}"}}}}"#
@@ -3418,9 +3418,9 @@ mod tests {
                 (i + 1) as u64,
                 format!("{commit_info}\n{add}"),
             )
-            .await?;
+            .await
+            .unwrap();
         }
-        Ok(())
     }
 
     /// Builds a version-2 table without a CRC file and returns a snapshot at version 2. The
@@ -3428,29 +3428,32 @@ mod tests {
     async fn setup_checksum_write_test(
         table: &ChecksumWriteTable,
         storage: Arc<InMemory>,
-    ) -> Result<(Handle<SharedExternEngine>, Handle<SharedSnapshot>), Box<dyn std::error::Error>>
-    {
+    ) -> (Handle<SharedExternEngine>, Handle<SharedSnapshot>) {
         let table_root = "memory:///";
         let engine: Arc<dyn Engine> = Arc::new(DefaultEngineBuilder::new(storage.clone()).build());
         let snapshot = match table {
             ChecksumWriteTable::PostCommit => {
                 let schema = schema_ref! { nullable "id": INTEGER };
                 let mut snapshot = create_kernel_table(table_root, schema, "ffi-test", true)
-                    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-                    .commit(engine.as_ref())?
+                    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+                    .unwrap()
+                    .commit(engine.as_ref())
+                    .unwrap()
                     .unwrap_post_commit_snapshot();
                 for _ in 0..2 {
                     snapshot = snapshot
                         .update_table(UpdateTableOperation::Write, "ffi-test", true)
-                        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-                        .commit(engine.as_ref())?
+                        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+                        .unwrap()
+                        .commit(engine.as_ref())
+                        .unwrap()
                         .unwrap_post_commit_snapshot();
                 }
                 snapshot.into()
             }
             ChecksumWriteTable::CommitHistory => {
                 seed_table_with_add_commits(storage.as_ref(), table_root, &["WRITE", "WRITE"])
-                    .await?;
+                    .await;
                 let engine = engine_to_handle(engine.clone(), TEST_ERROR_ALLOCATORS);
                 let snapshot = unsafe {
                     build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy())
@@ -3459,7 +3462,7 @@ mod tests {
                 snapshot
             }
         };
-        Ok((engine_to_handle(engine, TEST_ERROR_ALLOCATORS), snapshot))
+        (engine_to_handle(engine, TEST_ERROR_ALLOCATORS), snapshot)
     }
 
     fn checksum_write_modes(reporter: &CapturingReporter) -> Vec<ChecksumWriteResolutionMode> {
@@ -3480,14 +3483,14 @@ mod tests {
     async fn test_snapshot_write_checksum_writes_once_then_reports_already_exists(
         #[case] table: ChecksumWriteTable,
         #[case] expected_mode: ChecksumWriteResolutionMode,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) {
         // GIVEN: a version-2 table with no CRC file, and a snapshot at version 2.
         // Install the reporter first: the write span's parent is the snapshot's span, which must
         // come from the same subscriber.
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let storage = Arc::new(InMemory::new());
-        let (engine, snapshot) = setup_checksum_write_test(&table, storage.clone()).await?;
+        let (engine, snapshot) = setup_checksum_write_test(&table, storage.clone()).await;
         let crc_path = Path::from("_delta_log/00000000000000000002.crc");
 
         // WHEN: the checksum is written from that snapshot.
@@ -3503,7 +3506,7 @@ mod tests {
 
         // THEN: the CRC file exists and was resolved by the expected path, and the returned
         // snapshot at the same version carries the table's file stats.
-        storage.head(&crc_path).await?;
+        storage.head(&crc_path).await.unwrap();
         assert_eq!(checksum_write_modes(&reporter), [expected_mode]);
         assert_eq!(unsafe { version(written.shallow_copy()) }, 2);
         let OptionalValue::Some(stats) = (unsafe { snapshot_file_stats(written.shallow_copy()) })
@@ -3536,17 +3539,15 @@ mod tests {
         unsafe { free_snapshot(written) }
         unsafe { free_snapshot(snapshot) }
         unsafe { free_engine(engine) }
-        Ok(())
     }
 
     #[tokio::test]
-    async fn test_snapshot_write_checksum_after_manual_update_returns_unsupported()
-    -> KernelResult<()> {
+    async fn test_snapshot_write_checksum_after_manual_update_returns_unsupported() {
         // GIVEN: a table whose latest commit is a Manual Update, so replay cannot determine the
         // file stats a CRC requires.
         let storage = Arc::new(InMemory::new());
         let table_root = "memory:///";
-        seed_table_with_add_commits(storage.as_ref(), table_root, &["Manual Update"]).await?;
+        seed_table_with_add_commits(storage.as_ref(), table_root, &["Manual Update"]).await;
         let engine = engine_handle_for_store(storage.clone());
         let snapshot =
             unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
@@ -3570,7 +3571,6 @@ mod tests {
 
         unsafe { free_snapshot(snapshot) }
         unsafe { free_engine(engine) }
-        Ok(())
     }
 
     // Test checkpoint using FFI engine builder APIs with multithreaded executor.
