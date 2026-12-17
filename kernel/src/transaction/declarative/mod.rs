@@ -42,12 +42,11 @@ impl<S> Transaction<S, Declarative> {
     /// for the duration of the transaction (see [`Declarative`]). The engine also reads the table
     /// metadata needed to prepare the commit.
     ///
-    /// The post-commit snapshot retains the committed log without updating CRC statistics.
+    /// When available, the post-commit snapshot retains the committed log without updating CRC
+    /// statistics.
     /// Metadata reads may replay the log when the snapshot cannot answer from cached state.
     /// Deletion-vector updates, adaptive metadata, and connector-supplied `EngineData` commit info
     /// are unsupported.
-    // TODO: Make this public once all required pre-commit validations are implemented.
-    #[cfg_attr(not(test), allow(dead_code))] // No production callers until validation is complete.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -71,7 +70,7 @@ impl<S> Transaction<S, Declarative> {
         ),
         err
     )]
-    pub(crate) fn commit_declarative(
+    pub fn commit_declarative(
         self,
         engine: &dyn Engine,
         committer: &dyn Committer,

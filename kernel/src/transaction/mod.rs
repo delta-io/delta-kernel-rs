@@ -1475,14 +1475,41 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let parsed_commit = ParsedLogPath::parse_commit(file_meta)?;
         let commit_version = parsed_commit.version;
         let post_commit_stats = self.compute_post_commit_stats();
-        let post_commit_snapshot = match &self.read_snapshot_opt {
+        // Snapshot construction is best-effort after a durable commit (see #2717).
+        let post_commit_snapshot = self
+            .build_post_commit_snapshot(
+                parsed_commit,
+                crc_delta,
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                checkpoint_action,
+            )
+            .map(Arc::new)
+            .inspect_err(|error| {
+                tracing::warn!(%error, commit_version, "Failed to build post-commit snapshot");
+            })
+            .ok();
+
+        Ok(CommittedTransaction {
+            commit_version,
+            post_commit_stats,
+            post_commit_snapshot,
+        })
+    }
+
+    fn build_post_commit_snapshot(
+        self,
+        parsed_commit: ParsedLogPath,
+        crc_delta: Option<CrcDelta>,
+        #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
+    ) -> Result<Snapshot> {
+        match &self.read_snapshot_opt {
             Some(snapshot) => snapshot.new_post_commit(
                 parsed_commit,
                 &self.effective_table_config,
                 crc_delta,
                 #[cfg(feature = "adaptive-metadata-in-dev")]
                 checkpoint_action,
-            )?,
+            ),
             None => {
                 let log_root = self
                     .effective_table_config
@@ -1505,15 +1532,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                     crc.map(Arc::new),
                     true,  /* built_as_latest */
                     false, /* skipped_new_checkpoints */
-                )?
+                )
             }
-        };
-
-        Ok(CommittedTransaction {
-            commit_version,
-            post_commit_stats,
-            post_commit_snapshot: Some(Arc::new(post_commit_snapshot)),
-        })
+        }
     }
 
     fn compute_post_commit_stats(&self) -> PostCommitStats {
@@ -1665,9 +1686,8 @@ impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
     }
 }
 
-/// This is the result of a successfully committed [Transaction]. One can retrieve the
-/// [post_commit_stats], [commit version], and optionally the [post-commit snapshot] from this
-/// struct.
+/// The result of a successfully committed [Transaction], including [post_commit_stats],
+/// the [commit version], and a [post-commit snapshot] when snapshot construction succeeds.
 ///
 /// [post_commit_stats]: Self::post_commit_stats
 /// [commit version]: Self::commit_version
@@ -1678,10 +1698,7 @@ pub struct CommittedTransaction {
     commit_version: Version,
     /// The [`PostCommitStats`] for this transaction.
     post_commit_stats: PostCommitStats,
-    /// The [`SnapshotRef`] of the table after this transaction was committed.
-    ///
-    /// This is optional to allow incremental development of new features (e.g., table creation,
-    /// transaction retries) without blocking on implementing post-commit snapshot support.
+    /// The post-commit snapshot, or `None` if snapshot construction failed.
     post_commit_snapshot: Option<SnapshotRef>,
 }
 
@@ -1696,7 +1713,10 @@ impl CommittedTransaction {
         &self.post_commit_stats
     }
 
-    /// The [`SnapshotRef`] of the table after this transaction was committed.
+    /// Returns the post-commit snapshot, or `None` if snapshot construction failed.
+    ///
+    /// The transaction is committed in either case. If no snapshot is available, load one with
+    /// [`Snapshot::builder_for`] at [`Self::commit_version`].
     pub fn post_commit_snapshot(&self) -> Option<&SnapshotRef> {
         self.post_commit_snapshot.as_ref()
     }
@@ -4096,20 +4116,25 @@ mod tests {
     }
 
     #[rstest]
-    #[case::commit("00000000000000000001.json", Some(1))]
+    #[case::commit("00000000000000000001.json", Ok((1, true)))]
     #[case::staged_commit(
         "_staged_commits/00000000000000000001.550e8400-e29b-41d4-a716-446655440000.json",
-        Some(1)
+        Ok((1, true))
     )]
-    #[case::nonconsecutive_commit("00000000000000000042.json", None)]
-    #[case::invalid_path("invalid.json", None)]
-    #[case::checkpoint("00000000000000000042.checkpoint.parquet", None)]
-    fn commits_without_file_stats_use_committer_metadata(
+    #[case::nonconsecutive_commit("00000000000000000042.json", Ok((42, false)))]
+    #[case::invalid_path("invalid.json", Err("Invalid log path"))]
+    #[case::checkpoint(
+        "00000000000000000042.checkpoint.parquet",
+        Err("Expected a commit path")
+    )]
+    fn commits_use_committer_metadata(
         #[case] filename: &str,
-        #[case] expected_version: Option<Version>,
+        #[case] expected: std::result::Result<(Version, bool), &str>,
+        #[values(false, true)] with_crc_delta: bool,
     ) -> Result<()> {
-        // GIVEN: A committer returns metadata without file statistics for a post-commit snapshot.
+        // GIVEN: A committer returns metadata and an optional CRC delta is available.
         let (_engine, txn, _tempdir) = create_existing_table_txn()?;
+        let expected_stats = txn.compute_post_commit_stats();
         let file_meta = FileMeta {
             location: txn
                 .effective_table_config
@@ -4119,37 +4144,47 @@ mod tests {
             last_modified: 0,
             size: 0,
         };
-
         let expected_location = file_meta.location.clone();
 
-        // WHEN: Commit metadata is translated without a CRC delta.
+        // WHEN: The successful commit response is translated into a committed transaction.
         let result = txn.into_committed(
             file_meta,
-            None,
+            with_crc_delta.then(CrcDelta::default),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             None,
         );
 
-        // THEN: Consecutive commits produce a snapshot; invalid paths and version gaps fail.
-        if let Some(expected_version) = expected_version {
-            let committed = result?;
-            assert_eq!(committed.commit_version(), expected_version);
-            let snapshot = committed.post_commit_snapshot().unwrap();
-            assert_eq!(snapshot.version(), expected_version);
-            assert!(snapshot.is_built_as_latest());
-            assert_eq!(
-                snapshot
-                    .log_segment()
-                    .listed
-                    .latest_commit_file
-                    .as_ref()
-                    .unwrap()
-                    .location
-                    .location,
-                expected_location,
-            );
-        } else {
-            assert!(result.is_err());
+        // THEN: Valid commit paths preserve success even when a version gap prevents a snapshot.
+        match expected {
+            Ok((expected_version, expect_snapshot)) => {
+                let committed = result?;
+                assert_eq!(committed.commit_version(), expected_version);
+                assert_eq!(
+                    committed.post_commit_stats().commits_since_checkpoint,
+                    expected_stats.commits_since_checkpoint,
+                );
+                assert_eq!(
+                    committed.post_commit_stats().commits_since_log_compaction,
+                    expected_stats.commits_since_log_compaction,
+                );
+                assert_eq!(committed.post_commit_snapshot().is_some(), expect_snapshot);
+                if let Some(snapshot) = committed.post_commit_snapshot() {
+                    assert_eq!(snapshot.version(), expected_version);
+                    assert!(snapshot.is_built_as_latest());
+                    assert_eq!(
+                        snapshot
+                            .log_segment()
+                            .listed
+                            .latest_commit_file
+                            .as_ref()
+                            .unwrap()
+                            .location
+                            .location,
+                        expected_location,
+                    );
+                }
+            }
+            Err(message) => assert_result_error_with_message(result, message),
         }
         Ok(())
     }

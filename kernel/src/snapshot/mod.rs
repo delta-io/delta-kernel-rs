@@ -759,8 +759,8 @@ impl Snapshot {
                 LastManifestCommitResolution::Resolved(delta.last_manifest_commit.clone())
             });
 
-        // `crc_delta` covers what the transaction committed, so it advances an at-version CRC;
-        // a stale base is carried forward unadvanced.
+        // A delta advances an at-version CRC. Without a delta, or with a stale base,
+        // the base CRC is carried forward unadvanced.
         let new_crc = match (self.crc_at_version(), crc_delta) {
             (Some(base), Some(delta)) => {
                 Some(Arc::new(base.as_ref().clone().apply(delta, new_version)))
