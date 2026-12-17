@@ -259,9 +259,11 @@ class InlineReviewTest(unittest.TestCase):
         )
         for requirement in (
             "Boundary-contract pinning",
+            "### rule_18: missing test coverage for wire and contract boundaries",
             "FFI C entry points",
             "Wire and serialization formats",
-            "golden encode/decode round-trip tests",
+            "omits the `checksum` key",
+            "Equivalent wire encodings when the contract permits them",
             "Non-vacuous integration tests",
             "when the changed behavior affects data files, stats, or reads",
             "cannot match unrelated sibling errors",
