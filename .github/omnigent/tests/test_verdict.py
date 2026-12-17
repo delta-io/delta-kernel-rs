@@ -884,6 +884,10 @@ class FinalReviewTest(unittest.TestCase):
     def workflow(name="ai-verdict.yml"):
         return yaml.safe_load((WORKFLOWS / name).read_text())
 
+    def test_verdict_imports_without_installed_packages(self):
+        subprocess.run([sys.executable, "-E", "-S", "-c", "import verdict"],
+                       cwd=Path(gate.__file__).parent, check=True)
+
     def test_verdict_runs_only_on_its_command_or_dispatch(self):
         workflow = self.workflow()
         self.assertEqual(set(workflow[True]), {"issue_comment", "workflow_dispatch"})

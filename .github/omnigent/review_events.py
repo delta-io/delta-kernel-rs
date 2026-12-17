@@ -6,14 +6,15 @@ import os
 from functools import cache
 from pathlib import Path
 
-import yaml
-
 REVIEWER = Path(__file__).parent / "reviewer"
 CHECKER_ROLE = "disprove-reviewer"
 
 
 @cache
 def roles() -> list[str]:
+    # The verdict jobs load this module through source_context without installing PyYAML.
+    import yaml
+
     return yaml.safe_load((REVIEWER / "config.yaml").read_text())["tools"]["agents"]
 
 
