@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use crate::KernelResult;
-use crate::actions::REMOVE_SCHEMA;
+use crate::actions::{ADD_SCHEMA, REMOVE_SCHEMA};
 use crate::expressions::{
     Expression, ExpressionRef, Predicate, UnaryExpressionOp, col, lit, null_lit,
 };
@@ -38,6 +38,30 @@ pub(super) fn build_add_action_projection(
         .build()
 }
 
+/// Reconstructs the Add action for an existing file with a replacement deletion vector.
+pub(super) fn build_dv_add_projection(
+    data_change: bool,
+    deletion_vector: Expression,
+    stats: Expression,
+) -> Expression {
+    Expression::struct_from(
+        ADD_SCHEMA
+            .fields()
+            .map(|field| match field.name().as_str() {
+                "deletionVector" => deletion_vector.clone(),
+                "stats" => stats.clone(),
+                "dataChange" => lit(data_change),
+                name @ ("partitionValues"
+                | "tags"
+                | "baseRowId"
+                | "defaultRowCommitVersion"
+                | "clusteringProvider") => Expression::column(["fileConstantValues", name]),
+                "backReference" => null_lit(field.data_type().clone()),
+                name => Expression::column([name]),
+            }),
+    )
+}
+
 /// Builds the projection for converting scan row metadata into a Remove action.
 ///
 /// Handles two parsed columns that predicate-based scans add to scan metadata:
@@ -56,6 +80,31 @@ pub(super) fn build_remove_action_projection(
     has_parsed_stats: bool,
     adaptive_metadata_enabled: bool,
 ) -> Expression {
+    let stats = if has_parsed_stats {
+        Expression::coalesce([
+            col!("stats"),
+            Expression::unary(UnaryExpressionOp::TO_JSON, col!(STATS_PARSED_NAME)),
+        ])
+    } else {
+        col!("stats")
+    };
+    build_remove_projection(
+        commit_timestamp,
+        data_change,
+        adaptive_metadata_enabled,
+        stats,
+        col!("deletionVector"),
+    )
+}
+
+/// Constructs a Remove with the supplied statistics and deletion vector for the original file.
+pub(super) fn build_remove_projection(
+    commit_timestamp: i64,
+    data_change: bool,
+    adaptive_metadata_enabled: bool,
+    stats: Expression,
+    deletion_vector: Expression,
+) -> Expression {
     let deletion_timestamp = if adaptive_metadata_enabled {
         null_lit(DataType::LONG)
     } else {
@@ -67,14 +116,6 @@ pub(super) fn build_remove_action_projection(
         col!(SIZE_NAME).is_not_null(),
         col!(FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME).is_not_null(),
     ));
-    let stats = if has_parsed_stats {
-        Expression::coalesce([
-            col!("stats"),
-            Expression::unary(UnaryExpressionOp::TO_JSON, col!(STATS_PARSED_NAME)),
-        ])
-    } else {
-        col!("stats")
-    };
     // A struct patch follows input field order. Emit fields in Remove schema order so the
     // projection accepts scan metadata with reordered columns.
     Expression::struct_from(
@@ -84,6 +125,7 @@ pub(super) fn build_remove_action_projection(
                 "deletionTimestamp" => deletion_timestamp.clone(),
                 "dataChange" => lit(data_change),
                 "extendedFileMetadata" => extended_file_metadata.clone(),
+                "deletionVector" => deletion_vector.clone(),
                 "stats" => stats.clone(),
                 "partitionValues" => col!(FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME),
                 "tags" => col!(FILE_CONSTANT_VALUES_NAME, TAGS_NAME),

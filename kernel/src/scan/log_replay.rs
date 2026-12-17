@@ -200,6 +200,7 @@ impl ScanLogReplayProcessor {
             .then_some(checkpoint_source);
 
         let output_schema = scan_row_schema_with_parsed_columns(
+            true,
             stats_schema_for_transform.clone(),
             partition_schema_for_transform.clone(),
         )?;
@@ -626,8 +627,7 @@ pub(crate) static SCAN_ROW_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     },
 };
 
-/// Build the scan-row schema, appending the opt-in typed `stats_parsed` / `partitionValues_parsed`
-/// columns when requested.
+/// Builds the scan-row schema with the requested JSON stats and parsed columns.
 ///
 /// These typed columns are appended at the top level (siblings of `fileConstantValues`) rather than
 /// nested inside it. This mirrors `stats_parsed`, keeps `fileConstantValues` a fixed shape
@@ -635,22 +635,23 @@ pub(crate) static SCAN_ROW_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// `partitionValues_parsed.<col>` parallels `stats_parsed.minValues.<col>`. The checkpoint source
 /// is also `add.partitionValues_parsed`, a sibling of `add.stats_parsed`.
 pub(crate) fn scan_row_schema_with_parsed_columns(
+    include_json_stats: bool,
     stats_schema: Option<SchemaRef>,
     partition_schema: Option<SchemaRef>,
 ) -> KernelResult<SchemaRef> {
-    let needs_extra = stats_schema.is_some() || partition_schema.is_some();
-    if !needs_extra {
+    if include_json_stats && stats_schema.is_none() && partition_schema.is_none() {
         return Ok(SCAN_ROW_SCHEMA.clone());
     }
-    let patch = SchemaStructPatchBuilder::new()
-        .fold_with(stats_schema.as_ref(), |patch, schema| {
-            patch.append(StructField::nullable(STATS_PARSED_NAME, schema.clone()))
+    let mut patch = SchemaStructPatchBuilder::new();
+    if !include_json_stats {
+        patch = patch.drop(STATS_NAME);
+    }
+    let patch = patch
+        .fold_with(stats_schema, |patch, schema| {
+            patch.append(StructField::nullable(STATS_PARSED_NAME, schema))
         })
-        .fold_with(partition_schema.as_ref(), |patch, schema| {
-            patch.append(StructField::nullable(
-                PARTITION_VALUES_PARSED_NAME,
-                schema.clone(),
-            ))
+        .fold_with(partition_schema, |patch, schema| {
+            patch.append(StructField::nullable(PARTITION_VALUES_PARSED_NAME, schema))
         });
     Ok(Arc::new(patch.build(&SCAN_ROW_SCHEMA)?))
 }

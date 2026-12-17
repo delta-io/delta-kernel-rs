@@ -1271,6 +1271,26 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.effective_table_config = table_config;
     }
 
+    /// Requires an existing table with deletion vector writes enabled.
+    fn ensure_deletion_vectors_enabled(&self) -> KernelResult<()> {
+        if self.is_create_table() {
+            return Err(KernelError::generic(
+                "Deletion vector operations require an existing table",
+            ));
+        }
+        if !self
+            .effective_table_config
+            .is_feature_enabled(&TableFeature::DeletionVectors)
+        {
+            return Err(KernelError::unsupported(
+                "Deletion vector writes require reader version 3, writer version 7, the \
+                 'deletionVectors' feature in both reader and writer features, and the \
+                 `delta.enableDeletionVectors` table property set to `true`",
+            ));
+        }
+        Ok(())
+    }
+
     /// Performs all pre-commit validations based on configured transaction settings.
     /// This method does not introspect into staged file-actions (see validate_file_actions
     /// instead).
