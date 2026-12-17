@@ -52,7 +52,7 @@ class PromptLintTest(unittest.TestCase):
         files = sorted((SKILL_DIR / "references").glob("*.md"))
         files.extend(sorted((SKILL_DIR / "references/shared").glob("*.md")))
         self.assertIn(SKILL_DIR / "references/orchestrator.md", files)
-        self.assertTrue(any(path.name.startswith("rule_") for path in files))
+        self.assertIn(SKILL_DIR / "references/shared/review_rules.md", files)
         return files
 
     def test_extract_repo_paths_detects_missing_paths_and_skips_fences(self) -> None:
