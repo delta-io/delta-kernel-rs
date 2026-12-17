@@ -226,8 +226,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// their original key casing. Recognized config-only `delta.*` keys are rewritten to their
     /// canonical form and value-validated during [`build`](Self::build). When a call sets
     /// `delta.logRetentionDuration` or `delta.deletedFileRetentionDuration`, `build` also rejects
-    /// the update if the resulting log retention is shorter than deleted-file retention (absent
-    /// keys use the protocol defaults) or if a stored retention value cannot be parsed.
+    /// the update if the resulting log retention is shorter in whole milliseconds than deleted-file
+    /// retention (absent keys use the protocol defaults). Invalid retention values return
+    /// [`KernelError::ParseIntervalError`], preserving the property, raw value, and parser reason.
     ///
     /// Feature-enabling `delta.*` properties (for example `delta.enableDeletionVectors`),
     /// `delta.feature.*` signals, CHECK constraints, and unknown `delta.*` keys are rejected.
@@ -1394,14 +1395,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn with_table_properties_added_rejects_incompatible_retention_durations() -> Result<()> {
+    #[rstest]
+    #[case::single_component("interval 1 days", "interval 7 days")]
+    #[case::compound("interval 7 days", "interval 7 days 24 hours")]
+    fn with_table_properties_added_rejects_incompatible_retention_durations(
+        #[case] log: &str,
+        #[case] deleted: &str,
+    ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let error = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([
-                ("delta.logRetentionDuration", "interval 1 days"),
-                ("delta.deletedFileRetentionDuration", "interval 7 days"),
+                (LOG_RETENTION_DURATION, log),
+                (DELETED_FILE_RETENTION_DURATION, deleted),
             ])
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
             .unwrap_err();

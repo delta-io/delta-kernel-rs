@@ -6,7 +6,7 @@ use std::num::NonZero;
 
 use tracing::warn;
 
-use super::interval::parse_interval;
+use super::interval::parse_interval_for_read;
 use super::*;
 use crate::expressions::ColumnName;
 use crate::table_features::ColumnMappingMode;
@@ -64,7 +64,7 @@ fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
             props.data_skipping_stats_columns = Some(parse_column_names(v)?)
         }
         DELETED_FILE_RETENTION_DURATION => {
-            props.deleted_file_retention_duration = Some(parse_interval(v)?)
+            props.deleted_file_retention_duration = Some(parse_interval_for_read(v)?)
         }
         ENABLE_CHANGE_DATA_FEED => props.enable_change_data_feed = Some(parse_bool(v)?),
         ENABLE_DELETION_VECTORS => props.enable_deletion_vectors = Some(parse_bool(v)?),
@@ -74,12 +74,12 @@ fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
         ENABLE_ICEBERG_COMPAT_V3 => props.enable_iceberg_compat_v3 = Some(parse_bool(v)?),
         ENABLE_ICEBERG_NATIVE_V4 => props.enable_iceberg_native_v4 = Some(parse_bool(v)?),
         ISOLATION_LEVEL => props.isolation_level = IsolationLevel::try_from(v).ok(),
-        LOG_RETENTION_DURATION => props.log_retention_duration = Some(parse_interval(v)?),
+        LOG_RETENTION_DURATION => props.log_retention_duration = Some(parse_interval_for_read(v)?),
         ENABLE_EXPIRED_LOG_CLEANUP => props.enable_expired_log_cleanup = Some(parse_bool(v)?),
         RANDOMIZE_FILE_PREFIXES => props.randomize_file_prefixes = Some(parse_bool(v)?),
         RANDOM_PREFIX_LENGTH => props.random_prefix_length = Some(parse_positive_int(v)?),
         SET_TRANSACTION_RETENTION_DURATION => {
-            props.set_transaction_retention_duration = Some(parse_interval(v)?)
+            props.set_transaction_retention_duration = Some(parse_interval_for_read(v)?)
         }
         TARGET_FILE_SIZE => props.target_file_size = Some(parse_positive_int(v)?),
         TUNE_FILE_SIZES_FOR_REWRITES => props.tune_file_sizes_for_rewrites = Some(parse_bool(v)?),
@@ -155,6 +155,8 @@ pub(crate) fn parse_column_names(s: &str) -> Option<Vec<ColumnName>> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use ParquetCompressionCodec::*;
     use rstest::rstest;
 
@@ -178,6 +180,37 @@ mod tests {
         assert_eq!(parse_non_negative::<i64>("12").unwrap(), 12);
         assert_eq!(parse_non_negative::<i64>("0").unwrap(), 0);
         assert_eq!(parse_non_negative::<i64>("-12"), None);
+    }
+
+    #[rstest]
+    #[case::compound("interval 40 days 1 hour", Duration::from_secs(40 * 86_400 + 3_600))]
+    #[case::signed("interval 8 days -1 hour", Duration::from_secs(8 * 86_400 - 3_600))]
+    #[case::prefixless("2 weeks", Duration::from_secs(14 * 86_400))]
+    #[case::nanoseconds("interval 5 nanoseconds", Duration::from_nanos(5))]
+    fn parses_stored_retention_properties(#[case] input: &str, #[case] expected: Duration) {
+        let keys = [
+            DELETED_FILE_RETENTION_DURATION,
+            LOG_RETENTION_DURATION,
+            SET_TRANSACTION_RETENTION_DURATION,
+        ];
+        let properties = TableProperties::from(keys.map(|key| (key, input)));
+        assert_eq!(properties.deleted_file_retention_duration, Some(expected));
+        assert_eq!(properties.log_retention_duration, Some(expected));
+        assert_eq!(
+            properties.set_transaction_retention_duration,
+            Some(expected)
+        );
+        assert!(properties.unknown_properties.is_empty());
+    }
+
+    #[test]
+    fn stored_interval_with_trailing_garbage_uses_first_component() {
+        let properties =
+            TableProperties::from([(DELETED_FILE_RETENTION_DURATION, "interval 7 days foo")]);
+        assert_eq!(
+            properties.deleted_file_retention_duration,
+            Some(Duration::from_secs(7 * 86_400))
+        );
     }
 
     #[test]
