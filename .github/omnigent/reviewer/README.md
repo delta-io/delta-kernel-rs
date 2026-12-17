@@ -116,6 +116,87 @@ are separate from task totals. A retry adds another copy to the aggregate across
 A send can fail before startup. Read the assessment for reported coverage and gaps.
 Missing measurements stay unknown and do not affect publication.
 
+## AI PR Verdict (`/verdict`)
+
+[`ai-verdict.yml`](../../workflows/ai-verdict.yml) approves a PR once it has completed AI review
+and all feedback has been addressed. It never reruns the review. A maintainer registers a dedicated
+GitHub App (for example, `delta-kernel-final-review`) with webhooks disabled and **Pull requests:
+Read and write**, installed on this repository. Set the Actions variable `FINAL_REVIEW_APP_ID` to
+the App's **client ID**. Create the GitHub Environment `final-review`, restrict its deployment
+branches to the default branch, and store the App's PEM private key there as
+`FINAL_REVIEW_APP_KEY`. Only the `approve` job runs in that Environment. The workflow reuses the AI
+gateway configuration and `AI_REVIEW_ALLOWLIST`. Enable stale approval dismissal in branch
+protection if a new push should invalidate approvals (this repository does not enforce this as it
+breaks the "approval with nits" workflow); code-owner review is still required.
+
+Post `/verdict` on its own line (requires write-or-higher permission or an allowlist entry), or
+dispatch the workflow with `pr` (requires write-or-higher permission). Both fail at once if
+`FINAL_REVIEW_APP_ID` is unset. Run `/review` first if the current head has no completed review. A
+`/verdict` comment runs from the default branch, so it works for PRs that target other branches; a
+manual dispatch must itself run on the default branch.
+
+```mermaid
+flowchart TD
+    A["/verdict comment or workflow_dispatch"] --> B["authorize: permission or allowlist, App configured"]
+    B --> C["verify (read-only): open non-draft PR with completed AI review on head and base?"]
+    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment"]
+    C -->|yes| D["All review threads resolved?"]
+    D -->|no| R
+    D -->|yes| E["Tool-free claude -p checks every feedback entry against patch, source, title, description"]
+    E -->|"unsubstantiated, timeout or error"| R
+    E -->|verified| F["approve (environment final-review): recheck PR and discussion"]
+    F -->|changed| G["Job fails"]
+    F -->|unchanged| H["App APPROVE pinned to head commit"]
+```
+
+| Job | Token and secrets | Responsibility |
+| --- | --- | --- |
+| `authorize` | `GITHUB_TOKEN`, comment reaction only | Parse `/verdict`, check permission or allowlist. |
+| `verify` | Read-only `GITHUB_TOKEN`, gateway key | Run the checks below and emit a fingerprint or a failure comment. |
+| `report` | `pull-requests: write`, no secrets, no checkout | Post the Not Approved Conversation comment. |
+| `approve` | `final-review` Environment App key | Recheck, then submit the approval. |
+
+The `verify` job requires the newest trusted AI review comment for the PR's current head, full
+or incremental, to be complete with zero Blockers and zero Should Fixes; Nits do not block, but
+must be resolved. If `OMNIGENT_BOT_APP_ID` is set, set `OMNIGENT_BOT_LOGIN` to that App's login,
+or verification fails because it cannot recognize the review comment. The review's base must equal
+so a base-branch merge since the review needs a fresh `/review`. A PR whose description declares
+a stack parent that is not yet merged is never approved, whether it targets `main` or the
+parent's branch. A metadata-only `/review` (no code change since the previous review of the same
+head) cannot clear code Blockers or Should Fixes that an earlier review of that head reported;
+run `/review full` for that. Every review thread, including outdated ones, must be resolved.
+
+A tool-free model then classifies each public conversation comment, review body and inline
+comment, in chronological order, against the PR title and description, the final patch and
+pinned source around inline comments. The AI review's "Out of scope / existing issues" notes are
+not sent to it. Python enforces these checks deterministically:
+- A `fixed` decision needs a verbatim whole-line quote from the evidence it names, and
+  feedback on a file line can only be fixed by patch or source evidence, never by the title or
+  description.
+- A `withdrawn` decision must cite a strictly later comment by the same reviewer, in the same
+  thread for inline comments.
+- A `nit_declined` decision needs a Nit, and a strictly later reply in the same thread with a
+  substantive reason, not a bare "resolved".
+- A base-side comment on a file the patch does not touch is read at the reviewed head, and a
+  file absent there is reported as absent.
+
+The model still judges whether a comment asks for any fix (`no_request`), whether a
+conversation or review comment asks for a code change or a metadata change, and whether quoted
+code substantively satisfies a request. Conversation comments and review bodies have no
+thread-resolution state, so these judgments are what clear them. Human `CHANGES_REQUESTED`
+reviews and code-owner approvals remain enforced by branch protection. The `approve` job
+rechecks the title, description, discussion and commit, then submits an approval pinned to that
+SHA. Concurrent approvals for one PR are serialized.
+
+When `verify` withholds approval, `report` posts a comment with the reason and links to each open
+thread or unsubstantiated comment; trusted bot comments of this kind are ignored by later runs.
+An App approval is a point-in-time assessment: a later failed `/verdict` says so in its comment
+but does not revoke an earlier approval, so check the latest discussion before merging.
+After fixing what the comment lists, post `/verdict` again. Changed code needs a fresh
+`/review` first.
+Configuration errors, and an `approve`-time recheck that finds the PR or discussion changed, fail
+the job instead of posting a comment. The Actions log records each step.
+
 ## Components
 
 | Component | Responsibility |
@@ -145,7 +226,7 @@ task message.
 | Tool definition | A callable tool's name, parameters and usage description supplied to a model. | `read_source_file(repository, path, start_line=1, line_count=400)`. |
 | Tool call | A model's request to execute a tool with particular arguments. | Read line 6 of `integration-tests/Cargo.toml` from `repository="pr"`. |
 | Tool result | The content or error returned by executing one tool call. | A numbered source line followed by `Next line: 7`, or `Error: ...`. |
-| Reviewer result | A Reviewer subagent's completed report of candidate findings or no findings. | The Docs subagent reports that a command omits the separate integration-test workspace. |
+| Reviewer result | A single JSON response with candidate findings and coverage gaps. | The Docs subagent reports that a command omits the separate integration-test workspace. |
 | Candidate finding | A specific problem proposed before the orchestrator's checking and final selection. | The Docs subagent's concern about that command. |
 | Checker decision | The Checker's judgment of one supplied candidate finding. | `CONFIRMED`, `DISPROVED`, `NITPICK` or `CONTESTED`. |
 | Checker result | The Checker subagent's completed report of decisions, evidence and assessments of proposed fixes. | For each supplied candidate finding, `disprove-reviewer` returns a decision, its supporting evidence and an assessment of the proposed fix. |
@@ -175,6 +256,13 @@ assignment and whether the results meet the requirements for the selected mode.
 +-------------------------------------------+     +-------------------------------------------+
                       |                                                 |
                       +------------------------+------------------------+
+                                               v
+             +-------------------------------------------------------------------+
+             | OMNIGENT  /  First-pass replies                                   |
+             +-------------------------------------------------------------------+
+             | Validate each full JSON reply before creating the inbox preview.  |
+             +-------------------------------------------------------------------+
+                                               | task status and result preview
                                                v
              +-------------------------------------------------------------------+
              | ORCHESTRATOR  /  Count completed reviews                          |
@@ -214,6 +302,29 @@ review to count, with the gap disclosed. The orchestrator requests a decision fo
 Blocker, Should Fix and out-of-scope correctness claim. Ordinary Nits can skip checking.
 Incomplete reviews produce no success markers or new baseline. Python validates the report
 format. The orchestrator assesses coverage and checker decisions.
+
+### First-pass reviewer and Checker results
+
+Each first-pass reviewer returns one final message following the
+[shared result contract](shared/reviewer_result.md). An empty review with no coverage gaps
+returns `{"findings":[],"coverage_gaps":[]}`. The parent
+[result policy](../reviewer_result.py) validates the entire message before Omnigent prepares
+the inbox preview. A malformed candidate invalidates the whole reply. A suppressed result can
+still arrive with completed status, and a failed task can contain valid JSON. Only a completed
+task with an accepted, usable result can count toward quorum.
+
+Omnigent limits inbox previews to 12,000 characters. Only if an accepted, completed response
+was clipped, the orchestrator retrieves that same final message with `sys_session_get_history`.
+It starts at character zero because the preview can trim trailing whitespace. An ambiguous or
+inaccessible first-pass message requires a retry. The Actions summary counts each observed child
+session once, separates response and preview sizes, and reports validation and gap counts.
+The policy cannot see task status or tell whether a gap prevented the assignment.
+
+The orchestrator merges overlapping issues and retains each reporting role from the runtime.
+The same completion and paging rules apply to the Checker's single batch of verdicts. If the
+task fails or the full reply is unavailable, the gate fails even if the preview contains valid
+verdicts. The orchestrator checks each candidate ID, verdict and scope in the complete reply.
+Missing, repeated or unknown IDs fail the gate.
 
 ### Source reads during model review
 
@@ -270,8 +381,8 @@ run-specific instructions, but the PR description, patch and earlier AI review t
 untrusted data.
 
 The **trusted workflow revision** is the commit the workflow runs from (`GITHUB_SHA`). Automatic
-reviews and `/review` comment runs use the tip of the repository's default branch, regardless of
-the PR's target branch. A manual dispatch uses the ref the dispatcher selects. This revision
+reviews and `/review` comment runs use the tip of the repository's default branch, regardless
+of the PR's target branch. A manual dispatch uses the ref the dispatcher selects. This revision
 selects the workflow, model configuration, role instructions and project guidance. The
 **reviewed PR head** separately selects the source code under review.
 
@@ -505,7 +616,7 @@ for how the workflow uses that stamp.
 A **Blocker** is a supported correctness, protocol or safety defect, a materially inaccurate PR
 explanation, or an undisclosed breaking change that needs correction before approval. **Should
 Fix** is a concrete advisory improvement. A **Nit** is a smaller useful correction. The selection
-rules, including convention-finding consolidation, are in [the orchestrator prompt](../../../.agents/skills/delta-kernel-review/references/orchestrator.md#consolidation).
+rules, including limits on convention findings, are in [the orchestrator prompt](../../../.agents/skills/delta-kernel-review/references/orchestrator.md#consolidation).
 
 Automatic reviews, `/review` comments and workflow dispatch all use inline publication.
 [`finding_publication.py`](../finding_publication.py) creates a main AI review comment, posts or
@@ -530,7 +641,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/pr_meta.json` | GitHub fetch step | Task builder and range resolver read original metadata/description and commit identities. |
 | `/tmp/pr_history.json` | History fetch step | The selector checks completion markers. The formatter prepares untrusted history for all tasks. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
-| `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
+| `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. `ai-verdict.yml` also fetches it for the verifier. |
 | `/tmp/review_scope.json` | Task builder | Dispatch and publication read the review mode. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
@@ -652,6 +763,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
 | `${review_rules}` | Finding scope, known issues and review history | All roles |
 | `${applying_rules}` | Rule interpretation and citations | Protocol and both maintainer reviewers |
+| `${reviewer_result}` | Final JSON response with findings and coverage gaps | Every first-pass reviewer |
 | `${pr_description}` | PR description accuracy | `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -666,9 +778,11 @@ ${review_rules}
 ${pr_description}
 
 You are an elite documentation reviewer specializing in Rust codebases ...
-[the docs reviewer's own mission, review process, and output format]
+[the docs reviewer's mission and review process]
 
 ${ci_environment}
+
+${reviewer_result}
 ```
 
 The two maintainer reviewers have identical `REVIEW.md` files. They differ only in `config.yaml`,
@@ -773,8 +887,8 @@ An update can undo earlier work and include lines absent from the full patch.
    existing session with just the assignment. Named sends always get the role's task, so retries
    use fresh titles to avoid appending the task again in an existing session.
 
-`config.yaml` lists the hook after the two policies that guard dispatches: the cap on dispatches
-per turn and the check that each dispatch declares a purpose. Omnigent passes a rewritten dispatch
+`config.yaml` lists the hook after the dispatch limits, purpose check and first-pass result
+policy. Omnigent passes a rewritten dispatch
 to later policies without its tool name, so a policy listed after the hook would not recognize the
 dispatch and would allow it.
 
@@ -821,8 +935,8 @@ would otherwise add `AGENTS.md` files between its working directory and the repo
 every session it starts, so the workflow sets `project_doc_max_bytes = 0` in the Codex configuration.
 
 A convention-only finding must cite a rule, concern a change visible in the diff, and omit issues
-that configured linters enforce. The orchestrator merges these findings by rule and publishes them
-as non-blocking notes, with no numeric cap across rules.
+that configured linters enforce. The orchestrator merges these findings by rule and publishes at
+most three, as non-blocking notes.
 
 ## Running a reviewer locally
 

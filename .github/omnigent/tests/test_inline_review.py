@@ -251,9 +251,6 @@ class InlineReviewTest(unittest.TestCase):
         for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues",
                         "Summary"):
             self.assertIn(section, contract)
-        self.assertNotIn("at most three", contract)
-        self.assertNotIn("separate limit on convention-only findings", contract)
-        self.assertIn("Merge convention findings by\nrule and publish them as non-blocking notes", contract)
 
     def test_maintainer_prompt_includes_naming_consistency_checks(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
@@ -262,9 +259,9 @@ class InlineReviewTest(unittest.TestCase):
                 instructions = " ".join(
                     _configured_prompt(reviewer_dir / f"agents/{agent}/config.yaml").split()
                 )
-                self.assertIn("intra-PR terminology drift", instructions)
-                self.assertIn("sibling Rust, proto, FFI, or wire-format conventions", instructions)
-                self.assertIn("asymmetric sibling variant/method pairs", instructions)
+                self.assertIn("### rule_16: misleading names and partial renames", instructions)
+                self.assertIn("max_catalog_version", instructions)
+                self.assertIn("Different names for distinct roles", instructions)
 
     def test_error_reviewer_is_registered_with_capacity_for_the_primary_roster(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"

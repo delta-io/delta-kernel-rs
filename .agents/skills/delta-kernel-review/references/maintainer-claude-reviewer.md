@@ -8,4 +8,6 @@ ${applying_rules}
 
 ${rule_14}
 
+${rule_16}
+
 ${ci_environment}
