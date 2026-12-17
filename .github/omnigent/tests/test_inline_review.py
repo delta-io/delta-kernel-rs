@@ -259,7 +259,8 @@ class InlineReviewTest(unittest.TestCase):
         )
         for requirement in (
             "search sibling utility modules",
-            "duplicated in two or more places within the diff",
+            "### rule_17: duplicate representations and unsafe helper reuse",
+            "preserves required semantics",
             "same ownership semantics (consume vs. borrow) agree on handle passing per `ffi/AGENTS.md`",
             "parameter ordering matches sibling methods",
         ):
