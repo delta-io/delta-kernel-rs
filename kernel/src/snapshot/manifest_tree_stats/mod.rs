@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::warn;
 
 use super::{Snapshot, unresolved_crc};
-use crate::actions::LastManifestCommit;
+use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::content_tree::read_commit_file_actions;
 use crate::crc::{Crc, FileStatsDelta, FileStatsState, apply_file_stats};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
@@ -85,10 +85,7 @@ impl Snapshot {
         version: Version,
         bin_boundaries: Option<&[i64]>,
     ) -> KernelResult<(FileStatsDelta, i64)> {
-        let pointer = LastManifestCommit::new(version_as_i64(version)?, version_as_i64(version)?)?;
-        let checkpoint = self
-            .log_segment
-            .read_last_checkpoint_action_from_pointer(engine, &pointer)?;
+        let checkpoint = self.manifest_commit_checkpoint_action(engine, version)?;
         let actions =
             read_commit_file_actions(engine, &checkpoint, self.table_root()).map_err(|error| {
                 match error.without_backtrace() {
@@ -101,6 +98,28 @@ impl Snapshot {
         let delta =
             FileStatsDelta::try_compute_for_txn(&actions.adds, &actions.removes, bin_boundaries)?;
         Ok((delta, actions.live_files))
+    }
+
+    /// The checkpoint action of the manifest commit at `version`, whose content root is at its own
+    /// version. Reuses this snapshot's latest checkpoint action when it is that commit's, so a
+    /// post-commit snapshot reads no commit file.
+    fn manifest_commit_checkpoint_action(
+        &self,
+        engine: &dyn Engine,
+        version: Version,
+    ) -> KernelResult<Arc<CheckpointAction>> {
+        let version_i64 = version_as_i64(version)?;
+        if let Some(latest) = self.checkpoint_action.get().cloned().flatten()
+            && latest.version() == version_i64
+            && latest.content_root_version() == version_i64
+        {
+            return Ok(latest);
+        }
+        let pointer = LastManifestCommit::new(version_i64, version_i64)?;
+        let checkpoint = self
+            .log_segment
+            .read_last_checkpoint_action_from_pointer(engine, &pointer)?;
+        Ok(Arc::new(checkpoint))
     }
 }
 

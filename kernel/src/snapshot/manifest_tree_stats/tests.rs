@@ -263,6 +263,26 @@ fn checksum_after_root_manifest_commit_counts_the_trees_files() {
     assert_eq!(written.crc_at_version().unwrap().as_ref(), &crc);
 }
 
+#[test]
+fn post_commit_checksum_reuses_the_commits_checkpoint_action() {
+    // GIVEN: a post-commit snapshot of a root manifest commit at version 2, whose commit file is
+    // then deleted.
+    let (engine, table_root) = table_with_logged_files(true);
+    let mut root = logged_files();
+    root.push(data("c.parquet", 300, TrackingStatus::Added, 2, 2));
+    let post_commit = commit_tree(&engine, &table_root, &root, &[]);
+    let commit = ParsedLogPath::new_commit(&table_root, 2).unwrap();
+    engine.storage_handler().delete(&commit.location).unwrap();
+
+    // WHEN: the snapshot writes its CRC.
+    let (result, written) = post_commit.write_checksum(&engine).unwrap();
+
+    // THEN: it counts the tree's files with the checkpoint action it already holds.
+    assert_eq!(result, ChecksumWriteResult::Written);
+    let stats = written.get_file_stats_if_present().unwrap();
+    assert_eq!(stats.num_files(), 3);
+}
+
 #[rstest]
 fn checksum_after_manifest_commit_chain_counts_every_tree(
     #[values(false, true)] metadata_only_commit_between: bool,
