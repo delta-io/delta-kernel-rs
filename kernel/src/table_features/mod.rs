@@ -2065,6 +2065,10 @@ mod tests {
                 "{feature}"
             );
         }
+        // The full set must match the same independent expectation, not just agree with the
+        // single-feature query.
+        let expected: HashSet<TableFeature> = expected.iter().cloned().collect();
+        assert_eq!(protocol.supported_features(), expected);
     }
 
     #[rstest]
