@@ -73,6 +73,22 @@ class ReviewFeedbackTest(unittest.TestCase):
         self.assertEqual(agents, ["delta-protocol-reviewer", "maintainer-codex-reviewer"])
         self.assertEqual(rules, ["rule_03"])
 
+    def test_extracts_agents_and_rules_with_legacy_br_footer(self) -> None:
+        # GIVEN: a finding using the legacy `</sub><br>` footer format.
+        comment = _published_finding(
+            2,
+            "Claim.\n\nRaised by: docs-reviewer\n\nRule: rule_07",
+        )
+        comment["body"] = comment["body"].replace("</sub>\n<sub>", "</sub><br>\n<sub>")
+
+        # WHEN: extracting agents and rules from the legacy-formatted body.
+        agents = extract_agents(comment["body"])
+        rules = extract_rules(comment["body"])
+
+        # THEN: both agent attribution and trailing rule citation are preserved.
+        self.assertEqual(agents, ["docs-reviewer"])
+        self.assertEqual(rules, ["rule_07"])
+
     def test_extract_rules_ignores_prose_and_fenced_mentions(self) -> None:
         # GIVEN: findings mentioning rules in prose/fences with and without a standalone trailing rule.
         with_trailing = _published_finding(
