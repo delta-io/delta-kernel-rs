@@ -105,7 +105,7 @@ def _select(entries: list[_Entry], header: str, stats: dict) -> str:
     distinct = {}
     for entry in entries:
         # Conversation comments lose their inline coordinates. The fingerprint distinguishes
-        # identical claims on different lines, while the text preserves differing rule citations.
+        # identical claims on different lines.
         key = (entry.fingerprint, entry.location, _FINDING_PREFIX.sub("", entry.text))
         distinct.setdefault(key, entry)
     entries = [e._replace(text=e.location + e.text) for e in distinct.values()]

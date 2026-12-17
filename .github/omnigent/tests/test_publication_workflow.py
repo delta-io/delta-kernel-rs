@@ -65,6 +65,10 @@ class PublicationWorkflowTest(unittest.TestCase):
         steps = {step.get("name"): step for step in workflow["jobs"]["review"]["steps"]}
         for name in ("Mint App token", "Publish review findings and summary"):
             self.assertIn("steps.review.outputs.ready == 'true'", steps[name]["if"])
+        cleanup = "Summarize AI review inputs"
+        for name in ("Validate review output", cleanup):
+            self.assertEqual(steps[name]["env"]["REVIEW_RESULTS"],
+                             "${{ steps.run_review.outputs.review_results }}")
         check = "Publish non-blocking PR check"
         self.assertIn("steps.review.outputs.ready == 'true'", steps[check]["env"]["REVIEW_READY"])
 
@@ -105,10 +109,12 @@ class PublicationWorkflowTest(unittest.TestCase):
             (root / "trusted_bot_logins.json").write_text('["github-actions"]')
             output = root / "output"
             events = root / "events"
-            events.write_text(json.dumps({
+            evidence = json.dumps({
                 "event": "result", "valid": True, "role": "delta-protocol-reviewer",
                 "attempt": "d" * 64, "rules": {rule: 1},
-            }) + "\n")
+            }) + "\n"
+            events.write_text(evidence)
+            results = root / "results"
             raw = root / "review_raw_output.txt"
 
             def run_step(name):
@@ -122,6 +128,7 @@ class PublicationWorkflowTest(unittest.TestCase):
                         "RUN_URL": "https://github.com/example/project/actions/runs/1",
                         "REVIEW_MARKER": marker, "GITHUB_OUTPUT": str(output),
                         "REVIEW_STATUS": "0", "LLM_API_KEY": "", "REVIEW_METRICS": str(events),
+                        "REVIEW_RESULTS": str(results), "GITHUB_STEP_SUMMARY": str(root / "summary"),
                         "BOT_TOKEN": "", "GH_TOKEN": "test-token", "REVIEW_READY": "true",
                         "JOB_CANCELLED": "false",
                     },
@@ -135,6 +142,21 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertNotIn(claim, rejected.stdout + rejected.stderr)
             self.assertFalse(output.exists())
             self.assertFalse((root / "review_report.json").exists())
+
+            # WHEN: A valid report has only metrics, validation warns and keeps the finding.
+            raw.write_text(start + report + end)
+            missing = run_step("Validate review output")
+            self.assertEqual(missing.returncode, 0, missing.stdout + missing.stderr)
+            self.assertIn("::warning::", missing.stdout)
+            self.assertIn("rule links", missing.stdout)
+            check_body = (root / "review_output.txt").read_text()
+            self.assertIn(claim, check_body)
+            self.assertNotIn(rule, check_body)
+
+            # WHEN: The result log corroborates the same finding on a subsequent run.
+            output.unlink()
+            results.write_text(evidence)
+            events.write_text(evidence)
             raw.write_text(start + report[:40] + start + report + end)
             result = run_step("Validate review output")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -186,6 +208,11 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertIn(
                 f"Check summary chars {len(summary)} | Comment publication complete true", metrics,
             )
+
+            result = run_step(cleanup)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(results.exists())
+            self.assertFalse(events.exists())
 
     def test_missing_publication_events_leave_counts_and_completion_unknown(self):
         metrics = review_metrics.summary([])

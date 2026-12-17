@@ -14,6 +14,16 @@ from review_publish import parse_finding_id
 from reviewer_result import decode_json, validate_coordinates
 
 RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
+_RULE_ID = r"(?:rule_[0-9]+|[A-Z][A-Z0-9_]+)"
+_LINK_TITLE = r"""(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\))"""
+_RULE_LINK = (
+    r"\[[^\]\r\n]+\]"
+    rf"(?:\[[^\]\r\n]*\]|\((?:<[^<>\r\n]*>|[^\s\[\]]*)(?:[ \t]+{_LINK_TITLE})?\))?"
+)
+_CITATION = rf"(?:{_RULE_ID}|\*\*{_RULE_ID}\*\*|{_RULE_LINK})"
+_RULE_FOOTER = re.compile(
+    rf"(?i:Rule:|\*\*Rule:\*\*|\*\*Rule\*\*:)[ \t]+{_CITATION}(?:[ \t]*,[ \t]*{_CITATION})*"
+)
 _FORBIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]|<!--\s*ai[-_]review[-_]", re.I)
 _MAX_REPORT_CHARS = 60_000
 _MAX_BODY_CHARS = 10_000
@@ -192,8 +202,10 @@ def _validate_finding(finding: dict) -> None:
         if fence is None and re.match(r"^(?:\*\*)?Raised by(?:\*\*)?:", line, re.I):
             continue
         if line.strip():
-            citation = re.fullmatch(r"Rule: (?:rule_[0-9]+|[A-Z][A-Z0-9_]+|\[.*)", line.rstrip())
-            trailing_rule = len(lines) if fence is None and citation else None
+            if fence is not None or not _RULE_FOOTER.fullmatch(line.rstrip()):
+                trailing_rule = None
+            elif trailing_rule is None:
+                trailing_rule = len(lines)
         lines.append(line)
     body = "".join(lines[:trailing_rule]).rstrip()
     if not body:

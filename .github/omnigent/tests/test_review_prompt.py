@@ -51,6 +51,11 @@ class ReviewPromptTest(unittest.TestCase):
                     assert args[:3] == ["run", ".github/omnigent/reviewer/", "-p"]
                     assert args[4:] == ["--no-session"]
                     Path(os.environ["CAPTURED_PROMPT"]).write_text(args[3], encoding="utf-8")
+                    evidence = os.environ["REVIEW_RESULTS"]
+                    if evidence:
+                        with Path(evidence).open("r+") as stream:
+                            assert not stream.read()
+                            stream.write("result")
                     print("review output")
                     print("review diagnostics", file=sys.stderr)
                     status = os.environ["TEST_REVIEW_STATUS"]
@@ -62,10 +67,12 @@ class ReviewPromptTest(unittest.TestCase):
             (root / "orchestrator_task.md").write_text(prompt, encoding="utf-8")
             output = root / "github_output"
 
-            for exit_mode, status in (
-                ("return", None), ("return", 0), ("return", 17), ("raise", 0), ("raise", 17),
+            paths = set()
+            for exit_mode, status, temp in (
+                ("return", None, root), ("return", 0, root), ("return", 17, root),
+                ("raise", 0, root), ("raise", 17, root), ("return", 0, root / "missing"),
             ):
-                with self.subTest(exit_mode=exit_mode, status=status):
+                with self.subTest(exit_mode=exit_mode, status=status, temp=temp):
                     output.write_text("")
                     # WHEN: the CLI returns a status or raises SystemExit after reading the task.
                     result = subprocess.run(
@@ -75,6 +82,8 @@ class ReviewPromptTest(unittest.TestCase):
                             **os.environ,
                             "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
                             "PYTHONPATH": str(root),
+                            "RUNNER_TEMP": str(temp),
+                            "REVIEW_RESULTS": str(root / "stale"),
                             "MODEL": "test-model",
                             "LLM_API_KEY": "test-key",
                             "GATEWAY_BASE_URL": "https://example.invalid",
@@ -89,7 +98,17 @@ class ReviewPromptTest(unittest.TestCase):
 
                     # THEN: all task bytes, output streams, and the CLI status survive unchanged.
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output.read_text(), f"review_status={status or 0}\n")
+                    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(outputs["review_status"], str(status or 0))
+                    # THEN: The hook and validator share a fresh file or both skip evidence.
+                    if temp.exists():
+                        results = Path(outputs["review_results"])
+                        self.assertEqual(results.parent, root)
+                        self.assertNotIn(results, paths)
+                        paths.add(results)
+                        self.assertEqual(results.read_text(), "result")
+                    else:
+                        self.assertEqual(outputs["review_results"], "")
                     self.assertEqual(
                         (root / "captured_prompt.txt").read_bytes(), prompt.encode("utf-8")
                     )

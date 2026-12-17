@@ -159,7 +159,7 @@ def _location(finding: dict) -> str:
 
 def complete_review(report: dict) -> str:
     """Render the Check from the validated report even when comment delivery fails."""
-    references = rule_references(report["findings"] + report["out_of_scope"])
+    references = rule_references(report["findings"] + report["out_of_scope"], report["assessment"])
     parts = [rule_definitions(references)] if references else []
     parts.append(f"## Overall assessment\n\n{report['assessment']}")
     parts.extend(

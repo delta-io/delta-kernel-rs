@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from itertools import count
 from typing import Any
 
 from markdown_utils import markdown_lines
@@ -118,11 +119,16 @@ def finding_label(finding_id: str) -> str:
     return f"[{severity} {number}]"
 
 
-def rule_references(entries: list[dict]) -> dict[str, str]:
+def rule_references(entries: list[dict], assessment: str) -> dict[str, str]:
     """Share repeated URLs so a valid report fits in GitHub's Check and comment limits."""
     counts = Counter(url for entry in entries for url in entry["rule_links"].values())
     repeated = (url for url, count in counts.items() if count > 1)
-    return {url: f"ai-rule-{i}" for i, url in enumerate(repeated, 1)}
+    # Markdown resolves labels case-insensitively across the whole document, including
+    # shortcut references that have no definition in the model's text.
+    model_text = "\n".join([assessment, *(entry["body"] for entry in entries)])
+    reserved = set(re.findall(r"ai-rule-[0-9]+", model_text.casefold()))
+    labels = (f"ai-rule-{i}" for i in count(1))
+    return dict(zip(repeated, (label for label in labels if label not in reserved)))
 
 
 def rule_definitions(references: dict[str, str]) -> str:
@@ -221,7 +227,7 @@ def format_review_summary(
     """Build the main AI review Conversation comment from findings with confirmed comment URLs."""
     confirmed = [finding for finding in findings if finding.get("url")]
     displayed = [finding for finding in confirmed if finding["severity"] != "Nit"]
-    references = rule_references(displayed + (out_of_scope or []))
+    references = rule_references(displayed + (out_of_scope or []), overview)
     counts = Counter(finding["severity"] for finding in confirmed)
     headline = f"**{_finding_counts(counts)}**" if counts_available else "Finding counts unavailable."
     parts = [BOT_MARKER, f"## {AI_REVIEW_TITLE}", headline]

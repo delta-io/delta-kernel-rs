@@ -147,17 +147,99 @@ class ReviewerResultTest(unittest.TestCase):
         ):
             with self.subTest(attempts=attempts), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "events"
-                with patch.dict(os.environ, REVIEW_METRICS=str(path)):
+                path.touch()
+                with patch.dict(os.environ, REVIEW_RESULTS=str(path)):
                     # WHEN: The real hook sees every delivery before the publisher reads the log.
                     for attempt in attempts:
                         validate_reviewer_result(attempt)
 
-                    # THEN: Never combine retries or trust an incomplete log.
+                    # THEN: Never combine retries.
                     key = (role, CANDIDATE["rule_id"])
                     self.assertEqual(observed_rules(), {key: count} if count else {})
-                    with path.open("a") as stream:
-                        stream.write("{")
+
+    def test_retry_excludes_only_the_ambiguous_role_despite_excess_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # GIVEN: Source metrics exceed both summary limits before any results arrive.
+            metrics = Path(directory) / "events"
+            padding = b'{"event":"source"}\n' * 2048 + b" " * 16384 + b"{}\n"
+            metrics.write_bytes(padding)
+            results = Path(directory) / "results"
+            results.touch()
+            role = "delta-protocol-reviewer"
+            maintainer = "maintainer-claude-reviewer"
+            rule = "CONFIRMED_LINT_FIX"
+            reply = json.dumps({"findings": [CANDIDATE], "coverage_gaps": []})
+            with patch.dict(os.environ, REVIEW_METRICS=str(metrics), REVIEW_RESULTS=str(results)):
+                # WHEN: One role retries after both have submitted valid candidates.
+                validate_reviewer_result(event(reply, role))
+                other = reply.replace(CANDIDATE["rule_id"], rule)
+                validate_reviewer_result(event(other, maintainer))
+                validate_reviewer_result(event("checker", "disprove-reviewer"))
+                validate_reviewer_result(event(reply, role, "retry"))
+
+                # THEN: The other count survives. Metrics still include the checker.
+                self.assertEqual(observed_rules(), {(maintainer, rule): 1})
+                events = list(map(json.loads, metrics.read_bytes()[len(padding):].splitlines()))
+                self.assertEqual([e["event"] for e in events],
+                                 ["result", "result", "checker", "result"])
+                self.assertEqual(list(map(json.loads, results.read_text().splitlines())),
+                                 [e for e in events if e["event"] == "result"])
+
+    def test_incomplete_or_malformed_evidence_suppresses_all_links(self):
+        # GIVEN: A valid count followed by a possibly conflicting result.
+        role = "delta-protocol-reviewer"
+        rule = CANDIDATE["rule_id"]
+        valid = dict(event="result", role=role, valid=True, attempt="a" * 64, rules={rule: 1})
+        line = (json.dumps(valid) + "\n").encode()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results"
+            with patch.dict(os.environ, REVIEW_RESULTS=str(path)):
+                for data, accepted in (
+                    (line * 2048, True), (line * 2049, False),
+                    (line + line.rjust(16384), True), (line + line.rjust(16385), False),
+                    (line + b"{\n", False), (line + b"[]\n", False), (line.rstrip(), False),
+                    (line + line.replace(role.encode(), b"unknown"), False),
+                ):
+                    with self.subTest(size=len(data)), patch("builtins.print") as warning:
+                        # WHEN: Validation reads the whole stream, including the last newline.
+                        path.write_bytes(data)
+                        counts = observed_rules()
+
+                        # THEN: Exact limits pass. An unreadable tail invalidates earlier counts.
+                        self.assertEqual(counts, {(role, rule): 1} if accepted else {})
+                        self.assertEqual(warning.called, not accepted)
+
+    def test_only_positive_integer_counts_support_links(self):
+        role = "delta-protocol-reviewer"
+        rules = {"ATOMIC_COMMIT": 2, "FILE_STATISTICS": True, "REMOVE_ACTION_SEMANTICS": 0,
+                 "LOG_ARTIFACT_FORMAT": -1}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results"
+            path.write_text(json.dumps(dict(event="result", role=role, valid=True,
+                                            attempt="a" * 64, rules=rules)) + "\n")
+            with patch.dict(os.environ, REVIEW_RESULTS=str(path)):
+                self.assertEqual(observed_rules(), {(role, "ATOMIC_COMMIT"): 2})
+
+    def test_short_write_invalidates_prior_and_subsequent_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # GIVEN: A valid result supports a rule.
+            path = Path(directory) / "results"
+            path.touch()
+            role = "delta-protocol-reviewer"
+            reply = json.dumps({"findings": [CANDIDATE], "coverage_gaps": []})
+            with patch.dict(os.environ, REVIEW_RESULTS=str(path), REVIEW_METRICS=""):
+                validate_reviewer_result(event(reply, role))
+                self.assertTrue(observed_rules())
+
+                # WHEN: A retry cannot be recorded and the original result is redelivered.
+                with patch("review_events.os.write", return_value=1):
+                    self.assertEqual(validate_reviewer_result(event(CLEAN, role, "retry")), ALLOW)
+                validate_reviewer_result(event(reply, role))
+
+                # THEN: No partial record set can support a link.
+                with patch("builtins.print") as warning:
                     self.assertEqual(observed_rules(), {})
+                    self.assertIn("rule links", warning.call_args.args[0])
 
     def test_validate_before_preview_and_identify_redelivery_separately_from_retry(self):
         # GIVEN: The preview ends in a string before the only serious finding.

@@ -590,7 +590,8 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 
 | Runner file | Writer | Consumer and purpose |
 | --- | --- | --- |
-| `$RUNNER_TEMP/ai-review.jsonl` | Preparation through publication | Validation checks observed rule counts. [Actions summary](../review_metrics.py) reports input sizes, attempts, validated output length, finding counts, Check length and publication status, then deletes the file. |
+| `$RUNNER_TEMP/ai-review.jsonl` | Preparation through publication | [Actions summary](../review_metrics.py) reports input sizes, attempts, validated output length, finding counts, Check length and publication status, then deletes the file. |
+| `$REVIEW_RESULTS` | First-pass result hook | Validation reads observed rule counts from this per-run file. The summary step deletes it. |
 | `/tmp/pr_meta.json` | GitHub fetch step | Task builder and range resolver read original metadata/description and commit identities. |
 | `/tmp/pr_history.json` | History fetch step | The selector checks completion markers. The formatter prepares untrusted history for all tasks. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
@@ -690,7 +691,10 @@ shows each reporter once. A general observation can contribute without a rule.
 
 The [result hook](../reviewer_result.py) counts distinct candidates for each assigned rule
 under the runtime sender. It records unassigned citations separately and accepts the underlying
-candidate. [Publication](../finding_publication.py) links a rule only if a single unambiguous
+candidate. Validation reads first-pass results from a separate per-run file so source and task
+measurements cannot crowd out rule evidence. If the file is unreadable, malformed or exceeds
+2,048 records or 16,384 bytes per line, validation warns and omits all rule links.
+[Publication](../finding_publication.py) links a rule only if a single unambiguous
 valid reply supports enough distinct issues, including notes. Redeliveries count once. Missing
 evidence or excess claims suppress affected links without changing findings or severity. Counts
 cannot establish that the orchestrator matched the right issue or that the task completed.

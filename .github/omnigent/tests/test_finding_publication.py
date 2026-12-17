@@ -514,6 +514,29 @@ class FindingPublicationTest(unittest.TestCase):
             self.assertEqual(view.count(f"[{RULE}][ai-rule-1]"), 60)
             self.assertEqual(view.count(f"/blob/{REVIEWER_SHA}/"), 1)
 
+    def test_rule_links_preserve_model_reference_targets_in_both_summaries(self):
+        # GIVEN: The assessment defines one reference and a note uses an undefined shortcut.
+        assessment = "See [design][ai-rule-1].\n\n[AI-RULE-1]: https://example.org/design"
+        notes = [
+            dict(id=f"OutOfScope{i}", severity="Nit", body=body, sources=[source(RULE)])
+            for i, body in enumerate(("See [Ai-RuLe-2].", "Another defect."), 1)
+        ]
+        payload = report([], assessment, notes, {(PROTOCOL, RULE): 2})
+        rule_url = notes[0]["rule_links"][RULE]
+
+        # WHEN: Both summaries render two links to the same verified rule.
+        github = FakeGitHub()
+        publish(github, [], report=payload)
+
+        # THEN: Only the model defines the design link, and the shortcut remains undefined.
+        for view in (complete_review(payload), github.issues[0]["body"]):
+            self.assertIn(assessment, view)
+            self.assertIn("See [Ai-RuLe-2].", view)
+            self.assertEqual(view.casefold().count("[ai-rule-1]:"), 1)
+            self.assertNotIn("[ai-rule-2]:", view.casefold())
+            self.assertEqual(view.count(f"[{RULE}][ai-rule-3]"), 2)
+            self.assertIn(f"[ai-rule-3]: {rule_url}\n", view)
+
     def test_prose_unknown_names_wrong_owner_and_lint_never_supply_links(self):
         for item in (source(), source("MADE_UP"), source(RULE, "docs-reviewer"),
                      source("CONFIRMED_LINT_FIX", "maintainer-claude-reviewer")):

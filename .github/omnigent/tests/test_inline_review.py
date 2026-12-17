@@ -255,14 +255,29 @@ class InlineReviewTest(unittest.TestCase):
     def test_model_cannot_supply_a_rule_footer_but_can_quote_one(self):
         note = dict(id="OutOfScope1", severity="Nit", body="A note.", sources=GENERAL)
         report = dict(assessment="Reviewed.", findings=[], out_of_scope=[note])
-        for field in ("Rule: ATOMIC_COMMIT", "Rule: [ATOMIC_COMMIT](https://example.org)",
-                      "Rule: rule_01", "Raised by: docs-reviewer"):
+        for field in (
+            "Rule: ATOMIC_COMMIT", "Rule: [ATOMIC_COMMIT](https://example.org)",
+            "Rule: rule_01", "Raised by: docs-reviewer", "**Rule:** ATOMIC_COMMIT",
+            "Rule: **ATOMIC_COMMIT**", "Rule: A_B, C_D", "**rule**: [A_B][rule], **C_D**",
+            'Rule: [ATOMIC_COMMIT](https://example.org/Atomic_(commit) "Atomic commit")',
+            "Rule: [ATOMIC_COMMIT][]", "Rule: [ATOMIC_COMMIT]",
+            "Rule: rule_01\n\n**Rule:** A_B",
+        ):
             with self.subTest(field=field):
                 note["body"] = f"A typo.\n\n```text\n{field}\n```"
                 self.assertEqual(self.inline_review.validate_report(json.dumps(report)), report)
                 note["body"] = f"A typo.\n\n{field}"
                 checked = self.inline_review.validate_report(json.dumps(report))
                 self.assertEqual(checked["out_of_scope"][0]["body"], "A typo.")
+
+        for evidence in (
+            "Rule: ATOMIC_COMMIT applies only to the write path.",
+            "Rule: [ATOMIC_COMMIT](https://example.org) applies here.",
+            "Rule: ATOMIC_COMMIT\n\nThe finding quotes this rule.",
+        ):
+            with self.subTest(evidence=evidence):
+                note["body"] = f"A typo.\n\n{evidence}"
+                self.assertEqual(self.inline_review.validate_report(json.dumps(report)), report)
 
     def test_reviewer_contract_matches_configured_prompt(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"

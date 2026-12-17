@@ -1175,6 +1175,9 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          REVIEW_RESULTS=$(mktemp "$RUNNER_TEMP/ai-review-results.XXXXXXXX") || REVIEW_RESULTS=""
+          export REVIEW_RESULTS
+          echo "review_results=$REVIEW_RESULTS" >> "$GITHUB_OUTPUT"
           model="$MODEL"
 
           export ANTHROPIC_AUTH_TOKEN="$LLM_API_KEY"
@@ -1217,6 +1220,7 @@ jobs:
           steps.creds.outputs.available == 'true' &&
           steps.run_review.outcome == 'success'
         env:
+          REVIEW_RESULTS: ${{ steps.run_review.outputs.review_results }}
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           REVIEW_MARKER: ${{ steps.context.outputs.review_marker }}
@@ -1457,8 +1461,10 @@ jobs:
         if: always() && steps.creds.outputs.available == 'true'
         continue-on-error: true
         env:
+          REVIEW_RESULTS: ${{ steps.run_review.outputs.review_results }}
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
         run: |
+          rm -f "${REVIEW_RESULTS:-}"
           if ! python3 .github/omnigent/review_metrics.py 2>/dev/null; then
             echo "::warning::Could not summarize AI review measurements."
             rm -f "$REVIEW_METRICS"

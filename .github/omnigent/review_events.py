@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from contextlib import suppress
 from functools import cache
 from pathlib import Path
 
@@ -23,17 +24,31 @@ def guide_key(path: str) -> str:
 
 
 def record(kind: str, **fields) -> None:
-    """Append one event in a single write, including when several reviewers run concurrently."""
-    path = os.getenv("REVIEW_METRICS")
-    if not path:
+    """Append measurements and keep first-pass evidence independent of metrics limits."""
+    metrics = os.getenv("REVIEW_METRICS")
+    results = os.getenv("REVIEW_RESULTS") if kind == "result" else None
+    if not metrics and not results:
         return
     try:
-        line = json.dumps({"event": kind, **fields}, separators=(",", ":")) + "\n"
-        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-        try:
-            os.write(fd, line.encode())
-        finally:
-            os.close(fd)
+        line = (json.dumps({"event": kind, **fields}, separators=(",", ":")) + "\n").encode()
+        if metrics:
+            with suppress(OSError):
+                _append(metrics, line, os.O_APPEND | os.O_CREAT)
+        if results:
+            _append(results, line, os.O_APPEND)
     except (OSError, ValueError, TypeError):
-        # Never print inside a policy. The summary step warns about missing observations.
-        return
+        # Only the workflow creates this file. A failed append invalidates all evidence,
+        # since a missing retry could otherwise make an ambiguous claim look supported.
+        if results:
+            with suppress(OSError):
+                os.unlink(results)
+
+
+def _append(path: str, line: bytes, flags: int) -> None:
+    """Use one write so concurrent reviewers cannot interleave their records."""
+    fd = os.open(path, os.O_WRONLY | flags, 0o600)
+    try:
+        if os.write(fd, line) != len(line):
+            raise OSError("Incomplete review event")
+    finally:
+        os.close(fd)

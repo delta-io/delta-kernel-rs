@@ -16,6 +16,8 @@ from review_events import CHECKER_ROLE, record, roles
 _FINDING_FIELDS = {
     "path", "line", "side", "severity", "scope", "issue", "evidence", "fix", "rule_id",
 }
+_MAX_RESULTS = 2048
+_MAX_RESULT_BYTES = 16_384
 _INBOX_CHARS = 12_000  # Omnigent runner.tool_dispatch._INBOX_OUTPUT_MAX_CHARS
 
 
@@ -130,34 +132,35 @@ def observed_rules() -> dict[tuple[str, str], int]:
     """Count corroborating candidates without pooling separate attempts by the same role."""
     attempts = {}
     ambiguous = set()
-    path = os.getenv("REVIEW_METRICS")
-    if not path:
-        return {}
+    path = os.getenv("REVIEW_RESULTS")
     try:
-        # Match the Actions summary read limits. A partial log can hide a conflicting retry.
+        if not path:
+            raise ValueError
+        # A partial log can hide a conflicting retry. Check EOF even at the record limit.
         with Path(path).open("rb") as stream:
-            for _ in range(2048):
-                line = stream.readline(16385)
+            for index in range(_MAX_RESULTS + 1):
+                line = stream.readline(_MAX_RESULT_BYTES + 1)
                 if not line:
                     break
-                if len(line) > 16384:
-                    return {}
+                if (index == _MAX_RESULTS or len(line) > _MAX_RESULT_BYTES
+                        or not line.endswith(b"\n")):
+                    raise ValueError
                 event = decode_json(line.decode())
-                if not isinstance(event, dict):
-                    return {}
-                if event.get("event") != "result" or event.get("valid") is not True:
+                if not isinstance(event, dict) or event.get("event") != "result":
+                    raise ValueError
+                if event.get("valid") is False:
                     continue
                 role = event.get("role")
                 attempt, counts = event.get("attempt"), event.get("rules")
-                if not isinstance(role, str) or role not in rule_assignments():
-                    return {}
+                if (event.get("valid") is not True or not isinstance(role, str)
+                        or role not in rule_assignments()):
+                    raise ValueError
                 if (not isinstance(attempt, str) or not re.fullmatch("[a-f0-9]{64}", attempt)
                         or not isinstance(counts, dict)
                         or attempts.setdefault(role, (attempt, counts)) != (attempt, counts)):
                     ambiguous.add(role)
-            else:
-                return {}
     except (OSError, ValueError):
+        print("::warning::Reviewer evidence unavailable or incomplete. Omitting all rule links.")
         return {}
     return {
         (role, name): count
