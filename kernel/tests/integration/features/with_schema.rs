@@ -498,7 +498,9 @@ async fn with_schema_renames_a_collated_column(
         assert_result_error_with_message(result, message);
         return Ok(());
     }
-    result?.commit(engine.as_ref())?.unwrap_committed();
+    result?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
     let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(
         fresh
