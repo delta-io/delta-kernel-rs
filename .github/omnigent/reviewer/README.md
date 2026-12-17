@@ -171,9 +171,12 @@ comment, in chronological order, against the PR title and description, the final
 pinned source around inline comments. The AI review's "Out of scope / existing issues" notes are
 not sent to it. Python enforces these checks deterministically:
 - A `fixed` decision needs a verbatim whole-line quote from the evidence it names. Inline code
-  feedback requires patch or source evidence. An inline Nit from the trusted AI Docs reviewer
-  that explicitly requests a PR description change can cite the description if it also quotes
-  the patch for the commented file to corroborate the code change it describes.
+  feedback requires patch or source evidence. An inline Nit from a trusted AI review with Docs
+  as its sole reporter can cite the PR description only if a separate model check confirms that
+  the whole finding asks solely for a PR description edit. That check sees only the original
+  finding, not the PR title, description, or code. Python also checks that the evidence cites
+  the description and the commented file's patch verbatim. The code quote's relevance is
+  judged by the verifier model.
 - A `withdrawn` decision must cite a strictly later comment by the same reviewer, in the same
   thread for inline comments.
 - A `nit_declined` decision needs a Nit, and a strictly later reply in the same thread with a

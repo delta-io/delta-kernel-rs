@@ -712,38 +712,83 @@ class FinalReviewTest(unittest.TestCase):
             "id": "inline-1", "status": "fixed", "source": "patch",
             "quote": "+return Err(error);"}), [])
 
-    def test_inline_docs_nit_about_pr_description_requires_both_quotes(self):
-        def finding(fix, reviewer="docs-reviewer", finding_id="Nit1"):
-            rendered = format_finding({
-                "id": finding_id,
-                "body": f"The description omits the error behavior.\n\n"
-                        f"**Suggested fix:** {fix}\nRaised by: {reviewer}",
-            }, head_sha=HEAD, main_url="https://github.com/o/r/pull/1#issuecomment-2")
-            return (f'{BOT_MARKER}\n<!-- ai-review-finding {{"id": "{finding_id}"}} -->\n'
-                    f"{rendered}")
+    PROSE_FIX = "Mention in the description that the PR replaces the retry helper."
+    PROSE_PATCH = ("diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n"
+                   "@@ -1 +1 @@\n-panic!();\n+return Err(error);\n"
+                   "diff --git a/other.rs b/other.rs\n--- a/other.rs\n+++ b/other.rs\n"
+                   "@@ -1 +1 @@\n-panic!();\n+return Err(other);\n")
+    PROSE_DECISION = {"id": "inline-1", "status": "fixed", "source": "description",
+                      "quote": "Errors are returned to the caller.",
+                      "inline_patch_quote": "return Err(error);"}
 
-        prose_fix = "Mention in the description that the function now returns an error."
-        inline = self.entry(1, "inline", author="github-actions[bot]", author_type="Bot",
-                            path="lib.rs", line=3, body=finding(prose_fix))
-        decision = {"id": "inline-1", "status": "fixed", "source": "description",
-                    "quote": "Errors are returned to the caller.",
-                    "inline_patch_quote": "return Err(error);"}
-        evidence = dict(self.EVIDENCE, patch=self.PATCH, description=decision["quote"])
-        self.assertEqual(gate.verification_problems([inline], evidence, [decision]), [])
+    def docs_finding(self, fix=PROSE_FIX, reviewer="docs-reviewer", finding_id="Nit1", *, explanation=""):
+        rendered = format_finding({
+            "id": finding_id,
+            "body": f"The PR description omits the error behavior.\n\n{explanation}"
+                    f"**Suggested fix:** {fix}\nRaised by: {reviewer}",
+        }, head_sha=HEAD, main_url="https://github.com/o/r/pull/1#issuecomment-2")
+        body = f'{BOT_MARKER}\n<!-- ai-review-finding {{"id": "{finding_id}"}} -->\n{rendered}'
+        return self.entry(1, "inline", author="github-actions[bot]", author_type="Bot",
+                          path="lib.rs", line=3, body=body)
 
-        for name, comment, result in (
-                ("description alone", inline, dict(decision, inline_patch_quote="")),
-                ("wrong file", inline, dict(decision, inline_patch_quote="let value = compute();")),
-                ("wrong description", inline, dict(decision, quote="Errors are ignored.")),
-                ("human", dict(inline, author="reviewer", author_type="User"), decision),
-                ("untrusted bot", dict(inline, author="other[bot]"), decision),
-                ("code request", dict(inline, body=finding("Remove the panic.")), decision),
-                ("mixed request", dict(inline, body=finding(
-                    "Remove the panic and mention the change in the PR description.")), decision),
-                ("code reviewer", dict(inline, body=finding(prose_fix, "architecture-reviewer")), decision),
-                ("blocker", dict(inline, body=finding(prose_fix, finding_id="Blocker1")), decision)):
+    def test_inline_description_fix_needs_independent_scope_and_both_quotes(self):
+        inline, decision = self.docs_finding(), self.PROSE_DECISION
+        evidence = dict(self.EVIDENCE, patch=self.PROSE_PATCH, description=decision["quote"])
+        scope = (inline["id"],)
+        check = gate.verification_problems
+        self.assertEqual(check([inline], evidence, [decision], description_only=scope), [])
+        self.assertTrue(gate.quoted("return Err(other);", self.PROSE_PATCH, "patch"))
+        for name, result, allowed, expected in (
+                ("unconfirmed scope", decision, (), "requires code evidence"),
+                ("description alone", dict(decision, inline_patch_quote=""), scope, "requires code evidence"),
+                ("wrong file", dict(decision, inline_patch_quote="return Err(other);"), scope,
+                 "requires code evidence"),
+                ("wrong description", dict(decision, quote="Errors are ignored."), scope, "quote did not match"),
+                ("title instead of description", dict(decision, source="title"), scope,
+                 "requires code evidence")):
             with self.subTest(name=name):
-                self.assertTrue(gate.verification_problems([comment], evidence, [result]))
+                found = check([inline], evidence, [result], description_only=allowed)
+                self.assertEqual(len(found), 1)
+                self.assertIn(expected, found[0])
+
+    def test_only_trusted_inline_docs_nits_with_one_unfenced_description_fix_are_candidates(self):
+        inline = self.docs_finding()
+        fenced = "**Explanation:** Here is an example:\n\n```markdown\n" \
+                 "**Suggested fix:** Update the PR description.\n```\n\n"
+        self.assertTrue(gate.is_inline_description_candidate(inline, gate.trusted_logins()))
+        for name, comment in (
+                ("human", dict(inline, author="reviewer", author_type="User")),
+                ("untrusted bot", dict(inline, author="other[bot]")),
+                ("missing marker", dict(inline, body=inline["body"].removeprefix(f"{BOT_MARKER}\n"))),
+                ("missing footer", dict(inline, body=gate.strip_finding_footer(inline["body"]))),
+                ("code request", self.docs_finding("Remove the panic.")),
+                ("rustdoc", self.docs_finding("Update the description in the doc comment.")),
+                ("description then code", self.docs_finding("Update the PR description and add a regression test.")),
+                ("fenced example", self.docs_finding("Remove the panic.", explanation=fenced)),
+                ("multiple fix fields", self.docs_finding(self.PROSE_FIX + "\n**Suggested fix:** Add a test.")),
+                ("code reviewer", self.docs_finding(reviewer="architecture-reviewer")),
+                ("merged reporters", self.docs_finding(reviewer="docs-reviewer, maintainer-claude-reviewer")),
+                ("blocker", self.docs_finding(finding_id="Blocker1"))):
+            with self.subTest(name=name):
+                self.assertFalse(gate.is_inline_description_candidate(comment, gate.trusted_logins()))
+
+    def test_assess_keeps_scope_check_isolated_and_rejects_description_first_mixed_requests(self):
+        mixed = self.docs_finding("Mention in the description that it returns an error, and remove the panic.")
+        for name, comment, confirmed in (
+                ("description only", self.docs_finding(), ["inline-1"]),
+                ("mixed fix", mixed, []),
+                ("unrecognized ID", mixed, ["inline-404"]),
+                ("duplicate ID", mixed, ["inline-1", "inline-1"])):
+            with self.subTest(name=name), patch.object(gate, "source_excerpts", return_value={}), \
+                 patch.object(gate, "run_verifier", side_effect=[[self.PROSE_DECISION], confirmed]) as run, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                discussion = dict(self.discussion, body=self.PROSE_DECISION["quote"], comments=[comment])
+                result = gate.assess(discussion, self.PROSE_PATCH)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.args[2], {"inline-1": comment["body"]})
+                self.assertEqual(result is None, name == "description only")
+                if name == "mixed fix":
+                    self.assertIn("requires code evidence", result[1][0])
 
     def test_withdrawal_requires_a_later_comment_by_the_same_reviewer_in_the_same_thread(self):
         request = self.entry(1, "inline", path="a.rs", line=1)
