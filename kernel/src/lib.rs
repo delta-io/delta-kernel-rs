@@ -111,7 +111,7 @@ mod log_compaction;
 mod log_path;
 pub mod metrics;
 pub(crate) mod mumbling;
-pub mod parquet_read;
+mod parquet_read;
 pub mod partition;
 pub(crate) mod path_encoding;
 #[cfg(feature = "declarative-plans")]
@@ -1184,24 +1184,7 @@ pub trait ParquetHandler: AsAny {
         read_schema: SchemaRef,
         options: ParquetReadOptions,
     ) -> KernelResult<FileDataReadResultIterator> {
-        check_cancelled(options.cancellation_token())?;
-        options.validate(&read_schema)?;
-        if options.row_filter().is_some()
-            || options.row_selection().is_some()
-            || options.result_offset() != 0
-            || options.result_limit().is_some()
-            || options.output_schema().is_some()
-        {
-            return Err(KernelError::unsupported(
-                "Exact Parquet read options are not supported",
-            ));
-        }
-        self.read_parquet_files_with_cancellation(
-            std::slice::from_ref(file),
-            read_schema,
-            None,
-            options.cancellation_token().cloned(),
-        )
+        options.read_with_legacy_handler(self, file, read_schema)
     }
 
     /// Write data to a Parquet file at the specified URL.

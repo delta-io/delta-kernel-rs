@@ -24,6 +24,7 @@ use crate::parquet::arrow::arrow_reader::{
     RowFilter, RowSelection,
 };
 use crate::parquet::arrow::{ProjectionMask, RowNumber};
+use crate::parquet::errors::ParquetError;
 use crate::schema::{DataType as KernelDataType, SchemaRef, StructField, StructType};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::FoldWithOption as _;
@@ -67,7 +68,8 @@ impl ParquetReadRequest {
         })?;
         let reader = builder
             .fold_with(batch_size, ParquetRecordBatchReaderBuilder::with_batch_size)
-            .build()?;
+            .build()
+            .map_err(parquet_read_error)?;
         Ok(Box::new(reader.map(move |batch| {
             Ok(Box::new(finish(batch?)?) as Box<dyn EngineData>)
         })))
@@ -148,6 +150,26 @@ impl ParquetReadRequest {
                 &file_location,
             )
         }))
+    }
+}
+
+/// Recovers the original kernel error when Parquet propagates an Arrow row filter failure.
+#[internal_api]
+pub(crate) fn parquet_read_error(error: ParquetError) -> KernelError {
+    // The synchronous reader evaluates filters in build(), the async reader while polling.
+    let ParquetError::External(source) = error else {
+        return error.into();
+    };
+    let arrow = match source.downcast::<ArrowError>() {
+        Ok(error) => *error,
+        Err(source) => return ParquetError::External(source).into(),
+    };
+    let ArrowError::ExternalError(source) = arrow else {
+        return ParquetError::from(arrow).into();
+    };
+    match source.downcast::<KernelError>() {
+        Ok(error) => *error,
+        Err(source) => ParquetError::from(ArrowError::ExternalError(source)).into(),
     }
 }
 

@@ -5,8 +5,12 @@ use std::sync::Arc;
 
 use roaring::RoaringTreemap;
 
+use crate::cancellation::check_cancelled;
 use crate::schema::{DataType, SchemaRef, StructType};
-use crate::{CancellationTokenRef, KernelError, KernelResult, PredicateRef};
+use crate::{
+    CancellationTokenRef, FileDataReadResultIterator, FileMeta, KernelError, KernelResult,
+    ParquetHandler, PredicateRef, Result,
+};
 
 /// Eligible rows in original, zero-based physical file coordinates.
 ///
@@ -25,15 +29,17 @@ enum Selection {
 }
 
 impl FileRowSelection {
-    /// Selects ordered, disjoint half-open ranges. Rejects reversed or overlapping ranges.
-    pub fn from_ranges(ranges: impl IntoIterator<Item = Range<u64>>) -> KernelResult<Self> {
+    /// Selects ordered, disjoint half-open ranges.
+    /// Returns [`KernelError::MalformedRowSelection`] for reversed or overlapping ranges.
+    pub fn from_ranges(ranges: impl IntoIterator<Item = Range<u64>>) -> Result<Self> {
         let ranges: Vec<_> = ranges.into_iter().collect();
         let mut end = 0;
         for range in &ranges {
             if range.start < end || range.start > range.end {
-                return Err(KernelError::generic(
-                    "Row ranges must be ordered and disjoint",
-                ));
+                return Err(KernelError::MalformedRowSelection(
+                    "Row ranges must be ordered and disjoint".into(),
+                )
+                .into());
             }
             end = range.end;
         }
@@ -44,16 +50,17 @@ impl FileRowSelection {
     ///
     /// The mask must cover exactly `row_count` rows. Unused bits in the last byte must be zero.
     /// The declared count must equal the file's row count when read.
-    pub fn from_keep_mask(bytes: Vec<u8>, row_count: u64) -> KernelResult<Self> {
+    pub fn from_keep_mask(bytes: Vec<u8>, row_count: u64) -> Result<Self> {
         if bytes.len() as u64 != row_count.div_ceil(8)
             || (!row_count.is_multiple_of(8)
                 && bytes
                     .last()
                     .is_some_and(|last| last >> (row_count % 8) != 0))
         {
-            return Err(KernelError::generic(
-                "Keep mask length or padding is invalid",
-            ));
+            return Err(KernelError::MalformedRowSelection(
+                "Keep mask length or padding is invalid".into(),
+            )
+            .into());
         }
         Ok(Self(Selection::KeepMask {
             bytes: bytes.into(),
@@ -68,27 +75,28 @@ impl FileRowSelection {
     }
 
     /// Validates this selection against the file's row count without expanding it.
-    /// Rejects ranges or exclusions beyond `row_count`, and masks with a different row count.
+    /// Returns [`KernelError::InvalidSelectionVector`] for ranges or exclusions beyond `row_count`
+    /// or a mask with a different row count.
     pub fn validate(&self, row_count: u64) -> KernelResult<()> {
         match &self.0 {
             Selection::Ranges(ranges)
                 if ranges.last().is_some_and(|range| range.end > row_count) =>
             {
-                Err(KernelError::generic(
-                    "Row selection exceeds the file row count",
+                Err(KernelError::InvalidSelectionVector(
+                    "Row selection exceeds the file row count".into(),
                 ))
             }
             Selection::KeepMask {
                 row_count: mask_rows,
                 ..
-            } if *mask_rows != row_count => Err(KernelError::generic(
-                "Keep mask must cover the complete file",
-            )),
+            } if *mask_rows != row_count => Err(KernelError::InvalidSelectionVector(format!(
+                "Keep mask covers {mask_rows} rows but the file has {row_count}"
+            ))),
             Selection::Exclusions(exclusions)
                 if exclusions.max().is_some_and(|last| last >= row_count) =>
             {
-                Err(KernelError::generic(
-                    "Excluded row exceeds the file row count",
+                Err(KernelError::InvalidSelectionVector(
+                    "Excluded row exceeds the file row count".into(),
                 ))
             }
             _ => Ok(()),
@@ -278,6 +286,32 @@ impl ParquetReadOptions {
         }
         Ok(())
     }
+
+    pub(crate) fn read_with_legacy_handler(
+        self,
+        handler: &(impl ParquetHandler + ?Sized),
+        file: &FileMeta,
+        read_schema: SchemaRef,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        check_cancelled(self.cancellation_token())?;
+        self.validate(&read_schema)?;
+        if self.row_filter.is_some()
+            || self.row_selection.is_some()
+            || self.result_offset != 0
+            || self.result_limit.is_some()
+            || self.output_schema.is_some()
+        {
+            return Err(KernelError::unsupported(
+                "Exact Parquet read options are not supported",
+            ));
+        }
+        handler.read_parquet_files_with_cancellation(
+            std::slice::from_ref(file),
+            read_schema,
+            None,
+            self.cancellation_token,
+        )
+    }
 }
 
 fn validate_projection(read_schema: &StructType, output_schema: &StructType) -> KernelResult<()> {
@@ -417,16 +451,35 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::range(FileRowSelection::from_ranges(std::iter::once(0..13)).unwrap())]
+    #[case::excluded(FileRowSelection::from_exclusions(RoaringTreemap::from_iter([12])))]
+    #[case::short_mask(FileRowSelection::from_keep_mask(vec![0], 8).unwrap())]
+    #[case::long_mask(FileRowSelection::from_keep_mask(vec![0, 0], 16).unwrap())]
+    fn selections_reject_invalid_bounds(#[case] selection: FileRowSelection) {
+        let error = selection.validate(12).unwrap_err();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::InvalidSelectionVector(_)
+        ));
+    }
+
+    #[rstest]
+    #[case::overlap(FileRowSelection::from_ranges([4..8, 7..9]))]
+    #[case::padding(FileRowSelection::from_keep_mask(vec![255], 7))]
+    #[case::length(FileRowSelection::from_keep_mask(vec![], 1))]
+    fn selections_reject_invalid_ranges_and_masks(#[case] result: Result<FileRowSelection>) {
+        let crate::Error::Kernel(error) = result.unwrap_err() else {
+            panic!("Expected a kernel error");
+        };
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::MalformedRowSelection(_)
+        ));
+    }
+
     #[test]
-    fn selections_validate_bounds_and_preserve_live_tail() {
-        assert!(FileRowSelection::from_ranges(vec![4..8, 7..9]).is_err());
-        assert!(FileRowSelection::from_keep_mask(vec![255], 7).is_err());
-        assert!(FileRowSelection::from_keep_mask(vec![], 1).is_err());
-        assert!(
-            FileRowSelection::from_exclusions(RoaringTreemap::from_iter([12]))
-                .ranges(12)
-                .is_err()
-        );
+    fn exclusions_preserve_live_tail() {
         let selection = FileRowSelection::from_exclusions(RoaringTreemap::from_iter([0, 1, 4]));
         assert_eq!(
             selection.ranges(10).unwrap().collect::<Vec<_>>(),

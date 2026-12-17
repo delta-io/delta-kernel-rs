@@ -56,10 +56,10 @@ impl ParquetHandler for PlanBasedParquetHandler {
         read_schema: SchemaRef,
         options: ParquetReadOptions,
     ) -> KernelResult<FileDataReadResultIterator> {
-        let fallback = self.fallback.as_ref().ok_or_else(|| {
-            KernelError::unsupported("Exact Parquet reads require a fallback handler")
-        })?;
-        fallback.read_parquet_file_with_options(file, read_schema, options)
+        match &self.fallback {
+            Some(fallback) => fallback.read_parquet_file_with_options(file, read_schema, options),
+            None => options.read_with_legacy_handler(self, file, read_schema),
+        }
     }
 
     fn write_parquet_file(
@@ -126,8 +126,11 @@ mod tests {
     }
 
     #[rstest]
-    fn exact_read_uses_fallback_or_returns_unsupported(#[values(false, true)] with_fallback: bool) {
-        // GIVEN: Only the fallback handler can execute exact reads.
+    fn exact_read_requires_fallback_only_for_advanced_options(
+        #[values(false, true)] with_fallback: bool,
+        #[values(false, true)] filtered: bool,
+    ) {
+        // GIVEN: The executor supports plain reads. Only the fallback can filter rows.
         let dir = tempdir().unwrap();
         let (file, schema) =
             make_test_parquet_file(&dir.path().join("data.parquet"), &single_column_batch());
@@ -135,15 +138,19 @@ mod tests {
             Arc::new(SyncPlanExecutor::default()),
             with_fallback.then(|| SyncEngine::new().parquet_handler()),
         );
-        let options = ParquetReadOptions::default()
-            .with_row_filter(Arc::new(col!("value").gt(lit(1i64))))
-            .with_result_offset(1)
-            .with_result_limit(1);
-        // WHEN: Filter and skip one matching row.
+        let mut options = ParquetReadOptions::default();
+        if filtered {
+            options = options
+                .with_row_filter(Arc::new(col!("value").gt(lit(1i64))))
+                .with_result_offset(1)
+                .with_result_limit(1);
+        }
+
+        // WHEN: Read all rows or skip the first matching row.
         let result = handler.read_parquet_file_with_options(&file, schema, options);
 
         // THEN: Forward the complete request or reject it before returning rows.
-        if !with_fallback {
+        if filtered && !with_fallback {
             let error = result.err().unwrap();
             assert!(matches!(
                 error.without_backtrace(),
@@ -158,7 +165,7 @@ mod tests {
                 get_column!(batch, "value", Int64Array).values().to_vec()
             })
             .collect();
-        assert_eq!(values, vec![3]);
+        assert_eq!(values, if filtered { vec![3] } else { vec![1, 2, 3] });
     }
 
     #[test]

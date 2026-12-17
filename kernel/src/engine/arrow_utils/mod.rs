@@ -1812,8 +1812,10 @@ mod tests {
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use crate::parquet::arrow::parquet_to_arrow_schema;
     use crate::parquet::basic::{Encoding, Type as PhysicalType};
     use crate::parquet::file::metadata::ColumnChunkMetaData;
+    use crate::parquet::schema::parser::parse_message_type;
     use crate::parquet::schema::types::{SchemaDescriptor, Type};
     use crate::schema::{
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataKey,
@@ -3220,6 +3222,53 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[rstest]
+    fn skipped_list_view_counts_all_struct_leaves(#[values(false, true)] large: bool) {
+        let item = arrow_list_element(ArrowDataType::Struct(
+            vec![
+                ArrowField::new("p", ArrowDataType::Int32, true),
+                ArrowField::new("q", ArrowDataType::Int32, true),
+            ]
+            .into(),
+        ));
+        let list = if large {
+            ArrowDataType::LargeListView(item)
+        } else {
+            ArrowDataType::ListView(item)
+        };
+        let file = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", list, true),
+            ArrowField::new("b", ArrowDataType::Int32, true),
+        ]));
+        let (mask, _) =
+            get_requested_indices(&schema_ref! { nullable "b": INTEGER }, &file).unwrap();
+        assert_eq!(mask, [2]);
+    }
+
+    #[test]
+    fn leafless_parquet_group_is_planned_as_missing() {
+        // GIVEN: Only the sibling column has a physical leaf.
+        let group =
+            parse_message_type("message file { OPTIONAL group s {} OPTIONAL INT32 b; }").unwrap();
+        let descriptor = SchemaDescriptor::new(Arc::new(group));
+        let file = Arc::new(parquet_to_arrow_schema(&descriptor, None).unwrap());
+
+        // WHEN: The reader requests a child of the empty group and its sibling.
+        let schema = schema_ref! { nullable "s": { nullable "a": INTEGER }, nullable "b": INTEGER };
+        let (mask, order) = get_requested_indices(&schema, &file).unwrap();
+
+        // THEN: Arrow omits the empty group and the sibling remains the first leaf.
+        assert_eq!(mask, [0]);
+        let missing = schema.field("s").unwrap().try_into_arrow().unwrap();
+        assert_eq!(
+            order,
+            [
+                ReorderIndex::identity(1),
+                ReorderIndex::missing(0, Arc::new(missing))
+            ]
+        );
     }
 
     #[test]

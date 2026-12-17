@@ -76,7 +76,10 @@ fn reader_for(
     let (builder, finish) = request.configure(metadata, "file".into(), |metadata| {
         ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata)
     })?;
-    let batches = builder.with_batch_size(batch_size).build()?;
+    let batches = builder
+        .with_batch_size(batch_size)
+        .build()
+        .map_err(parquet_read_error)?;
     Ok(batches.map(move |batch| finish(batch?).map(Into::into)))
 }
 
