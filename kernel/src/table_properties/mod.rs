@@ -338,9 +338,11 @@ pub struct TableProperties {
     /// [CHECK constraints]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#check-constraints
     pub check_constraints: Vec<CheckConstraint>,
 
-    /// Unrecognized keys and non-retention properties whose values fail to parse, kept as
-    /// their original key/value pairs. Invalid retention values make [`Self::try_from_iter`]
-    /// return an error instead.
+    /// Unrecognized keys and unparsed non-retention values retained as raw key/value pairs.
+    ///
+    /// Invalid `delta.dataSkippingNumIndexedCols`, `delta.isolationLevel`, and
+    /// `delta.checkpointPolicy` values leave their typed fields unset and are excluded here.
+    /// Invalid retention values make [`Self::try_from_iter`] return an error.
     pub unknown_properties: HashMap<String, String>,
 }
 

@@ -15,8 +15,8 @@ use crate::table_features::ColumnMappingMode;
 impl TableProperties {
     /// Parses table properties from the key/value pairs in a metadata configuration.
     ///
-    /// Unrecognized keys, and recognized non-retention keys whose values fail to parse, are
-    /// kept in [`Self::unknown_properties`].
+    /// See [`Self::unknown_properties`] for the handling of unrecognized keys and invalid
+    /// non-retention values.
     ///
     /// # Errors
     ///

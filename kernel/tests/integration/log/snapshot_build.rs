@@ -860,19 +860,11 @@ async fn snapshot_and_history_validate_retention_properties(
             let Error::Kernel(kernel_error) = &error else {
                 panic!("unexpected {operation} error: {error}");
             };
-            // Commit-range APIs attach the commit version through their message wrapper.
-            if operation == "CDF" {
-                let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace()
-                else {
-                    panic!("unexpected CDF error: {error}");
-                };
-                assert_eq!(parse_error, expected);
-            } else {
-                let KernelError::Generic(message) = kernel_error.without_backtrace() else {
-                    panic!("unexpected {operation} error: {error}");
-                };
-                assert_eq!(message, &format!("commit v=1: {expected}"));
-            }
+            let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace()
+            else {
+                panic!("unexpected {operation} error: {error}");
+            };
+            assert_eq!(parse_error, expected, "{operation}");
         } else {
             result?;
         }

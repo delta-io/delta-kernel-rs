@@ -92,6 +92,7 @@ impl CommitAction {
             )?),
             (None, Some(metadata)) => {
                 // Partial ranges and descending iteration may not have a protocol.
+                // Still reject invalid retention properties before exposing the commit.
                 metadata.parse_table_properties()?;
                 None
             }
