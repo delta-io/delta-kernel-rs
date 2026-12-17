@@ -51,6 +51,17 @@ message ScanJsonNode {
   delta.kernel.schema.StructType schema = 3;
 }
 
+// Recursively lists files and reported directories beneath `base_url`. `relative_path` is a plain
+// decoded path relative to the base; `absolute_path` appends it to the decoded base while keeping
+// `scheme:[//authority]` verbatim. Paths are not URI-encoded. Directory rows have `is_dir = true`
+// and end in `/`. `last_modified` is the backend mtime, or i64::MAX when unavailable. Empty
+// directories are included when reported; ordering is unspecified. Filtering and URI encoding
+// are caller-owned.
+message ListFilesNode {
+  string base_url = 1;
+  delta.kernel.schema.StructType schema = 2;
+}
+
 message ValuesRow {
   repeated delta.kernel.expressions.Scalar values = 1;
 }
@@ -297,6 +308,8 @@ message Operator {
     SemiJoinNode semi_join = 9;
     InnerJoinNode inner_join = 14;
     PrefixSumNode prefix_sum = 12;
+    // Recursive directory listing source.
+    ListFilesNode list_files = 16;
     // Sinks (write nodes)
     WriteJsonNode write_json = 11;
     WriteParquetNode write_parquet = 13;
