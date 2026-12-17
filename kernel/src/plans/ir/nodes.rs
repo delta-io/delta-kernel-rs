@@ -4,6 +4,7 @@
 //! below.
 
 use std::collections::HashMap;
+use std::num::NonZero;
 use std::sync::{Arc, LazyLock};
 
 use derive_more::From;
@@ -12,12 +13,15 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
+use crate::file_uri::resolve_file_uri;
+use crate::plans::FileNamer;
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
     schema_ref,
 };
 use crate::table_properties::ParquetCompressionCodec;
 pub use crate::table_properties::ParquetDataPageFormat;
+use crate::uri_reference::scheme_len;
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -30,7 +34,7 @@ use crate::{FileMeta, KernelError, KernelResult};
 ///
 /// An operator that reshapes its rows (a source, projection, aggregation, inner join, or file
 /// scan) carries a `schema` field holding its output schema. File writes emit
-/// [`FILE_META_SCHEMA`] followed by any configured statistics; see [`StatsAgg`].
+/// [`FILE_META_SCHEMA`], followed by any configured statistics; see [`WriteParquet`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -59,10 +63,11 @@ pub enum Operator {
     UnionAll(UnionAll),
     WriteJson(WriteJson),
     WriteParquet(WriteParquet),
+    WriteMultiFileParquet(WriteMultiFileParquet),
 }
 
-/// File metadata returned by [`WriteJson`] and [`WriteParquet`]: the fully qualified `location`,
-/// `size` in bytes, and `last_modified` in milliseconds since the Unix epoch.
+/// File metadata returned by write nodes: the fully qualified `location`, `size` in bytes,
+/// and `last_modified` in milliseconds since the Unix epoch.
 pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "location": STRING,
     not_null "size": LONG,
@@ -95,9 +100,9 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// - Statistics must be computed before the destination is created or replaced, so that a
 ///   statistics error leaves the destination untouched. Otherwise a failed write could leave an
 ///   atomically created file, such as a commit, in place.
-/// - Behavior can be undefined if a single plan contains multiple writes to the same destination,
-///   because execution order is unspecified and executors may optimize away common table
-///   expressions.
+/// - Kernel will never emit a plan with distinct write nodes targeting the same destination.
+/// - All consumers of a shared write node must reuse its completed result, including after
+///   optimization. Consuming that node again must not repeat the write.
 ///
 /// # Ordering Example
 ///
@@ -260,16 +265,19 @@ impl WriteParquet {
     }
 }
 
-/// A named aggregate statistic produced by [`WriteJson`] or [`WriteParquet`].
+/// A named aggregate statistic produced by [`WriteJson`], [`WriteParquet`] or
+/// [`WriteMultiFileParquet`].
 ///
 /// A write returns its statistics after the file metadata, one column per statistic in list order.
-/// Each statistic covers all rows of every write input, using the usual [`Agg`] null semantics.
-/// Every present input must resolve the statistic to the same output field, including metadata.
+/// Single-file writes compute each statistic over all rows of every write input;
+/// [`WriteMultiFileParquet`] computes it over the rows of one output file group. Statistics use
+/// the usual [`Agg`] null semantics. Every present input must resolve the statistic to the same
+/// output field, including metadata.
 #[derive(Debug, Clone)]
 pub struct StatsAgg {
     /// Output column name.
     pub name: String,
-    /// Aggregate over all input rows.
+    /// Aggregate over the rows in each output file.
     pub agg: Agg,
 }
 
@@ -280,6 +288,144 @@ impl StatsAgg {
             name: name.into(),
             agg,
         }
+    }
+}
+
+/// Configures one write that can create multiple Parquet files beneath [`Self::base_url`].
+///
+/// The executor returns one row per completed file. Each row starts with the columns in
+/// [`FILE_META_SCHEMA`], followed by one column per entry in [`Self::stats_agg`], in list order.
+/// Each statistic covers only the rows written to that file.
+/// If the inputs yield no rows, the executor creates no files and returns no rows.
+///
+/// # Implementation Contract
+///
+/// - Each input batch must match `write_schema`, with the same input-matching rules as
+///   [`WriteParquet`]. A mismatch fails the write. Files completed before that batch may remain.
+/// - Each file contains at least one row and is created atomically without overwriting an existing
+///   object. Executors choose how to group rows using the soft row target. Output is not ordered.
+/// - A shared write node must execute only once per plan execution, including after optimization.
+///   All consumers receive the metadata and statistics for the same written files.
+/// - Invalid `FILE` values and a file's statistics must be evaluated before that file is written.
+///   Executors may evaluate every file before writing any.
+/// - Execution failures, including naming and storage errors, may leave completed files. Incomplete
+///   files must not be visible.
+///
+/// # Example
+///
+/// One valid execution with [`FileNamer::UuidParquet`] (`prefix: None`), a two-row target, and
+/// `COUNT(*) AS count, MIN(id) AS min_id` is:
+///
+/// ```text
+/// base_url: s3://out/
+///
+/// Input relation (batch marks the input batch boundaries):
+/// batch | id
+/// ------+---
+/// 1     | 1
+/// 1     | 2
+/// 2     | 3
+/// 2     | 4
+///
+/// Written files (<uuid-1> and <uuid-2> stand for generated UUIDs):
+/// location                  | id rows
+/// ---------------------------+--------
+/// s3://out/<uuid-1>.parquet | [1, 2]
+/// s3://out/<uuid-2>.parquet | [3, 4]
+///
+/// Output relation (FILE_META_SCHEMA followed by named statistics):
+/// location                  | size      | last_modified | count | min_id
+/// --------------------------+-----------+---------------+-------+-------
+/// s3://out/<uuid-1>.parquet | <bytes-1> | <time-1>      | 2     | 1
+/// s3://out/<uuid-2>.parquet | <bytes-2> | <time-2>      | 2     | 3
+/// ```
+#[derive(Debug, Clone)]
+pub struct WriteMultiFileParquet {
+    /// File descriptors followed by statistics. The final schema is resolved against the inputs by
+    /// [`PlanBuilder::write_multi_file_parquet`](crate::PlanBuilder::write_multi_file_parquet).
+    pub output_schema: SchemaRef,
+    /// Named aggregate statistics over each file's rows, in output-column order.
+    pub stats_agg: Vec<StatsAgg>,
+    /// Schema of the rows written to each Parquet file, including Parquet field IDs.
+    pub write_schema: SchemaRef,
+    /// Hierarchical directory URL ending in `/`, without a query or fragment.
+    pub base_url: Url,
+    /// Configures a fresh relative path for each emitted file; `base_url` owns the directory.
+    pub file_namer: FileNamer,
+    /// Soft row-count target; files may exceed it at batch boundaries. `None` sets no row target.
+    pub target_rows_per_file: Option<NonZero<u64>>,
+    /// Compression codec, with the same semantics as [`WriteParquet::compression_codec`].
+    pub compression_codec: Option<ParquetCompressionCodec>,
+    /// Data-page format, with the same semantics as [`WriteParquet::data_page_format`].
+    pub data_page_format: Option<ParquetDataPageFormat>,
+}
+
+impl WriteMultiFileParquet {
+    /// Creates a write configuration with the supplied naming strategy and per-file statistics.
+    /// The base URL must be hierarchical, end in `/`, and have no query or fragment.
+    /// Compression and data-page format default to engine policy.
+    pub fn try_new(
+        write_schema: SchemaRef,
+        base_url: Url,
+        file_namer: FileNamer,
+        stats_agg: impl CollectInto<Vec<StatsAgg>>,
+    ) -> crate::Result<Self> {
+        validate_base_url(&base_url)?;
+        let stats_agg = stats_agg.collect_into();
+        let output_schema = derive_write_output_schema(
+            &write_schema,
+            std::iter::empty(),
+            &stats_agg,
+            &FILE_META_SCHEMA,
+        )?;
+        Ok(Self {
+            output_schema,
+            stats_agg,
+            write_schema,
+            base_url,
+            file_namer,
+            target_rows_per_file: None,
+            compression_codec: None,
+            data_page_format: None,
+        })
+    }
+
+    /// Generates a fresh validated output file URL beneath [`Self::base_url`].
+    ///
+    /// The generated name must be a nonempty relative path without a scheme, query, or fragment,
+    /// resolving beneath `base_url`.
+    pub fn generate_file_url(&self) -> KernelResult<Url> {
+        let file_name = self.file_namer.next_path()?;
+        let invalid = |cause: &str| {
+            KernelError::unsupported_file_uri(format!(
+                "WriteMultiFileParquet requires a nonempty relative file path beneath its base \
+                 URL {}, without a query or fragment; generated name {file_name} is invalid: \
+                 {cause}",
+                self.base_url
+            ))
+        };
+        if scheme_len(&file_name).is_some() || file_name.contains(['?', '#']) {
+            return Err(invalid("name must not have a scheme, query, or fragment"));
+        }
+        resolve_file_uri(&self.base_url, &file_name).map_err(|err| invalid(&err.to_string()))
+    }
+
+    /// Sets the soft row-count target for each file.
+    pub fn with_target_rows_per_file(mut self, target_rows_per_file: NonZero<u64>) -> Self {
+        self.target_rows_per_file = Some(target_rows_per_file);
+        self
+    }
+
+    /// Sets the compression codec, leaving compression levels to the engine.
+    pub fn with_compression_codec(mut self, codec: ParquetCompressionCodec) -> Self {
+        self.compression_codec = Some(codec);
+        self
+    }
+
+    /// Sets the format of data pages.
+    pub fn with_data_page_format(mut self, format: ParquetDataPageFormat) -> Self {
+        self.data_page_format = Some(format);
+        self
     }
 }
 
@@ -1704,6 +1850,21 @@ impl InnerJoin {
 #[derive(Debug, Clone)]
 pub struct UnionAll;
 
+/// Errors unless `base_url` is a hierarchical directory URL ending in `/`, without a query or
+/// fragment. Shared by construction-time and plan-build-time validation.
+pub(crate) fn validate_base_url(base_url: &Url) -> KernelResult<()> {
+    if base_url.cannot_be_a_base()
+        || !base_url.path().ends_with('/')
+        || base_url.query().is_some()
+        || base_url.fragment().is_some()
+    {
+        return Err(KernelError::generic(
+            "WriteMultiFileParquet base URL must be hierarchical, end in `/`, \
+             and have no query or fragment",
+        ));
+    }
+    Ok(())
+}
 /// Resolves descriptor and statistic fields, requiring consistent statistics across inputs.
 pub(crate) fn derive_write_output_schema<'a>(
     input_schema: &SchemaRef,
