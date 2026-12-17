@@ -8,7 +8,7 @@ from typing import Literal
 
 from omnigent_client import tool
 
-Repository = Literal["pr", "delta", "guidance", "patch"]
+Repository = Literal["pr", "delta", "iceberg", "guidance", "patch"]
 
 
 def _implementation():
@@ -31,7 +31,7 @@ def search_source_code(
     """Search source text for a fixed, case-sensitive string.
 
     Args:
-        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        repository: PR checkout, Delta reference, Iceberg spec reference, trusted guidance or effective PR patch.
         query: Fixed text to find; regular expressions are not accepted.
         path: Optional repository-relative file or directory. Patch exposes only pr_diff.txt.
         max_results: Maximum matching lines to return, from 1 through 500.

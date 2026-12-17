@@ -13,6 +13,7 @@ do not cover.
   project context and diff plus the bounded read-only PR source tools when needed
 - **Delta protocol spec** - the source of truth; cross-check `PROTOCOL.md` in the read-only Delta checkout without retrieving external content
 - **delta-spark** - use the read-only Delta checkout through the source tools to cross-reference implementation behavior and protocol RFCs
+- **Iceberg V4 spec** - use the read-only Iceberg spec checkout (`repository: iceberg`, specifically `format/spec.md`) through the source tools to cross-check Iceberg V4 specification requirements when reviewing `content_tree`, adaptive metadata, or `icebergNativeV4` changes without retrieving external content
 
 ## Your Review Process
 
