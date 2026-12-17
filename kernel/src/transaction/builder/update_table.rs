@@ -175,15 +175,28 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// # Supported changes
     ///
+    /// - Add nullable columns.
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
     /// A field that stays must have the same metadata as in the current schema, for example the
     /// same comment, default value, and `delta.typeChanges`.
     ///
+    /// # New fields
+    ///
+    /// A new field must have its column mapping ID and physical name. The ID must be larger than
+    /// `delta.columnMapping.maxColumnId`. Kernel raises `maxColumnId` to cover the new IDs. The
+    /// physical name must not be used by the current schema or by row tracking. The caller must
+    /// also make sure that no older version of the table used it, because Kernel does not check
+    /// this. If a new field uses the physical name of a dropped column, it can read the old data
+    /// of that column.
+    ///
+    /// A new field, and each field nested in it, cannot have defaults, generation expressions,
+    /// identity, invariants, nested IDs, or `delta.typeChanges`.
+    ///
     /// # Temporary limitations
     ///
-    /// Adds, drops, renames, and type changes are rejected.
+    /// Drops, renames, and type changes are rejected.
     ///
     /// # Table feature limitations
     ///
@@ -215,8 +228,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// their original key casing. Recognized config-only `delta.*` keys are rewritten to their
     /// canonical form and value-validated during [`build`](Self::build). When a call sets
     /// `delta.logRetentionDuration` or `delta.deletedFileRetentionDuration`, `build` also rejects
-    /// the update if the resulting log retention is shorter than deleted-file retention (absent
-    /// keys use the protocol defaults) or if a stored retention value cannot be parsed.
+    /// the update if the resulting log retention is shorter in whole milliseconds than deleted-file
+    /// retention (absent keys use the protocol defaults). Invalid retention values return
+    /// [`KernelError::ParseIntervalError`], preserving the property, raw value, and parser reason.
     ///
     /// When a property change needs protocol support the table lacks, [`build`](Self::build) adds
     /// that support to the transaction. For example, `delta.enableDeletionVectors=true` adds the
@@ -1608,14 +1622,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn with_table_properties_added_rejects_incompatible_retention_durations() -> Result<()> {
+    #[rstest]
+    #[case::single_component("interval 1 days", "interval 7 days")]
+    #[case::compound("interval 7 days", "interval 7 days 24 hours")]
+    fn with_table_properties_added_rejects_incompatible_retention_durations(
+        #[case] log: &str,
+        #[case] deleted: &str,
+    ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let error = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([
-                ("delta.logRetentionDuration", "interval 1 days"),
-                ("delta.deletedFileRetentionDuration", "interval 7 days"),
+                (LOG_RETENTION_DURATION, log),
+                (DELETED_FILE_RETENTION_DURATION, deleted),
             ])
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
             .unwrap_err();
