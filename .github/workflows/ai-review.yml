@@ -367,6 +367,17 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
+      - name: Check out Iceberg spec reference
+        if: steps.creds.outputs.available == 'true'
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          repository: apache/iceberg
+          ref: main
+          path: .iceberg-spec
+          sparse-checkout: format
+          persist-credentials: false
+          fetch-depth: 1
+
       - name: Set up Python
         if: steps.creds.outputs.available == 'true'
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
@@ -700,6 +711,7 @@ jobs:
               os.environ["PR_PATCH_FILE"] = str(patch_probe)
               os.environ["PR_SOURCE_ROOT"] = source_root
               os.environ["DELTA_SOURCE_ROOT"] = source_root
+              os.environ["ICEBERG_SOURCE_ROOT"] = source_root
               # Probe the deployed tool subprocesses without counting synthetic reviewer activity.
               probe_events = source_path / "probe.jsonl"
               os.environ["REVIEW_METRICS"] = str(probe_events)
@@ -1186,6 +1198,7 @@ jobs:
         env:
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
           DELTA_SOURCE_ROOT: ${{ github.workspace }}/.delta-oss
+          ICEBERG_SOURCE_ROOT: ${{ github.workspace }}/.iceberg-spec
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           MODEL: ${{ vars.MODEL }}
           PR_SOURCE_ROOT: ${{ github.workspace }}/pr

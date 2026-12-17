@@ -27,7 +27,7 @@ class SourceContextTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.roots = {}
         env = {}
-        for repository in ("pr", "delta", "guidance"):
+        for repository in ("pr", "delta", "iceberg", "guidance"):
             root = self.root / repository
             root.mkdir()
             self.roots[repository] = root
@@ -259,6 +259,26 @@ class SourceContextTest(unittest.TestCase):
             "Error: source line 1 exceeds",
             self.source_context.read_source_file("guidance", "wide.md"),
         )
+
+    def test_iceberg_reference_is_readable_and_wired_in_workflow(self):
+        # GIVEN: an Iceberg format spec file inside the configured ICEBERG_SOURCE_ROOT.
+        spec = self.roots["iceberg"] / "format" / "spec.md"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("# Iceberg Table Spec V4\n", encoding="utf-8")
+
+        # WHEN: listing, searching, and reading via repository="iceberg".
+        listed = self.source_context.list_source_files("iceberg", "format")
+        found = self.source_context.search_source_code("iceberg", "V4", "format")
+        read = self.source_context.read_source_file("iceberg", "format/spec.md")
+
+        # THEN: all three tools access the bounded iceberg checkout and ai-review.yml wires it.
+        self.assertIn("format/spec.md", listed)
+        self.assertIn("format/spec.md:1: # Iceberg Table Spec V4", found)
+        self.assertIn("1\t# Iceberg Table Spec V4", read)
+        workflow = (Path(__file__).parents[2] / "workflows" / "ai-review.yml").read_text()
+        self.assertIn("repository: apache/iceberg", workflow)
+        self.assertIn("sparse-checkout: format", workflow)
+        self.assertIn("ICEBERG_SOURCE_ROOT: ${{ github.workspace }}/.iceberg-spec", workflow)
 
     def test_oversized_line_in_mid_file_can_be_skipped(self):
         path = self.roots["guidance"] / "wide.md"
