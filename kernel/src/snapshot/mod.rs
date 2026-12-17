@@ -710,12 +710,13 @@ impl Snapshot {
     /// Appends the newly committed file to this snapshot's log segment and bumps the version,
     /// producing a post-commit snapshot without a full log replay from storage.
     ///
-    /// The `crc_delta` captures the CRC-relevant changes from the committed transaction
-    /// (file stats, domain metadata, ICT, etc.). If this snapshot had a CRC at its version,
-    /// the delta is applied to produce a precomputed in-memory CRC for the new version,
-    /// avoiding re-reading metadata from storage. A stale base is carried forward unchanged;
-    /// no CRC stays no CRC. CREATE TABLE handles CRC construction separately in
-    /// `Transaction::into_committed`.
+    /// `table_configuration` supplies the committed protocol and metadata, including any schema
+    /// or property changes. Its version is advanced to the committed version.
+    ///
+    /// When `crc_delta` is provided and this snapshot has a CRC at its version, the delta advances
+    /// that CRC to the committed version. Otherwise, any base CRC is carried forward unchanged
+    /// and metadata reads replay the log as needed. CREATE TABLE handles CRC construction
+    /// separately in `Transaction::into_committed`.
     ///
     /// `checkpoint_action` is the `checkpoint` action the commit wrote, if any; it becomes the
     /// post-commit snapshot's latest checkpoint action. Without one, the latest action is unchanged
@@ -723,7 +724,8 @@ impl Snapshot {
     pub(crate) fn new_post_commit(
         &self,
         commit: ParsedLogPath,
-        crc_delta: CrcDelta,
+        table_configuration: &TableConfiguration,
+        crc_delta: Option<CrcDelta>,
         #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
     ) -> Result<Self> {
         require!(
@@ -744,27 +746,26 @@ impl Snapshot {
             )))
         );
 
-        let new_table_configuration = TableConfiguration::new_post_commit(
-            self.table_configuration(),
-            new_version,
-            crc_delta.metadata.clone(),
-            crc_delta.protocol.clone(),
-        )?;
+        let new_table_configuration =
+            TableConfiguration::new_post_commit(table_configuration, new_version, None, None)?;
 
         let new_log_segment = self.log_segment.new_with_commit_appended(commit)?;
 
-        // The transaction wrote this value into the new commit's commitInfo.
+        // Without a delta, the committed lastManifestCommit must be resolved from the log.
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        let last_manifest_commit =
-            LastManifestCommitResolution::Resolved(crc_delta.last_manifest_commit.clone());
+        let last_manifest_commit = crc_delta
+            .as_ref()
+            .map_or(LastManifestCommitResolution::Unresolved, |delta| {
+                LastManifestCommitResolution::Resolved(delta.last_manifest_commit.clone())
+            });
 
         // `crc_delta` covers what the transaction committed, so it advances an at-version CRC;
         // a stale base is carried forward unadvanced.
-        let new_crc = match self.crc_at_version() {
-            Some(base) => Some(Arc::new(
-                base.as_ref().clone().apply(crc_delta, new_version),
-            )),
-            None => self.base_crc().cloned(),
+        let new_crc = match (self.crc_at_version(), crc_delta) {
+            (Some(base), Some(delta)) => {
+                Some(Arc::new(base.as_ref().clone().apply(delta, new_version)))
+            }
+            _ => self.base_crc().cloned(),
         };
 
         let new_crc = Self::validate_configuration_and_crc(
@@ -4014,78 +4015,83 @@ mod tests {
         assert_eq!(snap.version(), 2);
     }
 
-    #[test]
-    fn test_new_post_commit_simple() {
-        // GIVEN
+    #[rstest]
+    fn test_new_post_commit_simple(#[values(false, true)] with_crc_delta: bool) {
+        // GIVEN: A snapshot without a CRC and an optional delta for the next commit.
         let path = std::fs::canonicalize(PathBuf::from("./tests/data/basic_partitioned/")).unwrap();
         let url = url::Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
         let base_snapshot = Snapshot::builder_for(url.clone()).build(&engine).unwrap();
         let next_version = base_snapshot.version() + 1;
 
-        // WHEN
+        // WHEN: The commit is appended without reading it from storage.
         let fake_new_commit = ParsedLogPath::create_parsed_published_commit(&url, next_version);
         let post_commit_snapshot = base_snapshot
             .new_post_commit(
                 fake_new_commit,
-                CrcDelta::default(),
+                base_snapshot.table_configuration(),
+                with_crc_delta.then(CrcDelta::default),
                 #[cfg(feature = "adaptive-metadata-in-dev")]
                 None,
             )
             .unwrap();
 
-        // THEN
+        // THEN: Both paths advance the snapshot without inventing a CRC.
         assert_eq!(post_commit_snapshot.version(), next_version);
         assert_eq!(post_commit_snapshot.log_segment().end_version, next_version);
+        assert!(post_commit_snapshot.is_built_as_latest());
+        assert!(post_commit_snapshot.base_crc().is_none());
     }
 
-    // A post-commit snapshot built from a parent holding a stale base (not an at-version CRC)
-    // keeps that base rather than dropping it: the single-commit delta can't advance it, but
-    // retaining it lets a later write reuse the parsed CRC.
-    #[test]
-    fn test_new_post_commit_from_stale_base_keeps_base() {
+    #[rstest]
+    fn test_new_post_commit_advances_crc_only_with_delta_and_current_base(
+        #[values(0, 1)] crc_version: Version,
+        #[values(false, true)] with_crc_delta: bool,
+    ) {
+        // GIVEN: A version-one snapshot with a stale or current CRC.
         let path =
             std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
         let url = url::Url::from_directory_path(path).unwrap();
         let engine = SyncEngine::new();
 
-        // Rebuild the v1 snapshot so it holds a stale CRC@0 (base only, not at-version).
         let built = Snapshot::builder_for(url.clone())
             .at_version(1)
             .build(&engine)
             .unwrap();
-        let stale_crc = Arc::new(Crc {
-            version: 0,
+        let base_crc = Arc::new(Crc {
+            version: crc_version,
             ..Default::default()
         });
         let parent = Snapshot::new_with_crc(
             built.log_segment().clone(),
             built.table_configuration().clone(),
-            Some(stale_crc),
+            Some(base_crc.clone()),
             false, /* built_as_latest */
             false, /* skipped_new_checkpoints */
         )
         .unwrap();
-        assert!(parent.crc_at_version().is_none());
-        assert_eq!(parent.base_crc().map(|c| c.version), Some(0));
-
+        // WHEN: The next commit is appended with or without a CRC delta.
         let commit = ParsedLogPath::create_parsed_published_commit(&url, 2);
         let post = parent
             .new_post_commit(
                 commit,
-                CrcDelta::default(),
+                parent.table_configuration(),
+                with_crc_delta.then(CrcDelta::default),
                 #[cfg(feature = "adaptive-metadata-in-dev")]
                 None,
             )
             .unwrap();
 
+        // THEN: Only a delta on a current CRC can advance it; other cases retain the replay base.
         assert_eq!(post.version(), 2);
-        assert!(post.crc_at_version().is_none());
-        assert_eq!(
-            post.base_crc().map(|c| c.version),
-            Some(0),
-            "the stale base must be carried forward, not dropped"
-        );
+        if with_crc_delta && crc_version == 1 {
+            assert_eq!(post.crc_at_version().unwrap().version, 2);
+        } else {
+            assert!(post.crc_at_version().is_none());
+            assert!(Arc::ptr_eq(post.base_crc().unwrap(), &base_crc));
+        }
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        assert_eq!(post.last_manifest_commit.get().is_some(), with_crc_delta);
     }
 
     #[test]

@@ -1388,7 +1388,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Translates a commit response, retaining the transaction on recoverable failures.
     /// File statistics are computed only when the committer reports success. Without statistics,
-    /// the result contains maintenance counts but no post-commit snapshot.
+    /// the post-commit snapshot retains any base CRC without advancing it.
     fn translate_commit_result(
         self,
         commit_response: KernelResult<CommitResponse>,
@@ -1475,46 +1475,44 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let parsed_commit = ParsedLogPath::parse_commit(file_meta)?;
         let commit_version = parsed_commit.version;
         let post_commit_stats = self.compute_post_commit_stats();
-        let post_commit_snapshot = match crc_delta {
-            Some(crc_delta) => {
-                let snapshot = match &self.read_snapshot_opt {
-                    Some(snap) => snap.new_post_commit(
-                        parsed_commit,
-                        crc_delta,
-                        #[cfg(feature = "adaptive-metadata-in-dev")]
-                        checkpoint_action,
-                    )?,
-                    None => {
-                        let log_root = self
-                            .effective_table_config
-                            .table_root()
-                            .join("_delta_log/")
-                            .map_err(KernelError::from)?;
-                        let log_segment =
-                            LogSegment::new_for_version_zero(log_root, parsed_commit)?;
-                        let crc = crc_delta.into_complete_crc(0).ok_or_else(|| {
+        let post_commit_snapshot = match &self.read_snapshot_opt {
+            Some(snapshot) => snapshot.new_post_commit(
+                parsed_commit,
+                &self.effective_table_config,
+                crc_delta,
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                checkpoint_action,
+            )?,
+            None => {
+                let log_root = self
+                    .effective_table_config
+                    .table_root()
+                    .join("_delta_log/")
+                    .map_err(KernelError::from)?;
+                let log_segment = LogSegment::new_for_version_zero(log_root, parsed_commit)?;
+                let crc = crc_delta
+                    .map(|delta| {
+                        delta.into_complete_crc(0).ok_or_else(|| {
                             KernelError::internal_error(
                                 "CREATE TABLE CRC delta is missing protocol or metadata",
                             )
-                        })?;
-                        Snapshot::new_with_crc(
-                            log_segment,
-                            self.effective_table_config,
-                            Some(Arc::new(crc)),
-                            true,  /* built_as_latest */
-                            false, /* skipped_new_checkpoints */
-                        )?
-                    }
-                };
-                Some(Arc::new(snapshot))
+                        })
+                    })
+                    .transpose()?;
+                Snapshot::new_with_crc(
+                    log_segment,
+                    self.effective_table_config,
+                    crc.map(Arc::new),
+                    true,  /* built_as_latest */
+                    false, /* skipped_new_checkpoints */
+                )?
             }
-            None => None,
         };
 
         Ok(CommittedTransaction {
             commit_version,
             post_commit_stats,
-            post_commit_snapshot,
+            post_commit_snapshot: Some(Arc::new(post_commit_snapshot)),
         })
     }
 
@@ -1614,7 +1612,7 @@ pub struct PostCommitStats {
 ///
 /// The commit result can be one of the following:
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
-///   in the future a post-commit snapshot can be obtained from the committed transaction.
+///   a post-commit snapshot can be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
 ///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
 ///   create new txn)
@@ -4098,7 +4096,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::commit("00000000000000000042.json", Some(42))]
+    #[case::commit("00000000000000000001.json", Some(1))]
+    #[case::staged_commit(
+        "_staged_commits/00000000000000000001.550e8400-e29b-41d4-a716-446655440000.json",
+        Some(1)
+    )]
+    #[case::nonconsecutive_commit("00000000000000000042.json", None)]
     #[case::invalid_path("invalid.json", None)]
     #[case::checkpoint("00000000000000000042.checkpoint.parquet", None)]
     fn commits_without_file_stats_use_committer_metadata(
@@ -4117,7 +4120,9 @@ mod tests {
             size: 0,
         };
 
-        // WHEN: Commit metadata is translated without constructing a snapshot.
+        let expected_location = file_meta.location.clone();
+
+        // WHEN: Commit metadata is translated without a CRC delta.
         let result = txn.into_committed(
             file_meta,
             None,
@@ -4125,11 +4130,24 @@ mod tests {
             None,
         );
 
-        // THEN: Valid commit paths determine the version; invalid or non-commit paths fail.
+        // THEN: Consecutive commits produce a snapshot; invalid paths and version gaps fail.
         if let Some(expected_version) = expected_version {
             let committed = result?;
             assert_eq!(committed.commit_version(), expected_version);
-            assert!(committed.post_commit_snapshot().is_none());
+            let snapshot = committed.post_commit_snapshot().unwrap();
+            assert_eq!(snapshot.version(), expected_version);
+            assert!(snapshot.is_built_as_latest());
+            assert_eq!(
+                snapshot
+                    .log_segment()
+                    .listed
+                    .latest_commit_file
+                    .as_ref()
+                    .unwrap()
+                    .location
+                    .location,
+                expected_location,
+            );
         } else {
             assert!(result.is_err());
         }

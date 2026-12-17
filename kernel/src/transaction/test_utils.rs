@@ -75,7 +75,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         state: &Self::State,
     ) -> KernelResult<()>;
 
-    /// Reloads the committed version for assertions shared by both execution modes.
+    /// Checks the post-commit snapshot against a reload and returns it for further assertions.
     fn commit_and_reload<S: std::fmt::Debug + 'static>(
         &self,
         txn: Transaction<S, Self>,
@@ -87,9 +87,18 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         let committed = self
             .commit(txn, engine, committer, state)?
             .unwrap_committed();
-        Snapshot::builder_for(root)
+        let snapshot = committed
+            .post_commit_snapshot()
+            .expect("commits must return a post-commit snapshot")
+            .clone();
+        let reloaded = Snapshot::builder_for(root)
             .at_version(committed.commit_version())
-            .build(engine)
+            .build(engine)?;
+        assert_eq!(
+            snapshot.table_configuration(),
+            reloaded.table_configuration()
+        );
+        Ok(snapshot)
     }
 
     /// Commits in the selected mode, preserving recoverable outcomes for the caller.
@@ -133,29 +142,6 @@ impl TransactionTestHelper for Imperative {
     ) -> KernelResult<()> {
         txn.stage_file_removals(metadata);
         Ok(())
-    }
-
-    fn commit_and_reload<S: std::fmt::Debug + 'static>(
-        &self,
-        txn: Transaction<S, Self>,
-        engine: &dyn Engine,
-        committer: &dyn Committer,
-        state: &Self::State,
-    ) -> Result<SnapshotRef> {
-        let root = txn.effective_table_config.table_root().clone();
-        let committed = self
-            .commit(txn, engine, committer, state)?
-            .unwrap_committed();
-        let snapshot = committed
-            .post_commit_snapshot()
-            .expect("imperative commits must return a post-commit snapshot")
-            .clone();
-        let reloaded = Snapshot::builder_for(root)
-            .at_version(committed.commit_version())
-            .build(engine)?;
-        assert_eq!(snapshot.version(), reloaded.version());
-        assert_eq!(snapshot.schema(), reloaded.schema());
-        Ok(snapshot)
     }
 
     fn commit<S: 'static>(
