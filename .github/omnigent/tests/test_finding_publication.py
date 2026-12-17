@@ -131,7 +131,7 @@ class FindingPublicationTest(unittest.TestCase):
                 self.assertEqual(len(github.inline), len(findings))
                 self.assertEqual(len(github.issues), 1)
                 for body in (github.issues[0]["body"], check):
-                    self.assertIn("## Out of scope / existing issues", body)
+                    self.assertIn("## Out of scope / existing issues", body.splitlines())
                     self.assertIn("OutOfScope 1 (Should Fix)", body)
                     self.assertEqual(body.count(note["body"]), 1)
                     self.assertEqual(body.count("One existing issue."), 1)

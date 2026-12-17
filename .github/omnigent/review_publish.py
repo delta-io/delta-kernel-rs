@@ -176,7 +176,7 @@ def format_out_of_scope(notes: list[dict[str, str]]) -> str:
     """Render existing issues separately from the findings that receive their own comments."""
     if not notes:
         return ""
-    parts = [f"## Out of scope / existing issues ({len(notes)})"]
+    parts = ["## Out of scope / existing issues"]
     for note in notes:
         number = note["id"].removeprefix("OutOfScope")
         parts.append(f"### OutOfScope {number} ({note['severity']})\n\n{note['body']}")
