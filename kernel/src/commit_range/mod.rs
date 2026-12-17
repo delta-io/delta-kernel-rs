@@ -1179,6 +1179,66 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::partial_ascending(CommitOrdering::AscendingOrder, 1, false)]
+    #[case::descending(CommitOrdering::DescendingOrder, 0, false)]
+    #[case::seeded_descending(CommitOrdering::DescendingOrder, 0, true)]
+    #[tokio::test]
+    async fn test_commits_validate_retention_without_protocol(
+        #[case] ordering: CommitOrdering,
+        #[case] start_version: Version,
+        #[case] with_snapshot: bool,
+        #[values(
+            "delta.logRetentionDuration",
+            "delta.deletedFileRetentionDuration",
+            "delta.setTransactionRetentionDuration"
+        )]
+        key: &str,
+        #[values(false, true)] valid: bool,
+    ) {
+        // GIVEN: v1 changes only metadata, with the protocol outside the range or later in
+        // iteration.
+        let value = if valid {
+            "interval 1 day 1 nanosecond"
+        } else {
+            "interval 30 days foo"
+        };
+        let mut metadata: serde_json::Value = serde_json::from_str(VALID_METADATA_LINE).unwrap();
+        metadata["metaData"]["configuration"][key] = value.into();
+        let v0 = format!("{VALID_PROTOCOL_LINE}\n{VALID_METADATA_LINE}");
+        let v1 = metadata.to_string();
+        let (engine, table_root) =
+            engine_with_commits(&[(0, &v0), (1, &v1), (2, VALID_METADATA_LINE)]).await;
+        let snapshot = with_snapshot.then(|| {
+            Snapshot::builder_for(table_root)
+                .at_version(2)
+                .build(engine.as_ref())
+                .unwrap()
+        });
+        let range = CommitRange::builder_for(table_root, start_version)
+            .with_end_version(2)
+            .with_ordering(ordering)
+            .build(engine.as_ref())
+            .unwrap();
+
+        // WHEN: iteration encounters v1 without a protocol to build a full table configuration.
+        let result = drain_commits(&range, engine, snapshot, &[DeltaAction::Metadata]);
+
+        // THEN: every retention key is validated with version context, and stored nanos remain
+        // valid.
+        if valid {
+            result.unwrap();
+        } else {
+            assert_result_error_with_message(
+                result,
+                &format!(
+                    "commit v=1: Invalid value '{value}' for table property '{key}': \
+                     Unable to parse 'foo' as a number"
+                ),
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_commits_descending_validates_each_commit_independently() {
         let v0 = format!("{}\n{}", UNSUPPORTED_PROTOCOL_LINE, VALID_METADATA_LINE,);

@@ -1420,6 +1420,7 @@ mod tests {
     use crate::expressions::{Predicate as Pred, StructData};
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
+    use crate::table_properties::LOG_RETENTION_DURATION;
     use crate::unit_test_utils::adaptive_metadata_fixtures::checkpoint_action_with_root;
     use crate::unit_test_utils::shaped_parquet::{self, ReadShape};
     use crate::unit_test_utils::{TestCancellationToken, assert_result_error_with_message};
@@ -3876,6 +3877,27 @@ mod tests {
     /// The Delta stats schema of the checkpoint's `id` column (physically `phys_id`).
     fn phys_id_stats_schema() -> StructType {
         delta_stats_schema("phys_id", DataType::LONG)
+    }
+
+    #[test]
+    fn stats_read_ignores_unrelated_retention_errors() {
+        // GIVEN: valid name-based column mapping and an unrelated malformed retention property.
+        let mut checkpoint = checkpoint_action_with_root(ROOT_PATH, 1, 1).unwrap();
+        checkpoint.metadata = checkpoint
+            .metadata
+            .with_configuration_entry(COLUMN_MAPPING_MODE, "name")
+            .with_configuration_entry(LOG_RETENTION_DURATION, "interval 30 days foo");
+        let schema = phys_id_stats_schema();
+        let request = AmtStatsRequest::new(&schema, None, &HashSet::new());
+
+        // WHEN: stats planning resolves the physical column names and field IDs.
+        let stats = StatsRead::try_new(&checkpoint, &request).unwrap();
+
+        // THEN: the mapped stats schema is built without validating unrelated properties.
+        assert_eq!(stats.schema.as_ref(), &schema);
+        let expected_stats =
+            StructType::new_unchecked([x_full_stats().field("x").unwrap().with_name("phys_id")]);
+        assert_eq!(stats.content_stats, Some(expected_stats));
     }
 
     /// Writes a root of two `DataManifest` entries whose `phys_id` stats are `[1, 9]` and

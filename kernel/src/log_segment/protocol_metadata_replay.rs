@@ -1464,6 +1464,8 @@ mod tests {
         use crate::actions::{Metadata, Protocol};
         use crate::metrics::ProtocolMetadataSource;
         #[cfg(feature = "adaptive-metadata-in-dev")]
+        use crate::table_properties::{ENABLE_IN_COMMIT_TIMESTAMPS, LOG_RETENTION_DURATION};
+        #[cfg(feature = "adaptive-metadata-in-dev")]
         use crate::unit_test_utils::adaptive_metadata_fixtures::{
             minimal_checkpoint_action, pointer,
         };
@@ -1539,6 +1541,41 @@ mod tests {
                 merged.metadata,
                 Some((expected_version, metadata(expected_writer_version)))
             );
+        }
+
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        #[rstest]
+        #[case::enabled(true, Some("true"), true)]
+        #[case::disabled(true, Some("false"), false)]
+        #[case::missing_property(true, None, false)]
+        #[case::uppercase(true, Some("TRUE"), false)]
+        #[case::whitespace(true, Some(" true "), false)]
+        #[case::missing_feature(false, Some("true"), false)]
+        fn ict_detection_ignores_unrelated_retention_errors(
+            #[case] with_feature: bool,
+            #[case] value: Option<&str>,
+            #[case] expected: bool,
+        ) {
+            // GIVEN: replay metadata has malformed retention alongside an optional ICT setting.
+            let mut candidate = candidate(2, Some(0), Some(0));
+            if with_feature {
+                candidate.protocol = Some((
+                    0,
+                    Protocol::try_new_modern(None::<&str>, ["inCommitTimestamp"]).unwrap(),
+                ));
+            }
+            let mut metadata = metadata(2)
+                .with_configuration_entry(LOG_RETENTION_DURATION, "interval 30 days foo");
+            if let Some(value) = value {
+                metadata = metadata.with_configuration_entry(ENABLE_IN_COMMIT_TIMESTAMPS, value);
+            }
+            candidate.metadata = Some((0, metadata));
+
+            // WHEN: replay checks whether in-commit timestamps are enabled.
+            let enabled = candidate.enables_in_commit_timestamps();
+
+            // THEN: only the protocol feature and the shared boolean rules determine ICT.
+            assert_eq!(enabled, expected);
         }
 
         #[test]
