@@ -37,11 +37,12 @@ use crate::table_features::schema_contains_geospatial;
 use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, TableFeature, V2_VALIDATOR,
     add_feature_to_lists, assign_column_mapping_metadata, auto_enable_property_driven_features,
-    ensure_domain_metadata_dependency, features_accepting_signals, find_max_column_id_in_schema,
-    get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
-    schema_contains_timestamp_ntz, strip_stray_column_mapping_metadata,
-    validate_iceberg_compat_if_needed,
+    features_accepting_signals, find_max_column_id_in_schema, get_any_level_column_physical_name,
+    get_column_mapping_mode_from_properties, schema_contains_timestamp_ntz,
+    strip_stray_column_mapping_metadata, validate_iceberg_compat_if_needed,
 };
+#[cfg(test)]
+use crate::table_features::{FeatureLevel, expand_feature_dependencies};
 use crate::table_properties::{
     CHECKPOINT_POLICY, COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, CheckpointPolicy,
     ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
@@ -176,12 +177,10 @@ fn validate_clustering_and_make_domain_metadata(
 ) -> KernelResult<DomainMetadata> {
     validate_clustering_columns(logical_schema, logical_columns)?;
 
-    add_feature_to_lists(
-        TableFeature::ClusteredTable,
-        reader_features,
-        writer_features,
-    );
-    ensure_domain_metadata_dependency(reader_features, writer_features);
+    let requests = [(TableFeature::ClusteredTable, FeatureLevel::Supported)];
+    for (feature, _) in expand_feature_dependencies(requests) {
+        add_feature_to_lists(feature, reader_features, writer_features);
+    }
 
     Ok(create_clustering_domain_metadata(logical_columns))
 }
@@ -1112,13 +1111,17 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         // Set materialized row tracking column names when row tracking is enabled.
         maybe_set_materialized_row_tracking_column_name_properties(&mut validated);
 
-        ensure_domain_metadata_dependency(
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-        // Create Protocol action with table features support
+        // Create the Protocol action. Adding the selected features again also adds their missing
+        // support prerequisites, such as `domainMetadata` for clustering or row tracking.
+        let selected = validated
+            .reader_features
+            .iter()
+            .chain(&validated.writer_features)
+            .cloned()
+            .collect::<Vec<_>>();
         let protocol =
-            Protocol::try_new_modern(validated.reader_features, validated.writer_features)?;
+            Protocol::try_new_modern(validated.reader_features, validated.writer_features)?
+                .with_added_features(&selected)?;
 
         // Create Metadata action with filtered properties (feature signals removed)
         // Use effective_schema which includes column mapping annotations if enabled
@@ -3233,10 +3236,12 @@ mod tests {
     )]
     // TODO(#3769): Stricter than the RFC, which places no requirements on a supported but not
     // enabled icebergNativeV4. The write path checks every listed writer feature.
+    // Adding icebergNativeV4 also adds its adaptiveMetadata prerequisite, so the error names the
+    // next unmet rule.
     #[case::supported_but_not_enabled(
         schema_ref! { nullable "id": INTEGER },
         &[("delta.feature.icebergNativeV4-preview", "supported")],
-        "Feature 'icebergNativeV4-preview' requires 'adaptiveMetadata-preview' to be enabled"
+        "Feature 'adaptiveMetadata-preview' requires 'columnMapping' to be enabled"
     )]
     fn test_create_table_iceberg_native_v4_rejects(
         #[case] schema: SchemaRef,
