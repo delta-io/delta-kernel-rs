@@ -4,7 +4,7 @@
 
 [Full Changelog](https://github.com/delta-io/delta-kernel-rs/compare/v0.31.0...v0.32.0)
 
-### Breaking changes
+### 🏗️ Breaking changes
 
 1. Replace the removed two-phase scan APIs ([#4469]).
    - Use `Scan::scan_metadata`, or enable `declarative-plans` and let your executor parallelize
