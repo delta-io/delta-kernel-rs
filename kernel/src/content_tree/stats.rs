@@ -984,9 +984,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::Engine;
     use crate::actions::STATS_PARSED;
-    use crate::arrow::array::RecordBatch;
-    use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::expressions::{Scalar, StructData};
     use crate::scan::data_skipping::stats_schema::{StatsConfig, expected_stats_schema};
@@ -994,8 +993,7 @@ mod tests {
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
     use crate::table_properties::DataSkippingNumIndexedCols;
-    use crate::unit_test_utils::assert_result_error_with_message;
-    use crate::{Engine, EngineData};
+    use crate::unit_test_utils::{assert_batch_matches, assert_result_error_with_message};
 
     #[rstest]
     #[case(0, 10_000)]
@@ -2329,14 +2327,6 @@ mod tests {
         )
     }
 
-    /// Converts an `EngineData` to its backing Arrow `RecordBatch` for comparison.
-    fn to_batch(data: Box<dyn EngineData>) -> RecordBatch {
-        ArrowEngineData::try_from_engine_data(data)
-            .unwrap()
-            .record_batch()
-            .clone()
-    }
-
     /// The `manifest_info` row counts the conversion reads.
     fn manifest_row_counts_schema() -> StructType {
         let rows_counts = [
@@ -2437,7 +2427,7 @@ mod tests {
             .evaluate(input.as_ref())
             .unwrap();
 
-        assert_eq!(to_batch(actual), to_batch(expected));
+        assert_batch_matches(actual, expected);
     }
 
     /// The per-category sub-structs of a Delta stats schema.

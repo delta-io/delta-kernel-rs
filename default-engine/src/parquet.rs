@@ -613,7 +613,7 @@ mod tests {
         DataType as ArrowDataType, Field, Schema as ArrowSchema, TimeUnit, TimestampMicrosecondType,
     };
     use delta_kernel::engine::arrow_conversion::TryIntoKernel as _;
-    use delta_kernel::engine::arrow_data::ArrowEngineData;
+    use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
     use delta_kernel::expressions::{Predicate, Scalar, expr};
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
@@ -628,7 +628,6 @@ mod tests {
     };
     use delta_kernel_default_engine_test_utils::{
         assert_result_error_with_message, current_time_ms,
-        try_into_record_batch as into_record_batch,
     };
     use itertools::Itertools;
     use test_utils::engine_contract::{
@@ -894,7 +893,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .map(into_record_batch)
+            .map(EngineDataArrowExt::try_into_record_batch)
             .try_collect()
             .unwrap();
 
@@ -945,7 +944,7 @@ mod tests {
             .read_parquet_files(&files, read_schema, None)
             .unwrap()
         {
-            let batch = into_record_batch(batch).unwrap();
+            let batch = batch.try_into_record_batch().unwrap();
             let paths = batch.column_by_name("_file").unwrap().as_string::<i32>();
             let values = test_utils::get_column!(batch, "value", Int64Array);
             let path = paths.value(0);
@@ -1120,7 +1119,7 @@ mod tests {
         // `file0.parquet` is released, both files yield all rows in intra-file order.
         let mut actual: HashMap<String, Vec<i64>> = HashMap::new();
         let mut record = |data: Box<dyn EngineData>| -> String {
-            let batch = into_record_batch(Ok(data)).unwrap();
+            let batch = data.try_into_record_batch().unwrap();
             let paths = batch.column_by_name("_file").unwrap().as_string::<i32>();
             let values = test_utils::get_column!(batch, "value", Int64Array);
             let path = paths.value(0).to_owned();
@@ -1251,7 +1250,7 @@ mod tests {
         let data: Vec<RecordBatch> = handler
             .read_parquet_files(&files, physical_schema.clone(), None)
             .unwrap()
-            .map(into_record_batch)
+            .map(EngineDataArrowExt::try_into_record_batch)
             .try_collect()
             .unwrap();
 
@@ -1369,7 +1368,7 @@ mod tests {
                 predicate,
             )
             .unwrap()
-            .map(into_record_batch)
+            .map(EngineDataArrowExt::try_into_record_batch)
             .try_collect()
             .unwrap();
 
@@ -1414,8 +1413,8 @@ mod tests {
         let partition_values = HashMap::from([("partition1".to_string(), partition_value.clone())]);
         let actual = data_file_metadata
             .as_record_batch(&partition_values, "test_url")
+            .try_into_record_batch()
             .unwrap();
-        let actual = ArrowEngineData::try_from_engine_data(actual).unwrap();
 
         let mut partition_values_builder = MapBuilder::new(
             Some(MapFieldNames {
@@ -1474,7 +1473,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(actual.record_batch(), &expected);
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]
@@ -1551,7 +1550,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .map(into_record_batch)
+            .map(EngineDataArrowExt::try_into_record_batch)
             .try_collect()
             .unwrap();
 
@@ -1646,7 +1645,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .map(into_record_batch)
+            .map(EngineDataArrowExt::try_into_record_batch)
             .try_collect()
             .unwrap();
 
@@ -1701,7 +1700,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .map(into_record_batch)
+            .map(EngineDataArrowExt::try_into_record_batch)
             .try_collect()
             .unwrap();
 
@@ -1850,7 +1849,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .map(into_record_batch)
+            .map(EngineDataArrowExt::try_into_record_batch)
             .try_collect()
             .unwrap();
 
@@ -2119,7 +2118,7 @@ mod tests {
         let data: Vec<RecordBatch> = handler
             .read_parquet_files(slice::from_ref(&file_meta), kernel_schema, None)
             .unwrap()
-            .map(into_record_batch)
+            .map(EngineDataArrowExt::try_into_record_batch)
             .try_collect()
             .unwrap();
 

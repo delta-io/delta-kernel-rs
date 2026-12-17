@@ -998,9 +998,7 @@ fn scan_metadata_from_reports_partition_values_source(
 /// metadata.
 fn selected_scan_files(ScanMetadata { scan_files, .. }: ScanMetadata) -> Box<dyn EngineData> {
     let (underlying_data, selection_vector) = scan_files.into_parts();
-    let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-        .unwrap()
-        .into();
+    let batch = underlying_data.try_into_record_batch().unwrap();
     let filtered_batch =
         filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
     Box::new(ArrowEngineData::from(filtered_batch))
@@ -1119,9 +1117,7 @@ fn scan_metadata_from_binds_token_to_new_reads(
         .unwrap()
         .map_ok(|ScanMetadata { scan_files, .. }| {
             let (underlying_data, selection_vector) = scan_files.into_parts();
-            let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-                .unwrap()
-                .into();
+            let batch = underlying_data.try_into_record_batch().unwrap();
             filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap()
         })
         .try_collect()
@@ -1165,9 +1161,7 @@ fn scan_metadata_from_binds_token_to_new_reads(
             .unwrap()
             .map_ok(|ScanMetadata { scan_files, .. }| {
                 let (underlying_data, selection_vector) = scan_files.into_parts();
-                let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-                    .unwrap()
-                    .into();
+                let batch = underlying_data.try_into_record_batch().unwrap();
                 filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap()
             })
             .try_collect()
@@ -1412,9 +1406,7 @@ fn test_scan_metadata_with_stats_columns() {
 
     for scan_metadata in scan_metadata_results {
         let (underlying_data, selection_vector) = scan_metadata.scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-            .unwrap()
-            .into();
+        let batch = underlying_data.try_into_record_batch().unwrap();
         let filtered_batch =
             filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
 
@@ -2325,9 +2317,7 @@ fn test_all_struct_parses_json_commit_stats() {
         .unwrap()
     {
         let (underlying_data, selection_vector) = scan_metadata.scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-            .unwrap()
-            .into();
+        let batch = underlying_data.try_into_record_batch().unwrap();
         let filtered = filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
         let stats_parsed = get_column!(filtered, "stats_parsed", StructArray);
         let num_records = get_column!(stats_parsed, NUM_RECORDS, Int64Array);
@@ -2448,9 +2438,7 @@ fn test_with_stats_last_call_wins() {
         .unwrap()
     {
         let (underlying_data, _) = scan_metadata.scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-            .unwrap()
-            .into();
+        let batch = underlying_data.try_into_record_batch().unwrap();
         assert!(
             batch.column_by_name("stats_parsed").is_none(),
             "last call (`none`) should win: no stats_parsed in output"
@@ -2485,9 +2473,7 @@ fn test_default_stats_options_no_struct_output() {
 
     for scan_metadata in scan_metadata_results {
         let (underlying_data, _selection_vector) = scan_metadata.scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-            .unwrap()
-            .into();
+        let batch = underlying_data.try_into_record_batch().unwrap();
 
         // stats_parsed should not be present since empty Columns means no stats output
         assert!(
@@ -2584,9 +2570,7 @@ fn scan_metadata_struct_columns_returns_expected_stats(
     for scan_metadata in scan.scan_metadata(engine.as_ref()).unwrap() {
         batch_count += 1;
         let (underlying_data, selection_vector) = scan_metadata.unwrap().scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-            .unwrap()
-            .into();
+        let batch = underlying_data.try_into_record_batch().unwrap();
         let stats_parsed = get_column!(batch, STATS_PARSED, StructArray);
         let min_values = get_column!(stats_parsed, MIN_VALUES, StructArray);
         let max_values = get_column!(stats_parsed, MAX_VALUES, StructArray);

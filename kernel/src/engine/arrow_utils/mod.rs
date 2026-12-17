@@ -1776,7 +1776,7 @@ mod tests {
         Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
     };
     use crate::engine::arrow_conversion::TryIntoArrow;
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::parquet::basic::{Encoding, Type as PhysicalType};
     use crate::parquet::file::metadata::ColumnChunkMetaData;
@@ -1974,8 +1974,7 @@ mod tests {
             nullable "b": STRING,
         };
         let result = parse_json(engine_data, output_schema).unwrap();
-        let result = ArrowEngineData::try_from_engine_data(result).unwrap();
-        let batch: RecordBatch = result.into();
+        let batch = result.try_into_record_batch().unwrap();
         assert_eq!(batch.num_rows(), 3);
         assert_eq!(batch.column(0).null_count(), 1);
         assert_eq!(batch.column(1).null_count(), 1);
@@ -1999,8 +1998,7 @@ mod tests {
             nullable "b": STRING,
         };
         let result = parse_json(engine_data, output_schema).unwrap();
-        let result = ArrowEngineData::try_from_engine_data(result).unwrap();
-        let batch: RecordBatch = result.into();
+        let batch = result.try_into_record_batch().unwrap();
         assert_eq!(batch.num_rows(), 3);
         assert_eq!(batch.column(0).null_count(), 1);
         assert_eq!(batch.column(1).null_count(), 1);

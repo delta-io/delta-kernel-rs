@@ -427,7 +427,7 @@ mod tests {
     use crate::arrow::array::{Array, AsArray, MapArray, StringArray, StructArray};
     use crate::arrow::datatypes::Int64Type;
     use crate::engine::CancellableEngine;
-    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
+    use crate::engine::arrow_data::EngineDataArrowExt;
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::RowVisitor;
     use crate::object_store::memory::InMemory;
@@ -1198,12 +1198,10 @@ mod tests {
             let commit = commit.unwrap();
             for batch in commit.get_actions(engine.as_ref()).unwrap() {
                 let batch = batch.unwrap();
-                let arrow = batch
-                    .any_ref()
-                    .downcast_ref::<ArrowEngineData>()
+                let record_batch = batch
+                    .try_into_record_batch()
                     .expect("default engine returns ArrowEngineData");
-                let names = arrow
-                    .record_batch()
+                let names = record_batch
                     .schema()
                     .fields()
                     .iter()
