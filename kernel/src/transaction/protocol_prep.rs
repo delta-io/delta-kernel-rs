@@ -23,7 +23,7 @@ use crate::schema::validation::validate_cdf_column_names;
 use crate::schema::{Schema, SchemaRef};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, ExistingTableUpgrade, FeatureLevel, SET_TABLE_FEATURE_SUPPORTED_VALUE,
+    ColumnMappingMode, ExistingTableFeaturePolicy, FeatureLevel, SET_TABLE_FEATURE_SUPPORTED_VALUE,
     TableFeature, expand_feature_dependencies, features_accepting_signals,
 };
 use crate::table_properties::{
@@ -158,7 +158,7 @@ pub(crate) fn prepare_protocol_for_update(
 ///
 /// A feature signal requests support. Proposed properties or a proposed schema that require a
 /// missing feature request it enabled, but only when the feature's
-/// [`ExistingTableUpgrade`] is `Automatic`. Other required features are left out, so a stored
+/// [`ExistingTableFeaturePolicy`] is `Automatic`. Other required features are left out, so a stored
 /// property stays dormant, and validating the result names what is missing. Features the protocol
 /// already supports are left out too: their missing prerequisites are a protocol error, not
 /// something to fill in.
@@ -174,7 +174,7 @@ pub(crate) fn select_feature_requests(
     let required = TableFeature::iter()
         .filter(|feature| {
             let info = feature.info();
-            info.existing_table_upgrade == ExistingTableUpgrade::Automatic
+            info.existing_table_policy == ExistingTableFeaturePolicy::Automatic
                 && info.metadata_requires_feature(protocol, properties, schema)
         })
         .map(|feature| (feature, FeatureLevel::Enabled));
@@ -509,8 +509,8 @@ fn reject_column_mapping_mode_change(
     ))
 }
 
-/// Rejects a change to the support or enablement of a feature whose [`ExistingTableUpgrade`] is
-/// [`Unsupported`](ExistingTableUpgrade::Unsupported), comparing the read and proposed
+/// Rejects a change to the support or enablement of a feature whose [`ExistingTableFeaturePolicy`]
+/// is [`Unsupported`](ExistingTableFeaturePolicy::Unsupported), comparing the read and proposed
 /// configurations.
 ///
 /// The property and signal checks catch requested toggles. Comparing the resulting feature sets
@@ -534,7 +534,7 @@ fn reject_frozen_feature_changes(
         .collect();
     // Iterate in declaration order so the reported feature does not depend on hash order.
     for feature in TableFeature::iter() {
-        let ExistingTableUpgrade::Unsupported { name } = feature.info().existing_table_upgrade
+        let ExistingTableFeaturePolicy::Unsupported { name } = feature.info().existing_table_policy
         else {
             continue;
         };
@@ -611,7 +611,8 @@ mod tests {
         TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
     };
     use crate::table_properties::{
-        APPEND_ONLY, CHECKPOINT_POLICY, ENABLE_CHANGE_DATA_FEED, ENABLE_VARIANT_SHREDDING,
+        APPEND_ONLY, CHECKPOINT_POLICY, ENABLE_CHANGE_DATA_FEED, ENABLE_TYPE_WIDENING,
+        ENABLE_VARIANT_SHREDDING,
     };
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -684,9 +685,9 @@ mod tests {
     ];
 
     /// The features UPDATE TABLE adds automatically when the proposed metadata requires them.
-    /// Changing a feature's `existing_table_upgrade` fails the test below until the matching list
+    /// Changing a feature's `existing_table_policy` fails the test below until the matching list
     /// changes too.
-    const AUTOMATIC_UPGRADE_FEATURES: &[TableFeature] = &[
+    const AUTOMATIC_POLICY_FEATURES: &[TableFeature] = &[
         TableFeature::AppendOnly,
         TableFeature::ChangeDataFeed,
         TableFeature::DeletionVectors,
@@ -698,7 +699,7 @@ mod tests {
     ];
 
     /// The features whose support or enablement UPDATE TABLE never changes on an existing table.
-    const UNSUPPORTED_UPGRADE_FEATURES: &[TableFeature] = &[
+    const UNSUPPORTED_POLICY_FEATURES: &[TableFeature] = &[
         TableFeature::IcebergCompatV1,
         TableFeature::IcebergCompatV2,
         TableFeature::IcebergCompatV3,
@@ -717,21 +718,25 @@ mod tests {
     }
 
     #[test]
-    fn existing_table_upgrade_rules_match_the_expected_lists() {
-        let features_with = |upgrade: fn(&ExistingTableUpgrade) -> bool| -> HashSet<TableFeature> {
-            TableFeature::iter()
-                .filter(|feature| upgrade(&feature.info().existing_table_upgrade))
-                .collect()
-        };
-        let message = "update the expected lists when a feature's existing_table_upgrade changes";
+    fn existing_table_policies_match_the_expected_lists() {
+        let features_with =
+            |upgrade: fn(&ExistingTableFeaturePolicy) -> bool| -> HashSet<TableFeature> {
+                TableFeature::iter()
+                    .filter(|feature| upgrade(&feature.info().existing_table_policy))
+                    .collect()
+            };
+        let message = "update the expected lists when a feature's existing_table_policy changes";
         assert_eq!(
-            features_with(|upgrade| *upgrade == ExistingTableUpgrade::Automatic),
-            AUTOMATIC_UPGRADE_FEATURES.iter().cloned().collect(),
+            features_with(|upgrade| *upgrade == ExistingTableFeaturePolicy::Automatic),
+            AUTOMATIC_POLICY_FEATURES.iter().cloned().collect(),
             "{message}"
         );
         assert_eq!(
-            features_with(|upgrade| matches!(upgrade, ExistingTableUpgrade::Unsupported { .. })),
-            UNSUPPORTED_UPGRADE_FEATURES.iter().cloned().collect(),
+            features_with(|upgrade| matches!(
+                upgrade,
+                ExistingTableFeaturePolicy::Unsupported { .. }
+            )),
+            UNSUPPORTED_POLICY_FEATURES.iter().cloned().collect(),
             "{message}"
         );
     }
@@ -899,6 +904,65 @@ mod tests {
         let result = prepare(&before, before.clone(), &[])?;
         assert!(!result.should_emit_protocol);
         assert_eq!(result.table_config.protocol(), &protocol);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::type_widening_preview_unset(
+        ENABLE_TYPE_WIDENING,
+        None,
+        &[TableFeature::TypeWideningPreview],
+        TableFeature::TypeWideningPreview,
+        TableFeature::TypeWidening
+    )]
+    #[case::type_widening_preview_false(
+        ENABLE_TYPE_WIDENING,
+        Some("false"),
+        &[TableFeature::TypeWideningPreview],
+        TableFeature::TypeWideningPreview,
+        TableFeature::TypeWidening
+    )]
+    #[case::shredding_preview_with_ga_type_unset(
+        ENABLE_VARIANT_SHREDDING,
+        None,
+        &[TableFeature::VariantType, TableFeature::VariantShreddingPreview],
+        TableFeature::VariantShreddingPreview,
+        TableFeature::VariantShredding
+    )]
+    #[case::shredding_preview_only_false(
+        ENABLE_VARIANT_SHREDDING,
+        Some("false"),
+        &[TableFeature::VariantTypePreview, TableFeature::VariantShreddingPreview],
+        TableFeature::VariantShreddingPreview,
+        TableFeature::VariantShredding
+    )]
+    fn prepare_protocol_for_update_enables_a_preview_feature_without_changing_the_protocol(
+        #[case] property: &str,
+        #[case] stored: Option<&str>,
+        #[case] features: &[TableFeature],
+        #[case] preview: TableFeature,
+        #[case] stable: TableFeature,
+    ) -> Result<()> {
+        // GIVEN: a protocol that lists only the preview name, with the feature disabled
+        let protocol = MockProtocolBuilder::new().with_features(features).build();
+        let before = MockTableConfigurationBuilder::new()
+            .with_properties(stored.map(|value| (property, value)))
+            .with_protocol(protocol.clone())
+            .build();
+        assert!(!before.is_feature_enabled(&preview));
+        let after = MockTableConfigurationBuilder::new()
+            .with_properties([(property, "true")])
+            .with_protocol(protocol.clone())
+            .build();
+
+        // WHEN: UPDATE sets the enablement property to true
+        let result = prepare(&before, after, &[])?;
+
+        // THEN: the preview feature is enabled and the protocol, without the stable name, stays
+        assert!(result.table_config.is_feature_enabled(&preview));
+        assert!(!result.should_emit_protocol);
+        assert_eq!(result.table_config.protocol(), &protocol);
+        assert!(!result.table_config.is_feature_supported(&stable));
         Ok(())
     }
 
