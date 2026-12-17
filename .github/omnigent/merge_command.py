@@ -9,8 +9,6 @@ import subprocess
 import sys
 
 from finding_publication import GitHub
-from verdict import (_complete_for, _review_parts, fingerprint, newest_review, read_comments,
-                     snapshot, trusted_logins)
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 WRITE = {"admin", "maintain", "write"}
@@ -26,10 +24,21 @@ ENQUEUE = """mutation($id: ID!, $head: GitObjectID!) {
 }"""
 
 
+class CIError(ValueError):
+    def __init__(self, message, status="Unavailable"):
+        super().__init__(message)
+        self.status = status
+
+
 def output(**values):
     with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
         for name, value in values.items():
             print(f"{name}={value}", file=stream)
+
+
+def status_output(**values):
+    if os.environ.get("GITHUB_OUTPUT"):
+        output(**values)
 
 
 def allowed_list(value, actor):
@@ -89,37 +98,44 @@ def required_checks(repo, number, configured):
     try:
         required = json.loads(configured)
     except (TypeError, ValueError) as error:
-        raise ValueError("MERGE_REQUIRED_CHECKS must be a nonempty JSON array") from error
+        raise CIError("MERGE_REQUIRED_CHECKS must be a nonempty JSON array") from error
     if (not isinstance(required, list) or not required
             or any(not isinstance(item, dict) or set(item) != {"workflow", "name"}
                    or not all(isinstance(item[key], str) and item[key] for key in item)
                    for item in required)):
-        raise ValueError("MERGE_REQUIRED_CHECKS must contain workflow/name objects")
+        raise CIError("MERGE_REQUIRED_CHECKS must contain workflow/name objects")
     expected = {(item["workflow"], item["name"]) for item in required}
     if len(expected) != len(required):
-        raise ValueError("MERGE_REQUIRED_CHECKS contains duplicates")
-    result = subprocess.run(
-        ["gh", "pr", "checks", str(number), "--repo", repo, "--required", "--json",
-         "workflow,name,state,bucket,link"], capture_output=True, text=True, timeout=60,
-        check=False)
-    if result.returncode:
-        raise ValueError("Required PR checks are pending, failing, or unavailable")
+        raise CIError("MERGE_REQUIRED_CHECKS contains duplicates")
+    try:
+        result = subprocess.run(
+            ["gh", "pr", "checks", str(number), "--repo", repo, "--required", "--json",
+             "workflow,name,state,bucket,link"], capture_output=True, text=True, timeout=60,
+            check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CIError("Unable to discover required PR checks") from error
     try:
         checks = json.loads(result.stdout)
     except ValueError as error:
-        raise ValueError("Required PR checks are unavailable") from error
-    if not isinstance(checks, list):
-        raise ValueError("Invalid required PR checks")
+        raise CIError("Required PR checks are unavailable") from error
+    if not isinstance(checks, list) or not all(isinstance(check, dict) for check in checks):
+        raise CIError("Invalid required PR checks")
+    if result.returncode:
+        buckets = {check.get("bucket") for check in checks if isinstance(check, dict)}
+        status = "Failed" if "fail" in buckets else "Pending" if "pending" in buckets else "Unavailable"
+        raise CIError("Required PR checks are pending, failing, or unavailable", status)
     observed = {}
     for check in checks:
         key = (check.get("workflow"), check.get("name"))
         if key in observed:
-            raise ValueError("Ambiguous required PR check")
+            raise CIError("Ambiguous required PR check")
         observed[key] = check
     if set(observed) != expected:
-        raise ValueError("Required PR checks differ from MERGE_REQUIRED_CHECKS or are missing")
-    if any(check.get("bucket") not in {"pass", "skipping"} for check in observed.values()):
-        raise ValueError("Required PR checks are pending or failing")
+        raise CIError("Required PR checks differ from MERGE_REQUIRED_CHECKS or are missing")
+    buckets = {check.get("bucket") for check in observed.values()}
+    if buckets - {"pass", "skipping"}:
+        status = "Failed" if "fail" in buckets else "Pending" if "pending" in buckets else "Unavailable"
+        raise CIError("Required PR checks are pending or failing", status)
 
 
 def pr_revision(github, repo, number):
@@ -140,12 +156,6 @@ def pr_revision(github, repo, number):
     if len(parents) != 2 or not SHA.fullmatch(parents[0]) or parents[1] != head:
         raise ValueError("PR test merge does not match the current head")
     return pr, head, base
-
-
-def review_needed(github, repo, number, head, base):
-    comments = read_comments(github, repo, number, trusted_logins())
-    review = newest_review(comments, trusted_logins())
-    return not (review and _complete_for(review, head) and _review_parts(review)[2][0][0] == base)
 
 
 def required_human_approvals():
@@ -196,44 +206,46 @@ def main():
         raise ValueError("Use /merge on a line by itself, without options")
     github = GitHub()
     if mode == "human":
-        if not authorized(github, repo, actor, os.environ.get("AI_REVIEW_ALLOWLIST", "")):
+        has_write = permission(github, repo, actor)
+        allowlisted = allowed_list(os.environ.get("AI_REVIEW_ALLOWLIST", ""), actor)
+        if not has_write and not allowlisted:
+            status_output(authorization="Failed", human="Not checked", ai_allowed="false")
             raise ValueError("Commenter is not authorized to request a merge")
+        status_output(ai_allowed="true")
         pr, head, base = pr_revision(github, repo, number)
         if human_approvals(github, repo, number, pr["user"]["id"]) < required_human_approvals():
+            status_output(authorization="Passed" if has_write else "Failed", human="Failed")
             raise ValueError("Two distinct human write-access approvals are required")
-        output(head=head, base=base)
+        output(head=head, base=base, authorization="Passed", human="Passed")
         return
-    head, base = prerequisites(github, repo, number, actor,
-                               os.environ.get("AI_REVIEW_ALLOWLIST", ""),
-                               os.environ.get("MERGE_REQUIRED_CHECKS", ""))
+    try:
+        head, base = prerequisites(github, repo, number, actor,
+                                   os.environ.get("AI_REVIEW_ALLOWLIST", ""),
+                                   os.environ.get("MERGE_REQUIRED_CHECKS", ""))
+    except CIError as error:
+        status_output(authorization="Passed", human="Passed", ci=error.status)
+        raise
+    except (KeyError, TypeError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        status_output(authorization="Unavailable", human="Unavailable", ci="Not checked")
+        raise
     if mode == "prepare":
         if head != os.environ["HUMAN_HEAD"] or base != os.environ["HUMAN_BASE"]:
+            status_output(authorization="Unavailable", human="Unavailable", ci="Unavailable")
             raise ValueError("PR revision changed after human approval check; request /merge again")
-        output(head=head, base=base,
-               review_needed=str(review_needed(github, repo, number, head, base)).lower())
+        output(head=head, base=base, authorization="Passed", human="Passed", ci="Passed")
     elif mode == "enqueue":
         if head != os.environ["EXPECTED_HEAD"] or base != os.environ["EXPECTED_BASE"]:
+            status_output(authorization="Unavailable", human="Unavailable", ci="Unavailable")
             raise ValueError("PR revision changed; request /merge again")
-        discussion = snapshot(repo, number, head, base)
-        if discussion is None:
-            raise ValueError("PR or review discussion changed; request /merge again")
-        new_id = os.environ.get("NEW_REVIEW_ID", "")
-        if new_id:
-            if not new_id.isdecimal():
-                raise ValueError("Invalid verdict review ID")
-            matching = [c for c in discussion["comments"] if c["id"] == f"review-{new_id}"]
-            if len(matching) != 1 or matching[0].get("author_type") != "Bot":
-                raise ValueError("The new verdict approval is unavailable")
-            discussion["comments"] = [c for c in discussion["comments"]
-                                      if c["id"] != f"review-{new_id}"]
-        if fingerprint(discussion) != os.environ["VERDICT_FINGERPRINT"]:
-            raise ValueError("Review discussion changed after the verdict; request /merge again")
+        status_output(authorization="Passed", human="Passed", ci="Passed")
         state = queue_state(github, repo, number)
         if state.get("mergeQueueEntry"):
             print("PR is already in the merge queue.")
+            status_output(result="already_queued")
         else:
             enqueue(github, state["id"], head)
             print("PR added to the merge queue.")
+            status_output(result="queued")
     else:
         raise ValueError("Unknown merge command mode")
 

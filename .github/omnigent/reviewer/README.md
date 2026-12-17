@@ -24,12 +24,13 @@ options fail the run.
 Post `/merge` by itself on an open, ready PR. The commenter must have write access or be in
 `AI_REVIEW_ALLOWLIST`. Every request requires two distinct human approvals from current
 write-access collaborators, excluding the PR author. GitHub's review dismissal policy determines
-whether an older approval remains active. Required CI checks must pass. The workflow runs a
-fresh AI review when needed and verifies the current discussion with the AI verdict before adding
-the PR to the merge queue. Resolve any reported problem and post `/merge` again. The command has
-no options. Maintainers can still use GitHub's merge controls under the repository's rules.
+whether an older approval remains active. Required CI checks must pass. The AI verdict is advisory:
+an authorized request starts a missing or stale verdict independently of the merge gates, and
+the queue does not wait for it. The result comment is updated when the verdict finishes. Resolve
+any mandatory gate failure and post `/merge` again. The command has no options. Maintainers can
+still use GitHub's merge controls under the repository's rules.
 
-The allowlist now grants the ability to request a merge after the human and AI checks pass; its
+The allowlist now grants the ability to request a merge after the human and CI checks pass; its
 members must be trusted for that purpose. Enqueueing checks a point-in-time snapshot. GitHub's
 branch rules and merge queue enforce their configured checks after enqueueing; the command cannot
 atomically freeze PR discussion or approvals until the PR lands.
@@ -39,17 +40,20 @@ atomically freeze PR discussion or approvals until the PR lands.
 The merge command reuses the final review App and the `final-review` environment described under
 [AI PR Verdict](#ai-pr-verdict-verdict). Restrict that environment to the default branch. The App
 installation must grant Contents and Pull requests write and Actions, Checks, and Commit statuses
-read. An installation administrator must approve any added permissions. The enqueue job requests
-these permissions in its repository-scoped token; the verdict job requests only Pull requests
-write. Validate the installation and queue integration before enabling the command.
+read. An installation administrator must approve any added permissions. Each protected
+job requests a repository-scoped token with its required permissions; the verdict approval job
+requests only Pull requests write. Validate the installation and queue integration before enabling
+the command. If the App token for result reporting is unavailable, GitHub Actions posts the result.
 
 Set repository variable `MERGE_REQUIRED_CHECKS` to a nonempty JSON array of all required check
 names and their GitHub Actions workflow names, for example
 `[{"workflow":"build","name":"format"}]`. Keep this list in sync with branch protection and
-do not make the merge command's own jobs required checks. The command fails closed when GitHub's
+do not make the merge command's own jobs or AI verdict required checks. GitHub branch rules must
+also leave the AI verdict optional for it to be advisory. The command fails closed when GitHub's
 PR-associated required checks are missing, duplicated, failing, pending, or differ from the list.
 It verifies that the PR test merge includes the current head; its base can precede the current
-base. The queue runs its own `merge_group` checks against the queue candidate. Do not use this
+base. The queue runs its own `merge_group` checks against the queue candidate and can
+[reuse verified PR CI results](../../CI_RESULT_REUSE.md). Do not use this
 point-in-time check as a substitute for required branch rules or queue validation.
 
 ## From request to publication
@@ -151,8 +155,8 @@ Missing measurements stay unknown and do not affect publication.
 
 ## AI PR Verdict (`/verdict`)
 
-[`ai-verdict.yml`](../../workflows/ai-verdict.yml) approves a PR once it has completed AI review
-and all feedback has been addressed. It never reruns the review. A maintainer configures a GitHub
+[`ai-verdict.yml`](../../workflows/ai-verdict.yml) refreshes a missing or stale review before
+verifying its feedback and approving the PR. A maintainer configures a GitHub
 App (for example, `kaptain-kernel`) with webhooks disabled and **Pull requests:
 Read and write**, installed on this repository. Set the Actions variable `FINAL_REVIEW_APP_ID` to
 the App's **client ID**. Create the GitHub Environment `final-review`, restrict its deployment
@@ -164,27 +168,17 @@ enforce this as it breaks the "approval with nits" workflow); code-owner review 
 
 Post `/verdict` on its own line (requires write-or-higher permission or an allowlist entry), or
 dispatch the workflow with `pr` (requires write-or-higher permission). Both fail at once if
-`FINAL_REVIEW_APP_ID` is unset. Run `/review` first if the current head has no completed review. A
+`FINAL_REVIEW_APP_ID` is unset. An explicit `/verdict` always verifies again and requests an AI
+review only if the existing review does not cover the current head and base. `/review` remains
+independently available. A
 `/verdict` comment runs from the default branch, so it works for PRs that target other branches; a
 manual dispatch must itself run on the default branch.
-
-```mermaid
-flowchart TD
-    A["/verdict comment or workflow_dispatch"] --> B["authorize: permission or allowlist, App configured"]
-    B --> C["verify (read-only): open non-draft PR with completed AI review on head and base?"]
-    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment"]
-    C -->|yes| D["All review threads resolved?"]
-    D -->|no| R
-    D -->|yes| E["Tool-free claude -p checks every feedback entry against patch, source, title, description"]
-    E -->|"unsubstantiated, timeout or error"| R
-    E -->|verified| F["approve (environment final-review): recheck PR and discussion"]
-    F -->|changed| G["Job fails"]
-    F -->|unchanged| H["App APPROVE pinned to head commit"]
-```
 
 | Job | Token and secrets | Responsibility |
 | --- | --- | --- |
 | `authorize` | `GITHUB_TOKEN`, comment reaction only | Parse `/verdict`, check permission or allowlist. |
+| `setup`, `start`, `finish` | `final-review` Environment App key | Identify the App and record the verdict attempt. |
+| `inspect`, `review` | Read-only token, then AI reviewer credentials if needed | Reuse a fresh verdict for `/merge` or refresh a missing or stale review. |
 | `verify` | Read-only `GITHUB_TOKEN`, gateway key | Run the checks below and emit a fingerprint or a failure comment. |
 | `report` | `pull-requests: write`, no secrets, no checkout | Post the Not Approved Conversation comment. |
 | `approve` | `final-review` Environment App key | Recheck, then submit the approval. |
@@ -192,8 +186,8 @@ flowchart TD
 The `verify` job requires the newest trusted AI review comment for the PR's current head, full
 or incremental, to be complete with zero Blockers and zero Should Fixes; Nits do not block, but
 must be resolved. If `OMNIGENT_BOT_APP_ID` is set, set `OMNIGENT_BOT_LOGIN` to that App's login,
-or verification fails because it cannot recognize the review comment. The review's base must equal
-so a base-branch merge since the review needs a fresh `/review`. A PR whose description declares
+or verification fails because it cannot recognize the review comment. The review's base must match
+the current PR base, so a base-branch merge since the review needs a fresh review. A PR whose description declares
 a stack parent that is not yet merged is never approved, whether it targets `main` or the
 parent's branch. A metadata-only `/review` (no code change since the previous review of the same
 head) cannot clear code Blockers or Should Fixes that an earlier review of that head reported;
@@ -225,8 +219,9 @@ When `verify` withholds approval, `report` posts a comment with the reason and l
 thread or unsubstantiated comment; trusted bot comments of this kind are ignored by later runs.
 An App approval is a point-in-time assessment: a later failed `/verdict` says so in its comment
 but does not revoke an earlier approval, so check the latest discussion before merging.
-After fixing what the comment lists, post `/verdict` again. Changed code needs a fresh
-`/review` first.
+After fixing what the comment lists, post `/verdict` again. Changed code triggers a fresh review
+when needed. A trusted App status comment records each attempt's result and its revision and
+discussion fingerprint. A changed revision or discussion makes that verdict stale.
 Configuration errors, and an `approve`-time recheck that finds the PR or discussion changed, fail
 the job instead of posting a comment. The Actions log records each step.
 

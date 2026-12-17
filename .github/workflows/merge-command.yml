@@ -34,6 +34,9 @@ jobs:
     outputs:
       head: ${{ steps.check.outputs.head }}
       base: ${{ steps.check.outputs.base }}
+      authorization: ${{ steps.check.outputs.authorization }}
+      human: ${{ steps.check.outputs.human }}
+      ai_allowed: ${{ steps.check.outputs.ai_allowed }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
@@ -64,7 +67,9 @@ jobs:
     outputs:
       head: ${{ steps.check.outputs.head }}
       base: ${{ steps.check.outputs.base }}
-      review_needed: ${{ steps.check.outputs.review_needed }}
+      authorization: ${{ steps.check.outputs.authorization }}
+      human: ${{ steps.check.outputs.human }}
+      ci: ${{ steps.check.outputs.ci }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
@@ -72,7 +77,7 @@ jobs:
           sparse-checkout: .github/omnigent
           persist-credentials: false
       - id: check
-        name: Recheck authorization and approvals, CI, and AI review
+        name: Recheck authorization, approvals, and CI
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -81,30 +86,17 @@ jobs:
           COMMENT_BODY: ${{ github.event.comment.body }}
           AI_REVIEW_ALLOWLIST: ${{ vars.AI_REVIEW_ALLOWLIST }}
           MERGE_REQUIRED_CHECKS: ${{ vars.MERGE_REQUIRED_CHECKS }}
-          OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
-          OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
           HUMAN_HEAD: ${{ needs.human.outputs.head }}
           HUMAN_BASE: ${{ needs.human.outputs.base }}
         run: python3 .github/omnigent/merge_command.py prepare
 
-  review:
-    name: Refresh AI review
-    needs: prepare
-    if: needs.prepare.outputs.review_needed == 'true'
-    uses: ./.github/workflows/ai-review.yml
-    with:
-      merge_pr: ${{ format('{0}', github.event.issue.number) }}
-    secrets: inherit
-
   verdict:
-    name: Verify AI verdict
-    needs: [prepare, review]
+    name: Refresh advisory AI verdict
     if: >-
-      always() && needs.prepare.result == 'success' &&
-      (needs.prepare.outputs.review_needed == 'false' ||
-        (needs.review.result == 'success' && needs.review.outputs.published == 'true' &&
-         needs.review.outputs.head_sha == needs.prepare.outputs.head &&
-         needs.review.outputs.base_sha == needs.prepare.outputs.base))
+      github.event.issue.pull_request != null &&
+      contains(github.event.comment.body, '/merge') &&
+      !endsWith(github.actor, '[bot]') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     uses: ./.github/workflows/ai-verdict.yml
     with:
       merge_pr: ${{ format('{0}', github.event.issue.number) }}
@@ -112,18 +104,19 @@ jobs:
 
   enqueue:
     name: Recheck and enqueue
-    needs: [prepare, verdict]
+    needs: prepare
     if: >-
-      needs.verdict.result == 'success' && needs.verdict.outputs.approved == 'true' &&
-      needs.verdict.outputs.fingerprint != '' &&
-      needs.verdict.outputs.head_sha == needs.prepare.outputs.head &&
-      needs.verdict.outputs.base_sha == needs.prepare.outputs.base &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: final-review
     permissions:
       contents: read
+    outputs:
+      authorization: ${{ steps.check.outputs.authorization }}
+      human: ${{ steps.check.outputs.human }}
+      ci: ${{ steps.check.outputs.ci }}
+      result: ${{ steps.check.outputs.result }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
@@ -142,6 +135,7 @@ jobs:
           permission-pull-requests: write
           permission-statuses: read
       - name: Recheck and add to merge queue
+        id: check
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
@@ -150,31 +144,98 @@ jobs:
           COMMENT_BODY: ${{ github.event.comment.body }}
           AI_REVIEW_ALLOWLIST: ${{ vars.AI_REVIEW_ALLOWLIST }}
           MERGE_REQUIRED_CHECKS: ${{ vars.MERGE_REQUIRED_CHECKS }}
-          OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
-          OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
           EXPECTED_HEAD: ${{ needs.prepare.outputs.head }}
           EXPECTED_BASE: ${{ needs.prepare.outputs.base }}
-          VERDICT_FINGERPRINT: ${{ needs.verdict.outputs.fingerprint }}
-          NEW_REVIEW_ID: ${{ needs.verdict.outputs.new_review_id }}
         run: python3 .github/omnigent/merge_command.py enqueue
 
   report:
     name: Report merge request result
-    needs: [human, prepare, review, verdict, enqueue]
+    needs: [human, prepare, enqueue]
     if: >-
       always() && needs.human.result != 'skipped' &&
-      needs.enqueue.result != 'success'
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: final-review
     permissions:
       issues: write
+      contents: read
+    outputs:
+      comment_id: ${{ steps.report.outputs.comment_id }}
+      author: ${{ steps.report.outputs.author }}
     steps:
-      - name: Link the failed request
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+      - id: app
+        continue-on-error: true
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.FINAL_REVIEW_APP_ID }}
+          private-key: ${{ secrets.FINAL_REVIEW_APP_KEY }}
+          permission-pull-requests: write
+      - id: report
+        name: Publish merge result
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.issue.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: >-
-          gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments"
-          -f "body=Merge request did not enter the queue. Check the [workflow run]($RUN_URL) for the prerequisite or configuration that needs attention, then post /merge again."
+          HUMAN_RESULT: ${{ needs.human.result }}
+          HUMAN_AUTH: ${{ needs.human.outputs.authorization }}
+          HUMAN_HUMAN: ${{ needs.human.outputs.human }}
+          AI_ALLOWED: ${{ needs.human.outputs.ai_allowed }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          PREPARE_AUTH: ${{ needs.prepare.outputs.authorization }}
+          PREPARE_HUMAN: ${{ needs.prepare.outputs.human }}
+          PREPARE_CI: ${{ needs.prepare.outputs.ci }}
+          ENQUEUE_RESULT: ${{ needs.enqueue.result }}
+          ENQUEUE_AUTH: ${{ needs.enqueue.outputs.authorization }}
+          ENQUEUE_HUMAN: ${{ needs.enqueue.outputs.human }}
+          ENQUEUE_CI: ${{ needs.enqueue.outputs.ci }}
+          QUEUE_OUTCOME: ${{ needs.enqueue.outputs.result }}
+        run: python3 .github/omnigent/merge_report.py create
+
+  report-verdict:
+    name: Update merge result with AI verdict
+    needs: [human, report, verdict]
+    if: >-
+      always() && needs.report.outputs.comment_id != '' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: final-review
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+      - id: app
+        continue-on-error: true
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.FINAL_REVIEW_APP_ID }}
+          private-key: ${{ secrets.FINAL_REVIEW_APP_KEY }}
+          permission-pull-requests: write
+      - name: Update the AI verdict row
+        env:
+          GH_TOKEN: ${{ needs.report.outputs.author == 'github-actions[bot]' && github.token || steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ needs.report.outputs.comment_id }}
+          FINAL_REVIEW_APP_LOGIN: ${{ steps.app.outputs.app-slug }}
+          OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
+          AI_ALLOWED: ${{ needs.human.outputs.ai_allowed }}
+          AI_RESULT: ${{ needs.verdict.result }}
+          AI_STATUS: ${{ needs.verdict.outputs.status }}
+          AI_URL: ${{ needs.verdict.outputs.url }}
+        run: python3 .github/omnigent/merge_report.py update

@@ -1,8 +1,8 @@
 # =============================================================================
 # AI PR Verdict - verifies a completed AI review and resolved feedback, then approves.
 #
-# Post /verdict on a PR to verify the completed AI review of its current head and, if every
-# review thread and request is substantiated, submit a commit-pinned App approval. See
+# Post /verdict on a PR to refresh a missing or stale review and verify its current head.
+# If every review thread and request is substantiated, submit a commit-pinned App approval. See
 # "AI PR Verdict" in .github/omnigent/reviewer/README.md.
 #
 # Required repository secrets:
@@ -13,7 +13,7 @@
 #   MODEL                 Claude model for the verifier.
 #   FINAL_REVIEW_APP_ID   Client ID of the App that submits the approval.
 # Environment "final-review" (restricted to the default branch):
-#   FINAL_REVIEW_APP_KEY  The App's private key, used by approval and merge queue jobs.
+#   FINAL_REVIEW_APP_KEY  The App's private key, used by protected verdict and merge jobs.
 # Optional repository variables:
 #   AI_REVIEW_ALLOWLIST  JSON array of trusted GitHub logins allowed to request a verdict.
 #   OMNIGENT_BOT_APP_ID, OMNIGENT_BOT_LOGIN  The named bot that authors AI review comments.
@@ -37,19 +37,17 @@ on:
         required: true
         type: string
     outputs:
-      head_sha:
-        value: ${{ jobs.verify.outputs.head_sha }}
-      base_sha:
-        value: ${{ jobs.verify.outputs.base_sha }}
-      fingerprint:
-        value: ${{ jobs.verify.outputs.verified_discussion }}
-      new_review_id:
-        value: ${{ jobs.approve.outputs.new_review_id }}
-      approved:
-        value: ${{ jobs.approve.outputs.approved }}
+      status:
+        value: ${{ jobs.finish.outputs.status || jobs.inspect.outputs.status }}
+      url:
+        value: ${{ jobs.finish.outputs.url || jobs.inspect.outputs.url }}
 
 permissions:
   contents: read
+  actions: read
+  checks: write
+  issues: write
+  pull-requests: write
 
 concurrency:
   group: ai-verdict-${{ github.run_id }}
@@ -201,14 +199,116 @@ jobs:
           gh api --method POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" \
             -f content=eyes --silent
 
+  setup:
+    name: Resolve verdict App identity
+    needs: authorize
+    if: >-
+      needs.authorize.outputs.allowed == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: final-review
+    permissions:
+      contents: read
+    outputs:
+      login: ${{ steps.app.outputs.app-slug }}
+    steps:
+      - id: app
+        continue-on-error: true
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.FINAL_REVIEW_APP_ID }}
+          private-key: ${{ secrets.FINAL_REVIEW_APP_KEY }}
+          permission-pull-requests: read
+
+  inspect:
+    name: Inspect current verdict
+    needs: [authorize, setup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      needed: ${{ steps.inspect.outputs.needed }}
+      review_needed: ${{ steps.inspect.outputs.review_needed }}
+      head: ${{ steps.inspect.outputs.head }}
+      base: ${{ steps.inspect.outputs.base }}
+      status: ${{ steps.inspect.outputs.status }}
+      url: ${{ steps.inspect.outputs.url }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+      - id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          FINAL_REVIEW_APP_LOGIN: ${{ needs.setup.outputs.login }}
+          OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
+          FORCE_VERDICT: ${{ inputs.merge_pr == '' }}
+        run: python3 .github/omnigent/verdict_state.py inspect
+
+  start:
+    name: Record verdict attempt
+    needs: [authorize, setup, inspect]
+    if: needs.inspect.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: final-review
+    permissions:
+      contents: read
+    outputs:
+      comment_id: ${{ steps.record.outputs.comment_id }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.FINAL_REVIEW_APP_ID }}
+          private-key: ${{ secrets.FINAL_REVIEW_APP_KEY }}
+          permission-actions: read
+          permission-pull-requests: write
+      - id: record
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: python3 .github/omnigent/verdict_state.py start
+
+  review:
+    name: Refresh AI review
+    needs: [authorize, inspect, start]
+    if: >-
+      always() && needs.authorize.outputs.allowed == 'true' &&
+      needs.inspect.outputs.needed == 'true' && needs.inspect.outputs.review_needed == 'true'
+    uses: ./.github/workflows/ai-review.yml
+    with:
+      verdict_pr: ${{ needs.authorize.outputs.pr_number }}
+    secrets: inherit
+
   # Reads the PR and runs the tool-free verifier. It holds no write token or App secret.
   verify:
     name: Verify resolved feedback for approval
     runs-on: ubuntu-latest
-    needs: authorize
+    needs: [authorize, setup, inspect, start, review]
     timeout-minutes: 15
     if: >-
-      needs.authorize.outputs.allowed == 'true' &&
+      always() && needs.authorize.outputs.allowed == 'true' &&
+      needs.inspect.outputs.needed == 'true' &&
+      (needs.inspect.outputs.review_needed == 'false' ||
+        (needs.review.result == 'success' && needs.review.outputs.published == 'true' &&
+         needs.review.outputs.head_sha == needs.inspect.outputs.head &&
+         needs.review.outputs.base_sha == needs.inspect.outputs.base)) &&
       vars.FINAL_REVIEW_APP_ID != '' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     concurrency:
@@ -222,6 +322,8 @@ jobs:
       head_sha: ${{ steps.live_pr.outputs.head_sha }}
       verified_discussion: ${{ steps.final-review.outputs.fingerprint }}
       withhold_body: ${{ steps.final-review.outputs.withhold_body }}
+      withhold_unavailable: ${{ steps.final-review.outputs.withhold_unavailable }}
+      verdict_input: ${{ steps.verdict-input.outputs.fingerprint }}
     steps:
       - name: Require GATEWAY_HOST for the egress allowlist
         env:
@@ -310,6 +412,17 @@ jobs:
           gh api -H "Accept: application/vnd.github.v3.diff" \
             "repos/${REPO}/compare/${base_sha}...${head_sha}" > /tmp/github_pr_diff.txt
 
+      - name: Capture verdict inputs
+        id: verdict-input
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          FINAL_REVIEW_APP_LOGIN: ${{ needs.setup.outputs.login }}
+          OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
+        run: python3 .github/omnigent/verdict_state.py capture
+
       # This GitHub-generated archive is untrusted reference data. Nothing from it may be executed.
       - name: Materialize PR source reference
         env:
@@ -343,6 +456,7 @@ jobs:
           MODEL: ${{ vars.MODEL }}
           OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
           OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
+          FINAL_REVIEW_APP_LOGIN: ${{ needs.setup.outputs.login }}
           PR_SOURCE_ROOT: ${{ github.workspace }}/pr
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           ANTHROPIC_AUTH_TOKEN: ${{ secrets.LLM_API_KEY }}
@@ -401,7 +515,7 @@ jobs:
   approve:
     name: Approve the verified revision
     runs-on: ubuntu-latest
-    needs: [authorize, verify]
+    needs: [authorize, setup, verify]
     timeout-minutes: 10
     if: >-
       vars.FINAL_REVIEW_APP_ID != '' &&
@@ -439,6 +553,7 @@ jobs:
           APP_SLUG: ${{ steps.final-app.outputs.app-slug }}
           OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
           OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
+          FINAL_REVIEW_APP_LOGIN: ${{ needs.setup.outputs.login }}
           VERIFIED_DISCUSSION: ${{ needs.verify.outputs.verified_discussion }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
@@ -447,3 +562,47 @@ jobs:
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           MERGE_MODE: ${{ inputs.merge_pr != '' }}
         run: python3 .github/omnigent/verdict.py approve
+
+  finish:
+    name: Publish verdict status
+    needs: [authorize, setup, inspect, start, review, verify, approve]
+    if: >-
+      always() && needs.start.outputs.comment_id != '' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: final-review
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.record.outputs.status }}
+      url: ${{ steps.record.outputs.url }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.FINAL_REVIEW_APP_ID }}
+          private-key: ${{ secrets.FINAL_REVIEW_APP_KEY }}
+          permission-pull-requests: write
+      - id: record
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          FINAL_REVIEW_APP_LOGIN: ${{ needs.setup.outputs.login }}
+          OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
+          STATE_COMMENT_ID: ${{ needs.start.outputs.comment_id }}
+          VERDICT_HEAD: ${{ needs.verify.outputs.head_sha }}
+          VERDICT_BASE: ${{ needs.verify.outputs.base_sha }}
+          VERDICT_INPUT: ${{ needs.verify.outputs.verdict_input }}
+          VERDICT_APPROVED: ${{ needs.approve.outputs.approved }}
+          VERDICT_WITHHELD: ${{ needs.verify.outputs.withhold_body != '' }}
+          VERDICT_UNAVAILABLE: ${{ needs.verify.outputs.withhold_unavailable }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: python3 .github/omnigent/verdict_state.py finish

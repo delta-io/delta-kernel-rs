@@ -22,6 +22,12 @@ from source_context import read_source_lines
 WITHHOLD_MARKER = "<!-- ai-verdict-withheld -->"
 OLD_WITHHOLD_MARKER = "<!-- final-review-withheld -->"
 NOT_APPROVED_HEADING = "## [Experimental] AI Verdict: Not Approved ❌"
+AUTOMATION_MARKERS = ("<!-- ai-verdict-state -->", "<!-- merge-command-result -->")
+COMMAND = re.compile(r"^/(?:merge|verdict|review(?:\s+full)?)$")
+VERDICT_REVIEW = re.compile(
+    r"^Verified the resolved review feedback against `[0-9a-f]{40}`\. "
+    r"\[AI PR Verdict\]\(https://github\.com/[A-Za-z0-9_.-]+/"
+    r"[A-Za-z0-9_.-]+/actions/runs/[0-9]+\)\.$")
 EXPERIMENTAL_FOOTER = (
     "<sub>The AI verdict workflow is experimental and still under development. "
     "Its commands and PR messages may change.</sub>"
@@ -36,6 +42,10 @@ HEADLINE = re.compile(
     r"\*\*\U0001F6D1 (\d+) Blockers? \u00b7 \U0001F527 (\d+) Should Fix"
     r" \u00b7 \U0001F4A1 (\d+) Nits?\*\*"
 )
+
+
+class VerifierUnavailable(str):
+    """A verifier failure that should not be reused as a substantive verdict."""
 
 
 THREADS = """query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
@@ -158,6 +168,17 @@ def read_comments(github, repo, number, trusted):
                 user = item["user"] or {}
                 author = user.get("login")
                 is_bot = user.get("type") == "Bot" and normalize_login(author) in trusted
+                body = (item.get("body") or "").strip()
+                final_bot = (user.get("type") == "Bot" and
+                             normalize_login(author) == normalize_login(
+                                 os.environ.get("FINAL_REVIEW_APP_LOGIN", "")) and
+                             bool(os.environ.get("FINAL_REVIEW_APP_LOGIN")))
+                if kind == "conversation" and COMMAND.fullmatch(body):
+                    continue
+                if kind == "conversation" and (is_bot or final_bot) and body.startswith(AUTOMATION_MARKERS):
+                    continue
+                if kind == "review" and final_bot and VERDICT_REVIEW.fullmatch(body):
+                    continue
                 if (kind == "conversation" and is_bot
                         and (item.get("body") or "").startswith(
                             (WITHHOLD_MARKER, OLD_WITHHOLD_MARKER))):
@@ -538,10 +559,10 @@ def assess(discussion, patch):
             )
         except subprocess.TimeoutExpired as error:
             print_tail(error.stderr, error.stdout)
-            return "the verifier model timed out.", []
+            return VerifierUnavailable("the verifier model timed out."), []
     if result.returncode:
         print_tail(result.stderr, result.stdout)
-        return f"the verifier model failed (exit {result.returncode}).", []
+        return VerifierUnavailable(f"the verifier model failed (exit {result.returncode})."), []
     try:
         output = json.loads(result.stdout)
         decisions = (output.get("structured_output") or {}).get("decisions")
@@ -550,7 +571,7 @@ def assess(discussion, patch):
         valid = False
     if not valid:
         print_tail(result.stderr, result.stdout)
-        return "the verifier model returned an error or invalid output.", []
+        return VerifierUnavailable("the verifier model returned an error or invalid output."), []
     tally = {status: sum(1 for d in decisions if isinstance(d, dict) and d.get("status") == status)
              for status in ("fixed", "informational", "blocked")}
     print(f"Verifier completed in {time.monotonic() - started:.1f}s: {tally['fixed']} fixed, "
@@ -582,7 +603,10 @@ def withhold(head, reason, bullets=()):
     ])
     if len(body) > MAX_COMMENT_CHARS:
         body = body[:MAX_COMMENT_CHARS] + "\n\n[Truncated.]"
-    return {"withhold_body": json.dumps(body)}
+    result = {"withhold_body": json.dumps(body)}
+    if isinstance(reason, VerifierUnavailable):
+        result["withhold_unavailable"] = "true"
+    return result
 
 
 def verify(repo, number, head, base):
@@ -644,9 +668,11 @@ def approve(repo, number, head, base):
     if discussion is None or fingerprint(discussion) != os.environ["VERIFIED_DISCUSSION"]:
         sys.exit("Approval failed: the PR or its discussion changed during verification.")
     login = os.environ["APP_SLUG"] + "[bot]"
-    if any(c["id"].startswith("review-") and c["author"] == login and
-           c.get("state") == "APPROVED" and c.get("commit_id") == head
-           for c in discussion["comments"]):
+    reviews = GitHub().pages(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+    if any((review.get("user") or {}).get("type") == "Bot" and
+           (review.get("user") or {}).get("login") == login and
+           review.get("state") == "APPROVED" and review.get("commit_id") == head
+           for page in reviews for review in page):
         print(f"Already approved at {head[:8]}; skipping duplicate review.")
         return
     review = GitHub().write("POST", f"repos/{repo}/pulls/{number}/reviews", {

@@ -12,6 +12,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import merge_command as merge
+import verdict_state as state
 
 HEAD, BASE, MERGE = "a" * 40, "b" * 40, "c" * 40
 REPO = "delta-io/delta-kernel-rs"
@@ -91,28 +92,23 @@ class MergeCommandTest(unittest.TestCase):
 
     def test_review_reuse_requires_trusted_complete_review_for_current_head_and_base(self):
         item = {"body": "trusted"}
-        with patch.object(merge, "read_comments", return_value=[item]), \
-             patch.object(merge, "trusted_logins", return_value={"bot"}), \
-             patch.object(merge, "newest_review", return_value=item), \
-             patch.object(merge, "_complete_for", return_value=True), \
-             patch.object(merge, "_review_parts", return_value=("", {}, [(BASE, HEAD)])):
-            self.assertFalse(merge.review_needed(self.github, REPO, 7, HEAD, BASE))
-            self.assertTrue(merge.review_needed(self.github, REPO, 7, HEAD, "f" * 40))
-        with patch.object(merge, "read_comments", return_value=[]), \
-             patch.object(merge, "trusted_logins", return_value={"bot"}), \
-             patch.object(merge, "newest_review", return_value=None):
-            self.assertTrue(merge.review_needed(self.github, REPO, 7, HEAD, BASE))
+        with patch.object(state, "read_comments", return_value=[item]), \
+             patch.object(state, "trusted_logins", return_value={"bot"}), \
+             patch.object(state, "newest_review", return_value=item), \
+             patch.object(state, "_complete_for", return_value=True), \
+             patch.object(state, "_review_parts", return_value=("", {}, [(BASE, HEAD)])):
+            self.assertFalse(state.review_needed(self.github, REPO, 7, HEAD, BASE))
+            self.assertTrue(state.review_needed(self.github, REPO, 7, HEAD, "f" * 40))
+        with patch.object(state, "read_comments", return_value=[]), \
+             patch.object(state, "trusted_logins", return_value={"bot"}), \
+             patch.object(state, "newest_review", return_value=None):
+            self.assertTrue(state.review_needed(self.github, REPO, 7, HEAD, BASE))
 
-    def test_enqueue_rechecks_discussion_and_uses_expected_head(self):
-        discussion = {"title": "title", "body": "body", "comments": [{"id": "conversation-1"}]}
-        bot_review = {"id": "review-9", "author_type": "Bot"}
+    def test_enqueue_rechecks_revision_and_is_idempotent(self):
         environment = {"REPO": REPO, "PR_NUMBER": "7", "ACTOR": "alice", "COMMENT_BODY": "/merge",
-                       "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": BASE, "NEW_REVIEW_ID": "9",
-                       "VERDICT_FINGERPRINT": merge.fingerprint(discussion)}
-        after_approval = {**discussion, "comments": discussion["comments"] + [bot_review]}
+                       "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": BASE}
         with patch.dict(os.environ, environment), patch.object(sys, "argv", ["", "enqueue"]), \
              patch.object(merge, "prerequisites", return_value=(HEAD, BASE)), \
-             patch.object(merge, "snapshot", side_effect=lambda *args: copy.deepcopy(after_approval)), \
              patch.object(merge, "queue_state", return_value={"id": "PR", "mergeQueueEntry": None}), \
              patch.object(merge, "enqueue") as enqueue:
             merge.main()
@@ -120,18 +116,12 @@ class MergeCommandTest(unittest.TestCase):
         with patch.dict(os.environ, {**environment, "EXPECTED_HEAD": "f" * 40}), \
              patch.object(sys, "argv", ["", "enqueue"]), \
              patch.object(merge, "prerequisites", return_value=(HEAD, BASE)), \
-             patch.object(merge, "enqueue") as enqueue, self.assertRaisesRegex(ValueError, "revision changed"):
-            merge.main()
+             patch.object(merge, "enqueue") as enqueue:
+            with self.assertRaisesRegex(ValueError, "revision changed"):
+                merge.main()
             enqueue.assert_not_called()
         with patch.dict(os.environ, environment), patch.object(sys, "argv", ["", "enqueue"]), \
              patch.object(merge, "prerequisites", return_value=(HEAD, BASE)), \
-             patch.object(merge, "snapshot", return_value={**discussion, "comments": [bot_review]}), \
-             patch.object(merge, "enqueue") as enqueue, self.assertRaisesRegex(ValueError, "discussion changed"):
-            merge.main()
-            enqueue.assert_not_called()
-        with patch.dict(os.environ, environment), patch.object(sys, "argv", ["", "enqueue"]), \
-             patch.object(merge, "prerequisites", return_value=(HEAD, BASE)), \
-             patch.object(merge, "snapshot", side_effect=lambda *args: copy.deepcopy(after_approval)), \
              patch.object(merge, "queue_state", return_value={"id": "PR", "mergeQueueEntry": {"id": "Q"}}), \
              patch.object(merge, "enqueue") as enqueue:
             merge.main()
@@ -143,6 +133,23 @@ class MergeCommandTest(unittest.TestCase):
              patch.object(merge, "GitHub") as github, self.assertRaisesRegex(ValueError, "without options"):
             merge.main()
         github.assert_not_called()
+
+    def test_allowlisted_actor_without_human_approvals_can_request_ai_but_not_merge(self):
+        environment = {"REPO": REPO, "PR_NUMBER": "7", "ACTOR": "alice", "COMMENT_BODY": "/merge",
+                       "AI_REVIEW_ALLOWLIST": '["alice"]'}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {**environment, "GITHUB_OUTPUT": str(Path(directory) / "out")}), \
+             patch.object(sys, "argv", ["", "human"]), \
+             patch.object(merge, "GitHub", return_value=self.github), \
+             patch.object(merge, "permission", return_value=False), \
+             patch.object(merge, "pr_revision", return_value=({"user": {"id": 99}}, HEAD, BASE)), \
+             patch.object(merge, "human_approvals", return_value=1):
+            with self.assertRaisesRegex(ValueError, "Two distinct"):
+                merge.main()
+            output = (Path(directory) / "out").read_text()
+            self.assertIn("ai_allowed=true", output)
+            self.assertIn("authorization=Failed", output)
+            self.assertIn("human=Failed", output)
 
     def test_graphql_enqueue_binds_expected_head_and_rejects_errors(self):
         self.github.write.return_value = {"data": {"enqueuePullRequest": {
@@ -163,18 +170,19 @@ class MergeCommandTest(unittest.TestCase):
              self.assertRaisesRegex(ValueError, "changed while checking CI"):
             merge.prerequisites(self.github, REPO, 7, "alice", "[]", "[]")
 
-    def test_workflow_requires_successful_human_and_verified_verdict(self):
+    def test_workflow_keeps_queue_independent_of_the_advisory_verdict(self):
         root = Path(__file__).resolve().parents[2] / "workflows"
         workflow = yaml.safe_load((root / "merge-command.yml").read_text())
         jobs = workflow["jobs"]
         self.assertEqual(jobs["prepare"]["needs"], "human")
-        self.assertIn("needs.verdict.outputs.approved == 'true'", jobs["enqueue"]["if"])
-        self.assertIn("needs.verdict.outputs.fingerprint != ''", jobs["enqueue"]["if"])
+        self.assertEqual(jobs["enqueue"]["needs"], "prepare")
+        self.assertNotIn("verdict", jobs["enqueue"]["if"])
+        self.assertNotIn("needs", jobs["verdict"])
         enqueue = jobs["enqueue"]
         self.assertEqual(enqueue["environment"], "final-review")
         self.assertIn("github.event.repository.default_branch", enqueue["if"])
         self.assertNotIn("FINAL_REVIEW_APP_KEY", json.dumps({
-            name: job for name, job in jobs.items() if name != "enqueue"}))
+            name: job for name, job in jobs.items() if name not in {"enqueue", "report", "report-verdict"}}))
         token = next(step for step in enqueue["steps"] if step.get("id") == "app")
         self.assertEqual(token["with"], {
             "client-id": "${{ vars.FINAL_REVIEW_APP_ID }}",

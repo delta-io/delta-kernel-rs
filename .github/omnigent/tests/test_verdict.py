@@ -215,6 +215,7 @@ class FinalReviewTest(unittest.TestCase):
     def test_publishes_pinned_approval_only_for_unchanged_discussion(self):
         changed_comment = dict(self.discussion, comments=[dict(self.comments[0], body="more")])
         with patch.object(gate, "snapshot", return_value=self.discussion), \
+             patch.object(gate.GitHub, "pages", return_value=[[]]), \
              patch.object(gate.GitHub, "write") as write:
             self.run_main("approve")
         self.assertEqual(write.call_args.args[2]["commit_id"], HEAD)
@@ -236,6 +237,9 @@ class FinalReviewTest(unittest.TestCase):
             "commit_id": HEAD}])
         with patch.dict(os.environ, VERIFIED_DISCUSSION=gate.fingerprint(discussion)), \
              patch.object(gate, "snapshot", return_value=discussion), \
+             patch.object(gate.GitHub, "pages", return_value=[[{
+                 "user": {"login": "kernel-stamp[bot]", "type": "Bot"},
+                 "state": "APPROVED", "commit_id": HEAD}]]), \
              patch.object(gate.GitHub, "write") as write:
             self.run_main("approve")
             write.assert_not_called()
@@ -244,6 +248,7 @@ class FinalReviewTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.dict(os.environ, MERGE_MODE="true", GITHUB_OUTPUT=str(Path(directory) / "output")), \
              patch.object(gate, "snapshot", return_value=self.discussion), \
+             patch.object(gate.GitHub, "pages", return_value=[[]]), \
              patch.object(gate.GitHub, "write", return_value={"id": 42}):
             self.run_main("approve")
             self.assertEqual((Path(directory) / "output").read_text(), "new_review_id=42\n")
@@ -901,9 +906,12 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual(set(workflow[True]), {"issue_comment", "workflow_dispatch", "workflow_call"})
         pr = workflow[True]["workflow_dispatch"]["inputs"]["pr"]
         self.assertEqual((pr["required"], pr["type"]), (True, "string"))
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(workflow["permissions"], {
+            "contents": "read", "actions": "read", "checks": "write",
+            "issues": "write", "pull-requests": "write"})
         self.assertEqual(workflow["concurrency"]["group"], "ai-verdict-${{ github.run_id }}")
-        self.assertEqual(list(workflow["jobs"]), ["authorize", "verify", "report", "approve"])
+        self.assertEqual(list(workflow["jobs"]), ["authorize", "setup", "inspect", "start",
+                                                   "review", "verify", "report", "approve", "finish"])
         condition = workflow["jobs"]["authorize"]["if"]
         self.assertIn("contains(github.event.comment.body, '/verdict')", condition)
         self.assertIn("!endsWith(github.actor, '[bot]')", condition)
@@ -956,7 +964,7 @@ class FinalReviewTest(unittest.TestCase):
     def test_verify_job_is_read_only_pinned_and_egress_restricted(self):
         jobs = self.workflow()["jobs"]
         verify = jobs["verify"]
-        self.assertEqual(verify["needs"], "authorize")
+        self.assertEqual(set(verify["needs"]), {"authorize", "setup", "inspect", "start", "review"})
         for part in ("needs.authorize.outputs.allowed == 'true'",
                      "vars.FINAL_REVIEW_APP_ID != ''",
                      "github.ref == format('refs/heads/{0}', "
@@ -967,7 +975,8 @@ class FinalReviewTest(unittest.TestCase):
             "group": "ai-verdict-pr-${{ needs.authorize.outputs.pr_number }}",
             "cancel-in-progress": True})
         self.assertEqual(set(verify["outputs"]),
-                         {"base_sha", "head_sha", "verified_discussion", "withhold_body"})
+                         {"base_sha", "head_sha", "verified_discussion", "withhold_body",
+                          "withhold_unavailable", "verdict_input"})
         harden = next(step for step in verify["steps"] if "harden-runner" in step.get("uses", ""))
         self.assertEqual(harden["with"]["egress-policy"], "block")
         endpoints = harden["with"]["allowed-endpoints"]
@@ -1038,17 +1047,19 @@ class FinalReviewTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIsNone(body)
 
-    def test_only_the_environment_gated_approve_job_can_use_the_app_key(self):
+    def test_only_environment_gated_jobs_can_use_the_app_key(self):
         jobs = self.workflow()["jobs"]
         self.assertNotIn("FINAL_REVIEW_APP_KEY", json.dumps({
-            name: job for name, job in jobs.items() if name != "approve"}))
+            name: job for name, job in jobs.items() if name not in {"setup", "start", "approve", "finish"}}))
+        for name in ("setup", "start", "approve", "finish"):
+            self.assertEqual(jobs[name]["environment"], "final-review")
         approve = jobs["approve"]
         self.assertEqual(approve["environment"], "final-review")
         self.assertEqual(approve["permissions"], {"contents": "read"})
         self.assertEqual(approve["concurrency"], {
             "group": "ai-verdict-approve-${{ needs.authorize.outputs.pr_number }}",
             "cancel-in-progress": False})
-        self.assertEqual(set(approve["needs"]), {"authorize", "verify"})
+        self.assertEqual(set(approve["needs"]), {"authorize", "setup", "verify"})
         for part in ("vars.FINAL_REVIEW_APP_ID != ''",
                      "needs.verify.outputs.verified_discussion != ''",
                      "github.ref == format('refs/heads/{0}', "

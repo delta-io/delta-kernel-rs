@@ -44,8 +44,8 @@ on:
         default: false
   workflow_call:
     inputs:
-      merge_pr:
-        description: PR number from the authorized merge workflow.
+      verdict_pr:
+        description: PR number from the authorized verdict workflow.
         required: true
         type: string
     outputs:
@@ -100,7 +100,7 @@ jobs:
           github.event.pull_request.draft == false
         ) ||
         github.event_name == 'workflow_dispatch' ||
-        (inputs.merge_pr != '' && github.event_name == 'issue_comment' &&
+        (inputs.verdict_pr != '' && github.event_name == 'issue_comment' &&
          github.event.issue.pull_request != null && !endsWith(github.actor, '[bot]'))
       )
     permissions:
@@ -123,7 +123,8 @@ jobs:
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_NAME: ${{ github.event_name }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
-          MERGE_PR: ${{ inputs.merge_pr }}
+          VERDICT_PR: ${{ inputs.verdict_pr }}
+          CALLER_DISPATCH_PR: ${{ github.event.inputs.pr }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
@@ -132,13 +133,18 @@ jobs:
           full_review=false
           skip=false
           auth_subject="$ACTOR"
-          if [ -n "${MERGE_PR:-}" ]; then
-            if [ "$EVENT_NAME" != issue_comment ] || [ "$ISSUE_NUMBER" != "$MERGE_PR" ] || \
-               ! [[ "$COMMENT_BODY" =~ ^[[:space:]]*/merge[[:space:]]*$ ]]; then
-              echo "::error::Invalid merge review request."
+          if [ -n "${VERDICT_PR:-}" ]; then
+            if [ "$EVENT_NAME" = issue_comment ] && [ "$ISSUE_NUMBER" = "$VERDICT_PR" ]; then
+              if ! [[ "$COMMENT_BODY" =~ ^[[:space:]]*/merge[[:space:]]*$ ]] && \
+                 ! grep -Eq '^[[:space:]]*/verdict[[:space:]]*$' <<<"$COMMENT_BODY"; then
+                echo "::error::Invalid verdict review request."
+                exit 1
+              fi
+            elif [ "$EVENT_NAME" != workflow_dispatch ] || [ "$CALLER_DISPATCH_PR" != "$VERDICT_PR" ]; then
+              echo "::error::Invalid verdict review request."
               exit 1
             fi
-            n="$MERGE_PR"
+            n="$VERDICT_PR"
           else
           case "$EVENT_NAME" in
             issue_comment)
