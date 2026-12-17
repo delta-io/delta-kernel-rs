@@ -267,8 +267,12 @@ struct CrcRaw {
     num_deleted_records_opt: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     num_deletion_vectors_opt: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogramRaw>,
+    #[serde(
+        default,
+        deserialize_with = "de_validated_deleted_record_counts_histogram",
+        skip_serializing_if = "Option::is_none"
+    )]
+    deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogram>,
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_manifest_commit: Option<LastManifestCommit>,
@@ -346,9 +350,7 @@ impl Crc {
             raw.all_files,
             raw.num_deleted_records_opt,
             raw.num_deletion_vectors_opt,
-            raw.deleted_record_counts_histogram_opt
-                .map(TryInto::try_into)
-                .transpose()?,
+            raw.deleted_record_counts_histogram_opt,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             raw.last_manifest_commit,
         )
@@ -388,25 +390,7 @@ impl TryFrom<&Crc> for CrcRaw {
             all_files: None,
             num_deleted_records_opt: crc.num_deleted_records_opt,
             num_deletion_vectors_opt: crc.num_deletion_vectors_opt,
-            deleted_record_counts_histogram_opt: crc
-                .deleted_record_counts_histogram_opt
-                .as_ref()
-                .map(|histogram| {
-                    let deleted_record_counts = histogram
-                        .deleted_record_counts
-                        .clone()
-                        .try_into()
-                        .map_err(|counts: Vec<i64>| {
-                            KernelError::ChecksumWriteUnsupported(format!(
-                                "Cannot serialize a deleted record counts histogram with {} bins",
-                                counts.len()
-                            ))
-                        })?;
-                    Ok::<_, KernelError>(DeletedRecordCountsHistogramRaw {
-                        deleted_record_counts,
-                    })
-                })
-                .transpose()?,
+            deleted_record_counts_histogram_opt: crc.deleted_record_counts_histogram_opt.clone(),
             file_size_histogram: stats.file_size_histogram.clone(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: crc.last_manifest_commit_opt.clone(),
@@ -448,6 +432,19 @@ where
         }
         None => Ok(None),
     }
+}
+
+/// Deserializes an `Option<DeletedRecordCountsHistogram>` from a CRC JSON file with validation.
+fn de_validated_deleted_record_counts_histogram<'de, D>(
+    deserializer: D,
+) -> KernelResult<Option<DeletedRecordCountsHistogram>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<DeletedRecordCountsHistogramRaw>::deserialize(deserializer)?
+        .map(TryInto::try_into)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 impl Crc {
@@ -658,14 +655,15 @@ fn checked_sum(name: &str, mut values: impl Iterator<Item = i64>) -> KernelResul
 /// Bin 9: [2147483647, inf) (files with 2,147,483,647 or more deleted records)
 ///
 /// [DeletedRecordCountsHistogram]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deleted-record-counts-histogram-schema
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeletedRecordCountsHistogram {
     /// Array of size 10 where each element represents the count of files falling into a specific
     /// deletion count range.
     pub(crate) deleted_record_counts: Vec<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeletedRecordCountsHistogramRaw {
     deleted_record_counts: [i64; 10],
