@@ -10,7 +10,6 @@ mod checkpoint_action_stream;
 mod checkpoint_sidecar;
 mod dv_conversion;
 mod file_metadata;
-pub(crate) mod partition;
 mod reader;
 pub(crate) mod stats;
 #[cfg(test)]
@@ -268,8 +267,10 @@ pub(super) struct ContentTreeNodeEntry {
     #[field_id = 141]
     pub(crate) spec_id: Option<i32>,
 
-    /// Partition data tuple, null or absent for unpartitioned files. The derived entry schema and
-    /// serialization omit this field; readers project it with the table's partition layout.
+    /// Partition data tuple, schema based on the partition spec. Required (non-nullable)
+    /// when present in the schema. Kernel does not read this field: partition values are to be
+    /// derived from `content_stats` for the partition source columns (#4533). When `None` in
+    /// Rust, a struct with null-valued fields is produced during serialization.
     #[skip_schema]
     #[field_id = 102]
     pub(crate) partition: Option<StructData>,
