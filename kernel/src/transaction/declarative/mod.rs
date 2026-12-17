@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use precommit::{
     AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck,
-    NoClusteringProviderCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    DeletionVectorFieldsCheck, FileActionUniquenessCheck, NoClusteringProviderCheck,
+    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use prepare::CommitBatches;
 use tracing::instrument;
@@ -210,7 +211,12 @@ impl<S> Transaction<S, Declarative> {
             Box::new(PartitionValuesCheck::new(
                 self.effective_table_config.physical_partition_columns(),
             )?),
+            Box::new(DeletionVectorFieldsCheck),
         ];
+
+        if !self.skip_dedup_validation {
+            checks.push(Box::new(FileActionUniquenessCheck));
+        }
 
         if !self
             .effective_table_config
@@ -627,9 +633,10 @@ mod tests {
         #[case] requires_num_records: bool,
         #[values(false, true)] append_only: bool,
         #[values(false, true)] data_change: bool,
+        #[values(false, true)] skip_dedup: bool,
     ) -> Result<()> {
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let txn = create_table(
+        let builder = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
             "test-engine",
@@ -637,15 +644,24 @@ mod tests {
         )
         .with_table_properties(properties.iter().copied())
         .with_table_properties([("delta.appendOnly", append_only.to_string())])
-        .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new())?;
+        .with_execution_mode::<Declarative>();
+        let builder = if skip_dedup {
+            builder.without_dedup_validation()
+        } else {
+            builder
+        };
+        let txn = builder.build(&SyncEngine::new())?;
         let checks = txn.file_action_checks()?;
         let mut expected = vec![
             "addFields",
             "removeFields",
             "partitionValues",
-            "noClusteringProvider",
+            "deletionVectorFields",
         ];
+        if !skip_dedup {
+            expected.push("fileActionUniqueness");
+        }
+        expected.push("noClusteringProvider");
         if append_only && data_change {
             expected.push("appendOnly");
         }
@@ -685,7 +701,13 @@ mod tests {
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new())?;
-        let mut expected = vec!["addFields", "removeFields", "partitionValues"];
+        let mut expected = vec![
+            "addFields",
+            "removeFields",
+            "partitionValues",
+            "deletionVectorFields",
+            "fileActionUniqueness",
+        ];
         if columns.is_empty() {
             expected.push("noClusteringProvider");
         } else {
@@ -885,6 +907,84 @@ mod tests {
         assert_eq!(txn.staged_data_changes.has_removes(), remove_files);
         assert_eq!(txn.staged_data_changes.has_dv_inputs(), update_dvs);
         assert_eq!(txn.staged_data_changes.has_dv_updates(), update_dvs);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::duplicate_adds(true, false, "multiple AddFile actions")]
+    #[case::duplicate_removes(false, true, "multiple RemoveFile actions")]
+    #[case::same_identity(true, true, "add DV None, remove DV None")]
+    fn duplicate_file_actions_prevent_commit(
+        #[case] add_files: bool,
+        #[case] remove_files: bool,
+        #[case] expected_error: &str,
+        #[values(false, true)] skip_dedup: bool,
+    ) -> Result<()> {
+        // GIVEN: an existing table and staged actions that violate file-action uniqueness.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let executor = Arc::new(SyncPlanExecutor::default());
+        let engine =
+            DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
+        let snapshot = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .build(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+        let builder = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>();
+        let builder = if skip_dedup {
+            builder.without_dedup_validation()
+        } else {
+            builder
+        };
+        let mut txn = builder.build(&engine)?;
+        let row = json!({
+            "path": "same.parquet", "size": 1, "modificationTime": 1, "partitionValues": {},
+        });
+        if add_files {
+            let schema = Arc::new(
+                SchemaStructPatchBuilder::new()
+                    .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
+                    .build(txn.add_files_schema())?,
+            );
+            let rows = vec![row.clone(); if remove_files { 1 } else { 2 }];
+            txn.add_files_ref(stage_rows(&executor, schema, rows)?)?;
+        }
+        if remove_files {
+            let rows = vec![row; if add_files { 1 } else { 2 }];
+            txn.remove_files_ref(stage_rows(&executor, scan_row_schema(), rows)?)?;
+        }
+
+        // WHEN: the declarative transaction attempts to commit.
+        let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+
+        // THEN: validation prevents writing a commit unless the caller explicitly skips dedup.
+        let commit_path = tempdir.path().join("_delta_log/00000000000000000001.json");
+        if skip_dedup {
+            assert_eq!(result?.unwrap_committed().commit_version(), 1);
+            assert!(commit_path.exists());
+        } else {
+            let error = result.expect_err("duplicates must prevent a commit");
+            let crate::Error::Kernel(error) = error else {
+                panic!("{error}");
+            };
+            assert!(
+                matches!(
+                    error.without_backtrace(),
+                    KernelError::InvalidTransactionState(_)
+                ),
+                "{error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(expected_error), "{message}");
+            assert!(message.contains("same.parquet"), "{message}");
+            assert!(!commit_path.exists());
+        }
         Ok(())
     }
 

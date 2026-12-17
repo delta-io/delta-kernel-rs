@@ -1,4 +1,5 @@
 use rstest::rstest;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::EngineData;
@@ -9,8 +10,8 @@ use crate::expressions::{MapData, Scalar, col, lit};
 use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
-    STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,
-    fields_input, make_ref, remove,
+    STATS_SCHEMA, StagedAction, Stats, add, add_input, add_schema, add_with_partition_values,
+    add_with_stats, fields_input, make_ref, remove, stage_rows,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -43,7 +44,10 @@ fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> Kern
     if let Some(message) = expected_error {
         let error = result.unwrap_err();
         assert!(
-            matches!(error, KernelError::InvalidTransactionState(_)),
+            matches!(
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            ),
             "{error}"
         );
         assert!(error.to_string().contains(message), "{error}");
@@ -404,6 +408,10 @@ fn build_plan_rejects_unknown_check_name() {
             "append_only"
         }
 
+        fn aggregate(&self, _: SchemaRef) -> Option<AggregateBuilder> {
+            panic!("unknown checks must be rejected before aggregation")
+        }
+
         fn project_error(&self) -> Expression {
             panic!("unknown checks must be rejected before projection")
         }
@@ -615,5 +623,425 @@ fn check_priority_follows_check_list(
             ],
         ),
         Some(expected_error),
+    )
+}
+
+#[rstest]
+#[case::empty(&[], None)]
+#[case::unique_adds(&[add(Some("a"), Some(1), Some(1)), add(Some("b"), Some(1), Some(1))], None)]
+#[case::unique_removes(&[remove(Some("a"), Some(1)), remove(Some("b"), Some(1))], None)]
+#[case::distinct_actions(&[add(Some("a"), Some(1), Some(1)), remove(Some("b"), Some(1))], None)]
+#[case::duplicate_adds(&[add(Some("a"), Some(1), Some(1)), add(Some("a"), Some(2), Some(2))],
+    Some("multiple AddFile actions with the same path 'a'"))]
+#[case::duplicate_removes(&[remove(Some("a"), Some(1)), remove(Some("a"), Some(2))],
+    Some("multiple RemoveFile actions with the same path 'a'"))]
+#[case::same_identity(&[add(Some("a"), Some(1), Some(1)), remove(Some("a"), Some(1))],
+    Some("AddFile and RemoveFile actions for path 'a' with the same DV identity"))]
+#[case::late_duplicate(&[add(Some("a"), Some(1), Some(1)), add(Some("b"), Some(1), Some(1)),
+    add(Some("b"), Some(2), Some(2))], Some("multiple AddFile actions with the same path 'b'"))]
+fn file_action_paths_are_unique_across_relations(
+    #[case] actions: &[StagedAction],
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(FileActionUniquenessCheck)], actions),
+        error,
+    )
+}
+
+#[rstest]
+fn duplicate_paths_within_relation_are_rejected(
+    #[values(false, true)] is_add: bool,
+    #[values(false, true)] multiple_batches: bool,
+) -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default();
+    let action = if is_add {
+        add(Some("same"), Some(1), Some(1))
+    } else {
+        remove(Some("same"), Some(1))
+    };
+    // GIVEN: identical paths in one retained relation, within or across batches.
+    let source = if multiple_batches {
+        let source = make_ref(&executor, &[action])?;
+        let input = PlanBuilder::relation_source(source);
+        executor.execute_and_retain(
+            "multi-batch",
+            PlanBuilder::union_all([input.clone(), input])?.build()?,
+        )?
+    } else {
+        make_ref(&executor, &[action.clone(), action])?
+    };
+    let (adds, removes) = if is_add {
+        (vec![source], vec![])
+    } else {
+        (vec![], vec![source])
+    };
+    let checks: CheckList = vec![Box::new(FileActionUniquenessCheck)];
+    // WHEN: the pre-commit plan aggregates every batch of the relation.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+    // THEN: the repeated path is rejected.
+    assert_result(
+        validate_result(executor.execute_plan_into(plan)?, &checks),
+        Some("with the same path 'same'"),
+    )
+}
+
+#[rstest]
+#[case::absent(Value::Null)]
+#[case::inline(dv("i", "inline", None))]
+#[case::persisted(dv("u", DV_PATH, Some(1)))]
+fn uniqueness_respects_deletion_vectors(
+    #[case] descriptor: Value,
+    #[values(false, true)] with_opposite_action: bool,
+    #[values(false, true)] duplicate: bool,
+    #[values(false, true)] is_add: bool,
+) -> KernelResult<()> {
+    // GIVEN: an action with an optional DV, optionally repeated or paired with a plain action.
+    let executor = SyncPlanExecutor::default();
+    let schema = file_action_with_dv_schema();
+    let row = json!({
+        "path": "same", "size": 1, "modificationTime": 1, "partitionValues": {},
+        "deletionVector": descriptor,
+    });
+    let mut actions = vec![stage_rows(&executor, schema.clone(), [row])?];
+    if duplicate {
+        // A different DV ID still conflicts: paths must be unique within each action type.
+        actions.push(stage_rows(
+            &executor,
+            schema,
+            [json!({
+                "path": "same", "size": 1, "modificationTime": 1, "partitionValues": {},
+                "deletionVector": dv("i", "other", None),
+            })],
+        )?);
+    }
+    let opposite = if with_opposite_action {
+        let action = if is_add {
+            remove(Some("same"), Some(1))
+        } else {
+            add(Some("same"), Some(1), Some(1))
+        };
+        vec![make_ref(&executor, &[action])?]
+    } else {
+        vec![]
+    };
+    let (adds, removes) = if is_add {
+        (actions, opposite)
+    } else {
+        (opposite, actions)
+    };
+    let checks: CheckList = vec![
+        Box::new(DeletionVectorFieldsCheck),
+        Box::new(FileActionUniquenessCheck),
+    ];
+
+    // WHEN: the aggregate check evaluates the complete staged transaction.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+
+    // THEN: a DV distinguishes opposite actions, but cannot permit repeated actions of one type.
+    let expected = if duplicate {
+        Some(if is_add {
+            "multiple AddFile actions with the same path 'same'"
+        } else {
+            "multiple RemoveFile actions with the same path 'same'"
+        })
+    } else if with_opposite_action && descriptor.is_null() {
+        Some("add DV None, remove DV None")
+    } else {
+        None
+    };
+    assert_result(result, expected)
+}
+
+#[rstest]
+#[case::both_absent(Value::Null, Value::Null, Some("add DV None, remove DV None"))]
+#[case::one_absent(Value::Null, dv("u", DV_PATH, Some(1)), None)]
+#[case::same(
+    dv("u", DV_PATH, Some(1)),
+    dv("u", DV_PATH, Some(1)),
+    Some("same DV identity")
+)]
+#[case::different_storage(dv("u", DV_PATH, None), dv("i", DV_PATH, None), None)]
+#[case::different_path(dv("u", DV_PATH, Some(1)), dv("u", OTHER_DV_PATH, Some(1)), None)]
+#[case::different_offset(dv("u", DV_PATH, Some(1)), dv("u", DV_PATH, Some(2)), None)]
+#[case::absent_offset(dv("u", DV_PATH, None), dv("u", DV_PATH, Some(0)), None)]
+#[case::same_absent_offset(
+    dv("i", "inline", None),
+    dv("i", "inline", None),
+    Some("same DV identity")
+)]
+#[case::different_metadata(dv("u", DV_PATH, Some(1)),
+    json!({"storageType": "u", "pathOrInlineDv": DV_PATH, "offset": 1, "sizeInBytes": 999, "cardinality": 42}),
+    Some("size_in_bytes: 999, cardinality: 42"))]
+fn uniqueness_compares_dv_identities(
+    #[case] add_dv: Value,
+    #[case] remove_dv: Value,
+    #[case] error: Option<&str>,
+    #[values(false, true)] swap_actions: bool,
+) -> KernelResult<()> {
+    // GIVEN: a valid pair on one path, followed by a pair whose DV identities may conflict.
+    let executor = SyncPlanExecutor::default();
+    let (add_dv, remove_dv) = if swap_actions {
+        (remove_dv, add_dv)
+    } else {
+        (add_dv, remove_dv)
+    };
+    let stage = |descriptor, first_dv| {
+        stage_rows(
+            &executor,
+            file_action_with_dv_schema(),
+            [
+                json!({"path": "good", "size": 1, "modificationTime": 1, "partitionValues": {},
+            "deletionVector": first_dv}),
+                json!({"path": "same", "size": 1, "modificationTime": 1, "partitionValues": {},
+            "deletionVector": descriptor}),
+            ],
+        )
+    };
+    let adds = vec![stage(add_dv, dv("u", DV_PATH, None))?];
+    let removes = vec![stage(remove_dv, Value::Null)?];
+    let checks: CheckList = vec![Box::new(FileActionUniquenessCheck)];
+
+    // WHEN: the check aggregates both descriptors and compares their identities.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+
+    // THEN: only equal identities conflict, including two absent DVs.
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+    assert_result(result, error)
+}
+
+#[rstest]
+#[case::null_storage(json!({"storageType": null}), "missing required field 'storageType'")]
+#[case::null_path(json!({"pathOrInlineDv": null}), "missing required field 'pathOrInlineDv'")]
+#[case::null_size(json!({"sizeInBytes": null}), "missing required field 'sizeInBytes'")]
+#[case::null_cardinality(json!({"cardinality": null}), "missing required field 'cardinality'")]
+#[case::all_null(json!({"storageType": null, "pathOrInlineDv": null,
+    "sizeInBytes": null, "cardinality": null}), "missing required field 'storageType'")]
+#[case::unknown_storage(json!({"storageType": "x"}), "unsupported storageType")]
+#[case::empty_storage(json!({"storageType": ""}), "unsupported storageType")]
+#[case::negative_size(json!({"sizeInBytes": -1}), "size_in_bytes must be non-negative")]
+#[case::negative_cardinality(json!({"cardinality": -1}), "cardinality must be non-negative")]
+#[case::negative_offset(json!({"offset": -1}), "offset must be non-negative")]
+#[case::inline_offset(json!({"storageType": "i", "offset": 0}),
+    "inline deletion vectors must not carry an offset")]
+#[cfg_attr(
+    not(feature = "adaptive-metadata-in-dev"),
+    case::unsupported_relative(json!({"storageType": "r"}), "unsupported storageType")
+)]
+fn invalid_dv_fields_reject_staged_actions(
+    #[case] fields: Value,
+    #[case] expected_error: &str,
+    #[values(false, true)] is_add: bool,
+) -> KernelResult<()> {
+    // GIVEN: a descriptor rejected by the constructor, after a valid row.
+    let executor = SyncPlanExecutor::default();
+    let mut descriptor = dv("u", DV_PATH, None);
+    descriptor
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    assert!(serde_json::from_value::<DeletionVectorDescriptor>(descriptor.clone()).is_err());
+    let row = json!({"path": "same", "size": 1, "modificationTime": 1,
+        "partitionValues": {}, "deletionVector": descriptor});
+    let rows = [
+        json!({"path": "good", "size": 1, "modificationTime": 1,
+            "partitionValues": {}, "deletionVector": dv("u", DV_PATH, None)}),
+        row,
+    ];
+    // Nullable input fields let malformed descriptors reach the row check instead of failing JSON
+    // parsing on the schema's nullability constraints.
+    let schema = schema_ref! {
+        ..(add_schema(STATS_SCHEMA.clone()).fields()),
+        nullable "deletionVector": {
+            ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
+                StructField::nullable(field.name(), field.data_type().clone()))),
+        },
+    };
+    let source = stage_rows(&executor, schema, rows)?;
+    let (adds, removes) = if is_add {
+        (vec![source], vec![])
+    } else {
+        (vec![], vec![source])
+    };
+    let checks: CheckList = vec![Box::new(DeletionVectorFieldsCheck)];
+
+    // WHEN: the row check validates the staged descriptors.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+
+    // THEN: the row check reports the invalid field with file context.
+    assert_result_error_with_message(
+        result,
+        &format!("DeletionVector for 'same': {expected_error}"),
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::short_relative(
+    dv("u", "abc", None),
+    "persisted-relative DV path must be at least 20 bytes"
+)]
+#[case::invalid_z85(
+    dv("u", "~~~~~~~~~~~~~~~~~~~~", None),
+    "persisted-relative DV path must end with a z85-encoded UUID"
+)]
+#[case::invalid_absolute(
+    dv("p", "relative/path", None),
+    "persisted-absolute DV path must parse as a URL"
+)]
+fn invalid_dv_diagnostic_can_fail_before_row_checks(
+    #[case] descriptor: Value,
+    #[case] expected_decode_error: &str,
+    #[values(false, true)] is_add: bool,
+    #[values(false, true)] duplicate: bool,
+) -> KernelResult<()> {
+    // GIVEN: a negative file size and a malformed DV path, optionally repeated to fail uniqueness.
+    let executor = SyncPlanExecutor::default();
+    let row = json!({"path": "same", "size": -1, "modificationTime": 1,
+        "partitionValues": {}, "deletionVector": descriptor});
+    let source = stage_rows(
+        &executor,
+        file_action_with_dv_schema(),
+        vec![row; if duplicate { 2 } else { 1 }],
+    )?;
+    let (adds, removes) = if is_add {
+        (vec![source], vec![])
+    } else {
+        (vec![], vec![source])
+    };
+    let checks: CheckList = vec![
+        Box::new(AddFileFieldsCheck),
+        Box::new(RemoveFileFieldsCheck),
+        Box::new(DeletionVectorFieldsCheck),
+        Box::new(FileActionUniquenessCheck),
+    ];
+
+    // WHEN: the summary is decoded before checks are evaluated in selection order.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+    let summary = executor.execute_plan_into::<CheckResults>(plan);
+
+    // THEN: a malformed DV in a duplicate diagnostic rejects the commit during decoding, even
+    // though the size check precedes uniqueness. Without duplicates, the size check rejects it.
+    if duplicate {
+        assert_result_error_with_message(summary, expected_decode_error);
+    } else {
+        assert_result(validate_result(summary?, &checks), Some("negative size -1"))?;
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::relative("u", DV_PATH, None)]
+#[case::relative_zero_offset("u", DV_PATH, Some(0))]
+#[case::relative_max_offset("u", DV_PATH, Some(i32::MAX))]
+#[case::absolute("p", "s3://bucket/dv", Some(0))]
+#[case::inline("i", "inline payload is validated when read", None)]
+#[cfg_attr(
+    feature = "adaptive-metadata-in-dev",
+    case::unencoded_relative("r", "dv/data.bin", Some(0))
+)]
+fn valid_dv_fields_are_accepted(
+    #[case] storage_type: &str,
+    #[case] path: &str,
+    #[case] offset: Option<i32>,
+    #[values(0, i32::MAX)] size: i32,
+    #[values(0, i64::MAX)] cardinality: i64,
+    #[values(false, true)] is_add: bool,
+) -> KernelResult<()> {
+    // GIVEN: a constructor-valid descriptor at numeric boundaries, plus absent and null DVs.
+    let executor = SyncPlanExecutor::default();
+    let mut descriptor = dv(storage_type, path, offset);
+    descriptor["sizeInBytes"] = json!(size);
+    descriptor["cardinality"] = json!(cardinality);
+    serde_json::from_value::<DeletionVectorDescriptor>(descriptor.clone()).unwrap();
+    let source = stage_rows(
+        &executor,
+        file_action_with_dv_schema(),
+        [
+            json!({"path": "valid", "size": 1, "modificationTime": 1,
+                "partitionValues": {}, "deletionVector": descriptor}),
+            json!({"path": "absent-dv", "size": 1, "modificationTime": 1,
+                "partitionValues": {}}),
+            json!({"path": "null-dv", "size": 1, "modificationTime": 1,
+                "partitionValues": {}, "deletionVector": null}),
+        ],
+    )?;
+    let (adds, removes) = if is_add {
+        (vec![source], vec![])
+    } else {
+        (vec![], vec![source])
+    };
+    let checks: CheckList = vec![Box::new(DeletionVectorFieldsCheck)];
+
+    // WHEN: the row check validates the staged descriptor.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+
+    // THEN: valid descriptors and files without DVs pass the field check.
+    validate_result(executor.execute_plan_into(plan)?, &checks)
+}
+
+const DV_PATH: &str = "00000000000000000000";
+const OTHER_DV_PATH: &str = "00000000000000000001";
+
+fn file_action_with_dv_schema() -> SchemaRef {
+    schema_ref! {
+        ..(add_schema(STATS_SCHEMA.clone()).fields()),
+        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+    }
+}
+
+fn dv(storage_type: &str, path: &str, offset: Option<i32>) -> Value {
+    json!({"storageType": storage_type, "pathOrInlineDv": path, "offset": offset,
+        "sizeInBytes": 10, "cardinality": 1})
+}
+
+#[rstest]
+#[case::add_first(false, "negative size -1")]
+#[case::uniqueness_first(true, "multiple AddFile actions")]
+fn aggregate_and_row_checks_follow_selection_order(
+    #[case] aggregate_first: bool,
+    #[case] expected_error: &str,
+) -> KernelResult<()> {
+    let mut checks: CheckList = vec![
+        Box::new(AddFileFieldsCheck),
+        Box::new(FileActionUniquenessCheck),
+    ];
+    if aggregate_first {
+        checks.reverse();
+    }
+    assert_result(
+        run_checks(
+            checks,
+            &[
+                add(Some("same"), Some(-1), Some(1)),
+                add(Some("same"), Some(1), Some(1)),
+            ],
+        ),
+        Some(expected_error),
+    )
+}
+
+#[test]
+fn missing_path_is_reported_before_invalid_dv() -> KernelResult<()> {
+    // GIVEN: a remove with both a missing file path and an invalid inline DV offset.
+    let executor = SyncPlanExecutor::default();
+    let removes = vec![stage_rows(
+        &executor,
+        file_action_with_dv_schema(),
+        [json!({"size": 1, "deletionVector": dv("i", "inline", Some(0))})],
+    )?];
+    let checks: CheckList = vec![
+        Box::new(RemoveFileFieldsCheck),
+        Box::new(DeletionVectorFieldsCheck),
+        Box::new(FileActionUniquenessCheck),
+    ];
+    // WHEN: row and aggregate errors are collected into the same typed summary.
+    let plan = build_plan(&[], &removes, &checks, &STATS_SCHEMA)?;
+    // THEN: the nullable aggregate payload preserves the row check's priority.
+    assert_result(
+        validate_result(executor.execute_plan_into(plan)?, &checks),
+        Some("missing required field 'path'"),
     )
 }
