@@ -38,7 +38,8 @@ use crate::utils::{PhantomType, require};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::version_as_i64;
 use crate::{
-    DataType, Engine, EngineData, FileMeta, KernelResult, KernelResultIterator, Result, Version,
+    DataType, Engine, EngineData, Error, FileMeta, KernelResult, KernelResultIterator, Result,
+    Version, WinningCommits,
 };
 
 #[cfg(feature = "internal-api")]
@@ -63,6 +64,7 @@ use commit_info::collect_operation_metadata;
 mod actions;
 mod bound_write_context;
 mod commit_info;
+mod conflict;
 #[cfg(feature = "declarative-plans")]
 mod declarative;
 mod domain_metadata;
@@ -91,6 +93,12 @@ mod update_table;
 mod write_state;
 
 pub use bound_write_context::BoundWriteContext;
+pub use conflict::ConflictView;
+#[cfg(feature = "declarative-plans")]
+pub use conflict::{
+    WinnerDomain, WinnerFacts, WinnerTxn, winner_domain_columns, winner_facts_columns,
+    winner_file_columns, winner_txn_columns,
+};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};
@@ -338,6 +346,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
+    // Set when a commit call returns a retryable error. The next commit call is a retried one.
+    retried: bool,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -806,6 +816,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             effective_table_config,
             should_emit_protocol: false,
             should_emit_metadata: false,
+            retried: false,
             operation,
             operation_parameters: common_state.operation_parameters,
             operation_metrics: common_state.operation_metrics,
@@ -1385,11 +1396,14 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         })
     }
 
-    /// Translates a commit response, retaining the transaction on recoverable failures.
+    /// Translates a commit response, retaining the transaction on retryable IO errors.
     /// File statistics are computed only when the committer reports success. Without statistics,
     /// the post-commit snapshot retains any base CRC without advancing it.
+    #[allow(clippy::too_many_arguments)]
     fn translate_commit_result(
         self,
+        engine: &dyn Engine,
+        committer: &dyn Committer,
         commit_response: KernelResult<CommitResponse>,
         post_commit_inputs: PostCommitInputs,
         prepare_duration: Duration,
@@ -1425,9 +1439,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 )?))
             }
             Ok(CommitResponse::Conflict { version }) => {
-                tracing::Span::current()
-                    .record("failure_reason", CommitFailureReason::Conflict.as_ref());
-                Ok(CommitResult::Conflicted(self.into_conflicted(version)))
+                self.conflict_result(engine, committer, version)
             }
             // TODO: we may want to be more or less selective about what is retryable (this is tied
             // to the idea of "what kind of Errors should write_json_file return?")
@@ -1438,6 +1450,81 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Builds the result of a commit that the committer reported as conflicting at `version`.
+    /// A conflict of the first commit call gives a [`ConflictView`] with the winning commits. A
+    /// conflict of a retried commit call gives [`KernelError::CommitOutcomeUnknown`] and lists no
+    /// winners. If the listing fails, Kernel returns the error and no view.
+    fn conflict_result(
+        self,
+        engine: &dyn Engine,
+        committer: &dyn Committer,
+        version: Version,
+    ) -> Result<CommitResult<STATE, MODE>> {
+        let attempted_version = self.get_commit_version();
+        // An earlier attempt of a retried call may have landed, so the conflict does not show
+        // that this transaction failed to commit. Kernel lists no winners for it, and skips the
+        // version check, because the outcome is unknown either way.
+        if self.retried {
+            tracing::Span::current()
+                .record("failure_reason", CommitFailureReason::Conflict.as_ref());
+            return Err(KernelError::commit_outcome_unknown(attempted_version).into());
+        }
+        // A committer that reports another version breaks the commit contract, so the commit
+        // fails without a conflict result.
+        if version != attempted_version {
+            return Err(KernelError::generic(format!(
+                "Committer reported a conflict at version {version}, but the commit attempted \
+                 version {attempted_version}"
+            ))
+            .into());
+        }
+        tracing::Span::current().record("failure_reason", CommitFailureReason::Conflict.as_ref());
+        let winners = self.list_conflict_winners(engine, committer, attempted_version)?;
+        Ok(CommitResult::Conflicted(ConflictView::new(
+            winners,
+            self.read_snapshot_opt,
+        )))
+    }
+
+    /// Lists the winning commits of a conflict at `version`. Any error from the listing, and
+    /// winners that belong to another table or do not start at `version`, are returned as
+    /// [`KernelError::ConflictWinnersUnavailable`]. Kernel gives no view.
+    fn list_conflict_winners(
+        &self,
+        engine: &dyn Engine,
+        committer: &dyn Committer,
+        version: Version,
+    ) -> Result<WinningCommits> {
+        let table_root = self.effective_table_config.table_root();
+        let unavailable =
+            |source: Error| KernelError::conflict_winners_unavailable(version, source);
+        let invalid_winners = |message: String| -> Error {
+            unavailable(KernelError::invalid_log_segment(message).into()).into()
+        };
+        let winners = committer
+            .get_winning_commits(engine, table_root, version)
+            .map_err(unavailable)?;
+        // The committer builds the winners, so Kernel checks them against the table and version
+        // that it asked for.
+        let expected_root = LogRoot::new(table_root.clone()).map_err(|e| unavailable(e.into()))?;
+        require!(
+            winners.table_root() == expected_root.table_root(),
+            invalid_winners(format!(
+                "Winning commits belong to table {}, expected {}",
+                winners.table_root(),
+                expected_root.table_root(),
+            ))
+        );
+        require!(
+            winners.start_version() == version,
+            invalid_winners(format!(
+                "Winning commits start at version {}, expected {version}",
+                winners.start_version(),
+            ))
+        );
+        Ok(winners)
     }
 
     fn record_commit_success_metrics(
@@ -1598,14 +1685,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         })
     }
 
-    fn into_conflicted(self, conflict_version: Version) -> ConflictedTransaction<STATE, MODE> {
-        ConflictedTransaction {
-            transaction: self,
-            conflict_version,
-        }
-    }
-
-    fn into_retryable(self, error: KernelError) -> RetryableTransaction<STATE, MODE> {
+    fn into_retryable(mut self, error: KernelError) -> RetryableTransaction<STATE, MODE> {
+        self.retried = true;
         RetryableTransaction {
             transaction: self,
             error,
@@ -1628,28 +1709,31 @@ pub struct PostCommitStats {
 
 /// The result of attempting to commit this transaction. If the commit was
 /// successful/conflicted/retryable, the result is Ok(CommitResult), otherwise, if a nonrecoverable
-/// error occurred, the result is Err(KernelError).
+/// error occurred, the result is Err(Error).
 ///
 /// The commit result can be one of the following:
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
 ///   a post-commit snapshot can be obtained from the committed transaction.
-/// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
-///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
-///   create new txn)
+/// - [`CommitResult::Conflicted`]: another writer committed at the version this transaction tried
+///   to commit. The [`ConflictView`] gives the winning commits, starting at that version. Kernel
+///   lists the winners through [`Committer::get_winning_commits`]. If the listing fails, `commit`
+///   returns [`KernelError::ConflictWinnersUnavailable`] and gives no view. A resent request can
+///   make the transaction's own commit the first winner, see [`ConflictView`].
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing.
+///
+/// A conflict of a retried commit call returns `Err` with [`KernelError::CommitOutcomeUnknown`].
 #[derive(Debug)]
 #[must_use]
+#[non_exhaustive]
+// The `Retryable` variant holds the transaction by value, so the caller can retry it.
+#[allow(clippy::large_enum_variant)]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// The transaction was successfully committed.
     Committed(CommittedTransaction),
-    /// This transaction conflicted with an existing version (see
-    /// [ConflictedTransaction::conflict_version]). The transaction
-    /// is returned so the caller can resolve the conflict (along with the version which
-    /// conflicted).
-    // TODO(zach): in order to make the returning of a transaction useful, we need to add APIs to
-    // update the transaction to a new version etc.
-    Conflicted(ConflictedTransaction<STATE, MODE>),
+    /// Another writer committed at the version this transaction tried to commit. The view lists
+    /// the winning commits, starting at that version (see [`ConflictView::winners`]).
+    Conflicted(ConflictView<STATE>),
     /// An IO (retryable) error occurred during the commit.
     Retryable(RetryableTransaction<STATE, MODE>),
 }
@@ -1662,6 +1746,27 @@ impl<STATE, MODE: ExecutionMode> CommitResult<STATE, MODE> {
 }
 
 impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
+    /// Unwraps the [`ConflictView`], panicking if the commit did not conflict.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[allow(clippy::panic)]
+    pub fn unwrap_conflicted(self) -> ConflictView<STATE> {
+        match self {
+            CommitResult::Conflicted(view) => view,
+            other => panic!("Expected Conflicted, got: {other:?}"),
+        }
+    }
+
+    /// Unwraps the [`RetryableTransaction`], panicking if the commit did not return a retryable
+    /// error.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[allow(clippy::panic)]
+    pub fn unwrap_retryable(self) -> RetryableTransaction<STATE, MODE> {
+        match self {
+            CommitResult::Retryable(retryable) => retryable,
+            other => panic!("Expected Retryable, got: {other:?}"),
+        }
+    }
+
     /// Unwraps the [`CommittedTransaction`], panicking if the commit was not successful.
     #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::panic)]
@@ -1721,28 +1826,10 @@ impl CommittedTransaction {
     }
 }
 
-/// This is the result of a conflicted [Transaction]. One can retrieve the [conflict version] from
-/// this struct. In the future a rebase API will be provided (issue #1389).
-///
-/// [conflict version]: Self::conflict_version
-#[derive(Debug)]
-pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
-    // TODO: remove after rebase APIs
-    #[allow(dead_code)]
-    transaction: Transaction<STATE, MODE>,
-    conflict_version: Version,
-}
-
-impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
-    /// The version attempted commit that yielded a conflict
-    pub fn conflict_version(&self) -> Version {
-        self.conflict_version
-    }
-}
-
-/// A transaction that failed to commit due to a retryable error (e.g. IO error). The transaction
-/// can be recovered with `RetryableTransaction::transaction` and retried without rebasing. The
-/// associated error can be inspected via `RetryableTransaction::error`.
+/// A transaction that failed to commit due to a retryable IO error. Retry this same transaction,
+/// from `RetryableTransaction::transaction`, without rebasing. Don't build a new transaction
+/// instead. A new transaction cannot tell that the earlier call landed. The associated error can
+/// be inspected via `RetryableTransaction::error`.
 #[derive(Debug)]
 pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// The transaction that failed to commit due to a retryable error.
@@ -1849,6 +1936,7 @@ mod tests {
             effective_table_config,
             should_emit_protocol,
             should_emit_metadata,
+            retried: _,
             operation,
             operation_parameters,
             operation_metrics,
@@ -4055,10 +4143,18 @@ mod tests {
         )?;
         stage_dummy_file(&helper, &mut txn, &state)?;
 
-        let result = helper.commit(txn, &engine, &committer, &state)?;
+        // The committer reports a conflict but cannot list the winners, so the commit fails
+        // after it captures the metadata.
+        let result = helper.commit(txn, &engine, &committer, &state);
         assert!(
-            matches!(result, CommitResult::Conflicted(_)),
-            "Expected Conflicted from capturing committer"
+            matches!(
+                &result,
+                Err(Error::Kernel(error)) if matches!(
+                    error.without_backtrace(),
+                    KernelError::ConflictWinnersUnavailable { .. }
+                )
+            ),
+            "Expected a listing error from the capturing committer, got: {result:?}"
         );
 
         // The ICT in CommitMetadata must be prev_ict + 1 (monotonicity), NOT the wall time.
@@ -4098,6 +4194,8 @@ mod tests {
 
         // WHEN: The response is translated with a file-statistics computation available.
         let result = txn.translate_commit_result(
+            engine.as_ref(),
+            &FileSystemCommitter,
             response,
             post_commit_inputs,
             Duration::ZERO,
@@ -4218,12 +4316,10 @@ mod tests {
         assert_eq!(committed.commit_version(), expected_version);
         let result = helper.commit(losing_txn, &engine, &FileSystemCommitter, &state)?;
 
-        // THEN: The losing transaction is preserved and its actions are absent from the table.
-        let CommitResult::Conflicted(conflicted) = result else {
-            panic!("expected conflict")
-        };
-        assert_eq!(conflicted.conflict_version(), expected_version);
-        assert_eq!(conflicted.transaction.set_transactions[0].app_id, "loser");
+        // THEN: The view reports the conflict and lists the winner. The losing actions are absent
+        // from the table.
+        let conflicted = result.unwrap_conflicted();
+        assert_eq!(conflicted.winners().start_version(), expected_version);
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
         assert_eq!(snapshot.version(), expected_version);
         assert_eq!(
