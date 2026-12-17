@@ -13,9 +13,10 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
-    schema_has_column_mapping_metadata, strip_stray_column_mapping_metadata,
-    try_assign_flat_column_mapping_info, validate_column_mapping_id,
+    ColumnMappingMode, TableFeature, assign_nested_column_mapping_ids,
+    find_max_column_id_in_schema, schema_has_column_mapping_metadata,
+    strip_stray_column_mapping_metadata, try_assign_flat_column_mapping_info,
+    validate_column_mapping_id,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, transform_output_type};
@@ -197,10 +198,11 @@ pub(crate) fn apply_schema_operations(
                              is not set in table properties",
                         )
                     })?;
-                    // ALTER TABLE doesn't support icebergCompatV3 yet, so the new field never
-                    // gets `delta.columnMapping.nested.ids` here. Tracking issue:
-                    // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
-                    try_assign_flat_column_mapping_info(&field, id)?
+                    // Incremental changes are rejected on Iceberg compatibility tables, so Kernel
+                    // keeps supplied `delta.columnMapping.nested.ids` but does not assign new ones
+                    // here. Tracking issue: <https://github.com/delta-io/delta-kernel-rs/issues/2492>
+                    let field = try_assign_flat_column_mapping_info(&field, id)?;
+                    assign_nested_column_mapping_ids(&field, id, false)?
                 } else {
                     // `evolve_table_config` strips column-mapping annotations introduced into a
                     // mapping-disabled table whose original schema had none. Existing residual

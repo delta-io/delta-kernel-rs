@@ -34,10 +34,14 @@ use crate::schema::{
     MetadataValue, PrimitiveType, SchemaRef, StructField, StructType,
 };
 use crate::table_configuration::TableConfiguration;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_features::V4_VALIDATOR;
 use crate::table_features::{
-    ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
-    is_iceberg_allowed_type_change, physical_to_logical_column_name_and_type,
-    try_assign_flat_column_mapping_info, validate_column_mapping_id,
+    ColumnMappingMode, FILE_SUBFIELD_ID_COUNT, IcebergCompatValidationContext, Operation,
+    TableFeature, V2_VALIDATOR, V3_VALIDATOR, assign_nested_column_mapping_ids,
+    find_max_column_id_in_schema, is_iceberg_allowed_type_change, nested_column_mapping_ids,
+    nested_id_slots, physical_to_logical_column_name_and_type, try_assign_flat_column_mapping_info,
+    validate_column_mapping_id, validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{COLUMN_MAPPING_MAX_COLUMN_ID, DATA_SKIPPING_STATS_COLUMNS};
 use crate::transforms::{SchemaTransform, transform_output_type};
@@ -65,7 +69,6 @@ const PROTECTED_ANNOTATIONS: &[ColumnMetadataKey] = &[
 
 /// Column annotations that an added field cannot have.
 const REJECTED_ON_ADD: &[ColumnMetadataKey] = &[
-    ColumnMetadataKey::ColumnMappingNestedIds,
     ColumnMetadataKey::ParquetFieldNestedIds,
     ColumnMetadataKey::GenerationExpression,
     ColumnMetadataKey::CurrentDefault,
@@ -110,15 +113,36 @@ pub(crate) fn evolve_to_target_schema(
         }));
     let evolved = build_evolved_table_config(table_config, evolved_schema, configuration)?;
     evolved.ensure_operation_supported(Operation::Write)?;
+    // The write checks of the Iceberg compatibility validators must also see the new schema.
+    validate_iceberg_compat_if_needed(
+        &evolved,
+        &V2_VALIDATOR,
+        IcebergCompatValidationContext::Write,
+    )?;
+    validate_iceberg_compat_if_needed(
+        &evolved,
+        &V3_VALIDATOR,
+        IcebergCompatValidationContext::Write,
+    )?;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    validate_iceberg_compat_if_needed(
+        &evolved,
+        &V4_VALIDATOR,
+        IcebergCompatValidationContext::Write,
+    )?;
     Ok(evolved)
 }
 
 // === ID assignment ===
 
 /// Gives a column mapping ID and a physical name to each field that has neither. A field
-/// that has only one of them causes an error.
+/// that has only one of them causes an error. On an added field, Kernel keeps supplied nested
+/// IDs and, if `assign_nested_ids` is `true`, assigns the missing ones.
 struct ColumnMappingAssigner {
     max_id: i64,
+    assign_nested_ids: bool,
+    /// The column mapping IDs of the current schema. A field with another ID is added.
+    current_ids: HashSet<i64>,
 }
 
 impl<'a> SchemaTransform<'a> for ColumnMappingAssigner {
@@ -131,7 +155,17 @@ impl<'a> SchemaTransform<'a> for ColumnMappingAssigner {
         let ExistingColumnMappingAnnotations { id, physical_name } =
             field.validate_and_extract_existing_column_mapping_annotations()?;
         match (id, physical_name) {
-            (Some(_), Some(_)) => self.recurse_into_struct_field(field),
+            (Some(id), Some(_)) => {
+                let field = self.recurse_into_struct_field(field)?;
+                if self.current_ids.contains(&id) {
+                    return Ok(field);
+                }
+                Ok(Cow::Owned(assign_nested_column_mapping_ids(
+                    &field,
+                    &mut self.max_id,
+                    self.assign_nested_ids,
+                )?))
+            }
             (None, None) => {
                 // The assignment also covers the fields in the subtree. A partial annotation in
                 // the subtree must cause an error, so examine the subtree first.
@@ -144,9 +178,11 @@ impl<'a> SchemaTransform<'a> for ColumnMappingAssigner {
                     );
                     Ok(())
                 })?;
-                Ok(Cow::Owned(try_assign_flat_column_mapping_info(
-                    field,
+                let assigned = try_assign_flat_column_mapping_info(field, &mut self.max_id)?;
+                Ok(Cow::Owned(assign_nested_column_mapping_ids(
+                    &assigned,
                     &mut self.max_id,
+                    self.assign_nested_ids,
                 )?))
             }
             _ => Err(partial_annotation_error(field)),
@@ -165,6 +201,16 @@ impl<'a> SchemaTransform<'a> for ColumnMappingAssigner {
     }
 }
 
+/// Returns the column mapping IDs of all struct fields in `schema`.
+fn current_column_mapping_ids(schema: &StructType) -> KernelResult<HashSet<i64>> {
+    let mut ids = HashSet::new();
+    try_for_each_schema_field(schema, &mut |field| {
+        ids.insert(field.required_column_mapping_id()?);
+        Ok(())
+    })?;
+    Ok(ids)
+}
+
 fn partial_annotation_error(field: &StructField) -> KernelError {
     KernelError::schema(format!(
         "Field '{}' must have both a column mapping ID and a physical name, or neither",
@@ -178,6 +224,8 @@ struct EvolutionContext<'a> {
     change_data_feed_enabled: bool,
     /// The value of `delta.columnMapping.maxColumnId`.
     stored_max_column_id: i64,
+    /// `true` if each array or map field must have nested IDs.
+    requires_nested_ids: bool,
     /// Lowercase names of the partition columns.
     partition_columns: HashSet<String>,
     /// Logical paths of the clustering columns in the current schema.
@@ -258,6 +306,7 @@ impl<'a> EvolutionContext<'a> {
             change_data_feed_enabled: table_config
                 .is_feature_enabled(&TableFeature::ChangeDataFeed),
             stored_max_column_id,
+            requires_nested_ids: requires_nested_ids(table_config),
             partition_columns: table_config
                 .logical_partition_columns()
                 .iter()
@@ -318,6 +367,8 @@ fn evolve_schema(
         max_id: context
             .current_max_column_id
             .max(find_max_column_id_in_schema(target).unwrap_or(0)),
+        assign_nested_ids: context.requires_nested_ids,
+        current_ids: current_column_mapping_ids(current_schema)?,
     };
     let target = assigner.transform_struct(target)?;
     let diff = SchemaDiff::try_new(current_schema, &target)
@@ -360,6 +411,7 @@ fn validate_schema_diff(
     added.sort_by(|a, b| a.path.cmp(&b.path));
 
     let mut type_changes = TypeChanges::new();
+    let mut new_ids = HashSet::new();
     for update in updated {
         validate_updated_field(context, update, &mut type_changes)?;
     }
@@ -367,15 +419,16 @@ fn validate_schema_diff(
         validate_removed_field(context, removed)?;
     }
     for added in added {
-        validate_added_field(context, added)?;
+        validate_added_field(context, added, &mut new_ids)?;
     }
     Ok(type_changes)
 }
 
-/// Validates an added field and its subtree.
+/// Validates an added field and its subtree. Adds each new ID to `new_ids`.
 fn validate_added_field(
     context: &EvolutionContext<'_>,
     added: &UnmatchedField,
+    new_ids: &mut HashSet<i64>,
 ) -> KernelResult<()> {
     let path = &added.path;
     require!(
@@ -392,7 +445,7 @@ fn validate_added_field(
         } else {
             format!("'{}' under '{path}'", field.name())
         };
-        validate_added_field_annotations(context, &column, field)
+        validate_added_field_annotations(context, &column, field, new_ids)
     })
 }
 
@@ -400,20 +453,54 @@ fn validate_added_field_annotations(
     context: &EvolutionContext<'_>,
     column: &str,
     field: &StructField,
+    new_ids: &mut HashSet<i64>,
 ) -> KernelResult<()> {
-    let id = field.required_column_mapping_id()?;
-    validate_column_mapping_id(id)
-        .map_err(|e| KernelError::schema(format!("Cannot add column {column}: {e}")))?;
-    require!(
-        id > context.current_max_column_id,
-        KernelError::schema(format!(
-            "Cannot add column {column}: ID {id} must be greater than the \
-             table's current maximum column ID {}",
-            context.current_max_column_id
-        ))
-    );
-    // `ColumnMappingAssigner` makes sure that the field has a physical name.
+    // `ColumnMappingAssigner` makes sure that the field has a physical name, and checks the
+    // keys of its nested IDs.
     let physical = field.physical_name(context.column_mapping_mode);
+    let mut slots = Vec::new();
+    nested_id_slots(physical, field.data_type(), &mut slots);
+    let nested = nested_column_mapping_ids(field)?;
+
+    // A `file` column, or a `file` element, key, or value, also reserves the IDs of its
+    // sub-fields.
+    let mut ids = vec![(field.required_column_mapping_id()?, field.data_type())];
+    if let Some(entries) = nested {
+        for (key, slot_type) in &slots {
+            if let Some(id) = entries.get(key).and_then(|id| id.as_i64()) {
+                ids.push((id, *slot_type));
+            }
+        }
+    }
+    for (id, data_type) in ids {
+        let reserved = match data_type {
+            DataType::File(_) => FILE_SUBFIELD_ID_COUNT,
+            _ => 0,
+        };
+        for id in (0..=reserved).map(|offset| id.saturating_add(offset)) {
+            require!(
+                validate_column_mapping_id(id).is_ok(),
+                KernelError::schema(format!(
+                    "Cannot add column {column}: ID {id} is not a 32-bit \
+                     non-negative integer"
+                ))
+            );
+            require!(
+                id > context.current_max_column_id,
+                KernelError::schema(format!(
+                    "Cannot add column {column}: ID {id} must be greater than the \
+                     table's current maximum column ID {}",
+                    context.current_max_column_id
+                ))
+            );
+            require!(
+                new_ids.insert(id),
+                KernelError::schema(format!(
+                    "Cannot add column {column}: ID {id} is used more than once"
+                ))
+            );
+        }
+    }
     require!(
         !context.current_physical_names.contains(physical),
         KernelError::schema(format!(
@@ -894,6 +981,17 @@ fn rejected_on_add_keys() -> impl Iterator<Item = &'static str> {
         .chain([EXISTS_DEFAULT])
 }
 
+/// Returns `true` if the table requires nested IDs for array elements, map keys, and map values.
+fn requires_nested_ids(table_config: &TableConfiguration) -> bool {
+    [
+        TableFeature::IcebergCompatV2,
+        TableFeature::IcebergCompatV3,
+        TableFeature::IcebergNativeV4Preview,
+    ]
+    .iter()
+    .any(|feature| table_config.is_feature_enabled(feature))
+}
+
 /// Calls `f` for each struct field in `schema`, at all levels. Stops at the first error.
 fn try_for_each_schema_field<'s>(
     schema: &'s StructType,
@@ -1044,6 +1142,24 @@ mod tests {
         let target = StructType::try_new([target]).unwrap();
         let mut reconciler = AnnotationReconciler::new(&current, TypeChanges::new())?;
         Ok(reconciler.transform_struct(&target)?.into_owned())
+    }
+
+    #[rstest]
+    #[case::not_an_object(MetadataValue::from("x"))]
+    #[case::id_is_not_a_number(MetadataValue::Other(json!({ "c.element": "x" })))]
+    fn invalid_nested_id_annotations_are_rejected(#[case] value: MetadataValue) {
+        // GIVEN a nested ID annotation that is not an object of numbers
+        let field = field_with_id(1, &[])
+            .add_metadata([(ColumnMetadataKey::ColumnMappingNestedIds.as_ref(), value)]);
+
+        // WHEN Kernel reads the nested IDs
+        let result = nested_column_mapping_ids(&field);
+
+        // THEN Kernel rejects the annotation
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains("invalid"))
+        );
     }
 
     #[rstest]
@@ -1240,6 +1356,7 @@ mod tests {
             column_mapping_mode: ColumnMappingMode::Name,
             change_data_feed_enabled: false,
             stored_max_column_id: 1,
+            requires_nested_ids: false,
             partition_columns: HashSet::new(),
             clustering_columns: Vec::new(),
             stats_columns,

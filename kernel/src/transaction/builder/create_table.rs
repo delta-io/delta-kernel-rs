@@ -2962,16 +2962,13 @@ mod tests {
         );
     }
 
-    /// `assign_column_mapping_metadata` rejects schemas where any field has pre-populated
-    /// nested-ids metadata under either the canonical or the legacy key.
-    #[rstest]
-    #[case::canonical_key(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())]
-    #[case::legacy_key(ColumnMetadataKey::ParquetFieldNestedIds.as_ref())]
-    fn test_create_table_v3_rejects_pre_existing_nested_ids(#[case] nested_ids_meta_key: &str) {
-        // The fixture's kernel schema already carries the chosen nested-ids key on the
-        // `top` and `inner` StructFields, so feeding it through the V3 create path must
-        // surface the pre-population error.
-        let schema = Arc::new(build_complex_nested_kernel_schema(nested_ids_meta_key));
+    #[test]
+    fn test_create_table_v3_rejects_legacy_nested_ids() {
+        // The fixture's kernel schema carries `parquet.field.nested.ids` on the `top` and
+        // `inner` StructFields.
+        let schema = Arc::new(build_complex_nested_kernel_schema(
+            ColumnMetadataKey::ParquetFieldNestedIds.as_ref(),
+        ));
         let mut validated = validate_properties(HashMap::from([(
             ENABLE_ICEBERG_COMPAT_V3.to_string(),
             "true".to_string(),
@@ -2980,8 +2977,9 @@ mod tests {
         maybe_enable_iceberg_compat_v3_dependencies(&mut validated).unwrap();
         let err = maybe_apply_column_mapping_for_table_create(&schema, &mut validated).unwrap_err();
         assert!(
-            err.to_string().contains("has pre-populated"),
-            "expected pre-populated metadata error, got: {err}",
+            err.to_string()
+                .contains("deprecated `parquet.field.nested.ids`"),
+            "expected legacy nested IDs error, got: {err}",
         );
     }
 
