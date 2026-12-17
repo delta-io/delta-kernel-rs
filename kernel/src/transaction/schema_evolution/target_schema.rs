@@ -79,6 +79,11 @@ const REJECTED_ON_ADD: &[ColumnMetadataKey] = &[
 /// for Spark, so Kernel protects it on a field that stays.
 const CHAR_VARCHAR_TYPE_STRING: &str = "__CHAR_VARCHAR_TYPE_STRING";
 
+/// The Spark annotation for the collations of `char` and `varchar` types. Its paths start with
+/// the field name, but Delta does not define its format. So Kernel protects it on a field that
+/// stays, and rejects a rename of a field that has it.
+const CHAR_VARCHAR_COLLATIONS: &str = "__CHAR_VARCHAR_COLLATIONS";
+
 /// Changes the schema of `table_config` to `target` and returns the new table configuration.
 /// `physical_clustering_columns` are the physical paths of the clustering columns, if the table
 /// has any.
@@ -438,6 +443,16 @@ fn validate_rename(context: &EvolutionContext<'_>, update: &UpdatedField) -> Ker
              supported on tables with CHECK constraints"
         ))
     );
+    require!(
+        !update
+            .before
+            .metadata()
+            .contains_key(CHAR_VARCHAR_COLLATIONS),
+        KernelError::unsupported(format!(
+            "Cannot rename column '{before_path}' to '{after}': renaming columns with \
+             {CHAR_VARCHAR_COLLATIONS} is not supported"
+        ))
+    );
     Ok(())
 }
 
@@ -617,10 +632,11 @@ fn evolve_column_path(current: &StructType, evolved: &StructType, path: &ColumnN
 
 /// Returns the keys of all protected annotations.
 fn protected_annotation_keys() -> impl Iterator<Item = &'static str> {
-    PROTECTED_ANNOTATIONS
-        .iter()
-        .map(|key| key.as_ref())
-        .chain([EXISTS_DEFAULT, CHAR_VARCHAR_TYPE_STRING])
+    PROTECTED_ANNOTATIONS.iter().map(|key| key.as_ref()).chain([
+        EXISTS_DEFAULT,
+        CHAR_VARCHAR_TYPE_STRING,
+        CHAR_VARCHAR_COLLATIONS,
+    ])
 }
 
 /// Returns the keys of the annotations that an added field cannot have, in a fixed order.
@@ -759,22 +775,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn omitted_exists_default_is_kept() {
-        let field = reconcile(&[(EXISTS_DEFAULT, "'a'")], &[]).unwrap();
-        assert_eq!(
-            field.metadata().get(EXISTS_DEFAULT),
-            Some(&MetadataValue::from("'a'"))
-        );
+    #[rstest]
+    fn omitted_annotation_is_kept(
+        #[values(EXISTS_DEFAULT, CHAR_VARCHAR_TYPE_STRING, CHAR_VARCHAR_COLLATIONS)] key: &str,
+    ) {
+        let field = reconcile(&[(key, "a")], &[]).unwrap();
+        assert_eq!(field.metadata().get(key), Some(&MetadataValue::from("a")));
     }
 
-    #[test]
-    fn changed_exists_default_is_rejected() {
-        let error = reconcile(&[(EXISTS_DEFAULT, "'a'")], &[(EXISTS_DEFAULT, "'b'")]).unwrap_err();
-        assert!(matches!(
-            error.without_backtrace(),
-            KernelError::Schema(message) if message.contains(EXISTS_DEFAULT)
-        ));
+    #[rstest]
+    fn changed_annotation_is_rejected(
+        #[values(EXISTS_DEFAULT, CHAR_VARCHAR_TYPE_STRING, CHAR_VARCHAR_COLLATIONS)] key: &str,
+    ) {
+        let error = reconcile(&[(key, "a")], &[(key, "b")]).unwrap_err();
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Schema(message) if message.contains(key)
+            ),
+            "{error}"
+        );
     }
 
     fn annotation_value(key: &ColumnMetadataKey, id: i64) -> MetadataValue {
@@ -927,24 +947,40 @@ mod tests {
         assert!(error.contains("CHECK constraints"), "{error}");
     }
 
-    #[test]
-    fn renaming_a_column_on_a_table_with_check_constraints_is_rejected() {
-        // GIVEN: a table with CHECK constraints
-        let context = evolution_context(&[], true);
+    #[rstest]
+    #[case::table_with_check_constraints(true, &[], "CHECK constraints")]
+    #[case::column_with_char_varchar_collations(
+        false,
+        &[(CHAR_VARCHAR_COLLATIONS, "{}")],
+        CHAR_VARCHAR_COLLATIONS
+    )]
+    fn renaming_a_column_is_rejected(
+        #[case] has_check_constraints: bool,
+        #[case] annotations: &[(&str, &str)],
+        #[case] reason: &str,
+    ) {
+        // GIVEN: a table with CHECK constraints, or a column with an annotation
+        let context = evolution_context(&[], has_check_constraints);
         let update = UpdatedField {
-            before: field_with_id(1, &[]),
-            after: field_with_id(1, &[]).with_name("d"),
+            before: field_with_id(1, annotations),
+            after: field_with_id(1, annotations).with_name("d"),
             before_path: column("c"),
             path: column("d"),
             changes: vec![FieldChangeKind::Renamed],
         };
 
-        // WHEN: a column is renamed
+        // WHEN: the column is renamed
         let result = validate_rename(&context, &update);
 
-        // THEN: the rename is rejected
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("CHECK constraints"), "{error}");
+        // THEN: the rename is rejected for the expected reason
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(m) if m.contains(reason)
+            ),
+            "{error}"
+        );
     }
 
     /// A table with `c` (ID 1), `x` (ID 2), and a struct `s` (ID 3) with a field `a` (ID 4).
