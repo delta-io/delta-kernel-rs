@@ -162,6 +162,18 @@ impl ParquetStatsProvider for MinMaxTestFilter {
 }
 
 #[test]
+fn in_list_type_mismatch_keeps_parquet_row_group() {
+    let stats = MinMaxTestFilter::new(Some(Scalar::Long(1)), Some(Scalar::Long(2)));
+    let array = crate::expressions::ArrayData::try_new(
+        crate::schema::ArrayType::new(DataType::INTEGER, false),
+        [Scalar::Integer(1)],
+    )
+    .unwrap();
+    let pred = Pred::binary(BinaryPredicateOp::In, col!("x"), Scalar::Array(array));
+    assert_eq!(stats.eval(&pred), None);
+}
+
+#[test]
 fn test_eval_binary_comparisons() {
     const FIVE: Scalar = Scalar::Integer(5);
     const TEN: Scalar = Scalar::Integer(10);

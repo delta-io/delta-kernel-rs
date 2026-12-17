@@ -518,6 +518,23 @@ pub trait KernelPredicateEvaluator {
                     .map(|pred| self.eval_pred_sql_where(pred, inverted));
                 self.finish_eval_pred_junction(*op, &mut preds, inverted)
             }
+            Binary(BinaryPredicate { op, left, right })
+                if *op == BinaryPredicateOp::In
+                    && matches!(
+                        (left.as_ref(), right.as_ref()),
+                        (Expr::Column(_), Expr::Literal(Scalar::Array(array)))
+                            if !array.array_elements().is_empty()
+                    ) =>
+            {
+                // For a nonempty literal list, NULL on the left cannot satisfy IN or NOT IN.
+                // An empty list is different: NULL NOT IN [] is true.
+                let mut preds = [
+                    self.eval_pred_unary(UnaryPredicateOp::IsNull, left, true),
+                    self.eval_pred_binary(*op, left, right, inverted),
+                ]
+                .into_iter();
+                self.finish_eval_pred_junction(JunctionPredicateOp::And, &mut preds, false)
+            }
             Binary(BinaryPredicate { op, left, right }) if op.is_null_intolerant() => {
                 // Perform a nullsafe comparison instead of the usual `eval_pred_binary`
                 let mut preds = [
@@ -805,6 +822,20 @@ impl<R: ResolveColumnAsScalar> KernelPredicateEvaluator for DefaultKernelPredica
     fn eval_pred_eq(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<bool> {
         let col = self.resolve_column(col)?;
         self.eval_pred_binary_scalars(BinaryPredicateOp::Equal, &col, val, inverted)
+    }
+
+    fn eval_pred_in(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<bool> {
+        let Scalar::Array(array) = val else {
+            return None;
+        };
+        let value = self.resolve_column(col)?;
+        if &value.data_type() != array.array_type().element_type() {
+            return None;
+        }
+        let mut comparisons = array.array_elements().iter().map(|element| {
+            self.eval_pred_binary_scalars(BinaryPredicateOp::Equal, &value, element, inverted)
+        });
+        self.finish_eval_pred_junction(JunctionPredicateOp::Or, &mut comparisons, inverted)
     }
 
     fn eval_pred_cast(
@@ -1115,6 +1146,39 @@ impl<T: DataSkippingPredicateEvaluator + ?Sized> KernelPredicateEvaluator for T 
 
     fn eval_pred_eq(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<Self::Output> {
         self.eval_pred_eq(col, val, inverted)
+    }
+
+    fn eval_pred_in(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<Self::Output> {
+        let Scalar::Array(array) = val else {
+            return None;
+        };
+        let values = array.array_elements();
+        // NOT IN with a NULL element cannot be true when no value matches. Keep it conservative
+        // rather than turning that fact into a constant that could discard Remove actions.
+        if inverted && values.iter().any(Scalar::is_null) {
+            return None;
+        }
+        // Arrow distinguishes signed zeros (#2441), and footer bounds may omit NaNs. Avoid
+        // pruning zero/NaN IN values and all floating NOT IN lists until those cases are safe.
+        if values.iter().any(|value| match value {
+            Scalar::Float(value) => inverted || *value == 0.0 || value.is_nan(),
+            Scalar::Double(value) => inverted || *value == 0.0 || value.is_nan(),
+            _ => false,
+        }) {
+            return None;
+        }
+        // Comparisons are linear in list length. Do not materialize a list per file or row.
+        let mut comparisons = values.iter().filter(|value| !value.is_null()).peekable();
+        // Without an element to compare, the evaluator cannot validate the column's type.
+        comparisons.peek()?;
+        let mut comparisons = comparisons
+            .map(|value| DataSkippingPredicateEvaluator::eval_pred_eq(self, col, value, inverted));
+        DataSkippingPredicateEvaluator::finish_eval_pred_junction(
+            self,
+            JunctionPredicateOp::Or,
+            &mut comparisons,
+            inverted,
+        )
     }
 
     fn eval_pred_binary_scalars(
