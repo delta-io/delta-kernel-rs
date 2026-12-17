@@ -1990,7 +1990,7 @@ impl Snapshot {
                 .build_crc_from_checkpoint(engine)?
                 .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
             // The tail delta carries v_end's ICT, which `apply` sets on the result.
-            return Ok(CrcWithProvenance::from_checkpoint(base).apply(delta, end));
+            return Ok(CrcWithProvenance::from_checkpoint(base.apply(delta, end)));
         }
 
         // An adaptiveMetadata log may be cleaned up below its content root, so a log with no
