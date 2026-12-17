@@ -6,34 +6,56 @@ use std::num::NonZero;
 
 use tracing::warn;
 
-use super::interval::parse_interval_for_read;
+use super::interval::parse_interval;
 use super::*;
+use crate::Result;
 use crate::expressions::ColumnName;
 use crate::table_features::ColumnMappingMode;
 
-impl<K, V, I> From<I> for TableProperties
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<str> + Into<String>,
-    V: AsRef<str> + Into<String>,
-{
-    fn from(unparsed: I) -> Self {
-        let mut props = TableProperties::default();
-        let unparsed = unparsed.into_iter().filter(|(k, v)| {
-            // Only keep elements that fail to parse
-            try_parse(&mut props, k.as_ref(), v.as_ref()).is_none()
-        });
-        props.unknown_properties = unparsed.map(|(k, v)| (k.into(), v.into())).collect();
+impl TableProperties {
+    /// Parses table properties from the key/value pairs in a metadata configuration.
+    ///
+    /// Unrecognized keys, and recognized non-retention keys whose values fail to parse, are
+    /// kept in [`Self::unknown_properties`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::ParseIntervalError`] for a malformed or unsupported retention value.
+    pub fn try_from_iter<K, V>(unparsed: impl IntoIterator<Item = (K, V)>) -> Result<Self>
+    where
+        K: AsRef<str> + Into<String>,
+        V: AsRef<str> + Into<String>,
+    {
+        let mut props = Self::default();
+        for (key, value) in unparsed {
+            let retention = match key.as_ref() {
+                DELETED_FILE_RETENTION_DURATION => &mut props.deleted_file_retention_duration,
+                LOG_RETENTION_DURATION => &mut props.log_retention_duration,
+                SET_TRANSACTION_RETENTION_DURATION => &mut props.set_transaction_retention_duration,
+                _ => {
+                    if try_parse(&mut props, key.as_ref(), value.as_ref()).is_none() {
+                        props.unknown_properties.insert(key.into(), value.into());
+                    }
+                    continue;
+                }
+            };
+            *retention = Some(parse_interval(value.as_ref(), true).map_err(|source| {
+                KernelError::from(ParseIntervalError::InvalidProperty {
+                    key: key.into(),
+                    value: value.into(),
+                    source: Box::new(source),
+                })
+            })?);
+        }
         // The configuration has no defined order, so sort to make equal configurations parse equal.
         props
             .check_constraints
             .sort_by(|a, b| (&a.name, &a.raw_sql).cmp(&(&b.name, &b.raw_sql)));
-        props
+        Ok(props)
     }
 }
 
-// attempt to parse a key-value pair into a `TableProperties` struct. Returns Some(()) if the key
-// was successfully parsed, and None otherwise.
+// Parses properties whose unrecognized values are passed through to connectors.
 fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
     // Table property key constants are imported via `use super::*` at the top of this file.
 
@@ -63,9 +85,6 @@ fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
         DATA_SKIPPING_STATS_COLUMNS => {
             props.data_skipping_stats_columns = Some(parse_column_names(v)?)
         }
-        DELETED_FILE_RETENTION_DURATION => {
-            props.deleted_file_retention_duration = Some(parse_interval_for_read(v)?)
-        }
         ENABLE_CHANGE_DATA_FEED => props.enable_change_data_feed = Some(parse_bool(v)?),
         ENABLE_DELETION_VECTORS => props.enable_deletion_vectors = Some(parse_bool(v)?),
         ENABLE_TYPE_WIDENING => props.enable_type_widening = Some(parse_bool(v)?),
@@ -81,13 +100,9 @@ fn try_parse(props: &mut TableProperties, k: &str, v: &str) -> Option<()> {
         }
         ENABLE_VARIANT_SHREDDING => props.enable_variant_shredding = Some(parse_bool(v)?),
         ISOLATION_LEVEL => props.isolation_level = IsolationLevel::try_from(v).ok(),
-        LOG_RETENTION_DURATION => props.log_retention_duration = Some(parse_interval_for_read(v)?),
         ENABLE_EXPIRED_LOG_CLEANUP => props.enable_expired_log_cleanup = Some(parse_bool(v)?),
         RANDOMIZE_FILE_PREFIXES => props.randomize_file_prefixes = Some(parse_bool(v)?),
         RANDOM_PREFIX_LENGTH => props.random_prefix_length = Some(parse_positive_int(v)?),
-        SET_TRANSACTION_RETENTION_DURATION => {
-            props.set_transaction_retention_duration = Some(parse_interval_for_read(v)?)
-        }
         TARGET_FILE_SIZE => props.target_file_size = Some(parse_positive_int(v)?),
         TUNE_FILE_SIZES_FOR_REWRITES => props.tune_file_sizes_for_rewrites = Some(parse_bool(v)?),
         CHECKPOINT_POLICY => props.checkpoint_policy = CheckpointPolicy::try_from(v).ok(),
@@ -194,13 +209,18 @@ mod tests {
     #[case::signed("interval 8 days -1 hour", Duration::from_secs(8 * 86_400 - 3_600))]
     #[case::prefixless("2 weeks", Duration::from_secs(14 * 86_400))]
     #[case::nanoseconds("interval 5 nanoseconds", Duration::from_nanos(5))]
+    #[case::compound_nanoseconds("interval 1 day 1 nanosecond", Duration::new(86_400, 1))]
+    #[case::signed_nanoseconds("1 microsecond -999 nanoseconds", Duration::from_nanos(1))]
+    #[case::uppercase_nanoseconds("INTERVAL 5 NANOSECONDS", Duration::from_nanos(5))]
+    #[case::fractional_seconds("interval 0.0000011 seconds", Duration::from_micros(1))]
+    #[case::large_weeks("interval 100000000 weeks", Duration::from_secs(700_000_000 * 86_400))]
     fn parses_stored_retention_properties(#[case] input: &str, #[case] expected: Duration) {
         let keys = [
             DELETED_FILE_RETENTION_DURATION,
             LOG_RETENTION_DURATION,
             SET_TRANSACTION_RETENTION_DURATION,
         ];
-        let properties = TableProperties::from(keys.map(|key| (key, input)));
+        let properties = TableProperties::try_from_iter(keys.map(|key| (key, input))).unwrap();
         assert_eq!(properties.deleted_file_retention_duration, Some(expected));
         assert_eq!(properties.log_retention_duration, Some(expected));
         assert_eq!(
@@ -208,16 +228,6 @@ mod tests {
             Some(expected)
         );
         assert!(properties.unknown_properties.is_empty());
-    }
-
-    #[test]
-    fn stored_interval_with_trailing_garbage_uses_first_component() {
-        let properties =
-            TableProperties::from([(DELETED_FILE_RETENTION_DURATION, "interval 7 days foo")]);
-        assert_eq!(
-            properties.deleted_file_retention_duration,
-            Some(Duration::from_secs(7 * 86_400))
-        );
     }
 
     #[test]
@@ -245,7 +255,8 @@ mod tests {
             ("ZSTD", Zstd),
             ("zStD", Zstd),
         ] {
-            let props = TableProperties::from([(PARQUET_COMPRESSION_CODEC, input)]);
+            let props =
+                TableProperties::try_from_iter([(PARQUET_COMPRESSION_CODEC, input)]).unwrap();
             assert_eq!(props.parquet_compression_codec, Some(expected), "{input}");
             assert!(props.unknown_properties.is_empty(), "{input}");
         }
@@ -255,7 +266,7 @@ mod tests {
     fn test_parse_compression_codec_unknown_falls_through_to_unknown_properties(
         #[values("brotli", "BROTLI", "lzo", "LZO", "foobar")] codec: &str,
     ) {
-        let props = TableProperties::from([(PARQUET_COMPRESSION_CODEC, codec)]);
+        let props = TableProperties::try_from_iter([(PARQUET_COMPRESSION_CODEC, codec)]).unwrap();
         assert_eq!(props.parquet_compression_codec, None);
         assert_eq!(
             props.unknown_properties.get(PARQUET_COMPRESSION_CODEC),
@@ -293,7 +304,8 @@ mod tests {
         assert_eq!(props.compression_codec_or_default(), Zstd);
 
         // Present: returns the parsed value as-is.
-        let props = TableProperties::from([(PARQUET_COMPRESSION_CODEC, "snappy")]);
+        let props =
+            TableProperties::try_from_iter([(PARQUET_COMPRESSION_CODEC, "snappy")]).unwrap();
         assert_eq!(props.compression_codec_or_default(), Snappy);
     }
 
@@ -319,7 +331,7 @@ mod tests {
         #[case] value: &str,
         #[case] expected: Option<IsolationLevel>,
     ) {
-        let props = TableProperties::from([(ISOLATION_LEVEL, value)]);
+        let props = TableProperties::try_from_iter([(ISOLATION_LEVEL, value)]).unwrap();
         assert_eq!(props.isolation_level, expected);
     }
 }

@@ -20,7 +20,8 @@
 //! `latest_protocol` / `latest_metadata` from it and the snapshot's version must match the
 //! range's `start_version` (in ascending order) or `end_version` (in descending order). When
 //! the snapshot is `None`, validation is purely commit-driven. See [`CommitRange::commits`]
-//! for protocol-validation details.
+//! for protocol-validation details. Reading commits or summaries rejects malformed retention
+//! properties in any metadata encountered, even if a later commit repairs them.
 //!
 //! # Commit summaries
 //!
