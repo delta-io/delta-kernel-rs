@@ -413,9 +413,10 @@ fn maybe_enable_ict_for_catalog_managed(
 ///
 /// Selection follows the rules CREATE TABLE shares with UPDATE TABLE (see
 /// [`select_feature_requests`]), treating the features already selected for the new table as
-/// signals. Prerequisites come from [`expand_feature_dependencies`]. Only prerequisites that need
-/// support alone are added: one that must also be enabled needs metadata this step does not set,
-/// so it is left for validation to name, unless the dedicated helpers already added it.
+/// signals. Prerequisites come from [`expand_feature_dependencies`]. This step adds those that
+/// need support alone. Building the protocol adds the others (see
+/// [`Protocol::with_added_features`]), whose metadata validation names unless a dedicated helper
+/// sets it.
 fn select_create_table_features(
     schema: &Schema,
     validated: &mut ValidatedTableProperties,
@@ -1021,9 +1022,17 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         // Set materialized row tracking column names when row tracking is enabled.
         maybe_set_materialized_row_tracking_column_name_properties(&mut validated);
 
-        // Create Protocol action with table features support
+        // Create the Protocol action. Adding the selected features again also adds their missing
+        // support prerequisites, such as `domainMetadata` for clustering or row tracking.
+        let selected = validated
+            .reader_features
+            .iter()
+            .chain(&validated.writer_features)
+            .cloned()
+            .collect::<Vec<_>>();
         let protocol =
-            Protocol::try_new_modern(validated.reader_features, validated.writer_features)?;
+            Protocol::try_new_modern(validated.reader_features, validated.writer_features)?
+                .with_added_features(&selected)?;
 
         // Create Metadata action with filtered properties (feature signals removed)
         // Use effective_schema which includes column mapping annotations if enabled
@@ -3150,10 +3159,12 @@ mod tests {
     )]
     // TODO(#3769): Stricter than the RFC, which places no requirements on a supported but not
     // enabled icebergNativeV4. The write path checks every listed writer feature.
+    // Adding icebergNativeV4 also adds its adaptiveMetadata prerequisite, so the error names the
+    // next unmet rule.
     #[case::supported_but_not_enabled(
         schema_ref! { nullable "id": INTEGER },
         &[("delta.feature.icebergNativeV4-preview", "supported")],
-        "Feature 'icebergNativeV4-preview' requires 'adaptiveMetadata-preview' to be enabled"
+        "Feature 'adaptiveMetadata-preview' requires 'columnMapping' to be enabled"
     )]
     fn test_create_table_iceberg_native_v4_rejects(
         #[case] schema: SchemaRef,
