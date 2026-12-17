@@ -77,7 +77,9 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  - When validation or error selection iterates over an unordered collection (such as a `HashMap` or
    `HashSet`) and mixes multiple error classes or conditions, flag non-deterministic error selection
    unless error selection is deterministic (for example, through sorted iteration or a stable
-   selection rule).
+   selection rule). A finding must show one input, two iteration orders, and a caller-visible
+   consequence (such as a caller branching differently on `Error::Kernel` vs. `Error::Delta`). Do
+   not flag when the contract allows reporting any invalid item and caller recovery is identical.
  - Flag validation or parsing paths that silently ignore or swallow extra conflicting entries (for
    example, taking only `first()` or `next()` when more than one matching record is invalid).
 

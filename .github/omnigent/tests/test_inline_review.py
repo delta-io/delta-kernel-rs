@@ -262,6 +262,8 @@ class InlineReviewTest(unittest.TestCase):
             "ffi/src/error.rs",
             "`_ => FFIKernelError::UnknownError`",
             "non-deterministic error selection",
+            "one input, two iteration orders, and a caller-visible consequence",
+            "contract allows reporting any invalid item and caller recovery is identical",
             "silently ignore or swallow extra conflicting entries",
         ):
             with self.subTest(requirement=requirement):
