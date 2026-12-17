@@ -8,6 +8,12 @@ use std::sync::Arc;
 use tracing::{debug, error, instrument};
 
 use super::{IncrementalReplay, PreparedSnapshot, Snapshot};
+#[cfg(test)]
+use crate::FileMeta;
+#[cfg(test)]
+use crate::actions::get_commit_schema;
+#[cfg(test)]
+use crate::engine::DelegatingEngine;
 use crate::log_segment::{LogSegment, PmResolution, validate_end_version};
 use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
 use crate::metrics::{
@@ -16,6 +22,8 @@ use crate::metrics::{
 };
 use crate::path::ParsedLogPath;
 use crate::table_configuration::TableConfiguration;
+#[cfg(test)]
+use crate::unit_test_utils::{load_test_table, metadata_action as UnitTestUtilsmetadata_action};
 use crate::{Engine, KernelError, Result, Version};
 
 /// The assembled outcome of the listing phase of an incremental update. Listing/assembly
@@ -596,16 +604,14 @@ mod tests {
         #[values(false, true)] initialized: bool,
     ) -> Result<()> {
         // Given: a latest snapshot with either a completed or an empty checkpoint cache.
-        let (engine, snapshot, _tempdir) =
-            crate::unit_test_utils::load_test_table("v1-multi-part-struct-stats-only")?;
+        let (engine, snapshot, _tempdir) = load_test_table("v1-multi-part-struct-stats-only")?;
         let before = if initialized {
             snapshot.reader().get_checkpoint_info(engine.as_ref())?
         } else {
             None
         };
         assert_eq!(before.is_some(), initialized);
-        let no_executor =
-            crate::engine::DelegatingEngine::new(engine.clone()).without_plan_executor();
+        let no_executor = DelegatingEngine::new(engine.clone()).without_plan_executor();
 
         // When: a refresh changes only build policy, then its getter runs without an executor.
         let refreshed = Snapshot::builder_from(snapshot.clone())
@@ -788,7 +794,7 @@ mod tests {
 
         let base_commit = [
             Action::Protocol(Protocol::try_new_legacy(1, 2)?),
-            crate::unit_test_utils::metadata_action("test-id", &schema! {}, 1587968585495),
+            UnitTestUtilsmetadata_action("test-id", &schema! {}, 1587968585495),
         ];
         add_commit(
             url.as_str(),
@@ -834,7 +840,7 @@ mod tests {
             .map_err(KernelError::from)?
             .join("00000000000000000002.json")
             .map_err(KernelError::from)?;
-        let file_meta = crate::FileMeta {
+        let file_meta = FileMeta {
             location: commit_2_url,
             last_modified: 1234567890,
             size: 100,
@@ -1624,7 +1630,7 @@ mod tests {
         let parsed = handler
             .parse_json(
                 string_array_to_engine_data(json_strings),
-                crate::actions::get_commit_schema().clone(),
+                get_commit_schema().clone(),
             )
             .unwrap();
         let checkpoint = ArrowEngineData::try_from_engine_data(parsed).unwrap();

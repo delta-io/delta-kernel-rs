@@ -10,9 +10,11 @@ use super::publish_types::PublishMetadata;
 use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::RelationRef;
+#[cfg(test)]
+use crate::snapshot::SnapshotBuilder;
 use crate::{
-    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
-    WinningCommits,
+    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result,
+    Version, WinningCommits,
 };
 
 /// The `FileSystemCommitter` is an internal implementation of the `Committer` trait which
@@ -31,7 +33,7 @@ impl FileSystemCommitter {
 
     fn commit_response(
         result: KernelResult<FileMeta>,
-        version: crate::Version,
+        version: Version,
     ) -> KernelResult<CommitResponse> {
         match result {
             Ok(file_meta) => {
@@ -107,7 +109,7 @@ impl Committer for FileSystemCommitter {
         engine: &dyn Engine,
         table_root: &Url,
         conflict_version: Version,
-    ) -> crate::Result<WinningCommits> {
+    ) -> Result<WinningCommits> {
         let published_commits = super::list_published_commits(
             engine.storage_handler().as_ref(),
             table_root,
@@ -311,7 +313,7 @@ mod tests {
         let commit_path = Path::from("_delta_log/00000000000000000000.json");
         storage.put(&commit_path, actions.into()).await.unwrap();
 
-        let snapshot = crate::snapshot::SnapshotBuilder::new_for(table_root)
+        let snapshot = SnapshotBuilder::new_for(table_root)
             .with_max_catalog_version(0)
             .build(&engine)
             .unwrap();

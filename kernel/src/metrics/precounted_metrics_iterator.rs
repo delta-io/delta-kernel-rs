@@ -9,6 +9,8 @@
 //! [`MetricsIterator`]: crate::metrics::MetricsIterator
 
 use super::MetricId;
+#[cfg(test)]
+use crate::metrics::MetricEvent;
 
 /// Emits a precomputed `(num_files, bytes_read)` payload exactly once via `emit_fn`
 /// when the inner iterator finishes (either exhausted via `next` returning `None`
@@ -119,10 +121,10 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].context().operation_id, operation_id);
         match &events[0] {
-            crate::metrics::MetricEvent::JsonReadCompleted(e) => {
+            MetricEvent::JsonReadCompleted(e) => {
                 assert_eq!((e.num_files, e.bytes_read), (2, 37))
             }
-            crate::metrics::MetricEvent::ParquetReadCompleted(e) => {
+            MetricEvent::ParquetReadCompleted(e) => {
                 assert_eq!((e.num_files, e.bytes_read), (2, 37))
             }
             e => panic!("unexpected read event: {e:?}"),

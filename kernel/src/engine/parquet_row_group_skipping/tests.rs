@@ -8,7 +8,7 @@ use rstest::rstest;
 
 use super::*;
 use crate::arrow::array::{
-    ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, StringArray, StructArray,
+    Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, StringArray, StructArray,
 };
 use crate::arrow::compute::{CastOptions, cast, cast_with_options};
 use crate::arrow::datatypes::{
@@ -24,12 +24,12 @@ use crate::expressions::{
 use crate::kernel_predicates::{
     DataSkippingPredicateEvaluator as _, DirectDataSkippingPredicateEvaluator,
     DirectPredicateEvaluator, IndirectDataSkippingPredicateEvaluator,
-    KernelPredicateEvaluator as _,
 };
 use crate::parquet::arrow::ArrowWriter;
 use crate::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use crate::parquet::basic::Type as PhysicalType;
 use crate::parquet::data_type::{ByteArray, FixedLenByteArray};
+use crate::parquet::file::metadata::ParquetMetaData;
 use crate::parquet::file::properties::WriterProperties;
 use crate::parquet::file::reader::{ChunkReader, FileReader};
 use crate::parquet::file::serialized_reader::SerializedFileReader;
@@ -1598,7 +1598,7 @@ fn build_stat_column(
     stat_name: &str,
     col_path: &[&str],
     values: Arc<Int64Array>,
-) -> (Arc<Field>, Arc<dyn crate::arrow::array::Array>) {
+) -> (Arc<Field>, Arc<dyn Array>) {
     let (col_field, col_array) = wrap_in_nested_struct(col_path, values);
     let stat_struct = StructArray::from(vec![(col_field.clone(), col_array)]);
     let stat_field = Arc::new(Field::new(
@@ -1651,7 +1651,7 @@ fn write_checkpoint_parquet(
         true,
     ));
 
-    let mut add_children: Vec<(Arc<Field>, Arc<dyn crate::arrow::array::Array>)> =
+    let mut add_children: Vec<(Arc<Field>, Arc<dyn Array>)> =
         vec![(stats_parsed_field, Arc::new(stats_struct))];
 
     if let Some(part_values) = part_values {
@@ -1681,9 +1681,7 @@ fn write_checkpoint_parquet(
     tmp
 }
 
-fn checkpoint_row_group_metadata(
-    tmp: &tempfile::NamedTempFile,
-) -> crate::parquet::file::metadata::ParquetMetaData {
+fn checkpoint_row_group_metadata(tmp: &tempfile::NamedTempFile) -> ParquetMetaData {
     let file = File::open(tmp.path()).unwrap();
     let reader = SerializedFileReader::new(file).unwrap();
     reader.metadata().clone()

@@ -373,7 +373,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     ) -> KernelResult<impl KernelResultIterator<FilteredEngineData> + use<STATE>> {
         // Create-table transactions should not have any DV update actions
         if self.is_create_table() && !self.staged_data_changes.dv_matched_files.is_empty() {
-            return Err(crate::error::KernelError::internal_error(
+            return Err(KernelError::internal_error(
                 "CREATE TABLE transaction cannot have DV update actions",
             ));
         }

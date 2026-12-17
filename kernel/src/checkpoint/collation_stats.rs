@@ -15,11 +15,15 @@ use crate::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGet
 use crate::expressions::{
     ColumnName, Expression, ExpressionRef, UnaryExpressionOp, col, column_name,
 };
+#[cfg(test)]
+use crate::plans::Operation;
 use crate::schema::{
     DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType, schema,
 };
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::transforms::{SchemaTransform, transform_output_type};
+#[cfg(test)]
+use crate::unit_test_utils::string_array_to_engine_data;
 use crate::{KernelError, KernelResult, Snapshot};
 
 /// Returns the source collation stats field, if present in parsed checkpoint stats.
@@ -703,7 +707,7 @@ mod tests {
             let plan = scan.declarative_metadata_scan_plan(&engine)?.unwrap();
             let data = engine
                 .require_plan_executor()?
-                .execute_op(crate::plans::Operation::QueryPlan(plan))?
+                .execute_op(Operation::QueryPlan(plan))?
                 .into_data()?;
             let actual =
                 json_rows(data.map(|data| data.map(FilteredEngineData::with_all_rows_selected)))?;
@@ -838,7 +842,7 @@ mod tests {
         actions: &[Value],
     ) -> KernelResult<Box<dyn EngineData>> {
         engine.json_handler().parse_json(
-            crate::unit_test_utils::string_array_to_engine_data(StringArray::from_iter_values(
+            string_array_to_engine_data(StringArray::from_iter_values(
                 actions.iter().map(Value::to_string),
             )),
             schema,

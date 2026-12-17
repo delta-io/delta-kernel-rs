@@ -20,6 +20,8 @@ use derive_more::Constructor;
 use tracing::{trace, warn};
 use url::Url;
 
+#[cfg(test)]
+use crate::KernelError;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::engine_data::{GetData, TypedGetData};
 use crate::{EngineData, KernelResult};
@@ -337,7 +339,7 @@ mod tests {
     impl<'a> GetData<'a> for MockGetData {
         fn get_str(&'a self, row_index: usize, field_name: &str) -> KernelResult<Option<&'a str>> {
             if let Some(error_msg) = self.errors.get(&(row_index, field_name.to_string())) {
-                return Err(crate::KernelError::Generic(error_msg.clone()));
+                return Err(KernelError::Generic(error_msg.clone()));
             }
             Ok(self
                 .string_values
@@ -347,7 +349,7 @@ mod tests {
 
         fn get_int(&'a self, row_index: usize, field_name: &str) -> KernelResult<Option<i32>> {
             if let Some(error_msg) = self.errors.get(&(row_index, field_name.to_string())) {
-                return Err(crate::KernelError::Generic(error_msg.clone()));
+                return Err(KernelError::Generic(error_msg.clone()));
             }
             Ok(self
                 .int_values
@@ -357,7 +359,7 @@ mod tests {
 
         fn get_long(&'a self, row_index: usize, field_name: &str) -> KernelResult<Option<i64>> {
             if let Some(error_msg) = self.errors.get(&(row_index, field_name.to_string())) {
-                return Err(crate::KernelError::Generic(error_msg.clone()));
+                return Err(KernelError::Generic(error_msg.clone()));
             }
             Ok(self
                 .long_values

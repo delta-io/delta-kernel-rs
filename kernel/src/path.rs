@@ -21,7 +21,9 @@ use crate::schema::SchemaRef;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::lazy_schema_ref;
 use crate::utils::require;
-use crate::{Engine, EngineData, FileMeta, KernelError, KernelResult, Version};
+#[cfg(feature = "declarative-plans")]
+use crate::version_as_i64 as Crateversion_as_i64;
+use crate::{Engine, EngineData, FileMeta, KernelError, KernelResult, LogPath, Version};
 
 /// The delta log subdirectory with a trailing slash for directory URL joins.
 pub(crate) const DELTA_LOG_DIR_WITH_SLASH: &str = "_delta_log/";
@@ -325,7 +327,7 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
     /// Convenience wrapper around [`version_as_i64`] for this parsed path's `version`.
     #[cfg(feature = "declarative-plans")]
     pub(crate) fn version_as_i64(&self) -> KernelResult<i64> {
-        crate::version_as_i64(self.version)
+        Crateversion_as_i64(self.version)
     }
 
     /// The newest version this file covers: the end of a log compaction's range, else
@@ -587,7 +589,7 @@ impl LogRoot {
         commit_path: &ParsedLogPath,
         version: Version,
     ) -> KernelResult<()> {
-        let expected_commit_path: ParsedLogPath = crate::LogPath::from_commit_filename(
+        let expected_commit_path: ParsedLogPath = LogPath::from_commit_filename(
             self.table_root.clone(),
             version,
             &commit_path.filename,
@@ -762,15 +764,10 @@ pub(crate) mod tests {
         } else {
             "00000000000000000001.json"
         };
-        let commit_path = crate::LogPath::from_commit_filename(
-            Url::parse(commit_root).unwrap(),
-            1,
-            filename,
-            0,
-            1,
-        )
-        .unwrap()
-        .into();
+        let commit_path =
+            LogPath::from_commit_filename(Url::parse(commit_root).unwrap(), 1, filename, 0, 1)
+                .unwrap()
+                .into();
         // WHEN: membership is validated.
         let result = log_root.validate_commit_path(&commit_path, 1);
         // THEN: membership requires equal table directories after one decode and an exact filename.

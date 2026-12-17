@@ -7,10 +7,14 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(test)]
+use crate::EngineData;
 use crate::actions::{
     CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG,
     CheckpointMetadata, SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
 };
+#[cfg(test)]
+use crate::checkpoint::tests::new_in_memory_store;
 use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, SelectedCheckpointType};
 use crate::expressions::{Predicate, col};
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
@@ -19,6 +23,8 @@ use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::plans::ir::nodes::FileType;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt as _};
+#[cfg(test)]
+use crate::scan::StatsOptions;
 use crate::schema::{SchemaRef, StructType, schema_ref};
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -421,7 +427,7 @@ mod tests {
                                 batches.push(Ok(Box::new(ArrowEngineData::new(
                                     batch.slice(row, len),
                                 ))
-                                    as Box<dyn crate::EngineData>));
+                                    as Box<dyn EngineData>));
                             }
                         } else {
                             batches.push(Ok(batch));
@@ -770,9 +776,9 @@ mod tests {
             .clone()
             .scan_builder()
             .with_stats(if include_stats {
-                crate::scan::StatsOptions::all()
+                StatsOptions::all()
             } else {
-                crate::scan::StatsOptions::none()
+                StatsOptions::none()
             })
             .build()
             .unwrap();
@@ -954,7 +960,7 @@ mod tests {
             sidecar_file_schema,
         )]);
 
-        let (_store, log_root) = crate::checkpoint::tests::new_in_memory_store();
+        let (_store, log_root) = new_in_memory_store();
         let selected = format!(
             "00000000000000000001.checkpoint.11111111-1111-1111-1111-111111111111.{extension}"
         );
@@ -1700,7 +1706,7 @@ mod tests {
         let plan = snapshot
             .clone()
             .scan_builder()
-            .with_stats(crate::scan::StatsOptions::none())
+            .with_stats(StatsOptions::none())
             .build()
             .unwrap()
             .declarative_metadata_scan_plan(&counted)

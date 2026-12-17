@@ -68,6 +68,9 @@
 //! # Ok::<(), delta_kernel::Error>(())
 //! ```
 
+#[cfg(test)]
+use crate::arrow::array::StructArray as ArrayStructArray;
+
 mod actions;
 mod builder;
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -780,10 +783,7 @@ mod tests {
         assert!(commit_iter.next().is_none(), "single-commit range");
     }
 
-    fn single_commit_info_batch(
-        commit: &CommitAction,
-        engine: &dyn Engine,
-    ) -> crate::arrow::array::StructArray {
+    fn single_commit_info_batch(commit: &CommitAction, engine: &dyn Engine) -> ArrayStructArray {
         let mut batches = commit.get_actions(engine).unwrap();
         let record_batch = batches
             .next()
@@ -801,7 +801,7 @@ mod tests {
     }
 
     fn commit_info_map(
-        commit_info: &crate::arrow::array::StructArray,
+        commit_info: &ArrayStructArray,
         field_name: &str,
     ) -> HashMap<String, Option<String>> {
         let map = commit_info

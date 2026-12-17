@@ -16,6 +16,8 @@ use url::Url;
 use crate::amt_path_util::{resolve_table_relative, validate_table_relative};
 use crate::expressions::StructData;
 use crate::path_encoding::uri_decode_path;
+#[cfg(test)]
+use crate::scan::selection_vector;
 use crate::schema::DataType;
 use crate::snapshot::Snapshot;
 use crate::utils::require;
@@ -1480,7 +1482,7 @@ mod tests {
             deletion_vector: Some(descriptor.clone()),
         };
         let rows = info.get_row_indexes(&engine, &parent);
-        let selection = crate::scan::selection_vector(&engine, &descriptor, &parent);
+        let selection = selection_vector(&engine, &descriptor, &parent);
         if cancelled {
             assert!(matches!(rows, Err(Error::Kernel(KernelError::Cancelled))));
             assert!(matches!(

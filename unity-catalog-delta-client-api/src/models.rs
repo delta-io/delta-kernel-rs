@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::credentials::StorageCredential;
+use crate::error::{Error, Result};
 
 // ============================================================================
 // update_table: typed requirements + updates
@@ -114,7 +115,7 @@ impl UpdateTableRequest {
     pub fn new(
         requirements: Vec<DeltaTableRequirement>,
         updates: Vec<DeltaTableUpdate>,
-    ) -> crate::error::Result<Self> {
+    ) -> Result<Self> {
         let request = Self {
             requirements,
             updates,
@@ -127,13 +128,13 @@ impl UpdateTableRequest {
                 .count()
         };
         if num_requirements(|r| matches!(r, DeltaTableRequirement::AssertTableUuid { .. })) > 1 {
-            return Err(crate::error::Error::Generic(
+            return Err(Error::Generic(
                 "update_table request must not contain more than one AssertTableUuid requirement"
                     .to_string(),
             ));
         }
         if num_requirements(|r| matches!(r, DeltaTableRequirement::AssertEtag { .. })) > 1 {
-            return Err(crate::error::Error::Generic(
+            return Err(Error::Generic(
                 "update_table request must not contain more than one AssertEtag requirement"
                     .to_string(),
             ));
@@ -143,7 +144,7 @@ impl UpdateTableRequest {
             request.updates.iter().filter(|u| is_variant(u)).count()
         };
         if num_updates(|u| matches!(u, DeltaTableUpdate::SetLatestBackfilledVersion { .. })) > 1 {
-            return Err(crate::error::Error::Generic(
+            return Err(Error::Generic(
                 "update_table request must not contain more than one SetLatestBackfilledVersion \
                  update"
                     .to_string(),
@@ -172,14 +173,14 @@ impl UpdateTableRequest {
     /// Returns the staged commit, or `None` if there is no `AddCommit` update.
     ///
     /// Returns an error if more than one `AddCommit` update is present.
-    pub fn try_extract_staged_commit(&self) -> crate::error::Result<Option<&Commit>> {
+    pub fn try_extract_staged_commit(&self) -> Result<Option<&Commit>> {
         let mut commits = self.updates.iter().filter_map(|update| match update {
             DeltaTableUpdate::AddCommit { commit } => Some(commit),
             _ => None,
         });
         match (commits.next(), commits.next()) {
             (commit, None) => Ok(commit),
-            _ => Err(crate::error::Error::InvalidRequest(
+            _ => Err(Error::InvalidRequest(
                 "update_table request must not contain more than one AddCommit update".to_string(),
             )),
         }

@@ -22,6 +22,10 @@ use crate::actions::{
     LOG_PROTOCOL_SCHEMA, LOG_REMOVE_SCHEMA, LOG_TXN_SCHEMA, Metadata, Protocol, SetTransaction,
     as_log_add_schema,
 };
+#[cfg(test)]
+use crate::arrow::datatypes::Field;
+#[cfg(test)]
+use crate::arrow::json::ReaderBuilder;
 use crate::committer::{CommitMetadata, CommitResponse, Committer};
 use crate::crc::FileStatsDelta;
 use crate::engine_data::FilteredEngineData;
@@ -1042,7 +1046,7 @@ mod tests {
         input: &str,
     ) -> Box<dyn EngineData> {
         let arrow_schema: ArrowSchema = stats_schema.try_into_arrow().unwrap();
-        let mut reader = crate::arrow::json::ReaderBuilder::new(Arc::new(arrow_schema))
+        let mut reader = ReaderBuilder::new(Arc::new(arrow_schema))
             .build(input.as_bytes())
             .unwrap();
         let stats = StructArray::from(reader.next().unwrap().unwrap());
@@ -1050,11 +1054,7 @@ mod tests {
         let index = metadata.schema().index_of("stats").unwrap();
         let mut fields = metadata.schema().fields().to_vec();
         let mut columns = metadata.columns().to_vec();
-        fields[index] = Arc::new(crate::arrow::datatypes::Field::new(
-            "stats",
-            stats.data_type().clone(),
-            true,
-        ));
+        fields[index] = Arc::new(Field::new("stats", stats.data_type().clone(), true));
         columns[index] = Arc::new(stats);
         let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
         Box::new(ArrowEngineData::new(batch))

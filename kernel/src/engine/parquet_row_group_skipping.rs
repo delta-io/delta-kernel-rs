@@ -12,6 +12,7 @@ use crate::arrow::datatypes::DataType as ArrowDataType;
 use crate::engine::arrow_utils::RowIndexBuilder;
 use crate::engine::ensure_data_types::decimal_upcast_factor;
 use crate::expressions::{ColumnName, DecimalData, Predicate, Scalar};
+use crate::kernel_predicates::KernelPredicateEvaluator as _;
 use crate::kernel_predicates::parquet_stats_skipping::ParquetStatsProvider;
 use crate::parquet::arrow::arrow_reader::ArrowReaderBuilder;
 use crate::parquet::arrow::parquet_to_arrow_schema;
@@ -133,7 +134,6 @@ impl<'a> RowGroupFilter<'a> {
 
     /// Applies a filtering predicate to a row group. Return value false means to skip it.
     fn apply(row_group: &'a RowGroupMetaData, predicate: &Predicate) -> bool {
-        use crate::kernel_predicates::KernelPredicateEvaluator as _;
         RowGroupFilter::new(row_group, predicate).eval_sql_where(predicate) != Some(false)
     }
 
@@ -514,7 +514,6 @@ impl<'a> CheckpointRowGroupFilter<'a> {
         predicate: &Predicate,
         partition_columns: &'a HashSet<String>,
     ) -> bool {
-        use crate::kernel_predicates::KernelPredicateEvaluator as _;
         CheckpointRowGroupFilter::new(row_group, predicate, partition_columns)
             .eval_sql_where(predicate)
             != Some(false)

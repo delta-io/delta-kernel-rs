@@ -10,7 +10,7 @@ use crate::actions::{DomainMetadata, NUM_RECORDS};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, column_name};
 use crate::utils::require;
-use crate::{KernelError, KernelResult};
+use crate::{KernelError as CrateKernelError, KernelError, KernelResult};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,7 +51,7 @@ pub(crate) fn parse_row_tracking_high_water_mark(configuration: &str) -> KernelR
 }
 
 impl TryFrom<RowTrackingDomainMetadata> for DomainMetadata {
-    type Error = crate::KernelError;
+    type Error = CrateKernelError;
 
     fn try_from(metadata: RowTrackingDomainMetadata) -> KernelResult<Self> {
         Ok(DomainMetadata::new(

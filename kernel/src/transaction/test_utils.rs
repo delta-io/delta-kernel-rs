@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rstest_reuse::template;
 
 use crate::arrow::array::{RecordBatch, new_null_array};
+use crate::arrow::datatypes::Schema;
 use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
@@ -306,8 +307,7 @@ pub(super) fn dummy_add_file<S, M: ExecutionMode>(
         ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
         nullable "stats": (txn.stats_schema()?),
     };
-    let arrow_schema: Arc<crate::arrow::datatypes::Schema> =
-        Arc::new(schema.as_ref().try_into_arrow()?);
+    let arrow_schema: Arc<Schema> = Arc::new(schema.as_ref().try_into_arrow()?);
     let columns = arrow_schema
         .fields()
         .iter()

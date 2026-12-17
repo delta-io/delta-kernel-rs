@@ -771,6 +771,7 @@ mod tests {
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
+    use crate::engine_data::FilteredEngineData;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::expressions::ColumnName;
     use crate::expressions::column_name;
@@ -1826,7 +1827,7 @@ mod tests {
         match action {
             StagedFileAction::Add => transaction.add_files(data()),
             StagedFileAction::Remove | StagedFileAction::DeletionVectorUpdate => {
-                let data = crate::FilteredEngineData::try_new(data(), selection_vector.to_vec())?;
+                let data = FilteredEngineData::try_new(data(), selection_vector.to_vec())?;
                 match action {
                     StagedFileAction::Remove => transaction.remove_files(data),
                     StagedFileAction::DeletionVectorUpdate => {

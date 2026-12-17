@@ -777,7 +777,7 @@ mod tests {
         }
         "#;
 
-        let field: crate::schema::StructField = serde_json::from_str(json).unwrap();
+        let field: StructField = serde_json::from_str(json).unwrap();
         assert_eq!(field.data_type, DataType::Primitive(PrimitiveType::Void));
 
         let arrow_type = ArrowDataType::try_from_kernel(&field.data_type)?;
@@ -831,7 +831,7 @@ mod tests {
         }
         "#;
 
-        let field: crate::schema::StructField = serde_json::from_str(json).unwrap();
+        let field: StructField = serde_json::from_str(json).unwrap();
         assert_eq!(field.data_type, DataType::Primitive(PrimitiveType::Void));
         assert!(!field.is_nullable());
 
@@ -1227,8 +1227,8 @@ mod tests {
     /// file with a different field set, is rejected rather than silently converted.
     #[test]
     fn test_non_canonical_file_schema_is_rejected() {
-        let non_canonical = DataType::File(Box::new(crate::schema::StructType::new_unchecked([
-            crate::schema::StructField::nullable("uri", DataType::STRING),
+        let non_canonical = DataType::File(Box::new(StructType::new_unchecked([
+            StructField::nullable("uri", DataType::STRING),
         ])));
         let err = ArrowDataType::try_from_kernel(&non_canonical).unwrap_err();
         assert!(

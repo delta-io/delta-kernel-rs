@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 
+#[cfg(test)]
+use crate::Result as CrateResult;
 use crate::actions::{Metadata, Protocol};
 use crate::checkpoint::SelectedCheckpointType;
 use crate::crc::Crc;
@@ -15,6 +17,10 @@ use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
 use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath};
 use crate::snapshot::{IncrementalReplay, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
+#[cfg(test)]
+use crate::unit_test_utils::{
+    adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
+};
 use crate::utils::{require, try_parse_uri};
 use crate::{KernelError, KernelResult, Result, Snapshot, Version};
 
@@ -616,7 +622,7 @@ mod tests {
     fn resolved_checkpoint_hint_exports_and_rebuilds(
         #[case] table: &str,
         #[values(false, true)] omit_hint: bool,
-    ) -> crate::Result<()> {
+    ) -> CrateResult<()> {
         // Given: an unresolved snapshot with or without a writer hint.
         let (engine, original, _tempdir) = load_test_table(table)?;
         let mut segment = original.log_segment().clone();
@@ -903,10 +909,8 @@ mod tests {
     fn compacted_hint_amt_requires_original_commits(#[values(false, true)] originals: bool) {
         // Given an AMT hint with compaction commits and optionally all original commits.
         let root = "memory:///target/";
-        let config = crate::unit_test_utils::adaptive_metadata_table_configuration(
-            crate::unit_test_utils::test_schema_flat_with_column_mapping(),
-            &[],
-        );
+        let config =
+            adaptive_metadata_table_configuration(test_schema_flat_with_column_mapping(), &[]);
         let names =
             std::iter::once("00000000000000000000.00000000000000000002.compacted.json".into())
                 .chain(

@@ -7,6 +7,8 @@ use delta_kernel::engine::plans::PlanBasedEngine;
 use delta_kernel::plans::PlanExecutorCapabilities;
 use delta_kernel::{Engine, PlanExecutor};
 
+#[cfg(test)]
+use crate::KernelBytesSlice;
 use crate::handle::Handle;
 use crate::plans::executor::{CExecuteOpFn, FfiPlanExecutor, SharedPlanExecutor};
 use crate::{ErrorAllocators, NullableCvoid, OptionalValue, SharedExternEngine, engine_to_handle};
@@ -131,7 +133,7 @@ mod tests {
 
     extern "C" fn unreachable_callback(
         _context: NullableCvoid,
-        _plan_proto: crate::KernelBytesSlice,
+        _plan_proto: KernelBytesSlice,
         _out: *mut EngineExecResult<CPlanResult>,
     ) {
         unreachable!("callback should not run -- this test only constructs the engine");
@@ -139,7 +141,7 @@ mod tests {
 
     extern "C" fn unit_callback(
         _context: NullableCvoid,
-        _plan_proto: crate::KernelBytesSlice,
+        _plan_proto: KernelBytesSlice,
         out: *mut EngineExecResult<CPlanResult>,
     ) {
         unsafe { out.write(EngineExecResult::Success(CPlanResult::Unit)) };

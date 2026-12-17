@@ -5,6 +5,8 @@
 //! `pub(crate) const V{N}_VALIDATOR: IcebergCompatValidator`. Callers feed that
 //! constant and the validation context to [`validate_iceberg_compat_if_needed`].
 
+use crate::schema::StructType as SchemaStructType;
+
 pub(crate) mod v2;
 pub(crate) mod v3;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -316,7 +318,7 @@ impl<'a> SchemaTransform<'a> for TypeChangesValidator {
         result
     }
 
-    fn transform_variant(&mut self, _stype: &'a crate::schema::StructType) -> KernelResult<()> {
+    fn transform_variant(&mut self, _stype: &'a SchemaStructType) -> KernelResult<()> {
         Ok(())
     }
 }

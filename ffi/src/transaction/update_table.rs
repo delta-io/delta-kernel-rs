@@ -5,6 +5,7 @@ use delta_kernel::engine_data::FilteredEngineData;
 
 use super::committed::commit_result_to_committed_handle;
 use super::*;
+use crate::SharedSchema;
 use crate::delta_types::{FfiStringArray, FfiStringMap};
 use crate::panic::catch_panic;
 
@@ -738,9 +739,9 @@ pub unsafe extern "C" fn update_table_txn_stats_schema_with_collations(
     txn: *const Handle<ExclusiveUpdateTableTransaction>,
     collations: FfiStringArray,
     engine: Handle<SharedExternEngine>,
-) -> ExternResult<Handle<crate::SharedSchema>> {
+) -> ExternResult<Handle<SharedSchema>> {
     let engine = unsafe { engine.as_ref() };
-    let result = crate::panic::catch_panic(|| -> KernelResult<_> {
+    let result = catch_panic(|| -> KernelResult<_> {
         let txn = unsafe { txn.as_ref() }
             .ok_or_else(|| delta_kernel::KernelError::generic("transaction must not be null"))?;
         let collations = unsafe { collations.try_to_strings() }?;

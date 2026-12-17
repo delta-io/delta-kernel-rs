@@ -379,7 +379,7 @@ mod tests {
         emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
-    use crate::schema::schema_ref;
+    use crate::schema::{StructField, StructType, schema_ref};
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
     /// Run `f` under a subscriber that layers the metrics layer over an fmt layer capturing to a
@@ -702,19 +702,15 @@ mod tests {
                 .downcast_ref::<Registry>()
                 .is_none()
         );
-        let stats = stats.with_variant_min_max_stats(true).with_collation_stats(
-            "test.ASCII_CI.1",
-            [crate::expressions::column_name!("nested")],
-        );
+        let stats = stats
+            .with_variant_min_max_stats(true)
+            .with_collation_stats("test.ASCII_CI.1", [column_name!("nested")]);
         #[cfg(feature = "geo-type-in-dev")]
         let stats = stats.with_geometry_min_max_stats(true);
         let leaf_schema = (0..schema_depth).fold(schema_ref! {}, |schema, _| {
             Arc::new(
-                crate::schema::StructType::try_new([crate::schema::StructField::nullable(
-                    "nested",
-                    schema.as_ref().clone(),
-                )])
-                .unwrap(),
+                StructType::try_new([StructField::nullable("nested", schema.as_ref().clone())])
+                    .unwrap(),
             )
         });
         let report = ScanPlanReport {

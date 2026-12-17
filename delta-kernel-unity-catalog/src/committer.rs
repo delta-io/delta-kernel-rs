@@ -23,7 +23,7 @@ use crate::constants::{
     CATALOG_MANAGED_FEATURE, CLUSTERING_DOMAIN_NAME, ENABLE_IN_COMMIT_TIMESTAMPS,
     IN_COMMIT_TIMESTAMP_FEATURE, UC_TABLE_ID_KEY, VACUUM_PROTOCOL_CHECK_FEATURE,
 };
-use crate::errors;
+use crate::{errors, log_tail_from_commits};
 
 /// Convenience macro: returns an error if a condition is not met.
 macro_rules! require {
@@ -97,7 +97,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
             delta_kernel::DeltaError::invalid_version(latest_table_version, Some(Box::new(error)))
         })?;
         let ratified_commit_tail =
-            crate::log_tail_from_commits(&loaded_table.commits, table_root.clone())?;
+            log_tail_from_commits(&loaded_table.commits, table_root.clone())?;
         Ok((ratified_commit_tail, max_catalog_version))
     }
 

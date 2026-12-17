@@ -10,7 +10,7 @@ use unity_catalog_delta_client_api::{
 use url::Url;
 
 use crate::config::ClientConfig;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result as ErrorResult, Result};
 use crate::http::{
     build_http_client, execute_with_retry, execute_without_retry, handle_empty_response,
     handle_response,
@@ -192,7 +192,7 @@ impl LoadTableClient for UCDeltaTableClient {
         schema: &str,
         table: &str,
     ) -> unity_catalog_delta_client_api::Result<LoadTableResponse> {
-        let result: crate::error::Result<LoadTableResponse> = async {
+        let result: ErrorResult<LoadTableResponse> = async {
             let url = self.base_url.join(&table_path(catalog, schema, table))?;
 
             let response =
@@ -221,7 +221,7 @@ impl UpdateTableClient for UCDeltaTableClient {
         let submitted_version = request
             .try_extract_staged_commit()?
             .map(|commit| commit.version);
-        let result: crate::error::Result<()> = async {
+        let result: ErrorResult<()> = async {
             let path = format!(
                 "delta/v1/catalogs/{}/schemas/{}/tables/{}",
                 target.catalog, target.schema, target.table

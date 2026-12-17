@@ -30,6 +30,8 @@ use crate::table_features::{
     TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
 };
 use crate::table_properties::TableProperties;
+#[cfg(test)]
+use crate::unit_test_utils::action_batch;
 use crate::utils::{require, to_file_size};
 use crate::{
     DeltaError, EngineData, Error, FileMeta, KernelError, KernelResult, Result, RowVisitor as _,
@@ -3850,7 +3852,7 @@ mod tests {
     fn test_try_new_from_data_returns_none_when_no_checkpoint_action() -> KernelResult<()> {
         // `action_batch` carries many action kinds but no `checkpoint` array, so parsing yields
         // `Ok(None)` rather than an error.
-        let data = crate::unit_test_utils::action_batch();
+        let data = action_batch();
         assert!(CheckpointAction::try_new_from_data(data.as_ref())?.is_none());
         Ok(())
     }

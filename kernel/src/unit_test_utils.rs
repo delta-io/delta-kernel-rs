@@ -1,3 +1,6 @@
+use crate::cancellation::{CancellationToken, CancelledFuture};
+use crate::metrics::ScanPlanReport;
+
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod plans;
 pub(crate) mod recording_reads;
@@ -96,7 +99,7 @@ impl CapturingReporter {
 #[cfg(feature = "declarative-plans")]
 pub(crate) fn assert_scan_plan_metrics<T>(
     generate: impl FnOnce() -> T,
-    check: impl FnOnce(&crate::metrics::ScanPlanReport),
+    check: impl FnOnce(&ScanPlanReport),
 ) -> T {
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -1995,11 +1998,11 @@ impl TestCancellationToken {
     }
 }
 
-impl crate::cancellation::CancellationToken for TestCancellationToken {
+impl CancellationToken for TestCancellationToken {
     fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
-    fn cancelled_future(&self) -> crate::cancellation::CancelledFuture<'_> {
+    fn cancelled_future(&self) -> CancelledFuture<'_> {
         Box::pin(std::future::ready(()))
     }
 }

@@ -6,14 +6,18 @@ use url::Url;
 use super::*;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CancellableEngine, DelegatingEngine, RelaxedCounter};
+use crate::last_checkpoint_hint::LastCheckpointV2;
 use crate::log_segment::LogSegment;
 use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path as ObjectPath;
-use crate::path::tests::multipart_checkpoint_name;
+use crate::path::tests::{multipart_checkpoint_name, parse_log_path as Testsparse_log_path};
 use crate::unit_test_utils::TestCancellationToken;
-use crate::{Engine as _, FileMeta, KernelResultIterator, StorageHandler};
+use crate::{
+    Engine as _, FileMeta as CrateFileMeta, FileMeta, FileSlice, KernelResultIterator,
+    StorageHandler,
+};
 
 // size markers used to identify commit sources in tests
 const FILESYSTEM_SIZE_MARKER: u64 = 10;
@@ -192,7 +196,7 @@ impl StorageHandler for CountingStorageHandler {
 
     fn read_files(
         &self,
-        files: Vec<crate::FileSlice>,
+        files: Vec<FileSlice>,
     ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
         assert!(
             self.subsequent.is_some() && self.call_count() == 0,
@@ -209,7 +213,7 @@ impl StorageHandler for CountingStorageHandler {
         panic!("copy_atomic should not be called during listing");
     }
 
-    fn head(&self, _path: &Url) -> KernelResult<crate::FileMeta> {
+    fn head(&self, _path: &Url) -> KernelResult<CrateFileMeta> {
         panic!("head should not be called during listing");
     }
 
@@ -385,7 +389,7 @@ fn test_log_tail_covers_entire_range_empty_filesystem() {
         }
         fn read_files(
             &self,
-            _files: Vec<crate::FileSlice>,
+            _files: Vec<FileSlice>,
         ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
             panic!("read_files should not be called during listing");
         }
@@ -395,7 +399,7 @@ fn test_log_tail_covers_entire_range_empty_filesystem() {
         fn copy_atomic(&self, _src: &Url, _dest: &Url) -> KernelResult<()> {
             panic!("copy_atomic should not be called during listing");
         }
-        fn head(&self, _path: &Url) -> KernelResult<crate::FileMeta> {
+        fn head(&self, _path: &Url) -> KernelResult<CrateFileMeta> {
             panic!("head should not be called during listing");
         }
         fn delete(&self, _path: &Url) -> KernelResult<()> {
@@ -1422,14 +1426,14 @@ fn find_complete_checkpoint_version_cases(
 /// [`make_parsed_log_path_with_source`], whose url is always `<version>.json`, this works for
 /// checkpoint paths, whose file name takes part in checkpoint selection.
 fn parse_log_path(filename: &str) -> ParsedLogPath {
-    crate::path::tests::parse_log_path(filename, FILESYSTEM_SIZE_MARKER)
+    Testsparse_log_path(filename, FILESYSTEM_SIZE_MARKER)
 }
 
 /// A v5 `_last_checkpoint` hint describing the uuid-named (V2) checkpoint `filename`.
 fn hint_naming_uuid(filename: &str) -> LastCheckpointHint {
     LastCheckpointHint {
         version: 5,
-        v2_checkpoint: Some(crate::last_checkpoint_hint::LastCheckpointV2 {
+        v2_checkpoint: Some(LastCheckpointV2 {
             path: filename.to_string(),
             ..Default::default()
         }),
@@ -2097,7 +2101,7 @@ impl StorageHandler for FiniteListingHandler {
 
     fn read_files(
         &self,
-        _files: Vec<crate::FileSlice>,
+        _files: Vec<FileSlice>,
     ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
         panic!("read_files should not be called during listing");
     }

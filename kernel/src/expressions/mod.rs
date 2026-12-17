@@ -27,6 +27,7 @@ use crate::kernel_predicates::{
 };
 use crate::mumbling::MumblingBitmap;
 use crate::schema::{MapType, SchemaRef};
+use crate::struct_patch::StructPatchBuilder;
 pub use crate::struct_patch::{ExpressionFieldPatch, ExpressionStructPatch};
 use crate::transforms::{ExpressionTransform, transform_output_type};
 use crate::utils::CollectInto;
@@ -76,10 +77,10 @@ pub fn null_lit(data_type: impl Into<DataType>) -> Expression {
     Expression::Literal(Scalar::null(data_type))
 }
 
-/// A [`StructPatchBuilder`](crate::struct_patch::StructPatchBuilder) whose emitted items are
+/// A [`StructPatchBuilder`] whose emitted items are
 /// expressions, lowered into an [`ExpressionStructPatch`] that can be embedded in an
 /// [`Expression`].
-pub type ExpressionStructPatchBuilder = crate::struct_patch::StructPatchBuilder<ExpressionRef>;
+pub type ExpressionStructPatchBuilder = StructPatchBuilder<ExpressionRef>;
 
 ////////////////////////////////////////////////////////////////////////
 // Operators

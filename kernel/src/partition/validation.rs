@@ -23,6 +23,8 @@
 //!   null partition value.
 use std::collections::HashMap;
 
+#[cfg(test)]
+use crate::Error;
 use crate::expressions::Scalar;
 use crate::partition::serialization::would_serialize_to_null;
 use crate::schema::{DataType, StructType};
@@ -418,7 +420,7 @@ mod tests {
         // WHEN: key validation checks the partition declaration.
         let error = validate_keys(&expected, HashMap::new(), matching).unwrap_err();
         // THEN: the duplicate condition preserves the rejected name and Kernel cause.
-        let crate::Error::Delta(error) = error else {
+        let Error::Delta(error) = error else {
             panic!("expected Delta error")
         };
         assert_eq!(
@@ -450,7 +452,7 @@ mod tests {
             ("col".to_string(), Scalar::Integer(2)),
         ]);
         let error = validate_logical_keys(&cols, values).unwrap_err();
-        let crate::Error::Delta(error) = error else {
+        let Error::Delta(error) = error else {
             panic!("expected Delta error")
         };
         assert_eq!(
@@ -488,7 +490,7 @@ mod tests {
             let error = validate_logical_keys(&columns, values).unwrap_err();
             // THEN: key order determines the error class and rejected column.
             if duplicate_first {
-                let crate::Error::Delta(error) = error else {
+                let Error::Delta(error) = error else {
                     panic!("expected Delta error")
                 };
                 assert_eq!(
@@ -497,7 +499,7 @@ mod tests {
                 );
                 assert_eq!(error.parameters()[0].value(), "b");
             } else {
-                let crate::Error::Kernel(error) = error else {
+                let Error::Kernel(error) = error else {
                     panic!("expected Kernel error")
                 };
                 assert!(matches!(
@@ -531,13 +533,13 @@ mod tests {
             let error = validate_types(&schema, &values).unwrap_err();
             // THEN: the alphabetically first column determines the error class.
             if not_null_first {
-                let crate::Error::Delta(error) = error else {
+                let Error::Delta(error) = error else {
                     panic!("expected Delta error")
                 };
                 assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");
                 assert_eq!(error.parameters()[0].value(), "a");
             } else {
-                let crate::Error::Kernel(error) = error else {
+                let Error::Kernel(error) = error else {
                     panic!("expected Kernel error")
                 };
                 assert!(matches!(
@@ -709,7 +711,7 @@ mod tests {
         let schema = schema! { not_null "p": (data_type) };
         let values = HashMap::from([("p".to_string(), value)]);
         let error = validate_types(&schema, &values).unwrap_err();
-        let crate::Error::Delta(error) = error else {
+        let Error::Delta(error) = error else {
             panic!("expected Delta error")
         };
         assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");
@@ -845,7 +847,7 @@ mod tests {
         let schema = schema! { not_null "p": (data_type.clone()) };
         let values = HashMap::from([("p".to_string(), value)]);
         let error = validate_types(&schema, &values).unwrap_err();
-        let crate::Error::Delta(error) = error else {
+        let Error::Delta(error) = error else {
             panic!("expected Delta error")
         };
         assert_eq!(error.name(), "DELTA_INVALID_PARTITION_COLUMN_TYPE");
@@ -868,7 +870,7 @@ mod tests {
         let values = HashMap::from([("nonexistent".to_string(), Scalar::Integer(42))]);
         let result = validate_types(&schema, &values);
         assert!(result.is_err());
-        let crate::Error::Delta(error) = result.unwrap_err() else {
+        let Error::Delta(error) = result.unwrap_err() else {
             panic!("expected Delta error")
         };
         assert_eq!(error.name(), "DELTA_PARTITION_COLUMN_NOT_FOUND");
@@ -899,7 +901,7 @@ mod tests {
             validate_partition_values(&columns, &schema, values)
         };
         // THEN: both entry points expose the missing logical name, schema, and original cause.
-        let crate::Error::Delta(error) = result.unwrap_err() else {
+        let Error::Delta(error) = result.unwrap_err() else {
             panic!("expected Delta error")
         };
         assert_eq!(error.name(), "DELTA_PARTITION_COLUMN_NOT_FOUND");
