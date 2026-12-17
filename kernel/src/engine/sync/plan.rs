@@ -42,9 +42,9 @@ use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
 use crate::parquet::basic::Compression;
 use crate::parquet::file::properties::{WriterProperties, WriterVersion};
 use crate::plans::ir::nodes::{
-    Aggregate, DynamicScan, FILE_META_SCHEMA, FILES_META_SCHEMA, FileType, Operator,
-    ParquetDataPageFormat, Project, RelationId, RelationRef, ScanFile, ScanJson, ScanParquet,
-    SemiJoin, StatsAgg, Values, WriteJson, WriteMultiFileParquet, WriteParquet,
+    Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Operator, ParquetDataPageFormat, Project,
+    RelationId, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, Values,
+    WriteJson, WriteMultiFileParquet, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
@@ -463,7 +463,7 @@ impl SyncPlanExecutor {
             &write.stats_agg,
             &write.write_schema,
             &write.output_schema,
-            &FILES_META_SCHEMA,
+            &FILE_META_SCHEMA,
         )?;
         let serialize = |batches: &[RecordBatch]| -> KernelResult<_> {
             if batches.iter().all(|batch| batch.num_rows() == 0) {
@@ -513,21 +513,8 @@ impl SyncPlanExecutor {
         let mut output = Vec::new();
         for (bytes, stats) in files {
             let path = write.next_file()?;
-            let file_name = path
-                .as_str()
-                .strip_prefix(write.base_url.as_str())
-                .ok_or_else(|| {
-                    KernelError::generic(
-                        "WriteMultiFileParquet requires a nonempty relative file path beneath its base URL",
-                    )
-                })?
-                .to_owned();
             let meta = self.write_file_result(&path, bytes.into(), false)?;
-            let columns = std::iter::once(Arc::new(StringArray::from(vec![file_name])) as ArrayRef)
-                .chain(meta.columns().iter().cloned())
-                .chain(stats.iter().flat_map(|batch| batch.columns()).cloned())
-                .collect();
-            output.push(RecordBatch::try_new(output_schema.clone(), columns)?);
+            output.push(append_stats(output_schema.clone(), meta, &stats)?);
         }
         Ok(output)
     }
@@ -1031,7 +1018,7 @@ mod tests {
     use crate::parquet::basic::{Compression, LogicalType, PageType};
     use crate::parquet::file::reader::FileReader;
     use crate::parquet::file::serialized_reader::SerializedFileReader;
-    use crate::plans::ir::nodes::{Agg, FILES_META_SCHEMA, ParquetDataPageFormat, StatsAgg};
+    use crate::plans::ir::nodes::{Agg, FILE_META_SCHEMA, ParquetDataPageFormat, StatsAgg};
     use crate::plans::proto::plan as proto_plan;
     use crate::plans::{FileNamer, PlanBuilder, PlanExecutorExt};
     use crate::schema::{MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref};
@@ -1719,7 +1706,7 @@ mod tests {
         let inputs = id_inputs(&executor, &schema, ids, input_kind)?;
         let write = multi_write(schema.clone(), base.clone(), [])?;
         let files = PlanBuilder::write_multi_file_parquet(inputs, write)?;
-        assert_eq!(files.schema(), &*FILES_META_SCHEMA);
+        assert_eq!(files.schema(), &*FILE_META_SCHEMA);
 
         // WHEN: two consumers execute the same configured write in one plan.
         let plan = PlanBuilder::union_all([files.clone(), files])?.build()?;
@@ -1742,7 +1729,6 @@ mod tests {
             let name = meta.location.path_segments().unwrap().next_back().unwrap();
             Uuid::parse_str(name.strip_suffix(".parquet").unwrap()).unwrap();
             let row = vec![
-                name.into(),
                 meta.location.to_string().into(),
                 (meta.size as i64).into(),
                 meta.last_modified.into(),
@@ -1750,7 +1736,7 @@ mod tests {
             rows.extend([row.clone(), row]);
             assert_batches_sorted_eq!(TWO_IDS, &read_parquet_batches(bytes)?);
         }
-        let expected = expected_table(FILES_META_SCHEMA.clone(), rows)?;
+        let expected = expected_table(FILE_META_SCHEMA.clone(), rows)?;
         let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
         assert_batches_sorted_eq!(expected, &actual);
 
@@ -1843,7 +1829,7 @@ mod tests {
             let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
             let actual_stats = actual
                 .iter()
-                .map(|batch| Ok(batch.project(&[4, 5, 6])?))
+                .map(|batch| Ok(batch.project(&[3, 4, 5])?))
                 .collect::<KernelResult<Vec<_>>>()?;
             assert_batches_sorted_eq!(expected, &actual_stats);
         }
@@ -1984,10 +1970,13 @@ mod tests {
         let mut names = actual
             .iter()
             .flat_map(|batch| {
-                batch["file_name"]
-                    .as_string::<i32>()
-                    .iter()
-                    .map(|s| s.unwrap().to_owned())
+                batch["location"].as_string::<i32>().iter().map(|location| {
+                    location
+                        .unwrap()
+                        .strip_prefix(base.as_str())
+                        .unwrap()
+                        .to_owned()
+                })
             })
             .collect::<Vec<_>>();
         names.sort();
@@ -2191,7 +2180,6 @@ mod tests {
                 [rows.clone(), rows],
                 write,
             )?
-            .project_patch(|patch| patch.drop("file_name"))?
         } else {
             let mut write = WriteParquet::new(write_schema, path.clone()).with_stats_agg(stats_agg);
             if let Some(codec) = codec.0 { write = write.with_compression_codec(codec); }
@@ -2325,11 +2313,7 @@ mod tests {
                     FileNamer::UuidParquet { prefix: None },
                     stats,
                 )?,
-            )
-            .and_then(|plan| {
-                plan.project_patch(|patch| patch.drop("file_name"))
-                    .map_err(crate::Error::from)
-            }),
+            ),
             _ => panic!("unexpected writer {writer}"),
         };
         if different_metadata {
@@ -2418,7 +2402,6 @@ mod tests {
                 inputs,
                 write,
             )?
-            .project_patch(|patch| patch.drop("file_name"))?
         } else {
             let mut write = WriteParquet::new(schema.clone(), path.clone()).with_overwrite(true);
             if let Some(format) = page_format {

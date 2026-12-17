@@ -34,8 +34,7 @@ use crate::{FileMeta, KernelError, KernelResult};
 ///
 /// An operator that reshapes its rows (a source, projection, aggregation, inner join, or file
 /// scan) carries a `schema` field holding its output schema. File writes emit
-/// [`FILE_META_SCHEMA`] or [`FILES_META_SCHEMA`], followed by any configured statistics;
-/// see [`WriteParquet`].
+/// [`FILE_META_SCHEMA`], followed by any configured statistics; see [`WriteParquet`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -67,20 +66,12 @@ pub enum Operator {
     WriteMultiFileParquet(WriteMultiFileParquet),
 }
 
-/// File metadata returned by [`WriteJson`] and [`WriteParquet`]: the fully qualified `location`,
-/// `size` in bytes, and `last_modified` in milliseconds since the Unix epoch.
+/// File metadata returned by write nodes: the fully qualified `location`, `size` in bytes,
+/// and `last_modified` in milliseconds since the Unix epoch.
 pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "location": STRING,
     not_null "size": LONG,
     not_null "last_modified": LONG,
-};
-
-/// Per-file output of [`WriteMultiFileParquet`]. `file_name` is the generated relative path as a
-/// percent-encoded relative URI reference beneath the write's base URL, not a decoded filesystem
-/// path.
-pub static FILES_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    not_null "file_name": STRING,
-    ..(FILE_META_SCHEMA.fields()),
 };
 
 /// Writes all rows from one or more input relations to a single newline-delimited JSON file at
@@ -304,7 +295,7 @@ impl StatsAgg {
 ///
 /// Files are written beneath [`Self::base_url`] using [`Self::file_namer`].
 /// Empty input produces no files or output rows.
-/// The output is [`FILES_META_SCHEMA`] followed by the named `stats_agg` results.
+/// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results.
 ///
 /// # Implementation Contract
 ///
@@ -341,11 +332,11 @@ impl StatsAgg {
 /// s3://out/<uuid-1>.parquet | [1, 2]
 /// s3://out/<uuid-2>.parquet | [3, 4]
 ///
-/// Output relation (FILES_META_SCHEMA followed by named statistics):
-/// file_name        | location                  | size      | last_modified | count | min_id
-/// ------------------+---------------------------+-----------+---------------+-------+-------
-/// <uuid-1>.parquet | s3://out/<uuid-1>.parquet | <bytes-1> | <time-1>      | 2     | 1
-/// <uuid-2>.parquet | s3://out/<uuid-2>.parquet | <bytes-2> | <time-2>      | 2     | 3
+/// Output relation (FILE_META_SCHEMA followed by named statistics):
+/// location                  | size      | last_modified | count | min_id
+/// --------------------------+-----------+---------------+-------+-------
+/// s3://out/<uuid-1>.parquet | <bytes-1> | <time-1>      | 2     | 1
+/// s3://out/<uuid-2>.parquet | <bytes-2> | <time-2>      | 2     | 3
 /// ```
 #[derive(Debug, Clone)]
 pub struct WriteMultiFileParquet {
@@ -384,7 +375,7 @@ impl WriteMultiFileParquet {
             &write_schema,
             std::iter::empty(),
             &stats_agg,
-            &FILES_META_SCHEMA,
+            &FILE_META_SCHEMA,
         )?;
         Ok(Self {
             output_schema,
@@ -401,8 +392,7 @@ impl WriteMultiFileParquet {
     /// Generates a fresh validated output file URL beneath [`Self::base_url`].
     ///
     /// The generated name must be a nonempty relative path without a scheme, query, or fragment,
-    /// resolving beneath `base_url`. The relative file name is this URL with the `base_url`
-    /// prefix removed.
+    /// resolving beneath `base_url`.
     pub fn next_file(&self) -> KernelResult<Url> {
         let file_name = self.file_namer.next_path()?;
         let invalid = |cause: &str| {

@@ -1300,10 +1300,10 @@ mod tests {
     };
     use crate::mumbling::tests::encode_positions;
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FILES_META_SCHEMA, FileType, Filter,
-        InnerJoin, JoinKey, JoinKeyField, JoinKeyType, Operator, ParquetDataPageFormat, PrefixSum,
-        Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll,
-        Values, WriteJson, WriteMultiFileParquet, WriteParquet,
+        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin, JoinKey,
+        JoinKeyField, JoinKeyType, Operator, ParquetDataPageFormat, PrefixSum, Project,
+        RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll, Values,
+        WriteJson, WriteMultiFileParquet, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1765,7 +1765,7 @@ mod tests {
             .to_vec();
         expected.extend_from_slice(target_wire);
         expected.extend([0x3a, 0x02, 0x0a, 0x00]);
-        let output_schema: proto_schema::StructType = FILES_META_SCHEMA.as_ref().into();
+        let output_schema: proto_schema::StructType = FILE_META_SCHEMA.as_ref().into();
         assert_eq!(write.output_schema, Some(output_schema.clone()));
         let schema_wire = output_schema.encode_to_vec();
         expected.extend([0x4a, u8::try_from(schema_wire.len()).unwrap()]);
@@ -1919,7 +1919,7 @@ mod tests {
             prefix: prefix.map(str::to_owned),
         };
         let output_schema =
-            FILES_META_SCHEMA.add([StructField::not_null("count", DataType::LONG)])?;
+            FILE_META_SCHEMA.add([StructField::not_null("count", DataType::LONG)])?;
         let mut write = WriteMultiFileParquet::try_new(
             schema.clone(),
             base_url.clone(),

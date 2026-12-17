@@ -42,10 +42,10 @@ use std::sync::Arc;
 use delta_kernel_derive::internal_api;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FILES_META_SCHEMA, FileType,
-    Filter, InnerJoin, JoinKey, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
-    ScanParquet, SemiJoin, UnionAll, Values, WriteJson, WriteMultiFileParquet, WriteParquet,
-    derive_write_output_schema, validate_base_url,
+    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin,
+    JoinKey, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin,
+    UnionAll, Values, WriteJson, WriteMultiFileParquet, WriteParquet, derive_write_output_schema,
+    validate_base_url,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{
@@ -370,7 +370,7 @@ impl PlanBuilder {
             &first.schema,
             remaining.iter().map(|input| &input.schema),
             &write.stats_agg,
-            &FILES_META_SCHEMA,
+            &FILE_META_SCHEMA,
         )?;
         Ok(Self::present(write.output_schema.clone(), write, inputs))
     }
@@ -1448,13 +1448,14 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::file_name("file_name")]
-    #[case::location("location")]
-    #[case::size("size")]
-    #[case::last_modified("last_modified")]
-    #[case::case_insensitive("FILE_NAME")]
-    fn write_multi_file_parquet_rejects_descriptor_statistic(
+    #[case::file_name("file_name", true)]
+    #[case::location("location", false)]
+    #[case::size("size", false)]
+    #[case::last_modified("last_modified", false)]
+    #[case::case_insensitive("LOCATION", false)]
+    fn write_multi_file_parquet_validates_statistic_names(
         #[case] name: &str,
+        #[case] valid: bool,
     ) -> crate::Result<()> {
         let result = WriteMultiFileParquet::try_new(
             id_schema(),
@@ -1463,7 +1464,11 @@ mod tests {
             [StatsAgg::new(name, Agg::CountStar)],
         )
         .and_then(|write| PlanBuilder::write_multi_file_parquet([vals(id_schema())], write));
-        assert_result_error_with_message(result, "Duplicate field name (case-insensitive)");
+        if valid {
+            assert!(result.is_ok());
+        } else {
+            assert_result_error_with_message(result, "Duplicate field name (case-insensitive)");
+        }
         Ok(())
     }
 
