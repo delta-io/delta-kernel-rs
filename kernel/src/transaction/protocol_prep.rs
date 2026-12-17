@@ -24,7 +24,7 @@ use crate::schema::{Schema, SchemaRef};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, ExistingTableUpgrade, FeatureLevel, SET_TABLE_FEATURE_SUPPORTED_VALUE,
-    TableFeature, expand_feature_dependencies, signal_accepting_features,
+    TableFeature, expand_feature_dependencies, features_accepting_signals,
 };
 use crate::table_properties::{
     COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
@@ -53,7 +53,7 @@ pub(crate) fn resolve_feature_signal_batch(
                 "'{key}' is not a feature signal"
             )));
         };
-        let Some(feature) = signal_accepting_features()
+        let Some(feature) = features_accepting_signals()
             .find(|feature| feature.as_ref().eq_ignore_ascii_case(feature_name))
         else {
             return Err(KernelError::generic(format!(
@@ -537,62 +537,83 @@ mod tests {
             .build()
     }
 
-    #[test]
-    fn feature_signal_and_upgrade_rules_select_expected_features() {
-        let signal: HashSet<TableFeature> = signal_accepting_features().collect();
-        #[allow(unused_mut)]
-        let mut expected_signal = HashSet::from([
-            TableFeature::DomainMetadata,
-            TableFeature::ColumnMapping,
-            TableFeature::InCommitTimestamp,
-            TableFeature::VacuumProtocolCheck,
-            TableFeature::CatalogManaged,
-            TableFeature::DeletionVectors,
-            TableFeature::V2Checkpoint,
-            TableFeature::AppendOnly,
-            TableFeature::ChangeDataFeed,
-            TableFeature::TypeWidening,
-            TableFeature::RowTracking,
-            TableFeature::VariantType,
-            TableFeature::VariantShredding,
-            TableFeature::TimestampWithoutTimezone,
-            TableFeature::Invariants,
-            TableFeature::MaterializePartitionColumns,
-            TableFeature::Collations,
-            TableFeature::IcebergCompatV2,
-            TableFeature::IcebergCompatV3,
-        ]);
+    /// The features a `delta.feature.<name>=supported` signal may add to the protocol. Changing a
+    /// feature's `accepts_feature_signal` fails the test below until this list changes too, so
+    /// every change to which signals Kernel accepts is made on purpose.
+    const FEATURES_ACCEPTING_SIGNALS: &[TableFeature] = &[
+        TableFeature::AppendOnly,
+        TableFeature::CatalogManaged,
+        TableFeature::ChangeDataFeed,
+        TableFeature::Collations,
+        TableFeature::ColumnMapping,
+        TableFeature::DeletionVectors,
+        TableFeature::DomainMetadata,
+        TableFeature::IcebergCompatV2,
+        TableFeature::IcebergCompatV3,
+        TableFeature::InCommitTimestamp,
+        TableFeature::Invariants,
+        TableFeature::MaterializePartitionColumns,
+        TableFeature::RowTracking,
+        TableFeature::TimestampWithoutTimezone,
+        TableFeature::TypeWidening,
+        TableFeature::V2Checkpoint,
+        TableFeature::VacuumProtocolCheck,
+        TableFeature::VariantShredding,
+        TableFeature::VariantType,
         #[cfg(feature = "geo-type-in-dev")]
-        expected_signal.insert(TableFeature::GeospatialType);
+        TableFeature::GeospatialType,
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        expected_signal.insert(TableFeature::IcebergNativeV4Preview);
-        assert_eq!(signal, expected_signal);
+        TableFeature::IcebergNativeV4Preview,
+    ];
 
+    /// The features UPDATE TABLE adds automatically when the proposed metadata requires them.
+    /// Changing a feature's `existing_table_upgrade` fails the test below until the matching list
+    /// changes too.
+    const AUTOMATIC_UPGRADE_FEATURES: &[TableFeature] = &[
+        TableFeature::AppendOnly,
+        TableFeature::ChangeDataFeed,
+        TableFeature::DeletionVectors,
+        TableFeature::TypeWidening,
+        TableFeature::V2Checkpoint,
+        TableFeature::VariantShredding,
+    ];
+
+    /// The features whose support or enablement UPDATE TABLE never changes on an existing table.
+    const UNSUPPORTED_UPGRADE_FEATURES: &[TableFeature] = &[
+        TableFeature::IcebergCompatV1,
+        TableFeature::IcebergCompatV2,
+        TableFeature::IcebergCompatV3,
+        TableFeature::IcebergNativeV4Preview,
+        TableFeature::RowTracking,
+    ];
+
+    #[test]
+    fn features_accepting_signals_match_the_expected_list() {
+        let actual: HashSet<TableFeature> = features_accepting_signals().collect();
+        let expected: HashSet<TableFeature> = FEATURES_ACCEPTING_SIGNALS.iter().cloned().collect();
+        assert_eq!(
+            actual, expected,
+            "update FEATURES_ACCEPTING_SIGNALS when a feature's accepts_feature_signal changes"
+        );
+    }
+
+    #[test]
+    fn existing_table_upgrade_rules_match_the_expected_lists() {
         let features_with = |upgrade: fn(&ExistingTableUpgrade) -> bool| -> HashSet<TableFeature> {
             TableFeature::iter()
                 .filter(|feature| upgrade(&feature.info().existing_table_upgrade))
                 .collect()
         };
+        let message = "update the expected lists when a feature's existing_table_upgrade changes";
         assert_eq!(
             features_with(|upgrade| *upgrade == ExistingTableUpgrade::Automatic),
-            HashSet::from([
-                TableFeature::AppendOnly,
-                TableFeature::ChangeDataFeed,
-                TableFeature::DeletionVectors,
-                TableFeature::TypeWidening,
-                TableFeature::V2Checkpoint,
-                TableFeature::VariantShredding,
-            ])
+            AUTOMATIC_UPGRADE_FEATURES.iter().cloned().collect(),
+            "{message}"
         );
         assert_eq!(
             features_with(|upgrade| matches!(upgrade, ExistingTableUpgrade::Unsupported { .. })),
-            HashSet::from([
-                TableFeature::RowTracking,
-                TableFeature::IcebergCompatV1,
-                TableFeature::IcebergCompatV2,
-                TableFeature::IcebergCompatV3,
-                TableFeature::IcebergNativeV4Preview,
-            ])
+            UNSUPPORTED_UPGRADE_FEATURES.iter().cloned().collect(),
+            "{message}"
         );
     }
 
