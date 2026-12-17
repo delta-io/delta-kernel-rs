@@ -85,8 +85,10 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
         Ok(self)
     }
 
-    /// Stages `file` to be committed as the table's root manifest. The root manifest must include
-    /// every file change up to the read snapshot's version.
+    /// Returns the transaction with `file` staged as its root manifest.
+    ///
+    /// A later call replaces the previously staged root manifest file. The root manifest must
+    /// include every file change up to the read snapshot's version.
     ///
     /// Mutually exclusive with [`stage_manifest_commit`](Transaction::stage_manifest_commit), which
     /// has kernel build the tree instead.
