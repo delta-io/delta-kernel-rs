@@ -1111,6 +1111,23 @@ impl Agg {
     /// limit 2: [NULL, NULL]    -> []
     /// limit 2: []              -> []
     /// ```
+    ///
+    /// Possible SQL translations. Each keeps NULLs out of the result and yields an empty array,
+    /// not NULL, for a group without a non-NULL value. The `min_by` and `arg_min` forms keep at
+    /// most `limit` values per group but need `limit >= 1`; Spark caps it at 100,000.
+    ///
+    /// ```sql
+    /// -- Spark 4.2+
+    /// coalesce(min_by(value, 0, limit) FILTER (WHERE value IS NOT NULL), array())
+    /// -- Older Spark, which collects every value before slicing
+    /// slice(collect_list(value), 1, limit)
+    /// -- Trino
+    /// coalesce(min_by(value, 0, limit) FILTER (WHERE value IS NOT NULL), ARRAY[])
+    /// -- DuckDB, whose arg_min skips NULL values
+    /// coalesce(arg_min(value, 0, limit), [])
+    /// -- BigQuery
+    /// IFNULL(ARRAY_AGG(value IGNORE NULLS LIMIT limit), [])
+    /// ```
     pub fn collect_list(value: impl Into<ColumnName>, limit: u32) -> Self {
         Self::CollectList(CollectListOperands {
             value: value.into(),
