@@ -291,24 +291,26 @@ impl StatsAgg {
     }
 }
 
-/// Writes rows to Parquet files and returns file metadata and statistics.
+/// Configures one write that can create multiple Parquet files beneath [`Self::base_url`].
 ///
-/// Files are written beneath [`Self::base_url`] using [`Self::file_namer`].
-/// Empty input produces no files or output rows.
-/// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results.
+/// The executor returns one row per completed file. Each row starts with the columns in
+/// [`FILE_META_SCHEMA`], followed by one column per entry in [`Self::stats_agg`], in list order.
+/// Each statistic covers only the rows written to that file.
+/// If the inputs yield no rows, the executor creates no files and returns no rows.
 ///
 /// # Implementation Contract
 ///
-/// - `write_schema` supplies the file schema, with the same input-matching rules as
-///   [`WriteParquet`]. A schema mismatch is an error and must not publish any file.
-/// - Each file is created atomically without overwriting an existing object. Output is not ordered;
-///   engines choose nonempty file boundaries within the declared row target.
-/// - All consumers of a shared write node must reuse its completed result, including after
-///   optimization. Consuming that node again must not repeat the write.
-/// - Invalid `FILE` values and a file's statistics must be evaluated before that file is published.
-///   Executors may evaluate every file before publishing any.
-/// - Execution failures, including naming and storage errors, may leave completed files, but must
-///   not publish a partially serialized file.
+/// - Each input batch must match `write_schema`, with the same input-matching rules as
+///   [`WriteParquet`]. A mismatch fails the write. Files completed before that batch may remain.
+/// - Each file contains at least one row and is created atomically without overwriting an
+///   existing object. Executors choose how to group rows using the soft row target.
+///   Output is not ordered.
+/// - A shared write node must execute only once per plan execution, including after optimization.
+///   All consumers receive the metadata and statistics for the same written files.
+/// - Invalid `FILE` values and a file's statistics must be evaluated before that file is written.
+///   Executors may evaluate every file before writing any.
+/// - Execution failures, including naming and storage errors, may leave completed files.
+///   Incomplete files must not be visible.
 ///
 /// # Example
 ///
@@ -340,12 +342,12 @@ impl StatsAgg {
 /// ```
 #[derive(Debug, Clone)]
 pub struct WriteMultiFileParquet {
-    /// File descriptors followed by configured statistics, resolved by
+    /// File descriptors followed by statistics. The final schema is resolved against the inputs by
     /// [`PlanBuilder::write_multi_file_parquet`](crate::PlanBuilder::write_multi_file_parquet).
     pub output_schema: SchemaRef,
     /// Named aggregate statistics over each file's rows, in output-column order.
     pub stats_agg: Vec<StatsAgg>,
-    /// Physical schema of all input columns, including file metadata.
+    /// Schema of the rows written to each Parquet file, including Parquet field IDs.
     pub write_schema: SchemaRef,
     /// Hierarchical directory URL ending in `/`, without a query or fragment.
     pub base_url: Url,
@@ -360,7 +362,7 @@ pub struct WriteMultiFileParquet {
 }
 
 impl WriteMultiFileParquet {
-    /// Configures per-file statistics and produces no files for globally empty input.
+    /// Creates a write configuration with the supplied naming strategy and per-file statistics.
     /// The base URL must be hierarchical, end in `/`, and have no query or fragment.
     /// Compression and data-page format default to engine policy.
     pub fn try_new(
@@ -393,10 +395,10 @@ impl WriteMultiFileParquet {
     ///
     /// The generated name must be a nonempty relative path without a scheme, query, or fragment,
     /// resolving beneath `base_url`.
-    pub fn next_file(&self) -> KernelResult<Url> {
+    pub fn generate_file_url(&self) -> KernelResult<Url> {
         let file_name = self.file_namer.next_path()?;
         let invalid = |cause: &str| {
-            KernelError::generic(format!(
+            KernelError::unsupported_file_uri(format!(
                 "WriteMultiFileParquet requires a nonempty relative file path beneath its base \
                  URL {}, without a query or fragment; generated name {file_name} is invalid: \
                  {cause}",

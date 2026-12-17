@@ -458,7 +458,7 @@ impl SyncPlanExecutor {
             write.compression_codec,
             write.data_page_format,
         )?;
-        // Serialize every file before publishing any, including validating empty batches.
+        // Buffer encoded files so a later schema mismatch, even in an empty batch, leaves no files.
         let aggregate = stats_aggregate(
             &write.stats_agg,
             &write.write_schema,
@@ -512,7 +512,7 @@ impl SyncPlanExecutor {
             Arc::new(write.output_schema.as_ref().try_into_arrow()?);
         let mut output = Vec::new();
         for (bytes, stats) in files {
-            let path = write.next_file()?;
+            let path = write.generate_file_url()?;
             let meta = self.write_file_result(&path, bytes.into(), false)?;
             output.push(append_stats(output_schema.clone(), meta, &stats)?);
         }
@@ -1798,68 +1798,56 @@ mod tests {
         }
         let files = PlanBuilder::write_multi_file_parquet(inputs, write)?;
 
-        // WHEN: two consumers share the write.
-        let plan = PlanBuilder::union_all([files.clone(), files])?.build()?;
-        for name in ["count", "minimum", "maximum"] {
-            assert!(plan.schema.field(name).is_some());
-        }
+        // WHEN: two consumers share the write and read each descriptor's file with its statistics.
+        let read_schema = schema_ref! {
+            not_null "id": LONG,
+            not_null "count": LONG,
+            nullable "minimum": LONG,
+            nullable "maximum": LONG,
+        };
+        let scan = DynamicScan {
+            schema: read_schema.clone(),
+            file_type: FileType::Parquet,
+            base_url: base.clone(),
+            file_constant_columns: ["count", "minimum", "maximum"].map(str::to_owned).to_vec(),
+            path_column: column_name!("location"),
+            file_size_column: column_name!("size"),
+            last_modified_column: column_name!("last_modified"),
+            dv_column: None,
+        };
+        let plan = PlanBuilder::union_all([files.clone(), files])?
+            .dynamic_scan(scan)?
+            .build()?;
         let actual = executor.eval_plan(plan)?;
 
-        // THEN: both consumers report one descriptor per file, with per-file statistics.
+        // THEN: every file's rows carry that same file's count, minimum and maximum.
         if expected_files.is_empty() {
             assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
         } else {
-            let stats_schema = schema_ref! {
-                not_null "count": LONG,
-                nullable "minimum": LONG,
-                nullable "maximum": LONG,
-            };
-            let stats_rows = expected_files
+            let rows = expected_files
                 .iter()
                 .flat_map(|range| {
-                    let row = vec![
-                        (range.end - range.start).into(),
-                        range.start.into(),
-                        (range.end - 1).into(),
-                    ];
-                    [row.clone(), row]
+                    range.clone().flat_map(move |id| {
+                        let row = vec![
+                            id.into(),
+                            (range.end - range.start).into(),
+                            range.start.into(),
+                            (range.end - 1).into(),
+                        ];
+                        [row.clone(), row]
+                    })
                 })
                 .collect();
-            let expected = expected_table(stats_schema, stats_rows)?;
+            let expected = expected_table(read_schema, rows)?;
             let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
-            let actual_stats = actual
-                .iter()
-                .map(|batch| Ok(batch.project(&[3, 4, 5])?))
-                .collect::<KernelResult<Vec<_>>>()?;
-            assert_batches_sorted_eq!(expected, &actual_stats);
+            assert_batches_sorted_eq!(expected, &actual);
         }
 
-        // AND: each stored file holds its expected rows.
-        let stored = executor
-            .storage
-            .list_from(&base, None)?
-            .collect::<KernelResult<Vec<_>>>()?;
-        assert_eq!(stored.len(), expected_files.len());
-        let mut file_batches = Vec::new();
-        for meta in &stored {
-            let bytes = get_bytes(executor.storage.store(), &meta.location)?;
-            file_batches.push(read_parquet_batches(bytes)?);
-        }
-        let min_id = |batches: &[RecordBatch]| {
-            batches
-                .iter()
-                .flat_map(|batch| batch["id"].as_primitive::<Int64Type>().values().to_vec())
-                .min()
-        };
-        file_batches.sort_by_key(|batches| min_id(batches));
-        for (batches, range) in file_batches.iter().zip(expected_files) {
-            let expected = expected_table(
-                schema.clone(),
-                range.clone().map(|id| vec![id.into()]).collect(),
-            )?;
-            let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
-            assert_batches_sorted_eq!(expected, batches);
-        }
+        // AND: shared consumers write only the expected number of files.
+        assert_eq!(
+            executor.storage.list_from(&base, None)?.count(),
+            expected_files.len()
+        );
         Ok(())
     }
 
@@ -2038,7 +2026,11 @@ mod tests {
             let plan = PlanBuilder::write_multi_file_parquet([input], write)?.build()?;
             executor.eval_plan(plan).map_err(crate::Error::from)
         });
-        // THEN: the error is returned before any file is published.
+        // THEN: invalid destinations leave storage untouched.
+        if prefix.is_some() {
+            assert!(matches!(&result, Err(crate::Error::Kernel(error))
+                if matches!(error.without_backtrace(), KernelError::UnsupportedFileUri(_))));
+        }
         assert_result_error_with_message(result, expected_error);
         assert_eq!(executor.storage.list_from(&root, None)?.count(), 0);
         Ok(())
