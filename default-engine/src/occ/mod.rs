@@ -8,6 +8,7 @@
 //! view that a commit returns.
 
 mod checks;
+mod occ_plan;
 mod reads;
 mod relations;
 #[cfg(test)]

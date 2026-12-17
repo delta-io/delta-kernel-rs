@@ -39,6 +39,7 @@ pub struct TxnInputs {
     data_change: bool,
     is_blind_append: bool,
     changes_metadata: bool,
+    changes_protocol: bool,
     writes_manifest_commit: bool,
     removed_paths: Vec<String>,
     updated_paths: Vec<String>,
@@ -52,10 +53,10 @@ impl TxnInputs {
     ///
     /// The isolation level is the snapshot's `delta.isolationLevel`, or Serializable when the
     /// property is unset. The defaults are: the reads are [`ReadScope::WholeTable`], the
-    /// transaction changes data and metadata, and it is not a blind append and writes no file,
-    /// domain or app ID. The default for a manifest commit is `false`. Manifest commits are a
-    /// feature in development, so that default is open: a connector that writes one must call
-    /// [`TxnInputs::with_manifest_commit`]. Set each other default that differs.
+    /// transaction changes data, metadata and protocol, and it is not a blind append and writes
+    /// no file, domain or app ID. The default for a manifest commit is `false`. Manifest commits
+    /// are a feature in development, so that default is open: a connector that writes one must
+    /// call [`TxnInputs::with_manifest_commit`]. Set each other default that differs.
     ///
     /// # Errors
     ///
@@ -70,6 +71,7 @@ impl TxnInputs {
             data_change: true,
             is_blind_append: false,
             changes_metadata: true,
+            changes_protocol: true,
             writes_manifest_commit: false,
             removed_paths: Vec::new(),
             updated_paths: Vec::new(),
@@ -106,6 +108,15 @@ impl TxnInputs {
     /// Pass `true` if unsure. `false` lets a winner's metadata change pass.
     pub fn with_changed_metadata(mut self, changes_metadata: bool) -> Self {
         self.changes_metadata = changes_metadata;
+        self
+    }
+
+    /// Sets whether the transaction writes a protocol action.
+    ///
+    /// Pass `true` if unsure. A `true` value blocks the drop to SnapshotIsolation, as a metadata
+    /// change does.
+    pub fn with_protocol_change(mut self, changes_protocol: bool) -> Self {
+        self.changes_protocol = changes_protocol;
         self
     }
 
@@ -191,6 +202,23 @@ impl TxnInputs {
         self.writes_manifest_commit
     }
 
+    /// Whether the transaction changes data, as the `dataChange` flag of its file actions.
+    pub(super) fn data_change(&self) -> bool {
+        self.data_change
+    }
+
+    /// Whether the operation changes data, as Delta Spark's `Operation.changesData`. AlterTable,
+    /// Optimize and Reorg do not. An operation that this version does not know counts as changing
+    /// data, so the read-append check stays.
+    pub(super) fn operation_changes_data(&self) -> bool {
+        !matches!(
+            self.operation,
+            UpdateTableOperation::AlterTable
+                | UpdateTableOperation::Optimize
+                | UpdateTableOperation::Reorg
+        )
+    }
+
     /// Whether the transaction removes a file or updates a deletion vector.
     pub(super) fn rewrites_files(&self) -> bool {
         !self.removed_paths.is_empty() || !self.updated_paths.is_empty()
@@ -204,6 +232,11 @@ impl TxnInputs {
     /// Whether the transaction changes the table metadata.
     pub(super) fn changes_metadata(&self) -> bool {
         self.changes_metadata
+    }
+
+    /// Whether the transaction writes a protocol action.
+    pub(super) fn changes_protocol(&self) -> bool {
+        self.changes_protocol
     }
 
     /// The domains that the transaction writes.

@@ -10,9 +10,9 @@ use delta_kernel::arrow::datatypes::{
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine_data::FilteredEngineData;
-use delta_kernel::expressions::{Predicate, PredicateRef, col, lit};
+use delta_kernel::expressions::{Predicate, PredicateRef, Scalar, col, lit};
 use delta_kernel::object_store::local::LocalFileSystem;
-use delta_kernel::schema::{SchemaRef, schema_ref};
+use delta_kernel::schema::{PrimitiveType, SchemaRef, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{ConflictView, UpdateTableOperation, WinnerFacts};
@@ -22,7 +22,7 @@ use tempfile::TempDir;
 use test_utils::{add_commit, copy_directory, load_test_data};
 use url::Url;
 
-use super::{ReadFiles, TxnInputs};
+use super::{ReadFiles, ReadScope, TxnInputs};
 use crate::DefaultEngine;
 use crate::executor::tokio::TokioBackgroundExecutor;
 
@@ -56,6 +56,32 @@ pub(crate) fn domain(name: &str, configuration: &str) -> Value {
 
 pub(crate) fn removed_domain(name: &str) -> Value {
     json!({"domainMetadata": {"domain": name, "configuration": "{}", "removed": true}})
+}
+
+/// An `add` of `path` in partition `date`.
+pub(crate) fn add(path: &str, date: &str) -> Value {
+    add_with_partition_values(path, json!({"date": date}))
+}
+
+/// The `DATE` partition scalar that `value` parses to.
+pub(crate) fn date(value: &str) -> Scalar {
+    PrimitiveType::Date.parse_scalar(value).unwrap()
+}
+
+/// The partition predicate `date = value`.
+pub(crate) fn date_is(value: &str) -> PredicateRef {
+    Arc::new(col!("date").eq(lit(date(value))))
+}
+
+/// An `add` of `path` with the `partitionValues` JSON `partition_values`.
+pub(crate) fn add_with_partition_values(path: &str, partition_values: Value) -> Value {
+    json!({"add": {
+        "path": path,
+        "partitionValues": partition_values,
+        "size": 1,
+        "modificationTime": 0,
+        "dataChange": true,
+    }})
 }
 
 pub(crate) fn txn(app_id: &str) -> Value {
@@ -262,6 +288,22 @@ pub(crate) fn read_files_of_scan(
         .with_predicate(predicate)
         .build()?;
     Ok(ReadFiles::from_scan(&scan)?)
+}
+
+/// A `Files` read scope of the table at `table_root`, which is partitioned by the `DATE` column
+/// `date`. It reads `read_files`, with `predicate` as its partition predicate, if any.
+pub(crate) fn files_scope(
+    table_root: &Url,
+    read_files: &[&str],
+    predicate: Option<PredicateRef>,
+) -> ReadScope {
+    let partition_schema = schema_ref! { nullable "date": DATE };
+    let read_files = read_files.iter().map(|path| path.to_string()).collect();
+    let mut files = ReadFiles::new(read_files, partition_schema, 0, table_root.clone());
+    if let Some(predicate) = predicate {
+        files = files.with_partition_predicate(predicate);
+    }
+    ReadScope::Files(files)
 }
 
 pub(crate) fn id_eq() -> Predicate {
