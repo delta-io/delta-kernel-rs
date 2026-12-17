@@ -3,23 +3,37 @@ use std::sync::Arc;
 use delta_kernel::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
+use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
-use delta_kernel::expressions::Scalar;
+use delta_kernel::expressions::{Expression, PredicateRef, Scalar, lit};
 use delta_kernel::plans::PlanBuilder;
-use delta_kernel::schema::{DataType, StructField, StructType};
+use delta_kernel::scan::state::ScanFile as ScanStateFile;
+use delta_kernel::schema::{DataType, StructField, StructType, schema_ref};
+use delta_kernel::transaction::create_table::create_table;
+use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::winner_file_columns::column::KIND;
 use delta_kernel::transaction::{ConflictView, UpdateTableOperation};
-use delta_kernel::{Engine, FilteredEngineData, KernelResult, KernelResultIterator, Version};
+use delta_kernel::{
+    Engine, FilteredEngineData, KernelResult, KernelResultIterator, Snapshot, SnapshotRef, Version,
+};
 use rstest::rstest;
 use serde_json::{Value, json};
-use test_utils::assert_result_error_with_message;
+use tempfile::TempDir;
+use test_utils::{
+    AddFilePartitionKeyModify, assert_result_error_with_message, create_add_files_metadata,
+    into_record_batch, modify_add_file_partition_keys,
+};
+use url::Url;
 
 use super::winner_rules::ROW_TRACKING_DOMAIN;
 use super::*;
 use crate::occ::test_support::{
-    WinnerTable, add, commit_info, date_is, domain, files_scope, manifest_checkpoint, metadata,
-    protocol, remove, removed_domain, test_engine, txn, with_added, with_removed,
+    WinnerTable, add, commit_info, date, date_is, domain, files_scope, manifest_checkpoint,
+    metadata, protocol, read_files_of, remove, removed_domain, test_engine, txn, with_added,
+    with_removed,
 };
+
+mod end_to_end;
 
 const DELETED_DATE: &str = "2026-10-01";
 const OTHER_DATE: &str = "2026-10-02";
@@ -462,6 +476,95 @@ fn winner_partition_value_that_doesnt_parse_fails_detection(#[case] reads_files:
     };
     let result = detect(&table, |txn| txn.with_reads(Reads::new(scope)));
     assert_result_error_with_message(result, "Failed to parse value 'not-a-date' as 'date'");
+}
+
+// === Real tables ===
+
+/// Creates a table partitioned by `part`, with row tracking and in-commit timestamps. At version 1,
+/// it has one file in partition `a` and one in partition `b`.
+fn kernel_table() -> (Url, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = Url::from_directory_path(dir.path()).unwrap();
+    let engine = test_engine();
+    create_table(
+        url.as_str(),
+        schema_ref! { nullable "id": INTEGER, nullable "part": STRING },
+        "Test/1.0",
+        true,
+    )
+    .with_data_layout(DataLayout::partitioned(["part"]))
+    .with_table_properties([
+        ("delta.enableRowTracking", "true"),
+        ("delta.enableInCommitTimestamps", "true"),
+    ])
+    .build(&engine, Box::new(FileSystemCommitter::new()))
+    .unwrap()
+    .commit(&engine)
+    .unwrap()
+    .unwrap_committed();
+    let files = [
+        ("part=a/file-a.parquet", "a"),
+        ("part=b/file-b.parquet", "b"),
+    ];
+    assert_eq!(commit_adds(&url, "part", &files), 1);
+    (url, dir)
+}
+
+/// Commits a Kernel WRITE that adds `files` to the latest version of the table at `url`.
+///
+/// Each file is a `(path, value)` pair, and `value` is its value of partition column `key`.
+fn commit_adds(url: &Url, key: &str, files: &[(&str, &str)]) -> Version {
+    let engine = test_engine();
+    let snapshot = Snapshot::builder_for(url.as_str()).build(&engine).unwrap();
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    for (path, value) in files {
+        let add_files =
+            create_add_files_metadata(txn.add_files_schema(), vec![(*path, 1, 0, Some(1))])
+                .unwrap();
+        let batch = modify_add_file_partition_keys(
+            into_record_batch(add_files),
+            &[AddFilePartitionKeyModify::Insert {
+                key,
+                value: Some(value),
+            }],
+        );
+        txn.add_files(Box::new(ArrowEngineData::new(batch)));
+    }
+    txn.commit(&engine)
+        .unwrap()
+        .unwrap_committed()
+        .commit_version()
+}
+
+fn snapshot_at(url: &Url, version: Version) -> SnapshotRef {
+    Snapshot::builder_for(url.as_str())
+        .at_version(version)
+        .build(&test_engine())
+        .unwrap()
+}
+
+/// The `path` values that a scan of `snapshot` returns for `predicate`, as written in the log.
+fn scan_paths(snapshot: &SnapshotRef, predicate: Option<PredicateRef>) -> Vec<String> {
+    let engine = test_engine();
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_predicate(predicate)
+        .build()
+        .unwrap();
+    let mut paths = Vec::new();
+    for metadata in scan.scan_metadata(&engine).unwrap() {
+        paths = metadata
+            .unwrap()
+            .visit_scan_files(paths, |paths: &mut Vec<String>, file: ScanStateFile| {
+                paths.push(file.path)
+            })
+            .unwrap();
+    }
+    paths
 }
 
 // === Winners that the committer cannot list ===
