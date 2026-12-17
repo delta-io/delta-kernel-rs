@@ -42,6 +42,19 @@ on:
         description: Force a full review after a redesign or substantial rework.
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      merge_pr:
+        description: PR number from the authorized merge workflow.
+        required: true
+        type: string
+    outputs:
+      head_sha:
+        value: ${{ jobs.review.outputs.head_sha }}
+      base_sha:
+        value: ${{ jobs.review.outputs.base_sha }}
+      published:
+        value: ${{ jobs.review.outputs.published }}
 
 permissions:
   contents: read
@@ -86,7 +99,9 @@ jobs:
           github.event_name == 'pull_request_target' &&
           github.event.pull_request.draft == false
         ) ||
-        github.event_name == 'workflow_dispatch'
+        github.event_name == 'workflow_dispatch' ||
+        (inputs.merge_pr != '' && github.event_name == 'issue_comment' &&
+         github.event.issue.pull_request != null && !endsWith(github.actor, '[bot]'))
       )
     permissions:
       contents: read
@@ -108,6 +123,7 @@ jobs:
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_NAME: ${{ github.event_name }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
+          MERGE_PR: ${{ inputs.merge_pr }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
@@ -116,6 +132,14 @@ jobs:
           full_review=false
           skip=false
           auth_subject="$ACTOR"
+          if [ -n "${MERGE_PR:-}" ]; then
+            if [ "$EVENT_NAME" != issue_comment ] || [ "$ISSUE_NUMBER" != "$MERGE_PR" ] || \
+               ! [[ "$COMMENT_BODY" =~ ^[[:space:]]*/merge[[:space:]]*$ ]]; then
+              echo "::error::Invalid merge review request."
+              exit 1
+            fi
+            n="$MERGE_PR"
+          else
           case "$EVENT_NAME" in
             issue_comment)
               command="$(grep -E '^[[:space:]]*/review([[:space:]]|$)' <<<"$COMMENT_BODY" | head -n1 || true)"
@@ -143,6 +167,7 @@ jobs:
               exit 1
               ;;
           esac
+          fi
 
           if ! [[ "$n" =~ ^[0-9]+$ ]]; then
             echo "::error::Resolved PR number '$n' is not numeric."
@@ -237,6 +262,10 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
+    outputs:
+      head_sha: ${{ steps.context.outputs.head_sha }}
+      base_sha: ${{ steps.context.outputs.base_sha }}
+      published: ${{ steps.publish.outcome == 'success' }}
     steps:
       - name: Require GATEWAY_HOST for the egress allowlist
         env:
@@ -1376,6 +1405,7 @@ jobs:
           private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
 
       - name: Publish review findings and summary
+        id: publish
         if: steps.review.outputs.review_text != ''
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}

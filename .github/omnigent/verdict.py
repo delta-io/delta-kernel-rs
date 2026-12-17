@@ -649,11 +649,17 @@ def approve(repo, number, head, base):
            for c in discussion["comments"]):
         print(f"Already approved at {head[:8]}; skipping duplicate review.")
         return
-    GitHub().write("POST", f"repos/{repo}/pulls/{number}/reviews", {
+    review = GitHub().write("POST", f"repos/{repo}/pulls/{number}/reviews", {
         "event": "APPROVE", "commit_id": head,
         "body": f"Verified the resolved review feedback against `{head}`. "
                 f"[AI PR Verdict]({os.environ['RUN_URL']}).",
     })
+    if os.environ.get("MERGE_MODE") == "true":
+        review_id = review.get("id")
+        if not isinstance(review_id, int) or review_id <= 0:
+            sys.exit("Approval failed: GitHub did not return the new review ID.")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"new_review_id={review_id}", file=output)
     print(f"Posted App approval for {head[:8]}.")
 
 

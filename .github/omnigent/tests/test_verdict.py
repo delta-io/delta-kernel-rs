@@ -240,6 +240,14 @@ class FinalReviewTest(unittest.TestCase):
             self.run_main("approve")
             write.assert_not_called()
 
+    def test_merge_caller_receives_new_app_review_id(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, MERGE_MODE="true", GITHUB_OUTPUT=str(Path(directory) / "output")), \
+             patch.object(gate, "snapshot", return_value=self.discussion), \
+             patch.object(gate.GitHub, "write", return_value={"id": 42}):
+            self.run_main("approve")
+            self.assertEqual((Path(directory) / "output").read_text(), "new_review_id=42\n")
+
     def test_unknown_mode_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "expected verify or approve"):
             self.run_main("publish")
@@ -890,7 +898,7 @@ class FinalReviewTest(unittest.TestCase):
 
     def test_verdict_runs_only_on_its_command_or_dispatch(self):
         workflow = self.workflow()
-        self.assertEqual(set(workflow[True]), {"issue_comment", "workflow_dispatch"})
+        self.assertEqual(set(workflow[True]), {"issue_comment", "workflow_dispatch", "workflow_call"})
         pr = workflow[True]["workflow_dispatch"]["inputs"]["pr"]
         self.assertEqual((pr["required"], pr["type"]), (True, "string"))
         self.assertEqual(workflow["permissions"], {"contents": "read"})
@@ -933,6 +941,17 @@ class FinalReviewTest(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
                 if ok:
                     self.assertEqual((parsed["skip"], parsed["pr_number"]), (skip, "1"))
+
+    def test_merge_caller_must_match_the_original_pr_and_command(self):
+        for event, command, number, ok in (
+                ("issue_comment", "/merge", "1", True),
+                ("issue_comment", "/merge --force", "1", False),
+                ("issue_comment", "/merge", "2", False),
+                ("workflow_dispatch", "/merge", "1", False)):
+            with self.subTest(event=event, command=command, number=number):
+                result, _ = self.resolve_trigger(event, FINAL_REVIEW_APP_ID="1234",
+                                                 COMMENT_BODY=command, MERGE_PR=number)
+                self.assertEqual(result.returncode == 0, ok)
 
     def test_verify_job_is_read_only_pinned_and_egress_restricted(self):
         jobs = self.workflow()["jobs"]

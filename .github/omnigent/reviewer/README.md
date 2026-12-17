@@ -19,6 +19,38 @@ Pushes do not request another review. Comment commands require write-or-higher p
 permission can also dispatch a run with `pr` and `full_review` (default `false`). Unknown comment
 options fail the run.
 
+## Request a merge
+
+Post `/merge` by itself on an open, ready PR. The commenter must have write access or be in
+`AI_REVIEW_ALLOWLIST`. Every request requires two distinct human approvals from current
+write-access collaborators, excluding the PR author. GitHub's review dismissal policy determines
+whether an older approval remains active. Required CI checks must pass. The workflow runs a
+fresh AI review when needed and verifies the current discussion with the AI verdict before adding
+the PR to the merge queue. Resolve any reported problem and post `/merge` again. The command has
+no options. Maintainers can still use GitHub's merge controls under the repository's rules.
+
+The allowlist now grants the ability to request a merge after the human and AI checks pass; its
+members must be trusted for that purpose. Enqueueing checks a point-in-time snapshot. GitHub's
+branch rules and merge queue enforce their configured checks after enqueueing; the command cannot
+atomically freeze PR discussion or approvals until the PR lands.
+
+### Administrator setup
+
+Create a `merge-queue` environment restricted to the default branch and store a dedicated GitHub
+App private key there as `MERGE_QUEUE_APP_KEY`. Set repository variable `MERGE_QUEUE_APP_ID` to its
+App client ID. Install the App on this repository with Contents and Pull requests write and
+Actions, Checks, and Commit statuses read. Keep this key separate from `FINAL_REVIEW_APP_KEY`.
+Configure the existing AI review and verdict credentials as described in their workflows.
+
+Set repository variable `MERGE_REQUIRED_CHECKS` to a nonempty JSON array of all required check
+names and their GitHub Actions workflow names, for example
+`[{"workflow":"build","name":"format"}]`. Keep this list in sync with branch protection and
+do not make the merge command's own jobs required checks. The command fails closed when GitHub's
+PR-associated required checks are missing, duplicated, failing, pending, or differ from the list.
+It verifies that the PR test merge includes the current head; its base can precede the current
+base. The queue runs its own `merge_group` checks against the queue candidate. Do not use this
+point-in-time check as a substitute for required branch rules or queue validation.
+
 ## From request to publication
 
 A GitHub event, a review command or a manual request starts the workflow. GitHub Actions

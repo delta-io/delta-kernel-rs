@@ -1,0 +1,179 @@
+# /merge uses repository variables AI_REVIEW_ALLOWLIST and MERGE_REQUIRED_CHECKS.
+# The merge-queue environment must be restricted to the default branch and contain
+# MERGE_QUEUE_APP_KEY; MERGE_QUEUE_APP_ID is a repository variable. See the reviewer README.
+name: Merge command
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  actions: read
+  checks: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: merge-command-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  human:
+    name: Check human approvals
+    if: >-
+      github.event.issue.pull_request != null &&
+      contains(github.event.comment.body, '/merge') &&
+      !endsWith(github.actor, '[bot]') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.check.outputs.head }}
+      base: ${{ steps.check.outputs.base }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+      - id: check
+        name: Check authorization and human approvals
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          ACTOR: ${{ github.actor }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          AI_REVIEW_ALLOWLIST: ${{ vars.AI_REVIEW_ALLOWLIST }}
+        run: python3 .github/omnigent/merge_command.py human
+
+  prepare:
+    name: Check merge prerequisites
+    needs: human
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.check.outputs.head }}
+      base: ${{ steps.check.outputs.base }}
+      review_needed: ${{ steps.check.outputs.review_needed }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+      - id: check
+        name: Recheck authorization and approvals, CI, and AI review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          ACTOR: ${{ github.actor }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          AI_REVIEW_ALLOWLIST: ${{ vars.AI_REVIEW_ALLOWLIST }}
+          MERGE_REQUIRED_CHECKS: ${{ vars.MERGE_REQUIRED_CHECKS }}
+          OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
+          HUMAN_HEAD: ${{ needs.human.outputs.head }}
+          HUMAN_BASE: ${{ needs.human.outputs.base }}
+        run: python3 .github/omnigent/merge_command.py prepare
+
+  review:
+    name: Refresh AI review
+    needs: prepare
+    if: needs.prepare.outputs.review_needed == 'true'
+    uses: ./.github/workflows/ai-review.yml
+    with:
+      merge_pr: ${{ format('{0}', github.event.issue.number) }}
+    secrets: inherit
+
+  verdict:
+    name: Verify AI verdict
+    needs: [prepare, review]
+    if: >-
+      always() && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.review_needed == 'false' ||
+        (needs.review.result == 'success' && needs.review.outputs.published == 'true' &&
+         needs.review.outputs.head_sha == needs.prepare.outputs.head &&
+         needs.review.outputs.base_sha == needs.prepare.outputs.base))
+    uses: ./.github/workflows/ai-verdict.yml
+    with:
+      merge_pr: ${{ format('{0}', github.event.issue.number) }}
+    secrets: inherit
+
+  enqueue:
+    name: Recheck and enqueue
+    needs: [prepare, verdict]
+    if: >-
+      needs.verdict.result == 'success' && needs.verdict.outputs.approved == 'true' &&
+      needs.verdict.outputs.fingerprint != '' &&
+      needs.verdict.outputs.head_sha == needs.prepare.outputs.head &&
+      needs.verdict.outputs.base_sha == needs.prepare.outputs.base
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: merge-queue
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+      - name: Authenticate the merge queue App
+        id: app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_KEY }}
+          permission-actions: read
+          permission-checks: read
+          permission-contents: write
+          permission-pull-requests: write
+          permission-statuses: read
+      - name: Recheck and add to merge queue
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          ACTOR: ${{ github.actor }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          AI_REVIEW_ALLOWLIST: ${{ vars.AI_REVIEW_ALLOWLIST }}
+          MERGE_REQUIRED_CHECKS: ${{ vars.MERGE_REQUIRED_CHECKS }}
+          OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
+          EXPECTED_HEAD: ${{ needs.prepare.outputs.head }}
+          EXPECTED_BASE: ${{ needs.prepare.outputs.base }}
+          VERDICT_FINGERPRINT: ${{ needs.verdict.outputs.fingerprint }}
+          NEW_REVIEW_ID: ${{ needs.verdict.outputs.new_review_id }}
+        run: python3 .github/omnigent/merge_command.py enqueue
+
+  report:
+    name: Report merge request result
+    needs: [human, prepare, review, verdict, enqueue]
+    if: >-
+      always() && needs.human.result != 'skipped' &&
+      needs.enqueue.result != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Link the failed request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments"
+          -f "body=Merge request did not enter the queue. Check the [workflow run]($RUN_URL) for the prerequisite or configuration that needs attention, then post /merge again."

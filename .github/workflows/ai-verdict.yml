@@ -30,6 +30,23 @@ on:
         description: PR number to verify and approve.
         required: true
         type: string
+  workflow_call:
+    inputs:
+      merge_pr:
+        description: PR number from the authorized merge workflow.
+        required: true
+        type: string
+    outputs:
+      head_sha:
+        value: ${{ jobs.verify.outputs.head_sha }}
+      base_sha:
+        value: ${{ jobs.verify.outputs.base_sha }}
+      fingerprint:
+        value: ${{ jobs.verify.outputs.verified_discussion }}
+      new_review_id:
+        value: ${{ jobs.approve.outputs.new_review_id }}
+      approved:
+        value: ${{ jobs.approve.outputs.approved }}
 
 permissions:
   contents: read
@@ -51,7 +68,9 @@ jobs:
           contains(github.event.comment.body, '/verdict') &&
           !endsWith(github.actor, '[bot]')
         ) ||
-        github.event_name == 'workflow_dispatch'
+        github.event_name == 'workflow_dispatch' ||
+        (inputs.merge_pr != '' && github.event_name == 'issue_comment' &&
+         github.event.issue.pull_request != null && !endsWith(github.actor, '[bot]'))
       )
     permissions:
       contents: read
@@ -70,10 +89,19 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FINAL_REVIEW_APP_ID: ${{ vars.FINAL_REVIEW_APP_ID }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
+          MERGE_PR: ${{ inputs.merge_pr }}
         run: |
           set -euo pipefail
 
           skip=false
+          if [ -n "${MERGE_PR:-}" ]; then
+            if [ "$EVENT_NAME" != issue_comment ] || [ "$ISSUE_NUMBER" != "$MERGE_PR" ] || \
+               ! [[ "$COMMENT_BODY" =~ ^[[:space:]]*/merge[[:space:]]*$ ]]; then
+              echo "::error::Invalid merge verdict request."
+              exit 1
+            fi
+            n="$MERGE_PR"
+          else
           case "$EVENT_NAME" in
             issue_comment)
               command="$(grep -E '^[[:space:]]*/verdict([[:space:]]|$)' <<<"$COMMENT_BODY" | head -n1 || true)"
@@ -94,6 +122,7 @@ jobs:
               exit 1
               ;;
           esac
+          fi
 
           if ! [[ "$n" =~ ^[0-9]+$ ]]; then
             echo "::error::Resolved PR number '$n' is not numeric."
@@ -384,6 +413,9 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+    outputs:
+      approved: ${{ steps.approve.outcome == 'success' }}
+      new_review_id: ${{ steps.approve.outputs.new_review_id }}
     steps:
       - name: Check out trusted reviewer code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -401,6 +433,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Approve the verified revision
+        id: approve
         env:
           GH_TOKEN: ${{ steps.final-app.outputs.token }}
           APP_SLUG: ${{ steps.final-app.outputs.app-slug }}
@@ -412,4 +445,5 @@ jobs:
           HEAD_SHA: ${{ needs.verify.outputs.head_sha }}
           BASE_SHA: ${{ needs.verify.outputs.base_sha }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          MERGE_MODE: ${{ inputs.merge_pr != '' }}
         run: python3 .github/omnigent/verdict.py approve
