@@ -104,7 +104,8 @@ def resolve_review_base(
     )
     if parent_link is None:
         raise RecoverableScopeError(
-            "stack parent has no PR link; refresh the stack description"
+            "Couldn't isolate this PR's changes: stack parent has no PR link. "
+            "Refresh the stack description to link the parent PR, then run /review."
         )
     parent_number = parent_link[1]
     parent = get_json(f"repos/{repository}/pulls/{parent_number}")

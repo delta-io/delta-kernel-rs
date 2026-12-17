@@ -653,7 +653,8 @@ class ReviewScopeTest(unittest.TestCase):
             (stack + "\n---------\n" + "A" * 5000, PARENT, 0, "no_baseline", False),
             (stack, PARENT, 0, "no_baseline", False),
             (stack.replace(f"..{HEAD}", f"..{FORK}"), PARENT, 0, "no_baseline", False),
-            (_stack_body("unlinked parent", PARENT), GITHUB_BASE, 0, "no_baseline", False),
+            (_stack_body("unlinked parent", PARENT), None, 0, "no_baseline", False),
+            (_stack_body("unlinked parent", PARENT), GITHUB_BASE, 0, "ignore_stack", False),
             (stack, None, 0, "empty_child", False),
             ("", GITHUB_BASE, 0, "eligible_update", False),
             (stack, PARENT, 0, "eligible_update", False),
@@ -692,7 +693,7 @@ class ReviewScopeTest(unittest.TestCase):
                     + ("h" * 12_000 if large else "")
                     + f"\n<!-- ai-review-revision base={previous_base} head={baseline} -->",
                     "commit": {"oid": baseline}, "submittedAt": "2026-11-13T00:00:00Z",
-                }]}}}}} if reason != "no_baseline" else {}
+                }]}}}}} if reason not in ("no_baseline", "ignore_stack", "empty_child") else {}
                 (temp / "pr_history.json").write_text(json.dumps(history))
                 (temp / "github-output").touch()
                 (temp / "python3").symlink_to(sys.executable)
@@ -754,6 +755,7 @@ class ReviewScopeTest(unittest.TestCase):
                         "TEST_ROOT": str(temp),
                         "TEST_PATCH_BYTES": str(patch_bytes),
                         "FORCE_FULL_REVIEW": str(reason == "explicit_full").lower(),
+                        "IGNORE_STACK_SCOPE": str(reason in ("ignore_stack", "empty_child")).lower(),
                         "GITHUB_OUTPUT": str(temp / "github-output"),
                         "GUIDANCE_SOURCE_ROOT": str(guidance),
                         "GITHUB_SHA": GITHUB_BASE,
@@ -762,11 +764,12 @@ class ReviewScopeTest(unittest.TestCase):
                     capture_output=True,
                     text=True,
                 )
-                # THEN: hard scope errors fail; recoverable errors degrade cleanly to GitHub base.
+                # THEN: default unlinked stacks and hard scope errors fail closed; opt-in falls back.
                 if review_base is None:
+                    expected_err = "no child changes" if reason == "empty_child" else "Couldn't isolate"
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("::error::Cannot select", result.stdout)
-                    self.assertIn("no child changes", (temp / "check-summary.txt").read_text())
+                    self.assertIn(expected_err, (temp / "check-summary.txt").read_text())
                     self.assertIn(f"head_sha={HEAD}", (temp / "github-output").read_text())
                     self.assertFalse((temp / "orchestrator_task.md").exists())
                     check_step = next(
@@ -804,10 +807,11 @@ class ReviewScopeTest(unittest.TestCase):
                     payload = json.loads((temp / "check-run.json").read_text())
                     self.assertEqual(payload["head_sha"], HEAD)
                     self.assertEqual(payload["conclusion"], "neutral")
-                    self.assertIn("no child changes", payload["output"]["summary"])
+                    self.assertIn(expected_err, payload["output"]["summary"])
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f"Review scope: {mode} ({reason})", result.stdout)
+                expected_reason = "no_baseline" if reason == "ignore_stack" else reason
+                self.assertIn(f"Review scope: {mode} ({expected_reason})", result.stdout)
                 calls = (temp / "api-calls").read_text().splitlines()
                 self.assertTrue(calls)
                 expected_bases = {review_base, GITHUB_BASE}
@@ -863,14 +867,16 @@ class ReviewScopeTest(unittest.TestCase):
                 expected_scope = {"mode": mode}
                 if "unlinked parent" in body:
                     expected_scope["fallback_reason"] = (
-                        "stack parent has no PR link; refresh the stack description"
+                        "Couldn't isolate this PR's changes: stack parent has no PR link. "
+                        "Refresh the stack description to link the parent PR, then run /review."
                     )
                 self.assertEqual(
                     json.loads((temp / "review_scope.json").read_text()), expected_scope
                 )
                 self.assert_routing(
                     temp, mode, full, selected,
-                    stacked=review_base != GITHUB_BASE, prior=reason != "no_baseline"
+                    stacked=review_base != GITHUB_BASE,
+                    prior=reason not in ("no_baseline", "ignore_stack"),
                 )
 
     def assert_routing(

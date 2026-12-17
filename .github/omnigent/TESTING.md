@@ -16,10 +16,11 @@ Choose a fixture that exercises the change:
 - Publication: a designated test PR with a finding for the changed destination. No findings
   means finding publication remains untested. Check expected fallback or duplicate suppression.
 - Stack boundaries: a child PR with a known immediate parent; inherited changes must be excluded.
-  For recoverable stack-description or ancestry issues (such as an unlinked parent or diverged
-  stack), expect fallback to the GitHub base with a warning in the prompt and published summary.
-  For empty child diffs, invalid metadata, or API errors, expect resolution to stop before model
-  execution and the Check Run to explain the error. The scope unit tests cover both paths.
+  By default, unresolved stack descriptions or diverged ancestry stop before model execution and
+  explain the boundary error in the Check Run. With explicit opt-in (`/review ignore-stack` or
+  `workflow_dispatch` with `ignore_stack_scope=true`), recoverable stack errors fall back to the
+  GitHub base with a warning in the prompt and published summary; empty child diffs, invalid
+  metadata, and API errors still fail closed. The scope unit tests cover both paths.
 - Patch routing. Start with a large [full patch](reviewer/README.md#input-limits) with a
   distinctive Unicode tail and a testable contradiction in the description. Check one full
   code copy per prepared or attempted task and no extra patch. After two eligible small

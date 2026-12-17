@@ -475,18 +475,20 @@ class InlineReviewTest(unittest.TestCase):
         )
         self.assertNotIn("output_mode", workflow_text)
         cases = [
-            ("issue_comment", "/review", False, "actor", "1"),
-            ("issue_comment", "  /review  \nThanks!", False, "actor", "1"),
-            ("issue_comment", "Please run /review", True, "actor", "1"),
-            ("issue_comment", "/reviewer", True, "actor", "1"),
-            ("pull_request_target", "", False, "author", "2"),
-            ("workflow_dispatch", "", False, "actor", "3"),
+            ("issue_comment", "/review", False, False, False, "actor", "1"),
+            ("issue_comment", "  /review  \nThanks!", False, False, False, "actor", "1"),
+            ("issue_comment", "/review ignore-stack", False, True, False, "actor", "1"),
+            ("issue_comment", "/review full ignore-stack", True, True, False, "actor", "1"),
+            ("issue_comment", "Please run /review", False, False, True, "actor", "1"),
+            ("issue_comment", "/reviewer", False, False, True, "actor", "1"),
+            ("pull_request_target", "", False, False, False, "author", "2"),
+            ("workflow_dispatch", "", False, False, False, "actor", "3"),
         ]
         cases.extend(
-            ("issue_comment", f"/review {option}", None, "actor", "1")
+            ("issue_comment", f"/review {option}", False, False, None, "actor", "1")
             for option in ("artifact", "dark", "summary", "collapsed", "comment", "inline", "unknown")
         )
-        for event, comment, skip, subject, number in cases:
+        for event, comment, full, ignore_stack, skip, subject, number in cases:
             with self.subTest(event=event, comment=comment), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / "output"
                 result = subprocess.run(
@@ -500,13 +502,15 @@ class InlineReviewTest(unittest.TestCase):
                 )
                 if skip is None:
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("Use /review or /review full", result.stdout)
+                    self.assertIn("Use /review, /review full", result.stdout)
                     self.assertFalse(output.exists())
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(
                         output.read_text(),
-                        f"full_review=false\nskip={str(skip).lower()}\n"
+                        f"full_review={str(full).lower()}\n"
+                        f"ignore_stack_scope={str(ignore_stack).lower()}\n"
+                        f"skip={str(skip).lower()}\n"
                         f"auth_subject={subject}\npr_number={number}\n",
                     )
 

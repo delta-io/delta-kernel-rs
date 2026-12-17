@@ -42,6 +42,10 @@ on:
         description: Force a full review after a redesign or substantial rework.
         type: boolean
         default: false
+      ignore_stack_scope:
+        description: Fall back to the GitHub base if stacked PR scope cannot be resolved.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -98,6 +102,7 @@ jobs:
       pr_number: ${{ steps.trigger.outputs.pr_number }}
       skip: ${{ steps.trigger.outputs.skip }}
       full_review: ${{ steps.trigger.outputs.full_review }}
+      ignore_stack_scope: ${{ steps.trigger.outputs.ignore_stack_scope }}
     steps:
       - name: Resolve trigger
         id: trigger
@@ -105,6 +110,7 @@ jobs:
           ACTOR: ${{ github.actor }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           DISPATCH_FULL: ${{ inputs.full_review }}
+          DISPATCH_IGNORE_STACK: ${{ inputs.ignore_stack_scope }}
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_NAME: ${{ github.event_name }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
@@ -114,6 +120,7 @@ jobs:
           set -euo pipefail
 
           full_review=false
+          ignore_stack_scope=false
           skip=false
           auth_subject="$ACTOR"
           case "$EVENT_NAME" in
@@ -122,10 +129,15 @@ jobs:
               if [ -z "$command" ]; then
                 echo "::notice::Comment mentions '/review' but not as a command; skipping."
                 skip=true
+              elif [[ "$command" =~ ^[[:space:]]*/review[[:space:]]+full[[:space:]]+ignore-stack[[:space:]]*$ ]]; then
+                full_review=true
+                ignore_stack_scope=true
+              elif [[ "$command" =~ ^[[:space:]]*/review[[:space:]]+ignore-stack[[:space:]]*$ ]]; then
+                ignore_stack_scope=true
               elif [[ "$command" =~ ^[[:space:]]*/review[[:space:]]+full[[:space:]]*$ ]]; then
                 full_review=true
               elif ! [[ "$command" =~ ^[[:space:]]*/review[[:space:]]*$ ]]; then
-                echo "::error::Use /review or /review full."
+                echo "::error::Use /review, /review full, /review ignore-stack, or /review full ignore-stack."
                 exit 1
               fi
               n="$ISSUE_NUMBER"
@@ -136,6 +148,7 @@ jobs:
               ;;
             workflow_dispatch)
               full_review="${DISPATCH_FULL:-false}"
+              ignore_stack_scope="${DISPATCH_IGNORE_STACK:-false}"
               n="$DISPATCH_PR"
               ;;
             *)
@@ -150,6 +163,7 @@ jobs:
           fi
 
           echo "full_review=$full_review" >> "$GITHUB_OUTPUT"
+          echo "ignore_stack_scope=$ignore_stack_scope" >> "$GITHUB_OUTPUT"
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
           echo "auth_subject=$auth_subject" >> "$GITHUB_OUTPUT"
           echo "pr_number=$n" >> "$GITHUB_OUTPUT"
@@ -938,6 +952,7 @@ jobs:
         env:
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
           FORCE_FULL_REVIEW: ${{ needs.authorize.outputs.full_review }}
+          IGNORE_STACK_SCOPE: ${{ needs.authorize.outputs.ignore_stack_scope }}
           GH_TOKEN: ${{ github.token }}
           OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
@@ -1006,13 +1021,15 @@ jobs:
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
           echo "head_repo=$head_repo" >> "$GITHUB_OUTPUT"
+          scope_args=(--metadata /tmp/pr_meta.json --repository "$REPO" --fallback-output /tmp/review-scope-fallback.txt)
+          if [ "${IGNORE_STACK_SCOPE:-false}" = "true" ]; then
+            scope_args+=(--fallback-to-base)
+          fi
           if ! review_base_sha="$(python3 .github/omnigent/review_scope.py \
-            --metadata /tmp/pr_meta.json --repository "$REPO" \
-            --fallback-to-base --fallback-output /tmp/review-scope-fallback.txt \
-            2>/tmp/review-scope.log)"; then
+            "${scope_args[@]}" 2>/tmp/review-scope.log)"; then
             cat /tmp/review-scope.log
             cp /tmp/review-scope.log /tmp/check-summary.txt
-            echo "::error::Cannot select the PR review scope (empty child diff, invalid metadata, or API failure); see diagnostics above."
+            echo "::error::Cannot select the PR review scope. Refresh the stack description or synchronize the stack (or opt in with /review ignore-stack); see diagnostics above."
             exit 1
           fi
           cat /tmp/review-scope.log
