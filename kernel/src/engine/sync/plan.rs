@@ -44,7 +44,7 @@ use crate::parquet::file::properties::{WriterProperties, WriterVersion};
 use crate::plans::ir::nodes::{
     Aggregate, DynamicScan, FILE_META_SCHEMA, FILES_META_SCHEMA, FileType, Operator,
     ParquetDataPageFormat, Project, RelationId, RelationRef, ScanFile, ScanJson, ScanParquet,
-    SemiJoin, StatsAgg, Values, WriteJson, WriteMultiParquetFiles, WriteParquet,
+    SemiJoin, StatsAgg, Values, WriteJson, WriteMultiFileParquet, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
@@ -240,7 +240,7 @@ impl SyncPlanExecutor {
             Operator::WriteParquet(write) => {
                 self.eval_write_parquet(&write, inputs.iter().flat_map(|&i| results[i].iter()))
             }
-            Operator::WriteMultiParquetFiles(write) => self.eval_write_multi_parquet_files(
+            Operator::WriteMultiFileParquet(write) => self.eval_write_multi_file_parquet(
                 &write,
                 inputs.iter().flat_map(|&i| results[i].iter()),
             ),
@@ -448,9 +448,9 @@ impl SyncPlanExecutor {
         }
     }
 
-    fn eval_write_multi_parquet_files<'a>(
+    fn eval_write_multi_file_parquet<'a>(
         &self,
-        write: &WriteMultiParquetFiles,
+        write: &WriteMultiFileParquet,
         input: impl Iterator<Item = &'a RecordBatch>,
     ) -> KernelResult<Vec<RecordBatch>> {
         let (schema, options) = Self::parquet_schema_and_options(
@@ -491,7 +491,7 @@ impl SyncPlanExecutor {
                 schema.as_ref(),
             ) {
                 return Err(KernelError::schema(
-                    "WriteMultiParquetFiles input schema does not match",
+                    "WriteMultiFileParquet input schema does not match",
                 ));
             }
             batches.push(batch.clone());
@@ -518,7 +518,7 @@ impl SyncPlanExecutor {
                 .strip_prefix(write.base_url.as_str())
                 .ok_or_else(|| {
                     KernelError::generic(
-                        "WriteMultiParquetFiles requires a nonempty relative file path beneath its base URL",
+                        "WriteMultiFileParquet requires a nonempty relative file path beneath its base URL",
                     )
                 })?
                 .to_owned();
@@ -1089,7 +1089,7 @@ mod tests {
                     Some(&write.file_path),
                     &write.write_schema,
                 )),
-                Operator::WriteMultiParquetFiles(write) => {
+                Operator::WriteMultiFileParquet(write) => {
                     Some((FileType::Parquet, None, &write.write_schema))
                 }
                 _ => None,
@@ -1620,8 +1620,8 @@ mod tests {
         schema: SchemaRef,
         base: Url,
         stats_agg: impl CollectInto<Vec<StatsAgg>>,
-    ) -> crate::Result<WriteMultiParquetFiles> {
-        WriteMultiParquetFiles::try_new(
+    ) -> crate::Result<WriteMultiFileParquet> {
+        WriteMultiFileParquet::try_new(
             schema,
             base,
             FileNamer::UuidParquet { prefix: None },
@@ -1668,7 +1668,7 @@ mod tests {
     #[case::empty_batches(&[None, None], "batches")]
     #[case::retained_empty_batches(&[None, None], "retained")]
     #[case::retained_empty_stream(&[], "empty_stream")]
-    fn write_multi_parquet_files_without_rows_publishes_no_files(
+    fn write_multi_file_parquet_without_rows_publishes_no_files(
         #[case] ids: &[Option<i64>],
         #[case] input_kind: &str,
         #[values(false, true)] in_memory: bool,
@@ -1681,7 +1681,7 @@ mod tests {
 
         // WHEN: the write executes with no rows to emit.
         let no_present_inputs = inputs.is_empty() || input_kind == "absent";
-        let files = PlanBuilder::write_multi_parquet_files(inputs, write);
+        let files = PlanBuilder::write_multi_file_parquet(inputs, write);
 
         // THEN: no present input is an error; empty present inputs emit no files or rows.
         if no_present_inputs {
@@ -1708,7 +1708,7 @@ mod tests {
     #[case::populated(&[Some(1), Some(2)], "batches")]
     #[case::mixed(&[None, Some(1), None, Some(2), None], "batches")]
     #[case::retained_mixed(&[None, Some(1), None, Some(2), None], "retained")]
-    fn write_multi_parquet_files_returns_stored_files_once_for_shared_consumers(
+    fn write_multi_file_parquet_returns_stored_files_once_for_shared_consumers(
         #[case] ids: &[Option<i64>],
         #[case] input_kind: &str,
         #[values(false, true)] in_memory: bool,
@@ -1718,7 +1718,7 @@ mod tests {
         let schema = schema_ref! { not_null "id": LONG };
         let inputs = id_inputs(&executor, &schema, ids, input_kind)?;
         let write = multi_write(schema.clone(), base.clone(), [])?;
-        let files = PlanBuilder::write_multi_parquet_files(inputs, write)?;
+        let files = PlanBuilder::write_multi_file_parquet(inputs, write)?;
         assert_eq!(files.schema(), &*FILES_META_SCHEMA);
 
         // WHEN: two consumers execute the same configured write in one plan.
@@ -1771,7 +1771,11 @@ mod tests {
     #[case::largest_target(Some(u64::MAX), &[2, 3], &[(0..5)])]
     #[case::empty_batches(Some(10), &[0, 0], &[])]
     #[case::empty_batches_without_target(None, &[0, 0], &[])]
-    fn write_multi_parquet_files_groups_whole_batches_toward_row_target(
+    #[allow(
+        clippy::single_range_in_vec_init,
+        reason = "Each range describes one output file."
+    )]
+    fn write_multi_file_parquet_groups_whole_batches_toward_row_target(
         #[case] target_rows: Option<u64>,
         #[case] batch_sizes: &[usize],
         #[case] expected_files: &[std::ops::Range<i64>],
@@ -1806,7 +1810,7 @@ mod tests {
         if let Some(target_rows) = target_rows {
             write = write.with_target_rows_per_file(NonZero::new(target_rows).unwrap());
         }
-        let files = PlanBuilder::write_multi_parquet_files(inputs, write)?;
+        let files = PlanBuilder::write_multi_file_parquet(inputs, write)?;
 
         // WHEN: two consumers share the write.
         let plan = PlanBuilder::union_all([files.clone(), files])?.build()?;
@@ -1878,7 +1882,7 @@ mod tests {
     #[case::wrong_type_empty_batch(schema_ref! { not_null "id": STRING }, vec![])]
     #[case::wrong_nullability(schema_ref! { nullable "id": LONG }, vec![vec![1i64.into()]])]
     #[case::missing_field(schema_ref! { not_null "other": LONG }, vec![vec![1i64.into()]])]
-    fn write_multi_parquet_files_rejects_late_mismatched_batch_before_publishing(
+    fn write_multi_file_parquet_rejects_late_mismatched_batch_before_publishing(
         #[case] invalid_schema: SchemaRef,
         #[case] invalid_rows: Vec<Vec<Scalar>>,
         #[values(false, true)] in_memory: bool,
@@ -1893,7 +1897,7 @@ mod tests {
 
         // WHEN: execution reaches the invalid batch after completing the first file in memory.
         let error = executor
-            .eval_write_multi_parquet_files(&write, [&valid, &invalid].into_iter())
+            .eval_write_multi_file_parquet(&write, [&valid, &invalid].into_iter())
             .expect_err("mismatched input must fail");
 
         // THEN: validation fails before any file is published.
@@ -1903,7 +1907,7 @@ mod tests {
     }
 
     #[rstest]
-    fn write_multi_parquet_files_rejects_late_statistic_error_before_publishing(
+    fn write_multi_file_parquet_rejects_late_statistic_error_before_publishing(
         #[values(false, true)] in_memory: bool,
     ) -> crate::Result<()> {
         // GIVEN: a valid file group followed by a group whose SUM overflows.
@@ -1924,7 +1928,7 @@ mod tests {
             [StatsAgg::new("sum", Agg::sum(column_name!("id")))],
         )?
         .with_target_rows_per_file(NonZero::new(2).unwrap());
-        let plan = PlanBuilder::write_multi_parquet_files(inputs, write)?.build()?;
+        let plan = PlanBuilder::write_multi_file_parquet(inputs, write)?.build()?;
 
         // WHEN: the later file's statistics fail after the earlier group was serialized.
         let result = executor.eval_plan(plan);
@@ -1938,7 +1942,7 @@ mod tests {
     #[rstest]
     #[case::no_prefix(FileNamer::UuidParquet { prefix: None }, "")]
     #[case::sidecar(FileNamer::for_sidecar(7), "00000000000000000007.checkpoint.")]
-    fn write_multi_parquet_files_serialized_namer_uses_nested_base(
+    fn write_multi_file_parquet_serialized_namer_uses_nested_base(
         #[case] file_namer: FileNamer,
         #[case] expected_prefix: &str,
         #[values(false, true)] in_memory: bool,
@@ -1953,15 +1957,15 @@ mod tests {
         let decoded =
             proto_plan::FileNamer::decode(config.as_slice()).map_err(KernelError::generic_err)?;
         let write =
-            WriteMultiParquetFiles::try_new(schema.clone(), base.clone(), decoded.try_into()?, [])?;
-        let first = PlanBuilder::write_multi_parquet_files(
+            WriteMultiFileParquet::try_new(schema.clone(), base.clone(), decoded.try_into()?, [])?;
+        let first = PlanBuilder::write_multi_file_parquet(
             [PlanBuilder::values(
                 schema.clone(),
                 vec![vec![1i64.into()]],
             )?],
             write.clone(),
         )?;
-        let second = PlanBuilder::write_multi_parquet_files(
+        let second = PlanBuilder::write_multi_file_parquet(
             [PlanBuilder::values(
                 schema.clone(),
                 vec![vec![2i64.into()]],
@@ -2022,7 +2026,7 @@ mod tests {
     #[case::query_prefix("files/", Some("part?"), "nonempty relative file path")]
     #[case::fragment_prefix("files/", Some("part#"), "nonempty relative file path")]
     #[case::backslash_prefix("files/", Some("part\\"), "separate path segments")]
-    fn write_multi_parquet_files_invalid_destination_leaves_storage_untouched(
+    fn write_multi_file_parquet_invalid_destination_leaves_storage_untouched(
         #[case] base_url: &str,
         #[case] prefix: Option<&str>,
         #[case] expected_error: &str,
@@ -2033,7 +2037,7 @@ mod tests {
         let schema = schema_ref! { not_null "id": LONG };
         let input = PlanBuilder::values(schema.clone(), vec![vec![1i64.into()]])?;
         // WHEN: construction checks the base, and execution checks the generated file path.
-        let result = WriteMultiParquetFiles::try_new(
+        let result = WriteMultiFileParquet::try_new(
             schema,
             root.join(base_url).map_err(KernelError::from)?,
             FileNamer::UuidParquet {
@@ -2042,7 +2046,7 @@ mod tests {
             [],
         )
         .and_then(|write| {
-            let plan = PlanBuilder::write_multi_parquet_files([input], write)?.build()?;
+            let plan = PlanBuilder::write_multi_file_parquet([input], write)?.build()?;
             executor.eval_plan(plan).map_err(crate::Error::from)
         });
         // THEN: the error is returned before any file is published.
@@ -2175,7 +2179,7 @@ mod tests {
         let rows = PlanBuilder::relation_source(executor.create_ref("rows", input_schema, batch)?);
         // WHEN: either generic writer executes with the requested physical options.
         let plan = if multiple_files {
-            let mut write = WriteMultiParquetFiles::try_new(
+            let mut write = WriteMultiFileParquet::try_new(
                 write_schema,
                 Url::parse("memory:///").map_err(KernelError::from)?,
                 FileNamer::UuidParquet { prefix: None },
@@ -2183,7 +2187,7 @@ mod tests {
             )?;
             if let Some(codec) = codec.0 { write = write.with_compression_codec(codec); }
             if let Some(format) = page_format.0 { write = write.with_data_page_format(format); }
-            PlanBuilder::write_multi_parquet_files(
+            PlanBuilder::write_multi_file_parquet(
                 [rows.clone(), rows],
                 write,
             )?
@@ -2281,7 +2285,7 @@ mod tests {
         #[case] empty_first: bool,
         #[case] expected_rows: &[&str],
         #[values(false, true)] different_metadata: bool,
-        #[values("json", "parquet", "multi_parquet_files")] writer: &str,
+        #[values("json", "parquet", "multi_file_parquet")] writer: &str,
     ) -> crate::Result<()> {
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
         let path = Url::parse("memory:///output.parquet").map_err(KernelError::from)?;
@@ -2313,9 +2317,9 @@ mod tests {
                 WriteParquet::new(schema, path.clone()).with_stats_agg(stats),
             )
             .map_err(crate::Error::from),
-            "multi_parquet_files" => PlanBuilder::write_multi_parquet_files(
+            "multi_file_parquet" => PlanBuilder::write_multi_file_parquet(
                 inputs,
-                WriteMultiParquetFiles::try_new(
+                WriteMultiFileParquet::try_new(
                     schema,
                     Url::parse("memory:///").map_err(KernelError::from)?,
                     FileNamer::UuidParquet { prefix: None },
@@ -2400,7 +2404,7 @@ mod tests {
             .collect::<KernelResult<Vec<_>>>()?;
         // WHEN: either writer validates and persists the FILE-annotated schema.
         let write = if multiple_files {
-            let mut write = WriteMultiParquetFiles::try_new(
+            let mut write = WriteMultiFileParquet::try_new(
                 schema.clone(),
                 base.clone(),
                 FileNamer::UuidParquet { prefix: None },
@@ -2410,7 +2414,7 @@ mod tests {
                 write = write.with_compression_codec(ParquetCompressionCodec::Snappy)
                     .with_data_page_format(format);
             }
-            PlanBuilder::write_multi_parquet_files(
+            PlanBuilder::write_multi_file_parquet(
                 inputs,
                 write,
             )?

@@ -64,7 +64,7 @@ pub enum Operator {
     UnionAll(UnionAll),
     WriteJson(WriteJson),
     WriteParquet(WriteParquet),
-    WriteMultiParquetFiles(WriteMultiParquetFiles),
+    WriteMultiFileParquet(WriteMultiFileParquet),
 }
 
 /// File metadata returned by [`WriteJson`] and [`WriteParquet`]: the fully qualified `location`,
@@ -75,7 +75,7 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "last_modified": LONG,
 };
 
-/// Per-file output of [`WriteMultiParquetFiles`]. `file_name` is the generated relative path as a
+/// Per-file output of [`WriteMultiFileParquet`]. `file_name` is the generated relative path as a
 /// percent-encoded relative URI reference beneath the write's base URL, not a decoded filesystem
 /// path.
 pub static FILES_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -275,11 +275,11 @@ impl WriteParquet {
 }
 
 /// A named aggregate statistic produced by [`WriteJson`], [`WriteParquet`] or
-/// [`WriteMultiParquetFiles`].
+/// [`WriteMultiFileParquet`].
 ///
 /// A write returns its statistics after the file metadata, one column per statistic in list order.
 /// Single-file writes compute each statistic over all rows of every write input;
-/// [`WriteMultiParquetFiles`] computes it over the rows of one output file group. Statistics use
+/// [`WriteMultiFileParquet`] computes it over the rows of one output file group. Statistics use
 /// the usual [`Agg`] null semantics. Every present input must resolve the statistic to the same
 /// output field, including metadata.
 #[derive(Debug, Clone)]
@@ -303,7 +303,7 @@ impl StatsAgg {
 /// Writes rows to Parquet files and returns file metadata and statistics.
 ///
 /// Files are written beneath [`Self::base_url`] using [`Self::file_namer`].
-/// Zero input rows produce no files; [`WriteParquet`] requires at least one row.
+/// Empty input produces no files or output rows.
 /// The output is [`FILES_META_SCHEMA`] followed by the named `stats_agg` results.
 ///
 /// # Implementation Contract
@@ -348,9 +348,9 @@ impl StatsAgg {
 /// <uuid-2>.parquet | s3://out/<uuid-2>.parquet | <bytes-2> | <time-2>      | 2     | 3
 /// ```
 #[derive(Debug, Clone)]
-pub struct WriteMultiParquetFiles {
+pub struct WriteMultiFileParquet {
     /// File descriptors followed by configured statistics, resolved by
-    /// [`PlanBuilder::write_multi_parquet_files`](crate::PlanBuilder::write_multi_parquet_files).
+    /// [`PlanBuilder::write_multi_file_parquet`](crate::PlanBuilder::write_multi_file_parquet).
     pub output_schema: SchemaRef,
     /// Named aggregate statistics over each file's rows, in output-column order.
     pub stats_agg: Vec<StatsAgg>,
@@ -368,7 +368,7 @@ pub struct WriteMultiParquetFiles {
     pub data_page_format: Option<ParquetDataPageFormat>,
 }
 
-impl WriteMultiParquetFiles {
+impl WriteMultiFileParquet {
     /// Configures per-file statistics and produces no files for globally empty input.
     /// The base URL must be hierarchical, end in `/`, and have no query or fragment.
     /// Compression and data-page format default to engine policy.
@@ -407,7 +407,7 @@ impl WriteMultiParquetFiles {
         let file_name = self.file_namer.next_path()?;
         let invalid = |cause: &str| {
             KernelError::generic(format!(
-                "WriteMultiParquetFiles requires a nonempty relative file path beneath its base \
+                "WriteMultiFileParquet requires a nonempty relative file path beneath its base \
                  URL {}, without a query or fragment; generated name {file_name} is invalid: \
                  {cause}",
                 self.base_url
@@ -1868,7 +1868,7 @@ pub(crate) fn validate_base_url(base_url: &Url) -> KernelResult<()> {
         || base_url.fragment().is_some()
     {
         return Err(KernelError::generic(
-            "WriteMultiParquetFiles base URL must be hierarchical, end in `/`, \
+            "WriteMultiFileParquet base URL must be hierarchical, end in `/`, \
              and have no query or fragment",
         ));
     }

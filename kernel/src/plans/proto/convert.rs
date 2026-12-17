@@ -24,7 +24,7 @@ use crate::file_namer::FileNamer;
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, InnerJoin, JoinKey, JoinKeyField, JoinKeyType,
     Operator, ParquetDataPageFormat, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
-    ScanParquet, SemiJoin, StatsAgg, Values, WriteJson, WriteMultiParquetFiles, WriteParquet,
+    ScanParquet, SemiJoin, StatsAgg, Values, WriteJson, WriteMultiFileParquet, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -192,7 +192,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
-            Operator::WriteMultiParquetFiles(n) => Op::WriteMultiParquetFiles(n.into()),
+            Operator::WriteMultiFileParquet(n) => Op::WriteMultiFileParquet(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
             Operator::InnerJoin(n) => Op::InnerJoin(n.into()),
             Operator::UnionAll(_) => Op::UnionAll(proto_plan::UnionAllNode {}),
@@ -305,8 +305,8 @@ impl From<&StatsAgg> for proto_plan::StatsAgg {
     }
 }
 
-impl From<&WriteMultiParquetFiles> for proto_plan::WriteMultiParquetFilesNode {
-    fn from(node: &WriteMultiParquetFiles) -> Self {
+impl From<&WriteMultiFileParquet> for proto_plan::WriteMultiFileParquetNode {
+    fn from(node: &WriteMultiFileParquet) -> Self {
         Self {
             write_schema: Some(node.write_schema.as_ref().into()),
             base_url: node.base_url.to_string(),
@@ -1303,7 +1303,7 @@ mod tests {
         Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FILES_META_SCHEMA, FileType, Filter,
         InnerJoin, JoinKey, JoinKeyField, JoinKeyType, Operator, ParquetDataPageFormat, PrefixSum,
         Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll,
-        Values, WriteJson, WriteMultiParquetFiles, WriteParquet,
+        Values, WriteJson, WriteMultiFileParquet, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1690,11 +1690,11 @@ mod tests {
     #[case(Operator::WriteParquet(WriteParquet::new(
         sample_schema(), Url::parse("memory:///out.parquet").unwrap(),
     )), "write_parquet")]
-    #[case(Operator::WriteMultiParquetFiles(WriteMultiParquetFiles::try_new(
+    #[case(Operator::WriteMultiFileParquet(WriteMultiFileParquet::try_new(
         sample_schema(), Url::parse("memory:///files/").unwrap(),
         FileNamer::UuidParquet { prefix: None },
         [],
-    ).unwrap()), "write_multi_parquet_files")]
+    ).unwrap()), "write_multi_file_parquet")]
     fn from_operator(#[case] op: Operator, #[case] expected: &str) {
         use proto_plan::operator::Op;
         let kind = match proto_plan::Operator::from(&op).op.unwrap() {
@@ -1712,7 +1712,7 @@ mod tests {
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
             Op::WriteParquet(_) => "write_parquet",
-            Op::WriteMultiParquetFiles(_) => "write_multi_parquet_files",
+            Op::WriteMultiFileParquet(_) => "write_multi_file_parquet",
         };
         assert_eq!(kind, expected);
     }
@@ -1724,12 +1724,12 @@ mod tests {
         Some(u64::MAX),
         &[0x18, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
     )]
-    fn write_multi_parquet_files_wire_preserves_row_target_options(
+    fn write_multi_file_parquet_wire_preserves_row_target_options(
         #[case] target_rows: Option<u64>,
         #[case] target_wire: &[u8],
     ) -> crate::Result<()> {
         // GIVEN: a multi-file write with an optional row target.
-        let defaults = WriteMultiParquetFiles::try_new(
+        let defaults = WriteMultiFileParquet::try_new(
             sample_schema(),
             Url::parse("memory:///files/").map_err(KernelError::from)?,
             FileNamer::UuidParquet { prefix: None },
@@ -1741,17 +1741,17 @@ mod tests {
             write = write.with_target_rows_per_file(NonZero::new(target_rows).unwrap());
         }
         let input = PlanBuilder::scan_parquet([sample_file_meta()], &[], sample_schema())?;
-        let plan = PlanBuilder::write_multi_parquet_files([input], write)?.build()?;
+        let plan = PlanBuilder::write_multi_file_parquet([input], write)?.build()?;
 
         // WHEN: the operation is encoded and decoded through the public wire API.
         let Some(proto_op::operation::Op::QueryPlan(plan)) = decode(&Operation::QueryPlan(plan)).op
         else {
             panic!("expected QueryPlan");
         };
-        let Some(proto_plan::operator::Op::WriteMultiParquetFiles(write)) =
+        let Some(proto_plan::operator::Op::WriteMultiFileParquet(write)) =
             &plan.nodes.last().unwrap().op.as_ref().unwrap().op
         else {
-            panic!("expected WriteMultiParquetFiles");
+            panic!("expected WriteMultiFileParquet");
         };
 
         // THEN: option presence, field numbers, and the naming strategy survive serialization.
@@ -1907,7 +1907,7 @@ mod tests {
     #[case::lz4(Some((ParquetCompressionCodec::Lz4, 4)), None)]
     #[case::lz4_raw(Some((ParquetCompressionCodec::Lz4Raw, 5)), None)]
     #[case::zstd(Some((ParquetCompressionCodec::Zstd, 6)), None)]
-    fn from_write_multi_parquet_files(
+    fn from_write_multi_file_parquet(
         #[case] codec: Option<(ParquetCompressionCodec, i32)>,
         #[case] format: Option<(ParquetDataPageFormat, i32)>,
         #[values(None, Some("00000000000000000007.checkpoint."))] prefix: Option<&str>,
@@ -1920,7 +1920,7 @@ mod tests {
         };
         let output_schema =
             FILES_META_SCHEMA.add([StructField::not_null("count", DataType::LONG)])?;
-        let mut write = WriteMultiParquetFiles::try_new(
+        let mut write = WriteMultiFileParquet::try_new(
             schema.clone(),
             base_url.clone(),
             file_namer.clone(),
@@ -1934,7 +1934,7 @@ mod tests {
         }
         assert_eq!(write.output_schema.as_ref(), &output_schema);
         let input = PlanBuilder::scan_parquet([sample_file_meta()], &[], schema.clone())?;
-        let plan = PlanBuilder::write_multi_parquet_files([input], write)?.build()?;
+        let plan = PlanBuilder::write_multi_file_parquet([input], write)?.build()?;
         assert_eq!(plan.schema.as_ref(), &output_schema);
 
         // WHEN: the public wire API serializes the plan and a consumer decodes it.
@@ -1943,10 +1943,10 @@ mod tests {
         else {
             panic!("expected QueryPlan");
         };
-        let Some(proto_plan::operator::Op::WriteMultiParquetFiles(proto)) =
+        let Some(proto_plan::operator::Op::WriteMultiFileParquet(proto)) =
             proto.nodes.pop().unwrap().op.unwrap().op
         else {
-            panic!("expected WriteMultiParquetFiles");
+            panic!("expected WriteMultiFileParquet");
         };
 
         // THEN: physical settings retain presence alongside the schema, path, naming and
@@ -1960,7 +1960,7 @@ mod tests {
         assert_eq!(proto.stats_agg.len(), 1);
         assert_eq!(proto.stats_agg[0].name, "count");
         assert_eq!(proto.stats_agg[0].agg, Some((&Agg::CountStar).into()));
-        let stats_wire = proto_plan::WriteMultiParquetFilesNode {
+        let stats_wire = proto_plan::WriteMultiFileParquetNode {
             stats_agg: proto.stats_agg,
             ..Default::default()
         }

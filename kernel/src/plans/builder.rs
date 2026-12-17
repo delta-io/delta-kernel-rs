@@ -44,7 +44,7 @@ use delta_kernel_derive::internal_api;
 use super::ir::nodes::{
     Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FILES_META_SCHEMA, FileType,
     Filter, InnerJoin, JoinKey, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
-    ScanParquet, SemiJoin, UnionAll, Values, WriteJson, WriteMultiParquetFiles, WriteParquet,
+    ScanParquet, SemiJoin, UnionAll, Values, WriteJson, WriteMultiFileParquet, WriteParquet,
     derive_write_output_schema, validate_base_url,
 };
 use super::ir::plan::{Plan, PlanNode};
@@ -345,24 +345,24 @@ impl PlanBuilder {
 
     /// Writes engine-sized Parquet files with file metadata and per-file statistics.
     /// Requires at least one present input. Inputs that execute zero rows produce no files or
-    /// output rows, while [`Self::write_parquet`] requires input rows.
+    /// output rows.
     /// The write schema must match every input column, with metadata as in
-    /// [`Self::write_parquet`]. See [`WriteMultiParquetFiles`] for naming and execution
+    /// [`Self::write_parquet`]. See [`WriteMultiFileParquet`] for naming and execution
     /// requirements.
-    pub fn write_multi_parquet_files(
+    pub fn write_multi_file_parquet(
         inputs: impl IntoIterator<Item = PlanBuilder>,
-        mut write: WriteMultiParquetFiles,
+        mut write: WriteMultiFileParquet,
     ) -> crate::Result<Self> {
         validate_base_url(&write.base_url)?;
         if write.write_schema.num_fields() == 0 {
             return Err(
-                KernelError::schema("WriteMultiParquetFiles requires at least one field").into(),
+                KernelError::schema("WriteMultiFileParquet requires at least one field").into(),
             );
         }
-        let inputs = validate_write_inputs(inputs, &write.write_schema, "WriteMultiParquetFiles")?;
+        let inputs = validate_write_inputs(inputs, &write.write_schema, "WriteMultiFileParquet")?;
         let Some((first, remaining)) = inputs.split_first() else {
             return Err(KernelError::generic(
-                "WriteMultiParquetFiles requires at least one present input",
+                "WriteMultiFileParquet requires at least one present input",
             )
             .into());
         };
@@ -1257,7 +1257,7 @@ mod tests {
     #[case::absent_inputs(vec![absent_src(), absent_src()])]
     fn write_rejects_empty_inputs(
         #[case] inputs: Vec<PlanBuilder>,
-        #[values("json", "parquet", "multi_parquet_files")] writer: &str,
+        #[values("json", "parquet", "multi_file_parquet")] writer: &str,
     ) -> crate::Result<()> {
         let path = Url::parse("memory:///output").map_err(KernelError::from)?;
         let result = match writer {
@@ -1266,9 +1266,9 @@ mod tests {
             }
             "parquet" => PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
                 .map_err(crate::Error::from),
-            "multi_parquet_files" => PlanBuilder::write_multi_parquet_files(
+            "multi_file_parquet" => PlanBuilder::write_multi_file_parquet(
                 inputs,
-                WriteMultiParquetFiles::try_new(
+                WriteMultiFileParquet::try_new(
                     id_schema(),
                     Url::parse("memory:///files/").map_err(KernelError::from)?,
                     crate::plans::FileNamer::UuidParquet { prefix: None },
@@ -1299,7 +1299,7 @@ mod tests {
     #[case::absent_unwritten_field(absent_over(schema_ref! { nullable "id": STRING, nullable "extra": LONG }))]
     fn write_rejects_mismatched_input_schema(
         #[case] other: PlanBuilder,
-        #[values("json", "parquet", "multi_parquet_files")] writer: &str,
+        #[values("json", "parquet", "multi_file_parquet")] writer: &str,
     ) -> crate::Result<()> {
         let path = Url::parse("memory:///output").map_err(KernelError::from)?;
         let inputs = [vals(id_schema()), other];
@@ -1309,9 +1309,9 @@ mod tests {
             }
             "parquet" => PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
                 .map_err(crate::Error::from),
-            "multi_parquet_files" => PlanBuilder::write_multi_parquet_files(
+            "multi_file_parquet" => PlanBuilder::write_multi_file_parquet(
                 inputs,
-                WriteMultiParquetFiles::try_new(
+                WriteMultiFileParquet::try_new(
                     id_schema(),
                     Url::parse("memory:///files/").map_err(KernelError::from)?,
                     crate::plans::FileNamer::UuidParquet { prefix: None },
@@ -1425,13 +1425,13 @@ mod tests {
         #[values(false, true)] multiple_files: bool,
     ) -> crate::Result<()> {
         let result = if multiple_files {
-            WriteMultiParquetFiles::try_new(
+            WriteMultiFileParquet::try_new(
                 id_schema(),
                 Url::parse("memory:///files/").map_err(KernelError::from)?,
                 crate::plans::FileNamer::UuidParquet { prefix: None },
                 stats,
             )
-            .and_then(|write| PlanBuilder::write_multi_parquet_files([vals(input_schema)], write))
+            .and_then(|write| PlanBuilder::write_multi_file_parquet([vals(input_schema)], write))
         } else {
             PlanBuilder::write_parquet(
                 [vals(input_schema)],
@@ -1453,16 +1453,16 @@ mod tests {
     #[case::size("size")]
     #[case::last_modified("last_modified")]
     #[case::case_insensitive("FILE_NAME")]
-    fn write_multi_parquet_files_rejects_descriptor_statistic(
+    fn write_multi_file_parquet_rejects_descriptor_statistic(
         #[case] name: &str,
     ) -> crate::Result<()> {
-        let result = WriteMultiParquetFiles::try_new(
+        let result = WriteMultiFileParquet::try_new(
             id_schema(),
             Url::parse("memory:///files/").map_err(KernelError::from)?,
             crate::plans::FileNamer::UuidParquet { prefix: None },
             [StatsAgg::new(name, Agg::CountStar)],
         )
-        .and_then(|write| PlanBuilder::write_multi_parquet_files([vals(id_schema())], write));
+        .and_then(|write| PlanBuilder::write_multi_file_parquet([vals(id_schema())], write));
         assert_result_error_with_message(result, "Duplicate field name (case-insensitive)");
         Ok(())
     }
@@ -1482,7 +1482,7 @@ mod tests {
             schema! { not_null "a": LONG, nullable "b": LONG }
         )]
         target: StructType,
-        #[values("json", "parquet", "multi_parquet_files")] writer: &str,
+        #[values("json", "parquet", "multi_file_parquet")] writer: &str,
     ) -> crate::Result<()> {
         // GIVEN: an input over fields `a, b`, and another schema that reorders them, adds a field,
         // or changes a type or nullability, either at the top level or within a struct, array, or
@@ -1501,9 +1501,9 @@ mod tests {
                 PlanBuilder::write_parquet([vals(source)], WriteParquet::new(target, path))
                     .map_err(crate::Error::from)
             }
-            "multi_parquet_files" => PlanBuilder::write_multi_parquet_files(
+            "multi_file_parquet" => PlanBuilder::write_multi_file_parquet(
                 [vals(source)],
-                WriteMultiParquetFiles::try_new(
+                WriteMultiFileParquet::try_new(
                     target,
                     Url::parse("memory:///").map_err(KernelError::from)?,
                     crate::plans::FileNamer::UuidParquet { prefix: None },
@@ -1527,11 +1527,11 @@ mod tests {
     #[case::base_query("memory:///files/?x", false)]
     #[case::base_fragment("memory:///files/#x", false)]
     #[case::opaque_base("data:files/", false)]
-    fn write_multi_parquet_files_constructor_validates_base(
+    fn write_multi_file_parquet_constructor_validates_base(
         #[case] base_url: &str,
         #[case] valid: bool,
     ) -> crate::Result<()> {
-        let result = WriteMultiParquetFiles::try_new(
+        let result = WriteMultiFileParquet::try_new(
             id_schema(),
             Url::parse(base_url).map_err(KernelError::from)?,
             crate::plans::FileNamer::UuidParquet { prefix: None },

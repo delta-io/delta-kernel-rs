@@ -119,8 +119,8 @@ message WriteParquetNode {
 }
 
 // Inputs that execute no rows produce no files or descriptors.
-// See the WriteMultiParquetFiles rustdoc for the execution contract executors must implement.
-message WriteMultiParquetFilesNode {
+// See the WriteMultiFileParquet rustdoc for the execution contract executors must implement.
+message WriteMultiFileParquetNode {
   // Schema of every input column, including file metadata.
   delta.kernel.schema.StructType write_schema = 1;
   // Hierarchical directory URL ending in `/`, with no query or fragment. Generated file names
@@ -300,7 +300,7 @@ message Operator {
     // Sinks (write nodes)
     WriteJsonNode write_json = 11;
     WriteParquetNode write_parquet = 13;
-    WriteMultiParquetFilesNode write_multi_parquet_files = 15;
+    WriteMultiFileParquetNode write_multi_file_parquet = 15;
   }
 }
 
