@@ -18,7 +18,7 @@ from review_publish import BOT_MARKER, FINDING_FEEDBACK_PROMPT
 _FINDING_FOOTER_RE = re.compile(
     r"\n+---\n+<sub>"
     r"(?:Raised by:\s*(?P<agents>[^·\n<]+?)\s*·\s*)?"
-    r"Reviewed `[0-9a-f]+` · \[AI Review\]\([^\n]+\)</sub>"
+    r"Reviewed `[0-9a-f]+` · \[AI Review\]\([^\n]+\)</sub>(?:<br>)?"
     rf"(?:\n+<sub>{re.escape(FINDING_FEEDBACK_PROMPT)}</sub>)?\s*$"
 )
 _FINDING_METADATA_RE = re.compile(r"^<!-- ai-review-finding \{[^\n]*\} -->\s*")
