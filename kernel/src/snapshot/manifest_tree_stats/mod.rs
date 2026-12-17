@@ -1,5 +1,6 @@
 //! Completes a CRC's file stats from the manifest trees of adaptiveMetadata manifest commits.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use tracing::warn;
@@ -19,8 +20,8 @@ impl Snapshot {
     /// on the table size.
     ///
     /// A wrong CRC fails the readers that validate against it, so the completed file count must
-    /// match the live files the newest tree's root counts. A writer that commits the same data file
-    /// path twice, for one, makes the two disagree.
+    /// fall in the range of live files the newest tree's root allows. A writer that commits the
+    /// same data file path twice, for one, makes the two disagree.
     ///
     /// # Errors
     /// Returns [`KernelError::ChecksumWriteUnsupported`] if a tree holds entries kernel cannot read
@@ -59,16 +60,18 @@ impl Snapshot {
         // No commit after the newest manifest commit has file actions, so its tree's live files
         // are the table's.
         if let Some((version, live_files)) = live_files
-            && live_files != stats.num_files()
+            && !live_files.contains(&stats.num_files())
         {
+            let (min, max) = live_files.into_inner();
             warn!(
                 num_files = stats.num_files(),
-                live_files,
+                min,
+                max,
                 "Not writing a CRC whose file count disagrees with manifest commit {version}"
             );
             return Err(unresolved_crc(&format!(
                 "the file changes of the manifest commits count {} files, but the tree of \
-                 manifest commit {version} holds {live_files} live files",
+                 manifest commit {version} holds between {min} and {max} live files",
                 stats.num_files()
             )));
         }
@@ -84,7 +87,7 @@ impl Snapshot {
         engine: &dyn Engine,
         version: Version,
         bin_boundaries: Option<&[i64]>,
-    ) -> KernelResult<(FileStatsDelta, i64)> {
+    ) -> KernelResult<(FileStatsDelta, RangeInclusive<i64>)> {
         let checkpoint = self.manifest_commit_checkpoint_action(engine, version)?;
         let actions =
             read_commit_file_actions(engine, &checkpoint, self.table_root()).map_err(|error| {

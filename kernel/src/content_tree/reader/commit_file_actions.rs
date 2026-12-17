@@ -1,5 +1,6 @@
 //! Reads the file changes of the commit that wrote an AMT content tree.
 
+use std::ops::RangeInclusive;
 use std::slice;
 use std::sync::{Arc, LazyLock};
 
@@ -31,9 +32,9 @@ pub(crate) struct CommitFileActions {
     pub(crate) adds: Vec<Box<dyn EngineData>>,
     /// The entries the commit removed, each as the `Add` it replaced.
     pub(crate) removes: Vec<FilteredEngineData>,
-    /// The number of live files in the tree, counted from the root alone (see
+    /// The range the number of live files in the tree falls in, counted from the root alone (see
     /// [`LiveFileCounter`]).
-    pub(crate) live_files: i64,
+    pub(crate) live_files: RangeInclusive<i64>,
 }
 
 /// Reads the files added and removed by the commit that wrote `checkpoint`'s content tree.
@@ -142,7 +143,7 @@ pub(crate) fn read_commit_file_actions(
     Ok(CommitFileActions {
         adds,
         removes,
-        live_files: live_files.count,
+        live_files: live_files.min..=live_files.max,
     })
 }
 
@@ -308,13 +309,17 @@ impl RowVisitor for CommitSnapshotVisitor {
     }
 }
 
-/// Counts the live files of a tree from its root entry batches: each live `Data` entry, plus the
+/// Bounds the live files of a tree from its root entry batches: each live `Data` entry, plus the
 /// `Added`, `Existing`, and `Modified` entries of each live leaf minus those its manifest deletion
-/// vector removes. Leaves are written with live entries only, so their counts and manifest deletion
-/// vectors account for every entry.
+/// vector removes.
+///
+/// A leaf may also hold `Deleted` and `Replaced` entries, and its manifest deletion vector may or
+/// may not mark their positions, so the count of a leaf with such entries is a range. It is exact
+/// for a leaf without them.
 #[derive(Default)]
 struct LiveFileCounter {
-    count: i64,
+    min: i64,
+    max: i64,
 }
 
 impl RowVisitor for LiveFileCounter {
@@ -328,9 +333,13 @@ impl RowVisitor for LiveFileCounter {
                     info(ADDED_FILES_COUNT),
                     info(EXISTING_FILES_COUNT),
                     info(MODIFIED_FILES_COUNT),
+                    info(DELETED_FILES_COUNT),
+                    info(REPLACED_FILES_COUNT),
                     info(MANIFEST_DV),
                 ],
                 vec![
+                    DataType::INTEGER,
+                    DataType::INTEGER,
                     DataType::INTEGER,
                     DataType::INTEGER,
                     DataType::INTEGER,
@@ -350,27 +359,39 @@ impl RowVisitor for LiveFileCounter {
             if !status.is_live() {
                 continue;
             }
-            self.count += match DataContentType::try_from_repr(getters[0].get(row, CONTENT_TYPE)?)?
-            {
-                DataContentType::Data => 1,
-                DataContentType::DataManifest => {
-                    let added: i32 = getters[2].get(row, ADDED_FILES_COUNT)?;
-                    let existing: i32 = getters[3].get(row, EXISTING_FILES_COUNT)?;
-                    let modified: i32 = getters[4].get(row, MODIFIED_FILES_COUNT)?;
-                    let dv: Option<&[u8]> = getters[5].get_opt(row, MANIFEST_DV)?;
-                    let removed = match dv {
-                        Some(dv) => {
-                            MumblingBitmap::deserialize(Bytes::copy_from_slice(dv))?.cardinality()
-                        }
-                        None => 0,
-                    };
-                    i64::from(added) + i64::from(existing) + i64::from(modified) - removed as i64
-                }
-                DataContentType::DeleteManifest => 0,
+            let content_type = DataContentType::try_from_repr(getters[0].get(row, CONTENT_TYPE)?)?;
+            let (min, max) = match content_type {
+                DataContentType::Data => (1, 1),
+                DataContentType::DataManifest => leaf_live_files(row, &getters[2..])?,
+                DataContentType::DeleteManifest => (0, 0),
             };
+            self.min += min;
+            self.max += max;
         }
         Ok(())
     }
+}
+
+/// The range of live files in the leaf of one live `DataManifest` row (see [`LiveFileCounter`]).
+/// `getters` are the counter's `manifestInfo` getters.
+fn leaf_live_files<'a>(row: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<(i64, i64)> {
+    let count = |index: usize, field| -> KernelResult<i64> {
+        let count: i32 = getters[index].get(row, field)?;
+        Ok(i64::from(count))
+    };
+    let live_status = count(0, ADDED_FILES_COUNT)?
+        + count(1, EXISTING_FILES_COUNT)?
+        + count(2, MODIFIED_FILES_COUNT)?;
+    let tombstones = count(3, DELETED_FILES_COUNT)? + count(4, REPLACED_FILES_COUNT)?;
+    let dv: Option<&[u8]> = getters[5].get_opt(row, MANIFEST_DV)?;
+    let marked = match dv {
+        Some(dv) => MumblingBitmap::deserialize(Bytes::copy_from_slice(dv))?.cardinality() as i64,
+        None => 0,
+    };
+    // Between none and all of the marked positions, up to the tombstone count, are tombstones.
+    let min = (live_status - marked).max(0);
+    let max = live_status - marked + marked.min(tombstones);
+    Ok((min, max))
 }
 
 /// Evaluates an `Add`-action batch ([`ReadContext::add_schema`]) to its `add` struct's fields.
@@ -767,6 +788,17 @@ mod tests {
                 &[],
                 &[],
             ),
+            // 2 live entries and 1 tombstone, whose position the MDV may or may not mark.
+            {
+                let mut entry = with_positions(
+                    leaf("metadata/mixed.parquet", TrackingStatus::Existing, 0, 2),
+                    &[2],
+                    &[],
+                    &[],
+                );
+                entry.manifest_info.as_mut().unwrap().deleted_files_count = 1;
+                entry
+            },
             leaf("metadata/gone.parquet", TrackingStatus::Deleted, 5, 0),
         ];
         let file = write_manifest(&engine, table_root().join(ROOT_PATH).unwrap(), &root);
@@ -774,8 +806,8 @@ mod tests {
 
         let actions = read_commit_file_actions(&engine, &checkpoint, &table_root()).unwrap();
 
-        // a, b, c, and the leaf's 2 live entries.
-        assert_eq!(actions.live_files, 5);
+        // a, b, c, the first leaf's 2 live entries, and 1 or 2 of the mixed leaf's.
+        assert_eq!(actions.live_files, 6..=7);
     }
 
     #[test]
