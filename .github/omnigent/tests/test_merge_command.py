@@ -134,7 +134,7 @@ class MergeCommandTest(unittest.TestCase):
             merge.main()
         github.assert_not_called()
 
-    def test_allowlisted_actor_without_human_approvals_can_request_ai_but_not_merge(self):
+    def test_allowlisted_actor_without_human_approvals_fails_the_gate(self):
         environment = {"REPO": REPO, "PR_NUMBER": "7", "ACTOR": "alice", "COMMENT_BODY": "/merge",
                        "AI_REVIEW_ALLOWLIST": '["alice"]'}
         with tempfile.TemporaryDirectory() as directory, \
@@ -142,14 +142,57 @@ class MergeCommandTest(unittest.TestCase):
              patch.object(sys, "argv", ["", "human"]), \
              patch.object(merge, "GitHub", return_value=self.github), \
              patch.object(merge, "permission", return_value=False), \
-             patch.object(merge, "pr_revision", return_value=({"user": {"id": 99}}, HEAD, BASE)), \
+             patch.object(merge, "pr_identity", return_value=({"user": {"id": 99}}, HEAD, BASE)), \
              patch.object(merge, "human_approvals", return_value=1):
             with self.assertRaisesRegex(ValueError, "Two distinct"):
                 merge.main()
             output = (Path(directory) / "out").read_text()
-            self.assertIn("ai_allowed=true", output)
             self.assertIn("authorization=Failed", output)
             self.assertIn("human=Failed", output)
+
+    def test_gate_failures_stop_before_ci_or_verdict_work(self):
+        pr = {"state": "open", "draft": False, "head": {"sha": HEAD},
+              "base": {"sha": BASE}, "user": {"id": 99}}
+        approved = [review(1, "bob", user_id=11), review(2, "carol", user_id=12)]
+        dismissed = [review(1, "bob", user_id=11), review(2, "carol", user_id=12),
+                     review(3, "carol", "DISMISSED", user_id=12)]
+        cases = (("unauthorized", "read", "[]", approved, False),
+                 ("insufficient", "read", '["ALICE"]', approved[:1], False),
+                 ("dismissed", "write", "[]", dismissed, False),
+                 ("permission error", None, "[]", approved, False),
+                 ("two humans", "read", '["ALICE"]', approved, True))
+        for name, actor_permission, allowlist, reviews, passes in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                github = Mock()
+                def read(path):
+                    if path.endswith("/collaborators/alice/permission"):
+                        if actor_permission is None:
+                            raise RuntimeError("permission unavailable")
+                        return {"permission": actor_permission}
+                    if "/collaborators/" in path:
+                        return {"permission": "write"}
+                    if path == f"repos/{REPO}/pulls/7":
+                        return pr
+                    raise AssertionError(f"Unexpected downstream read: {path}")
+                github.read.side_effect = read
+                github.pages.return_value = [reviews]
+                env = {"REPO": REPO, "PR_NUMBER": "7", "ACTOR": "alice", "COMMENT_BODY": "/merge",
+                       "AI_REVIEW_ALLOWLIST": allowlist, "GITHUB_OUTPUT": str(Path(directory) / "out")}
+                with patch.dict(os.environ, env), patch.object(sys, "argv", ["", "human"]), \
+                     patch.object(merge, "GitHub", return_value=github), \
+                     patch.object(merge, "required_checks") as ci, \
+                     patch.object(state, "capture") as verdict:
+                    if passes:
+                        merge.main()
+                    else:
+                        with self.assertRaises((ValueError, RuntimeError)):
+                            merge.main()
+                    ci.assert_not_called()
+                    verdict.assert_not_called()
+                if passes:
+                    output = (Path(directory) / "out").read_text()
+                    self.assertIn("authorization=Passed", output)
+                    self.assertIn("human=Passed", output)
 
     def test_graphql_enqueue_binds_expected_head_and_rejects_errors(self):
         self.github.write.return_value = {"data": {"enqueuePullRequest": {
@@ -177,7 +220,9 @@ class MergeCommandTest(unittest.TestCase):
         self.assertEqual(jobs["prepare"]["needs"], "human")
         self.assertEqual(jobs["enqueue"]["needs"], "prepare")
         self.assertNotIn("verdict", jobs["enqueue"]["if"])
-        self.assertNotIn("needs", jobs["verdict"])
+        self.assertEqual(jobs["verdict"]["needs"], "human")
+        self.assertIn("needs.human.result == 'success'", jobs["verdict"]["if"])
+        self.assertIn("needs.human.result == 'success'", jobs["report-verdict"]["if"])
         enqueue = jobs["enqueue"]
         self.assertEqual(enqueue["environment"], "final-review")
         self.assertIn("github.event.repository.default_branch", enqueue["if"])

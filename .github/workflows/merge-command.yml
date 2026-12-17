@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   human:
-    name: Check human approvals
+    name: Authorize and check human approvals
     if: >-
       github.event.issue.pull_request != null &&
       contains(github.event.comment.body, '/merge') &&
@@ -36,7 +36,6 @@ jobs:
       base: ${{ steps.check.outputs.base }}
       authorization: ${{ steps.check.outputs.authorization }}
       human: ${{ steps.check.outputs.human }}
-      ai_allowed: ${{ steps.check.outputs.ai_allowed }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
@@ -55,7 +54,7 @@ jobs:
         run: python3 .github/omnigent/merge_command.py human
 
   prepare:
-    name: Check merge prerequisites
+    name: Recheck gates and required CI
     needs: human
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -92,10 +91,9 @@ jobs:
 
   verdict:
     name: Refresh advisory AI verdict
+    needs: human
     if: >-
-      github.event.issue.pull_request != null &&
-      contains(github.event.comment.body, '/merge') &&
-      !endsWith(github.actor, '[bot]') &&
+      needs.human.result == 'success' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     uses: ./.github/workflows/ai-verdict.yml
     with:
@@ -187,7 +185,6 @@ jobs:
           HUMAN_RESULT: ${{ needs.human.result }}
           HUMAN_AUTH: ${{ needs.human.outputs.authorization }}
           HUMAN_HUMAN: ${{ needs.human.outputs.human }}
-          AI_ALLOWED: ${{ needs.human.outputs.ai_allowed }}
           PREPARE_RESULT: ${{ needs.prepare.result }}
           PREPARE_AUTH: ${{ needs.prepare.outputs.authorization }}
           PREPARE_HUMAN: ${{ needs.prepare.outputs.human }}
@@ -203,7 +200,7 @@ jobs:
     name: Update merge result with AI verdict
     needs: [human, report, verdict]
     if: >-
-      always() && needs.report.outputs.comment_id != '' &&
+      always() && needs.human.result == 'success' && needs.report.outputs.comment_id != '' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -234,7 +231,6 @@ jobs:
           FINAL_REVIEW_APP_LOGIN: ${{ steps.app.outputs.app-slug }}
           OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
           OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
-          AI_ALLOWED: ${{ needs.human.outputs.ai_allowed }}
           AI_RESULT: ${{ needs.verdict.result }}
           AI_STATUS: ${{ needs.verdict.outputs.status }}
           AI_URL: ${{ needs.verdict.outputs.url }}

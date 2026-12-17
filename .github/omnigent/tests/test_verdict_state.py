@@ -188,9 +188,25 @@ class VerdictStateTest(unittest.TestCase):
         self.assertEqual(workflow["jobs"]["inspect"]["steps"][-1]["env"]["FORCE_VERDICT"],
                          "${{ inputs.merge_pr == '' }}")
         merge = yaml.safe_load((root / "merge-command.yml").read_text())
-        self.assertNotIn("needs", merge["jobs"]["verdict"])
+        self.assertEqual(merge["jobs"]["verdict"]["needs"], "human")
         self.assertEqual(merge["jobs"]["enqueue"]["needs"], "prepare")
         self.assertEqual(set(merge["jobs"]["report-verdict"]["needs"]), {"human", "report", "verdict"})
+
+    def test_standalone_verdict_allowlist_does_not_require_merge_approvals(self):
+        root = Path(__file__).resolve().parents[2] / "workflows"
+        workflow = yaml.safe_load((root / "ai-verdict.yml").read_text())
+        authorize = workflow["jobs"]["authorize"]
+        self.assertNotIn("needs", authorize)
+        step = next(item for item in authorize["steps"] if item.get("id") == "access")
+        for event, expected in (("issue_comment", "true"), ("workflow_dispatch", "false")):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                result = subprocess.run(
+                    ["bash", "-c", step["run"]], capture_output=True, text=True,
+                    env={**os.environ, "GITHUB_OUTPUT": str(output), "AUTH_SUBJECT": "ALICE",
+                         "EVENT_NAME": event, "HAS_WRITE": "false", "AI_REVIEW_ALLOWLIST": '["alice"]'})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"allowed={expected}", output.read_text())
 
 
 class MergeReportTest(unittest.TestCase):
@@ -212,7 +228,7 @@ class MergeReportTest(unittest.TestCase):
         github.write.return_value = {"id": 4, "user": {"login": "kaptain[bot]"}}
         env = {"REPO": REPO, "PR_NUMBER": "7", "APP_SLUG": "kaptain",
                "RUN_URL": "https://github.com/o/r/actions/runs/1", "HUMAN_RESULT": "success",
-               "PREPARE_RESULT": "failure", "ENQUEUE_RESULT": "skipped", "AI_ALLOWED": "true",
+               "PREPARE_RESULT": "failure", "ENQUEUE_RESULT": "skipped",
                "PREPARE_AUTH": "Passed", "PREPARE_HUMAN": "Passed", "PREPARE_CI": "Failed"}
         with tempfile.TemporaryDirectory() as directory, \
              patch.dict(os.environ, {**env, "GITHUB_OUTPUT": str(Path(directory) / "out")}), \
@@ -226,13 +242,29 @@ class MergeReportTest(unittest.TestCase):
         self.assertIn("| AI verdict | Pending |", body)
         self.assertNotIn("reviewer", body)
 
+    def test_failed_human_gate_reports_ai_not_checked(self):
+        github = Mock()
+        github.write.return_value = {"id": 4, "user": {"login": "kaptain[bot]"}}
+        env = {"REPO": REPO, "PR_NUMBER": "7", "APP_SLUG": "kaptain",
+               "RUN_URL": "https://github.com/o/r/actions/runs/1", "HUMAN_RESULT": "failure",
+               "PREPARE_RESULT": "skipped", "ENQUEUE_RESULT": "skipped",
+               "HUMAN_AUTH": "Failed", "HUMAN_HUMAN": "Failed"}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {**env, "GITHUB_OUTPUT": str(Path(directory) / "out")}), \
+             patch.object(sys, "argv", ["", "create"]), \
+             patch.object(merge_report, "GitHub", return_value=github):
+            merge_report.main()
+        body = github.write.call_args.args[2]["body"]
+        self.assertIn("| CI | Not checked |", body)
+        self.assertIn("| AI verdict | Not checked |", body)
+
     def test_result_update_edits_only_ai_row_with_trusted_link(self):
         body = merge_report.format_result("queued", "Passed", "Passed", "Passed", "Pending", REPO, 7,
                                           "https://github.com/o/r/actions/runs/1")
         github = Mock()
         github.read.return_value = {"body": body, "user": {"login": "kaptain[bot]", "type": "Bot"}}
         environment = {"REPO": REPO, "PR_NUMBER": "7", "COMMENT_ID": "4", "APP_SLUG": "kaptain",
-                       "AI_RESULT": "success", "AI_STATUS": "failed", "AI_ALLOWED": "true",
+                       "AI_RESULT": "success", "AI_STATUS": "failed",
                        "AI_URL": "https://github.com/o/r/pull/7#issuecomment-8"}
         with patch.dict(os.environ, environment), patch.object(sys, "argv", ["", "update"]), \
              patch.object(merge_report, "GitHub", return_value=github), \

@@ -77,7 +77,7 @@ def main():
         authorization = os.environ.get(prefix + "_AUTH", "")
         human = os.environ.get(prefix + "_HUMAN", "")
         ci = os.environ.get(prefix + "_CI", "") if prefix != "HUMAN" else "Not checked"
-        ai = "Pending" if os.environ.get("AI_ALLOWED") == "true" else "Not checked"
+        ai = "Pending" if human_result == "success" else "Not checked"
         outcome = os.environ.get("QUEUE_OUTCOME", "") if enqueue_result == "success" else ""
         body = format_result(outcome, authorization, human, ci, ai, repo, number, os.environ["RUN_URL"])
         comment = github.write("POST", f"repos/{repo}/issues/{number}/comments", {"body": body})
@@ -104,7 +104,7 @@ def main():
             raise ValueError("Merge result comment is not trusted")
         results = {"passed": "Passed", "failed": "Failed", "pending": "Pending",
                    "stale": "Stale", "unavailable": "Unavailable", "missing": "Unavailable"}
-        if os.environ.get("AI_ALLOWED") == "true" or os.environ.get("AI_STATUS"):
+        if os.environ.get("AI_RESULT") != "skipped":
             latest_status = current_verdict(github, repo, number, os.environ.get("APP_SLUG", ""))
             status = results.get(latest_status["status"], "Unavailable")
             url = latest_status["url"] or os.environ.get("AI_URL", "")

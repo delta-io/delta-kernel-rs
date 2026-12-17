@@ -138,15 +138,20 @@ def required_checks(repo, number, configured):
         raise CIError("Required PR checks are pending or failing", status)
 
 
-def pr_revision(github, repo, number):
+def pr_identity(github, repo, number):
     pr = github.read(f"repos/{repo}/pulls/{number}")
     if pr.get("state") != "open" or pr.get("draft") is not False:
         raise ValueError("PR must be open and ready for review")
-    if pr.get("mergeable") is not True:
-        raise ValueError("PR is conflicting or GitHub has not computed mergeability yet")
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     if not SHA.fullmatch(head) or not SHA.fullmatch(base):
         raise ValueError("Invalid PR revision")
+    return pr, head, base
+
+
+def pr_revision(github, repo, number):
+    pr, head, base = pr_identity(github, repo, number)
+    if pr.get("mergeable") is not True:
+        raise ValueError("PR is conflicting or GitHub has not computed mergeability yet")
     # The PR check association can refer to GitHub's synthesized test merge, not the head.
     merge = pr.get("merge_commit_sha")
     if not merge or not SHA.fullmatch(merge):
@@ -209,10 +214,9 @@ def main():
         has_write = permission(github, repo, actor)
         allowlisted = allowed_list(os.environ.get("AI_REVIEW_ALLOWLIST", ""), actor)
         if not has_write and not allowlisted:
-            status_output(authorization="Failed", human="Not checked", ai_allowed="false")
+            status_output(authorization="Failed", human="Not checked")
             raise ValueError("Commenter is not authorized to request a merge")
-        status_output(ai_allowed="true")
-        pr, head, base = pr_revision(github, repo, number)
+        pr, head, base = pr_identity(github, repo, number)
         if human_approvals(github, repo, number, pr["user"]["id"]) < required_human_approvals():
             status_output(authorization="Passed" if has_write else "Failed", human="Failed")
             raise ValueError("Two distinct human write-access approvals are required")

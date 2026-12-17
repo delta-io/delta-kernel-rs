@@ -24,9 +24,9 @@ options fail the run.
 Post `/merge` by itself on an open, ready PR. The commenter must have write access or be in
 `AI_REVIEW_ALLOWLIST`. Every request requires two distinct human approvals from current
 write-access collaborators, excluding the PR author. GitHub's review dismissal policy determines
-whether an older approval remains active. Required CI checks must pass. The AI verdict is advisory:
-an authorized request starts a missing or stale verdict independently of the merge gates, and
-the queue does not wait for it. The result comment is updated when the verdict finishes. Resolve
+whether an older approval remains active. After authorization and human approvals pass, required
+CI checks and an advisory AI verdict run independently. The queue requires CI but does not wait
+for the verdict. The result comment is updated when the verdict finishes. Resolve
 any mandatory gate failure and post `/merge` again. The command has no options. Maintainers can
 still use GitHub's merge controls under the repository's rules.
 
@@ -155,8 +155,9 @@ Missing measurements stay unknown and do not affect publication.
 
 ## AI PR Verdict (`/verdict`)
 
-[`ai-verdict.yml`](../../workflows/ai-verdict.yml) refreshes a missing or stale review before
-verifying its feedback and approving the PR. A maintainer configures a GitHub
+[`ai-verdict.yml`](../../workflows/ai-verdict.yml) verifies feedback and can approve the PR. It
+starts a review only when no trusted review covers the current head and base; discussion-only
+changes reuse the current review. A maintainer configures a GitHub
 App (for example, `kaptain-kernel`) with webhooks disabled and **Pull requests:
 Read and write**, installed on this repository. Set the Actions variable `FINAL_REVIEW_APP_ID` to
 the App's **client ID**. Create the GitHub Environment `final-review`, restrict its deployment
