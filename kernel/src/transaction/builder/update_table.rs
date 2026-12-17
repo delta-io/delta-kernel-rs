@@ -216,8 +216,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///   not support schema changes yet.
     /// - Drops and renames are rejected on tables with CHECK constraints, because Kernel cannot
     ///   check the constraint expressions.
-    /// - A column with `__CHAR_VARCHAR_COLLATIONS` cannot be renamed, because Delta does not
-    ///   define the format of its paths.
+    /// - A column with `__CHAR_VARCHAR_COLLATIONS` cannot be renamed, because Delta does not define
+    ///   the format of its paths.
     ///
     /// # Table feature limitations
     ///
