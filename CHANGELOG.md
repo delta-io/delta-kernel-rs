@@ -1,5 +1,332 @@
 # Changelog
 
+## [v0.32.0](https://github.com/delta-io/delta-kernel-rs/tree/v0.32.0/) (2026-12-16)
+
+[Full Changelog](https://github.com/delta-io/delta-kernel-rs/compare/v0.31.0...v0.32.0)
+
+### 🏗️ Breaking changes
+
+1. Replace the removed two-phase scan APIs ([#4469]).
+   - Use `Scan::scan_metadata`, or enable `declarative-plans` and let your executor parallelize
+     `declarative_metadata_scan_plan`. Remove `parallel_scan_metadata`, its public phase-state
+     types, and `ScanType` / `ScanMetadataCompleted.scan_type` handling.
+     `scan::log_replay::ScanLogReplayProcessor` is now crate-private. There is no wire-compatible
+     replacement for `SerializableScanState`.
+2. Update transaction and history error handling ([#4261], [#4403]).
+   - `Transaction::write_state`, `BoundWriteContextBuilder::build`, and `get_earliest_commit` now
+     return `delta_kernel::Result`, not `KernelResult`. Update explicit wrapper signatures and
+     handle `Error::Delta` as well as `Error::Kernel`. `LogHistoryError::Internal.source` now boxes
+     the top-level `Error`.
+   - Migrated transaction/partition validation failures use Delta conditions instead of prior
+     Kernel variants and messages. An empty parsed history listing without ratified commits reports
+     `DELTA_PATH_DOES_NOT_EXIST`. Match conditions rather than parsing old error strings; not every
+     failure has migrated to a Delta condition.
+3. Execute declarative checkpoints through the writer ([#4168], [#3976]).
+   - With `declarative-plans`, replace `declarative_checkpoint_plan` plus caller execution with
+     `writer.write_declarative_checkpoint(engine)?`. It writes and validates V1 output, then
+     atomically writes `_last_checkpoint`; do not execute a second write. Supply an executor with
+     atomic byte-write support and handle the top-level error. A hint failure can leave the
+     checkpoint file behind: inspect/reload state before retrying, rather than assuming rollback.
+     Hint publication is skipped if the writer's snapshot already records a newer hint; this is
+     not a fresh check for concurrent hint updates.
+4. Remove calls to the experimental public declarative transaction stub ([#4304]).
+   - `Transaction::commit_declarative` is now crate-private while its validation is completed.
+     Use imperative transactions; enabling `internal-api` does not restore this entry point.
+     The separate feature-gated `Committer::commit_declarative` hook remains available.
+5. Refresh fixed scan-row schemas and positional visitors ([#4125]).
+   - `fileConstantValues` appends nullable `dataChange`. Derive layouts from `scan_row_schema()`
+     and preserve nulls. This is the replayed Add action's stored value, not an immutable file
+     property or the transaction's write intent.
+6. Update metric event matching and snapshot reports ([#4361], [#4353], [#4134]).
+   - The exhaustive `MetricEvent` enum adds `PublishCompleted` and
+     `DeclarativeCheckpointWriteCompleted`, even without declarative execution enabled.
+     `SnapshotBuildSuccess` and `SnapshotBuildFailure` gain `checkpoint_hint_outcome`; update full
+     construction/destructuring. Publication counters alone do not establish successful publication.
+7. Adapt independently versioned Unity Catalog consumers ([#4344], [#4450], [#4346], [#4467]).
+   - Replace `UCUpdateTableRestClient` with `UCDeltaTableClient`. Import `LoadTableClient` for
+     `load_table`, pass borrowed `&str` names, and handle API errors rather than REST errors.
+     Custom `UCCommitter<C>` clients must implement both `UpdateTableClient` and `LoadTableClient`.
+   - Update exhaustive API `Error` matches for service-unavailable, invalid-request, and confirmed
+     commit-version-conflict variants. These crates retain their own release/version lines.
+8. Replace removed expression/scalar Serde implementations ([#4469]).
+   - Direct Serde bounds and JSON transport/persistence for expressions, predicates, scalar values,
+     struct patches, and `DecimalType` need a connector-owned representation. Declarative executors
+     can use the protobuf representation where supported, with explicit version/node handling;
+     there is no default-feature drop-in replacement. `DataType`, `StructType`, and `ColumnName`
+     serialization remain. Replace `CastOptions::is_default()` with
+     `options == CastOptions::default()`; `MapToStructOptions::is_default()` remains available.
+9. Identify Parquet batches by provenance, not input position ([#4444]).
+   - `ParquetHandler::read_parquet_files` no longer guarantees cross-file order; batches may
+     interleave across files. Per-file row/batch order and file boundaries remain intact. Request
+     `_file` with `MetadataColumnSpec::FilePath`, and impose ordering when needed rather than
+     zipping batches with the input file list. The default engine emits files in open-completion
+     order.
+10. Move retained-plan execution onto `PlanExecutor` and pass engines to declarative committers
+    ([#4445], [#4502]).
+    - Under `declarative-plans`, replace `ScopedPlanExecutor`, `ScopedSyncPlanExecutor`, and
+      `get_scoped()` with `PlanExecutor::execute_and_retain` and explicit lifetime management.
+      The default implementation is unsupported: provide an override when retaining relations.
+      Keep underlying data valid until all consuming plans finish; dropping a `RelationRef`
+      does not itself guarantee release.
+    - `Committer::commit_declarative` now takes `&dyn Engine`, not a scoped executor. Update calls
+      and overrides, obtaining the executor through `engine.require_plan_executor()` before commit
+      side effects. Engine handlers and executor must resolve URLs to the same backend; repeated
+      executor access must retain visibility of previously retained relations.
+11. Update declarative write builders, executor translations, and protobuf bindings ([#4431],
+    [#4335]).
+    - Call `write_json(inputs, WriteJson::new(path).with_overwrite(...).with_ordered(...))`.
+      Replace `WriteJson.schema` with `write_schema` / `output_schema`; optional `stats_agg`
+      adds ordered aggregate fields after file metadata. Compute JSON and Parquet write statistics
+      before creating/replacing the destination, so aggregate failure cannot leave a commit file.
+      Align JSON input fields at every nesting level: previously accepted nested reordering is now
+      rejected. Input schemas must also agree in nullability and metadata.
+    - Honor optional `WriteParquet` compression and data-page settings. Preserve absence separately
+      from a present unspecified/unknown protobuf enum, which must be rejected. Regenerate bindings
+      for `WriteJsonNode.write_schema`, its output/stat fields, and top-level `StatsAgg` names.
+12. Handle new expression/plan variants and structured CAST protobuf ([#4343], [#4263], [#4356]).
+    - Update exhaustive `Expression` matches for `Map`, and feature-gated plan `Operator` matches
+      for `InnerJoin`. The Arrow map evaluator currently supports only STRING keys and values.
+      `InnerJoin` is a null-safe, unique-key join, not a general many-to-many SQL join.
+    - Protobuf CAST is a structured node instead of an unknown-expression string; update consumers
+      for child, target type, and Safe/Strict mode, rejecting unknown modes. Unknown-field tolerance
+      alone does not make an executor semantically compatible.
+13. Regenerate FFI headers and bindings for changed C layouts ([#3991], [#4469], [#4134],
+    [#4353], [#4361]).
+    - Replace numeric null-type tags and separate decimal parameters with `FfiTypeDescriptor` in
+      both expression visitor directions, `ClusteringColumnVisitor`, and
+      `partition_value_map_insert_null`. Initialize the active union payload; an invalid Rust enum
+      tag is undefined behavior, not a recoverable unknown tag.
+    - Rebuild metric consumers for the changed by-value `MetricEvent` union and nested snapshot /
+      scan payloads. Old headers are not ABI-compatible with this library.
+14. Consume a range builder for FFI commit-file listings ([#4386]).
+    - Replace `commit_range_commit_files(range, engine)` with
+      `commit_range_builder_into_commit_files(builder)`. Use an ascending path-based builder with
+      range validation disabled. The builder is consumed on success and error: do not reuse/free it.
+      Handle lazy errors from `commit_range_commit_files_next` and always free the iterator,
+      including on early exit; the first iteration error is terminal.
+    - With Rust `internal-api`, replace `CommitRange::commit_files` with the ascending builder's
+      `with_commit_range_validation(false).into_commit_files(engine)`. Set `with_end_version` for
+      fixed bounds. Listing is lazy, does not pin latest up front, and exhaustion does not establish
+      that missing endpoints exist. Normal validated range APIs are unchanged.
+15. Replace `test-utils`' removed `PanicEngine` with `CountingEngine` ([#4032]).
+    - Supply an inner `Arc<dyn Engine>` and choose `new_no_io` or `new_only_storage_io` as needed.
+      These check delegated handler operations, including evaluation/plan operations, not handler
+      accessor calls. Account for assertion/drop-time checks rather than accessor-time panics.
+
+### 🚀 Features / new APIs
+
+1. Decode built-in Delta actions from struct rows ([#3968])
+2. Add partition-value checks to the internal declarative precommit plan ([#4142])
+3. Serialize safe and strict cast expressions ([#4356])
+4. Recover missing checkpoint hints while preserving the observed/requested tip; fail rather than
+   silently rolling back when required history is unavailable. Fresh snapshots need a complete
+   checkpoint or contiguous original history from zero, not compaction files alone ([#4134])
+5. Execute V1 checkpoint plans with last checkpoint hints ([#4168])
+6. Add experimental `CommitRange::commit_summaries` and `Snapshot::table_state` behind
+   `declarative-cdf-in-dev` (implies `declarative-plans`), not a complete CDF reader. Supply
+   same-table state at `start_version - 1`, or `None` for start zero; unknown facts stay optional
+   ([#4341])
+7. Expose stored add dataChange in scan metadata rows ([#4125])
+8. Implement internal declarative transaction commits; public transactions remain imperative
+   ([#4304])
+9. Detect fields that move to a different parent in SchemaDiff ([#4328])
+10. Expose experimental FFI commit summaries behind `declarative-cdf-in-dev`, which implies
+    `declarative-plans`; this is not complete CDF execution ([#4342])
+11. Support geospatial writes behind `geo-type-in-dev`; geospatial partitions remain unsupported
+    ([#3756])
+12. Recognize released/dev adaptiveMetadata and icebergNativeV4 names for snapshot loading only;
+    recognition does not enable scans or writes ([#3988])
+13. Stream commit file listings from a range builder ([#4386])
+14. Stream grouped Parquet reads through the Hadoop plan executor ([#4439])
+15. Add validated commit discovery with log tails ([#4098])
+16. Add internal AMT `clusteringProvider` decoding groundwork; production table metadata field-ID
+    wiring remains pending (#4049) ([#4061])
+17. Add typed map expressions ([#4343])
+18. Support empty clustering keys. With `internal-api`, extend CREATE clustering system metadata
+    through `transform_clustering_metadata`, preserving physical keys and their order ([#4099])
+19. Let opaque predicates skip files with collation bounds ([#4009])
+20. Report declarative checkpoint write metrics ([#4353])
+21. Add physical options to single-file parquet writes ([#4335])
+22. Report `snapshot.publish` metrics ([#4361])
+23. Add a null-safe, unique-key `InnerJoin` plan operator under `declarative-plans` ([#4263])
+24. Add FFI `snapshot_compact_log` under `declarative-plans`; requires an engine plan executor
+    ([#4360])
+25. Add ungated `delta_kernel::file_namer::FileNamer`, shared by writers and executor tasks
+    ([#4339])
+26. Relax cross-file ordering for ParquetHandler::read_parquet_files ([#4444])
+27. Trace checkpoint stats projection for file listings ([#4388])
+28. Expose typed collation statistics schemas ([#4253]). Connectors compute collation bounds and
+    conservative opaque rewrites; built-in comparisons stay binary. Bounds are not output
+    `stats_parsed` or declarative metadata-plan pruning.
+29. Add unity catalog table-loading client trait ([#4450])
+30. Migrate transaction validation failures to delta errors ([#4261])
+31. Return aggregate statistics from WriteJson ([#4431])
+32. Classify confirmed uc commit version conflicts ([#4346])
+33. Discover filesystem winning commits; the new committer method defaults to unsupported and
+    does not automatically rebase or retry a transaction ([#4347])
+34. Add ungated `WinningCommit` / `WinningCommits` root exports and UC winning-commit discovery
+    ([#4467])
+35. Add clustering-provider validation to the internal declarative precommit path ([#4420])
+36. Add `with_schema` behind `schema-diff` for mapped target schemas retaining every existing
+    column/ID; support reorder and nullability relaxation ([#4329]). Accept nullable column
+    additions with caller-supplied fresh mapping IDs and physical names, raising `maxColumnId`.
+    Drops, renames, type changes, and defaults or generated annotations on added fields remain
+    unsupported. Callers must avoid historically used physical names; Kernel checks only the
+    current schema and row-tracking names ([#4465])
+37. With `default-engine-base`, share an FFI runtime using `get_multithreaded_task_executor` and
+    `builder_with_task_executor`. Retain the executor through configured builders, engines, and
+    derived handles, then `free_task_executor` at controlled shutdown. The last runtime-reference
+    release must occur off executor threads and outside any Tokio async context ([#4251])
+38. Decode `FileMeta` from `StructData` / `Scalar`, with an ungated `ToSchema` implementation.
+    Its field is `lastModified`; rename plan output's `last_modified` before typed decoding
+    ([#3976])
+39. Support opt-in `#[schema_snake_case]` across schema/struct-data derives; default camelCase is
+    unchanged ([#4233]). Reverse derive accepts `#[allow_null_container_values]` for dropping null
+    entries from native non-null-valued string maps, preserving absent optional maps. Typed engine
+    rows can retain null string-map values when the native value type permits them ([#3968]).
+
+### 🐛 Bug Fixes
+
+1. Preserve native errors for compacted snapshot hints ([#4363])
+2. Read the footer of classic-named checkpoints ([#4384])
+3. Parse column mapping mode case-insensitively ([#4379])
+4. Catch panics in remaining fallible FFI exports ([#4451])
+5. Inherit a null AMT leaf firstRowId only for live entries ([#4106])
+6. Classify empty history listings as missing paths ([#4403])
+7. Use snake_case parquet field names for AMT content entries ([#4233])
+8. Use checked sum in incremental CRC file count / bytes ([#4366])
+9. Return one IN result per row for a literal in a literal array ([#4364])
+
+### 📚 Documentation
+
+1. Clarify input guarantees for kernel-produced plans ([#4355])
+2. Fix timestamp literal documentation [NFC]  ([#4144])
+3. Clarify API naming and rustdoc conventions ([#4498])
+
+### ⚡ Performance
+
+1. Skip building the variant schema for non-variant parquet fields ([#4434])
+2. Skip filtering when CASE WHEN selects all remaining rows ([#4436])
+3. Build one AMT leaf entry converter per read ([#4438])
+
+### 🚜 Refactor
+
+1. Consume typed plan outputs in checkpoint and precommit ([#3976])
+2. Move declarative transactions into module directory ([#4362])
+3. Bundle checkpoint read options into CheckpointReadOptions ([#3857])
+4. Remove ScopedPlanExecutor and clarify lifetime management ([#4445])
+5. Consolidate unity catalog rest clients ([#4344])
+6. Remove cross-file order assumption from AMT leaf reader ([#4442])
+7. Use nullable type descriptors across FFI ([#3991])
+8. Ignore AMT manifest deletion vector positions past the leaf end ([#4426])
+9. Mark manifest DV removals and select AMT entries with expressions ([#3893])
+10. Extract retention interval parsing ([#4483])
+11. Describe AMT root and leaf manifest reads with one ManifestKind ([#4181])
+12. Rename the types of SchemaDiff ([#4411])
+13. Pass engines to declarative committers; see the migration guidance above ([#4502])
+
+### 🧪 Testing
+
+1. Add CountingEngine and remove PanicEngine ([#4032])
+
+### ⚙️ Chores/CI
+
+1. Import the unified kernel to this repository ([#4358])
+2. Enable verified merge queue result reuse ([#4423])
+3. Add error validity reviewer to kernel ai review ([#4377])
+4. Remove two-phase distributed log replay ([#4469])
+5. Introduce ast-grep for local lint fixes ([#4479])
+6. Add ast-grep rewrite for test error assertions ([#4496])
+7. Add Unified Kernel JMH benchmark suite ([#4499])
+8. Route incremental review patches by role and report input sizes ([#4506])
+9. Prioritize AI review history and report omitted findings ([#4507])
+10. Select trusted review guidance from changed paths ([#4508])
+11. Add opt-in verification of resolved AI review feedback before automated approval ([#4257])
+12. Run Unified Kernel JMH benchmarks alongside Rust from `/bench`, with combined regression
+    reporting ([#4501])
+
+
+[#4032]: https://github.com/delta-io/delta-kernel-rs/pull/4032
+[#4257]: https://github.com/delta-io/delta-kernel-rs/pull/4257
+[#3968]: https://github.com/delta-io/delta-kernel-rs/pull/3968
+[#3976]: https://github.com/delta-io/delta-kernel-rs/pull/3976
+[#4358]: https://github.com/delta-io/delta-kernel-rs/pull/4358
+[#4142]: https://github.com/delta-io/delta-kernel-rs/pull/4142
+[#4362]: https://github.com/delta-io/delta-kernel-rs/pull/4362
+[#4356]: https://github.com/delta-io/delta-kernel-rs/pull/4356
+[#4363]: https://github.com/delta-io/delta-kernel-rs/pull/4363
+[#4134]: https://github.com/delta-io/delta-kernel-rs/pull/4134
+[#4168]: https://github.com/delta-io/delta-kernel-rs/pull/4168
+[#4341]: https://github.com/delta-io/delta-kernel-rs/pull/4341
+[#4125]: https://github.com/delta-io/delta-kernel-rs/pull/4125
+[#4355]: https://github.com/delta-io/delta-kernel-rs/pull/4355
+[#4304]: https://github.com/delta-io/delta-kernel-rs/pull/4304
+[#4384]: https://github.com/delta-io/delta-kernel-rs/pull/4384
+[#4144]: https://github.com/delta-io/delta-kernel-rs/pull/4144
+[#3857]: https://github.com/delta-io/delta-kernel-rs/pull/3857
+[#4328]: https://github.com/delta-io/delta-kernel-rs/pull/4328
+[#4342]: https://github.com/delta-io/delta-kernel-rs/pull/4342
+[#3756]: https://github.com/delta-io/delta-kernel-rs/pull/3756
+[#3988]: https://github.com/delta-io/delta-kernel-rs/pull/3988
+[#4386]: https://github.com/delta-io/delta-kernel-rs/pull/4386
+[#4439]: https://github.com/delta-io/delta-kernel-rs/pull/4439
+[#4379]: https://github.com/delta-io/delta-kernel-rs/pull/4379
+[#4451]: https://github.com/delta-io/delta-kernel-rs/pull/4451
+[#4106]: https://github.com/delta-io/delta-kernel-rs/pull/4106
+[#4098]: https://github.com/delta-io/delta-kernel-rs/pull/4098
+[#4445]: https://github.com/delta-io/delta-kernel-rs/pull/4445
+[#4061]: https://github.com/delta-io/delta-kernel-rs/pull/4061
+[#4344]: https://github.com/delta-io/delta-kernel-rs/pull/4344
+[#4343]: https://github.com/delta-io/delta-kernel-rs/pull/4343
+[#4423]: https://github.com/delta-io/delta-kernel-rs/pull/4423
+[#4099]: https://github.com/delta-io/delta-kernel-rs/pull/4099
+[#4377]: https://github.com/delta-io/delta-kernel-rs/pull/4377
+[#4009]: https://github.com/delta-io/delta-kernel-rs/pull/4009
+[#4353]: https://github.com/delta-io/delta-kernel-rs/pull/4353
+[#4403]: https://github.com/delta-io/delta-kernel-rs/pull/4403
+[#4335]: https://github.com/delta-io/delta-kernel-rs/pull/4335
+[#4361]: https://github.com/delta-io/delta-kernel-rs/pull/4361
+[#4263]: https://github.com/delta-io/delta-kernel-rs/pull/4263
+[#4434]: https://github.com/delta-io/delta-kernel-rs/pull/4434
+[#4233]: https://github.com/delta-io/delta-kernel-rs/pull/4233
+[#4360]: https://github.com/delta-io/delta-kernel-rs/pull/4360
+[#4339]: https://github.com/delta-io/delta-kernel-rs/pull/4339
+[#4442]: https://github.com/delta-io/delta-kernel-rs/pull/4442
+[#4444]: https://github.com/delta-io/delta-kernel-rs/pull/4444
+[#3991]: https://github.com/delta-io/delta-kernel-rs/pull/3991
+[#4469]: https://github.com/delta-io/delta-kernel-rs/pull/4469
+[#4388]: https://github.com/delta-io/delta-kernel-rs/pull/4388
+[#4436]: https://github.com/delta-io/delta-kernel-rs/pull/4436
+[#4426]: https://github.com/delta-io/delta-kernel-rs/pull/4426
+[#4253]: https://github.com/delta-io/delta-kernel-rs/pull/4253
+[#4450]: https://github.com/delta-io/delta-kernel-rs/pull/4450
+[#3893]: https://github.com/delta-io/delta-kernel-rs/pull/3893
+[#4261]: https://github.com/delta-io/delta-kernel-rs/pull/4261
+[#4431]: https://github.com/delta-io/delta-kernel-rs/pull/4431
+[#4346]: https://github.com/delta-io/delta-kernel-rs/pull/4346
+[#4366]: https://github.com/delta-io/delta-kernel-rs/pull/4366
+[#4347]: https://github.com/delta-io/delta-kernel-rs/pull/4347
+[#4467]: https://github.com/delta-io/delta-kernel-rs/pull/4467
+[#4420]: https://github.com/delta-io/delta-kernel-rs/pull/4420
+[#4438]: https://github.com/delta-io/delta-kernel-rs/pull/4438
+[#4483]: https://github.com/delta-io/delta-kernel-rs/pull/4483
+[#4364]: https://github.com/delta-io/delta-kernel-rs/pull/4364
+[#4479]: https://github.com/delta-io/delta-kernel-rs/pull/4479
+[#4496]: https://github.com/delta-io/delta-kernel-rs/pull/4496
+[#4499]: https://github.com/delta-io/delta-kernel-rs/pull/4499
+[#4506]: https://github.com/delta-io/delta-kernel-rs/pull/4506
+[#4329]: https://github.com/delta-io/delta-kernel-rs/pull/4329
+[#4507]: https://github.com/delta-io/delta-kernel-rs/pull/4507
+[#4508]: https://github.com/delta-io/delta-kernel-rs/pull/4508
+[#4465]: https://github.com/delta-io/delta-kernel-rs/pull/4465
+[#4501]: https://github.com/delta-io/delta-kernel-rs/pull/4501
+[#4181]: https://github.com/delta-io/delta-kernel-rs/pull/4181
+[#4411]: https://github.com/delta-io/delta-kernel-rs/pull/4411
+[#4251]: https://github.com/delta-io/delta-kernel-rs/pull/4251
+[#4502]: https://github.com/delta-io/delta-kernel-rs/pull/4502
+[#4498]: https://github.com/delta-io/delta-kernel-rs/pull/4498
+
+
 ## [v0.31.0](https://github.com/delta-io/delta-kernel-rs/tree/v0.31.0/) (2026-12-04)
 
 [Full Changelog](https://github.com/delta-io/delta-kernel-rs/compare/v0.30.0...v0.31.0)
