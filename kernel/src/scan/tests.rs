@@ -15,6 +15,7 @@ use url::Url;
 use super::*;
 use crate::actions::{
     MAX_VALUES, METADATA_NAME, MIN_VALUES, NULL_COUNT, NUM_RECORDS, PROTOCOL_NAME, STATS_PARSED,
+    get_all_actions_schema,
 };
 use crate::arrow::array::{Array, AsArray, BooleanArray, Int64Array, StringArray, StructArray};
 use crate::arrow::compute::filter_record_batch;
@@ -37,6 +38,7 @@ use crate::parquet::arrow::arrow_writer::ArrowWriter;
 use crate::scan::data_skipping::{all_referenced_columns, as_checkpoint_skipping_predicate};
 use crate::scan::state::ScanFile;
 use crate::scan::state_info::tests::get_state_info_with_stats;
+use crate::scan::transform_spec::parse_partition_value_raw;
 use crate::schema::{
     self, ColumnMetadataKey, DataType, MetadataColumnSpec, StructField, StructType, schema,
     schema_ref,
@@ -864,7 +866,7 @@ async fn scan_metadata_preserves_stored_add_data_change(
         ])
         .collect();
     if with_checkpoint {
-        let schema = crate::actions::get_all_actions_schema()
+        let schema = get_all_actions_schema()
             .project(&[PROTOCOL_NAME, METADATA_NAME, ADD_NAME])
             .unwrap();
         let checkpoint = parse_json_impl(&StringArray::from(version_0), schema).unwrap();
@@ -1228,7 +1230,7 @@ fn test_get_partition_value() {
     ];
 
     for (raw, data_type, expected) in &cases {
-        let value = crate::scan::transform_spec::parse_partition_value_raw(
+        let value = parse_partition_value_raw(
             Some(&raw.to_string()),
             &DataType::Primitive(data_type.clone()),
         )

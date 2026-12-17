@@ -18,6 +18,8 @@ use unity_catalog_delta_client_api::{
     UpdateTableRequest as ClientUpdateTableRequest,
 };
 
+#[cfg(test)]
+use crate::TryFromStringSlice as CrateTryFromStringSlice;
 use crate::error::{ErrorAllocators, ExternResult, IntoExternResult as _};
 use crate::panic::catch_panic;
 use crate::transaction::MutableCommitter;
@@ -334,9 +336,8 @@ pub(crate) mod tests {
         let table_id = unsafe { String::try_from_slice(&request.table_id).unwrap() };
 
         if let OptionalValue::Some(commit_info) = request.commit_info {
-            let file_name = unsafe {
-                crate::TryFromStringSlice::try_from_slice(&commit_info.file_name).unwrap()
-            };
+            let file_name =
+                unsafe { CrateTryFromStringSlice::try_from_slice(&commit_info.file_name).unwrap() };
             context.last_staged_filename = Some(file_name);
         }
         context.last_commit_table_id = Some(table_id.clone());

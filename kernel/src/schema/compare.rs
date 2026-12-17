@@ -290,7 +290,8 @@ mod tests {
         Error, SchemaComparison, SchemaComparisonResult, schemas_identical,
     };
     use crate::schema::{
-        ArrayType, CheckpointFieldKind, DataType, MapType, PrimitiveType, StructField, schema,
+        ArrayType, CheckpointFieldKind, DataType, MapType, PrimitiveType, StructField,
+        StructType as SchemaStructType, schema,
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -685,7 +686,7 @@ mod tests {
         false, true
     )]
     fn schema_comparison_checks_field_order_and_metadata(
-        #[case] other: crate::schema::StructType,
+        #[case] other: SchemaStructType,
         #[case] expected: bool,
         #[case] expected_ignoring_metadata: bool,
     ) {

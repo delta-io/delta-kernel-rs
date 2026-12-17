@@ -30,7 +30,11 @@ use delta_kernel::{KernelError, KernelResult, Predicate};
 
 use super::opaque_eval::{COpaqueEvalCallbacks, FfiOpaqueEvalCallbacks};
 use crate::engine_data::ArrowFFIData;
+#[cfg(test)]
+use crate::error::EngineExecError;
 use crate::error::EngineExecResult;
+#[cfg(test)]
+use crate::error::FFIKernelError;
 use crate::kernel_string_slice;
 
 // === FfiOpaquePredicateOp ===================================================
@@ -650,8 +654,8 @@ mod tests {
             out: *mut EngineExecResult<ArrowFFIData>,
         ) {
             let _ = unsafe { take_ffi_record_batch(args_in) };
-            let err = crate::error::EngineExecError {
-                etype: crate::error::FFIKernelError::GenericError,
+            let err = EngineExecError {
+                etype: FFIKernelError::GenericError,
                 message: Box::new("boom from engine".to_string()).into(),
             };
             unsafe { *out = EngineExecResult::Failure(err) };

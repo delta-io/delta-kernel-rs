@@ -28,7 +28,9 @@ use crate::engine::arrow_data::ArrowEngineData;
 use crate::object_store::local::LocalFileSystem;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
-use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
+use crate::object_store::{DynObjectStore, Error, ObjectStoreExt as _, PutMode, PutOptions};
+#[cfg(feature = "declarative-plans")]
+use crate::plans::PlanExecutor;
 use crate::{
     Engine, EvaluationHandler, FileMeta, JsonHandler, KernelError, KernelResult,
     KernelResultIterator, ParquetHandler, PredicateRef, SchemaRef, StorageHandler,
@@ -142,7 +144,7 @@ impl Engine for SyncEngine {
     }
 
     #[cfg(feature = "declarative-plans")]
-    fn plan_executor(&self) -> Option<Arc<dyn crate::plans::PlanExecutor>> {
+    fn plan_executor(&self) -> Option<Arc<dyn PlanExecutor>> {
         Some(self.plan_executor.clone())
     }
 }
@@ -243,18 +245,16 @@ pub(super) fn put_bytes(
     }
     let (store, _, object_path) = resolve_scope(default_store, location)?;
     let opts = if overwrite {
-        crate::object_store::PutOptions::default()
+        PutOptions::default()
     } else {
-        crate::object_store::PutOptions {
-            mode: crate::object_store::PutMode::Create,
+        PutOptions {
+            mode: PutMode::Create,
             ..Default::default()
         }
     };
     futures::executor::block_on(store.put_opts(&object_path, data.into(), opts)).map_err(|e| {
         match e {
-            crate::object_store::Error::AlreadyExists { .. } => {
-                KernelError::FileAlreadyExists(location.to_string())
-            }
+            Error::AlreadyExists { .. } => KernelError::FileAlreadyExists(location.to_string()),
             other => KernelError::generic(other.to_string()),
         }
     })?;

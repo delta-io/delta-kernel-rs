@@ -13,6 +13,8 @@ use std::sync::Arc;
 use tracing::{Dispatch, Level};
 use url::Url;
 
+#[cfg(test)]
+use crate::KernelError;
 use crate::metrics::events::emit_json_read_completed;
 use crate::metrics::{MetricId, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
@@ -226,10 +228,10 @@ mod tests {
             _predicate: Option<PredicateRef>,
         ) -> KernelResult<FileDataReadResultIterator> {
             if self.read_error {
-                return Err(crate::KernelError::generic("read failed"));
+                return Err(KernelError::generic("read failed"));
             }
             if self.batch_error {
-                return Ok(Box::new(std::iter::once(Err(crate::KernelError::generic(
+                return Ok(Box::new(std::iter::once(Err(KernelError::generic(
                     "batch failed",
                 )))));
             }
@@ -254,9 +256,8 @@ mod tests {
             _data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
             _overwrite: bool,
         ) -> KernelResult<FileSize> {
-            self.write_size.ok_or_else(|| {
-                crate::KernelError::generic("StubJsonHandler does not support writes")
-            })
+            self.write_size
+                .ok_or_else(|| KernelError::generic("StubJsonHandler does not support writes"))
         }
     }
 

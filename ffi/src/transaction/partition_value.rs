@@ -14,6 +14,8 @@ use delta_kernel::expressions::Scalar;
 use delta_kernel_ffi_macros::handle_descriptor;
 
 use crate::error::{ExternResult, IntoExternResult};
+#[cfg(test)]
+use crate::free_engine;
 use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::{FfiTypeDescriptor, KernelStringSlice, SharedExternEngine, TryFromStringSlice};
@@ -614,7 +616,7 @@ mod tests {
 
             unsafe {
                 free_partition_value_map(map);
-                crate::free_engine(engine);
+                free_engine(engine);
             }
         }
 
@@ -675,7 +677,7 @@ mod tests {
 
             unsafe {
                 free_partition_value_map(map);
-                crate::free_engine(engine);
+                free_engine(engine);
             }
         }
     }

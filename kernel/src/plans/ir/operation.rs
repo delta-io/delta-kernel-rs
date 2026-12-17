@@ -7,6 +7,7 @@ use bytes::Bytes;
 use url::Url;
 
 use super::plan::Plan;
+use crate::plans::proto::operation::Operation as OperationOperation;
 use crate::{FileMeta, FileSlice};
 
 /// Represents a set of instructions that the
@@ -27,7 +28,7 @@ impl Operation {
     /// Serializes this [`Operation`] into its proto wire representation.
     pub fn to_proto_bytes(&self) -> Vec<u8> {
         use prost::Message as _;
-        crate::plans::proto::operation::Operation::from(self).encode_to_vec()
+        OperationOperation::from(self).encode_to_vec()
     }
 }
 

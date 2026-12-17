@@ -52,7 +52,7 @@ use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{Operation, TableFeature};
 use crate::table_properties::{
-    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, TableProperties,
 };
 use crate::utils::{require, try_parse_uri};
 use crate::{Engine, Error, KernelError, KernelResult, KernelResultIterator, Result, Version};
@@ -467,9 +467,7 @@ impl TableChanges {
             })
     }
 
-    fn row_tracking_table_properties(
-        &self,
-    ) -> KernelResult<&crate::table_properties::TableProperties> {
+    fn row_tracking_table_properties(&self) -> KernelResult<&TableProperties> {
         require!(
             self.mode == CdfMode::RowTracking,
             KernelError::unsupported(

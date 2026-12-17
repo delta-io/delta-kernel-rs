@@ -1,7 +1,11 @@
 use delta_kernel::KernelResult;
 use delta_kernel::snapshot::{Snapshot, SnapshotReader};
 
+#[cfg(test)]
+use crate::Handle as CrateHandle;
 use crate::error::{ExternResult, IntoExternResult};
+#[cfg(test)]
+use crate::ffi_test_utils::install_thread_local_metrics_reporter;
 use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::{
@@ -422,7 +426,7 @@ mod tests {
         // dispatchers even when another test thread has no local subscriber.
         let _dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
         let reporter = Arc::new(test_utils::CapturingReporter::default());
-        let _guard = crate::ffi_test_utils::install_thread_local_metrics_reporter(reporter.clone());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let snapshot =
             unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
 
@@ -603,8 +607,8 @@ mod tests {
     /// Drive `visit_clustering_columns`, collecting every visited column. Returns the count the
     /// FFI symbol reported alongside the visited descriptors.
     unsafe fn collect_clustering_columns(
-        snapshot: &crate::Handle<crate::SharedSnapshot>,
-        engine: &crate::Handle<crate::SharedExternEngine>,
+        snapshot: &CrateHandle<SharedSnapshot>,
+        engine: &CrateHandle<SharedExternEngine>,
     ) -> (Option<usize>, Vec<VisitedColumn>) {
         let collected: Box<Vec<VisitedColumn>> = Box::default();
         let collected_ptr = Box::into_raw(collected);
@@ -643,10 +647,7 @@ mod tests {
         clustering_feature: bool,
         domain_config: Option<&str>,
         follow_up_commits: &[serde_json::Value],
-    ) -> (
-        crate::Handle<crate::SharedExternEngine>,
-        crate::Handle<crate::SharedSnapshot>,
-    ) {
+    ) -> (CrateHandle<SharedExternEngine>, CrateHandle<SharedSnapshot>) {
         let storage = Arc::new(InMemory::new());
         let engine = DefaultEngineBuilder::new(storage.clone()).build();
         let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);

@@ -1,0 +1,46 @@
+id: crate-path-import
+valid:
+  - |
+    use crate::module::Item;
+    use crate::module::{First, Second};
+  - |
+    mod nested {
+        use crate::module::Item;
+    }
+  - |
+    pub(crate) fn visible_to_crate() {}
+    pub(in crate::parent) fn visible_to_parent() {}
+  - |
+    macro_rules! hygienic {
+        () => {{ $crate::module::call() }};
+    }
+  - |
+    macro_call!(crate::module::tokens_are_not_parsed());
+  - |
+    fn string_is_not_a_path() {
+        let _ = "crate::module::Item";
+    }
+invalid:
+  - |
+    fn expression_path() {
+        crate::module::call();
+    }
+  - |
+    fn associated_item_path() {
+        let _ = crate::module::Item::VALUE;
+    }
+  - |
+    type Alias = crate::module::Type;
+  - |
+    struct Wrapper(crate::module::Type);
+  - |
+    fn trait_bound<T: crate::module::Trait>() {}
+  - |
+    fn local_import() {
+        use crate::module::Item;
+        let _ = Item;
+    }
+  - |
+    fn invoke_macro() {
+        crate::module::my_macro!();
+    }

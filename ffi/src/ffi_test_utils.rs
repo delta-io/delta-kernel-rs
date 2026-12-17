@@ -20,16 +20,20 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::error::allocation::{DeltaErrorInfo, KernelErrorInfo};
 use crate::error::{AllocateError, ErrorAllocators, ExternResult, FFIKernelError};
+use crate::handle::Handle;
 #[cfg(test)]
 use crate::{
-    ExternEngine, SharedExternEngine, SharedSnapshot, engine_to_handle, free_snapshot,
-    get_snapshot_builder, kernel_string_slice, snapshot_builder_build,
+    ExternEngine, engine_to_handle, free_snapshot, get_snapshot_builder, kernel_string_slice,
+    snapshot_builder_build,
     transaction::{
         ExclusiveUpdateTableTransaction, KernelUpdateTableOperation, new_update_table_txn_builder,
         update_table_txn_builder_build,
     },
 };
-use crate::{KernelBytesSlice, KernelStringSlice, NullableCvoid, TryFromStringSlice};
+use crate::{
+    KernelBytesSlice, KernelStringSlice, NullableCvoid, SharedExternEngine, SharedSnapshot,
+    TryFromStringSlice,
+};
 
 /// Capture metrics locally without claiming the global subscriber used by the FFI callbacks.
 pub(crate) fn install_thread_local_metrics_reporter(
@@ -141,7 +145,7 @@ impl ExternEngine for ErrorOnlyExternEngine {
 }
 
 /// Return a lightweight engine handle for tests that only exercise FFI error allocation.
-pub(crate) fn error_only_engine_handle() -> crate::handle::Handle<SharedExternEngine> {
+pub(crate) fn error_only_engine_handle() -> Handle<SharedExternEngine> {
     let engine: Arc<dyn ExternEngine> = Arc::new(ErrorOnlyExternEngine {
         error_allocators: TEST_ERROR_ALLOCATORS,
     });
@@ -152,8 +156,8 @@ pub(crate) fn error_only_engine_handle() -> crate::handle::Handle<SharedExternEn
 #[cfg(test)]
 pub(crate) unsafe fn build_snapshot(
     path: KernelStringSlice,
-    engine: crate::handle::Handle<SharedExternEngine>,
-) -> crate::handle::Handle<SharedSnapshot> {
+    engine: Handle<SharedExternEngine>,
+) -> Handle<SharedSnapshot> {
     let builder = ok_or_panic(unsafe { get_snapshot_builder(path, engine) });
     ok_or_panic(unsafe { snapshot_builder_build(builder) })
 }
@@ -168,8 +172,8 @@ pub(crate) unsafe fn build_snapshot(
 #[cfg(test)]
 pub(crate) unsafe fn build_update_table_txn(
     path: KernelStringSlice,
-    engine: crate::handle::Handle<SharedExternEngine>,
-) -> ExternResult<crate::handle::Handle<ExclusiveUpdateTableTransaction>> {
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let snapshot = unsafe { build_snapshot(path, engine.shallow_copy()) };
     let engine_info = "test-engine/1.0";
     let builder = ok_or_panic(unsafe {
@@ -192,7 +196,7 @@ pub(crate) unsafe fn build_update_table_txn(
 #[cfg(test)]
 pub(crate) fn engine_handle_for_store(
     store: Arc<delta_kernel::object_store::DynObjectStore>,
-) -> crate::handle::Handle<SharedExternEngine> {
+) -> Handle<SharedExternEngine> {
     let engine = DefaultEngineBuilder::new(store).build();
     engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS)
 }
@@ -202,10 +206,7 @@ pub(crate) fn engine_handle_for_store(
 #[cfg(test)]
 pub(crate) async fn setup_snapshot(
     commit_data: String,
-) -> KernelResult<(
-    crate::handle::Handle<crate::SharedExternEngine>,
-    crate::handle::Handle<crate::SharedSnapshot>,
-)> {
+) -> KernelResult<(Handle<SharedExternEngine>, Handle<SharedSnapshot>)> {
     let table_root = "memory:///";
     let storage = Arc::new(InMemory::new());
     add_commit(table_root, storage.as_ref(), 0, commit_data).await?;

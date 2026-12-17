@@ -1,0 +1,60 @@
+id: crate-path-import
+snapshots:
+  ? |
+    fn associated_item_path() {
+        let _ = crate::module::Item::VALUE;
+    }
+  : labels:
+    - source: crate::module::Item::VALUE
+      style: primary
+      start: 40
+      end: 66
+  ? |
+    fn expression_path() {
+        crate::module::call();
+    }
+  : labels:
+    - source: crate::module::call
+      style: primary
+      start: 27
+      end: 46
+  ? |
+    fn invoke_macro() {
+        crate::module::my_macro!();
+    }
+  : labels:
+    - source: crate::module::my_macro
+      style: primary
+      start: 24
+      end: 47
+  ? |
+    fn local_import() {
+        use crate::module::Item;
+        let _ = Item;
+    }
+  : labels:
+    - source: crate::module::Item
+      style: primary
+      start: 28
+      end: 47
+  ? |
+    fn trait_bound<T: crate::module::Trait>() {}
+  : labels:
+    - source: crate::module::Trait
+      style: primary
+      start: 18
+      end: 38
+  ? |
+    struct Wrapper(crate::module::Type);
+  : labels:
+    - source: crate::module::Type
+      style: primary
+      start: 15
+      end: 34
+  ? |
+    type Alias = crate::module::Type;
+  : labels:
+    - source: crate::module::Type
+      style: primary
+      start: 13
+      end: 32

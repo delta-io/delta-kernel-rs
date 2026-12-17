@@ -96,10 +96,7 @@ fn validate_stats_schema_alignment(
         }
 
         match (logical_field.data_type(), physical_field.data_type()) {
-            (
-                crate::schema::DataType::Struct(logical),
-                crate::schema::DataType::Struct(physical),
-            ) => {
+            (DataType::Struct(logical), DataType::Struct(physical)) => {
                 validate_stats_schema_alignment(logical, physical, &field_path)?;
             }
             (logical, physical) if logical == physical => {}
@@ -1529,17 +1526,20 @@ mod test {
     use crate::scan::state_info::StateInfo;
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::{
-        ColumnMetadataKey, ColumnName, DataType, MetadataValue, SchemaRef, StructField,
-        column_name, schema, schema_ref,
+        ColumnMetadataKey as SchemaColumnMetadataKey, ColumnName, DataType,
+        MetadataValue as SchemaMetadataValue, SchemaRef, StructField, column_name, schema,
+        schema_ref,
     };
     use crate::table_features::{
         ColumnMappingMode, FeatureType, Operation, TABLE_FEATURES_MIN_READER_VERSION,
         TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
     };
     use crate::table_properties::{
-        ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
-        ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-        ENABLE_ROW_TRACKING, ENABLE_VARIANT_SHREDDING, TableProperties,
+        APPEND_ONLY, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
+        ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4,
+        ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, ENABLE_VARIANT_SHREDDING,
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
+        TableProperties,
     };
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -1581,8 +1581,8 @@ mod test {
     fn collated_schema_requires_feature_on_snapshot_load(#[case] feature: TableFeature) {
         let annotated = schema! {
             (StructField::nullable("value", DataType::STRING).with_metadata([(
-                ColumnMetadataKey::Collations.as_ref(),
-                MetadataValue::Other(serde_json::json!({ "value": "test.ASCII_CI" })),
+                SchemaColumnMetadataKey::Collations.as_ref(),
+                SchemaMetadataValue::Other(serde_json::json!({ "value": "test.ASCII_CI" })),
             )])),
         };
         assert_schema_feature_validation(
@@ -2215,8 +2215,6 @@ mod test {
 
     #[test]
     fn dv_supported_not_enabled() {
-        use crate::table_properties::ENABLE_CHANGE_DATA_FEED;
-
         let table_config = MockTableConfigurationBuilder::new()
             .with_properties([(ENABLE_CHANGE_DATA_FEED, "true")])
             .with_protocol(
@@ -2231,8 +2229,6 @@ mod test {
 
     #[test]
     fn dv_enabled() {
-        use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS};
-
         let table_config = MockTableConfigurationBuilder::new()
             .with_properties([
                 (ENABLE_CHANGE_DATA_FEED, "true"),
@@ -2307,7 +2303,6 @@ mod test {
     fn write_with_cdf() {
         use TableFeature::*;
 
-        use crate::table_properties::{APPEND_ONLY, ENABLE_CHANGE_DATA_FEED};
         let cases = [
             (
                 // Writing to CDF-enabled table is supported for writes
@@ -2411,8 +2406,6 @@ mod test {
     }
     #[test]
     fn ict_enabled_from_table_creation() {
-        use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
-
         let table_config = MockTableConfigurationBuilder::new()
             .with_properties([(ENABLE_IN_COMMIT_TIMESTAMPS, "true")])
             .with_protocol(
@@ -2433,11 +2426,6 @@ mod test {
     }
     #[test]
     fn ict_supported_and_enabled() {
-        use crate::table_properties::{
-            ENABLE_IN_COMMIT_TIMESTAMPS, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
-            IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
-        };
-
         let table_config = MockTableConfigurationBuilder::new()
             .with_properties([
                 (ENABLE_IN_COMMIT_TIMESTAMPS, "true"),
@@ -2462,10 +2450,6 @@ mod test {
     }
     #[test]
     fn ict_enabled_with_partial_enablement_info() {
-        use crate::table_properties::{
-            ENABLE_IN_COMMIT_TIMESTAMPS, IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
-        };
-
         let table_config = MockTableConfigurationBuilder::new()
             .with_properties([
                 (ENABLE_IN_COMMIT_TIMESTAMPS, "true"),
@@ -2516,8 +2500,6 @@ mod test {
     }
     #[test]
     fn dv_not_supported() {
-        use crate::table_properties::ENABLE_CHANGE_DATA_FEED;
-
         let table_config = MockTableConfigurationBuilder::new()
             .with_properties([(ENABLE_CHANGE_DATA_FEED, "true")])
             .with_protocol(
@@ -2535,8 +2517,6 @@ mod test {
 
     #[test]
     fn test_try_new_from() {
-        use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS};
-
         let table_config = MockTableConfigurationBuilder::new()
             .with_properties([(ENABLE_CHANGE_DATA_FEED, "true")])
             .with_protocol(
@@ -2936,8 +2916,6 @@ mod test {
 
     #[test]
     fn test_is_feature_enabled_with_property_check() {
-        use crate::table_properties::APPEND_ONLY;
-
         let feature = TableFeature::AppendOnly;
 
         // Test when property check fails - should be supported but not enabled
@@ -3539,7 +3517,6 @@ mod test {
         // data file reading. But the physical stats schema must NOT contain these field IDs
         // because stats are read from JSON commit files or checkpoint Parquet files, neither of
         // which use parquet field IDs.
-        use crate::schema::{ColumnMetadataKey, MetadataValue};
 
         let schema = schema_with_column_mapping();
         let config = MockTableConfigurationBuilder::new()
@@ -3571,7 +3548,7 @@ mod test {
         for field in inner.fields() {
             assert!(
                 field
-                    .get_config_value(&ColumnMetadataKey::ParquetFieldId)
+                    .get_config_value(&SchemaColumnMetadataKey::ParquetFieldId)
                     .is_none(),
                 "Physical stats schema field '{}' should not have ParquetFieldId metadata",
                 field.name()
@@ -3584,8 +3561,8 @@ mod test {
         let data_field = physical_data.field("phys_col_a").unwrap();
         assert!(
             matches!(
-                data_field.get_config_value(&ColumnMetadataKey::ParquetFieldId),
-                Some(MetadataValue::Number(_))
+                data_field.get_config_value(&SchemaColumnMetadataKey::ParquetFieldId),
+                Some(SchemaMetadataValue::Number(_))
             ),
             "make_physical should inject ParquetFieldId for data schemas in Id mode"
         );
@@ -4604,8 +4581,8 @@ mod test {
     fn test_iceberg_native_v4_with_invariants_enabled() {
         let mut field = StructField::nullable("value", DataType::INTEGER);
         field.metadata.insert(
-            crate::schema::ColumnMetadataKey::Invariants.as_ref().into(),
-            crate::schema::MetadataValue::String(
+            SchemaColumnMetadataKey::Invariants.as_ref().into(),
+            SchemaMetadataValue::String(
                 r#"{"expression": {"expression": "value > 0"}}"#.to_string(),
             ),
         );

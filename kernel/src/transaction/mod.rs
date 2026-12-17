@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use delta_kernel_derive::internal_api;
 
+#[cfg(test)]
+use crate::actions::deletion_vector::DeletionVectorStorageType;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{
@@ -19,6 +21,8 @@ use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
+#[cfg(test)]
+use crate::plans::RelationRef;
 use crate::scan::log_replay::STATS_NAME;
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::collation_utils::valid_versioned_collation_identifier;
@@ -32,6 +36,8 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 #[cfg(feature = "check-constraints-in-dev")]
 use crate::table_properties::CheckConstraint;
+#[cfg(test)]
+use crate::unit_test_utils::{setup_column_mapping_txn, validate_physical_schema_column_mapping};
 use crate::utils::{PhantomType, require};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::version_as_i64;
@@ -828,10 +834,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Determines the commit type based on whether this is a create-table operation and whether
     /// the table is catalog-managed.
-    fn determine_commit_type(
-        is_create: bool,
-        table_config: &crate::table_configuration::TableConfiguration,
-    ) -> CommitType {
+    fn determine_commit_type(is_create: bool, table_config: &TableConfiguration) -> CommitType {
         let is_catalog_managed = table_config.is_catalog_managed();
 
         // TODO: Handle UpgradeToCatalogManaged and DowngradeToPathBased when ALTER TABLE
@@ -874,7 +877,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         in_commit_timestamp: Option<i64>,
         new_protocol: Option<Protocol>,
         new_metadata: Option<Metadata>,
-        domain_metadata_changes: Vec<crate::actions::DomainMetadata>,
+        domain_metadata_changes: Vec<DomainMetadata>,
     ) -> KernelResult<CommitMetadata> {
         let log_root = LogRoot::new(self.effective_table_config.table_root().clone())?;
         let is_create = self.is_create_table();
@@ -2057,9 +2060,6 @@ mod tests {
     /// Creates a test deletion vector descriptor with default values (the DV might not exist on
     /// disk)
     fn create_test_dv_descriptor(path_suffix: &str) -> DeletionVectorDescriptor {
-        use crate::actions::deletion_vector::{
-            DeletionVectorDescriptor, DeletionVectorStorageType,
-        };
         DeletionVectorDescriptor {
             storage_type: DeletionVectorStorageType::PersistedRelative,
             path_or_inline_dv: format!("dv_{path_suffix}"),
@@ -3481,7 +3481,7 @@ mod tests {
         let state = helper.new_state(None);
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let schema = schema_ref! { nullable "id": INTEGER };
-        let engine = Arc::new(crate::engine::sync::SyncEngine::new());
+        let engine = Arc::new(SyncEngine::new());
         let mut txn = helper.build_txn(
             create_table(
                 tempdir.path().to_str().expect("valid temp path"),
@@ -3624,10 +3624,10 @@ mod tests {
         #[case] schema: SchemaRef,
         #[case] mode: ColumnMappingMode,
     ) -> Result<()> {
-        let (_engine, txn) = crate::unit_test_utils::setup_column_mapping_txn(schema, mode)?;
+        let (_engine, txn) = setup_column_mapping_txn(schema, mode)?;
         let write_state = txn.write_state().unwrap();
         let write_context = write_state.write_context_builder().build().unwrap();
-        crate::unit_test_utils::validate_physical_schema_column_mapping(
+        validate_physical_schema_column_mapping(
             write_context.logical_data_schema(),
             write_context.physical_data_schema(),
             mode,
@@ -3675,7 +3675,7 @@ mod tests {
     /// children.
     fn validate_logical_to_physical_transform(mode: ColumnMappingMode) -> Result<()> {
         let schema = test_schema_nested();
-        let (_engine, txn) = crate::unit_test_utils::setup_column_mapping_txn(schema, mode)?;
+        let (_engine, txn) = setup_column_mapping_txn(schema, mode)?;
         let write_state = txn.write_state().unwrap();
         let write_context = write_state.write_context_builder().build().unwrap();
         let logical_schema = write_context.logical_data_schema();
@@ -3855,7 +3855,7 @@ mod tests {
         let state = helper.new_state(None);
         let storage = Arc::new(InMemory::new());
         let table_root = url::Url::parse("memory:///").unwrap();
-        let engine = crate::engine::sync::SyncEngine::new_with_store(storage.clone());
+        let engine = SyncEngine::new_with_store(storage.clone());
 
         // Create a non-catalog-managed table (no catalogManaged feature)
         let actions = [
@@ -3893,7 +3893,7 @@ mod tests {
     ) {
         let state = helper.new_state(None);
         let storage = Arc::new(InMemory::new());
-        let engine = crate::engine::sync::SyncEngine::new_with_store(storage);
+        let engine = SyncEngine::new_with_store(storage);
 
         // Create a non-catalog-managed table using a catalog committer
         let schema = schema_ref! { nullable "id": INTEGER };
@@ -3944,7 +3944,7 @@ mod tests {
         fn commit_declarative(
             &self,
             _engine: &dyn Engine,
-            _actions: Box<dyn Iterator<Item = crate::plans::RelationRef> + '_>,
+            _actions: Box<dyn Iterator<Item = RelationRef> + '_>,
             commit_metadata: CommitMetadata,
         ) -> KernelResult<CommitResponse> {
             *self.captured.lock().unwrap() = Some(commit_metadata.in_commit_timestamp());

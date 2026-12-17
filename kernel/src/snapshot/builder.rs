@@ -12,7 +12,7 @@ use crate::log_segment::{LogSegment, validate_catalog_managed_log_tail};
 use crate::log_segment_files::CheckpointHandling;
 use crate::metrics::events::SNAPSHOT_COMPLETED_SPAN;
 use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
-use crate::path::DELTA_LOG_DIR_WITH_SLASH;
+use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath};
 use crate::snapshot::{SnapshotHint, SnapshotRef};
 use crate::utils::{PhantomType, is_absent_local_path, require, try_parse_uri};
 use crate::{DeltaError, Engine, Error, KernelError, KernelResult, Result, Snapshot, Version};
@@ -513,7 +513,7 @@ impl<Mode> SnapshotBuilder<Mode> {
     fn validate_catalog_managed_build_inputs(
         version: Option<Version>,
         max_catalog_version: Option<Version>,
-        log_tail: &[crate::path::ParsedLogPath],
+        log_tail: &[ParsedLogPath],
     ) -> Result<()> {
         // TODO(#3421): Move this Delta error classification into validate_catalog_managed_log_tail
         // when CommitRangeBuilder::build and its callers migrate to `Result`.

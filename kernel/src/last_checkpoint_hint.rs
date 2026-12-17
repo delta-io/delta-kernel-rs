@@ -8,15 +8,27 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, instrument, warn};
 use url::Url;
 
+#[cfg(test)]
+use crate::FileSlice;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::CheckpointAction;
+#[cfg(test)]
+use crate::actions::ContentRoot;
 use crate::actions::{
     CheckpointMetadata, DomainMetadata, Metadata, Protocol, SetTransaction, Sidecar,
 };
+#[cfg(test)]
+use crate::arrow::array::StringArray;
+#[cfg(test)]
+use crate::engine::to_json_bytes;
+#[cfg(test)]
+use crate::engine_data::FilteredEngineData;
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
 use crate::path::{CheckpointInstance, ParsedLogPath};
-use crate::schema::SchemaRef;
+use crate::schema::{SchemaRef, StructType};
+#[cfg(test)]
+use crate::unit_test_utils::{TestCancellationToken, load_test_table, parse_json_batch};
 use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
 /// Name of the _last_checkpoint file that provides metadata about the last checkpoint
@@ -294,7 +306,7 @@ impl LastCheckpointHint {
         v2_checkpoint: Option<LastCheckpointV2>,
     ) -> KernelResult<Self> {
         let checkpoint_schema = checkpoint_schema
-            .map(|schema| serde_json::from_str::<crate::schema::StructType>(&schema).map(Arc::new))
+            .map(|schema| serde_json::from_str::<StructType>(&schema).map(Arc::new))
             .transpose()?;
         Ok(Self {
             version,
@@ -1045,11 +1057,6 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn checkpoint_action_cross_serializes_between_log_and_hint() -> KernelResult<()> {
-        use crate::actions::ContentRoot;
-        use crate::engine::to_json_bytes;
-        use crate::engine_data::FilteredEngineData;
-        use crate::unit_test_utils::parse_json_batch;
-
         // A fully-populated action: every element kind, both sidecar `type`s.
         let action = CheckpointAction {
             version: 7,
@@ -1083,7 +1090,7 @@ mod tests {
         // serde -> JSON array -> log path: reparses to the identical typed action.
         let array = serde_json::to_value(&action).unwrap();
         let commit = serde_json::json!({ "checkpoint": array }).to_string();
-        let data = parse_json_batch(crate::arrow::array::StringArray::from(vec![commit]));
+        let data = parse_json_batch(StringArray::from(vec![commit]));
         let parsed = CheckpointAction::try_new_from_data(data.as_ref())?
             .expect("checkpoint action should round-trip through serde");
         assert_eq!(parsed, action);
@@ -1447,8 +1454,6 @@ mod tests {
         config: &[("delta.checkpointPolicy", "v2")],
     })]
     fn v2_last_checkpoint_hint_contents(#[case] expected: ExpectedHint) -> Result<()> {
-        use crate::unit_test_utils::load_test_table;
-
         let ExpectedHint {
             table,
             version: expected_version,
@@ -1619,7 +1624,7 @@ mod tests {
         }
         fn read_files(
             &self,
-            _files: Vec<crate::FileSlice>,
+            _files: Vec<FileSlice>,
         ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
             let Some(behavior) = self.0 else {
                 panic!("read_files should not be called");
@@ -1664,10 +1669,7 @@ mod tests {
         let log_root = Url::parse("memory:///_delta_log/").unwrap();
         let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
             .with_storage_handler(Arc::new(TestStorageHandler(None)));
-        let engine = CancellableEngine::new(
-            &engine,
-            Arc::new(crate::unit_test_utils::TestCancellationToken::cancelled()),
-        );
+        let engine = CancellableEngine::new(&engine, Arc::new(TestCancellationToken::cancelled()));
         let result = LastCheckpointHint::try_read(
             engine.storage_handler().as_ref(),
             &log_root,

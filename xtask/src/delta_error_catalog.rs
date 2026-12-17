@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::codegen::{add_preamble, ensure_file_contents};
+#[cfg(test)]
+use crate::project_root;
 
 const COMMAND: &str = "generate-delta-error-conditions";
 const REPOSITORY: &str = "https://github.com/delta-io/delta";
@@ -504,7 +506,7 @@ mod tests {
 
     #[test]
     fn all_catalog_parameters_render_without_residual_placeholders() {
-        let (catalog, _) = load_vendored(&crate::project_root()).unwrap();
+        let (catalog, _) = load_vendored(&project_root()).unwrap();
         for condition in parse_catalog(&catalog).unwrap() {
             let message = condition
                 .parameter_names

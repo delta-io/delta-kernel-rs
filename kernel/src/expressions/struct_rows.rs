@@ -30,6 +30,8 @@ use crate::KernelResultIterator;
 #[cfg(feature = "declarative-plans")]
 use crate::engine_data::{EngineData, RowVisitor as _};
 use crate::error::add_scalar_path_context;
+#[cfg(test)]
+use crate::expressions::Scalar;
 use crate::schema::ToSchema;
 use crate::{KernelError, KernelResult};
 
@@ -214,7 +216,7 @@ mod tests {
         #[case] non_struct_active: bool,
     ) -> KernelResult<()> {
         let active = if non_struct_active {
-            crate::expressions::Scalar::Integer(7)
+            Scalar::Integer(7)
         } else {
             Added { id: 7 }.into()
         };

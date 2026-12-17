@@ -2,6 +2,8 @@
 
 use super::VERSION;
 use super::action_set::{ActionSet, ActionSource};
+#[cfg(test)]
+use crate::Result;
 use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
 use crate::actions::{ADD_NAME, Add, LOG_ADD_SCHEMA};
 use crate::checkpoint::{CheckpointInfo, CheckpointKind};
@@ -11,7 +13,7 @@ use crate::metrics::MetadataPlanningReport;
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::plans::ir::nodes::{FileType, ScanFile};
 use crate::schema::{DataType, SchemaRef, StructField};
-use crate::{KernelError, KernelResult, PlanBuilder, Version};
+use crate::{KernelError, KernelResult, PlanBuilder, Version, version_as_i64};
 
 /// Reads selected checkpoint actions. Non-content metadata reads use the root without sidecar
 /// discovery.
@@ -81,7 +83,7 @@ pub(crate) fn crc_arm(
     if actions != ActionSet::live_adds() {
         return Err(KernelError::schema("CRC replay requires adds-only actions"));
     }
-    let version = crate::version_as_i64(version)?;
+    let version = version_as_i64(version)?;
     PlanBuilder::values(
         LOG_ADD_SCHEMA.clone(),
         files.into_iter().map(|add| vec![add.into()]).collect(),
@@ -191,7 +193,7 @@ mod tests {
             }), false),
         )]
         checkpoint: (CheckpointSpec, bool),
-    ) -> crate::Result<()> {
+    ) -> Result<()> {
         // Given: a checkpoint containing file actions, tombstones, and non-file actions.
         let (spec, use_sidecar_hint) = checkpoint;
         let mut features = FeatureSet::new().domain_metadata();
@@ -230,7 +232,7 @@ mod tests {
         let snapshot = transaction
             .commit(&engine, &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
-        let version = crate::version_as_i64(snapshot.version())?;
+        let version = version_as_i64(snapshot.version())?;
 
         // Compare full selected payloads against imperative checkpoint reconstruction.
         let writer = snapshot.clone().create_checkpoint_writer(&engine)?;

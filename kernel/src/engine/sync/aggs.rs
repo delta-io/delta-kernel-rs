@@ -8,8 +8,12 @@ use itertools::Itertools;
 
 use super::plan::encode_keys_as_rows;
 use crate::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, new_null_array};
+#[cfg(test)]
+use crate::arrow::buffer::BooleanBuffer;
 use crate::arrow::compute::interleave;
 use crate::arrow::datatypes::DataType as ArrowDataType;
+#[cfg(test)]
+use crate::arrow::datatypes::Fields;
 use crate::arrow::row::OwnedRow;
 use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_expression::evaluate_expression::{extract_column, extract_column_ref};
@@ -483,7 +487,7 @@ mod tests {
     fn first_non_null_on_struct_field(
         #[values(false, true)] all_children_null: bool,
     ) -> KernelResult<()> {
-        let fields: crate::arrow::datatypes::Fields = vec![
+        let fields: Fields = vec![
             Arc::new(Field::new("path", ArrowDataType::Utf8, true)),
             Arc::new(Field::new("size", ArrowDataType::Int64, true)),
         ]
@@ -815,11 +819,11 @@ mod tests {
             Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
         )]));
         // Make the middle struct itself NULL while keeping child arrays aligned.
-        let validity = crate::arrow::buffer::BooleanBuffer::from(vec![true, false, true]);
+        let validity = BooleanBuffer::from(vec![true, false, true]);
         let structs = Arc::new(StructArray::new(
             nested.fields().clone(),
             nested.columns().to_vec(),
-            Some(crate::arrow::buffer::NullBuffer::new(validity)),
+            Some(NullBuffer::new(validity)),
         ));
         let input = RecordBatch::try_from_iter([("payload", structs as ArrayRef)])?;
         let aggregate = Aggregate {

@@ -17,7 +17,11 @@ use uuid::Uuid;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
+#[cfg(test)]
+use crate::Error as CrateError;
 use crate::actions::{DomainMetadata, Metadata, Protocol};
+#[cfg(test)]
+use crate::clustering::CLUSTERING_DOMAIN_NAME;
 use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
 use crate::expressions::ColumnName;
 #[cfg(feature = "geo-type-in-dev")]
@@ -1500,7 +1504,7 @@ mod tests {
         // errors.
         assert!(error.to_string().contains(expected), "{error}");
         if property.is_none() {
-            let crate::Error::Delta(error) = error else {
+            let CrateError::Delta(error) = error else {
                 panic!("expected Delta error")
             };
             assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
@@ -1982,9 +1986,6 @@ mod tests {
 
     #[test]
     fn test_clustering_support_valid() {
-        use crate::clustering::CLUSTERING_DOMAIN_NAME;
-        use crate::expressions::column_name;
-
         let schema = schema_ref! {
             not_null "id": INTEGER,
             nullable "name": STRING,
@@ -2011,8 +2012,6 @@ mod tests {
 
     #[test]
     fn test_clustering_support_multiple_columns() {
-        use crate::expressions::column_name;
-
         let schema = schema_ref! {
             not_null "id": INTEGER,
             nullable "date": STRING,
@@ -2040,8 +2039,6 @@ mod tests {
 
     #[test]
     fn test_clustering_column_not_in_schema() {
-        use crate::expressions::column_name;
-
         let schema = schema_ref! { not_null "id": INTEGER };
 
         let mut reader_features = vec![];
@@ -2059,9 +2056,6 @@ mod tests {
 
     #[test]
     fn test_clustering_nested_column_accepted() {
-        use crate::clustering::CLUSTERING_DOMAIN_NAME;
-        use crate::expressions::column_name;
-
         let schema = schema_ref! {
             not_null "id": INTEGER,
             nullable "address": {
@@ -2487,7 +2481,7 @@ mod tests {
         };
         let column = ColumnName::new([col_name]);
         let error = validate_partition_columns(&schema, &[column.clone(), column]).unwrap_err();
-        let crate::Error::Delta(error) = error else {
+        let CrateError::Delta(error) = error else {
             panic!("expected Delta error")
         };
         assert_eq!(

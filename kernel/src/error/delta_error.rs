@@ -693,7 +693,9 @@ mod tests {
     use super::{DeltaError, DeltaErrorParameter, render_template};
     use crate::schema::{DataType, StructType};
     use crate::table_features::ColumnMappingMode;
-    use crate::{BoxedError, DeltaErrorCondition, Error, KernelError, Result};
+    use crate::{
+        BoxedError, DeltaErrorCondition, Error, KernelError, Result, Version as CrateVersion,
+    };
 
     #[derive(Debug, thiserror::Error)]
     #[error("opaque context")]
@@ -899,7 +901,7 @@ mod tests {
 
     #[rstest]
     fn integrity_error_reports_catalog_metadata(
-        #[values(0, 42)] version: crate::Version,
+        #[values(0, 42)] version: CrateVersion,
         #[values("", "Number of files - Expected: 2 Computed: 1")] mismatch: &str,
     ) {
         let error = DeltaError::log_failed_integrity(version, mismatch);

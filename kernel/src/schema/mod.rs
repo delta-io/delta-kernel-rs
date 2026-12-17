@@ -22,6 +22,7 @@ use tracing::warn;
 pub(crate) use crate::expressions::{ColumnName, column_name};
 use crate::reserved_field_ids::FILE_NAME;
 use crate::schema::collation_utils::rewrite_collation_field_prefix;
+use crate::struct_patch::StructPatchBuilder;
 use crate::table_features::{
     ColumnMappingMode, StaleAnnotationPolicy, validate_and_extract_column_mapping_annotations,
     validate_column_mapping_id,
@@ -190,10 +191,10 @@ where
     }
 }
 
-/// A [`StructPatchBuilder`](crate::struct_patch::StructPatchBuilder) whose emitted items are schema
+/// A [`StructPatchBuilder`] whose emitted items are schema
 /// fields, lowered into an output [`StructType`] directly from an input schema via
 /// [`build`](crate::struct_patch::StructPatchBuilder::<StructField>::build).
-pub type SchemaStructPatchBuilder = crate::struct_patch::StructPatchBuilder<StructField>;
+pub type SchemaStructPatchBuilder = StructPatchBuilder<StructField>;
 
 /// Converts a type to a [`Schema`] that represents that type. Derivable for struct types using the
 /// [`delta_kernel_derive::ToSchema`] derive macro.
@@ -4240,8 +4241,6 @@ mod tests {
 
     #[test]
     fn test_make_physical_rejects_duplicate_column_mapping_ids() {
-        use crate::schema::ColumnMetadataKey;
-
         fn cm_field(name: &str, id: i64, data_type: impl Into<DataType>) -> StructField {
             StructField::not_null(name, data_type).with_metadata([
                 (

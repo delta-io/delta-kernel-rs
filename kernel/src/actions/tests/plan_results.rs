@@ -6,7 +6,7 @@ use rstest::rstest;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::deletion_vector::DeletionVectorStorageType::Inline;
-use crate::actions::{Add, CheckpointMetadata, Format, Metadata, Remove, Sidecar};
+use crate::actions::{Add, BackReference, CheckpointMetadata, Format, Metadata, Remove, Sidecar};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, StructData};
 use crate::plans::{PlanBuilder, PlanExecutorExt};
@@ -33,7 +33,7 @@ fn add(detailed: bool) -> Add {
         default_row_commit_version: detailed.then_some(11),
         clustering_provider: detailed.then(|| "cluster".to_owned()),
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        back_reference: detailed.then(|| crate::actions::BackReference {
+        back_reference: detailed.then(|| BackReference {
             manifest: "metadata/leaf.parquet".to_owned(),
             pos: 3,
         }),

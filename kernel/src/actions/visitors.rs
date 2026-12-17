@@ -9,13 +9,21 @@ use delta_kernel_derive::internal_api;
 
 use super::deletion_vector::DeletionVectorDescriptor;
 use super::*;
-use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
+#[cfg(test)]
+use crate::EngineData;
+use crate::engine_data::{GetData as EngineDataGetData, GetData, RowVisitor, TypedGetData as _};
 use crate::log_segment::DomainMetadataMap;
 use crate::schema::{
     ColumnName, ColumnNamesAndTypes, DataType, Schema, SchemaRef, column_name, lazy_schema_ref,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{StructField, schema};
+#[cfg(test)]
+use crate::table_properties::{
+    COLUMN_MAPPING_MODE, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS,
+};
+#[cfg(test)]
+use crate::unit_test_utils::checkpoint_action_batch;
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
@@ -715,9 +723,7 @@ impl InCommitTimestampVisitor {
     }
 }
 impl RowVisitor for InCommitTimestampVisitor {
-    fn selected_column_names_and_types(
-        &self,
-    ) -> (&'static [crate::schema::ColumnName], &'static [DataType]) {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
             let names = vec![column_name!("commitInfo.inCommitTimestamp")];
             let types = vec![DataType::LONG];
@@ -730,7 +736,7 @@ impl RowVisitor for InCommitTimestampVisitor {
     fn visit<'a>(
         &mut self,
         row_count: usize,
-        getters: &[&'a dyn crate::engine_data::GetData<'a>],
+        getters: &[&'a dyn EngineDataGetData<'a>],
     ) -> KernelResult<()> {
         require!(
             getters.len() == 1,
@@ -1304,8 +1310,6 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn test_parse_checkpoint_action() -> KernelResult<()> {
-        use crate::unit_test_utils::checkpoint_action_batch;
-
         let data = checkpoint_action_batch();
         let checkpoint = CheckpointAction::try_new_from_data(data.as_ref())?
             .expect("checkpoint action should be present");
@@ -1351,8 +1355,6 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn test_parse_checkpoint_action_first_row_wins() -> KernelResult<()> {
-        use crate::unit_test_utils::parse_json_batch;
-
         let element = |version: i64| {
             format!(
                 r#"{{"checkpoint":[{{"checkpointMetadata":{{"version":{version}}}}},{{"contentRoot":{{"path":"p","sizeInBytes":1,"version":{version}}}}},{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}},{{"metaData":{{"id":"id{version}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{{\"type\":\"struct\",\"fields\":[]}}","partitionColumns":[],"configuration":{{}}}}}}]}}"#
@@ -1378,8 +1380,7 @@ mod tests {
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn checkpoint_commit(elements: &[&str]) -> Box<dyn crate::EngineData> {
-        use crate::unit_test_utils::parse_json_batch;
+    fn checkpoint_commit(elements: &[&str]) -> Box<dyn EngineData> {
         let commit = format!(r#"{{"checkpoint":[{}]}}"#, elements.join(","));
         parse_json_batch(StringArray::from(vec![commit]))
     }
@@ -1494,10 +1495,6 @@ mod tests {
     fn test_parse_metadata() -> KernelResult<()> {
         let data = action_batch();
         let parsed = Metadata::try_new_from_data(data.as_ref())?.unwrap();
-
-        use crate::table_properties::{
-            COLUMN_MAPPING_MODE, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS,
-        };
 
         let configuration = HashMap::from_iter([
             (ENABLE_DELETION_VECTORS.to_string(), "true".to_string()),

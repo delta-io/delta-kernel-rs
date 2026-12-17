@@ -11,7 +11,7 @@ use crate::log_segment_files::{
     LogSegmentFiles, list_delta_log_from_storage, should_process_log_file,
 };
 use crate::path::{LogPathFileType, LogRoot, ParsedLogPath};
-use crate::{FileMeta, KernelError, KernelResult, LogPath, Version};
+use crate::{FileMeta, KernelError, KernelResult, LogPath, Result, StorageHandler, Version};
 
 /// Accepted commit files covering an inclusive version range without gaps.
 ///
@@ -173,11 +173,11 @@ impl<'a> IntoIterator for &'a WinningCommits {
 /// Use [`merge_published_and_ratified_commits`] to combine these observations with catalog
 /// history once the catalog's latest version is known.
 pub fn list_published_commits(
-    storage: &dyn crate::StorageHandler,
+    storage: &dyn StorageHandler,
     table_root: &Url,
     start_version: Version,
     end_version: Option<Version>,
-) -> crate::Result<Vec<WinningCommit>> {
+) -> Result<Vec<WinningCommit>> {
     let log_root = LogRoot::new(table_root.clone())?;
     let end_version = end_version.unwrap_or(Version::MAX);
     let mut commits = Vec::new();
@@ -216,7 +216,7 @@ pub fn merge_published_and_ratified_commits(
     published_commits: &[WinningCommit],
     ratified_commit_tail: &[LogPath],
     max_catalog_version: Version,
-) -> crate::Result<WinningCommits> {
+) -> Result<WinningCommits> {
     let log_root = LogRoot::new(table_root.clone())?;
     let ratified_commit_paths: Vec<ParsedLogPath> = ratified_commit_tail
         .iter()

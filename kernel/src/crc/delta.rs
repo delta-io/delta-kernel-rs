@@ -16,6 +16,8 @@ use crate::Version;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{DomainMetadata, Metadata, Protocol, SetTransaction};
+#[cfg(test)]
+use crate::table_features::TableFeature;
 
 /// CRC-relevant changes aggregated over commits `(X, Y]`.
 #[derive(Debug, Clone, Default)]
@@ -479,13 +481,8 @@ mod tests {
 
     #[test]
     fn test_apply_replaces_protocol() {
-        let new_protocol = Protocol::try_new(
-            2,
-            5,
-            None::<Vec<crate::table_features::TableFeature>>,
-            None::<Vec<crate::table_features::TableFeature>>,
-        )
-        .unwrap();
+        let new_protocol =
+            Protocol::try_new(2, 5, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap();
         let delta = CrcDelta {
             protocol: Some(new_protocol.clone()),
             ..add_files_delta(0, 0)
@@ -579,13 +576,7 @@ mod tests {
     // ===== CrcDelta::into_complete_crc tests =====
 
     fn test_protocol() -> Protocol {
-        Protocol::try_new(
-            1,
-            2,
-            None::<Vec<crate::table_features::TableFeature>>,
-            None::<Vec<crate::table_features::TableFeature>>,
-        )
-        .unwrap()
+        Protocol::try_new(1, 2, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap()
     }
 
     #[test]

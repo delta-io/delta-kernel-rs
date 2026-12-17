@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rstest::rstest;
 use test_utils::LoggingTest;
 
-use crate::actions::{LOG_ADD_SCHEMA, MAX_VALUES};
+use crate::actions::{LOG_ADD_SCHEMA, MAX_VALUES, get_all_actions_schema};
 use crate::arrow::array::StringArray;
 use crate::checkpoint::SelectedCheckpointType::{self, V1, V2};
 use crate::engine::CountingEngine;
@@ -74,9 +74,7 @@ fn put(store: &InMemory, path: &str, bytes: Vec<u8>) {
 
 /// Writes JSON action lines as Parquet with the all-actions schema projected to `fields`.
 fn write_parquet(store: &InMemory, path: &str, lines: &[String], fields: &[&str]) -> u64 {
-    let schema = crate::actions::get_all_actions_schema()
-        .project(fields)
-        .unwrap();
+    let schema = get_all_actions_schema().project(fields).unwrap();
     let data = SyncJsonHandler::new(None)
         .parse_json(
             string_array_to_engine_data(StringArray::from(lines.to_vec())),
@@ -197,7 +195,7 @@ fn write_table(
         }
     }
     if stale_last_checkpoint {
-        let stale = crate::actions::get_all_actions_schema()
+        let stale = get_all_actions_schema()
             .project(&["protocol", "metaData", "add"])
             .unwrap();
         last_checkpoint["checkpointSchema"] = serde_json::to_value(stale.as_ref()).unwrap();

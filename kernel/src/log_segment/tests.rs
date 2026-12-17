@@ -18,7 +18,7 @@ use crate::actions::{
     METADATA_NAME, MIN_VALUES, NUM_RECORDS, REMOVE_NAME, Remove, SIDECAR_FILE_SCHEMA_TAG,
     SIDECAR_NAME, Sidecar, get_all_actions_schema, get_commit_schema,
 };
-use crate::arrow::array::{StringArray, StructArray};
+use crate::arrow::array::{Array, AsArray, MapArray, StringArray, StructArray};
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::engine::arrow_expression::evaluate_expression::extract_column_ref;
 use crate::engine::sync::SyncEngine;
@@ -5365,7 +5365,6 @@ fn assert_log_segment_extended(orig: LogSegment, new: LogSegment) {
 
     // Check: What should be the same
     fn normalize(log_segment: LogSegment) -> LogSegment {
-        use crate::log_segment_files::LogSegmentFiles;
         LogSegment {
             end_version: 0,
             listed: LogSegmentFiles {
@@ -6361,8 +6360,6 @@ async fn read_actions_with_null_map_values(
     #[case] map_field: &str,
     #[case] json_action: &str,
 ) {
-    use crate::arrow::array::{Array, AsArray, MapArray, StructArray};
-
     let store = Arc::new(InMemory::new());
     let log_root = Url::parse("memory:///_delta_log/").unwrap();
 

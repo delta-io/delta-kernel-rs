@@ -188,6 +188,10 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 - Line width is 100 characters. Wrap comments and string literals at 100, not 80.
 - Place `use` imports at the top of the file (for non-test code) or at the top of the
   `mod tests` block (for test code): never inside function bodies.
+- Keep paths to this crate in module-level imports: qualify `crate::` in the import and use the
+  imported name in code. Use aliases when names collide; keep qualification where Rust syntax
+  requires it. The [`crate-path-import` ast-grep rule](tools/ast-grep/rules/crate-path-import.yml)
+  reports paths to clean up with `ast-grep scan --filter crate-path-import`.
 - Prefer `==` over `matches!` for simple single-variant enum comparisons. `matches!` is
   for patterns with bindings or guards. For example: `self == Variant` not
   `matches!(self, Variant)`.

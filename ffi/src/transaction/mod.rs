@@ -1,4 +1,15 @@
 //! This module holds functionality for managing transactions.
+#[cfg(test)]
+use crate::delta_kernel_unity_catalog::tests::{
+    cast_test_context, get_test_context, recover_test_context,
+};
+#[cfg(test)]
+use crate::delta_kernel_unity_catalog::{
+    CommitRequest, free_uc_commit_client, get_uc_commit_client, get_uc_committer,
+};
+#[cfg(test)]
+use crate::{ExclusiveRustString, FfiTypeDescriptor, SharedSchema, snapshot_physical_schema};
+
 mod committed;
 mod create_table;
 mod deletion_vector;
@@ -901,10 +912,10 @@ mod tests {
                 let snapshot = unsafe {
                     build_snapshot(kernel_string_slice!(table_url_str), engine.shallow_copy())
                 };
-                let physical = unsafe { crate::snapshot_physical_schema(snapshot.shallow_copy()) };
+                let physical = unsafe { snapshot_physical_schema(snapshot.shallow_copy()) };
                 assert_eq!(unsafe { physical.as_ref() }.num_fields(), 2);
                 unsafe {
-                    crate::free_schema(physical);
+                    free_schema(physical);
                     free_snapshot(snapshot);
                     free_write_context(context);
                 }
@@ -1179,7 +1190,7 @@ mod tests {
                 partition_value::partition_value_map_insert_null(
                     partition_values.shallow_copy(),
                     kernel_string_slice!(part_name),
-                    crate::FfiTypeDescriptor::Integer,
+                    FfiTypeDescriptor::Integer,
                     engine.shallow_copy(),
                 )
             });
@@ -1758,19 +1769,13 @@ mod tests {
             get_snapshot_builder, snapshot_builder_build, snapshot_builder_with_max_catalog_version,
         };
 
-        use crate::delta_kernel_unity_catalog::tests::{
-            cast_test_context, get_test_context, recover_test_context,
-        };
-        use crate::delta_kernel_unity_catalog::{
-            CommitRequest, free_uc_commit_client, get_uc_commit_client, get_uc_committer,
-        };
         use crate::{Handle, NullableCvoid, OptionalValue, snapshot_publish_with_committer};
 
         #[unsafe(no_mangle)]
         extern "C" fn test_uc_commit(
             context: NullableCvoid,
             request: CommitRequest,
-        ) -> OptionalValue<Handle<crate::ExclusiveRustString>> {
+        ) -> OptionalValue<Handle<ExclusiveRustString>> {
             let context = cast_test_context(context).unwrap();
             context.commit_called = true;
 
@@ -2184,7 +2189,7 @@ mod tests {
             *const T,
             FfiStringArray,
             Handle<SharedExternEngine>,
-        ) -> ExternResult<Handle<crate::SharedSchema>>,
+        ) -> ExternResult<Handle<SharedSchema>>,
         free_txn: unsafe extern "C" fn(T),
         engine: &Handle<SharedExternEngine>,
         collations: &[&str],
@@ -4805,7 +4810,7 @@ mod tests {
         let required_name = "required";
         let parent_parts = [kernel_string_slice!(profile_name)];
         let parent = FfiColumnName {
-            path: unsafe { crate::delta_types::FfiStringArray::new_unsafe(&parent_parts) },
+            path: unsafe { FfiStringArray::new_unsafe(&parent_parts) },
         };
         let added_fields = vec![StructField::nullable("added", DataType::LONG)];
         let added_field = EngineSchema {
@@ -4826,7 +4831,7 @@ mod tests {
             kernel_string_slice!(required_name),
         ];
         let nullable_column = FfiColumnName {
-            path: unsafe { crate::delta_types::FfiStringArray::new_unsafe(&nullable_parts) },
+            path: unsafe { FfiStringArray::new_unsafe(&nullable_parts) },
         };
         builder = ok_or_panic(unsafe {
             update_table_txn_builder_set_nullable(builder, &nullable_column, engine.shallow_copy())
@@ -4953,11 +4958,7 @@ mod tests {
         )
         .await?;
         let file_info_engine_data = ok_or_panic(unsafe {
-            get_engine_data(
-                file_info.array,
-                &file_info.schema,
-                &crate::ffi_test_utils::TEST_ERROR_ALLOCATORS,
-            )
+            get_engine_data(file_info.array, &file_info.schema, &TEST_ERROR_ALLOCATORS)
         });
         unsafe { update_table_txn_add_files(txn.shallow_copy(), file_info_engine_data) };
         let committed = ok_or_panic(unsafe { update_table_txn_commit(txn, engine.shallow_copy()) });

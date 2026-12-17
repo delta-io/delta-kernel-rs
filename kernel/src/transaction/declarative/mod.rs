@@ -1,3 +1,6 @@
+#[cfg(test)]
+use crate::Snapshot;
+
 mod precommit;
 mod prepare;
 #[cfg(test)]
@@ -917,8 +920,7 @@ mod tests {
         );
 
         // GIVEN: A declarative update built from the persisted table's snapshot.
-        let snapshot =
-            crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
+        let snapshot = Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
         let expected_checkpoint_count = snapshot.log_segment().commits_since_checkpoint() + 1;
         let expected_compaction_count = snapshot
             .log_segment()

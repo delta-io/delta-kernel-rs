@@ -212,7 +212,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::CommitInfoTagsVisitor;
-    use crate::actions::CommitInfo;
+    use crate::actions::{CommitInfo, LastManifestCommit};
     use crate::arrow::array::{
         Array, ArrayRef, AsArray, BooleanArray, Int64Array, MapArray, MapBuilder,
         RecordBatchOptions, StringArray, StringBuilder, StructArray,
@@ -224,7 +224,7 @@ mod tests {
     use crate::engine::arrow_conversion::TryIntoKernel;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::schema::{Schema, SchemaRef, ToSchema, schema_ref};
-    use crate::transaction::Transaction;
+    use crate::transaction::{Transaction, UpdateTableOperation};
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
     use crate::utils::FoldWithOption as _;
     use crate::{Engine, EngineData, KernelError, Result, RowVisitor};
@@ -321,11 +321,7 @@ mod tests {
     ) -> Result<(Arc<dyn Engine>, Transaction)> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let txn = snapshot
-            .update_table(
-                crate::transaction::UpdateTableOperation::Write,
-                "test-engine",
-                true,
-            )
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
             .build(engine.as_ref())?
             .fold_with(engine_commit_info, |txn, (data, schema)| {
                 txn.with_commit_info(data, schema)
@@ -688,8 +684,6 @@ mod tests {
     fn test_build_commit_info_last_manifest_commit(
         #[case] last_manifest_commit: Option<(i64, i64)>,
     ) {
-        use crate::actions::LastManifestCommit;
-
         let (engine, txn) = make_txn(None).unwrap();
         let mut commit_info = make_kernel_commit_info();
         commit_info.set_last_manifest_commit(last_manifest_commit.map(

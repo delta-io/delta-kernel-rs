@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::BoundWriteContext;
+#[cfg(test)]
+use crate::Error;
 use crate::expressions::{ColumnName, ExpressionStructPatchBuilder, Scalar, lit};
 use crate::partition::serialization::serialize_partition_value;
 use crate::partition::validation::{validate_partition_values, validate_physical_partition_values};
@@ -711,7 +713,7 @@ mod tests {
             .build()
             .unwrap_err();
         // THEN: the NOT NULL diagnostic names the logical column in every mapping mode.
-        let crate::Error::Delta(error) = error else {
+        let Error::Delta(error) = error else {
             panic!("expected Delta error")
         };
         assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");

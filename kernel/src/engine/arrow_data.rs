@@ -586,7 +586,7 @@ mod tests {
         LargeBinaryArray, LargeStringArray, ListArray, ListViewArray, MapArray, RecordBatch,
         RunArray, StringArray, StringViewArray, StructArray,
     };
-    use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use crate::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
@@ -1186,7 +1186,7 @@ mod tests {
             fn visit<'a>(
                 &mut self,
                 _row_count: usize,
-                _getters: &[&'a dyn crate::engine_data::GetData<'a>],
+                _getters: &[&'a dyn GetData<'a>],
             ) -> KernelResult<()> {
                 Ok(())
             }
@@ -1400,10 +1400,8 @@ mod tests {
             offsets.push(all_keys.len() as i32);
         }
 
-        let keys_array =
-            Arc::new(StringArray::from(all_keys)) as Arc<dyn crate::arrow::array::Array>;
-        let values_array =
-            Arc::new(StringArray::from(all_values)) as Arc<dyn crate::arrow::array::Array>;
+        let keys_array = Arc::new(StringArray::from(all_keys)) as Arc<dyn Array>;
+        let values_array = Arc::new(StringArray::from(all_values)) as Arc<dyn Array>;
 
         let entries_struct = StructArray::try_new(
             vec![
@@ -1555,14 +1553,14 @@ mod tests {
             Some("b"), // First element (2 entries)
             Some("c"), // Second element (1 entry, but element is null)
             Some("d"), // Third element (1 entry)
-        ])) as Arc<dyn crate::arrow::array::Array>;
+        ])) as Arc<dyn Array>;
 
         let values_array = Arc::new(StringArray::from(vec![
             Some("1"),
             Some("2"), // First element values
             Some("3"), // Second element value (but element is null)
             Some("4"), // Third element value
-        ])) as Arc<dyn crate::arrow::array::Array>;
+        ])) as Arc<dyn Array>;
 
         let entries_struct = StructArray::try_new(
             vec![
@@ -1579,9 +1577,7 @@ mod tests {
         let offsets_buffer = OffsetBuffer::new(vec![0i32, 2, 3, 4].into());
 
         // Create null buffer with second element (index 1) null
-        let null_buffer = Some(crate::arrow::buffer::NullBuffer::from(vec![
-            true, false, true,
-        ]));
+        let null_buffer = Some(NullBuffer::from(vec![true, false, true]));
 
         let map_array = MapArray::try_new(
             Arc::new(ArrowField::new_struct(

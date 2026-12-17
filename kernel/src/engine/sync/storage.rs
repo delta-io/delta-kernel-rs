@@ -8,7 +8,7 @@ use url::Url;
 
 use super::{put_bytes, resolve_scope};
 use crate::object_store::path::Path;
-use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
+use crate::object_store::{DynObjectStore, Error, ObjectStoreExt as _};
 use crate::{
     FileMeta, FileSlice, KernelError, KernelResult, KernelResultIterator, StorageHandler,
     keep_listing,
@@ -112,7 +112,7 @@ impl StorageHandler for SyncStorageHandler {
         let (store, _, path) = resolve_scope(self.store.as_ref(), url)?;
         match futures::executor::block_on(store.delete(&path)) {
             Ok(()) => Ok(()),
-            Err(crate::object_store::Error::NotFound { .. }) => Ok(()),
+            Err(Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -131,6 +131,7 @@ mod tests {
     use super::SyncStorageHandler;
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
+    use crate::object_store::path::Path;
     use crate::utils::current_time_duration;
     use crate::{KernelError, StorageHandler};
 
@@ -232,15 +233,12 @@ mod tests {
     async fn list_from_store_is_recursive() {
         let store = std::sync::Arc::new(InMemory::new());
         store
-            .put(
-                &crate::object_store::path::Path::from("a/file1.json"),
-                bytes::Bytes::from("x").into(),
-            )
+            .put(&Path::from("a/file1.json"), bytes::Bytes::from("x").into())
             .await
             .unwrap();
         store
             .put(
-                &crate::object_store::path::Path::from("a/sub/file2.json"),
+                &Path::from("a/sub/file2.json"),
                 bytes::Bytes::from("y").into(),
             )
             .await
@@ -288,7 +286,7 @@ mod tests {
     #[tokio::test]
     async fn head_store_returns_metadata() {
         let store = std::sync::Arc::new(InMemory::new());
-        let path = crate::object_store::path::Path::from("file.json");
+        let path = Path::from("file.json");
         store
             .put(&path, bytes::Bytes::from("hello").into())
             .await
@@ -310,7 +308,7 @@ mod tests {
         storage
             .put(&url, bytes::Bytes::from("first"), false)
             .unwrap();
-        let path = crate::object_store::path::Path::from("file.json");
+        let path = Path::from("file.json");
         let bytes = futures::executor::block_on(async {
             store.get(&path).await.unwrap().bytes().await.unwrap()
         });

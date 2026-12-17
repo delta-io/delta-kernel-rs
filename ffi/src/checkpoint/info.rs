@@ -234,11 +234,7 @@ pub(super) mod tests {
 
             // Then: success delivers one callback; a failure delivers none and can retry.
             if invalid_size {
-                crate::ffi_test_utils::assert_extern_result_error_contains(
-                    result,
-                    crate::error::FFIKernelError::GenericError,
-                    "size",
-                );
+                assert_extern_result_error_contains(result, FFIKernelError::GenericError, "size");
                 assert_eq!(captured.visits, 0);
             } else {
                 assert!(ok_or_panic(result));

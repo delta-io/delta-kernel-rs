@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
 use super::*;
+use crate::expressions::UnaryPredicateOp::IsNull;
 use crate::expressions::{
-    ArrayData, Expression as Expr, OpaqueExpressionOp, OpaquePredicateOp, Predicate as Pred,
-    ScalarExpressionEvaluator, StructData, col, column_name, column_pred, expr, lit, null_lit,
+    ArrayData, BinaryPredicateOp, Expression as Expr, OpaqueExpressionOp, OpaquePredicateOp,
+    Predicate as Pred, ScalarExpressionEvaluator, StructData, col, column_name, column_pred, expr,
+    lit, null_lit,
 };
 use crate::kernel_predicates::parquet_stats_skipping::ParquetStatsProvider;
 use crate::mumbling::tests::encode_positions;
@@ -530,7 +532,6 @@ fn test_eval_not(
 
 #[test]
 fn test_eval_is_null() {
-    use crate::expressions::UnaryPredicateOp::IsNull;
     let expr = col!("x");
     let filter = DefaultKernelPredicateEvaluator::from(Scalar::from(1));
     expect_eq!(
@@ -642,8 +643,6 @@ fn test_default_evaluator_resolves_column_then_casts_and_compares() {
 // test_eval_binary_scalars.
 #[test]
 fn eval_binary() {
-    use crate::expressions::BinaryPredicateOp;
-
     let col = col!("x");
     let val = lit(10);
     let filter = DefaultKernelPredicateEvaluator::from(Scalar::from(1));

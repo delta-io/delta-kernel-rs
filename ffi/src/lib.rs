@@ -37,6 +37,8 @@ use {
     std::collections::HashMap, std::num::NonZero,
 };
 
+#[cfg(test)]
+use crate::error::allocation::KernelErrorInfo;
 use crate::panic::catch_panic;
 
 // cbindgen doesn't understand our use of feature flags here, and by default it parses `mod handle`
@@ -2133,7 +2135,7 @@ mod tests {
 
     unsafe extern "C" fn allocate_null_err(
         _: *mut std::ffi::c_void,
-        _: *const crate::error::allocation::KernelErrorInfo,
+        _: *const KernelErrorInfo,
     ) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }

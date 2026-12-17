@@ -21,6 +21,8 @@ use super::parquet::{parquet_footer, try_create_from_parquet};
 use super::prefix_sum::eval_prefix_sum;
 use super::storage::SyncStorageHandler;
 use super::{put_bytes, read_files_arrow};
+#[cfg(test)]
+use crate::EngineData;
 use crate::arrow::array::{
     Array, ArrayRef, BooleanArray, Int64Array, ListArray, RecordBatch, StringArray,
 };
@@ -1003,7 +1005,7 @@ mod tests {
                 meta_schema.clone(),
                 batch.columns()[..FILE_META_SCHEMA.num_fields()].to_vec(),
             )?;
-            Ok(Box::new(ArrowEngineData::new(metadata)) as Box<dyn crate::EngineData>)
+            Ok(Box::new(ArrowEngineData::new(metadata)) as Box<dyn EngineData>)
         });
         let meta = FileMeta::collect_batches(data)?;
         assert_eq!(meta, executor.storage.head(&path)?);

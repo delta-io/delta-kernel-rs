@@ -110,9 +110,9 @@ mod tests {
     use crate::plans::PlanExecutorCapabilities;
     use crate::unit_test_utils::load_test_table;
     use crate::unit_test_utils::plans::IOOnlyPlanExecutor;
-    use crate::{Engine as _, EngineData, KernelError, Snapshot};
+    use crate::{Engine, EngineData, KernelError, Snapshot};
 
-    fn plan_engine(fallback: Option<Arc<dyn crate::Engine>>) -> PlanBasedEngine {
+    fn plan_engine(fallback: Option<Arc<dyn Engine>>) -> PlanBasedEngine {
         PlanBasedEngine::new(fallback, Arc::new(SyncPlanExecutor::default()))
     }
 
@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn uses_fallback_evaluation_handler_when_available() {
-        let fallback: Arc<dyn crate::Engine> = Arc::new(SyncEngine::new());
+        let fallback: Arc<dyn Engine> = Arc::new(SyncEngine::new());
         let expected_evaluation_handler = fallback.evaluation_handler();
         let engine = plan_engine(Some(fallback));
 

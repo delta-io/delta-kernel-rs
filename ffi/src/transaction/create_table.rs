@@ -2,6 +2,7 @@
 
 use super::committed::commit_result_to_committed_handle;
 use super::*;
+use crate::SharedSchema;
 use crate::delta_types::{FfiColumnNameArray, FfiStringArray};
 use crate::panic::catch_panic;
 
@@ -163,7 +164,7 @@ pub unsafe extern "C" fn create_table_txn_stats_schema_with_collations(
     txn: *const Handle<ExclusiveCreateTableTransaction>,
     collations: FfiStringArray,
     engine: Handle<SharedExternEngine>,
-) -> ExternResult<Handle<crate::SharedSchema>> {
+) -> ExternResult<Handle<SharedSchema>> {
     let engine = unsafe { engine.as_ref() };
     let result = catch_panic(|| -> KernelResult<_> {
         let txn = unsafe { txn.as_ref() }

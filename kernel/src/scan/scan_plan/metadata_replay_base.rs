@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use crate::actions::Add;
 use crate::checkpoint::CheckpointInfo;
+#[cfg(test)]
+use crate::log_segment::LogSegment;
 use crate::metrics::{ReplayBase, ScanPlanReport};
 use crate::{Engine, KernelResult, Snapshot, Version};
 
@@ -170,8 +172,7 @@ mod tests {
             .listed
             .ascending_commit_files
             .retain(|p| p.version < 4);
-        let segment =
-            crate::log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
+        let segment = LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
         let target = Snapshot::builder_for(latest.table_root())
             .at_version(5)
             .build(engine.as_ref())?;

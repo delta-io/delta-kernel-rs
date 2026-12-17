@@ -22,6 +22,8 @@ use crate::action_reconciliation::checkpoint_info::CheckpointResolveResult;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 #[cfg(feature = "declarative-plans")]
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
+#[cfg(test)]
+use crate::actions::get_commit_schema;
 use crate::actions::set_transaction::SetTransactionScanner;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::visitors::SetTransactionMap;
@@ -32,6 +34,7 @@ use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
+use crate::checkpoint::metrics::CheckpointMetrics as MetricsCheckpointMetrics;
 use crate::checkpoint::{
     CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
     SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
@@ -64,6 +67,8 @@ use crate::metrics::{
     MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
     emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
 };
+#[cfg(test)]
+use crate::object_store::memory::InMemory;
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::nodes::WriteJson;
@@ -79,6 +84,8 @@ use crate::table_features::{Operation, TableFeature, physical_to_logical_column_
 #[cfg(feature = "check-constraints-in-dev")]
 use crate::table_properties::CheckConstraint;
 use crate::table_properties::TableProperties;
+#[cfg(test)]
+use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use crate::utils::require;
 use crate::{
@@ -2129,7 +2136,7 @@ impl Snapshot {
         };
         span.record("mode", mode.as_ref());
 
-        let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
+        let metrics = MetricsCheckpointMetrics::new(&span);
         let _metrics_report = metrics.report_on_drop(span.clone());
         let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
 
@@ -2362,7 +2369,7 @@ fn record_publish_phase<T, E>(
 #[cfg(test)]
 async fn commit(
     table_root: impl AsRef<str>,
-    store: &crate::object_store::memory::InMemory,
+    store: &InMemory,
     version: Version,
     commit: Vec<serde_json::Value>,
 ) {
@@ -3806,7 +3813,7 @@ mod tests {
             .into();
         let parsed = handler.parse_json(
             string_array_to_engine_data(json_strings),
-            crate::actions::get_commit_schema().clone(),
+            get_commit_schema().clone(),
         )?;
         let checkpoint = ArrowEngineData::try_from_engine_data(parsed)?;
         let checkpoint: RecordBatch = checkpoint.into();
@@ -4180,9 +4187,6 @@ mod tests {
         #[case] expected_logical: Option<Vec<&str>>,
         #[case] physical_differs: bool,
     ) {
-        use crate::transaction::create_table::create_table;
-        use crate::transaction::data_layout::DataLayout;
-
         let storage = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(storage);
         let schema = schema_ref! {
@@ -4271,7 +4275,7 @@ mod tests {
                     let filename =
                         format!("00000000000000000099.checkpoint.{i:010}.0000000100.parquet");
                     let location = log_root.join(&filename).unwrap();
-                    let part = ParsedLogPath::new(crate::FileMeta {
+                    let part = ParsedLogPath::new(FileMeta {
                         location,
                         last_modified: 0,
                         size: 100,
@@ -4296,7 +4300,7 @@ mod tests {
                     let end = start + 5;
                     let filename = format!("{start:020}.{end:020}.compacted.json");
                     let location = log_root.join(&filename).unwrap();
-                    let comp = ParsedLogPath::new(crate::FileMeta {
+                    let comp = ParsedLogPath::new(FileMeta {
                         location,
                         last_modified: 0,
                         size: 100,

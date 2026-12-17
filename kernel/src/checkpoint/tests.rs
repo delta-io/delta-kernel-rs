@@ -37,12 +37,16 @@ use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::unit_test_utils::Action;
+use crate::unit_test_utils::plans::execute_plan;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
 };
 pub(super) use crate::unit_test_utils::{create_add_action, create_remove_action};
-use crate::{Engine, Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot};
+use crate::{
+    Engine as CrateEngine, Engine, Error, FileMeta, KernelError as CrateKernelError, KernelError,
+    KernelResult, LogPath, Result, Snapshot,
+};
 
 fn checkpoint_engine(engine: SyncEngine, declarative: bool) -> DelegatingEngine {
     let engine = DelegatingEngine::new(Arc::new(engine));
@@ -60,10 +64,7 @@ fn checkpoint_batches(
 ) -> KernelResult<Vec<RecordBatch>> {
     #[cfg(feature = "declarative-plans")]
     if declarative {
-        return crate::unit_test_utils::plans::execute_plan(
-            engine,
-            writer.declarative_checkpoint_data_plan(engine)?,
-        );
+        return execute_plan(engine, writer.declarative_checkpoint_data_plan(engine)?);
     }
     #[cfg(not(feature = "declarative-plans"))]
     let _ = declarative;
@@ -334,7 +335,7 @@ pub(super) fn create_metadata_action() -> Action {
 
 fn try_finalize_checkpoint(
     writer: CheckpointWriter,
-    engine: &dyn crate::Engine,
+    engine: &dyn CrateEngine,
     metadata: &FileMeta,
     data_iter: ActionReconciliationIterator,
 ) -> KernelResult<()> {
@@ -1084,7 +1085,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
         actions_to_string(vec![TestAction::Add("file1.parquet".to_string())]),
     )
     .await
-    .map_err(|err| crate::KernelError::generic(err.to_string()))?;
+    .map_err(|err| CrateKernelError::generic(err.to_string()))?;
 
     // Version 2
     add_commit(
@@ -1094,7 +1095,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
         actions_to_string(vec![TestAction::Add("file2.parquet".to_string())]),
     )
     .await
-    .map_err(|err| crate::KernelError::generic(err.to_string()))?;
+    .map_err(|err| CrateKernelError::generic(err.to_string()))?;
 
     // Checkpoint at version 2
     let snapshot_v2 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
@@ -1105,7 +1106,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
         .get("sizeInBytes")
         .and_then(Value::as_u64)
         .ok_or_else(|| {
-            crate::KernelError::generic("missing or invalid sizeInBytes in _last_checkpoint")
+            CrateKernelError::generic("missing or invalid sizeInBytes in _last_checkpoint")
         })?;
     assert_last_checkpoint_contents(&store, 2, 4, 2, size_in_bytes).await?;
 

@@ -12,6 +12,8 @@ use url::Url;
 
 use crate::metrics::events::{StorageCopyCompleted, StorageListCompleted, StorageReadCompleted};
 use crate::metrics::{MetricId, MetricsIterator, emit_storage_span};
+#[cfg(test)]
+use crate::unit_test_utils::TestCancellationToken;
 use crate::{
     CancellationTokenRef, FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler,
 };
@@ -394,8 +396,7 @@ mod tests {
     fn forwards_cancellation_token_by_identity(#[case] list: bool) {
         let stub = Arc::new(TokenCapturingStorageHandler::default());
         let storage = MeteredStorageHandler::new(stub.clone());
-        let token: CancellationTokenRef =
-            Arc::new(crate::unit_test_utils::TestCancellationToken::default());
+        let token: CancellationTokenRef = Arc::new(TestCancellationToken::default());
 
         if list {
             let iter = storage
