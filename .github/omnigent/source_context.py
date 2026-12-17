@@ -154,7 +154,7 @@ def read_source_file(
     and report missing lines. An oversized line error names the next line you can request.
 
     Args:
-        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        repository: PR checkout, Delta reference, Iceberg spec reference, trusted guidance or effective PR patch.
         path: Repository-relative POSIX path to a text file. For patch, use pr_diff.txt.
         start_line: First line to return, using one-based numbering.
         line_count: Number of lines to return, from 1 through 1000.
@@ -247,7 +247,7 @@ def list_source_files(
     """List files recursively below a source-tree path.
 
     Args:
-        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        repository: PR checkout, Delta reference, Iceberg spec reference, trusted guidance or effective PR patch.
         path: Optional repository-relative file or directory. Patch exposes only pr_diff.txt.
         max_entries: Maximum paths to return, from 1 through 1000.
     """
@@ -274,7 +274,7 @@ def search_source_code(
     """Search source text for a fixed, case-sensitive string.
 
     Args:
-        repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
+        repository: PR checkout, Delta reference, Iceberg spec reference, trusted guidance or effective PR patch.
         query: Fixed text to find; regular expressions are not accepted.
         path: Optional repository-relative file or directory. Patch exposes only pr_diff.txt.
         max_results: Maximum matching lines to return, from 1 through 500.

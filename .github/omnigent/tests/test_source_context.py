@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
@@ -376,10 +378,25 @@ class SourceContextTest(unittest.TestCase):
         self.assertIn("format/spec.md", listed)
         self.assertIn("format/spec.md:1: # Iceberg Table Spec V4", found)
         self.assertIn("1\t# Iceberg Table Spec V4", read)
-        workflow = (Path(__file__).parents[2] / "workflows" / "ai-review.yml").read_text()
-        self.assertIn("repository: apache/iceberg", workflow)
-        self.assertIn("sparse-checkout: format", workflow)
-        self.assertIn("ICEBERG_SOURCE_ROOT: ${{ github.workspace }}/.iceberg-spec", workflow)
+        workflow = yaml.safe_load(
+            (Path(__file__).parents[2] / "workflows" / "ai-review.yml").read_text()
+        )
+        steps = workflow["jobs"]["review"]["steps"]
+        checkout_step = next(
+            step
+            for step in steps
+            if (step.get("with") or {}).get("repository") == "apache/iceberg"
+        )
+        self.assertTrue(checkout_step.get("continue-on-error"))
+        self.assertEqual(checkout_step["with"]["sparse-checkout"], "format/spec.md")
+        self.assertFalse(checkout_step["with"]["sparse-checkout-cone-mode"])
+        self.assertFalse(checkout_step["with"]["persist-credentials"])
+        checkout_path = checkout_step["with"]["path"]
+        run_step = next(step for step in steps if step.get("id") == "run_review")
+        self.assertEqual(
+            run_step["env"]["ICEBERG_SOURCE_ROOT"],
+            f"${{{{ github.workspace }}}}/{checkout_path}",
+        )
 
     def test_oversized_line_in_mid_file_can_be_skipped(self):
         path = self.roots["guidance"] / "wide.md"
