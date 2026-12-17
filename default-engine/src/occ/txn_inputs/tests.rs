@@ -417,6 +417,34 @@ fn reads_ignore_the_unselected_rows_of_a_remove_batch() -> delta_kernel::Result<
 }
 
 #[rstest]
+#[case::removes_files(false)]
+#[case::updates_a_deletion_vector(true)]
+fn nothing_scope_rejects_a_transaction_that_rewrites_files(
+    #[case] update_deletion_vector: bool,
+) -> delta_kernel::Result<()> {
+    // GIVEN: T reads nothing, and it removes a file or updates a deletion vector.
+    let engine = test_engine();
+    let (url, _tempdir) = copy_table("table-with-dv-small")?;
+    let snapshot = latest_snapshot(&engine, &url)?;
+    let batch = first_scan_batch(&engine, &snapshot)?;
+    let txn = TxnInputs::new(&snapshot, UpdateTableOperation::Write)?
+        .with_reads(Reads::new(ReadScope::Nothing));
+    let txn = if update_deletion_vector {
+        txn.with_dv_updated_files(scan_paths(&engine, &snapshot)?)
+    } else {
+        txn.with_removed_files(&batch)?
+    };
+    let view = conflict_view(&engine, &url, &snapshot)?;
+
+    // WHEN: The transaction is checked against the view.
+    // THEN: The check fails, because T must declare the files that it read.
+    assert_check(
+        check(&view, &txn),
+        Some("must declare the files that it read"),
+    )
+}
+
+#[rstest]
 #[case::whole_table_for_a_blind_append(ReadScope::WholeTable, Some("must be ReadScope::Nothing"))]
 #[case::nothing_for_a_blind_append(ReadScope::Nothing, None)]
 fn blind_append_rejects_reads_other_than_nothing(

@@ -7,7 +7,9 @@
 //! The connector stages the same changes in [`TxnInputs`] and checks them against the conflict
 //! view that a commit returns.
 
+mod checks;
 mod reads;
+mod relations;
 #[cfg(test)]
 mod test_support;
 mod txn_inputs;

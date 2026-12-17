@@ -181,6 +181,26 @@ impl TxnInputs {
         &self.reads
     }
 
+    /// The isolation level of the snapshot that the transaction read.
+    pub(super) fn isolation_level(&self) -> IsolationLevel {
+        self.isolation_level
+    }
+
+    /// Whether the transaction writes a manifest commit.
+    pub(super) fn writes_manifest_commit(&self) -> bool {
+        self.writes_manifest_commit
+    }
+
+    /// Whether the transaction removes a file or updates a deletion vector.
+    pub(super) fn rewrites_files(&self) -> bool {
+        !self.removed_paths.is_empty() || !self.updated_paths.is_empty()
+    }
+
+    /// The paths of the files that the transaction adds.
+    pub(super) fn added_paths(&self) -> &[String] {
+        &self.added_paths
+    }
+
     /// Whether the transaction changes the table metadata.
     pub(super) fn changes_metadata(&self) -> bool {
         self.changes_metadata
@@ -207,9 +227,9 @@ pub(super) fn selected_paths(files: &FilteredEngineData) -> KernelResult<Vec<Str
 /// Checks the declared reads of `txn` against `view`, whose winners are `winners`. Fails when a
 /// check fails.
 ///
-/// The checks cover the snapshot that T read, a blind append, and the read files of a `Files`
-/// scope: the snapshot they come from, their partition columns and predicate, and the removed and
-/// updated files.
+/// The checks cover the snapshot that T read, a blind append, a transaction that rewrites files,
+/// and the read files of a `Files` scope: the snapshot they come from, their partition columns and
+/// predicate, and the removed and updated files.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn check_reads(
     view: &ConflictView,
@@ -221,6 +241,12 @@ pub(super) fn check_reads(
     if txn.is_blind_append && scope != &ReadScope::Nothing {
         return Err(KernelError::invalid_transaction_state(
             "A blind append reads nothing, so its read scope must be ReadScope::Nothing",
+        ));
+    }
+    if scope == &ReadScope::Nothing && txn.rewrites_files() {
+        return Err(KernelError::invalid_transaction_state(
+            "A transaction that removes a file or updates a deletion vector must declare the \
+             files that it read",
         ));
     }
     match scope {

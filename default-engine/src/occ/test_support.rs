@@ -9,6 +9,7 @@ use delta_kernel::arrow::datatypes::{
 };
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::expressions::{Predicate, PredicateRef, col, lit};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{SchemaRef, schema_ref};
@@ -21,7 +22,7 @@ use tempfile::TempDir;
 use test_utils::{add_commit, copy_directory, load_test_data};
 use url::Url;
 
-use super::ReadFiles;
+use super::{ReadFiles, TxnInputs};
 use crate::DefaultEngine;
 use crate::executor::tokio::TokioBackgroundExecutor;
 
@@ -61,6 +62,11 @@ pub(crate) fn txn(app_id: &str) -> Value {
     json!({"txn": {"appId": app_id, "version": 3, "lastUpdated": 0}})
 }
 
+/// A manifest commit's `checkpoint` action.
+pub(crate) fn manifest_checkpoint(version: Version) -> Value {
+    json!({"checkpoint": [{"checkpointMetadata": {"version": version}}]})
+}
+
 /// Engine data with one `path` column, as the staged rows of T have. `None` is a NULL path.
 pub(crate) fn path_rows(paths: &[Option<&str>]) -> ArrowEngineData {
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -70,6 +76,16 @@ pub(crate) fn path_rows(paths: &[Option<&str>]) -> ArrowEngineData {
     )]));
     let array = StringArray::from(paths.to_vec());
     ArrowEngineData::new(RecordBatch::try_new(schema, vec![Arc::new(array)]).unwrap())
+}
+
+/// Removes `paths` from T.
+pub(crate) fn with_removed(txn: TxnInputs, paths: &[&str]) -> TxnInputs {
+    let files = FilteredEngineData::with_all_rows_selected(Box::new(path_rows(&some(paths))));
+    txn.with_removed_files(&files).unwrap()
+}
+
+fn some<'a>(paths: &[&'a str]) -> Vec<Option<&'a str>> {
+    paths.iter().map(|path| Some(*path)).collect()
 }
 
 /// A winner table: a table at version 0, partitioned by `date`, with winner commits written after
@@ -84,6 +100,16 @@ pub(crate) struct WinnerTable {
 
 impl WinnerTable {
     pub(crate) fn new(winners: &[(Version, Vec<Value>)]) -> Self {
+        Self::build(None, winners)
+    }
+
+    /// Like [`Self::new`], with `delta.isolationLevel` set to `level` in the table. Kernel refuses
+    /// to set the property, so the first commit is edited.
+    pub(crate) fn with_isolation_level(level: &str, winners: &[(Version, Vec<Value>)]) -> Self {
+        Self::build(Some(level), winners)
+    }
+
+    fn build(isolation_level: Option<&str>, winners: &[(Version, Vec<Value>)]) -> Self {
         let engine = test_engine();
         let dir = tempfile::tempdir().unwrap();
         let url = Url::from_directory_path(dir.path()).unwrap();
@@ -95,6 +121,13 @@ impl WinnerTable {
             .commit(&engine)
             .unwrap()
             .unwrap_post_commit_snapshot();
+        let read = match isolation_level {
+            Some(level) => {
+                set_first_commit_isolation_level(dir.path(), level);
+                Snapshot::builder_for(url.clone()).build(&engine).unwrap()
+            }
+            None => read,
+        };
         let store = LocalFileSystem::new();
         for (version, actions) in winners {
             let body = Vec::from_iter(actions.iter().map(Value::to_string)).join("\n");
