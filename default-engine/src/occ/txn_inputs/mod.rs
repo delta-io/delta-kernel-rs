@@ -229,6 +229,15 @@ impl TxnInputs {
         &self.added_paths
     }
 
+    /// The paths of the files that the transaction removes, updates or adds.
+    pub(super) fn staged_paths(&self) -> impl Iterator<Item = &str> {
+        self.removed_paths
+            .iter()
+            .chain(&self.updated_paths)
+            .chain(&self.added_paths)
+            .map(String::as_str)
+    }
+
     /// Whether the transaction changes the table metadata.
     pub(super) fn changes_metadata(&self) -> bool {
         self.changes_metadata

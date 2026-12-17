@@ -50,12 +50,9 @@ pub(crate) fn metadata() -> Value {
     }})
 }
 
-pub(crate) fn domain(name: &str, configuration: &str) -> Value {
-    json!({"domainMetadata": {"domain": name, "configuration": configuration, "removed": false}})
-}
-
-pub(crate) fn removed_domain(name: &str) -> Value {
-    json!({"domainMetadata": {"domain": name, "configuration": "{}", "removed": true}})
+/// A `remove` of `path`.
+pub(crate) fn remove(path: &str, data_change: bool) -> Value {
+    json!({"remove": {"path": path, "deletionTimestamp": 0, "dataChange": data_change}})
 }
 
 /// An `add` of `path` in partition `date`.
@@ -84,6 +81,14 @@ pub(crate) fn add_with_partition_values(path: &str, partition_values: Value) -> 
     }})
 }
 
+pub(crate) fn domain(name: &str, configuration: &str) -> Value {
+    json!({"domainMetadata": {"domain": name, "configuration": configuration, "removed": false}})
+}
+
+pub(crate) fn removed_domain(name: &str) -> Value {
+    json!({"domainMetadata": {"domain": name, "configuration": "{}", "removed": true}})
+}
+
 pub(crate) fn txn(app_id: &str) -> Value {
     json!({"txn": {"appId": app_id, "version": 3, "lastUpdated": 0}})
 }
@@ -108,6 +113,16 @@ pub(crate) fn path_rows(paths: &[Option<&str>]) -> ArrowEngineData {
 pub(crate) fn with_removed(txn: TxnInputs, paths: &[&str]) -> TxnInputs {
     let files = FilteredEngineData::with_all_rows_selected(Box::new(path_rows(&some(paths))));
     txn.with_removed_files(&files).unwrap()
+}
+
+/// Updates the deletion vector of each of `paths` in T.
+pub(crate) fn with_dv_updated(txn: TxnInputs, paths: &[&str]) -> TxnInputs {
+    txn.with_dv_updated_files(paths.iter().copied())
+}
+
+/// Adds `paths` to T.
+pub(crate) fn with_added(txn: TxnInputs, paths: &[&str]) -> TxnInputs {
+    txn.with_added_files(&path_rows(&some(paths))).unwrap()
 }
 
 fn some<'a>(paths: &[&'a str]) -> Vec<Option<&'a str>> {

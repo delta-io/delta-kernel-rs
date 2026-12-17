@@ -11,11 +11,13 @@ use super::*;
 use crate::occ::Reads;
 use crate::occ::relations::run_versions;
 use crate::occ::test_support::{
-    WinnerTable, add, add_with_partition_values, date_is, files_scope, txn,
+    WinnerTable, add, add_with_partition_values, date_is, files_scope, remove, txn, with_added,
+    with_dv_updated, with_removed,
 };
 
 const DELETED_DATE: &str = "2026-10-01";
 const OTHER_DATE: &str = "2026-10-02";
+const DELETED_FILE: &str = "date=2026-10-01/part-a.parquet";
 
 /// A `commitInfo` with `operation` and `isBlindAppend`.
 fn info(operation: &str, is_blind_append: bool) -> Value {
@@ -259,4 +261,97 @@ fn unpartitioned_table_ignores_the_partition_predicate() {
         txn.with_reads(Reads::new(scope))
     };
     assert_eq!(read_append_on(&commits, configure, false), vec![1]);
+}
+
+// === Read-delete and delete-delete ===
+
+/// The read-delete and delete-delete versions of the winners of `commits` for a DELETE on a
+/// WriteSerializable table that `configure` sets up.
+fn delete_checks_on(
+    commits: &[(Version, Vec<Value>)],
+    configure: impl FnOnce(TxnInputs) -> TxnInputs,
+) -> (Vec<Version>, Vec<Version>) {
+    let table = WinnerTable::with_isolation_level("WriteSerializable", commits);
+    let txn = configure(TxnInputs::new(table.read(), UpdateTableOperation::Delete).unwrap());
+    let winner_files = || {
+        table
+            .view()
+            .winner_file_changes(&MapToStructOptions::default())
+            .unwrap()
+    };
+    let executor = SyncPlanExecutor::default();
+    let read_delete = match read_delete_versions(winner_files(), &txn).unwrap() {
+        Some(versions) => run_versions(&executor, versions).unwrap(),
+        None => Vec::new(),
+    };
+    let delete_delete = run_versions(
+        &executor,
+        delete_delete_versions(winner_files(), &txn).unwrap(),
+    )
+    .unwrap();
+    (read_delete, delete_delete)
+}
+
+#[rstest]
+#[case::data_changing_remove(true)]
+#[case::remove_without_data_change(false)]
+fn winner_remove_of_a_read_file_fails_read_delete(#[case] data_change: bool) {
+    let commits = [(
+        1,
+        vec![info("WRITE", false), remove(DELETED_FILE, data_change)],
+    )];
+    let configure = |txn: TxnInputs| {
+        let scope = files_scope(&Url::parse("memory:///").unwrap(), &[DELETED_FILE], None);
+        txn.with_reads(Reads::new(scope))
+    };
+    let (read_delete, _) = delete_checks_on(&commits, configure);
+    assert_eq!(read_delete, vec![1]);
+}
+
+#[rstest]
+#[case::t_removes_the_file(|txn: TxnInputs| with_removed(txn, &[DELETED_FILE]))]
+#[case::t_updates_its_deletion_vector(|txn: TxnInputs| with_dv_updated(txn, &[DELETED_FILE]))]
+#[case::t_adds_the_file_again(|txn: TxnInputs| with_added(txn, &[DELETED_FILE]))]
+fn winner_remove_of_a_file_t_stages_fails_delete_delete(
+    #[case] configure: fn(TxnInputs) -> TxnInputs,
+) {
+    let commits = [(1, vec![info("WRITE", false), remove(DELETED_FILE, true)])];
+    let (_, delete_delete) = delete_checks_on(&commits, configure);
+    assert_eq!(delete_delete, vec![1]);
+}
+
+#[test]
+fn files_scope_passes_remove_of_unread_file() {
+    let commits = [(
+        1,
+        vec![
+            info("WRITE", false),
+            remove("date=2026-10-02/part-b.parquet", true),
+        ],
+    )];
+    let configure = |txn: TxnInputs| {
+        let scope = files_scope(&Url::parse("memory:///").unwrap(), &[DELETED_FILE], None);
+        txn.with_reads(Reads::new(scope))
+    };
+    assert_eq!(delete_checks_on(&commits, configure), (vec![], vec![]));
+}
+
+#[test]
+fn whole_table_read_conflicts_with_remove_of_unread_file() {
+    let commits = [(
+        1,
+        vec![
+            info("WRITE", false),
+            remove("date=2026-10-02/part-b.parquet", true),
+        ],
+    )];
+    let (read_delete, delete_delete) = delete_checks_on(&commits, identity);
+    assert_eq!((read_delete, delete_delete), (vec![1], vec![]));
+}
+
+#[test]
+fn nothing_scope_passes_remove_of_unstaged_file() {
+    let commits = [(1, vec![info("WRITE", false), remove(DELETED_FILE, true)])];
+    let configure = |txn: TxnInputs| txn.with_reads(Reads::new(ReadScope::Nothing));
+    assert_eq!(delete_checks_on(&commits, configure), (vec![], vec![]));
 }
