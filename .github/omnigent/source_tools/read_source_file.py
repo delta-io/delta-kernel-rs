@@ -8,7 +8,7 @@ from typing import Literal
 
 from omnigent_client import tool
 
-Repository = Literal["pr", "delta", "guidance", "patch"]
+Repository = Literal["pr", "delta", "iceberg", "guidance", "patch"]
 
 
 def _implementation():
