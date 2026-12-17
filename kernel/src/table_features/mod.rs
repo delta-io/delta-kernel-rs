@@ -1312,6 +1312,61 @@ impl Protocol {
         }
     }
 
+    /// Returns this protocol with support for `features` and their transitive support
+    /// prerequisites added, keeping every feature it already supports. Returns an unchanged copy
+    /// when nothing is missing. Metadata is not touched: a prerequisite that must also be enabled,
+    /// such as `columnMapping` for an enabled IcebergCompatV2, still needs its metadata from the
+    /// caller.
+    ///
+    /// Prerequisites come from [`expand_feature_dependencies`] with each requested feature at
+    /// [`FeatureLevel::Supported`], so only the requested features are expanded, not every
+    /// feature the protocol already lists.
+    ///
+    /// The result keeps the legacy reader version when that version still covers every reader
+    /// feature, so a writer-only addition does not lock out legacy readers. Otherwise it uses
+    /// table-features versions and lists every supported feature explicitly.
+    pub(crate) fn with_added_features<'a>(
+        &self,
+        features: impl IntoIterator<Item = &'a TableFeature>,
+    ) -> KernelResult<Protocol> {
+        let requests = features
+            .into_iter()
+            .map(|feature| (feature.clone(), FeatureLevel::Supported));
+        let (mut reader, mut writer) = self.supported_feature_lists();
+        let mut changed = false;
+        for (feature, _) in expand_feature_dependencies(requests) {
+            if !self.supports_feature(&feature) {
+                add_feature_to_lists(feature, &mut reader, &mut writer);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(self.clone());
+        }
+        with_feature_lists(self, reader, writer)
+    }
+
+    /// Returns the reader and writer features `protocol` supports, as two lists that agree on
+    /// reader-writer features.
+    ///
+    /// A legacy version implies a reader-writer feature only when both versions imply it, matching
+    /// Delta Spark's `implicitlySupportedFeatures`: `(1,5)` does not support `columnMapping`, and
+    /// on `(2,7)` the explicit `writerFeatures` decide. Explicit table-features lists are kept
+    /// as written.
+    fn supported_feature_lists(&self) -> (Vec<TableFeature>, Vec<TableFeature>) {
+        let mut reader = self.supported_reader_features();
+        let mut writer = self.supported_writer_features();
+        if self.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION {
+            reader.retain(|feature| writer.contains(feature));
+        }
+        if self.min_writer_version() < TABLE_FEATURES_MIN_WRITER_VERSION {
+            writer.retain(|feature| {
+                feature.feature_type() != FeatureType::ReaderWriter || reader.contains(feature)
+            });
+        }
+        (reader, writer)
+    }
+
     /// Returns the reader features this protocol supports: the explicit `readerFeatures` list for
     /// `minReaderVersion == 3`, or the features implied by a legacy `1..=2` version.
     pub(crate) fn supported_reader_features(&self) -> Vec<TableFeature> {
@@ -1395,33 +1450,108 @@ pub(crate) fn auto_enable_property_driven_features(
     }
 }
 
-/// Adds `domainMetadata` when a selected feature requires `Supported(DomainMetadata)`.
-pub(crate) fn ensure_domain_metadata_dependency(
-    reader_features: &mut Vec<TableFeature>,
-    writer_features: &mut Vec<TableFeature>,
-) {
-    let required = reader_features
-        .iter()
-        .chain(writer_features.iter())
-        .any(|feature| {
-            feature
-                .info()
-                .requirements_when_supported
-                .iter()
-                .any(|requirement| {
-                    matches!(
-                        requirement,
-                        FeatureRequirement::Supported(TableFeature::DomainMetadata)
-                    )
-                })
-        });
-    if required {
-        add_feature_to_lists(
-            TableFeature::DomainMetadata,
-            reader_features,
-            writer_features,
+/// Builds the protocol that replaces `current` and supports the given feature lists.
+fn with_feature_lists(
+    current: &Protocol,
+    reader_features: Vec<TableFeature>,
+    writer_features: Vec<TableFeature>,
+) -> KernelResult<Protocol> {
+    // Existing table-feature protocols keep unknown/custom features already present.
+    let mut reader = reader_features;
+    let mut writer = writer_features;
+    if current.min_reader_version() == TABLE_FEATURES_MIN_READER_VERSION
+        && let Some(existing) = current.reader_features()
+    {
+        for feature in existing {
+            if !reader.contains(feature) {
+                reader.push(feature.clone());
+            }
+        }
+    }
+    if current.min_writer_version() == TABLE_FEATURES_MIN_WRITER_VERSION
+        && let Some(existing) = current.writer_features()
+    {
+        for feature in existing {
+            if !writer.contains(feature) {
+                writer.push(feature.clone());
+            }
+        }
+    }
+    // Writer-only enablement must not force a reader upgrade. When every reader feature is already
+    // implied by the table's legacy reader version (for example `columnMapping` on reader v2),
+    // keep that version and leave `readerFeatures` absent, so legacy reader clients are not
+    // needlessly locked out (PROTOCOL.md: writer-only features do not raise reader requirements).
+    // Promote to the table-features reader version only when a reader feature is newly required.
+    let current_reader_version = current.min_reader_version();
+    if current_reader_version < TABLE_FEATURES_MIN_READER_VERSION
+        && reader
+            .iter()
+            .all(|f| f.is_valid_for_legacy_reader(current_reader_version))
+    {
+        return Protocol::try_new(
+            current_reader_version,
+            TABLE_FEATURES_MIN_WRITER_VERSION,
+            None::<Vec<TableFeature>>,
+            Some(writer),
         );
     }
+    Protocol::try_new_modern(reader, writer)
+}
+
+/// Returns the requested features and all their prerequisites, each at the strongest level any
+/// request or rule requires, in first-seen order.
+///
+/// Follows `Supported` and `Enabled` rules recursively and revisits a feature when a later rule
+/// raises it to `Enabled`, because enabled features can carry more rules. Exclusions and custom
+/// checks are left for validating the resulting table.
+pub(crate) fn expand_feature_dependencies(
+    requests: impl IntoIterator<Item = (TableFeature, FeatureLevel)>,
+) -> Vec<(TableFeature, FeatureLevel)> {
+    // Records `feature` at `level` unless it is already at least that level, and queues it so its
+    // rules for the new level are followed.
+    fn raise(
+        features: &mut Vec<(TableFeature, FeatureLevel)>,
+        pending: &mut Vec<usize>,
+        feature: TableFeature,
+        level: FeatureLevel,
+    ) {
+        match features
+            .iter()
+            .position(|(existing, _)| *existing == feature)
+        {
+            Some(index) if features[index].1 >= level => {}
+            Some(index) => {
+                features[index].1 = level;
+                pending.push(index);
+            }
+            None => {
+                features.push((feature, level));
+                pending.push(features.len() - 1);
+            }
+        }
+    }
+
+    let mut features = Vec::new();
+    let mut pending = Vec::new();
+    for (feature, level) in requests {
+        raise(&mut features, &mut pending, feature, level);
+    }
+    let mut next = 0;
+    while let Some(&index) = pending.get(next) {
+        next += 1;
+        let (feature, level) = features[index].clone();
+        for requirement in feature.info().direct_requirements(level) {
+            let (dependency, level) = match requirement {
+                FeatureRequirement::Supported(dependency) => (dependency, FeatureLevel::Supported),
+                FeatureRequirement::Enabled(dependency) => (dependency, FeatureLevel::Enabled),
+                FeatureRequirement::NotSupported(_)
+                | FeatureRequirement::NotEnabled(_)
+                | FeatureRequirement::Custom(_) => continue,
+            };
+            raise(&mut features, &mut pending, dependency.clone(), level);
+        }
+    }
+    features
 }
 
 /// Enforce that `protocol.min_reader_version()` lies within
@@ -1485,9 +1615,465 @@ fn check_iceberg_native_v4_allowed_writer_features(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use rstest::rstest;
 
     use super::*;
+    use crate::unit_test_utils::MockProtocolBuilder;
+
+    #[rstest]
+    #[case::column_mapping_legacy(
+        2,
+        &[TableFeature::ColumnMapping],
+        &[TableFeature::ColumnMapping]
+    )]
+    #[case::writer_v5_without_reader_v2(1, &[], &[])]
+    fn supported_feature_lists_keep_column_mapping_only_when_both_versions_imply_it(
+        #[case] reader_version: i32,
+        #[case] expected_reader: &[TableFeature],
+        #[case] expected_writer_rw: &[TableFeature],
+    ) {
+        let protocol = Protocol::try_new(
+            reader_version,
+            5,
+            None::<Vec<TableFeature>>,
+            None::<Vec<TableFeature>>,
+        )
+        .unwrap();
+        let (reader, writer) = protocol.supported_feature_lists();
+        assert_eq!(reader, expected_reader);
+        let writer_rw: Vec<_> = writer
+            .into_iter()
+            .filter(|f| f.feature_type() == FeatureType::ReaderWriter)
+            .collect();
+        assert_eq!(writer_rw, expected_writer_rw);
+    }
+
+    #[test]
+    fn with_feature_lists_preserves_existing_features_absent_from_input_lists() {
+        let current = MockProtocolBuilder::new()
+            .with_features([TableFeature::DeletionVectors, TableFeature::AppendOnly])
+            .build();
+        // Pass incomplete lists so the merge path must re-add existing features.
+        let merged = with_feature_lists(
+            &current,
+            vec![TableFeature::V2Checkpoint],
+            vec![TableFeature::V2Checkpoint, TableFeature::ChangeDataFeed],
+        )
+        .unwrap();
+        let readers = merged.reader_features().unwrap();
+        let writers = merged.writer_features().unwrap();
+        assert!(readers.contains(&TableFeature::DeletionVectors));
+        assert!(writers.contains(&TableFeature::DeletionVectors));
+        assert!(writers.contains(&TableFeature::AppendOnly));
+        assert!(readers.contains(&TableFeature::V2Checkpoint));
+        assert!(writers.contains(&TableFeature::V2Checkpoint));
+        assert!(writers.contains(&TableFeature::ChangeDataFeed));
+    }
+
+    fn protocol(
+        reader_version: i32,
+        writer_version: i32,
+        reader_features: Option<Vec<TableFeature>>,
+        writer_features: Option<Vec<TableFeature>>,
+    ) -> Protocol {
+        Protocol::try_new(
+            reader_version,
+            writer_version,
+            reader_features,
+            writer_features,
+        )
+        .unwrap()
+    }
+
+    fn feature_set(features: Option<&[TableFeature]>) -> HashSet<TableFeature> {
+        features.unwrap_or_default().iter().cloned().collect()
+    }
+
+    const LEGACY_W2: [TableFeature; 2] = [TableFeature::AppendOnly, TableFeature::Invariants];
+    const LEGACY_W5: [TableFeature; 5] = [
+        TableFeature::AppendOnly,
+        TableFeature::Invariants,
+        TableFeature::CheckConstraints,
+        TableFeature::ChangeDataFeed,
+        TableFeature::GeneratedColumns,
+    ];
+
+    fn with(base: &[TableFeature], extra: &[TableFeature]) -> Option<Vec<TableFeature>> {
+        Some(base.iter().chain(extra).cloned().collect())
+    }
+
+    #[rstest]
+    // A writer-only addition keeps a legacy reader version.
+    #[case::ict_from_1_1(
+        protocol(1, 1, None, None),
+        &[TableFeature::InCommitTimestamp],
+        protocol(1, 7, None, with(&[], &[TableFeature::InCommitTimestamp]))
+    )]
+    #[case::ict_from_1_2(
+        protocol(1, 2, None, None),
+        &[TableFeature::InCommitTimestamp],
+        protocol(1, 7, None, with(&LEGACY_W2, &[TableFeature::InCommitTimestamp]))
+    )]
+    #[case::ict_from_1_5(
+        protocol(1, 5, None, None),
+        &[TableFeature::InCommitTimestamp],
+        protocol(1, 7, None, with(&LEGACY_W5, &[TableFeature::InCommitTimestamp]))
+    )]
+    #[case::ict_from_2_5(
+        protocol(2, 5, None, None),
+        &[TableFeature::InCommitTimestamp],
+        protocol(
+            2,
+            7,
+            None,
+            with(&LEGACY_W5, &[TableFeature::ColumnMapping, TableFeature::InCommitTimestamp])
+        )
+    )]
+    #[case::ict_from_2_6(
+        protocol(2, 6, None, None),
+        &[TableFeature::InCommitTimestamp],
+        protocol(
+            2,
+            7,
+            None,
+            with(
+                &LEGACY_W5,
+                &[
+                    TableFeature::ColumnMapping,
+                    TableFeature::IdentityColumns,
+                    TableFeature::InCommitTimestamp,
+                ]
+            )
+        )
+    )]
+    #[case::ict_from_1_7(
+        protocol(1, 7, None, with(&[TableFeature::AppendOnly], &[])),
+        &[TableFeature::InCommitTimestamp],
+        protocol(1, 7, None, with(&[TableFeature::AppendOnly, TableFeature::InCommitTimestamp], &[]))
+    )]
+    #[case::ict_from_2_7_with_mapping(
+        protocol(2, 7, None, with(&[TableFeature::ColumnMapping], &[])),
+        &[TableFeature::InCommitTimestamp],
+        protocol(
+            2,
+            7,
+            None,
+            with(&[TableFeature::ColumnMapping, TableFeature::InCommitTimestamp], &[])
+        )
+    )]
+    #[case::ict_from_2_7_without_mapping(
+        protocol(2, 7, None, with(&[TableFeature::AppendOnly], &[])),
+        &[TableFeature::InCommitTimestamp],
+        protocol(2, 7, None, with(&[TableFeature::AppendOnly, TableFeature::InCommitTimestamp], &[]))
+    )]
+    #[case::ict_from_3_7(
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::ColumnMapping], &[]),
+            with(&[TableFeature::ColumnMapping, TableFeature::AppendOnly], &[])
+        ),
+        &[TableFeature::InCommitTimestamp],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::ColumnMapping], &[]),
+            with(
+                &[
+                    TableFeature::ColumnMapping,
+                    TableFeature::AppendOnly,
+                    TableFeature::InCommitTimestamp,
+                ],
+                &[]
+            )
+        )
+    )]
+    // A reader-writer addition moves to table-features versions and lists every supported
+    // feature, including the ones the legacy versions implied.
+    #[case::dv_from_1_1(
+        protocol(1, 1, None, None),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::DeletionVectors], &[]),
+            with(&[TableFeature::DeletionVectors], &[])
+        )
+    )]
+    #[case::dv_from_1_2(
+        protocol(1, 2, None, None),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::DeletionVectors], &[]),
+            with(&LEGACY_W2, &[TableFeature::DeletionVectors])
+        )
+    )]
+    #[case::dv_from_1_5(
+        protocol(1, 5, None, None),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::DeletionVectors], &[]),
+            with(&LEGACY_W5, &[TableFeature::DeletionVectors])
+        )
+    )]
+    #[case::dv_from_2_5(
+        protocol(2, 5, None, None),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[]),
+            with(&LEGACY_W5, &[TableFeature::ColumnMapping, TableFeature::DeletionVectors])
+        )
+    )]
+    #[case::dv_from_2_6(
+        protocol(2, 6, None, None),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[]),
+            with(
+                &LEGACY_W5,
+                &[
+                    TableFeature::ColumnMapping,
+                    TableFeature::IdentityColumns,
+                    TableFeature::DeletionVectors,
+                ]
+            )
+        )
+    )]
+    #[case::dv_from_1_7(
+        protocol(1, 7, None, with(&[TableFeature::AppendOnly], &[])),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::DeletionVectors], &[]),
+            with(&[TableFeature::AppendOnly, TableFeature::DeletionVectors], &[])
+        )
+    )]
+    #[case::dv_from_2_7_with_mapping(
+        protocol(2, 7, None, with(&[TableFeature::ColumnMapping], &[])),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[]),
+            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[])
+        )
+    )]
+    #[case::dv_from_2_7_without_mapping(
+        protocol(2, 7, None, with(&[TableFeature::AppendOnly], &[])),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::DeletionVectors], &[]),
+            with(&[TableFeature::AppendOnly, TableFeature::DeletionVectors], &[])
+        )
+    )]
+    #[case::dv_from_3_7(
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::ColumnMapping], &[]),
+            with(&[TableFeature::ColumnMapping, TableFeature::AppendOnly], &[])
+        ),
+        &[TableFeature::DeletionVectors],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::ColumnMapping, TableFeature::DeletionVectors], &[]),
+            with(
+                &[
+                    TableFeature::ColumnMapping,
+                    TableFeature::AppendOnly,
+                    TableFeature::DeletionVectors,
+                ],
+                &[]
+            )
+        )
+    )]
+    // Requested features bring their support prerequisites.
+    #[case::row_tracking_adds_domain_metadata(
+        protocol(1, 2, None, None),
+        &[TableFeature::RowTracking],
+        protocol(
+            1,
+            7,
+            None,
+            with(&LEGACY_W2, &[TableFeature::RowTracking, TableFeature::DomainMetadata])
+        )
+    )]
+    #[case::iceberg_compat_v2_adds_column_mapping(
+        protocol(1, 1, None, None),
+        &[TableFeature::IcebergCompatV2],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::ColumnMapping], &[]),
+            with(&[TableFeature::IcebergCompatV2, TableFeature::ColumnMapping], &[])
+        )
+    )]
+    #[case::catalog_managed_adds_in_commit_timestamps(
+        protocol(1, 1, None, None),
+        &[TableFeature::CatalogManaged],
+        protocol(
+            3,
+            7,
+            with(&[TableFeature::CatalogManaged], &[]),
+            with(&[TableFeature::CatalogManaged, TableFeature::InCommitTimestamp], &[])
+        )
+    )]
+    #[case::already_implied_by_legacy_version(
+        protocol(1, 2, None, None),
+        &[TableFeature::AppendOnly],
+        protocol(1, 2, None, None)
+    )]
+    fn with_added_features_adds_requested_features_and_their_prerequisites(
+        #[case] current: Protocol,
+        #[case] additions: &[TableFeature],
+        #[case] expected: Protocol,
+    ) {
+        let actual = current.with_added_features(additions.iter()).unwrap();
+        assert_eq!(
+            (actual.min_reader_version(), actual.min_writer_version()),
+            (expected.min_reader_version(), expected.min_writer_version())
+        );
+        assert_eq!(
+            feature_set(actual.reader_features()),
+            feature_set(expected.reader_features())
+        );
+        assert_eq!(
+            feature_set(actual.writer_features()),
+            feature_set(expected.writer_features())
+        );
+        // Support the protocol already had stays.
+        for feature in TableFeature::iter() {
+            if current.supports_feature(&feature) {
+                assert!(actual.supports_feature(&feature), "{feature} was dropped");
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::no_dependencies(
+        &[(TableFeature::DeletionVectors, FeatureLevel::Supported)],
+        &[(TableFeature::DeletionVectors, FeatureLevel::Supported)]
+    )]
+    #[case::direct_dependency(
+        &[(TableFeature::RowTracking, FeatureLevel::Supported)],
+        &[
+            (TableFeature::RowTracking, FeatureLevel::Supported),
+            (TableFeature::DomainMetadata, FeatureLevel::Supported),
+        ]
+    )]
+    #[case::supported_iceberg_compat_v2(
+        &[(TableFeature::IcebergCompatV2, FeatureLevel::Supported)],
+        &[
+            (TableFeature::IcebergCompatV2, FeatureLevel::Supported),
+            (TableFeature::ColumnMapping, FeatureLevel::Supported),
+        ]
+    )]
+    #[case::enabled_iceberg_compat_v2(
+        &[(TableFeature::IcebergCompatV2, FeatureLevel::Enabled)],
+        &[
+            (TableFeature::IcebergCompatV2, FeatureLevel::Enabled),
+            (TableFeature::ColumnMapping, FeatureLevel::Enabled),
+        ]
+    )]
+    #[case::transitive_iceberg_compat_v3(
+        &[(TableFeature::IcebergCompatV3, FeatureLevel::Enabled)],
+        &[
+            (TableFeature::IcebergCompatV3, FeatureLevel::Enabled),
+            (TableFeature::ColumnMapping, FeatureLevel::Enabled),
+            (TableFeature::RowTracking, FeatureLevel::Enabled),
+            (TableFeature::DomainMetadata, FeatureLevel::Supported),
+        ]
+    )]
+    #[case::transitive_iceberg_native_v4_preview(
+        &[(TableFeature::IcebergNativeV4Preview, FeatureLevel::Supported)],
+        &[
+            (TableFeature::IcebergNativeV4Preview, FeatureLevel::Supported),
+            (TableFeature::AdaptiveMetadataPreview, FeatureLevel::Enabled),
+            (TableFeature::ColumnMapping, FeatureLevel::Enabled),
+            (TableFeature::RowTracking, FeatureLevel::Enabled),
+            (TableFeature::DomainMetadata, FeatureLevel::Enabled),
+            (TableFeature::DeletionVectors, FeatureLevel::Enabled),
+            (TableFeature::InCommitTimestamp, FeatureLevel::Enabled),
+        ]
+    )]
+    #[case::overlapping_roots(
+        &[
+            (TableFeature::RowTracking, FeatureLevel::Supported),
+            (TableFeature::ClusteredTable, FeatureLevel::Supported),
+        ],
+        &[
+            (TableFeature::RowTracking, FeatureLevel::Supported),
+            (TableFeature::ClusteredTable, FeatureLevel::Supported),
+            (TableFeature::DomainMetadata, FeatureLevel::Supported),
+        ]
+    )]
+    #[case::duplicate_requests(
+        &[
+            (TableFeature::DeletionVectors, FeatureLevel::Supported),
+            (TableFeature::DeletionVectors, FeatureLevel::Supported),
+        ],
+        &[(TableFeature::DeletionVectors, FeatureLevel::Supported)]
+    )]
+    #[case::strongest_level_wins(
+        &[
+            (TableFeature::ColumnMapping, FeatureLevel::Supported),
+            (TableFeature::IcebergCompatV2, FeatureLevel::Enabled),
+        ],
+        &[
+            (TableFeature::ColumnMapping, FeatureLevel::Enabled),
+            (TableFeature::IcebergCompatV2, FeatureLevel::Enabled),
+        ]
+    )]
+    fn expand_feature_dependencies_returns_each_prerequisite_at_its_strongest_level(
+        #[case] requested: &[(TableFeature, FeatureLevel)],
+        #[case] expected: &[(TableFeature, FeatureLevel)],
+    ) {
+        let check = |requests: Vec<(TableFeature, FeatureLevel)>| {
+            let actual = expand_feature_dependencies(requests);
+            let actual_levels: HashMap<_, _> = actual.iter().cloned().collect();
+            let expected_levels: HashMap<_, _> = expected.iter().cloned().collect();
+            assert_eq!(
+                actual.len(),
+                actual_levels.len(),
+                "duplicate entries: {actual:?}"
+            );
+            assert_eq!(actual_levels, expected_levels);
+        };
+        check(requested.to_vec());
+        check(requested.iter().rev().cloned().collect());
+    }
+
+    #[test]
+    fn expand_feature_dependencies_returns_features_in_first_seen_order() {
+        let expanded = expand_feature_dependencies([
+            (TableFeature::IcebergCompatV2, FeatureLevel::Supported),
+            (TableFeature::RowTracking, FeatureLevel::Supported),
+        ]);
+        let order: Vec<_> = expanded.into_iter().map(|(feature, _)| feature).collect();
+        assert_eq!(
+            order,
+            [
+                TableFeature::IcebergCompatV2,
+                TableFeature::RowTracking,
+                TableFeature::ColumnMapping,
+                TableFeature::DomainMetadata,
+            ]
+        );
+    }
 
     #[test]
     fn direct_requirements_add_enabled_rules_for_enabled_features_and_always_if_supported() {
