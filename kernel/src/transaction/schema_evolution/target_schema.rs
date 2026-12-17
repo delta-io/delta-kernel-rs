@@ -189,7 +189,7 @@ impl<'a> EvolutionContext<'a> {
     fn contains_clustering_column(&self, path: &ColumnName) -> bool {
         self.clustering_columns
             .iter()
-            .any(|column| is_prefix_ignoring_case(path, column))
+            .any(|column| path.is_prefix_of_ignoring_case(column))
     }
 }
 
@@ -449,7 +449,7 @@ fn evolve_stats_columns(
     let mut evolved_columns = Vec::with_capacity(stats_columns.len());
     for column in stats_columns {
         match evolve_column_path(current, evolved, column) {
-            PathChange::Unchanged => evolved_columns.push(column.clone()),
+            PathChange::Unchanged | PathChange::NotFound => evolved_columns.push(column.clone()),
             PathChange::Renamed(renamed) => {
                 changed = true;
                 evolved_columns.push(renamed);
@@ -460,10 +460,17 @@ fn evolve_stats_columns(
     changed.then_some(evolved_columns)
 }
 
+/// What happens to a column path of the current schema in the evolved schema.
 enum PathChange {
+    /// Every field on the path stays and keeps its name.
     Unchanged,
+    /// Every field on the path stays, and at least one has a new name. Holds the new path.
     Renamed(ColumnName),
+    /// A field on the path is dropped.
     Dropped,
+    /// The path does not resolve in the current schema: no field has a name on the path, or an
+    /// intermediate field is not a struct.
+    NotFound,
 }
 
 /// Finds `path` in `current`, ignoring case, and follows its fields into `evolved` by column
@@ -478,7 +485,7 @@ fn evolve_column_path(current: &StructType, evolved: &StructType, path: &ColumnN
             .fields()
             .find(|f| f.name().to_lowercase() == lowered)
         else {
-            return PathChange::Unchanged;
+            return PathChange::NotFound;
         };
         let evolved_field = match current_field.column_mapping_id() {
             Some(id) => evolved_struct
@@ -497,7 +504,7 @@ fn evolve_column_path(current: &StructType, evolved: &StructType, path: &ColumnN
                     DataType::Struct(current_inner) | DataType::File(current_inner),
                     DataType::Struct(evolved_inner) | DataType::File(evolved_inner),
                 ) => (current_struct, evolved_struct) = (current_inner, evolved_inner),
-                _ => return PathChange::Unchanged,
+                _ => return PathChange::NotFound,
             }
         }
     }
@@ -554,17 +561,6 @@ impl<'a, F: FnMut(&'a StructField) -> KernelResult<()>> SchemaTransform<'a> for 
     fn transform_file(&mut self, _: &'a StructType) -> KernelResult<()> {
         Ok(())
     }
-}
-
-/// Returns `true` if `prefix` is equal to `path` or is an ancestor of `path`. The comparison
-/// ignores case.
-fn is_prefix_ignoring_case(prefix: &ColumnName, path: &ColumnName) -> bool {
-    prefix.path().len() <= path.path().len()
-        && prefix
-            .path()
-            .iter()
-            .zip(path.path())
-            .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
 }
 
 #[cfg(test)]
@@ -690,6 +686,11 @@ mod tests {
     #[case::drop(&["c", "x"], stats_table(None, Some(("s", "a"))), Some(&["x"][..]))]
     #[case::drop_parent(&["s.a", "x"], stats_table(Some("c"), None), Some(&["x"][..]))]
     #[case::drop_every_stats_column(&["c"], stats_table(None, Some(("s", "a"))), Some(&[][..]))]
+    #[case::path_through_a_non_struct_stays(
+        &["c.z"],
+        stats_table(Some("d"), Some(("s", "a"))),
+        None
+    )]
     #[case::unresolved_entry_stays(
         &["missing", "c"],
         stats_table(Some("d"), Some(("s", "a"))),
