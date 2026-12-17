@@ -302,15 +302,14 @@ impl StatsAgg {
 ///
 /// - Each input batch must match `write_schema`, with the same input-matching rules as
 ///   [`WriteParquet`]. A mismatch fails the write. Files completed before that batch may remain.
-/// - Each file contains at least one row and is created atomically without overwriting an
-///   existing object. Executors choose how to group rows using the soft row target.
-///   Output is not ordered.
+/// - Each file contains at least one row and is created atomically without overwriting an existing
+///   object. Executors choose how to group rows using the soft row target. Output is not ordered.
 /// - A shared write node must execute only once per plan execution, including after optimization.
 ///   All consumers receive the metadata and statistics for the same written files.
 /// - Invalid `FILE` values and a file's statistics must be evaluated before that file is written.
 ///   Executors may evaluate every file before writing any.
-/// - Execution failures, including naming and storage errors, may leave completed files.
-///   Incomplete files must not be visible.
+/// - Execution failures, including naming and storage errors, may leave completed files. Incomplete
+///   files must not be visible.
 ///
 /// # Example
 ///
