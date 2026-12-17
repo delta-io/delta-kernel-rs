@@ -28,7 +28,6 @@ use crate::engine_data::FilteredEngineData;
 use crate::error::KernelError;
 use crate::expressions::{ArrayData, ColumnName, column_name};
 use crate::log_replay::HasSelectionVector;
-use crate::metrics::CommitFailureReason;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::row_tracking::{RowTrackingDomainMetadata, RowTrackingVisitor};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
@@ -60,9 +59,12 @@ struct CommitBatches {
 impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Consume the transaction and commit it to the table. The result is a result of
     /// [CommitResult] with the following semantics:
-    /// - Ok(CommitResult) for either success or a recoverable error (includes the failed
-    ///   transaction in case of a conflict so the user can retry, etc.)
-    /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
+    /// - Ok(CommitResult) for success, a conflict, or a retryable IO error. A conflict gives a
+    ///   [`ConflictView`](crate::transaction::ConflictView) with the winning commits when the
+    ///   committer can list them. A retryable error gives the transaction. A retry whose earlier
+    ///   attempt landed returns `Committed`.
+    /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error). Staging a
+    ///   change after the first commit call gives an error when an earlier attempt landed.
     ///
     /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
     /// staged. Empty or fully unselected data-file batches are also rejected.
@@ -90,8 +92,9 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         ),
         err
     )]
-    pub fn commit(self, engine: &dyn Engine) -> Result<CommitResult<STATE>> {
+    pub fn commit(mut self, engine: &dyn Engine) -> Result<CommitResult<STATE>> {
         let commit_start = Instant::now();
+        let first_attempt = self.commit_attempts.start_attempt();
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
@@ -136,15 +139,14 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         let post_commit_inputs = PostCommitInputs {
             commit_info: kernel_commit_info,
             dm_changes,
+            num_dv_updates: self.staged_data_changes.num_dv_updates as u64,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action,
-        };
-        self.translate_commit_result(
-            commit_response,
-            post_commit_inputs,
             prepare_duration,
             committer_duration,
-        )
+            compute_file_stats: Self::compute_file_stats,
+        };
+        self.translate_commit_result(engine, commit_response, first_attempt, post_commit_inputs)
     }
 
     /// Set the content of the commitInfo action for this transaction. Note that kernel will
@@ -172,6 +174,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         engine_commit_info: Box<dyn EngineData>,
         commit_info_schema: SchemaRef,
     ) -> Self {
+        self.commit_attempts.record_staging();
         self.engine_commit_info = Some((engine_commit_info.into(), commit_info_schema));
         self
     }
@@ -183,6 +186,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// The base schema and supported optional columns for `add_metadata` are described by
     /// [`Transaction::add_files_schema`].
     pub fn add_files(&mut self, add_metadata: Box<dyn EngineData>) {
+        self.commit_attempts.record_staging();
         self.staged_data_changes
             .add_files_metadata
             .push(add_metadata.into());
@@ -205,64 +209,20 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         (commit_response, committer_start.elapsed())
     }
 
-    /// Translates a commit response, retaining the transaction on recoverable failures.
-    /// File statistics are computed only when the committer reports success.
-    fn translate_commit_result(
-        self,
-        commit_response: KernelResult<CommitResponse>,
-        post_commit_inputs: PostCommitInputs,
-        prepare_duration: Duration,
-        committer_duration: Duration,
-    ) -> Result<CommitResult<STATE>> {
-        match commit_response {
-            Ok(CommitResponse::Committed { file_meta }) => {
-                let PostCommitInputs {
-                    commit_info,
-                    dm_changes,
-                    #[cfg(feature = "adaptive-metadata-in-dev")]
-                    checkpoint_action,
-                } = post_commit_inputs;
-                // TODO(#2717): the commit already succeeded atomically; the post-commit `?`
-                //              below must not fail the txn (and must not mislabel the metric).
-                let bin_boundaries = self
-                    .read_snapshot_opt
-                    .as_ref()
-                    .and_then(|snap| snap.get_file_stats_if_present())
-                    .and_then(|s| s.file_size_histogram)
-                    .map(|h| h.sorted_bin_boundaries);
-                let file_stats = FileStatsDelta::try_compute_for_txn(
-                    &self.staged_data_changes.add_files_metadata,
-                    &self.staged_data_changes.remove_files_metadata,
-                    bin_boundaries.as_deref(),
-                )?;
-                self.record_commit_success_metrics(
-                    &file_stats,
-                    self.staged_data_changes.num_dv_updates as u64,
-                    prepare_duration,
-                    committer_duration,
-                );
-                let crc_delta = self.build_crc_delta(file_stats, commit_info, dm_changes)?;
-                Ok(CommitResult::Committed(self.into_committed(
-                    file_meta,
-                    crc_delta,
-                    #[cfg(feature = "adaptive-metadata-in-dev")]
-                    checkpoint_action,
-                )?))
-            }
-            Ok(CommitResponse::Conflict { version }) => {
-                tracing::Span::current()
-                    .record("failure_reason", CommitFailureReason::Conflict.as_ref());
-                Ok(CommitResult::Conflicted(self.into_conflicted(version)))
-            }
-            // TODO: we may want to be more or less selective about what is retryable (this is tied
-            // to the idea of "what kind of Errors should write_json_file return?")
-            Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
-                tracing::Span::current()
-                    .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
-                Ok(CommitResult::Retryable(self.into_retryable(e)))
-            }
-            Err(e) => Err(e.into()),
-        }
+    /// Computes file statistics using the read snapshot's histogram boundaries when available.
+    fn compute_file_stats(&self) -> KernelResult<Option<FileStatsDelta>> {
+        let bin_boundaries = self
+            .read_snapshot_opt
+            .as_ref()
+            .and_then(|snap| snap.get_file_stats_if_present())
+            .and_then(|s| s.file_size_histogram)
+            .map(|h| h.sorted_bin_boundaries);
+        FileStatsDelta::try_compute_for_txn(
+            &self.staged_data_changes.add_files_metadata,
+            &self.staged_data_changes.remove_files_metadata,
+            bin_boundaries.as_deref(),
+        )
+        .map(Some)
     }
 
     // Reject data-file removals / DV updates on appendOnly tables when `data_change` is true.

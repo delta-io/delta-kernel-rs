@@ -34,6 +34,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     /// will fail (that is, we don't eagerly check domain validity here).
     /// Removing metadata for multiple distinct domains is allowed.
     pub fn with_domain_metadata_removed(mut self, domain: String) -> Self {
+        self.commit_attempts.record_staging();
         self.user_domain_removals.push(domain);
         self
     }
@@ -76,6 +77,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
         mut self,
         high_water_mark: i64,
     ) -> KernelResult<Self> {
+        self.commit_attempts.record_staging();
         if self.provided_row_tracking_high_water_mark.is_some() {
             return Err(KernelError::generic(
                 "Row-tracking high-water mark already specified in this transaction",
@@ -97,6 +99,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     /// a manifest (content-tree) commit was already staged.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     pub fn with_root_manifest_file(mut self, file: FileMeta) -> KernelResult<Self> {
+        self.commit_attempts.record_staging();
         require!(
             !matches!(self.manifest_write, Some(ManifestWrite::Commit(_))),
             KernelError::invalid_transaction_state(
@@ -162,6 +165,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
                 self.manifest_write = Some(ManifestWrite::Commit(state));
             }
         }
+        self.commit_attempts.record_staging();
         match &mut self.manifest_write {
             Some(ManifestWrite::Commit(state)) => Ok(state),
             _ => Err(KernelError::internal_error(

@@ -107,6 +107,7 @@ async fn main() -> KernelResult<(), Box<dyn std::error::Error>> {
         CommitResult::Retryable(retry) => {
             panic!("commit failed with retryable error: {}", retry.error);
         }
+        _ => panic!("unexpected commit result"),
     }
 
     // 3. Read it back
@@ -201,6 +202,7 @@ match txn.commit(&engine)? {
     CommitResult::Committed(committed) => { /* success */ }
     CommitResult::Conflicted(_) => { /* another writer won */ }
     CommitResult::Retryable(retry) => { /* transient error, retry */ }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 

@@ -171,6 +171,17 @@ commit_metadata.version() }` rather than propagating it as an `Err`. Return othe
 `CommitResult::Retryable`); return `IOError` for transient storage failures and other variants for
 everything else. Do not disguise non-I/O errors as `IOError` to opt into retry semantics.
 
+### Step 2b: List the winning commits
+
+A committer that can report `Conflict` for its own write must implement `get_winning_commits`. Kernel
+uses it to check for a landed attempt when a retry runs. See the
+[`Committer::get_winning_commits`](https://docs.rs/delta_kernel/latest/delta_kernel/committer/trait.Committer.html#method.get_winning_commits)
+rustdoc for the contract.
+
+Without this method, a retry that gets a conflict gives `KernelError::CommitOutcomeUnknown`. The
+connector must check the table before it writes again. A conflict on the first commit attempt
+gives no winners, so the connector must start from a fresh snapshot.
+
 ### Step 3: Mark as catalog committer
 
 ```rust,ignore

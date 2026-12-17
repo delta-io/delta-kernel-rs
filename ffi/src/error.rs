@@ -92,6 +92,8 @@ pub enum FFIKernelError {
     UnsupportedFileUriError = 57,
     UnsupportedReferencedFilePathError = 58,
     OriginalCommitsUnavailable = 59,
+    AmbiguousLandedAttempt = 60,
+    CommitOutcomeUnknown = 61,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -132,6 +134,8 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::OriginalCommitsUnavailable { .. } => {
                 FFIKernelError::OriginalCommitsUnavailable
             }
+            KernelError::AmbiguousLandedAttempt { .. } => FFIKernelError::AmbiguousLandedAttempt,
+            KernelError::CommitOutcomeUnknown { .. } => FFIKernelError::CommitOutcomeUnknown,
             KernelError::StartVersionNotFound { .. } => FFIKernelError::StartVersionNotFound,
             KernelError::UnpublishedVersion(_) => FFIKernelError::UnpublishedVersionError,
             KernelError::DeletionVector(_) => FFIKernelError::DeletionVectorError,
@@ -413,6 +417,8 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::LogHistoryError
             | FFIKernelError::MissingVersionError
             | FFIKernelError::OriginalCommitsUnavailable
+            | FFIKernelError::AmbiguousLandedAttempt
+            | FFIKernelError::CommitOutcomeUnknown
             | FFIKernelError::UnpublishedVersionError
             | FFIKernelError::StartVersionNotFound) => {
                 KernelError::generic(format!("engine execution error ({code:?}): {message}"))
@@ -481,6 +487,21 @@ mod error_code_tests {
             FFIKernelError::OriginalCommitsUnavailable
         );
         assert_eq!(FFIKernelError::OriginalCommitsUnavailable as i32, 59);
+        let ambiguous = KernelError::ambiguous_landed_attempt(7_u64);
+        assert_eq!(
+            FFIKernelError::from(ambiguous),
+            FFIKernelError::AmbiguousLandedAttempt
+        );
+        assert_eq!(FFIKernelError::AmbiguousLandedAttempt as i32, 60);
+        let outcome_unknown = KernelError::commit_outcome_unknown(
+            7_u64,
+            Error::Kernel(KernelError::IOError(std::io::Error::other("timeout"))),
+        );
+        assert_eq!(
+            FFIKernelError::from(outcome_unknown),
+            FFIKernelError::CommitOutcomeUnknown
+        );
+        assert_eq!(FFIKernelError::CommitOutcomeUnknown as i32, 61);
         let missing_version = KernelError::MissingVersion(7);
         assert_eq!(
             missing_version.to_string(),

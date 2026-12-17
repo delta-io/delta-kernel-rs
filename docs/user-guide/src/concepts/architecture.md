@@ -170,6 +170,7 @@ match txn.commit(&engine)? {
     CommitResult::Committed(c) => println!("v{}", c.commit_version()),
     CommitResult::Conflicted(_) => { /* handle conflict */ }
     CommitResult::Retryable(_) => { /* retry */ }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 
@@ -238,7 +239,8 @@ the kernel never touches raw bytes. It works purely with metadata and delegates 
 
 4. HANDLE RESULT
    CommittedTransaction: success.
-   ConflictedTransaction: another writer committed first.
+   ConflictView: another writer committed first. It lists the winning commits when the committer
+   can list them.
    RetryableTransaction: transient I/O error, safe to retry.
 ```
 

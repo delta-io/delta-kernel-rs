@@ -38,10 +38,10 @@ use crate::table_features::V4_VALIDATOR;
 use crate::table_features::validate_geospatial_feature_support;
 use crate::table_features::{
     ColumnMappingMode, EnablementCheck, FeatureRequirement, FeatureType,
-    IcebergCompatValidationContext, KernelSupport, LEGACY_WRITER_FEATURES,
-    MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION, Operation, TABLE_FEATURES_MIN_READER_VERSION,
-    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
-    check_reader_version_range, column_mapping_mode, extract_enabled_reader_features,
+    IcebergCompatValidationContext, KernelSupport, MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION,
+    Operation, TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
+    V2_VALIDATOR, V3_VALIDATOR, check_reader_version_range, column_mapping_mode,
+    extract_enabled_reader_features, extract_enabled_writer_features,
     get_any_level_column_physical_name, validate_iceberg_compat_if_needed,
     validate_timestamp_ntz_feature_support,
 };
@@ -1049,7 +1049,9 @@ impl TableConfiguration {
 
     // TODO(#3020): Unify scan-state schema construction and write-context serialization to call
     // this.
-    fn physical_partition_fields(&self) -> impl Iterator<Item = (&StructField, &str)> + '_ {
+    pub(crate) fn physical_partition_fields(
+        &self,
+    ) -> impl Iterator<Item = (&StructField, &str)> + '_ {
         let column_mapping_mode = self.column_mapping_mode();
         self.logical_partition_columns()
             .iter()
@@ -1158,24 +1160,7 @@ impl TableConfiguration {
     /// For table features protocol (v7), returns the explicit writer_features list.
     /// For legacy protocol (v1-6), infers features from the version number.
     fn get_enabled_writer_features(&self) -> Vec<TableFeature> {
-        match self.protocol.min_writer_version() {
-            TABLE_FEATURES_MIN_WRITER_VERSION => {
-                // Table features writer: use explicit writer_features list
-                self.protocol
-                    .writer_features()
-                    .map(|f| f.to_vec())
-                    .unwrap_or_default()
-            }
-            v if (1..=6).contains(&v) => {
-                // Legacy writer: infer features from version
-                LEGACY_WRITER_FEATURES
-                    .iter()
-                    .filter(|f| f.is_valid_for_legacy_writer(v))
-                    .cloned()
-                    .collect()
-            }
-            _ => Vec::new(),
-        }
+        extract_enabled_writer_features(&self.protocol)
     }
 
     /// Returns `Ok` if the kernel supports the given operation on this table. This checks that
