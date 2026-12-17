@@ -5,11 +5,10 @@
 //! entries become `Add` actions, its live `DataManifest` entries are expanded into the `Add`
 //! actions of the leaf manifests they reference (minus the leaf entries removed by the root entry's
 //! manifest deletion vector), and every other root entry is dropped. A leaf manifest may contain
-//! only `Data` entries and errors otherwise. JSON statistics and partition values are not yet
-//! carried across (see the per-field TODOs); the entry data that flows into the action is the file
-//! location, size, row-tracking numbers, deletion vector, tags, and, when the caller requests
-//! them, the Delta stats as `Add.stats_parsed` (see [`StatsRead`]) and the mapped file metadata
-//! fields such as `clusteringProvider` (see [`FileMetadataRead`]).
+//! only `Data` entries and errors otherwise. The entry data that flows into the action includes
+//! partition values, file location, size, row-tracking numbers, deletion vector, and tags, plus
+//! requested Delta stats as `Add.stats_parsed` (see [`StatsRead`]) and mapped file metadata fields
+//! such as `clusteringProvider` (see [`FileMetadataRead`]). JSON statistics are not carried across.
 //! `modificationTime` and `dataChange` have no AMT source and are supplied by the caller via
 //! [`ReadContext`].
 
@@ -29,22 +28,22 @@ use crate::content_tree::dv_conversion::{
 };
 use crate::content_tree::file_metadata::{CLUSTERING_PROVIDER_TYPE, FileMetadataFieldIds};
 use crate::content_tree::stats::{
-    file_metadata_stats_field, parsed_stats_expression, projected_stats_schema,
+    file_metadata_stats_field, parsed_stats_expression, projected_stats_schema, stats_schema,
 };
 use crate::content_tree::{
     AMT_FORMAT_VERSION, COLUMN_FILES, CONTENT_STATS_FIELD_NAME, CONTENT_TYPE, ColumnFile,
     ContentTreeNodeEntry, DV_INFO_COLUMNS, DataContentType, DataFileFormat, FILE_FORMAT,
     FILE_SIZE_IN_BYTES, FIRST_ROW_ID, FORMAT_VERSION, LOCATION, LOWER_BOUND, MANIFEST_DV,
-    MANIFEST_INFO, MODIFIED_SNAPSHOT_ID, PARTITION_SPEC_ID, RECORD_COUNT, SEQUENCE_NUMBER, TAGS,
-    TRACKING, TRACKING_COLUMNS, TRACKING_STATUS, TrackingInfo, TrackingStatus,
-    struct_expr_from_schema,
+    MANIFEST_INFO, MODIFIED_SNAPSHOT_ID, NULL_VALUE_COUNT, PARTITION_SPEC_ID, RECORD_COUNT,
+    SEQUENCE_NUMBER, TAGS, TRACKING, TRACKING_COLUMNS, TRACKING_STATUS, TrackingInfo,
+    TrackingStatus, struct_expr_from_schema,
 };
 use crate::engine_data::{
     EngineData, FilteredEngineData, GetData, RowVisitor, StructList, TypedGetData as _,
 };
 use crate::expressions::{
-    ArrayData, ColumnName, Expression, ExpressionRef, ExpressionStructPatchBuilder, MapData,
-    Predicate, PredicateRef, Scalar, col, expr, lit, null_lit,
+    ArrayData, ColumnName, Expression, ExpressionRef, ExpressionStructPatchBuilder, Predicate,
+    PredicateRef, Scalar, col, expr, lit, null_lit,
 };
 use crate::scan::data_skipping::DataSkippingFilter;
 use crate::scan::log_replay::{
@@ -56,7 +55,7 @@ use crate::schema::{
     ArrayType, ColumnNamesAndTypes, DataType, MapType, MetadataColumnSpec, SchemaRef, StructField,
     StructType, ToSchema as _, schema, schema_ref,
 };
-use crate::table_features::column_mapping_mode;
+use crate::table_features::{ColumnMappingMode, column_mapping_mode};
 use crate::table_properties::COLUMN_MAPPING_MODE;
 use crate::utils::require;
 use crate::{
@@ -142,6 +141,8 @@ pub(crate) struct ReadContext {
     /// The Delta stats to emit as `Add.stats_parsed`, or `None` to emit no `stats_parsed`. Must
     /// be built for the checkpoint being read.
     pub(crate) stats: Option<StatsRead>,
+    /// The partition stats to restore as `Add.partitionValues`.
+    pub(crate) partition: PartitionRead,
     /// The file metadata fields to restore from `content_stats`. The caller supplies the mapping
     /// because the reader does not look up the table's configuration.
     pub(crate) file_metadata: FileMetadataRead,
@@ -167,19 +168,128 @@ impl ReadContext {
         StructType::new_unchecked(ADD_SCHEMA.fields().cloned().chain(stats_parsed))
     }
 
-    /// The `content_stats` to read from the manifests, or `None` to read none: the Delta stats
-    /// columns followed by the file metadata fields.
+    /// The `content_stats` to read from the manifests, or `None` to read none. Partition columns
+    /// carry no Delta stats, so the partition, Delta stats, and file metadata fields are disjoint.
     fn content_stats(&self) -> Option<StructType> {
         let delta = self
             .stats
             .as_ref()
             .and_then(|stats| stats.content_stats.as_ref());
-        let fields: Vec<StructField> = delta
+        let fields: Vec<StructField> = [&self.partition.content_stats]
             .into_iter()
+            .chain(delta)
             .chain([&self.file_metadata.content_stats])
             .flat_map(|stats| stats.fields().cloned())
             .collect();
         (!fields.is_empty()).then(|| StructType::new_unchecked(fields))
+    }
+}
+
+/// The schema a checkpoint's manifests were written with: the source of their `content_stats`
+/// field IDs.
+pub(crate) struct CheckpointSchema {
+    logical: StructType,
+    physical: StructType,
+    mode: ColumnMappingMode,
+}
+
+impl CheckpointSchema {
+    /// Derives the schema from `checkpoint`'s own metadata and protocol.
+    pub(crate) fn try_new(checkpoint: &CheckpointAction) -> Result<Self> {
+        let metadata = checkpoint.metadata();
+        let configured_mode = metadata
+            .configuration()
+            .get(COLUMN_MAPPING_MODE)
+            .and_then(|value| value.parse().ok());
+        let mode = column_mapping_mode(checkpoint.protocol(), configured_mode);
+        let logical = metadata.parse_schema()?;
+        let physical = logical.make_physical(mode)?;
+        Ok(Self {
+            logical,
+            physical,
+            mode,
+        })
+    }
+}
+
+/// Partition-column stats and their conversion to Delta's string-valued map.
+pub(crate) struct PartitionRead {
+    /// The partition columns' `content_stats` fields; empty for an unpartitioned table.
+    content_stats: StructType,
+    /// Builds `Add.partitionValues`: an empty map for an unpartitioned table.
+    expression: Expression,
+    /// Names the first partition column whose stats are missing or invalid, or is null.
+    invalid_column: Expression,
+}
+
+impl PartitionRead {
+    /// Plans reading no partition values, for an unpartitioned table.
+    #[cfg(test)]
+    pub(crate) fn unpartitioned() -> Self {
+        Self {
+            content_stats: StructType::new_unchecked([]),
+            expression: Expression::map_from_entries(
+                partition_values_map_type().unwrap(),
+                Vec::<(Expression, Expression)>::new(),
+            ),
+            invalid_column: null_lit(DataType::STRING),
+        }
+    }
+
+    /// Plans restoring `partition_columns` (logical names) from their stats in `schema`.
+    pub(crate) fn try_new(schema: &CheckpointSchema, partition_columns: &[String]) -> Result<Self> {
+        let mut entries = Vec::with_capacity(partition_columns.len());
+        let mut invalid = Vec::with_capacity(partition_columns.len());
+        let mut stats_fields = Vec::with_capacity(partition_columns.len());
+        for name in partition_columns {
+            let field = schema.logical.field(name).ok_or_else(|| {
+                KernelError::invalid_checkpoint(format!("Partition column '{name}' not in schema"))
+            })?;
+            let data_type = field.data_type();
+            // TODO(#3320): support interval partition columns.
+            if matches!(data_type, DataType::Primitive(p) if p.is_interval()) {
+                return Err(KernelError::unsupported(format!(
+                    "reading adaptiveMetadata partition column '{name}' of type {data_type}"
+                ))
+                .into());
+            }
+            let physical_name = field.physical_name(schema.mode);
+            let physical_field = schema.physical.field(physical_name).ok_or_else(|| {
+                KernelError::invalid_checkpoint(format!(
+                    "Physical partition column '{physical_name}' not in schema"
+                ))
+            })?;
+            let stats = stats_schema(&StructType::new_unchecked([physical_field.clone()]))?;
+            let Some(stats_field) = stats.fields().next().cloned() else {
+                return Err(KernelError::unsupported(format!(
+                    "partition column '{name}' has a field ID outside the content stats range"
+                ))
+                .into());
+            };
+            let stats_name = stats_field.name().as_str();
+            let lower = Expression::column([CONTENT_STATS_FIELD_NAME, stats_name, LOWER_BOUND]);
+            let null_count =
+                Expression::column([CONTENT_STATS_FIELD_NAME, stats_name, NULL_VALUE_COUNT]);
+            let record_count = col!(RECORD_COUNT);
+            // The adaptiveMetadata RFC requires partition stats and counts proving null bounds.
+            let bad_null = Predicate::and_from([
+                lower.clone().is_null(),
+                Predicate::or_from([
+                    null_count.clone().is_null(),
+                    record_count.clone().is_null(),
+                    Predicate::not(Predicate::eq(null_count, record_count)),
+                ]),
+            ]);
+            let missing = Expression::column([CONTENT_STATS_FIELD_NAME, stats_name]).is_null();
+            invalid.push((Predicate::or_from([missing, bad_null]), lit(name.clone())));
+            entries.push((lit(physical_name), lower.partition_value_to_string()));
+            stats_fields.push(stats_field);
+        }
+        Ok(Self {
+            content_stats: StructType::new_unchecked(stats_fields),
+            expression: Expression::map_from_entries(partition_values_map_type()?, entries),
+            invalid_column: Expression::case_when(invalid, null_lit(DataType::STRING)),
+        })
     }
 }
 
@@ -274,24 +384,17 @@ struct SkippingPredicate {
 }
 
 impl StatsRead {
-    /// Plans reading the stats `request` asks for from `checkpoint`'s content tree.
+    /// Plans reading the stats `request` asks for from the content tree written with `schema`.
     ///
     /// `content_stats` is keyed by Parquet field ID, which the Delta stats schema does not carry,
-    /// so the IDs come from the checkpoint's own metadata: the schema the manifests were written
-    /// with. Every column of the requested schema must therefore be a column of the checkpoint's
-    /// physical schema, in the same order and with the same type.
+    /// so the IDs come from the checkpoint's own schema. Every column of the requested schema must
+    /// therefore be a column of the checkpoint's physical schema, in the same order and with the
+    /// same type.
     pub(crate) fn try_new(
-        checkpoint: &CheckpointAction,
+        schema: &CheckpointSchema,
         request: &AmtStatsRequest<'_>,
-    ) -> Result<Self> {
-        let metadata = checkpoint.metadata();
-        let configured_mode = metadata
-            .configuration()
-            .get(COLUMN_MAPPING_MODE)
-            .and_then(|value| value.parse().ok());
-        let mode = column_mapping_mode(checkpoint.protocol(), configured_mode);
-        let physical_schema = metadata.parse_schema()?.make_physical(mode)?;
-        Ok(Self::from_physical_schema(&physical_schema, request)?)
+    ) -> KernelResult<Self> {
+        Self::from_physical_schema(&schema.physical, request)
     }
 
     /// Like [`Self::try_new`], with the field IDs taken from `physical_schema`, the physical
@@ -335,7 +438,7 @@ impl StatsRead {
             Some(skipping.predicate.clone()),
             Some(&self.schema),
             self.expression.clone(),
-            // TODO(#3320): pass partition values once the content tree carries them.
+            // TODO(#3320): use partition stats for leaf pruning.
             None,
             Arc::new(null_lit(DataType::BOOLEAN)),
             // No root entry is a Remove whose partition predicate needs guarding.
@@ -547,6 +650,9 @@ static ADD_HELPER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 /// the entry becomes an `Add` (see [`selected_predicate`]).
 const SELECTED_COLUMN: &str = "_selected";
 
+/// Column holding the name of an invalid partition stats field, or null when all are valid.
+const INVALID_PARTITION_COLUMN: &str = "_invalidPartition";
+
 /// Converts content-tree entry batches into `Add`-action batches. The action evaluator is shared
 /// across a read; the marker is specific to each manifest.
 #[derive(Clone)]
@@ -603,10 +709,7 @@ impl EntryConverter {
         )?);
         let augmented = with_selected.append_columns(self.helper_schema.clone(), columns)?;
         let actions = self.evaluator.evaluate(augmented.as_ref()).map_err(|e| {
-            KernelError::generic(format!(
-                "Failed to convert AMT entries to Add actions (deletion vector offset and size \
-                 must fit in an i32): {e}"
-            ))
+            KernelError::generic(format!("Failed to convert AMT entries to Add actions: {e}"))
         })?;
         FilteredEngineData::try_new(actions, visitor.selection)
     }
@@ -776,7 +879,12 @@ impl LeafToAddActions {
                 let context = LeafReadContext::new(&leaf.parent_info, || {
                     if let Some(shared) = &converter {
                         return Ok(EntryConverter {
-                            marker: make_entry_marker(engine, &kind.read_schema, leaf.removed)?,
+                            marker: make_entry_marker(
+                                engine,
+                                &kind.read_schema,
+                                leaf.removed,
+                                &ctx.partition,
+                            )?,
                             ..shared.clone()
                         });
                     }
@@ -898,7 +1006,7 @@ fn make_entry_converter(
     kind: &ManifestKind,
     removed: Predicate,
 ) -> KernelResult<EntryConverter> {
-    let marker = make_entry_marker(engine, &kind.read_schema, removed)?;
+    let marker = make_entry_marker(engine, &kind.read_schema, removed, &ctx.partition)?;
     let selected_schema = selected_schema(&kind.read_schema);
     let helper_schema = schema_with(&kind.helpers, [ADD_HELPER_SCHEMA.as_ref()]);
     let evaluator = engine.evaluation_handler().new_expression_evaluator(
@@ -917,28 +1025,33 @@ fn make_entry_converter(
     })
 }
 
-/// Builds the per-manifest evaluator that appends the selection predicate result.
+/// Builds the per-manifest evaluator that appends selection and partition validation results.
 fn make_entry_marker(
     engine: &dyn Engine,
     read_schema: &SchemaRef,
     removed: Predicate,
+    partition: &PartitionRead,
 ) -> KernelResult<Arc<dyn ExpressionEvaluator>> {
     let selected_schema = selected_schema(read_schema);
     engine.evaluation_handler().new_expression_evaluator(
         read_schema.clone(),
         Arc::new(Expression::struct_patch(
             ExpressionStructPatchBuilder::new()
-                .append(Arc::new(Expression::from(selected_predicate(removed)))),
+                .append(Arc::new(Expression::from(selected_predicate(removed))))
+                .append(Arc::new(partition.invalid_column.clone())),
         )?),
         selected_schema.as_ref().clone().into(),
     )
 }
 
-/// The manifest read schema with the selection column appended.
+/// The manifest read schema with the selection and partition validation columns appended.
 fn selected_schema(read_schema: &StructType) -> SchemaRef {
     schema_with(
         read_schema,
-        [&schema! { nullable SELECTED_COLUMN: BOOLEAN }],
+        [&schema! {
+            nullable SELECTED_COLUMN: BOOLEAN,
+            nullable INVALID_PARTITION_COLUMN: STRING,
+        }],
     )
 }
 
@@ -985,15 +1098,6 @@ fn build_entry_to_add_expression(
     base_row_id: &Expression,
     default_row_commit_version: &Expression,
 ) -> KernelResult<Expression> {
-    // TODO(#3320): read partition values from the entry's `partition` tuple once the read path
-    // carries a partition spec; the AMT root written by the minimal blind-append path is
-    // unpartitioned. The map type is taken from the action schema so its value-nullability
-    // matches `Add.partitionValues`.
-    let empty_partition_values = lit(Scalar::Map(MapData::try_new(
-        partition_values_map_type()?,
-        Vec::<(Scalar, Scalar)>::new(),
-    )?));
-
     // `struct_expr_from_schema` fills every unmatched (nullable) field with a typed null.
     let add = struct_expr_from_schema(&ctx.action_schema(), |name| {
         Some(match name {
@@ -1001,9 +1105,7 @@ fn build_entry_to_add_expression(
                 Expression::column([ENCODED_PATH_HELPER]),
                 Expression::column([LOCATION]),
             ]),
-            // TODO(#3320): read partition values from the entry's `partition` tuple once the read
-            // path carries a partition spec.
-            n if n == PARTITION_VALUES_NAME => empty_partition_values.clone(),
+            n if n == PARTITION_VALUES_NAME => ctx.partition.expression.clone(),
             n if n == SIZE_NAME => Expression::column([FILE_SIZE_IN_BYTES]),
             n if n == TAGS_NAME => Expression::column([TAGS]),
             // The AMT entry carries neither of these; both come from the caller's `ReadContext`.
@@ -1065,7 +1167,7 @@ struct AddSelectionVisitor {
 
 /// Index of the first [`DV_INFO_COLUMNS`] getter in [`AddSelectionVisitor`]'s getters, which end
 /// with them.
-const ADD_SELECTION_DV_START: usize = 8;
+const ADD_SELECTION_DV_START: usize = 9;
 
 impl RowVisitor for AddSelectionVisitor {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
@@ -1079,6 +1181,7 @@ impl RowVisitor for AddSelectionVisitor {
                 ColumnName::new([TRACKING, MODIFIED_SNAPSHOT_ID]),
                 ColumnName::new([COLUMN_FILES]),
                 ColumnName::new([SELECTED_COLUMN]),
+                ColumnName::new([INVALID_PARTITION_COLUMN]),
             ];
             let types: [DataType; ADD_SELECTION_DV_START] = [
                 DataType::INTEGER,
@@ -1089,6 +1192,7 @@ impl RowVisitor for AddSelectionVisitor {
                 DataType::LONG,
                 ArrayType::new(ColumnFile::to_schema(), false).into(),
                 DataType::BOOLEAN,
+                DataType::STRING,
             ];
             let (dv_names, dv_types) = DV_INFO_COLUMNS.as_ref();
             let names = names.into_iter().chain(dv_names.iter().cloned());
@@ -1115,6 +1219,13 @@ impl RowVisitor for AddSelectionVisitor {
             let selected: bool = getters[7].get(row, SELECTED_COLUMN)?;
             self.selection.push(selected);
             let encoded_path = if selected {
+                let invalid: Option<&str> = getters[8].get_opt(row, INVALID_PARTITION_COLUMN)?;
+                if let Some(column) = invalid {
+                    return Err(KernelError::invalid_checkpoint(format!(
+                        "AMT entry '{location}' has missing or invalid partition stats for \
+                         column '{column}'"
+                    )));
+                }
                 check_selected_entry(row, location, getters, &mut self.deletion_vectors)?;
                 match amt_location_to_add_path(location)? {
                     Cow::Owned(path) => Some(path),
@@ -1417,7 +1528,7 @@ mod tests {
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
     use crate::engine::{CountingEngine, DelegatingEngine};
-    use crate::expressions::{Predicate as Pred, StructData};
+    use crate::expressions::{MapData, Predicate as Pred, StructData};
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
     use crate::table_properties::LOG_RETENTION_DURATION;
@@ -1433,6 +1544,7 @@ mod tests {
             modification_time: 1234,
             data_change: false,
             stats: None,
+            partition: PartitionRead::unpartitioned(),
             file_metadata: no_file_metadata(),
         }
     }
@@ -1936,7 +2048,10 @@ mod tests {
 
         // WHEN: reading the tree.
         let ctx = ReadContext {
-            stats: with_stats.then(|| StatsRead::try_new(&checkpoint, &request).unwrap()),
+            stats: with_stats.then(|| {
+                let schema = CheckpointSchema::try_new(&checkpoint).unwrap();
+                StatsRead::try_new(&schema, &request).unwrap()
+            }),
             file_metadata: if with_clustering {
                 clustering_mapping()
             } else {
@@ -3133,8 +3248,8 @@ mod tests {
         let live = added_data_entry("live.parquet", 10, 5, 5, 1);
         assert_result_error_with_message(
             convert(&[entry, live]),
-            "deletion vector offset and size must fit in an i32): Invalid expression evaluation: \
-             Strict cast of Int64 to integer failed: Cast error: Can't cast value 2147483648",
+            "Failed to convert AMT entries to Add actions: Invalid expression evaluation: Strict \
+             cast of Int64 to integer failed: Cast error: Can't cast value 2147483648",
         );
     }
 
@@ -3960,8 +4075,8 @@ mod tests {
         file_metadata: FileMetadataRead,
     ) -> Result<Vec<(String, i64)>> {
         let schema = phys_id_stats_schema();
-        let stats =
-            StatsRead::try_new(checkpoint, &skipping_request(&schema, predicate, "phys_id"))?;
+        let request = skipping_request(&schema, predicate, "phys_id");
+        let stats = StatsRead::try_new(&CheckpointSchema::try_new(checkpoint)?, &request)?;
         let ctx = ReadContext {
             stats: Some(stats),
             file_metadata,

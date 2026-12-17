@@ -13,7 +13,8 @@ use crate::content_tree::stats::{
 };
 use crate::content_tree::{
     AMT_FORMAT_VERSION, CONTENT_STATS_FIELD_NAME, ContentTreeNodeEntry, DataContentType,
-    DataFileFormat, DeletionVectorInfo, ManifestInfo, TAGS, TrackingInfo, TrackingStatus,
+    DataFileFormat, DeletionVectorInfo, LOWER_BOUND, ManifestInfo, NULL_VALUE_COUNT, TAGS,
+    TrackingInfo, TrackingStatus, UPPER_BOUND,
 };
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::expressions::{ArrayData, Scalar, StructData};
@@ -134,6 +135,40 @@ pub(crate) fn write_manifest(
     entries: &[ContentTreeNodeEntry],
 ) -> FileMeta {
     write_batch(engine, location, entry_batch(engine, entries))
+}
+
+/// Builds partition stats with the given lower bounds and null counts in schema order.
+pub(crate) fn partition_stats(
+    schema: &StructType,
+    values: &[Option<(Scalar, Option<i64>)>],
+) -> Scalar {
+    assert_eq!(schema.num_fields(), values.len());
+    let stats = schema
+        .fields()
+        .zip(values)
+        .map(|(field, value)| {
+            let Some((bound, null_count)) = value else {
+                return Scalar::Null(field.data_type().clone());
+            };
+            let DataType::Struct(children) = field.data_type() else {
+                panic!("partition stats must be a struct")
+            };
+            let child_values = children
+                .fields()
+                .map(|child| match child.name().as_str() {
+                    LOWER_BOUND | UPPER_BOUND => bound.clone(),
+                    NULL_VALUE_COUNT => null_count
+                        .map(Scalar::Long)
+                        .unwrap_or(Scalar::Null(DataType::LONG)),
+                    _ => Scalar::Null(child.data_type().clone()),
+                })
+                .collect();
+            Scalar::Struct(
+                StructData::try_new(Arc::new(children.as_ref().clone()), child_values).unwrap(),
+            )
+        })
+        .collect();
+    Scalar::Struct(StructData::try_new(Arc::new(schema.clone()), stats).unwrap())
 }
 
 /// Writes `entries` like [`write_manifest`], but without the `tags` column, which writers may omit.

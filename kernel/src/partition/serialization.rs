@@ -153,11 +153,13 @@ macro_rules! format_java_float {
     }};
 }
 
-fn format_f32(v: f32) -> String {
+/// Formats a float in Java's `Float.toString()` form.
+pub(crate) fn format_f32(v: f32) -> String {
     format_java_float!(v)
 }
 
-fn format_f64(v: f64) -> String {
+/// Formats a double in Java's `Double.toString()` form.
+pub(crate) fn format_f64(v: f64) -> String {
     format_java_float!(v)
 }
 
