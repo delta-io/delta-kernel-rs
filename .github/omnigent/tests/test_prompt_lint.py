@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
+    import prepare_reviewer
     from markdown_utils import markdown_lines
 finally:
     sys.path.pop(0)
@@ -18,16 +19,12 @@ REVIEWER_DIR = REPO_ROOT / ".github/omnigent/reviewer"
 SKILL_DIR = REPO_ROOT / ".agents/skills/delta-kernel-review"
 SHARED_DIR = REVIEWER_DIR / "shared"
 
-_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
+# Intentional allowlist of checked-in repo prefixes and root guidance docs referenced by prompts.
 _REPO_PATH_RE = re.compile(
-    r"`((?:\.github/omnigent|\.agents|AGENTS|kernel|ffi|default-engine|unified-kernel)/"
-    r"[A-Za-z0-9_./*-]+)`"
+    r"`((?:(?:\.github/omnigent|\.github/workflows|\.agents|AGENTS|kernel|ffi|"
+    r"default-engine|unified-kernel|test-utils)/[A-Za-z0-9_./*-]+)|"
+    r"(?:AGENTS|CLAUDE|AI_POLICY)\.md)(?::\d+(?:-\d+)?)?`"
 )
-# Synthetic illustration paths used in format examples rather than real repo files.
-_EXAMPLE_PATHS = {
-    "kernel/src/file.rs",
-    "kernel/src/example.rs",
-}
 _FORBIDDEN_TOKENS = (
     "$WORKSPACE/",
     "UNCHANGED_READ",
@@ -37,11 +34,43 @@ _FORBIDDEN_TOKENS = (
 )
 
 
+def _extract_repo_paths(text: str) -> list[str]:
+    """Return non-wildcard allowlisted repository paths referenced outside fenced code blocks."""
+    paths = []
+    for _, line, fence in markdown_lines(text):
+        if fence is not None:
+            continue
+        for match in _REPO_PATH_RE.finditer(line):
+            rel = match.group(1).rstrip("/")
+            if "*" not in rel:
+                paths.append(rel)
+    return paths
+
+
 class PromptLintTest(unittest.TestCase):
     def _prompt_files(self) -> list[Path]:
         files = sorted((SKILL_DIR / "references").glob("*.md"))
         files.extend(sorted((SKILL_DIR / "references/shared").glob("*.md")))
+        self.assertIn(SKILL_DIR / "references/orchestrator.md", files)
+        self.assertTrue(any(path.name.startswith("rule_") for path in files))
         return files
+
+    def test_extract_repo_paths_detects_missing_paths_and_skips_fences(self) -> None:
+        # GIVEN: sample prompt text with a valid path, a path:line ref, a missing path, and a fence.
+        sample = (
+            "Read `AGENTS.md` and `kernel/src/error.rs:10-20`.\n"
+            "Missing `kernel/src/does_not_exist.rs`.\n"
+            "```text\n`kernel/src/fenced_example.rs`\n```\n"
+        )
+
+        # WHEN: extracting repository paths outside fenced code blocks.
+        extracted = _extract_repo_paths(sample)
+
+        # THEN: unfenced paths (with line suffixes stripped) are returned and fenced ones skipped.
+        self.assertEqual(
+            extracted,
+            ["AGENTS.md", "kernel/src/error.rs", "kernel/src/does_not_exist.rs"],
+        )
 
     def test_all_reviewer_symlinks_resolve_inside_repo(self) -> None:
         symlinks = [
@@ -62,10 +91,14 @@ class PromptLintTest(unittest.TestCase):
         self.assertTrue(known_shared)
         for prompt_path in self._prompt_files():
             text = prompt_path.read_text(encoding="utf-8")
-            for match in _PLACEHOLDER_RE.finditer(text):
-                name = match.group(1)
-                with self.subTest(prompt=prompt_path.name, placeholder=name):
-                    self.assertIn(name, known_shared)
+            for _, line, fence in markdown_lines(text):
+                if fence is not None:
+                    continue
+                match = prepare_reviewer._PLACEHOLDER_LINE.match(line.rstrip("\r\n"))
+                if match is not None:
+                    name = match.group(1)
+                    with self.subTest(prompt=prompt_path.name, placeholder=name):
+                        self.assertIn(name, known_shared)
 
     def test_read_only_ci_prompts_omit_forbidden_tokens(self) -> None:
         for prompt_path in self._prompt_files():
@@ -77,18 +110,12 @@ class PromptLintTest(unittest.TestCase):
     def test_backtick_repo_paths_in_reviewer_prompts_exist(self) -> None:
         for prompt_path in self._prompt_files():
             text = prompt_path.read_text(encoding="utf-8")
-            for _, line, fence in markdown_lines(text):
-                if fence is not None:
-                    continue
-                for match in _REPO_PATH_RE.finditer(line):
-                    rel = match.group(1).rstrip("/")
-                    if "*" in rel or rel in _EXAMPLE_PATHS:
-                        continue
-                    with self.subTest(prompt=prompt_path.name, path=rel):
-                        self.assertTrue(
-                            (REPO_ROOT / rel).exists(),
-                            f"{prompt_path.relative_to(REPO_ROOT)} references missing path `{rel}`",
-                        )
+            for rel in _extract_repo_paths(text):
+                with self.subTest(prompt=prompt_path.name, path=rel):
+                    self.assertTrue(
+                        (REPO_ROOT / rel).exists(),
+                        f"{prompt_path.relative_to(REPO_ROOT)} references missing path `{rel}`",
+                    )
 
 
 if __name__ == "__main__":
