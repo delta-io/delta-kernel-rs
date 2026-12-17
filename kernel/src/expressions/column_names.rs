@@ -135,6 +135,17 @@ impl ColumnName {
             None
         }
     }
+
+    /// Returns `true` if this column is `other` or an ancestor of `other`. The comparison ignores
+    /// case.
+    pub(crate) fn is_prefix_of_ignoring_case(&self, other: &ColumnName) -> bool {
+        self.path.len() <= other.path.len()
+            && self
+                .path
+                .iter()
+                .zip(&other.path)
+                .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
+    }
 }
 
 /// Creates a new column name from a path of field names. Each field name is taken as-is, and may
@@ -606,6 +617,18 @@ mod test {
             joined_column_name!("a", &nested),
             ColumnName::new(["a", "x", "y"])
         );
+    }
+
+    #[test]
+    fn test_is_prefix_of_ignoring_case() {
+        let column = |path: &str| ColumnName::new(path.split('.'));
+        assert!(column("a").is_prefix_of_ignoring_case(&column("a")));
+        assert!(column("a").is_prefix_of_ignoring_case(&column("a.b")));
+        assert!(column("A.B").is_prefix_of_ignoring_case(&column("a.b.c")));
+        assert!(column("\u{c9}").is_prefix_of_ignoring_case(&column("\u{e9}")));
+        assert!(!column("a.b").is_prefix_of_ignoring_case(&column("a")));
+        assert!(!column("a.b").is_prefix_of_ignoring_case(&column("a.c")));
+        assert!(!column("ab").is_prefix_of_ignoring_case(&column("a.b")));
     }
 
     #[test]

@@ -67,6 +67,8 @@ pub(crate) struct UpdatedField {
     pub(crate) before: StructField,
     /// The field as it exists in the new schema
     pub(crate) after: StructField,
+    /// The path to this field in the original schema
+    pub(crate) before_path: ColumnName,
     /// The path to this field (e.g., column_name!("user.address.street"))
     pub(crate) path: ColumnName,
     /// The kinds of changes that occurred (can be multiple, e.g. renamed + nullability changed)
@@ -633,6 +635,7 @@ fn compute_field_update(
     Ok(Some(UpdatedField {
         before: before.field.clone(),
         after: after.field.clone(),
+        before_path: before.path.clone(),
         path: after.path.clone(), // Use the new path in case of renames
         changes,
     }))

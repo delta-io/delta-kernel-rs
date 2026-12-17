@@ -19,7 +19,6 @@ use crate::table_features::{
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::utils::FoldWithOption as _;
 use crate::{KernelResult, Result};
 
 mod target_schema;
@@ -293,23 +292,29 @@ pub(crate) fn evolve_table_config(
         evolved_schema
     };
 
-    build_evolved_table_config(table_config, evolved_schema, new_max_column_id)
+    build_evolved_table_config(
+        table_config,
+        evolved_schema,
+        new_max_column_id.map(|id| (COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())),
+    )
 }
 
-/// Returns a new configuration with `evolved_schema` and, if given, the new
-/// `delta.columnMapping.maxColumnId` in its metadata, and validates it against the protocol. This
-/// only builds the configuration in memory. It does not write anything.
+/// Returns a new configuration with `evolved_schema` and the `configuration` entries in its
+/// metadata, and validates it against the protocol. This only builds the configuration in memory.
+/// It does not write anything.
 fn build_evolved_table_config(
     table_config: &TableConfiguration,
     evolved_schema: SchemaRef,
-    new_max_column_id: Option<i64>,
+    configuration: impl IntoIterator<Item = (&'static str, String)>,
 ) -> Result<TableConfiguration> {
     let evolved_metadata = table_config
         .metadata()
         .clone()
-        .with_schema(evolved_schema.clone())?
-        .fold_with(new_max_column_id, |evolved_metadata, id| {
-            evolved_metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
+        .with_schema(evolved_schema.clone())?;
+    let evolved_metadata = configuration
+        .into_iter()
+        .fold(evolved_metadata, |metadata, (key, value)| {
+            metadata.with_configuration_entry(key, value)
         });
 
     TableConfiguration::try_new_with_schema(table_config, evolved_metadata, evolved_schema)
