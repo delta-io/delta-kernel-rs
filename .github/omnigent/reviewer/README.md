@@ -170,9 +170,10 @@ A tool-free model then classifies each public conversation comment, review body 
 comment, in chronological order, against the PR title and description, the final patch and
 pinned source around inline comments. The AI review's "Out of scope / existing issues" notes are
 not sent to it. Python enforces these checks deterministically:
-- A `fixed` decision needs a verbatim whole-line quote from the evidence it names, and
-  feedback on a file line can only be fixed by patch or source evidence, never by the title or
-  description.
+- A `fixed` decision needs a verbatim whole-line quote from the evidence it names. Inline code
+  feedback requires patch or source evidence. An inline Nit from the trusted AI Docs reviewer
+  that explicitly requests a PR description change can cite the description if it also quotes
+  the patch for the commented file to corroborate the code change it describes.
 - A `withdrawn` decision must cite a strictly later comment by the same reviewer, in the same
   thread for inline comments.
 - A `nit_declined` decision needs a Nit, and a strictly later reply in the same thread with a

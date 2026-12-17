@@ -15,7 +15,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import verdict as gate
-from review_publish import format_review_summary
+from review_publish import BOT_MARKER, format_finding, format_review_summary
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / "workflows"
 HEAD, BASE = "a" * 40, "b" * 40
@@ -711,6 +711,39 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual(self.problems([inline], {
             "id": "inline-1", "status": "fixed", "source": "patch",
             "quote": "+return Err(error);"}), [])
+
+    def test_inline_docs_nit_about_pr_description_requires_both_quotes(self):
+        def finding(fix, reviewer="docs-reviewer", finding_id="Nit1"):
+            rendered = format_finding({
+                "id": finding_id,
+                "body": f"The description omits the error behavior.\n\n"
+                        f"**Suggested fix:** {fix}\nRaised by: {reviewer}",
+            }, head_sha=HEAD, main_url="https://github.com/o/r/pull/1#issuecomment-2")
+            return (f'{BOT_MARKER}\n<!-- ai-review-finding {{"id": "{finding_id}"}} -->\n'
+                    f"{rendered}")
+
+        prose_fix = "Mention in the description that the function now returns an error."
+        inline = self.entry(1, "inline", author="github-actions[bot]", author_type="Bot",
+                            path="lib.rs", line=3, body=finding(prose_fix))
+        decision = {"id": "inline-1", "status": "fixed", "source": "description",
+                    "quote": "Errors are returned to the caller.",
+                    "inline_patch_quote": "return Err(error);"}
+        evidence = dict(self.EVIDENCE, patch=self.PATCH, description=decision["quote"])
+        self.assertEqual(gate.verification_problems([inline], evidence, [decision]), [])
+
+        for name, comment, result in (
+                ("description alone", inline, dict(decision, inline_patch_quote="")),
+                ("wrong file", inline, dict(decision, inline_patch_quote="let value = compute();")),
+                ("wrong description", inline, dict(decision, quote="Errors are ignored.")),
+                ("human", dict(inline, author="reviewer", author_type="User"), decision),
+                ("untrusted bot", dict(inline, author="other[bot]"), decision),
+                ("code request", dict(inline, body=finding("Remove the panic.")), decision),
+                ("mixed request", dict(inline, body=finding(
+                    "Remove the panic and mention the change in the PR description.")), decision),
+                ("code reviewer", dict(inline, body=finding(prose_fix, "architecture-reviewer")), decision),
+                ("blocker", dict(inline, body=finding(prose_fix, finding_id="Blocker1")), decision)):
+            with self.subTest(name=name):
+                self.assertTrue(gate.verification_problems([comment], evidence, [result]))
 
     def test_withdrawal_requires_a_later_comment_by_the_same_reviewer_in_the_same_thread(self):
         request = self.entry(1, "inline", path="a.rs", line=1)
