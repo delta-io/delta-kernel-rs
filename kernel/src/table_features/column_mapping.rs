@@ -17,7 +17,7 @@ use crate::schema::{
     ArrayType, ColumnMetadataKey, ColumnName, DataType, ExistingColumnMappingAnnotations,
     MakePhysical, MapType, MetadataValue, Schema, StructField, StructType,
 };
-use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
+use crate::table_properties::COLUMN_MAPPING_MODE;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult};
 
@@ -63,15 +63,12 @@ pub(crate) fn validate_column_mapping_id(id: i64) -> KernelResult<()> {
     )))
 }
 
-/// Determine the column mapping mode for a table based on the [`Protocol`] and [`TableProperties`]
+/// Determines whether the protocol enables the configured column mapping mode.
 pub(crate) fn column_mapping_mode(
     protocol: &Protocol,
-    table_properties: &TableProperties,
+    configured_mode: Option<ColumnMappingMode>,
 ) -> ColumnMappingMode {
-    match (
-        table_properties.column_mapping_mode,
-        protocol.min_reader_version(),
-    ) {
+    match (configured_mode, protocol.min_reader_version()) {
         // NOTE: The table property is optional even when the feature is supported, and is allowed
         // (but should be ignored) even when the feature is not supported. For details see
         // https://github.com/delta-io/delta/blob/master/PROTOCOL.md#column-mapping
@@ -357,7 +354,7 @@ pub(crate) fn validate_and_extract_column_mapping_annotations<'a>(
 /// Get the column mapping mode from a table properties map.
 ///
 /// This is used during table creation when we have raw properties from the builder,
-/// not yet converted to [`TableProperties`].
+/// not yet converted to [`TableProperties`](crate::table_properties::TableProperties).
 ///
 /// Returns `ColumnMappingMode::None` if the property is not set.
 pub(crate) fn get_column_mapping_mode_from_properties(

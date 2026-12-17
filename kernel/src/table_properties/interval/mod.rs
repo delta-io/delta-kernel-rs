@@ -12,7 +12,8 @@ const NANOS_PER_SECOND: i128 = MICROS_PER_SECOND as i128 * NANOS_PER_MICROSECOND
 
 /// Why a retention interval could not be parsed.
 ///
-/// CREATE and ALTER return this diagnostic through [`crate::KernelError::ParseIntervalError`].
+/// Snapshot construction, CREATE, and ALTER return this diagnostic through
+/// [`crate::KernelError::ParseIntervalError`].
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum ParseIntervalError {
     /// The input string is not a valid interval
@@ -162,15 +163,6 @@ pub(super) fn parse_interval(
         return Err(ParseIntervalError::NegativeInterval(value.to_owned()));
     }
     duration_from_nanos(fixed_nanos).ok_or_else(unsupported_interval)
-}
-
-/// Reads complete intervals or the first component when the remaining tokens cannot be parsed.
-pub(super) fn parse_interval_for_read(value: &str) -> Option<Duration> {
-    parse_interval(value, true).ok().or_else(|| {
-        let mut components = value.split_whitespace();
-        let prefix = [components.next()?, components.next()?, components.next()?].join(" ");
-        parse_interval(&prefix, true).ok()
-    })
 }
 
 /// Retains a nanosecond remainder within Spark's signed-microsecond time accumulator range.

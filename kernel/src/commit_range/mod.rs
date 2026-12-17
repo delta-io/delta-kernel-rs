@@ -20,7 +20,8 @@
 //! `latest_protocol` / `latest_metadata` from it and the snapshot's version must match the
 //! range's `start_version` (in ascending order) or `end_version` (in descending order). When
 //! the snapshot is `None`, validation is purely commit-driven. See [`CommitRange::commits`]
-//! for protocol-validation details.
+//! for protocol-validation details. Reading commits or summaries rejects malformed retention
+//! properties in any metadata encountered, even if a later commit repairs them.
 //!
 //! # Commit summaries
 //!
@@ -306,7 +307,7 @@ impl CommitActionsIterator {
     }
 }
 
-/// Adds commit-version context to `error`, whichever kind it is.
+/// Adds commit-version context where the diagnostic can carry it.
 fn add_version_context(version: Version, error: Error) -> Error {
     match error {
         Error::Kernel(error) => Error::Kernel(with_version_context(version, error)),
@@ -314,8 +315,8 @@ fn add_version_context(version: Version, error: Error) -> Error {
     }
 }
 
-/// Adds commit-version context while preserving protocol and schema error kinds, typed
-/// cancellation, and a captured backtrace.
+/// Adds commit-version context to textual diagnostics, preserving structured interval errors,
+/// cancellation, and captured backtraces.
 fn with_version_context(version: Version, err: KernelError) -> KernelError {
     match err {
         KernelError::Backtraced { source, backtrace } => KernelError::Backtraced {
@@ -323,6 +324,7 @@ fn with_version_context(version: Version, err: KernelError) -> KernelError {
             backtrace,
         },
         KernelError::Cancelled => KernelError::Cancelled,
+        error @ KernelError::ParseIntervalError(_) => error,
         KernelError::Unsupported(msg) => {
             KernelError::Unsupported(format!("commit v={version}: {msg}"))
         }
@@ -403,7 +405,9 @@ impl<'a> SchemaTransform<'a> for NullableActionTransform {
 
 #[cfg(test)]
 mod tests {
+    use std::backtrace::Backtrace;
     use std::collections::HashMap;
+    use std::mem::discriminant;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -420,6 +424,7 @@ mod tests {
     use crate::object_store::memory::InMemory;
     #[cfg(feature = "declarative-cdf-in-dev")]
     use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
+    use crate::table_properties::ParseIntervalError;
     use crate::unit_test_utils::TestCancellationToken;
     use crate::utils::FoldWithOption as _;
     use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot};
@@ -1178,6 +1183,73 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::partial_ascending(CommitOrdering::AscendingOrder, 1, false)]
+    #[case::descending(CommitOrdering::DescendingOrder, 0, false)]
+    #[case::seeded_descending(CommitOrdering::DescendingOrder, 0, true)]
+    #[tokio::test]
+    async fn test_commits_validate_retention_without_protocol(
+        #[case] ordering: CommitOrdering,
+        #[case] start_version: Version,
+        #[case] with_snapshot: bool,
+        #[values(
+            "delta.logRetentionDuration",
+            "delta.deletedFileRetentionDuration",
+            "delta.setTransactionRetentionDuration"
+        )]
+        key: &str,
+        #[values(false, true)] valid: bool,
+    ) {
+        // GIVEN: v1 changes only metadata, with the protocol outside the range or later in
+        // iteration.
+        let value = if valid {
+            "interval 1 day 1 nanosecond"
+        } else {
+            "interval 30 days foo"
+        };
+        let mut metadata: serde_json::Value = serde_json::from_str(VALID_METADATA_LINE).unwrap();
+        metadata["metaData"]["configuration"][key] = value.into();
+        let v0 = format!("{VALID_PROTOCOL_LINE}\n{VALID_METADATA_LINE}");
+        let v1 = metadata.to_string();
+        let (engine, table_root) =
+            engine_with_commits(&[(0, &v0), (1, &v1), (2, VALID_METADATA_LINE)]).await;
+        let snapshot = with_snapshot.then(|| {
+            Snapshot::builder_for(table_root)
+                .at_version(2)
+                .build(engine.as_ref())
+                .unwrap()
+        });
+        let range = CommitRange::builder_for(table_root, start_version)
+            .with_end_version(2)
+            .with_ordering(ordering)
+            .build(engine.as_ref())
+            .unwrap();
+
+        // WHEN: iteration encounters v1 without a protocol to build a full table configuration.
+        let result = drain_commits(&range, engine, snapshot, &[DeltaAction::Metadata]);
+
+        // THEN: every retention key retains its typed diagnostic, and stored nanos remain valid.
+        if valid {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            let Error::Kernel(error) = &error else {
+                panic!("unexpected commit error: {error}");
+            };
+            let KernelError::ParseIntervalError(actual) = error.without_backtrace() else {
+                panic!("unexpected commit error: {error}");
+            };
+            assert_eq!(
+                actual,
+                &ParseIntervalError::InvalidProperty {
+                    key: key.into(),
+                    value: value.into(),
+                    source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
+                }
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_commits_descending_validates_each_commit_independently() {
         let v0 = format!("{}\n{}", UNSUPPORTED_PROTOCOL_LINE, VALID_METADATA_LINE,);
@@ -1630,19 +1702,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn version_context_keeps_the_kind_and_the_backtrace_of_a_backtraced_schema_error() {
-        let error = KernelError::Backtraced {
-            source: Box::new(KernelError::schema("shares its physical name")),
-            backtrace: Box::new(std::backtrace::Backtrace::force_capture()),
+    #[rstest::rstest]
+    #[case::schema(
+        KernelError::schema("shares its physical name"),
+        Some("Schema error: commit v=3: shares its physical name")
+    )]
+    #[case::interval(
+        KernelError::ParseIntervalError(ParseIntervalError::InvalidProperty {
+            key: "delta.logRetentionDuration".into(),
+            value: "interval 30 days foo".into(),
+            source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
+        }),
+        None,
+    )]
+    fn version_context_preserves_typed_errors_and_backtraces(
+        #[case] error: KernelError,
+        #[case] versioned_message: Option<&str>,
+        #[values(false, true)] with_backtrace: bool,
+    ) {
+        // GIVEN: a typed diagnostic, optionally wrapped in a captured backtrace.
+        let kind = discriminant(error.without_backtrace());
+        let expected_message = versioned_message
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        let error = if with_backtrace {
+            KernelError::Backtraced {
+                source: Box::new(error),
+                backtrace: Box::new(Backtrace::force_capture()),
+            }
+        } else {
+            error
         };
 
+        // WHEN: history processing adds commit-version context.
         let error = with_version_context(3, error);
 
-        assert!(matches!(error, KernelError::Backtraced { .. }));
-        assert!(matches!(
-            error.without_backtrace(),
-            KernelError::Schema(message) if message == "commit v=3: shares its physical name"
-        ));
+        // THEN: structured interval diagnostics and the optional backtrace retain their kinds.
+        assert_eq!(
+            matches!(&error, KernelError::Backtraced { .. }),
+            with_backtrace
+        );
+        assert_eq!(discriminant(error.without_backtrace()), kind);
+        assert_eq!(error.without_backtrace().to_string(), expected_message);
     }
 }
