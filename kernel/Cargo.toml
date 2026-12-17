@@ -31,6 +31,9 @@ pre-release-hook = [
   "{{version}}",
 ]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }
+
 [lints.clippy]
 # derive_more::Constructor trips a clippy 1.99 false positive; see rust-clippy#17525.
 # TODO(#3483): remove once the upstream fix lands.
