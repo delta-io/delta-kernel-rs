@@ -177,6 +177,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Drop and rename columns, except protected columns. A rename keeps the physical name, so
     ///   old data files still read.
     /// - Make a field, an array element, or a map value nullable.
+    /// - Widen types. See [Type widening](#type-widening).
     /// - Change comments and other metadata that Delta does not manage, and remove
     ///   `CURRENT_DEFAULT` values.
     /// - Reorder fields.
@@ -192,6 +193,19 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// A new field, and each field nested in it, cannot have defaults, generation expressions,
     /// identity, invariants, nested IDs, or `delta.typeChanges`.
+    ///
+    /// # Type widening
+    ///
+    /// The table must have the `typeWidening` feature enabled. `typeWidening-preview` alone is not
+    /// enough. Kernel accepts `byte` -> `short` -> `int` -> `long`, `float` -> `double`, `date` ->
+    /// `timestamp_ntz` (the table must support `timestampNtz`), and decimal changes that do not
+    /// decrease the scale or the integer digits. If the table supports `icebergCompatV1` or
+    /// `icebergCompatV2`, Iceberg V2 must also allow the widening. Partition columns cannot be
+    /// widened.
+    ///
+    /// Kernel adds each widening to the end of `delta.typeChanges` of the field. The target can
+    /// omit the history, give the current history, or give the current history with exactly the
+    /// new entries.
     ///
     /// # Delta-managed metadata
     ///
@@ -213,11 +227,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// # Temporary limitations
     ///
-    /// - Type changes are rejected.
     /// - New or changed default values are rejected, because tables with `allowColumnDefaults` do
     ///   not support schema changes yet.
-    /// - Drops and renames are rejected on tables with CHECK constraints, because Kernel cannot
-    ///   check the constraint expressions.
+    /// - Drops, renames, and type widening are rejected on tables with CHECK constraints, because
+    ///   Kernel cannot check the constraint expressions.
     /// - A column with `__CHAR_VARCHAR_COLLATIONS` cannot be renamed, because Delta does not
     ///   define the format of its paths.
     ///
