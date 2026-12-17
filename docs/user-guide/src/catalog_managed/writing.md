@@ -21,8 +21,9 @@ A catalog-managed write has four phases:
 
 3. HANDLE RESULT
    Committed: get post-commit snapshot, proceed to publish.
-   Conflict: check the winning commits. If none conflicts, start the next attempt after them and
-   retry. This needs `Committer::get_winning_commits`. Without it, start from a fresh snapshot.
+   Conflict: check the winning commits, for example with `occ::detect_conflicts`. If none
+   conflicts, start the next attempt after them and retry. This needs
+   `Committer::get_winning_commits`. Without it, start from a fresh snapshot.
    Retryable: transient I/O error, retry.
 
 4. PUBLISH
@@ -138,10 +139,11 @@ match commit_result {
     CommitResult::Conflicted(conflicted) => {
         // Another writer already committed at this version.
         // `conflicted.conflict_version()` returns the version this transaction
-        // attempted. Check the winning commits first. Call
-        // `conflicted.into_next_attempt(&engine)` only if none of them conflicts. It returns the
-        // snapshot after the winning commits. It needs a committer that implements
-        // `get_winning_commits`. Without it, start from a fresh snapshot.
+        // attempted. Check the winning commits first, for example with
+        // `occ::detect_conflicts`. Call `conflicted.into_next_attempt(&engine)` only
+        // if none of them conflicts. It returns the snapshot after the winning commits.
+        // It needs a committer that implements `get_winning_commits`. Without it,
+        // start from a fresh snapshot.
     }
     CommitResult::Retryable(retryable) => {
         // Transient I/O error. `retryable.error` gives the underlying cause;

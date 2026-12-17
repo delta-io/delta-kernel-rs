@@ -54,7 +54,6 @@ impl WinnerRule {
 /// `winners` must be in version order. The first winner in that order is reported first, and
 /// within one winner the rules are reported in [`WinnerRule::ALL`] order. `add_overlaps` holds the
 /// versions of the winners that add a file that T also adds, from [`add_overlap_versions`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn first_winner_rule<'a>(
     winners: &'a [WinnerFacts],
     txn: &TxnInputs,
@@ -74,7 +73,6 @@ pub(super) fn first_winner_rule<'a>(
 /// row-tracking backfill or unbackfill, T rewrites no file and T adds a file. When T rewrites a
 /// file, every backfill winner conflicts, so the overlap is not needed. Returns no version
 /// otherwise.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn add_overlap_versions(
     executor: &dyn PlanExecutor,
     winner_files: PlanBuilder,

@@ -8,7 +8,6 @@ use super::TxnInputs;
 use super::winner_rules::ROW_TRACKING_DOMAIN;
 
 /// Rejects a T on a SnapshotIsolation table, or a T that writes a manifest commit.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn ensure_supported_txn(txn: &TxnInputs) -> KernelResult<()> {
     if txn.isolation_level() == IsolationLevel::SnapshotIsolation {
         return Err(KernelError::unsupported(
@@ -27,7 +26,6 @@ pub(super) fn ensure_supported_txn(txn: &TxnInputs) -> KernelResult<()> {
 ///
 /// The winner's `checkpoint` action holds the table state, not changes, so the file rows of the
 /// winner don't describe its changes.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn ensure_no_manifest_commit(winners: &[WinnerFacts]) -> KernelResult<()> {
     match winners.iter().find(|winner| winner.is_manifest_commit) {
         Some(winner) => Err(KernelError::unsupported(format!(
@@ -42,7 +40,6 @@ pub(super) fn ensure_no_manifest_commit(winners: &[WinnerFacts]) -> KernelResult
 ///
 /// A rebased transaction takes its row IDs from the latest high-water mark. A reset mark could
 /// assign IDs that already exist.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn ensure_no_row_tracking_removal(winners: &[WinnerFacts]) -> KernelResult<()> {
     let removal = winners.iter().find(|winner| {
         winner
