@@ -1109,10 +1109,14 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// - A delta property has an invalid value
     /// - A single `with_table_properties` call sets the same delta property or feature flag more
     ///   than once, including through different key spellings
-    /// - `delta.logRetentionDuration` is shorter than `delta.deletedFileRetentionDuration`
+    /// - `delta.logRetentionDuration` is shorter in whole milliseconds than
+    ///   `delta.deletedFileRetentionDuration`
     /// - The value of `delta.parquet.compression.codec` is not a recognized codec
     /// - Connector commit information does not contain exactly one row
     /// - An application transaction identifier occurs more than once
+    ///
+    /// Invalid retention intervals return [`KernelError::ParseIntervalError`], preserving the
+    /// property name, raw value, and parser reason.
     #[internal_api]
     pub(crate) fn build(
         self,
@@ -1886,17 +1890,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::compound_deleted(
+    #[case::nonzero_calendar_interval(
         DELETED_FILE_RETENTION_DURATION,
-        "interval 7 days 24 hours",
-        "Invalid value 'interval 7 days 24 hours' for 'delta.deletedFileRetentionDuration'"
+        "interval 7 days 1 month",
+        "Invalid value 'interval 7 days 1 month' for table property 'delta.deletedFileRetentionDuration'"
     )]
     #[case::trailing_garbage(
         LOG_RETENTION_DURATION,
         "interval 30 days foo",
-        "Invalid value 'interval 30 days foo' for 'delta.logRetentionDuration'"
+        "Invalid value 'interval 30 days foo' for table property 'delta.logRetentionDuration'"
     )]
-    fn test_create_rejects_non_single_component_intervals(
+    fn test_create_rejects_invalid_retention_intervals(
         #[case] key: &str,
         #[case] value: &str,
         #[case] expected: &str,
@@ -1918,16 +1922,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_create_rejects_incompatible_retention_durations() {
+    #[rstest]
+    #[case::single_component("interval 1 days", "interval 7 days")]
+    #[case::compound("interval 7 days", "interval 7 days 24 hours")]
+    fn test_create_rejects_incompatible_retention_durations(
+        #[case] log: &str,
+        #[case] deleted: &str,
+    ) {
         let result = validate_properties(HashMap::from([
-            (
-                LOG_RETENTION_DURATION.to_string(),
-                "interval 1 days".to_string(),
-            ),
+            (LOG_RETENTION_DURATION.to_string(), log.to_string()),
             (
                 DELETED_FILE_RETENTION_DURATION.to_string(),
-                "interval 7 days".to_string(),
+                deleted.to_string(),
             ),
         ]));
         let Err(Error::Kernel(error)) = result else {
