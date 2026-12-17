@@ -2,26 +2,26 @@
 
 from __future__ import annotations
 
-import importlib.util
+import hashlib
+import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 
-def _load_source_context():
-    path = Path(__file__).parents[1] / "source_context.py"
-    spec = importlib.util.spec_from_file_location("source_context", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+sys.path.insert(0, str(Path(__file__).parents[1]))
+try:
+    import source_context
+finally:
+    sys.path.pop(0)
 
 
 class SourceContextTest(unittest.TestCase):
     def setUp(self):
-        self.source_context = _load_source_context()
+        self.source_context = source_context
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -35,6 +35,27 @@ class SourceContextTest(unittest.TestCase):
         environment = patch.dict(os.environ, env)
         environment.start()
         self.addCleanup(environment.stop)
+
+    def test_read_source_lines_converts_resolution_runtime_errors_to_value_errors(self):
+        with patch.object(self.source_context, "_resolve", side_effect=RuntimeError("loop")), \
+             self.assertRaisesRegex(ValueError, "symlink loop"):
+            self.source_context.read_source_lines("pr", "any.rs")
+
+    def test_read_source_lines_returns_numbered_lines_and_raises_on_invalid_requests(self):
+        (self.roots["pr"] / "lib.rs").write_text("a\nb\nc\n", encoding="utf-8")
+        (self.roots["pr"] / "big.txt").write_text("x" * 40_001, encoding="utf-8")
+        (self.root / "secret.txt").write_text("secret\n", encoding="utf-8")
+        read = self.source_context.read_source_lines
+        self.assertEqual(read("pr", "lib.rs", 2, 5), [(2, "b"), (3, "c")])
+        self.assertEqual(read("pr", "lib.rs", 9, 5), [])
+        (self.roots["pr"] / "wide.txt").write_text(("y" * 9_999 + "\n") * 5, encoding="utf-8")
+        self.assertEqual(len(read("pr", "wide.txt", 1, 10)), 4)
+        (self.roots["pr"] / "long.txt").write_text("z" * 40_001 + "\n", encoding="utf-8")
+        (self.roots["pr"] / "loop").symlink_to("loop")
+        for path, start in (("loop", 1), ("long.txt", 1), ("missing.rs", 1),
+                            ("../secret.txt", 1), ("lib.rs", 0), ("big.txt", 1)):
+            with self.subTest(path=path, start=start), self.assertRaises((OSError, ValueError)):
+                read("pr", path, start, 5)
 
     def test_read_list_and_search_are_confined_to_each_root(self):
         secret = self.root / "secret.txt"
@@ -135,6 +156,44 @@ class SourceContextTest(unittest.TestCase):
             with self.subTest(value=value), patch.dict(os.environ, {"PR_PATCH_FILE": value}):
                 result = self.source_context.read_source_file("patch", "pr_diff.txt")
                 self.assertTrue(result.startswith("Error:"))
+
+    def test_guidance_events_preserve_page_gaps_without_paths_or_session_claims(self):
+        # GIVEN: Two names for a guide and an independent, missing reference.
+        guide = self.roots["guidance"] / "fixture.md"
+        guide.write_text("start\nprivate rule\nend\n", encoding="utf-8")
+        guide.with_name("alias.md").symlink_to(guide)
+        events = self.root / "events"
+        read = self.source_context.read_source_file
+        expected = read("guidance", "fixture.md", 1, 1)
+
+        # WHEN: A reader skips the middle page and another lookup fails.
+        with patch.dict(os.environ, {"REVIEW_METRICS": str(events)}):
+            self.assertEqual(read("guidance", "alias.md", 1, 1), expected)
+            self.assertEqual(read("guidance", "fixture.md", 3, 1), "3\tend\nEnd of file.")
+            self.assertTrue(read("guidance", "missing.md").startswith("Error:"))
+
+        # THEN: The log identifies the returned ranges without claiming a complete session read.
+        first, last, failed = map(json.loads, events.read_text().splitlines())
+        key = hashlib.sha256(b"fixture.md").hexdigest()
+        self.assertEqual(first, {
+            "event": "source", "tool": "read_source_file", "repository": "guidance",
+            "status": "cursor", "guide": key, "start": 1, "end": 1, "chars": len(expected),
+        })
+        self.assertEqual(last, {
+            **first, "status": "eof", "start": 3, "end": 3, "chars": len("3\tend\nEnd of file."),
+        })
+        self.assertEqual(failed["status"], "error")
+        self.assertNotIn("guide", failed)
+        self.assertNotIn("missing.md", events.read_text())
+        self.assertNotIn(str(self.root), events.read_text())
+
+    def test_failed_telemetry_does_not_break_a_guidance_read(self):
+        (self.roots["guidance"] / "AGENTS.md").write_text("rule\n", encoding="utf-8")
+        with patch.dict(os.environ, {"REVIEW_METRICS": str(self.root)}):
+            self.assertEqual(
+                self.source_context.read_source_file("guidance", "AGENTS.md"),
+                "1\trule\nEnd of file.",
+            )
 
     def test_pages_reconstruct_complete_text_at_character_and_line_limits(self):
         lines = [f"{index}: " + "reference\ttext " * 20 for index in range(450)]

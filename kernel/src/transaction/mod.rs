@@ -3943,7 +3943,7 @@ mod tests {
         #[cfg(feature = "declarative-plans")]
         fn commit_declarative(
             &self,
-            _executor: &dyn crate::plans::PlanExecutor,
+            _engine: &dyn Engine,
             _actions: Box<dyn Iterator<Item = crate::plans::RelationRef> + '_>,
             commit_metadata: CommitMetadata,
         ) -> KernelResult<CommitResponse> {

@@ -159,8 +159,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Kernel matches each field of `schema` to the current schema by its column mapping ID, not
     /// by its name. By name, a rename looks the same as a drop and an add. So the table must use
-    /// column mapping, in `name` or `id` mode. Both modes give each field an ID. Each field of the
-    /// current schema must also be in `schema`, with the same ID.
+    /// column mapping, in `name` or `id` mode. Both modes give each field an ID. A field of the
+    /// current schema whose ID is not in `schema` is dropped.
     ///
     /// [`build`](Self::build) validates the target, and the commit writes the new schema in the
     /// Metadata action. For a data operation, [`Transaction::write_state`] uses the new schema. A
@@ -171,15 +171,43 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// # Supported changes
     ///
+    /// - Add nullable columns.
+    /// - Drop and rename columns, except protected columns. A rename keeps the physical name, so
+    ///   old data files still read.
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
     /// A field that stays must have the same metadata as in the current schema, for example the
     /// same comment, default value, and `delta.typeChanges`.
     ///
+    /// # New fields
+    ///
+    /// A new field must have its column mapping ID and physical name. The ID must be larger than
+    /// `delta.columnMapping.maxColumnId`. Kernel raises `maxColumnId` to cover the new IDs. The
+    /// physical name must not be used by the current schema or by row tracking. The caller must
+    /// also make sure that no older version of the table used it, because Kernel does not check
+    /// this. If a new field uses the physical name of a dropped column, it can read the old data
+    /// of that column.
+    ///
+    /// A new field, and each field nested in it, cannot have defaults, generation expressions,
+    /// identity, invariants, nested IDs, or `delta.typeChanges`.
+    ///
+    /// # Protected columns
+    ///
+    /// Kernel rejects a drop of a partition column, a clustering column, or a struct that contains
+    /// one of them. It rejects a rename of a partition column.
+    ///
+    /// A drop or rename of a column in `delta.dataSkippingStatsColumns` updates the property in
+    /// the same commit: a renamed column keeps its place under its new name, and a dropped column
+    /// leaves the list. Kernel keeps collecting stats for the same columns. If the transaction
+    /// also sets `delta.dataSkippingStatsColumns`, the value it sets wins.
+    ///
     /// # Temporary limitations
     ///
-    /// Adds, drops, renames, and type changes are rejected.
+    /// - Type changes are rejected.
+    /// - A column with collations cannot be renamed.
+    /// - Drops and renames are rejected on tables with CHECK constraints, because Kernel cannot
+    ///   check the constraint expressions.
     ///
     /// # Table feature limitations
     ///
@@ -211,8 +239,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// their original key casing. Recognized config-only `delta.*` keys are rewritten to their
     /// canonical form and value-validated during [`build`](Self::build). When a call sets
     /// `delta.logRetentionDuration` or `delta.deletedFileRetentionDuration`, `build` also rejects
-    /// the update if the resulting log retention is shorter than deleted-file retention (absent
-    /// keys use the protocol defaults) or if a stored retention value cannot be parsed.
+    /// the update if the resulting log retention is shorter in whole milliseconds than deleted-file
+    /// retention (absent keys use the protocol defaults). Invalid retention values return
+    /// [`KernelError::ParseIntervalError`], preserving the property, raw value, and parser reason.
     ///
     /// Feature-enabling `delta.*` properties (for example `delta.enableDeletionVectors`),
     /// `delta.feature.*` signals, CHECK constraints, and unknown `delta.*` keys are rejected.
@@ -537,7 +566,11 @@ fn try_new_update_table<MODE: ExecutionMode>(
     let effective_table_config = match target_schema {
         Some(schema) => {
             validate_schema_change_supported(&effective_table_config)?;
-            let evolved = evolve_to_target_schema(&effective_table_config, &schema)?;
+            let evolved = evolve_to_target_schema(
+                &effective_table_config,
+                &schema,
+                clustering_columns.as_deref(),
+            )?;
             has_target_schema_changes = is_alter
                 || !schemas_identical(
                     &read_snapshot.table_configuration().logical_schema(),
@@ -1372,14 +1405,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn with_table_properties_added_rejects_incompatible_retention_durations() -> Result<()> {
+    #[rstest]
+    #[case::single_component("interval 1 days", "interval 7 days")]
+    #[case::compound("interval 7 days", "interval 7 days 24 hours")]
+    fn with_table_properties_added_rejects_incompatible_retention_durations(
+        #[case] log: &str,
+        #[case] deleted: &str,
+    ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let error = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([
-                ("delta.logRetentionDuration", "interval 1 days"),
-                ("delta.deletedFileRetentionDuration", "interval 7 days"),
+                (LOG_RETENTION_DURATION, log),
+                (DELETED_FILE_RETENTION_DURATION, deleted),
             ])
             .build(engine.as_ref())
             .unwrap_err();

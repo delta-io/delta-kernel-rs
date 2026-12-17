@@ -37,9 +37,9 @@ impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
     ///
     /// See [`Transaction::commit`] for result semantics and validation requirements.
-    /// The executor runs plans against retained relations, which must remain valid for the duration
-    /// of the transaction (see [`Declarative`]). `engine` reads the table metadata needed to
-    /// prepare the commit.
+    /// The engine's plan executor runs plans against retained relations, which must remain valid
+    /// for the duration of the transaction (see [`Declarative`]). The engine also reads the table
+    /// metadata needed to prepare the commit.
     ///
     /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
     /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
@@ -72,9 +72,10 @@ impl<S> Transaction<S, Declarative> {
     pub(crate) fn commit_declarative(
         self,
         engine: &dyn Engine,
-        executor: &dyn PlanExecutor,
         committer: &dyn Committer,
     ) -> Result<CommitResult<S, Declarative>> {
+        let executor = engine.require_plan_executor()?;
+        let executor = executor.as_ref();
         let commit_start = Instant::now();
 
         // === Pre-commit validation ===
@@ -107,7 +108,7 @@ impl<S> Transaction<S, Declarative> {
         )?;
         let prepare_duration = commit_start.elapsed();
         let (commit_response, committer_duration) =
-            self.perform_commit(executor, committer, actions, commit_metadata);
+            self.perform_commit(engine, committer, actions, commit_metadata);
 
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
@@ -159,14 +160,14 @@ impl<S> Transaction<S, Declarative> {
     /// Submits actions and returns the committer's response with its elapsed time.
     fn perform_commit(
         &self,
-        executor: &dyn PlanExecutor,
+        engine: &dyn Engine,
         committer: &dyn Committer,
         actions: Vec<RelationRef>,
         commit_metadata: CommitMetadata,
     ) -> (KernelResult<CommitResponse>, Duration) {
         let committer_start = Instant::now();
         let commit_response =
-            committer.commit_declarative(executor, Box::new(actions.into_iter()), commit_metadata);
+            committer.commit_declarative(engine, Box::new(actions.into_iter()), commit_metadata);
         (commit_response, committer_start.elapsed())
     }
 
@@ -337,6 +338,7 @@ mod tests {
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::arrow::array::RecordBatch;
     use crate::committer::FileSystemCommitter;
+    use crate::engine::DelegatingEngine;
     use crate::engine::arrow_conversion::{TryIntoArrow, TryIntoKernel};
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
     use crate::engine::sync::SyncEngine;
@@ -891,7 +893,6 @@ mod tests {
         // GIVEN: A declarative create-table transaction with no staged data files.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default();
         let txn = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
@@ -903,7 +904,7 @@ mod tests {
 
         // WHEN: The create-table transaction commits.
         let committed = txn
-            .commit_declarative(&engine, &executor, &FileSystemCommitter)?
+            .commit_declarative(&engine, &FileSystemCommitter)?
             .unwrap_committed();
 
         // THEN: The result has initial maintenance counts and no post-commit snapshot.
@@ -931,7 +932,7 @@ mod tests {
 
         // WHEN: The existing-table transaction commits.
         let committed = txn
-            .commit_declarative(&engine, &executor, &FileSystemCommitter)?
+            .commit_declarative(&engine, &FileSystemCommitter)?
             .unwrap_committed();
 
         // THEN: Both maintenance counts advance from the read snapshot, without returning one.
@@ -951,15 +952,15 @@ mod tests {
     #[rstest]
     #[case::relation("relation", "relation")]
     #[case::commit_info("commit_info", "EngineData commit info")]
+    #[case::no_executor("no_executor", "this engine does not provide a PlanExecutor")]
     fn preparation_errors_never_submit(
         #[case] failure: &str,
         #[case] expected: &str,
     ) -> Result<()> {
-        // GIVEN: A transaction with an unavailable input relation or unsupported commit-info
-        // format.
+        // GIVEN: A transaction with an unavailable input relation, unsupported commit-info
+        // format, or an engine without an executor.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default();
+        let mut engine = DelegatingEngine::new(Arc::new(SyncEngine::new()));
         let committer = FailingCommitter::terminal();
         let calls = committer.calls.clone();
         let mut txn = create_table(
@@ -994,16 +995,22 @@ mod tests {
                 ));
                 txn.engine_commit_info = Some((Arc::new(ArrowEngineData::new(data)), schema));
             }
+            "no_executor" => engine = engine.without_plan_executor(),
             _ => unreachable!(),
         }
 
         // WHEN: Commit preparation encounters the error.
-        let error = txn
-            .commit_declarative(&engine, &executor, &committer)
-            .unwrap_err();
+        let error = txn.commit_declarative(&engine, &committer).unwrap_err();
 
         // THEN: The committer is never called and no commit file is created.
         assert!(error.to_string().contains(expected), "{error}");
+        if failure == "no_executor" {
+            assert!(matches!(
+                error,
+                crate::Error::Kernel(ref error)
+                    if matches!(error.without_backtrace(), KernelError::Unsupported(_))
+            ));
+        }
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(
             !tempdir

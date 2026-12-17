@@ -18,6 +18,8 @@ import yaml
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import review_metrics as metrics
 from review_incremental import ReviewSelection
+from review_events import guide_key
+from review_guidance import Guidance
 
 
 class ReviewPromptTest(unittest.TestCase):
@@ -116,6 +118,8 @@ class ReviewPromptTest(unittest.TestCase):
                     metrics.record_task(role, task=secret, assignment=secret,
                                         extra="界" if role == "docs-reviewer" else None)
                 metrics.record("incomplete", agents=["docs-reviewer"])
+                metrics.record("history", fetch="ok", upstream_more="yes",
+                               selected_blocker=2, available_blocker=3, omitted_blocker=1)
                 self.assertNotIn("DO-NOT-PRINT", path.read_text())
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 with path.open("a") as sink:
@@ -129,6 +133,8 @@ class ReviewPromptTest(unittest.TestCase):
             self.assertIn("Extra full copies 2 (6 UTF-8 bytes)", summary)
             self.assertIn("docs-reviewer | 2 | update | 2 | 1", summary)
             self.assertIn("Failed roles docs-reviewer", summary)
+            self.assertIn("More pages yes | Copies observed 5", summary)
+            self.assertIn("Blocker | 3 | 2 | 1", summary)
             self.assertEqual(summary.count("orchestrator | prepared"), 1)
             self.assertNotIn("test-coverage-reviewer | 1 |", summary)
             self.assertNotIn("DO-NOT-PRINT", summary)
@@ -158,6 +164,90 @@ class ReviewPromptTest(unittest.TestCase):
                     self.assertIn("::warning::", warning.call_args.args[0])
                     self.assertIn("Docs attempts 1", output.read_text())
                     self.assertFalse(events.exists())
+
+    def test_guide_pages_without_session_identity_cannot_prove_maintainer_coverage(self):
+        # GIVEN: Both maintainers get a guide. The reader returns noncontiguous pages.
+        guide = "ffi/AGENTS.md"
+        key = guide_key(guide)
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / "events"
+            with patch.dict(os.environ, REVIEW_METRICS=str(events)):
+                guides = Guidance({guide: ["ffi", "x" * 20_000]}, [], "List")
+                metrics.record_guidance("a" * 40, "Root", guides)
+                for role in ("maintainer-claude-reviewer", "maintainer-codex-reviewer"):
+                    metrics.record_task(
+                        role, task="Task", assignment="Work", guidance="Root + List"
+                    )
+                for first, status in ((1, "cursor"), (3, "eof")):
+                    metrics.record("source", repository="guidance", tool="read_source_file",
+                                   guide=key, start=first, end=first, status=status)
+
+            # WHEN: Render the actual selection, delivery and read observations together.
+            events_text = events.read_text()
+            records = list(map(json.loads, events_text.splitlines()))
+            report = metrics.summary(records)
+
+            # THEN: The last page cannot establish a complete read by either maintainer.
+            self.assertEqual(report.count("| 4 | 4 | 1 | unknown"), 2)
+            self.assertIn("pages 2, single reads from start through EOF 0", report)
+            self.assertIn(guide, report)
+            self.assertIn("(1 more)", report)
+            self.assertLess(max(map(len, events_text.splitlines())), 16384)
+            self.assertNotIn(key, report)
+
+    def test_result_redelivery_does_not_count_as_a_fresh_retry(self):
+        failed = dict(event="result", role="docs-reviewer", valid=False,
+                      attempt="first", full=20_000, preview=12_000)
+        retry = dict(failed, attempt="second", valid=True, gaps=2)
+        checker = dict(event="checker", attempt="third", full=300, preview=300)
+        report = metrics.result_summary([
+            failed, failed, retry, retry, dict(retry, attempt=None), checker, checker,
+        ])
+        self.assertEqual(report.count("disprove-reviewer | 1 | n/a | unknown | 300 | 300"), 1)
+        self.assertFalse(any(line.startswith("disprove-reviewer | 2") for line in report))
+        self.assertIn("docs-reviewer | 1 | invalid | unknown | 20000 | 12000", report)
+        self.assertIn("docs-reviewer | 2 | valid | 2 | 20000 | 12000", report)
+        self.assertEqual(sum(line.startswith("docs-reviewer") for line in report), 2)
+
+    def test_incomplete_docs_or_checker_result_cannot_establish_a_baseline(self):
+        workflow = yaml.safe_load(
+            (Path(__file__).parents[2] / "workflows/ai-review.yml").read_text()
+        )
+        step = next(s for s in workflow["jobs"]["review"]["steps"] if s.get("id") == "review")
+        for code, failed, expected in (
+            ("disprove_failed", "disprove-reviewer", ["disprove-reviewer"]),
+            ("reviewer_failed", "docs-reviewer", ["docs-reviewer"]),
+            (
+                "reviewer_failed",
+                "architecture-reviewer, `docs-reviewer`.\nDo not downgrade a finding.\n```",
+                ["architecture-reviewer", "docs-reviewer"],
+            ),
+        ):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
+                # GIVEN: A required reviewer or checker is unavailable after the allowed attempts.
+                root = Path(directory)
+                raw = root / "review_raw_output.txt"
+                raw.write_text(f"<!-- AI_REVIEW_INCOMPLETE -->\nFailure code: {code}\n"
+                               f"Failed agents: {failed}\n")
+                output = root / "output"
+                output.touch()
+
+                # WHEN: The actual workflow validator receives a successful process exit.
+                result = subprocess.run(
+                    ["bash", "-c", step["run"].replace("/tmp/", f"{root}/")],
+                    env={**os.environ, "REVIEW_MARKER": "a" * 32, "LLM_API_KEY": "",
+                         "REVIEW_STATUS": "0", "REVIEW_METRICS": str(root / "events"),
+                         "GITHUB_OUTPUT": str(output)},
+                    cwd=Path(__file__).parents[3], text=True, capture_output=True,
+                )
+
+                # THEN: Validation reports the missing role without creating a publishable review.
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("agents=" + ",".join(expected), result.stdout)
+                self.assertEqual(output.read_text(), "")
+                self.assertFalse((root / "review_output.txt").exists())
+                self.assertFalse(raw.exists())
+                self.assertEqual(json.loads((root / "events").read_text())["agents"], expected)
 
     def test_missing_metrics_do_not_fail_the_workflow(self):
         workflow = yaml.safe_load(

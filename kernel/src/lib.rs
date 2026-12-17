@@ -1282,7 +1282,9 @@ pub trait Engine: AsAny {
     /// Get the connector provided [`PlanExecutor`], or `None` if this engine provides none.
     ///
     /// The default implementation returns `None`. A connector opts into plan-based execution by
-    /// overriding this to return its executor.
+    /// overriding this to return its executor. Repeated calls must return executors that can read
+    /// relations retained through earlier calls, for example by sharing a relation store. The
+    /// connector remains responsible for retaining those relations for their required lifetimes.
     #[cfg(feature = "declarative-plans")]
     fn plan_executor(&self) -> Option<Arc<dyn PlanExecutor>> {
         None

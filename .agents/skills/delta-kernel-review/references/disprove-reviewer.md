@@ -53,8 +53,8 @@ return `CONTESTED`.
 - Do not add new findings.
 - Keep scope separate from validity and severity. Confirming a defect does not make an unrelated
   existing issue a blocker or a required fix for this PR.
-- Return a verdict for every candidate. The previous AI review rule does not let you skip one:
-  when a candidate repeats a previous finding, say so in its evidence.
+- Return one verdict and scope per submitted ID in one response. Do not repeat or invent IDs.
+  Include repeated findings and note the prior report in the evidence.
 - Do not use the original reviewer's confidence as evidence.
 - If a claim depends on code outside the visible diff, inspect that code with
   the read-only source tools. Mark it `CONTESTED` if the required evidence is

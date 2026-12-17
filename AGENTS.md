@@ -267,6 +267,8 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 
 ## Comment & Doc Style
 
+Follow the [API naming conventions](AGENTS/api-naming.md) for function names and rustdoc verbs.
+
 ### Doc comments
 
 - MUST include doc comments for all public modules, types, traits, macros, functions, and methods;

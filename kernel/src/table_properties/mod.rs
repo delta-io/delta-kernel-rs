@@ -53,6 +53,9 @@ pub(crate) const ENABLE_ICEBERG_COMPAT_V1: &str = "delta.enableIcebergCompatV1";
 pub(crate) const ENABLE_ICEBERG_COMPAT_V2: &str = "delta.enableIcebergCompatV2";
 pub(crate) const ENABLE_ICEBERG_COMPAT_V3: &str = "delta.enableIcebergCompatV3";
 pub(crate) const ENABLE_ICEBERG_NATIVE_V4: &str = "delta.enableIcebergNativeV4";
+pub(crate) const ENABLE_ICEBERG_WRITER_COMPAT_V1: &str = "delta.enableIcebergWriterCompatV1";
+pub(crate) const ENABLE_ICEBERG_WRITER_COMPAT_V3: &str = "delta.enableIcebergWriterCompatV3";
+pub(crate) const ENABLE_VARIANT_SHREDDING: &str = "delta.enableVariantShredding";
 pub(crate) const ISOLATION_LEVEL: &str = "delta.isolationLevel";
 pub(crate) const LOG_RETENTION_DURATION: &str = "delta.logRetentionDuration";
 pub(crate) const ENABLE_EXPIRED_LOG_CLEANUP: &str = "delta.enableExpiredLogCleanup";
@@ -81,8 +84,34 @@ pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = "delta.fileType.writeLocation"
 /// Delta table properties. These are parsed from the 'configuration' map in the most recent
 /// 'Metadata' action of a table.
 ///
+/// # Retention durations
+///
+/// CREATE and ALTER parse newly supplied retention values without allowing nanosecond units.
+/// Stored values use the same complete parser with nanosecond units enabled, including compound
+/// values such as `interval 1 day 1 nanosecond`. ALTER may retain these values unchanged when
+/// updating another property.
+///
+/// Retention durations accept one or more number/unit pairs such as `interval 7 days 1 hour`.
+/// Units are case-insensitive and the `interval ` prefix is optional. The fixed-length units
+/// are weeks, days, hours, minutes, seconds, milliseconds, and microseconds, plus nanoseconds
+/// when reading stored values. Fractional seconds accept up to nine decimal places and truncate
+/// to microseconds per component in both modes.
+///
+/// Calendar months and years have no fixed duration, so their net month count must be zero:
+/// `interval 1 month` is rejected, while `interval 1 year -12 months 1 day` is one day. Both modes
+/// use Spark's whitespace rules and separate month, day, and time accumulator bounds. Their
+/// combined fixed duration must be nonnegative; nanosecond components retain their precision.
+///
+/// Snapshot reads additionally accept the first component of a stored value with trailing tokens:
+/// `interval 7 days foo` is read as seven days. Newly supplied values reject trailing tokens.
+///
+/// Retention fields expose the parsed [`Duration`], including sub-millisecond precision.
+/// CREATE and ALTER compare log retention and deleted-file retention in whole milliseconds,
+/// matching expiration calculations.
+///
 /// Reference: <https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala>
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
+#[non_exhaustive]
 pub struct TableProperties {
     /// true for this Delta table to be append-only. If append-only, existing records cannot be
     /// deleted, and existing values cannot be updated. See [append-only tables] in the protocol.
@@ -142,6 +171,8 @@ pub struct TableProperties {
     /// * If you run a streaming query that reads from the table, that query does not stop for
     ///   longer than this value. Otherwise, the query may not be able to restart, as it must still
     ///   read old files.
+    ///
+    /// See [retention durations](Self#retention-durations) for syntax and validation.
     pub deleted_file_retention_duration: Option<Duration>,
 
     /// true to enable change data feed.
@@ -169,6 +200,27 @@ pub struct TableProperties {
     /// When enabled, table content metadata is kept in the Adaptive Metadata Tree (AMT).
     pub enable_iceberg_native_v4: Option<bool>,
 
+    /// Whether Iceberg writer compatibility V1 is enabled for this table. When `true` and the
+    /// protocol lists `icebergWriterCompatV1`, writers must keep the table safe to read and write
+    /// as an Apache Iceberg table: column mapping in `id` mode with physical names `col-<id>`, on
+    /// top of IcebergCompatV2. Kernel parses this flag but does not enforce these rules. See the
+    /// [IcebergWriterCompatV1 RFC].
+    ///
+    /// [IcebergWriterCompatV1 RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/iceberg-writer-compat-v1.md
+    pub enable_iceberg_writer_compat_v1: Option<bool>,
+
+    /// Whether Iceberg writer compatibility V3 is enabled for this table. Kernel parses this flag
+    /// but does not implement the feature.
+    pub enable_iceberg_writer_compat_v3: Option<bool>,
+
+    /// Whether variant shredding is enabled for this table. When `true` and the protocol lists
+    /// `variantShredding` or `variantShredding-preview`, writers may write variant columns in
+    /// shredded form; otherwise they must write them unshredded. See [variant shredding] in the
+    /// protocol.
+    ///
+    /// [variant shredding]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#variant-shredding
+    pub enable_variant_shredding: Option<bool>,
+
     /// The degree to which a transaction must be isolated from modifications made by concurrent
     /// transactions.
     ///
@@ -182,6 +234,8 @@ pub struct TableProperties {
     /// entries are retained. This should not impact performance as operations against the log are
     /// constant time. Operations on history are parallel but will become more expensive as the log
     /// size increases.
+    ///
+    /// See [retention durations](Self#retention-durations) for syntax and validation.
     pub log_retention_duration: Option<Duration>,
 
     /// Whether to clean up expired checkpoints/commits in the delta log.
@@ -202,6 +256,8 @@ pub struct TableProperties {
     /// example, SetTransactions). When a new snapshot sees a transaction identifier older than or
     /// equal to the duration specified by this property, the snapshot considers it expired and
     /// ignores it. The SetTransaction identifier is used when making the writes idempotent.
+    ///
+    /// See [retention durations](Self#retention-durations) for syntax and validation.
     pub set_transaction_retention_duration: Option<Duration>,
 
     /// The target file size in bytes or higher units for file tuning. For example, 104857600
@@ -480,6 +536,15 @@ mod tests {
         // Verify all property key constants have the correct string values.
         // This also ensures coverage tools recognize these lines as exercised.
         assert_eq!(APPEND_ONLY, "delta.appendOnly");
+        assert_eq!(
+            ENABLE_ICEBERG_WRITER_COMPAT_V1,
+            "delta.enableIcebergWriterCompatV1"
+        );
+        assert_eq!(
+            ENABLE_ICEBERG_WRITER_COMPAT_V3,
+            "delta.enableIcebergWriterCompatV3"
+        );
+        assert_eq!(ENABLE_VARIANT_SHREDDING, "delta.enableVariantShredding");
         assert_eq!(AUTO_COMPACT, "delta.autoOptimize.autoCompact");
         assert_eq!(OPTIMIZE_WRITE, "delta.autoOptimize.optimizeWrite");
         assert_eq!(CHECKPOINT_INTERVAL, "delta.checkpointInterval");
@@ -603,11 +668,15 @@ mod tests {
         assert_eq!(table_properties.enable_iceberg_compat_v3, Some(false));
     }
 
-    #[test]
-    fn known_key_unknown_val() {
-        let properties = HashMap::from([(APPEND_ONLY.to_string(), "wack".to_string())]);
+    #[rstest]
+    #[case::append_only(APPEND_ONLY)]
+    #[case::iceberg_writer_compat_v1(ENABLE_ICEBERG_WRITER_COMPAT_V1)]
+    #[case::iceberg_writer_compat_v3(ENABLE_ICEBERG_WRITER_COMPAT_V3)]
+    #[case::variant_shredding(ENABLE_VARIANT_SHREDDING)]
+    fn known_key_unknown_val(#[case] key: &str) {
+        let properties = HashMap::from([(key.to_string(), "wack".to_string())]);
         let table_properties = TableProperties::from(properties.iter());
-        let unknown_properties = HashMap::from([(APPEND_ONLY.to_string(), "wack".to_string())]);
+        let unknown_properties = HashMap::from([(key.to_string(), "wack".to_string())]);
         let expected = TableProperties {
             unknown_properties,
             ..Default::default()
@@ -709,6 +778,9 @@ mod tests {
             (ENABLE_ICEBERG_COMPAT_V2, "true"),
             (ENABLE_ICEBERG_COMPAT_V3, "true"),
             (ENABLE_ICEBERG_NATIVE_V4, "true"),
+            (ENABLE_ICEBERG_WRITER_COMPAT_V1, "true"),
+            (ENABLE_ICEBERG_WRITER_COMPAT_V3, "false"),
+            (ENABLE_VARIANT_SHREDDING, "true"),
             (ISOLATION_LEVEL, "snapshotIsolation"),
             (LOG_RETENTION_DURATION, "interval 2 seconds"),
             (ENABLE_EXPIRED_LOG_CLEANUP, "true"),
@@ -752,6 +824,9 @@ mod tests {
             enable_iceberg_compat_v2: Some(true),
             enable_iceberg_compat_v3: Some(true),
             enable_iceberg_native_v4: Some(true),
+            enable_iceberg_writer_compat_v1: Some(true),
+            enable_iceberg_writer_compat_v3: Some(false),
+            enable_variant_shredding: Some(true),
             isolation_level: Some(IsolationLevel::SnapshotIsolation),
             log_retention_duration: Some(Duration::new(2, 0)),
             enable_expired_log_cleanup: Some(true),

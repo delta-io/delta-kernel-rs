@@ -14,11 +14,15 @@ use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
 #[cfg(feature = "declarative-plans")]
+use crate::engine::DelegatingEngine;
+#[cfg(feature = "declarative-plans")]
 use crate::engine::arrow_conversion::TryFromArrow;
 use crate::engine::arrow_conversion::TryIntoArrow;
 use crate::engine::arrow_data::ArrowEngineData;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::arrow_data::EngineDataArrowExt;
+#[cfg(feature = "declarative-plans")]
+use crate::engine::sync::SyncEngine;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::engine_data::FilteredEngineData;
@@ -212,7 +216,13 @@ impl TransactionTestHelper for Declarative {
         committer: &dyn Committer,
         state: &Self::State,
     ) -> Result<CommitResult<S, Self>> {
-        txn.commit_declarative(engine, state, committer)
+        let commit_engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
+            .with_evaluation_handler(engine.evaluation_handler())
+            .with_storage_handler(engine.storage_handler())
+            .with_json_handler(engine.json_handler())
+            .with_parquet_handler(engine.parquet_handler())
+            .with_plan_executor(Arc::new(state.clone()));
+        txn.commit_declarative(&commit_engine, committer)
     }
 }
 
@@ -382,11 +392,11 @@ impl Committer for FailingCommitter {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn crate::plans::PlanExecutor,
+        engine: &dyn Engine,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
-        self.submit(|| FileSystemCommitter::new().commit_declarative(executor, actions, metadata))
+        self.submit(|| FileSystemCommitter::new().commit_declarative(engine, actions, metadata))
     }
 
     fn is_catalog_committer(&self) -> bool {

@@ -5,10 +5,15 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 
-REVIEWER_DIR = Path(__file__).parents[1] / "reviewer"
+sys.path.insert(0, str(Path(__file__).parents[1]))
+try:
+    from review_events import CHECKER_ROLE, REVIEWER as REVIEWER_DIR
+finally:
+    sys.path.pop(0)
 
 
 def _load_prepare_reviewer():
@@ -178,10 +183,50 @@ class PrepareReviewerTest(unittest.TestCase):
         docs = " ".join((agents / "docs-reviewer/REVIEW.md").read_text().split())
         self.assertIn("metadata_only`, check only the title and description", docs)
         self.assertIn("exact old and new lines", docs)
-        checker = (agents / "disprove-reviewer/REVIEW.md").read_text()
+        checker = (agents / CHECKER_ROLE / "REVIEW.md").read_text()
         self.assertIn('repository="patch"', checker)
         self.assertIn('path="pr_diff.txt"', checker)
         self.assertIn("CONTESTED", checker)
+
+    def test_first_pass_roles_have_one_result_contract_and_no_other_report(self):
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        result = (REVIEWER_DIR / "shared/reviewer_result.md").read_text().strip()
+        for path in sorted(destination.rglob("REVIEW.md")):
+            with self.subTest(role=path.parent.name):
+                prompt = path.read_text()
+                if path.parent in (destination, destination / "agents" / CHECKER_ROLE):
+                    self.assertNotIn(result, prompt)
+                    continue
+                self.assertEqual(prompt.count(result), 1)
+                self.assertNotRegex(
+                    prompt,
+                    r"(?im)^##+ (Output Format|Review Summary|Praise|Coverage Map|"
+                    r"Structure Your Output|Summary|Test Coverage Review)$",
+                )
+                for competing in (
+                    "Raised by:", "Rule: rule_", "Return findings\nas text",
+                    "No violations found", "say so explicitly", "write a report",
+                    "submit a comment", "save findings",
+                ):
+                    self.assertNotIn(competing, prompt)
+
+    def test_orchestrator_handles_suppression_preview_and_checker_failures(self):
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        prompt = " ".join((destination / "REVIEW.md").read_text().split())
+        for requirement in (
+            "completed task and an accepted", "Result suppressed by policy",
+            "sys_session_get_history", "content_offset_chars", "offset zero",
+            "Never recover a suppressed or failed reply", "redelivery",
+            "missing, repeated or unknown ID", "absent scope",
+        ):
+            self.assertIn(requirement, prompt)
+        gate = prompt.split("## Disprove gate", 1)[1].split("## ", 1)[0]
+        for requirement in (
+            "child completion rules to the Checker", "entire batch", "disprove_failed",
+        ):
+            self.assertIn(requirement, gate)
 
     def test_every_shared_block_is_used_by_an_instruction_file(self) -> None:
         instructions = "".join(

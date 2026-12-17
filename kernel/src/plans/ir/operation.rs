@@ -35,6 +35,10 @@ impl Operation {
 ///
 /// Each variant describes an operation and its parameters. The shape of the result it produces
 /// is documented on the variant in terms of [`PlanResult`](crate::plans::PlanResult).
+///
+/// Kernel must request standalone I/O through [`Engine`](crate::Engine) handler APIs rather
+/// than constructing `IoOperation` requests and submitting them directly to a
+/// [`PlanExecutor`](crate::plans::PlanExecutor).
 #[derive(Debug)]
 pub enum IoOperation {
     /// Recursively list files at the given URL.

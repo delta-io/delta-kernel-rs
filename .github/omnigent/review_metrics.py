@@ -10,14 +10,14 @@ import json
 import os
 import re
 from collections import Counter
-from functools import cache
 from pathlib import Path
 
 import yaml
 
+from review_events import CHECKER_ROLE, REVIEWER, guide_key, record, roles
+from review_history import MAX_HISTORY_CHARS
 from review_incremental import FULL_REASONS
 
-REVIEWER = Path(__file__).parent / "reviewer"
 PATCH_KIND = {"full": "full", "incremental": "update", "metadata_only": "none"}
 TRIGGERS = {"pull_request_target", "issue_comment", "workflow_dispatch"}
 REASONS = {*FULL_REASONS, "eligible_update", "unchanged_revision"}
@@ -26,28 +26,6 @@ UNKNOWN = "unknown"
 
 def size(text: str) -> list[int]:
     return [len(text), len(text.encode("utf-8"))]
-
-
-def record(kind: str, **fields) -> None:
-    """Append one event in a single write, including when several reviewers run concurrently."""
-    path = os.getenv("REVIEW_METRICS")
-    if not path:
-        return
-    try:
-        line = json.dumps({"event": kind, **fields}, separators=(",", ":")) + "\n"
-        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-        try:
-            os.write(fd, line.encode())
-        finally:
-            os.close(fd)
-    except (OSError, ValueError, TypeError):
-        # Never print inside a policy. The summary step warns about missing observations.
-        return
-
-
-@cache
-def roles() -> list[str]:
-    return yaml.safe_load((REVIEWER / "config.yaml").read_text())["tools"]["agents"]
 
 
 def record_preparation(selection, *, base, head, github_base, full, description, history, root):
@@ -67,6 +45,19 @@ def record_preparation(selection, *, base, head, github_base, full, description,
             record("instructions", role=role, length=size((folder / "REVIEW.md").read_text()))
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
         record("warning")
+
+
+def record_guidance(revision, root, guides):
+    """Only the resolver can supply file names for the summary."""
+    if guides is None:
+        return
+    record("guidance", revision=revision, root=size(root.rstrip()), listing=size(guides.text),
+           selected=len(guides.guides), gaps=len(guides.gaps))
+    for name, scopes in list(guides.guides.items())[:20]:
+        # Bound the event before appending. An oversized line would hide subsequent sends.
+        visible = [scope for scope in scopes[:5] if len(scope) <= 160]
+        if len(name) <= 240:
+            record("guide", name=name, scopes=visible, omitted=len(scopes) - len(visible))
 
 
 def record_task(role=None, *, task, assignment, guidance="", extra=None, continuation=False):
@@ -102,6 +93,134 @@ def revision(value):
     return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) else UNKNOWN
 
 
+def number(event, field):
+    value = event.get(field)
+    return value if type(value) is int and 0 <= value <= 10**12 else UNKNOWN
+
+
+def history_summary(history, copies):
+    fetch = label(history.get("fetch"), {"ok", "failed"})
+    pages = label(history.get("upstream_more"), {"yes", "no", "possible"})
+    lines = [
+        "", "### Previous findings", "",
+        f"Fetch {fetch} | More pages {pages} | Copies observed {copies}",
+    ]
+    if fetch != "ok":
+        return lines + ["", "Previous findings unknown."]
+    lines += [
+        "",
+        f"Runs {number(history, 'prior_runs')} | Raw characters {number(history, 'raw')} | "
+        f"After cleanup {number(history, 'cleaned_needed')} | "
+        f"Sent per task {number(history, 'sent')} of {MAX_HISTORY_CHARS}",
+        "",
+        f"Over total budget {flag(history, 'total_exceeded')} | "
+        f"Item limit reached {number(history, 'item_clips')} | "
+        f"Shortened {number(history, 'shortened')} | Omitted {number(history, 'omitted')}",
+        "",
+        "Fetched history | Available | Selected | Omitted",
+        "---|---:|---:|---:",
+    ]
+    for group in ("blocker", "should_fix", "nit", "unclassified"):
+        counts = [number(history, f"{key}_{group}") for key in ("available", "selected", "omitted")]
+        lines.append(" | ".join([group.replace("_", " ").title(), *map(str, counts)]))
+    return lines
+
+
+def _guide_name(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./+ -]{1,240}", value):
+        return f"`{value}`"
+    return "(name omitted)"
+
+
+def guidance_summary(events, mode):
+    lines = ["", "### Trusted guidance", ""]
+    if mode == "metadata_only":
+        return lines + ["No code assignment. Directory guidance does not apply."]
+    info = next((e for e in events if e.get("event") == "guidance"), {})
+    selected = number(info, "selected")
+    lines += [
+        f"Revision `{revision(info.get('revision'))}` | Selected guides {selected} | "
+        f"Discovery gaps {number(info, 'gaps')}",
+        "",
+        "Maintainer | Attempt | Root chars | Guide list chars | Guides sent | Full reads",
+        "---|---:|---:|---:|---:|---",
+    ]
+    attempts = Counter()
+    for event in events:
+        role = event.get("role")
+        if event.get("event") != "task" or role not in (
+            "maintainer-claude-reviewer", "maintainer-codex-reviewer"
+        ):
+            continue
+        if count(event, "guidance") in (0, UNKNOWN):
+            continue
+        attempts[role] += 1
+        lines.append(f"{role} | {attempts[role]} | {count(info, 'root')} | "
+                     f"{count(info, 'listing')} | {selected} | unknown")
+
+    # The tool subprocess receives no session identifier. Joining pages across independent
+    # reviewers could create apparent coverage that neither reviewer actually received.
+    reads = [e for e in events if e.get("event") == "source"
+             and e.get("repository") == "guidance" and e.get("tool") == "read_source_file"]
+    errors = sum(e.get("status") == "error" for e in reads)
+    lines += [
+        "",
+        "Reader observations span all sessions. Pages cannot establish who read a guide.",
+        "",
+        f"Observed calls {len(reads)} | Errors {errors}",
+    ]
+    guides = [e for e in events if e.get("event") == "guide"]
+    for guide in guides:
+        name, scopes = guide.get("name"), guide.get("scopes")
+        if not isinstance(name, str) or not isinstance(scopes, list):
+            continue
+        digest = guide_key(name)
+        pages = [e for e in reads if e.get("guide") == digest]
+        whole = sum(e.get("start") == 1 and e.get("status") == "eof" for e in pages)
+        scope = ", ".join(_guide_name(d) for d in scopes[:5])
+        if omitted := number(guide, "omitted"):
+            scope += f" ({omitted} more)"
+        lines.append(f"- {_guide_name(name)} in {scope}, pages {len(pages)}, "
+                     f"single reads from start through EOF {whole}")
+    if isinstance(selected, int) and selected > len(guides):
+        lines.append(f"- {selected - len(guides)} more guides omitted from this list.")
+    return lines
+
+
+def result_summary(events):
+    """The delayed policy knows the child session, but sees neither send order nor task status."""
+    lines = [
+        "", "### Reviewer responses", "",
+        "Rows follow first observed response per child session. "
+        "Task status and quorum are unknown.",
+        "Gap counts include all reported limitations, including missed guidance.", "",
+        "Role | Response | JSON | Reported gaps | Full chars | Preview chars",
+        "---|---:|---|---:|---:|---:",
+    ]
+    counts = Counter()
+    seen = set()
+    for event in events:
+        if event.get("event") not in ("result", "checker"):
+            continue
+        checker = event["event"] == "checker"
+        role = CHECKER_ROLE if checker else label(event.get("role"), roles())
+        attempt = event.get("attempt")
+        # A delivery without an ID could be a replay of any prior response.
+        if not isinstance(attempt, str) or not attempt or attempt in seen:
+            continue
+        seen.add(attempt)
+        counts[role] += 1
+        state = "n/a" if checker else UNKNOWN
+        if not checker and isinstance(event.get("valid"), bool):
+            state = "valid" if event["valid"] else "invalid"
+        lines.append(f"{role} | {counts[role]} | {state} | {number(event, 'gaps')} | "
+                     f"{number(event, 'full')} | {number(event, 'preview')}")
+    if not counts:
+        return ["", "### Reviewer responses", "",
+                "No identifiable responses observed. Status unknown."]
+    return lines
+
+
 def summary(events):
     roster = ["orchestrator", *roles()]
     scope = next((e for e in events if e.get("event") == "scope"), {})
@@ -134,14 +253,15 @@ def summary(events):
         "---|---|---|---:|---:|---:|---:|---:|---:",
     ]
     attempts = Counter()
-    copies = extra = volume = 0
+    copies = extra = volume = history_copies = 0
     for event in events:
-        if event.get("event") != "task":
+        if event.get("event") != "task" or count(event, "total") == UNKNOWN:
             continue
         role = label(event.get("role"), roster)
         attempts[role] += 1
         attempt = "prepared" if role == "orchestrator" else str(attempts[role])
         continued = event.get("continuation") is True
+        history_copies += int(not continued)
         if continued:
             attempt += " (continuation)"
         elif kind == "full":
@@ -170,6 +290,10 @@ def summary(events):
             missing = [role for role in roster if isinstance(agents, list) and role in agents]
             lines.append("Orchestrator reported incomplete review. Failed roles " +
                          (", ".join(missing) or UNKNOWN))
+    history = next((e for e in events if e.get("event") == "history"), {})
+    lines.extend(result_summary(events))
+    lines.extend(history_summary(history, history_copies if attempts else UNKNOWN))
+    lines.extend(guidance_summary(events, mode))
     return "\n".join(lines) + "\n"
 
 

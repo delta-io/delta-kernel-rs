@@ -7,6 +7,8 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Literal
 
+from review_events import guide_key, record
+
 Repository = Literal["pr", "delta", "guidance", "patch"]
 
 _ROOT_ENV = {
@@ -134,7 +136,7 @@ def read_source_file(
     try:
         if start_line < 1 or not 1 <= line_count <= 1000:
             raise ValueError("start_line must be positive and line_count must be 1 through 1000")
-        _, target = _resolve(repository, path)
+        root, target = _resolve(repository, path)
         if not target.is_file():
             raise ValueError("path is not a file")
         lines = _patch_lines(target) if repository == "patch" else iter(_lines(_read_text(target)))
@@ -157,10 +159,58 @@ def read_source_file(
             numbered.append(line)
             body_chars += len(line) + 1
             next_line = index + 2
-        footer = "End of file." if len(numbered) == len(page) else f"Next line: {next_line}"
-        return "\n".join([*numbered, footer])
+        eof = len(numbered) == len(page)
+        footer = "End of file." if eof else f"Next line: {next_line}"
+        result = "\n".join([*numbered, footer])
     except (OSError, TypeError, ValueError) as exc:
-        return f"Error: {exc}"
+        result = f"Error: {exc}"
+        if repository == "guidance":
+            record("source", tool="read_source_file", repository="guidance",
+                   status="error", chars=len(result))
+        return result
+
+    if repository == "guidance":
+        # The subprocess sees a shared workdir, so these ranges cannot identify a maintainer.
+        canonical = target.relative_to(root).as_posix()
+        record("source", tool="read_source_file", repository="guidance",
+               status="eof" if eof else "cursor", chars=len(result),
+               guide=guide_key(canonical),
+               start=start_line, end=next_line - 1)
+    return result
+
+
+def read_source_lines(
+    repository: Repository,
+    path: str,
+    start_line: int = 1,
+    line_count: int = 400,
+) -> list[tuple[int, str]]:
+    """Read up to `line_count` (number, text) pairs starting at one-based `start_line`.
+
+    Applies the same path confinement and file size limit as `read_source_file` and raises
+    `OSError` or `ValueError` instead of returning an error string. The output limit counts raw
+    line content plus one newline per line, without line numbers. A window over the limit is cut
+    to the lines that fit; a first line over the limit raises.
+    """
+    if start_line < 1 or not 1 <= line_count <= 1000:
+        raise ValueError("start_line must be positive and line_count must be 1 through 1000")
+    try:
+        _, target = _resolve(repository, path)
+    except RuntimeError as exc:
+        raise ValueError("symlink loop") from exc
+    if not target.is_file():
+        raise ValueError("path is not a file")
+    lines = _lines(_read_text(target))[start_line - 1 : start_line - 1 + line_count]
+    numbered = []
+    chars = 0
+    for offset, line in enumerate(lines):
+        chars += len(line) + 1
+        if chars > _MAX_OUTPUT_CHARS:
+            if not numbered:
+                raise ValueError(f"source line {start_line} exceeds the output limit")
+            break
+        numbered.append((start_line + offset, line))
+    return numbered
 
 
 def list_source_files(
