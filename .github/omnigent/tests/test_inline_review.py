@@ -262,8 +262,8 @@ class InlineReviewTest(unittest.TestCase):
             "`protocol_rfcs/iceberg-v4-metadata.md`",
             "`ADDED`/`EXISTING`/`MODIFIED` vs. `DELETED`/`REPLACED`",
             "`_last_checkpoint`",
-            "null-field omission vs. explicit `null` serialization",
-            "MD5 checksum validation",
+            'Emit `"checksum": null`. Spark attempts MD5 validation',
+            "Omit the optional `checksum` field when no checksum is present.",
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
