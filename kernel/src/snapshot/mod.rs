@@ -1294,7 +1294,7 @@ impl Snapshot {
         if !self
             .table_configuration
             .protocol()
-            .has_table_feature(&TableFeature::ClusteredTable)
+            .supports_feature(&TableFeature::ClusteredTable)
         {
             return Ok(None);
         }
@@ -1585,6 +1585,21 @@ impl Snapshot {
                 })
             }
         }
+    }
+
+    /// Returns the storage modification time of this version's commit file.
+    ///
+    /// Unlike the retained `FileMeta`, which a committer may synthesize for post-commit
+    /// snapshots, this asks storage directly, so the result reflects the storage clock.
+    pub(crate) fn latest_commit_file_storage_modification_time(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<i64> {
+        let commit_file = self.latest_commit_file()?;
+        Ok(engine
+            .storage_handler()
+            .head(&commit_file.location.location)?
+            .last_modified)
     }
 
     fn latest_commit_file(&self) -> KernelResult<&ParsedLogPath> {

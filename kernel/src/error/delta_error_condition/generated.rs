@@ -14,6 +14,8 @@ use super::ConditionMetadata;
 pub enum DeltaErrorCondition {
     /// `DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE` (SQLSTATE `42000`).
     DeltaAdaptiveMetadataRequiresColumnMappingIdMode,
+    /// `DELTA_CANNOT_MODIFY_CATALOG_MANAGED_DEPENDENCIES` (SQLSTATE `42616`).
+    DeltaCannotModifyCatalogManagedDependencies,
     /// `DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS` (SQLSTATE `428GU`).
     DeltaCannotWriteEmptySchemaTableNoColumns,
     /// `DELTA_CHANGELOG_ROW_TRACKING_DISABLED_IN_RANGE` (SQLSTATE `0AKDE`).
@@ -76,6 +78,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("42000"),
                 parameter_names: &["feature", "prop", "mode"],
                 message_template: "The table feature '<feature>' requires column mapping mode 'id', but the table property '<prop>' is set to '<mode>'. Recreate the table with '<prop>' = 'id', or omit the property to have it set automatically.",
+            },
+            Self::DeltaCannotModifyCatalogManagedDependencies => ConditionMetadata {
+                name: "DELTA_CANNOT_MODIFY_CATALOG_MANAGED_DEPENDENCIES",
+                sql_state: Some("42616"),
+                parameter_names: &[],
+                message_template: "Cannot override or unset in-commit timestamp table properties because this table is catalog-managed. Remove \"delta.enableInCommitTimestamps\", \"delta.inCommitTimestampEnablementVersion\", and \"delta.inCommitTimestampEnablementTimestamp\" from the TBLPROPERTIES clause and then retry the command.",
             },
             Self::DeltaCannotWriteEmptySchemaTableNoColumns => ConditionMetadata {
                 name: "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS",

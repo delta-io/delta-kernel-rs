@@ -147,6 +147,16 @@ impl DeltaError {
         )
     }
 
+    /// Reports an attempt to override or unset the in-commit timestamp properties a
+    /// catalog-managed table depends on.
+    pub fn cannot_modify_catalog_managed_dependencies(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaCannotModifyCatalogManagedDependencies,
+            vec![],
+            source,
+        )
+    }
+
     /// Reports a table-feature property whose status is not supported.
     pub fn unsupported_feature_status(
         feature: &str,
@@ -863,6 +873,7 @@ mod tests {
     ))]
     #[case::duplicate_schema_field(|source| DeltaError::duplicate_schema_field("a", source))]
     #[case::unsupported_type(|source| DeltaError::unsupported_schema_type("unknown", source))]
+    #[case::catalog_managed_ict(DeltaError::cannot_modify_catalog_managed_dependencies)]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,
