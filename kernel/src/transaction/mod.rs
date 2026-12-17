@@ -67,6 +67,7 @@ mod domain_metadata;
 mod exec_mode;
 mod imperative;
 mod operation;
+mod protocol_prep;
 #[cfg(test)]
 mod test_utils;
 pub(crate) use operation::CommitOperation;
@@ -2812,7 +2813,7 @@ mod tests {
             snapshot
                 .table_configuration()
                 .protocol()
-                .has_table_feature(&TableFeature::MaterializePartitionColumns),
+                .supports_feature(&TableFeature::MaterializePartitionColumns),
             materialized
         );
 
@@ -3773,10 +3774,11 @@ mod tests {
             metadata = metadata.with_configuration_entry(key, value);
         }
         let logical_schema = txn.effective_table_config.logical_schema();
-        let table_config = TableConfiguration::try_new_with_schema(
+        let table_config = TableConfiguration::try_new_with_schema_and_protocol(
             &txn.effective_table_config,
             metadata,
             logical_schema,
+            txn.effective_table_config.protocol().clone(),
         )?;
         txn.replace_effective_table_config(table_config);
         let write_state = txn.write_state()?;

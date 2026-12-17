@@ -1,8 +1,8 @@
 //! Shared registry of known `delta.*` table properties for CREATE and UPDATE.
 //!
 //! Canonical names, create/update access, and value validators live here so both builders share
-//! case-insensitive key matching and value checks. Feature signals (`delta.feature.*`) are handled
-//! by create-table separately and are rejected on update.
+//! case-insensitive key matching and value checks. Feature signals (`delta.feature.*`) are not
+//! table properties: both builders split them out before canonicalizing a batch.
 
 use std::collections::HashMap;
 
@@ -15,14 +15,15 @@ use super::{
     DATA_SKIPPING_STATS_COLUMNS, DELETED_FILE_RETENTION_DURATION, DELTA_PROPERTY_PREFIX,
     DataSkippingNumIndexedCols, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS,
     ENABLE_EXPIRED_LOG_CLEANUP, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
-    ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-    ENABLE_ROW_TRACKING, ENABLE_TYPE_WIDENING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+    ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_ICEBERG_WRITER_COMPAT_V1,
+    ENABLE_ICEBERG_WRITER_COMPAT_V3, ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING,
+    ENABLE_TYPE_WIDENING, ENABLE_VARIANT_SHREDDING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
     IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ISOLATION_LEVEL, LOG_RETENTION_DURATION,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, OPTIMIZE_WRITE,
     PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec,
     RANDOM_PREFIX_LENGTH, RANDOMIZE_FILE_PREFIXES, ROW_TRACKING_SUSPENDED,
     SET_TRANSACTION_RETENTION_DURATION, TARGET_FILE_SIZE, TUNE_FILE_SIZES_FOR_REWRITES,
-    strip_check_constraint_prefix,
+    UNIVERSAL_FORMAT_ENABLED_FORMATS, strip_check_constraint_prefix,
 };
 use crate::table_features::{ColumnMappingMode, SET_TABLE_FEATURE_SUPPORTED_PREFIX};
 use crate::{KernelError, KernelResult};
@@ -48,6 +49,12 @@ enum PropertyAccess {
     /// The create-table builder validates and accepts this property. An existing-table update
     /// would also need to prepare the protocol for the requested feature.
     CreateOnly(PropertyValidator),
+    /// The existing-table builder validates and accepts this property, and protocol preparation
+    /// handles it. The create-table builder does not accept it yet. Acceptance here only means the
+    /// key and value are valid: protocol preparation still rejects transitions it cannot apply to
+    /// an existing table. For keys such as `delta.enableIcebergWriterCompatV1`, only values that
+    /// leave the feature's enablement state unchanged pass.
+    UpdateOnly(PropertyValidator),
     /// Known to kernel but not settable through property APIs. Either kernel owns the value (for
     /// example `delta.columnMapping.maxColumnId`, which kernel advances itself when columns are
     /// added) or kernel does not yet support the behavior the key controls (for example
@@ -76,6 +83,13 @@ const fn create_only(key: &'static str, validate: PropertyValidator) -> TablePro
     }
 }
 
+const fn update_only(key: &'static str, validate: PropertyValidator) -> TablePropertyDef {
+    TablePropertyDef {
+        key,
+        access: PropertyAccess::UpdateOnly(validate),
+    }
+}
+
 const fn recognized(key: &'static str) -> TablePropertyDef {
     TablePropertyDef {
         key,
@@ -100,25 +114,29 @@ const EDITABLE_CONFIG_PROPERTIES: &[TablePropertyDef] = &[
     editable(PARQUET_FORMAT_VERSION, validate_parquet_format_version),
 ];
 
-/// Feature-enablement properties accepted on CREATE. UPDATE rejects them until protocol
-/// preparation can upgrade the table.
+/// Feature-enablement properties. Setting these on UPDATE upgrades the protocol via
+/// [`crate::transaction::protocol_prep`].
 const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
-    create_only(APPEND_ONLY, validate_bool),
-    create_only(COLUMN_MAPPING_MODE, validate_column_mapping_mode),
-    create_only(ENABLE_CHANGE_DATA_FEED, validate_bool),
-    create_only(ENABLE_DELETION_VECTORS, validate_bool),
-    create_only(ENABLE_TYPE_WIDENING, validate_bool),
-    create_only(ENABLE_ICEBERG_COMPAT_V2, validate_bool),
-    create_only(ENABLE_ICEBERG_COMPAT_V3, validate_bool),
+    editable(APPEND_ONLY, validate_bool),
+    editable(COLUMN_MAPPING_MODE, validate_column_mapping_mode),
+    editable(ENABLE_CHANGE_DATA_FEED, validate_bool),
+    editable(ENABLE_DELETION_VECTORS, validate_bool),
+    editable(ENABLE_TYPE_WIDENING, validate_bool),
+    editable(ENABLE_ICEBERG_COMPAT_V2, validate_bool),
+    editable(ENABLE_ICEBERG_COMPAT_V3, validate_bool),
     #[cfg(feature = "adaptive-metadata-in-dev")]
     create_only(ENABLE_ICEBERG_NATIVE_V4, validate_bool),
-    create_only(CHECKPOINT_POLICY, validate_checkpoint_policy),
-    create_only(ENABLE_ROW_TRACKING, validate_bool),
+    editable(CHECKPOINT_POLICY, validate_checkpoint_policy),
+    editable(ENABLE_ROW_TRACKING, validate_bool),
     create_only(ENABLE_IN_COMMIT_TIMESTAMPS, validate_bool),
-    // Known enablement keys that CREATE does not accept today.
-    recognized(ENABLE_ICEBERG_COMPAT_V1),
+    update_only(ENABLE_ICEBERG_COMPAT_V1, validate_bool),
     #[cfg(not(feature = "adaptive-metadata-in-dev"))]
     recognized(ENABLE_ICEBERG_NATIVE_V4),
+    update_only(ENABLE_ICEBERG_WRITER_COMPAT_V1, validate_bool),
+    update_only(ENABLE_ICEBERG_WRITER_COMPAT_V3, validate_bool),
+    update_only(ENABLE_VARIANT_SHREDDING, validate_bool),
+    // UniForm requires IcebergCompat, which protocol preparation validates on UPDATE.
+    update_only(UNIVERSAL_FORMAT_ENABLED_FORMATS, validate_universal_formats),
 ];
 
 /// Kernel-managed keys. Writers must not set these directly.
@@ -338,7 +356,10 @@ fn property_validator(
             PropertySetOperation::Create,
             PropertyAccess::Editable(validate) | PropertyAccess::CreateOnly(validate),
         )
-        | (PropertySetOperation::Update, PropertyAccess::Editable(validate)) => Some(validate),
+        | (
+            PropertySetOperation::Update,
+            PropertyAccess::Editable(validate) | PropertyAccess::UpdateOnly(validate),
+        ) => Some(validate),
         _ => None,
     }
 }
@@ -554,6 +575,20 @@ fn validate_checkpoint_policy(value: &str) -> Result<(), InvalidPropertyError> {
         .map_err(|_| InvalidPropertyError::InvalidValue)
 }
 
+/// Empty means no formats. Otherwise a comma-separated list of exact format names, without
+/// surrounding whitespace: delta-spark matches the tokens exactly, so `" iceberg"` would not
+/// enable Iceberg UniForm there.
+fn validate_universal_formats(value: &str) -> Result<(), InvalidPropertyError> {
+    const UNIVERSAL_FORMATS: &[&str] = &["iceberg", "hudi"];
+    let valid = value.is_empty()
+        || value
+            .split(',')
+            .all(|format| UNIVERSAL_FORMATS.contains(&format));
+    valid
+        .then_some(())
+        .ok_or(InvalidPropertyError::InvalidValue)
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -593,6 +628,26 @@ mod tests {
         "DELTA.parquet.format.version",
         "2.12.0",
         "delta.parquet.format.version"
+    )]
+    #[case::feature_enablement(
+        "DELTA.enableDeletionVectors",
+        "true",
+        "delta.enableDeletionVectors"
+    )]
+    #[case::writer_compat_property(
+        "delta.enableIcebergWriterCompatV1",
+        "false",
+        "delta.enableIcebergWriterCompatV1"
+    )]
+    #[case::variant_shredding_property(
+        "delta.enableVariantShredding",
+        "true",
+        "delta.enableVariantShredding"
+    )]
+    #[case::universal_formats(
+        "delta.universalFormat.enabledFormats",
+        "iceberg,hudi",
+        "delta.universalFormat.enabledFormats"
     )]
     #[case::compound_interval(
         "delta.deletedFileRetentionDuration",
@@ -638,12 +693,6 @@ mod tests {
 
     #[rstest]
     #[case::unknown("delta.unknownProperty", "true", "Unknown configuration key")]
-    #[case::not_editable("delta.appendOnly", "true", "Cannot modify the table property")]
-    #[case::feature_enablement(
-        "delta.enableChangeDataFeed",
-        "true",
-        "Cannot modify the table property"
-    )]
     #[case::feature_signal(
         "delta.feature.deletionVectors",
         "supported",
@@ -694,6 +743,21 @@ mod tests {
         "many",
         "Invalid value 'many' for table property"
     )]
+    #[case::universal_format_with_whitespace(
+        "delta.universalFormat.enabledFormats",
+        "iceberg, hudi",
+        "Invalid value 'iceberg, hudi' for table property"
+    )]
+    #[case::unknown_universal_format(
+        "delta.universalFormat.enabledFormats",
+        "delta",
+        "Invalid value 'delta' for table property"
+    )]
+    #[case::in_commit_timestamps(
+        "delta.enableInCommitTimestamps",
+        "true",
+        "Cannot modify the table property 'delta.enableInCommitTimestamps'"
+    )]
     fn update_rejects_unsupported_or_invalid(
         #[case] key: &str,
         #[case] value: &str,
@@ -727,6 +791,18 @@ mod tests {
         "delta.constraints.positive_id",
         "id > 0",
         "Setting CHECK constraint property"
+    )]
+    #[case::update_only_writer_compat(
+        "delta.enableIcebergWriterCompatV1",
+        "true",
+        "Setting delta property 'delta.enableIcebergWriterCompatV1' is not supported during CREATE \
+         TABLE"
+    )]
+    #[case::update_only_universal_formats(
+        "delta.universalFormat.enabledFormats",
+        "iceberg",
+        "Setting delta property 'delta.universalFormat.enabledFormats' is not supported during \
+         CREATE TABLE"
     )]
     fn create_rejects_unsupported_or_invalid(
         #[case] key: &str,
@@ -790,10 +866,26 @@ mod tests {
     }
 
     #[test]
+    fn update_accepts_every_feature_enablement_key() {
+        let update_keys = FEATURE_ENABLEMENT_PROPERTIES.iter().filter(|def| {
+            !matches!(
+                def.access,
+                PropertyAccess::CreateOnly(_) | PropertyAccess::Recognized
+            )
+        });
+        for def in update_keys {
+            assert!(
+                property_validator(def, PropertySetOperation::Update).is_some(),
+                "{} must be settable on UPDATE",
+                def.key
+            );
+        }
+    }
+
+    #[test]
     fn update_rejects_every_non_editable_recognized_key() {
-        let non_editable = FEATURE_ENABLEMENT_PROPERTIES
+        let non_editable = KERNEL_MANAGED_PROPERTIES
             .iter()
-            .chain(KERNEL_MANAGED_PROPERTIES.iter())
             .chain(OTHER_RECOGNIZED_PROPERTIES.iter());
 
         for def in non_editable {
