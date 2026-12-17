@@ -167,17 +167,16 @@
 34. Add ungated `WinningCommit` / `WinningCommits` root exports and UC winning-commit discovery
     ([#4467])
 35. Add clustering-provider validation to the internal declarative precommit path ([#4420])
-36. Add Unified Kernel JMH benchmark suite ([#4499])
-37. Add `with_schema` behind `schema-diff` for mapped target schemas retaining every column/ID;
+36. Add `with_schema` behind `schema-diff` for mapped target schemas retaining every column/ID;
     support reorder/nullability relaxation, not arbitrary add/drop/rename/type changes ([#4329])
-38. With `default-engine-base`, share an FFI runtime using `get_multithreaded_task_executor` and
+37. With `default-engine-base`, share an FFI runtime using `get_multithreaded_task_executor` and
     `builder_with_task_executor`. Retain the executor through configured builders, engines, and
     derived handles, then `free_task_executor` at controlled shutdown. The last runtime-reference
     release must occur off executor threads and outside any Tokio async context ([#4251])
-39. Decode `FileMeta` from `StructData` / `Scalar`, with an ungated `ToSchema` implementation.
+38. Decode `FileMeta` from `StructData` / `Scalar`, with an ungated `ToSchema` implementation.
     Its field is `lastModified`; rename plan output's `last_modified` before typed decoding
     ([#3976])
-40. Support opt-in `#[schema_snake_case]` across schema/struct-data derives; default camelCase is
+39. Support opt-in `#[schema_snake_case]` across schema/struct-data derives; default camelCase is
     unchanged ([#4233]). Reverse derive accepts `#[allow_null_container_values]` for dropping null
     entries from native non-null-valued string maps, preserving absent optional maps. Typed engine
     rows can retain null string-map values when the native value type permits them ([#3968]).
@@ -193,7 +192,6 @@
 7. Use snake_case parquet field names for AMT content entries ([#4233])
 8. Use checked sum in incremental CRC file count / bytes ([#4366])
 9. Return one IN result per row for a literal in a literal array ([#4364])
-10. Prioritize review history and report omitted findings ([#4507])
 
 ### 📚 Documentation
 
@@ -235,9 +233,11 @@
 4. Remove two-phase distributed log replay ([#4469])
 5. Introduce ast-grep for local lint fixes ([#4479])
 6. Add ast-grep rewrite for test error assertions ([#4496])
-7. Route incremental review patches by role and report input sizes ([#4506])
-8. Select trusted review guidance from changed paths ([#4508])
-9. Add opt-in verification of resolved AI review feedback before automated approval ([#4257])
+7. Add Unified Kernel JMH benchmark suite ([#4499])
+8. Route incremental review patches by role and report input sizes ([#4506])
+9. Prioritize AI review history and report omitted findings ([#4507])
+10. Select trusted review guidance from changed paths ([#4508])
+11. Add opt-in verification of resolved AI review feedback before automated approval ([#4257])
 
 
 [#4032]: https://github.com/delta-io/delta-kernel-rs/pull/4032
