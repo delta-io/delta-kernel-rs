@@ -27,6 +27,8 @@ use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::path::ParsedLogPath;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::snapshot::ChecksumWriteResult;
 use crate::snapshot::{IncrementalReplay, SnapshotBuilder, SnapshotRef};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_configuration::TableConfiguration;
@@ -34,7 +36,9 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::unit_test_utils::TestCancellationToken;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::unit_test_utils::adaptive_metadata_fixtures::last_manifest_commit_info;
+use crate::unit_test_utils::adaptive_metadata_fixtures::{
+    adaptive_metadata_protocol_and_metadata, last_manifest_commit_info,
+};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
@@ -148,6 +152,16 @@ fn commit_info(op: &str, ict: Option<i64>) -> serde_json::Value {
 
 fn protocol(p: Protocol) -> serde_json::Value {
     json!({"protocol": serde_json::to_value(&p).unwrap()})
+}
+
+// A protocol that `Protocol::try_new` rejects: reader features with reader version 1.
+fn invalid_protocol() -> serde_json::Value {
+    json!({"protocol": {
+        "minReaderVersion": 1,
+        "minWriterVersion": 2,
+        "readerFeatures": [],
+        "writerFeatures": [],
+    }})
 }
 
 fn metadata(m: Metadata) -> serde_json::Value {
@@ -320,6 +334,15 @@ impl CrcReadTest {
         let actions: Vec<serde_json::Value> = actions.into_iter().collect();
         self.ops.push(Op::Commit { version, actions });
         self
+    }
+
+    /// Write `commits` as consecutive commit files starting at `first_version`.
+    fn commits(self, first_version: u64, commits: impl IntoIterator<Item = Vec<Value>>) -> Self {
+        (first_version..)
+            .zip(commits)
+            .fold(self, |test, (version, actions)| {
+                test.commit(version, actions)
+            })
     }
 
     /// Write a manifest commit: a `commitInfo` whose `lastManifestCommit` names this commit and
@@ -495,11 +518,14 @@ impl BuiltCrcTest {
     /// Construct a `LogSegment` directly from the store state (no `Snapshot`) and run
     /// `build_crc_from_base` against `base`.
     fn incrementally_build_crc(&self, base: &Crc) -> KernelResult<Crc> {
-        let storage = self.engine.storage_handler();
-        let log_root = self.url.join("_delta_log/").unwrap();
-        let log_segment =
-            LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap();
-        log_segment.build_crc_from_base(&self.engine, base)
+        self.log_segment().build_crc_from_base(&self.engine, base)
+    }
+
+    /// Construct a `LogSegment` directly from the store state and run
+    /// `build_crc_from_version_zero`, a full replay with no base CRC.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn build_crc_from_version_zero(&self) -> KernelResult<Option<Crc>> {
+        self.log_segment().build_crc_from_version_zero(&self.engine)
     }
 
     /// List with the fixture engine, then read the CRC with `engine` and `in_memory_base`.
@@ -508,11 +534,8 @@ impl BuiltCrcTest {
         engine: &dyn Engine,
         in_memory_base: Option<&Arc<Crc>>,
     ) -> KernelResult<Option<Version>> {
-        let storage = self.engine.storage_handler();
-        let log_root = self.url.join("_delta_log/").unwrap();
-        let log_segment =
-            LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap();
-        Ok(log_segment
+        Ok(self
+            .log_segment()
             .pick_latest_base_crc(
                 engine,
                 in_memory_base,
@@ -609,10 +632,7 @@ impl BuiltCrcTest {
     /// the latest AMT `checkpoint` action it captured, if any.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     fn captured_checkpoint_action(&self) -> Option<Arc<CheckpointAction>> {
-        let storage = self.engine.storage_handler();
-        let log_root = self.url.join("_delta_log/").unwrap();
-        let log_segment =
-            LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap();
+        let log_segment = self.log_segment();
         let crc = log_segment
             .read_latest_crc(&self.engine, &SnapshotLoadMetricContext::for_test())
             .unwrap();
@@ -620,6 +640,13 @@ impl BuiltCrcTest {
             .read_protocol_metadata_opt(&self.engine, crc.as_ref())
             .unwrap()
             .captured_checkpoint_action
+    }
+
+    /// Lists this test's log into a `LogSegment` at the latest version, without a `Snapshot`.
+    fn log_segment(&self) -> LogSegment {
+        let storage = self.engine.storage_handler();
+        let log_root = self.url.join("_delta_log/").unwrap();
+        LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap()
     }
 }
 
@@ -1157,13 +1184,30 @@ fn txn_entry(app_id: &str, version: i64, last_updated: Option<i64>) -> (String, 
 
 // === Protocol / metadata ===
 
+// Each case lists the commits after the base CRC at version 0.
 #[rstest]
-#[case::newest_p_wins(vec![protocol(protocol_b()), commit_info("WRITE", None)], protocol_b(), metadata_a())]
-#[case::newest_m_wins(vec![metadata(metadata_b()), commit_info("WRITE", None)], protocol_a(), metadata_b())]
-#[case::base_preserved_when_segment_has_none(vec![commit_info("WRITE", None)], protocol_a(), metadata_a())]
+#[case::newest_p_wins(vec![vec![protocol(protocol_b()), commit_info("WRITE", None)]], protocol_b(), metadata_a())]
+#[case::newest_m_wins(vec![vec![metadata(metadata_b()), commit_info("WRITE", None)]], protocol_a(), metadata_b())]
+#[case::base_preserved_when_segment_has_none(vec![vec![commit_info("WRITE", None)]], protocol_a(), metadata_a())]
+#[case::newest_of_two_protocols_wins(
+    vec![
+        vec![protocol(protocol_b()), commit_info("WRITE", None)],
+        vec![protocol(protocol_c()), commit_info("WRITE", None)],
+    ],
+    protocol_c(),
+    metadata_a()
+)]
+#[case::superseded_invalid_protocol_is_not_validated(
+    vec![
+        vec![invalid_protocol(), commit_info("WRITE", None)],
+        vec![protocol(protocol_b()), commit_info("WRITE", None)],
+    ],
+    protocol_b(),
+    metadata_a()
+)]
 #[tokio::test]
 async fn test_p_m_propagation(
-    #[case] v1_actions: Vec<Value>,
+    #[case] commits: Vec<Vec<Value>>,
     #[case] expected_p: Protocol,
     #[case] expected_m: Metadata,
 ) {
@@ -1174,7 +1218,7 @@ async fn test_p_m_propagation(
     };
     let crc = CrcReadTest::new()
         .commit(0, create_table_actions())
-        .commit(1, v1_actions)
+        .commits(1, commits)
         .build()
         .await
         .incrementally_build_crc(&base)
@@ -1412,6 +1456,195 @@ async fn test_replay_rejects_last_manifest_commit_newer_than_newest_commit() {
             .contains("lastManifestCommit version 5 exceeds commit version 1"),
         "unexpected error: {err}"
     );
+}
+
+// A manifest commit may record its file changes only in its tree, so when the base or the range
+// has adaptiveMetadata, replay cannot count file stats once a manifest commit follows the base.
+// Without adaptiveMetadata the pointer is ignored. Each case lists the commits after the base CRC
+// at version 0.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[rstest]
+#[case::manifest_commit_at_base_counts_later_adds(
+    amt_protocol(),
+    vec![vec![write_with_last_manifest_commit(0, 0), add("a", 100)]],
+    Some(1)
+)]
+#[case::manifest_commit_after_base(amt_protocol(), vec![vec![last_manifest_commit_info(1, 1)]], None)]
+#[case::manifest_commit_with_older_content_root_is_indeterminate(
+    amt_protocol(),
+    vec![vec![write_with_last_manifest_commit(1, 0), add("a", 100)]],
+    None
+)]
+#[case::manifest_commit_inside_replay_range(
+    amt_protocol(),
+    vec![
+        vec![commit_info("WRITE", None), add("a", 100)],
+        vec![last_manifest_commit_info(2, 2)],
+        vec![write_with_last_manifest_commit(2, 2), add("b", 100)],
+    ],
+    None
+)]
+#[case::manifest_commit_hidden_behind_newer_one(
+    amt_protocol(),
+    vec![
+        vec![last_manifest_commit_info(1, 1)],
+        vec![last_manifest_commit_info(1, 1)],
+        vec![last_manifest_commit_info(3, 2)],
+    ],
+    None
+)]
+#[case::pointer_without_adaptive_metadata_is_ignored(
+    protocol_a(),
+    vec![vec![write_with_last_manifest_commit(1, 1), add("a", 100)]],
+    Some(1)
+)]
+#[case::adaptive_metadata_enabled_inside_replay_range(
+    protocol_a(),
+    vec![vec![protocol(amt_protocol())], vec![last_manifest_commit_info(2, 2)]],
+    None
+)]
+#[case::adaptive_metadata_removed_inside_replay_range(
+    amt_protocol(),
+    vec![
+        vec![last_manifest_commit_info(1, 1)],
+        adaptive_metadata_removal(),
+        vec![commit_info("WRITE", None), add("a", 100)],
+    ],
+    None
+)]
+#[case::adaptive_metadata_enabled_and_removed_inside_replay_range(
+    protocol_a(),
+    vec![
+        vec![protocol(amt_protocol())],
+        vec![last_manifest_commit_info(2, 2)],
+        adaptive_metadata_removal(),
+        vec![commit_info("WRITE", None), add("a", 100)],
+    ],
+    None
+)]
+#[case::stray_future_pointer_in_older_commit_is_ignored(
+    protocol_a(),
+    vec![
+        vec![write_with_last_manifest_commit(5, 5), add("a", 100)],
+        vec![commit_info("WRITE", None)],
+    ],
+    Some(1)
+)]
+#[case::adaptive_metadata_removed_after_manifest_commit_at_base_counts_later_adds(
+    amt_protocol(),
+    vec![
+        vec![write_with_last_manifest_commit(0, 0)],
+        adaptive_metadata_removal(),
+        vec![commit_info("WRITE", None), add("a", 100)],
+    ],
+    Some(1)
+)]
+#[tokio::test]
+async fn test_manifest_commit_file_stats(
+    #[case] base_protocol: Protocol,
+    #[case] commits: Vec<Vec<Value>>,
+    #[case] expected_num_files: Option<i64>,
+) {
+    let test = CrcReadTest::new()
+        .commit(0, create_table_actions())
+        .commits(1, commits);
+    let base = Crc {
+        protocol: base_protocol,
+        ..crc_complete_empty_dm_set_txn()
+    };
+    let crc = test.build().await.incrementally_build_crc(&base).unwrap();
+    assert_eq!(crc.file_stats().map(|s| s.num_files()), expected_num_files);
+}
+
+// A full replay from version 0 has no base, so on an adaptiveMetadata table any manifest commit
+// makes file stats unknown. Without adaptiveMetadata the pointer is ignored. `later_commits`
+// follow the manifest commit at version 1.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[rstest]
+#[case::adaptive_metadata_is_indeterminate(amt_protocol(), vec![], None)]
+#[case::without_adaptive_metadata_counts_adds(protocol_a(), vec![], Some(1))]
+#[case::adaptive_metadata_removed_is_indeterminate(
+    amt_protocol(),
+    vec![adaptive_metadata_removal(), vec![commit_info("WRITE", None), add("b", 100)]],
+    None
+)]
+#[tokio::test]
+async fn test_full_replay_from_version_zero_manifest_commit_file_stats(
+    #[case] table_protocol: Protocol,
+    #[case] later_commits: Vec<Vec<Value>>,
+    #[case] expected_num_files: Option<i64>,
+) {
+    let crc = CrcReadTest::new()
+        .commit(
+            0,
+            [
+                commit_info("CREATE", None),
+                protocol(table_protocol.clone()),
+                metadata(metadata_a()),
+            ],
+        )
+        .commit(
+            1,
+            [
+                write_with_last_manifest_commit(1, 1),
+                add("a", 100),
+                amt_checkpoint_action(1, table_protocol, metadata_a()),
+            ],
+        )
+        .commits(2, later_commits)
+        .build()
+        .await
+        .build_crc_from_version_zero()
+        .unwrap()
+        .unwrap();
+    assert_eq!(crc.file_stats().map(|s| s.num_files()), expected_num_files);
+}
+
+// Without adaptiveMetadata, a `lastManifestCommit` after a checkpoint is ignored, so the
+// checksum built from the checkpoint still counts the tail's adds.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[tokio::test]
+async fn test_checksum_from_checkpoint_ignores_pointer_without_adaptive_metadata() {
+    let built = CrcReadTest::new()
+        .v2_checkpoint(0, protocol_a(), metadata_a())
+        .commit(
+            1,
+            [
+                write_with_last_manifest_commit(1, 1),
+                add("a", 100),
+                amt_checkpoint_action(1, protocol_a(), metadata_a()),
+            ],
+        )
+        .build()
+        .await;
+    let snapshot = built.snapshot_latest_with_replay(IncrementalReplay::Disabled);
+    assert_eq!(snapshot.log_segment().checkpoint_version, Some(0));
+    let (result, snapshot) = snapshot.write_checksum(&built.engine).unwrap();
+    assert_eq!(result, ChecksumWriteResult::Written);
+    assert_eq!(
+        snapshot.get_file_stats_if_present().map(|s| s.num_files()),
+        Some(1)
+    );
+}
+
+// A commit that removes adaptiveMetadata: its protocol drops the feature and it has no pointer.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn adaptive_metadata_removal() -> Vec<Value> {
+    vec![commit_info("DROP FEATURE", None), protocol(protocol_a())]
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn amt_protocol() -> Protocol {
+    adaptive_metadata_protocol_and_metadata().0
+}
+
+// A WRITE commitInfo carrying `lastManifestCommit`. WRITE is incremental-safe, so only the pointer
+// decides whether replay can count the commit's file actions.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn write_with_last_manifest_commit(version: i64, content_root_version: i64) -> Value {
+    let mut commit_info = last_manifest_commit_info(version, content_root_version);
+    commit_info["commitInfo"]["operation"] = json!("WRITE");
+    commit_info
 }
 
 // === On-disk base CRC (exercises serde round-trip) ===

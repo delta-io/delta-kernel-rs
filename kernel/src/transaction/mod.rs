@@ -1568,7 +1568,14 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             set_transactions,
             in_commit_timestamp: commit_info.in_commit_timestamp,
             #[cfg(feature = "adaptive-metadata-in-dev")]
+            newest_manifest_commit: commit_info.last_manifest_commit.clone(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: commit_info.last_manifest_commit,
+            // One commit has no protocol that `protocol` supersedes.
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            older_protocol_has_adaptive_metadata: false,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            older_protocol_lacks_adaptive_metadata: false,
             is_incremental_safe,
             unsupported_operation: (!is_incremental_safe)
                 .then(|| self.operation.as_str().to_string()),
