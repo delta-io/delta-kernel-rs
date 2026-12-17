@@ -167,8 +167,12 @@
 34. Add ungated `WinningCommit` / `WinningCommits` root exports and UC winning-commit discovery
     ([#4467])
 35. Add clustering-provider validation to the internal declarative precommit path ([#4420])
-36. Add `with_schema` behind `schema-diff` for mapped target schemas retaining every column/ID;
-    support reorder/nullability relaxation, not arbitrary add/drop/rename/type changes ([#4329])
+36. Add `with_schema` behind `schema-diff` for mapped target schemas retaining every existing
+    column/ID; support reorder and nullability relaxation ([#4329]). Accept nullable column
+    additions with caller-supplied fresh mapping IDs and physical names, raising `maxColumnId`.
+    Drops, renames, type changes, and defaults or generated annotations on added fields remain
+    unsupported. Callers must avoid historically used physical names; Kernel checks only the
+    current schema and row-tracking names ([#4465])
 37. With `default-engine-base`, share an FFI runtime using `get_multithreaded_task_executor` and
     `builder_with_task_executor`. Retain the executor through configured builders, engines, and
     derived handles, then `free_task_executor` at controlled shutdown. The last runtime-reference
@@ -238,6 +242,8 @@
 9. Prioritize AI review history and report omitted findings ([#4507])
 10. Select trusted review guidance from changed paths ([#4508])
 11. Add opt-in verification of resolved AI review feedback before automated approval ([#4257])
+12. Run Unified Kernel JMH benchmarks alongside Rust from `/bench`, with combined regression
+    reporting ([#4501])
 
 
 [#4032]: https://github.com/delta-io/delta-kernel-rs/pull/4032
@@ -312,6 +318,8 @@
 [#4329]: https://github.com/delta-io/delta-kernel-rs/pull/4329
 [#4507]: https://github.com/delta-io/delta-kernel-rs/pull/4507
 [#4508]: https://github.com/delta-io/delta-kernel-rs/pull/4508
+[#4465]: https://github.com/delta-io/delta-kernel-rs/pull/4465
+[#4501]: https://github.com/delta-io/delta-kernel-rs/pull/4501
 [#4181]: https://github.com/delta-io/delta-kernel-rs/pull/4181
 [#4411]: https://github.com/delta-io/delta-kernel-rs/pull/4411
 [#4251]: https://github.com/delta-io/delta-kernel-rs/pull/4251
