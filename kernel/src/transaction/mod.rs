@@ -67,6 +67,7 @@ mod domain_metadata;
 mod exec_mode;
 mod imperative;
 mod operation;
+mod protocol_prep;
 #[cfg(test)]
 mod test_utils;
 pub(crate) use operation::CommitOperation;
@@ -769,6 +770,7 @@ struct NonfileCommitActions {
 /// Commit state used to compute success metrics and build the post-commit CRC and snapshot.
 struct PostCommitInputs {
     commit_info: CommitInfo,
+    metadata: Option<Metadata>,
     dm_changes: Vec<DomainMetadata>,
     num_dv_updates: u64,
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -994,12 +996,15 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     }
 
     /// Builds the `checkpoint` action committing the configured root manifest file, or `None` if
-    /// this transaction has none.
+    /// this transaction has none. `metadata` is the Metadata this commit writes, when it writes
+    /// one; it can differ from the effective configuration's (for example the ICT enablement
+    /// stamp), and the checkpoint must carry the same Metadata as the commit.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     fn generate_checkpoint_action(
         &self,
         engine: &dyn Engine,
         commit_version: Version,
+        metadata: Option<&Metadata>,
         dm_changes: &[DomainMetadata],
     ) -> KernelResult<Option<CheckpointAction>> {
         let Some(ManifestWrite::RootFile(root_manifest_file)) = &self.manifest_write else {
@@ -1009,6 +1014,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             engine,
             commit_version,
             &self.effective_table_config,
+            metadata.unwrap_or(self.effective_table_config.metadata()),
             dm_changes,
             &self.set_transactions,
         )?;
@@ -1243,12 +1249,35 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // Existing table: enforce monotonicity per the Delta protocol. The timestamp
         // must be the larger of:
         // - The time at which the writer attempted the commit
-        // - One millisecond later than the previous commit's inCommitTimestamp
-        Ok(self
-            .read_snapshot()?
-            .reader()
-            .get_in_commit_timestamp(engine)?
-            .map(|prev_ict| self.commit_timestamp.max(prev_ict + 1)))
+        // - One millisecond later than the previous commit's inCommitTimestamp, or than the
+        //   previous commit file's modification time when this commit enables ICT
+        let read_snapshot = self.read_snapshot()?;
+        let reader = read_snapshot.reader();
+        let prev_timestamp = match reader.get_in_commit_timestamp(engine)? {
+            Some(prev_ict) => Some(prev_ict),
+            // This commit enables ICT, so the previous commit's file modification time is the
+            // floor. Read it from storage: post-commit snapshots carry a committer-synthesized
+            // modification time based on the writer clock, which can lag the storage clock.
+            // `None` already implies ICT is off in the read snapshot; the guard is defensive.
+            None if protocol_prep::transaction_enables_ict(
+                read_snapshot.table_configuration(),
+                &self.effective_table_config,
+            ) =>
+            {
+                let modification_time = read_snapshot
+                    .latest_commit_file_storage_modification_time(engine)
+                    .map_err(|error| {
+                        KernelError::generic(format!(
+                            "Enabling in-commit timestamps needs the modification time of the \
+                             commit file for version {}: {error}",
+                            read_snapshot.version()
+                        ))
+                    })?;
+                Some(modification_time)
+            }
+            None => None,
+        };
+        Ok(prev_timestamp.map(|prev| self.commit_timestamp.max(prev + 1)))
     }
 
     /// Returns the commit version for this transaction.
@@ -1368,15 +1397,36 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
         #[cfg(feature = "adaptive-metadata-in-dev")]
         self.set_adaptive_metadata_commit_info(engine, &mut kernel_commit_info)?;
+
+        let commit_version = self.get_commit_version();
+        // When UPDATE newly enables ICT, stamp enablement version/timestamp into Metadata. The
+        // final ICT is only known here, so the stamped Metadata travels with the prepared actions
+        // instead of being written back into `effective_table_config`.
+        let metadata = match (in_commit_timestamp, self.read_snapshot_opt.as_ref()) {
+            (Some(ict), Some(read_snapshot))
+                if protocol_prep::transaction_enables_ict(
+                    read_snapshot.table_configuration(),
+                    &self.effective_table_config,
+                ) =>
+            {
+                Some(protocol_prep::with_ict_enablement_info(
+                    self.effective_table_config.metadata().clone(),
+                    commit_version,
+                    ict,
+                ))
+            }
+            _ => self
+                .should_emit_metadata
+                .then(|| self.effective_table_config.metadata().clone()),
+        };
+
         Ok(NonfileCommitActions {
-            commit_version: self.get_commit_version(),
+            commit_version,
             kernel_commit_info,
             protocol: self
                 .should_emit_protocol
                 .then(|| self.effective_table_config.protocol().clone()),
-            metadata: self
-                .should_emit_metadata
-                .then(|| self.effective_table_config.metadata().clone()),
+            metadata,
             set_transactions,
         })
     }
@@ -1396,6 +1446,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             Ok(CommitResponse::Committed { file_meta }) => {
                 let PostCommitInputs {
                     commit_info,
+                    metadata,
                     dm_changes,
                     num_dv_updates,
                     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -1411,7 +1462,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                     committer_duration,
                 );
                 let crc_delta = file_stats
-                    .map(|file_stats| self.build_crc_delta(file_stats, commit_info, dm_changes))
+                    .map(|file_stats| {
+                        self.build_crc_delta(file_stats, commit_info, metadata, dm_changes)
+                    })
                     .transpose()?;
                 Ok(CommitResult::Committed(self.into_committed(
                     file_meta,
@@ -1535,6 +1588,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         &self,
         file_stats: FileStatsDelta,
         commit_info: CommitInfo,
+        metadata: Option<Metadata>,
         dm_changes: Vec<DomainMetadata>,
     ) -> KernelResult<CrcDelta> {
         // TODO: drop these conversions by migrating the upstream chain
@@ -1561,9 +1615,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             protocol: self
                 .should_emit_protocol
                 .then(|| self.effective_table_config.protocol().clone()),
-            metadata: self
-                .should_emit_metadata
-                .then(|| self.effective_table_config.metadata().clone()),
+            metadata,
             domain_metadata,
             set_transactions,
             in_commit_timestamp: commit_info.in_commit_timestamp,
@@ -2812,7 +2864,7 @@ mod tests {
             snapshot
                 .table_configuration()
                 .protocol()
-                .has_table_feature(&TableFeature::MaterializePartitionColumns),
+                .supports_feature(&TableFeature::MaterializePartitionColumns),
             materialized
         );
 
@@ -3773,10 +3825,11 @@ mod tests {
             metadata = metadata.with_configuration_entry(key, value);
         }
         let logical_schema = txn.effective_table_config.logical_schema();
-        let table_config = TableConfiguration::try_new_with_schema(
+        let table_config = TableConfiguration::try_new_with_schema_and_protocol(
             &txn.effective_table_config,
             metadata,
             logical_schema,
+            txn.effective_table_config.protocol().clone(),
         )?;
         txn.replace_effective_table_config(table_config);
         let write_state = txn.write_state()?;
@@ -4071,6 +4124,7 @@ mod tests {
         let nonfile = txn.prepare_nonfile_actions(engine.as_ref())?;
         let post_commit_inputs = PostCommitInputs {
             commit_info: nonfile.kernel_commit_info,
+            metadata: nonfile.metadata,
             dm_changes: vec![],
             num_dv_updates: 0,
             #[cfg(feature = "adaptive-metadata-in-dev")]

@@ -326,7 +326,7 @@ impl CommitRange {
         // The protocol alone tells whether the table has adaptive metadata.
         let has_adaptive_metadata = table_config
             .protocol()
-            .has_table_feature(&TableFeature::AdaptiveMetadataPreview);
+            .supports_feature(&TableFeature::AdaptiveMetadataPreview);
         // On a table with adaptive metadata, a manifest commit whose content root is at its own
         // version records its file changes only in the metadata tree. TODO(#2866): count them
         // from the tree. On any other table, `commitInfo` is free-form, so the commit file's
