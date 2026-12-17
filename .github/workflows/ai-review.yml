@@ -843,6 +843,7 @@ jobs:
 
           print("Validated AI reviewer harnesses: " + ", ".join(sorted(harnesses)))
           PYEOF
+          python3 .github/omnigent/tests/probe_reviewer_results.py
 
       - name: Write AI reviewer provider config
         if: steps.creds.outputs.available == 'true'
@@ -1270,7 +1271,7 @@ jobs:
           sys.path.insert(0, ".github/omnigent")
           from inline_review import extract_inline_findings
           from review_incremental import publication_findings, stamp_complete_review
-          from review_metrics import record
+          from review_events import record, roles
           from review_publish import extract_marked_review
 
           raw = pathlib.Path("/tmp/review_raw_output.txt").read_text(errors="replace")
@@ -1285,16 +1286,6 @@ jobs:
               incomplete = "<!-- AI_REVIEW_INCOMPLETE -->"
               if incomplete in raw:
                   reason = raw.rsplit(incomplete, 1)[-1].lower()
-                  known_agents = (
-                      "architecture-reviewer",
-                      "delta-protocol-reviewer",
-                      "disprove-reviewer",
-                      "docs-reviewer",
-                      "error-validity-reviewer",
-                      "maintainer-claude-reviewer",
-                      "maintainer-codex-reviewer",
-                      "test-coverage-reviewer",
-                  )
                   known_categories = {
                       "dispatch": ("dispatch", "spawn", "session"),
                       "disprove": ("disprove_failed",),
@@ -1303,7 +1294,9 @@ jobs:
                       "timeout": ("timeout", "timed out"),
                       "tool": ("tool", "source"),
                   }
-                  agents = [name for name in known_agents if name in reason]
+                  failed = reason.partition("failed agents:")[2].partition("\n")[0]
+                  reported = {item.strip().strip("`*.") for item in failed.split(",")}
+                  agents = [name for name in roles() if name in reported]
                   record("incomplete", agents=agents)
                   categories = [
                       category

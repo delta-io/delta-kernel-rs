@@ -226,7 +226,7 @@ task message.
 | Tool definition | A callable tool's name, parameters and usage description supplied to a model. | `read_source_file(repository, path, start_line=1, line_count=400)`. |
 | Tool call | A model's request to execute a tool with particular arguments. | Read line 6 of `integration-tests/Cargo.toml` from `repository="pr"`. |
 | Tool result | The content or error returned by executing one tool call. | A numbered source line followed by `Next line: 7`, or `Error: ...`. |
-| Reviewer result | A Reviewer subagent's completed report of candidate findings or no findings. | The Docs subagent reports that a command omits the separate integration-test workspace. |
+| Reviewer result | A single JSON response with candidate findings and coverage gaps. | The Docs subagent reports that a command omits the separate integration-test workspace. |
 | Candidate finding | A specific problem proposed before the orchestrator's checking and final selection. | The Docs subagent's concern about that command. |
 | Checker decision | The Checker's judgment of one supplied candidate finding. | `CONFIRMED`, `DISPROVED`, `NITPICK` or `CONTESTED`. |
 | Checker result | The Checker subagent's completed report of decisions, evidence and assessments of proposed fixes. | For each supplied candidate finding, `disprove-reviewer` returns a decision, its supporting evidence and an assessment of the proposed fix. |
@@ -256,6 +256,13 @@ assignment and whether the results meet the requirements for the selected mode.
 +-------------------------------------------+     +-------------------------------------------+
                       |                                                 |
                       +------------------------+------------------------+
+                                               v
+             +-------------------------------------------------------------------+
+             | OMNIGENT  /  First-pass replies                                   |
+             +-------------------------------------------------------------------+
+             | Validate each full JSON reply before creating the inbox preview.  |
+             +-------------------------------------------------------------------+
+                                               | task status and result preview
                                                v
              +-------------------------------------------------------------------+
              | ORCHESTRATOR  /  Count completed reviews                          |
@@ -295,6 +302,29 @@ review to count, with the gap disclosed. The orchestrator requests a decision fo
 Blocker, Should Fix and out-of-scope correctness claim. Ordinary Nits can skip checking.
 Incomplete reviews produce no success markers or new baseline. Python validates the report
 format. The orchestrator assesses coverage and checker decisions.
+
+### First-pass reviewer and Checker results
+
+Each first-pass reviewer returns one final message following the
+[shared result contract](shared/reviewer_result.md). An empty review with no coverage gaps
+returns `{"findings":[],"coverage_gaps":[]}`. The parent
+[result policy](../reviewer_result.py) validates the entire message before Omnigent prepares
+the inbox preview. A malformed candidate invalidates the whole reply. A suppressed result can
+still arrive with completed status, and a failed task can contain valid JSON. Only a completed
+task with an accepted, usable result can count toward quorum.
+
+Omnigent limits inbox previews to 12,000 characters. Only if an accepted, completed response
+was clipped, the orchestrator retrieves that same final message with `sys_session_get_history`.
+It starts at character zero because the preview can trim trailing whitespace. An ambiguous or
+inaccessible first-pass message requires a retry. The Actions summary counts each observed child
+session once, separates response and preview sizes, and reports validation and gap counts.
+The policy cannot see task status or tell whether a gap prevented the assignment.
+
+The orchestrator merges overlapping issues and retains each reporting role from the runtime.
+The same completion and paging rules apply to the Checker's single batch of verdicts. If the
+task fails or the full reply is unavailable, the gate fails even if the preview contains valid
+verdicts. The orchestrator checks each candidate ID, verdict and scope in the complete reply.
+Missing, repeated or unknown IDs fail the gate.
 
 ### Source reads during model review
 
@@ -733,6 +763,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
 | `${review_rules}` | Finding scope, known issues and review history | All roles |
 | `${applying_rules}` | Rule interpretation and citations | Protocol and both maintainer reviewers |
+| `${reviewer_result}` | Final JSON response with findings and coverage gaps | Every first-pass reviewer |
 | `${pr_description}` | PR description accuracy | `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -747,9 +778,11 @@ ${review_rules}
 ${pr_description}
 
 You are an elite documentation reviewer specializing in Rust codebases ...
-[the docs reviewer's own mission, review process, and output format]
+[the docs reviewer's mission and review process]
 
 ${ci_environment}
+
+${reviewer_result}
 ```
 
 The two maintainer reviewers have identical `REVIEW.md` files. They differ only in `config.yaml`,
@@ -854,8 +887,8 @@ An update can undo earlier work and include lines absent from the full patch.
    existing session with just the assignment. Named sends always get the role's task, so retries
    use fresh titles to avoid appending the task again in an existing session.
 
-`config.yaml` lists the hook after the two policies that guard dispatches: the cap on dispatches
-per turn and the check that each dispatch declares a purpose. Omnigent passes a rewritten dispatch
+`config.yaml` lists the hook after the dispatch limits, purpose check and first-pass result
+policy. Omnigent passes a rewritten dispatch
 to later policies without its tool name, so a policy listed after the hook would not recognize the
 dispatch and would allow it.
 

@@ -1,8 +1,20 @@
-"""Append content-free measurements from workflow steps and reviewer tool subprocesses."""
+"""Share the trusted reviewer roster and append measurements across runner processes."""
 
 import hashlib
 import json
 import os
+from functools import cache
+from pathlib import Path
+
+import yaml
+
+REVIEWER = Path(__file__).parent / "reviewer"
+CHECKER_ROLE = "disprove-reviewer"
+
+
+@cache
+def roles() -> list[str]:
+    return yaml.safe_load((REVIEWER / "config.yaml").read_text())["tools"]["agents"]
 
 
 def guide_key(path: str) -> str:
