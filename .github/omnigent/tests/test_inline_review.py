@@ -640,7 +640,11 @@ class InlineReviewTest(unittest.TestCase):
             for index in range(1, 16)
             for severity in ("Blocker", "ShouldFix", "Nit")
         ]
-        report = dict(clean, findings=findings)
+        notes = [
+            {"id": f"OutOfScope{index}", "severity": severity, "body": "Separate issue."}
+            for index, severity in enumerate(("Blocker", "Should Fix", "Nit"), 1)
+        ]
+        report = dict(clean, findings=findings, out_of_scope=notes)
         self.assertEqual(validate(json.dumps(report, ensure_ascii=False)), report)
 
     def test_character_limits_include_json_and_apply_to_decoded_bodies(self) -> None:
@@ -655,11 +659,25 @@ class InlineReviewTest(unittest.TestCase):
         self.assertEqual(validate(exact), report)
         report["assessment"] = "a"
         note["body"] += "b"
+        oversized_body = json.dumps(report, ensure_ascii=False)
 
         # THEN: Exceeding either limit alone rejects the whole report.
-        for payload in (exact.replace("{", "{ ", 1), json.dumps(report, ensure_ascii=False)):
-            with self.assertRaises(ValueError):
-                validate(payload)
+        for payload, expected in (
+            (exact.replace("{", "{ ", 1), "report exceeds 60000 characters"),
+            (oversized_body, "out_of_scope[0].body exceeds 10000 characters"),
+        ):
+            with self.subTest(expected=expected):
+                with self.assertRaises(ValueError) as failure:
+                    validate(payload)
+                self.assertEqual(str(failure.exception), expected)
+
+    def test_assessment_must_be_nonempty_text(self) -> None:
+        for value in ("   ", {"private": "data"}):
+            report = {"assessment": value, "findings": [], "out_of_scope": []}
+            with self.subTest(value=value), self.assertRaisesRegex(
+                ValueError, "^assessment must be nonempty text$"
+            ):
+                self.inline_review.validate_report(json.dumps(report))
 
     def test_report_rejects_invalid_or_ambiguous_json_without_echoing_it(self) -> None:
         clean = '{"assessment":"private data","findings":[],"out_of_scope":[]}'
@@ -678,18 +696,30 @@ class InlineReviewTest(unittest.TestCase):
         for token in (
             "x\x01", "x\r", "x\ud800", "<!-- AI_REVIEW_INCOMPLETE -->",
             "<!-- ai-review-revision base=x head=y -->", "<!--AI-Review-main {} -->",
+            "```html\n<!-- ai-review-out-of-scope-end -->\n```",
         ):
+            # GIVEN: A valid report with each free-text field populated.
             finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.")
             note = dict(id="OutOfScope1", severity="Should Fix", body="Separate issue.")
             report = dict(assessment="Reviewed.", findings=[finding], out_of_scope=[note])
-            for record, field in (
-                (report, "assessment"), (finding, "body"), (finding, "path"), (note, "body"),
+            for record, field, label in (
+                (report, "assessment", "assessment"), (finding, "body", "findings[0].body"),
+                (finding, "path", "findings[0].path"), (note, "body", "out_of_scope[0].body"),
             ):
+                # WHEN: Encode one token in one field so only decoded validation can see it.
                 original = record[field]
                 record[field] = token
-                with self.subTest(field=field, token=token), self.assertRaises(ValueError):
-                    self.inline_review.validate_report(json.dumps(report).replace("<", r"\u003c"))
+                payload = json.dumps(report).replace("<", r"\u003c")
                 record[field] = original
+
+                # THEN: The rejection identifies the field without quoting its contents.
+                with self.subTest(field=label, token=token):
+                    with self.assertRaises(ValueError) as failure:
+                        self.inline_review.validate_report(payload)
+                    self.assertEqual(
+                        str(failure.exception),
+                        f"{label} contains a control character or reserved review marker",
+                    )
 
     def test_malformed_record_rejects_the_entire_report(self) -> None:
         finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.")

@@ -107,10 +107,13 @@ entire batch, with exactly one verdict for each submitted ID and a scope for eac
 A failed attempt, missing, repeated or unknown ID, absent scope or invalid verdict fails the
 gate. Return `disprove_failed` without success markers. Never add findings from the Checker.
 
-Use the Checker's independently checked `Scope` value. If causality is uncertain, explain the
-uncertainty in the assessment without asserting that the issue is pre-existing.
+Use the Checker's independently checked `Scope` value. If causality is uncertain, ask a
+non-blocking question in the assessment about how the PR relates to the issue.
 Apply each validity decision as follows:
-- `CONFIRMED`: keep the finding in its independently established scope.
+- `CONFIRMED`: put an in-scope finding in `findings` and an out-of-scope finding in
+  `out_of_scope`. If scope is uncertain, describe the confirmed problem in the assessment
+  question, with its reporters, evidence location and any applicable rule citation. Leave
+  this finding out of both arrays.
 - `DISPROVED`: drop the finding.
 - `NITPICK`: retain useful in-scope suggestions as Nits, and unrelated ones in
   the out-of-scope group.

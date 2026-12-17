@@ -28,6 +28,10 @@ from review_publish import (
 
 _HEADING = re.compile(r"^#{2,4}\s+(\[?(?:Blocker|Should\s*Fix|Nit)\s*[1-9][0-9]*\]?)(.*)$", re.I)
 _FINDING_MARKER = re.compile(r"<!-- ai-review-finding (\{[^\n]*\}) -->")
+_PREVIOUS_DELETION = re.compile(
+    rf"^{re.escape(BOT_MARKER)}\n{_FINDING_MARKER.pattern}\n"
+    r"Location: `[^`\n]+:[1-9][0-9]*` \(previous reviewed head\)\n\n"
+)
 _MAIN_MARKER = re.compile(r"<!-- ai-review-main (\{[^\n]*\}) -->")
 _OUT_OF_SCOPE_HEADING = re.compile(
     r"^(?:#{1,2}\s+|\d+\.\s+\*\*)Out of scope / existing issues(?:\*\*)?\s*:?\s*$",
@@ -220,6 +224,11 @@ def publish_findings(
     if not run_url.startswith(f"https://github.com/{repository}/actions/runs/"):
         raise ValueError("invalid workflow run URL")
     findings = collect_findings(report)
+    # Long paths and incremental deletions lose their inline coordinates but still have locations.
+    unanchored = {
+        entry["id"] for entry in report["findings"]
+        if entry["path"] is None and not entry.get("previous_location")
+    }
     errors = []
     record: dict[str, Any] = {
         "head_sha": head_sha, "run_url": run_url, "findings": findings,
@@ -280,6 +289,8 @@ def publish_findings(
     for finding in findings:
         finding.update(head_sha=head_sha, url=None, delivery=None)
         existing = _existing(finding, issues, inline)
+        if not existing and not metadata_only and finding["id"] in unanchored:
+            existing = _previous_deletion(finding, issues, findings)
         if existing:
             source_metadata = _metadata(existing, _FINDING_MARKER) or {}
             finding.update(
@@ -408,6 +419,33 @@ def _existing(
         ):
             return item
     return None
+
+
+def _previous_deletion(
+    finding: dict[str, Any], issues: list[dict[str, Any]], findings: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Reuse a unique trusted deletion discussion when its line has left the review patch."""
+    claim = canonical_finding_body(finding["body"])
+    match = None
+    for item in issues:
+        body = item.get("body") or ""
+        if not _url(item) or not _PREVIOUS_DELETION.match(body):
+            continue
+        metadata = _metadata(item, _FINDING_MARKER) or {}
+        fingerprint = metadata.get("fingerprint")
+        if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            continue
+        try:
+            severity, _ = parse_finding_id(metadata.get("id"))
+        except ValueError:
+            continue
+        if severity != finding["severity"] or canonical_finding_body(body) != claim:
+            continue
+        # A reported deletion owns its exact discussion, even if it appears later in the report.
+        if match or any(f["fingerprint"] == fingerprint for f in findings):
+            return None
+        match = item
+    return match
 
 
 def main() -> None:

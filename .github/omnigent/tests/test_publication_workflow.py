@@ -115,14 +115,27 @@ class PublicationWorkflowTest(unittest.TestCase):
                     },
                 )
 
-            # WHEN: A malformed tail prevents publication, then a complete report passes.
-            raw.write_text(start + report + " extra" + end)
-            rejected = run_step("Validate review output")
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn("Expected a single JSON object with unique keys", rejected.stdout)
-            self.assertNotIn(claim, rejected.stdout + rejected.stderr)
-            self.assertFalse(output.exists())
-            self.assertFalse((root / "review_report.json").exists())
+            # WHEN: Reject malformed JSON or a second finding whose body exceeds the limit.
+            oversized = json.loads(report)
+            oversized["findings"].append(dict(oversized["findings"][0], id="ShouldFix2",
+                                              body=claim + "x" * 10_000))
+            for payload, diagnostic in (
+                (report + " extra", "Expected a single JSON object with unique keys"),
+                (json.dumps(oversized), "findings[1].body exceeds 10000 characters"),
+            ):
+                with self.subTest(diagnostic=diagnostic):
+                    raw.write_text(start + payload + end)
+                    rejected = run_step("Validate review output")
+
+                    # THEN: The workflow logs the diagnostic and discards the rejected report.
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn(diagnostic, rejected.stdout)
+                    self.assertNotIn(claim, rejected.stdout + rejected.stderr)
+                    self.assertFalse(raw.exists())
+                    self.assertFalse(output.exists())
+                    self.assertFalse((root / "review_report.json").exists())
+
+            # WHEN: A complete report follows a truncated stream copy.
             raw.write_text(start + report[:40] + start + report + end)
             result = run_step("Validate review output")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -220,6 +220,73 @@ class IncrementalReviewTest(unittest.TestCase):
             self.assertEqual(second["findings"][i]["delivery"], "reused")
             self.assertEqual(second["findings"][i]["url"], first["findings"][i]["url"])
 
+        # WHEN: A later review confirms the claim without a location.
+        repeated = publish(github, [finding("Blocker1", line=None)], head_sha=HEAD)
+
+        # THEN: Neither deleted line uniquely identifies the discussion to reuse.
+        self.assertEqual(repeated["findings"][0]["delivery"], "new")
+        self.assertNotIn(repeated["findings"][0]["url"], [f["url"] for f in first["findings"]])
+
+    def test_unanchored_finding_reuses_a_unique_deletion_across_heads(self):
+        # GIVEN: Other deletions share either the claim or its severity.
+        github = FakeGitHub()
+        deleted = publication_findings([
+            dict(finding("ShouldFix1", line=77), side="LEFT"),
+            dict(finding("Nit1", line=98), side="LEFT"),
+            dict(finding("ShouldFix2", "A different claim.", line=99), side="LEFT"),
+        ], "incremental")
+        first = publish(github, deleted)
+
+        # WHEN: A later patch no longer contains the deletion and the attribution changes.
+        claim = finding("ShouldFix1", "A retained claim.\n\nRaised by: docs-reviewer", line=None)
+        second = publish(
+            github, [claim], head_sha=HEAD,
+            run_url="https://github.com/example/project/actions/runs/2",
+        )
+
+        # THEN: The matching severity and canonical claim identify the original discussion.
+        repeated = second["findings"][0]
+        self.assertEqual(repeated["delivery"], "reused")
+        self.assertEqual(repeated["url"], first["findings"][0]["url"])
+        self.assertEqual(repeated["source_head_sha"], first["head_sha"])
+
+    def test_deletion_reuse_requires_a_trusted_marked_discussion(self):
+        # GIVEN: The original discussion loses its trusted author or identifying metadata.
+        for change in ("author", "marker", "fingerprint", "id"):
+            with self.subTest(change=change):
+                github = FakeGitHub()
+                entries = publication_findings([dict(finding(), side="LEFT")], "incremental")
+                publish(github, entries)
+                comment = github.issues[1]
+                if change == "author":
+                    comment["user"]["type"] = "User"
+                elif change == "marker":
+                    comment["body"] = comment["body"].removeprefix(BOT_MARKER)
+                else:
+                    comment["body"] = comment["body"].replace(f'"{change}"', '"unknown"')
+
+                # WHEN: The same claim returns without a location.
+                result = publish(github, [finding(line=None)], head_sha=HEAD)
+
+                # THEN: The earlier comment cannot establish the destination.
+                self.assertEqual(result["findings"][0]["delivery"], "new")
+
+    def test_unanchored_claim_does_not_share_a_current_deletion_discussion(self):
+        # GIVEN: A distinct unanchored claim and a deletion use the same wording.
+        github = FakeGitHub()
+        entries = publication_findings([
+            dict(finding("Nit1", line=77), side="LEFT"), finding("Nit2", line=None),
+        ], "incremental")
+        first = publish(github, entries)
+
+        # WHEN: Only the unanchored claim remains on the next head.
+        second = publish(github, [finding(line=None)], head_sha=HEAD)
+
+        # THEN: The two comments stay distinct and the exact match takes precedence.
+        deleted, unanchored = first["findings"]
+        self.assertNotEqual(deleted["url"], unanchored["url"])
+        self.assertEqual(second["findings"][0]["url"], unanchored["url"])
+
     def test_pr_text_findings_stay_in_conversation_even_on_changed_lines(self):
         # Both placement patches replace file.rs:1, so either side would accept an inline comment.
         for side in ("LEFT", "RIGHT"):

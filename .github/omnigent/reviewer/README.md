@@ -668,9 +668,11 @@ locations GitHub rejects. In `metadata_only`, even a finding that cites a change
 the PR text and goes in Conversation. LEFT-side findings use Conversation when the file's two diff
 sections differ. An incremental LEFT line is relative to the previous reviewed head, so it
 always goes in Conversation. The publisher keeps the previous path and line in the discussion
-fingerprint so identical claims on different deleted lines stay distinct. The Check and
-Conversation comments label the evidence location when available. Inline comments use GitHub's
-own location. The workflow does not limit the number of inline finding comments.
+fingerprint so identical claims on different deleted lines stay distinct. If a later code review
+repeats a finding without a location, the publisher prefers an exact fingerprint match. It can
+also reuse a single previous deletion discussion with the same severity and canonical finding text.
+The Check and Conversation comments label the evidence location when available. Inline comments
+use GitHub's own location. The workflow does not limit the number of inline finding comments.
 
 `finding_publication.py` checks earlier bot comments before posting another copy of a finding.
 An explicitly rejected inline write can fall back to a Conversation comment. A write whose
@@ -978,8 +980,9 @@ validation, follow the [pre-merge testing guide](../TESTING.md).
 
 Reviews keep existing defects and unrelated suggestions in an "Out of scope / existing issues"
 section. These findings retain their evidence, severity and attribution but do not count as required
-PR fixes. They appear in the main review body and Checks, with separate IDs and counts, and are
-excluded from individual finding comments.
+PR fixes. The main review comment and the Check list each note with its `OutOfScope` ID and
+severity. The Actions job summary reports the total. The headline counts and individual finding
+comments cover only in-scope findings.
 Adding a caller does not by itself make an existing helper bug a required fix. Reviewers must
 identify misuse or a concrete regression in the changed integration; a helper fix may land
 separately as a prerequisite. The Checker validates each correctness claim and its scope separately,

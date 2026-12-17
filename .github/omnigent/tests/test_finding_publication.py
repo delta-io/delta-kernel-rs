@@ -236,6 +236,10 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertNotIn("Panics.", stripped)
         self.assertIn("Overall assessment", stripped)
 
+    def test_unmatched_out_of_scope_start_preserves_the_entire_summary(self):
+        body = f"Assessment\n{finding_publication.OUT_OF_SCOPE_START}\nA second concern."
+        self.assertEqual(finding_publication.strip_out_of_scope_sections(body), body)
+
     def test_copied_markers_from_untrusted_authors_are_not_reused_or_updated(self):
         authors = (
             {"login": "contributor", "type": "User"},

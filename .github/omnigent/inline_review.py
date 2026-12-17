@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from typing import Any
 
-from review_publish import parse_finding_id
+from review_publish import FINDING_SEVERITIES, parse_finding_id
 from reviewer_result import decode_json, validate_coordinates
 
 RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
@@ -23,7 +23,7 @@ def validate_report(text: str) -> dict[str, Any]:
     GitHub placement is a separate decision. A well-formed coordinate outside the placement
     patches still carries useful evidence for a Conversation comment.
     """
-    _validate_text(text)
+    _validate_text(text, "report")
     try:
         report = decode_json(text)
     except ValueError:
@@ -31,12 +31,12 @@ def validate_report(text: str) -> dict[str, Any]:
 
     if not isinstance(report, dict) or report.keys() != {"assessment", "findings", "out_of_scope"}:
         raise ValueError("Expected only assessment, findings and out_of_scope")
-    _validate_text(report["assessment"])
+    _validate_text(report["assessment"], "assessment")
     if not isinstance(report["findings"], list) or not isinstance(report["out_of_scope"], list):
         raise ValueError("Both finding groups must be arrays")
 
     counts = Counter()
-    for finding in report["findings"]:
+    for index, finding in enumerate(report["findings"]):
         if not isinstance(finding, dict) or finding.keys() != {
             "id", "path", "line", "side", "body"
         }:
@@ -45,19 +45,20 @@ def validate_report(text: str) -> dict[str, Any]:
         counts[severity] += 1
         if number != str(counts[severity]):
             raise ValueError("Number findings consecutively from 1 per severity")
-        validate_coordinates(finding)
         if finding["path"] is not None:
-            _validate_text(finding["path"])
-        _validate_text(finding["body"], limit=_MAX_BODY_CHARS)
+            _validate_text(finding["path"], f"findings[{index}].path")
+        validate_coordinates(finding)
+        _validate_text(finding["body"], f"findings[{index}].body", limit=_MAX_BODY_CHARS)
 
-    for index, note in enumerate(report["out_of_scope"], 1):
+    for index, note in enumerate(report["out_of_scope"]):
         if not isinstance(note, dict) or note.keys() != {"id", "severity", "body"}:
             raise ValueError("Invalid out-of-scope fields")
-        if note["id"] != f"OutOfScope{index}" or note["severity"] not in (
-            "Blocker", "Should Fix", "Nit"
+        if (
+            note["id"] != f"OutOfScope{index + 1}"
+            or note["severity"] not in FINDING_SEVERITIES.values()
         ):
             raise ValueError("Invalid out-of-scope ID or severity")
-        _validate_text(note["body"], limit=_MAX_BODY_CHARS)
+        _validate_text(note["body"], f"out_of_scope[{index}].body", limit=_MAX_BODY_CHARS)
     return report
 
 
@@ -94,17 +95,19 @@ example. Do not add a Markdown report, a code fence around the object or a secon
 Write a nonempty assessment of review scope, conclusions and coverage gaps. Keep both arrays,
 using [] for an empty group. Include each retained finding exactly once.
 
-- findings: encode severity in the ID (Blocker1, ShouldFix1 or Nit1). Use a repository-relative
-  path without backticks, a positive integer line and RIGHT for added or context lines on the
-  head, LEFT for deleted lines on the old side. Use three nulls for PR text or if no changed-line
-  location fits. Preserve the actual evidence location in the body.
-- out_of_scope: use OutOfScope1, OutOfScope2, etc. Set severity to Blocker, Should Fix or Nit.
-  Include the location and scope rationale in the body.
+- findings: encode severity in the ID ({", ".join(prefix + "1" for prefix in FINDING_SEVERITIES)}).
+  Use a repository-relative path without backticks, a positive integer line and RIGHT for added
+  or context lines on the head, LEFT for deleted lines on the old side. Use three nulls for PR
+  text or if no changed-line location fits. Preserve the actual evidence location in the body.
+- out_of_scope: use OutOfScope1, OutOfScope2, etc. Choose the severity from
+  {", ".join(FINDING_SEVERITIES.values())}. Include the location and scope rationale in the body.
 
 Number records consecutively from 1 per ID prefix with no leading zeros. Use Markdown within
 each nonempty body (up to {_MAX_BODY_CHARS} characters). Keep the entire JSON object within
 {_MAX_REPORT_CHARS} characters. Python supplies counts, revision metadata and publication links.
-Omit reserved review markers and control characters except newlines and tabs from all fields.
+Omit control characters except newlines and tabs from all fields. Cite reserved review markers
+by name in prose. A literal marker in any field, including a Markdown code example, invalidates
+the entire report.
 """
 
 
@@ -176,12 +179,14 @@ def diff_sections(diff: str) -> dict[str, str]:
     return sections
 
 
-def _validate_text(value: Any, *, limit: int = _MAX_REPORT_CHARS) -> None:
+def _validate_text(value: Any, field: str, *, limit: int = _MAX_REPORT_CHARS) -> None:
     # Check decoded strings too. Escapes can hide controls and runner-owned publication markers.
-    if not isinstance(value, str) or not value.strip() or len(value) > limit:
-        raise ValueError("Missing, empty or oversized report text")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be nonempty text")
+    if len(value) > limit:
+        raise ValueError(f"{field} exceeds {limit} characters")
     if _FORBIDDEN.search(value):
-        raise ValueError("Unsupported control character or reserved review marker")
+        raise ValueError(f"{field} contains a control character or reserved review marker")
 
 
 def _diff_path(value: str) -> str | None:

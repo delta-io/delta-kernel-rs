@@ -9,7 +9,8 @@ from typing import Any
 from markdown_utils import markdown_lines
 
 
-_FINDING_ID = re.compile(r"(Blocker|ShouldFix|Nit)([1-9][0-9]*)")
+FINDING_SEVERITIES = {"Blocker": "Blocker", "ShouldFix": "Should Fix", "Nit": "Nit"}
+_FINDING_ID = re.compile(rf"({'|'.join(FINDING_SEVERITIES)})([1-9][0-9]*)")
 BOT_MARKER = "<!-- ai-review-bot -->"
 OUT_OF_SCOPE_START = "<!-- ai-review-out-of-scope-start -->"
 OUT_OF_SCOPE_END = "<!-- ai-review-out-of-scope-end -->"
@@ -110,8 +111,7 @@ def parse_finding_id(finding_id: object) -> tuple[str, str]:
     match = _FINDING_ID.fullmatch(finding_id) if isinstance(finding_id, str) else None
     if match is None:
         raise ValueError("Invalid finding ID")
-    severity = "Should Fix" if match[1] == "ShouldFix" else match[1]
-    return severity, match[2]
+    return FINDING_SEVERITIES[match[1]], match[2]
 
 
 def finding_label(finding_id: str) -> str:
