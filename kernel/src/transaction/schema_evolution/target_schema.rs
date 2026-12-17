@@ -360,13 +360,13 @@ fn validate_updated_field(
                     "Cannot change column '{path}' from nullable to non-nullable"
                 )));
             }
-            FieldChangeKind::ContainerNullabilityTightened => {
+            FieldChangeKind::ContainerNullabilityTightened { .. } => {
                 return Err(KernelError::schema(format!(
                     "Cannot make the array elements or map values of column '{path}' \
                      non-nullable"
                 )));
             }
-            FieldChangeKind::TypeChanged => {
+            FieldChangeKind::TypeChanged { .. } => {
                 return Err(KernelError::unsupported(format!(
                     "Cannot change the type of column '{path}': type changes are not supported"
                 )));
@@ -375,7 +375,7 @@ fn validate_updated_field(
             // including changes that the diff does not show.
             FieldChangeKind::MetadataChanged
             | FieldChangeKind::NullabilityLoosened
-            | FieldChangeKind::ContainerNullabilityLoosened => {}
+            | FieldChangeKind::ContainerNullabilityLoosened { .. } => {}
         }
     }
     Ok(())
