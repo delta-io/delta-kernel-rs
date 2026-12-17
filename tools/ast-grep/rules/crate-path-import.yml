@@ -1,0 +1,34 @@
+id: crate-path-import
+language: Rust
+severity: warning
+message: Import this crate path at module scope.
+note: >-
+  Add the path to a module-level use declaration and refer to the imported name here. Use an
+  alias when needed to resolve a naming collision. Macro invocation paths are checked, but paths
+  inside macro token trees are outside this rule; hygienic $crate paths are unaffected.
+files:
+  - '**/*.rs'
+rule:
+  all:
+    - any:
+        - kind: scoped_identifier
+        - kind: scoped_type_identifier
+    - regex: '^crate::'
+    - not:
+        inside:
+          any:
+            - kind: scoped_identifier
+            - kind: scoped_type_identifier
+            - kind: visibility_modifier
+          stopBy: end
+    - not:
+        inside:
+          all:
+            - kind: use_declaration
+            - not:
+                inside:
+                  any:
+                    - kind: block
+                    - kind: function_item
+                  stopBy: end
+          stopBy: end
