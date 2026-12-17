@@ -12,7 +12,6 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
-use crate::schema::compare::fields_equal_ignoring_metadata;
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
     schema_ref,
@@ -79,9 +78,9 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///
 /// # Implementation Contract
 ///
-/// - `write_schema` supplies the JSON field names and types. Every input batch must match it,
-///   including field order, nullability, and metadata. A schema mismatch is an error and must leave
-///   the destination untouched.
+/// - `write_schema` supplies the JSON field names and types. Every input batch must match its field
+///   order, types and nullability. A schema mismatch is an error and must leave the destination
+///   untouched.
 /// - When `overwrite` is false, the destination must be created atomically without replacing an
 ///   existing or otherwise return a FileAlreadyExists error. When true, existing files may be
 ///   replaced.
@@ -125,8 +124,10 @@ pub struct WriteJson {
     pub output_schema: SchemaRef,
     /// Named aggregate statistics over all input rows, in output-column order.
     pub stats_agg: Vec<StatsAgg>,
-    /// Schema of the written rows: the common schema of the inputs, resolved by
-    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    /// Schema of the first supplied input, even when that input is absent, resolved by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json). All inputs must match its
+    /// field names, order, types, and nullability at every nesting level. Field metadata may
+    /// differ.
     pub write_schema: SchemaRef,
     /// Fully qualified URL of the destination file.
     pub file_path: Url,
@@ -169,13 +170,6 @@ impl WriteJson {
     pub fn with_ordered(mut self, ordered: bool) -> Self {
         self.ordered = ordered;
         self
-    }
-
-    /// Builds an ungrouped aggregate from the statistics and resolved output schema. Errors if the
-    /// output schema does not match the statistics, for example when `stats_agg` was set without
-    /// resolving the node through [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
-    pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        stats_aggregate(&self.stats_agg, &self.write_schema, &self.output_schema)
     }
 }
 
@@ -264,20 +258,13 @@ impl WriteParquet {
         self.data_page_format = Some(format);
         self
     }
-
-    /// Builds an ungrouped aggregate from the statistics and resolved output schema. Errors if the
-    /// output schema does not match the statistics, for example when `stats_agg` was set without
-    /// resolving the node through
-    /// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet).
-    pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        stats_aggregate(&self.stats_agg, &self.write_schema, &self.output_schema)
-    }
 }
 
 /// A named aggregate statistic produced by [`WriteJson`] or [`WriteParquet`].
 ///
 /// A write returns its statistics after the file metadata, one column per statistic in list order.
 /// Each statistic covers all rows of every write input, using the usual [`Agg`] null semantics.
+/// Every present input must resolve the statistic to the same output field, including metadata.
 #[derive(Debug, Clone)]
 pub struct StatsAgg {
     /// Output column name.
@@ -1717,44 +1704,40 @@ impl InnerJoin {
 #[derive(Debug, Clone)]
 pub struct UnionAll;
 
-/// Builds the ungrouped aggregate computing a write's `stats_agg` from its resolved
-/// `output_schema`. Errors unless `output_schema` is [`FILE_META_SCHEMA`] followed by each
-/// statistic's output field over `write_schema`, in `stats_agg` order and ignoring field metadata,
-/// so executors can reject an inconsistent node before writing.
-fn stats_aggregate(
+/// Resolves descriptor and statistic fields, requiring consistent statistics across inputs.
+pub(crate) fn derive_write_output_schema<'a>(
+    input_schema: &SchemaRef,
+    remaining_input_schemas: impl IntoIterator<Item = &'a SchemaRef>,
     stats_agg: &[StatsAgg],
-    write_schema: &StructType,
-    output_schema: &SchemaRef,
-) -> KernelResult<Aggregate> {
-    let file_fields = FILE_META_SCHEMA.num_fields();
-    let resolves = |(field, stats): (&StructField, &StatsAgg)| {
-        stats
-            .agg
-            .output_field(write_schema, Some(stats.name.clone()))
-            .is_ok_and(|expected| fields_equal_ignoring_metadata(field, &expected))
-    };
-    let consistent = output_schema.num_fields() == file_fields + stats_agg.len()
-        && output_schema
-            .fields()
-            .take(file_fields)
-            .eq(FILE_META_SCHEMA.fields())
-        && output_schema
-            .fields()
-            .skip(file_fields)
-            .zip(stats_agg)
-            .all(resolves);
-    if !consistent {
-        return Err(KernelError::schema(
-            "Write output schema must be file metadata followed by its statistics",
-        ));
+    descriptor_schema: &SchemaRef,
+) -> KernelResult<SchemaRef> {
+    if stats_agg.is_empty() {
+        return Ok(descriptor_schema.clone());
     }
-    Ok(Aggregate {
-        group_by: vec![],
-        aggs: stats_agg.iter().map(|stats| stats.agg.clone()).collect(),
-        schema: Arc::new(StructType::try_new(
-            output_schema.fields().skip(file_fields).cloned(),
-        )?),
-    })
+    let stats_schema = stats_agg
+        .iter()
+        .fold(
+            Aggregate::ungrouped(input_schema.clone()),
+            |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
+        )
+        .build()?
+        .schema;
+    // Input field metadata may differ, but statistics must have identical output metadata.
+    for input_schema in remaining_input_schemas {
+        for (stats, output) in stats_agg.iter().zip(stats_schema.fields()) {
+            let field = stats
+                .agg
+                .output_field(input_schema, Some(stats.name.clone()))?;
+            if &field != output {
+                return Err(KernelError::schema(
+                    "Write statistics must match every input",
+                ));
+            }
+        }
+    }
+    Ok(Arc::new(
+        descriptor_schema.add(stats_schema.fields().cloned())?,
+    ))
 }
 
 #[cfg(test)]
