@@ -175,6 +175,26 @@ impl TxnInputs {
             .extend(app_ids.into_iter().map(Into::into));
         self
     }
+
+    /// The reads that the transaction declares.
+    pub(super) fn reads(&self) -> &Reads {
+        &self.reads
+    }
+
+    /// Whether the transaction changes the table metadata.
+    pub(super) fn changes_metadata(&self) -> bool {
+        self.changes_metadata
+    }
+
+    /// The domains that the transaction writes.
+    pub(super) fn written_domains(&self) -> &[String] {
+        &self.written_domains
+    }
+
+    /// The app IDs whose `txn` version the transaction writes.
+    pub(super) fn written_app_ids(&self) -> &[String] {
+        &self.written_app_ids
+    }
 }
 
 /// Returns the `path` of each selected row of `files`.

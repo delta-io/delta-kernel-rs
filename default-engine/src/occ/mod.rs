@@ -11,6 +11,8 @@ mod reads;
 #[cfg(test)]
 mod test_support;
 mod txn_inputs;
+mod winner_rules;
 
 pub use self::reads::{ReadFiles, ReadScope, Reads};
 pub use self::txn_inputs::TxnInputs;
+pub use self::winner_rules::WinnerRule;
