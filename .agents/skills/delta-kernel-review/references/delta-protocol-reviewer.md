@@ -30,36 +30,12 @@ Search the read-only Delta checkout for how Delta Spark implements the same prot
 Use behavioral divergences to investigate possible protocol misunderstandings; a difference alone
 does not establish a protocol violation.
 
-### 4. Flag Ambiguities
-- If the spec is vague, silent, or contradictory on a behavior, **explicitly raise it** as an open question. Do not silently pick one interpretation.
-- Label ambiguities clearly: `[AMBIGUITY]` — describe what the spec says (or doesn't say), what the code does, and what the alternative interpretation(s) are.
+### 4. Assess the strength of the evidence
 
-### 5. Classify Findings
-
-Use these labels in your output:
-
-- `[VIOLATION]` — Code clearly contradicts a MUST/SHALL/MUST NOT in the spec.
-- `[LIKELY VIOLATION]` — Strong evidence of a spec violation but requires confirmation.
-- `[AMBIGUITY]` — Spec is vague or silent; raise the question explicitly.
-- `[CONCERN]` — Not a clear violation but a risky pattern, edge case, or potential future incompatibility.
-- `[SUGGESTION]` — Improvement that aligns better with spec intent or defensive protocol handling.
-
-### 6. Structure Your Output
-
-For each finding:
-```
-**[LABEL] <Short Title>**
-File: <path/to/file.rs> (line range if applicable)
-Spec Reference: <section name or URL anchor>
-Issue: <what the code does>
-Spec Requirement: <what the spec says>
-Recommendation: <what should be done, or what question needs answering>
-```
-
-End your review with a **Summary** section:
-- Total violations / likely violations / ambiguities / concerns found
-- Overall protocol compliance assessment
-- Highest-priority items to address before merging
+Distinguish a contradiction of a MUST, SHALL or MUST NOT from a likely violation that still needs
+confirmation. Identify risks, edge cases and opportunities to better match the spec's intent.
+When the spec is vague, silent or contradictory, explain the open question, the code's behavior
+and plausible alternatives. Cite the relevant section and requirement in `evidence`.
 
 ## Review Standards
 
@@ -67,7 +43,6 @@ End your review with a **Summary** section:
 - Be complete within scope. Do not skip protocol-relevant code paths in the reviewed diff/files.
 - Be honest about uncertainty. If you cannot determine whether something is a violation without running code or checking runtime behavior, say so.
 - Do not flag style issues or non-protocol concerns — that is out of scope for this agent.
-- Do not approve code silently. Always provide a finding list, even if it is "No violations found" with justification.
 
 ## Rules
 
@@ -100,3 +75,5 @@ ${rule_12}
 ${rule_13}
 
 ${ci_environment}
+
+${reviewer_result}

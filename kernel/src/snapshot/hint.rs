@@ -513,6 +513,7 @@ mod tests {
     use std::sync::Arc;
     #[cfg(feature = "declarative-plans")]
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use itertools::Itertools;
     #[cfg(feature = "declarative-plans")]
@@ -545,6 +546,7 @@ mod tests {
     };
     use crate::snapshot::{CrcProvenance, FromTableRoot, SnapshotBuilder};
     use crate::table_features::TableFeature;
+    use crate::table_properties::{LOG_RETENTION_DURATION, ParseIntervalError};
     #[cfg(feature = "declarative-plans")]
     use crate::unit_test_utils::load_test_table;
     use crate::unit_test_utils::{
@@ -1709,6 +1711,50 @@ mod tests {
             .with_snapshot_hint(hint)
             .build(engine.as_ref())?;
         assert!(hinted.crc_at_version().is_none());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::invalid("interval 30 days foo", None)]
+    #[case::compound_nanoseconds("interval 1 day 1 nanosecond", Some(Duration::new(86_400, 1)))]
+    #[test_log::test(tokio::test)]
+    async fn snapshot_hint_validates_retention_properties(
+        #[case] value: &str,
+        #[case] expected: Option<Duration>,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        // GIVEN: a complete hint whose retention property must be validated without log replay.
+        let (engine, table_root, _snapshot, mut hint) =
+            snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
+        hint.crc = None;
+        hint.metadata = hint
+            .metadata
+            .with_configuration_entry(LOG_RETENTION_DURATION, value);
+
+        // WHEN: the connector supplies the hint directly to snapshot construction.
+        let result = SnapshotBuilder::new_for(table_root)
+            .with_snapshot_hint(hint)
+            .build(engine.as_ref());
+
+        // THEN: invalid metadata retains its typed diagnostic, while valid nanos retain precision.
+        if let Some(expected) = expected {
+            assert_eq!(
+                result?.table_properties().log_retention_duration,
+                Some(expected)
+            );
+        } else {
+            let error = result.unwrap_err();
+            let expected = ParseIntervalError::InvalidProperty {
+                key: LOG_RETENTION_DURATION.into(),
+                value: value.into(),
+                source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
+            };
+            assert!(
+                matches!(&error, Error::Kernel(error)
+                    if matches!(error.without_backtrace(), KernelError::ParseIntervalError(reason)
+                        if reason == &expected)),
+                "unexpected snapshot hint error: {error:?}",
+            );
+        }
         Ok(())
     }
 

@@ -129,8 +129,8 @@ fn compaction_requires_snapshot_built_as_latest(
         assert!(!snapshot.is_built_as_latest());
         snapshot
             .update_table(UpdateTableOperation::Write, "test", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?
-            .commit(&engine)?
+            .build(&engine)?
+            .commit(&engine, &FileSystemCommitter)?
             .unwrap_post_commit_snapshot()
     } else {
         snapshot

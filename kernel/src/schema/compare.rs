@@ -27,13 +27,18 @@ use crate::utils::require;
 
 /// Whether two schemas are equal including field metadata, with fields in the same order at every
 /// nesting level. [`StructType`] equality compares fields by name, so it ignores their order.
-#[cfg(feature = "declarative-plans")]
 pub(crate) fn schemas_identical(left: &StructType, right: &StructType) -> bool {
     std::ptr::eq(left, right) || (left == right && structs_equal_ignoring_metadata(left, right))
 }
 
+impl StructType {
+    /// Compares ordered schema fields recursively, ignoring field metadata.
+    pub(crate) fn equals_ignoring_metadata(&self, other: &StructType) -> bool {
+        structs_equal_ignoring_metadata(self, other)
+    }
+}
+
 /// Compares field names, nullability, and ordered types, ignoring field metadata recursively.
-#[cfg(feature = "declarative-plans")]
 pub(crate) fn fields_equal_ignoring_metadata(left: &StructField, right: &StructField) -> bool {
     left.name() == right.name()
         && left.is_nullable() == right.is_nullable()
@@ -45,14 +50,11 @@ pub(crate) fn fields_equal_ignoring_metadata(left: &StructField, right: &StructF
 /// Field order, names, nullability, and type identity must match, including the distinction between
 /// structs, FILE, and Variant. UDT annotations must match; metadata within their SQL types is
 /// ignored.
-#[cfg(feature = "declarative-plans")]
 pub(crate) fn data_types_equal_ignoring_metadata(left: &DataType, right: &DataType) -> bool {
     match (left, right) {
         (DataType::Struct(left), DataType::Struct(right))
         | (DataType::Variant(left), DataType::Variant(right))
-        | (DataType::File(left), DataType::File(right)) => {
-            structs_equal_ignoring_metadata(left, right)
-        }
+        | (DataType::File(left), DataType::File(right)) => left.equals_ignoring_metadata(right),
         (DataType::Array(left), DataType::Array(right)) => {
             left.contains_null() == right.contains_null()
                 && data_types_equal_ignoring_metadata(left.element_type(), right.element_type())
@@ -272,7 +274,6 @@ impl SchemaComparison for DataType {
 
 /// Compares struct fields in order by name, nullability, and type, ignoring field metadata
 /// recursively.
-#[cfg(feature = "declarative-plans")]
 fn structs_equal_ignoring_metadata(left: &StructType, right: &StructType) -> bool {
     left.num_fields() == right.num_fields()
         && left
@@ -285,9 +286,9 @@ fn structs_equal_ignoring_metadata(left: &StructType, right: &StructType) -> boo
 mod tests {
     use rstest::rstest;
 
-    #[cfg(feature = "declarative-plans")]
-    use crate::schema::compare::schemas_identical;
-    use crate::schema::compare::{Error, SchemaComparison, SchemaComparisonResult};
+    use crate::schema::compare::{
+        Error, SchemaComparison, SchemaComparisonResult, schemas_identical,
+    };
     use crate::schema::{
         ArrayType, CheckpointFieldKind, DataType, MapType, PrimitiveType, StructField, schema,
     };
@@ -663,35 +664,39 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "declarative-plans")]
     #[rstest]
     #[case::same(
         schema! { nullable "a": LONG, nullable "s": { nullable "x": LONG, nullable "y": LONG } },
-        true
+        true, true
     )]
     #[case::reordered(
         schema! { nullable "s": { nullable "x": LONG, nullable "y": LONG }, nullable "a": LONG },
-        false
+        false, false
     )]
     #[case::reordered_nested(
         schema! { nullable "a": LONG, nullable "s": { nullable "y": LONG, nullable "x": LONG } },
-        false
+        false, false
     )]
     #[case::different_metadata(
         crate::schema::StructType::try_new([
             StructField::nullable("a", DataType::LONG).with_metadata([("k", "v")]),
             StructField::nullable("s", schema! { nullable "x": LONG, nullable "y": LONG }),
         ]).unwrap(),
-        false
+        false, true
     )]
-    fn schemas_identical_requires_field_order_and_metadata(
+    fn schema_comparison_checks_field_order_and_metadata(
         #[case] other: crate::schema::StructType,
         #[case] expected: bool,
+        #[case] expected_ignoring_metadata: bool,
     ) {
         let schema = schema! {
             nullable "a": LONG,
             nullable "s": { nullable "x": LONG, nullable "y": LONG },
         };
         assert_eq!(schemas_identical(&schema, &other), expected);
+        assert_eq!(
+            schema.equals_ignoring_metadata(&other),
+            expected_ignoring_metadata
+        );
     }
 }

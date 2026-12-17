@@ -356,6 +356,9 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// log files returns a Kernel error, such as [`KernelError::EmptyLog`], instead: an existing
     /// table whose earlier history was removed also has no log files up to that version.
     ///
+    /// Malformed or unsupported retention values in the snapshot's metadata return
+    /// [`KernelError::ParseIntervalError`].
+    ///
     /// [`DeltaPathDoesNotExist`]: crate::DeltaErrorCondition::DeltaPathDoesNotExist
     /// [`MetricEvent::SnapshotBuildSuccess`]: crate::metrics::MetricEvent::SnapshotBuildSuccess
     /// [`MetricEvent::SnapshotBuildFailure`]: crate::metrics::MetricEvent::SnapshotBuildFailure
@@ -517,8 +520,8 @@ impl<Mode> SnapshotBuilder<Mode> {
     ) -> Result<()> {
         // TODO(#3421): Move this Delta error classification into validate_catalog_managed_log_tail
         // when CommitRangeBuilder::build and its callers migrate to `Result`.
-        validate_catalog_managed_log_tail(version, max_catalog_version, log_tail).map_err(|error| {
-            match error.without_backtrace() {
+        validate_catalog_managed_log_tail(None, version, max_catalog_version, log_tail).map_err(
+            |error| match error.without_backtrace() {
                 KernelError::LogTailVersionsNotContiguous {
                     first_version,
                     second_version,
@@ -543,8 +546,8 @@ impl<Mode> SnapshotBuilder<Mode> {
                     }
                 }
                 _ => Error::Kernel(error),
-            }
-        })
+            },
+        )
     }
 
     /// Require a catalog bound when a latest version request resolves to a catalog-managed

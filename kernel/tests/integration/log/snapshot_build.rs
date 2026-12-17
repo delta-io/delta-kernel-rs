@@ -5,7 +5,12 @@ use std::sync::Arc;
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array};
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
+use delta_kernel::commit_range::{CommitRange, DeltaAction};
 use delta_kernel::committer::{Committer, FileSystemCommitter};
+#[cfg(feature = "declarative-cdf-in-dev")]
+use delta_kernel::engine::DelegatingEngine;
+#[cfg(feature = "declarative-cdf-in-dev")]
+use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::object_store::ObjectStoreExt;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::schema::{DataType, schema, schema_ref};
@@ -13,10 +18,14 @@ use delta_kernel::snapshot::{
     CheckpointWriteResult, ChecksumWriteResult, CrcProvenance, IncrementalReplay, SnapshotBuilder,
     SnapshotCrcProvenance,
 };
+use delta_kernel::table_changes::TableChanges;
+use delta_kernel::table_properties::ParseIntervalError;
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, Version};
+use delta_kernel::{
+    Engine, Error, KernelError, KernelResult, Result as DeltaResult, Snapshot, Version,
+};
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{json, to_string};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
 use test_utils::table_builder::{LogState, TestTableBuilder};
@@ -92,8 +101,8 @@ async fn setup_multi_version_table<E: TaskExecutor>(
         ]),
     };
     let create_snapshot = builder
-        .build(engine.as_ref(), kind.committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), kind.committer().as_ref())?
         .unwrap_post_commit_snapshot();
 
     // The create-table snapshot is built as latest (version 0 is necessarily the latest).
@@ -283,8 +292,8 @@ async fn snapshot_load_validates_reader_protocol(
         "test_engine",
         true,
     )
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?
+    .build(&engine)?
+    .commit(&engine, &FileSystemCommitter)?
     .unwrap_committed();
     let base = Snapshot::builder_for(table_url.as_str()).build(&engine)?;
     assert_eq!(base.version(), 0);
@@ -336,8 +345,8 @@ async fn snapshot_with_advanced_crc(
         "test_engine",
         true,
     )
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?
+    .build(&engine)?
+    .commit(&engine, &FileSystemCommitter)?
     .unwrap_post_commit_snapshot();
     created.write_checksum(&engine)?;
     let commit = json!({
@@ -445,8 +454,8 @@ async fn row_tracking_configuration_rejects_only_enabled_and_suspended(
     let (store, engine, table_url) = engine_store_setup("row_tracking_configuration", None);
     create_table(&table_url, schema, "test_engine", true)
         .with_table_properties([("delta.feature.rowTracking", "supported")])
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&engine)?
+        .build(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
         .unwrap_committed();
 
     let base = Snapshot::builder_for(&table_url).build(&engine)?;
@@ -742,6 +751,177 @@ async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
         assert_eq!(updated?.version(), 6);
     } else {
         assert_missing(updated.unwrap_err());
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::trailing_garbage(
+    "interval 30 days foo", Some(ParseIntervalError::ParseIntError("foo".into()))
+)]
+#[case::invalid_number(
+    "interval two days",
+    Some(ParseIntervalError::ParseIntError("two".into()))
+)]
+#[case::unsupported_unit(
+    "interval 1 fortnight",
+    Some(ParseIntervalError::UnknownUnit("fortnight".into()))
+)]
+#[case::empty("", Some(ParseIntervalError::NotAnInterval("".into())))]
+#[case::negative(
+    "interval -1 day",
+    Some(ParseIntervalError::NegativeInterval("interval -1 day".into()))
+)]
+#[case::calendar_months(
+    "interval 1 month", Some(ParseIntervalError::UnsupportedInterval("interval 1 month".into()))
+)]
+#[case::unicode_separator(
+    "interval 1\u{a0}day", Some(ParseIntervalError::ParseIntError("1\u{a0}day".into()))
+)]
+#[case::day_component_overflow(
+    "interval 2147483648 days",
+    Some(ParseIntervalError::UnsupportedInterval("interval 2147483648 days".into()))
+)]
+#[case::fractional_microseconds(
+    "interval 0.1 microseconds",
+    Some(ParseIntervalError::UnsupportedInterval("interval 0.1 microseconds".into()))
+)]
+#[case::nanoseconds_with_trailing_garbage(
+    "interval 1 day 1 nanosecond foo", Some(ParseIntervalError::ParseIntError("foo".into()))
+)]
+#[case::valid_control("interval 7 days", None)]
+#[case::valid_compound_nanoseconds("interval 1 day 1 nanosecond", None)]
+#[case::valid_signed_nanoseconds("1 microsecond -999 nanoseconds", None)]
+#[case::valid_fractional_seconds("interval 0.0000011 seconds", None)]
+#[case::valid_large_weeks("interval 100000000 weeks", None)]
+#[tokio::test]
+async fn snapshot_and_history_validate_retention_properties(
+    #[values(
+        "delta.deletedFileRetentionDuration",
+        "delta.logRetentionDuration",
+        "delta.setTransactionRetentionDuration"
+    )]
+    key: &str,
+    #[case] value: &str,
+    #[case] reason: Option<ParseIntervalError>,
+) -> DeltaResult<()> {
+    // GIVEN: valid CDF-enabled metadata at v0, followed by a replacement retention value at v1
+    let (store, engine, table_url) = engine_store_setup("invalid_retention", None);
+    let engine = Arc::new(engine);
+    let protocol = json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 4}});
+    let schema_string =
+        to_string(&schema_ref! { nullable "id": INTEGER }).map_err(KernelError::from)?;
+    let mut metadata = json!({
+        "metaData": {
+            "id": "invalid-retention",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema_string,
+            "partitionColumns": [],
+            "configuration": {"delta.enableChangeDataFeed": "true"},
+        }
+    });
+    metadata["metaData"]["configuration"][key] = json!("interval 30 days");
+    add_commit(
+        table_url.as_str(),
+        store.as_ref(),
+        0,
+        format!("{protocol}\n{metadata}"),
+    )
+    .await?;
+    metadata["metaData"]["configuration"][key] = json!(value);
+    add_commit(table_url.as_str(), store.as_ref(), 1, metadata.to_string()).await?;
+
+    // WHEN: callers open v1 as latest, time travel to it, or refresh a valid cached snapshot
+    let base = Snapshot::builder_for(table_url.as_str())
+        .at_version(0)
+        .build(engine.as_ref())?;
+    let latest = Snapshot::builder_for(table_url.as_str()).build(engine.as_ref());
+    let explicit = Snapshot::builder_for(table_url.as_str())
+        .at_version(1)
+        .build(engine.as_ref());
+    let refreshed = Snapshot::builder_from(base.clone()).build(engine.as_ref());
+
+    // THEN: every invalid load preserves its typed parser diagnostic. Valid controls open.
+    let expected = reason.map(|reason| ParseIntervalError::InvalidProperty {
+        key: key.into(),
+        value: value.into(),
+        source: Box::new(reason),
+    });
+    for result in [latest, explicit, refreshed] {
+        if let Some(expected) = &expected {
+            let error = result.expect_err("snapshot accepted an invalid retention interval");
+            let Error::Kernel(kernel_error) = &error else {
+                panic!("unexpected snapshot error: {error}");
+            };
+            let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace()
+            else {
+                panic!("unexpected snapshot error: {error}");
+            };
+            assert_eq!(parse_error, expected);
+        } else {
+            assert_eq!(result?.metadata_configuration()[key], value);
+        }
+    }
+
+    // WHEN: a newer metadata commit repairs the property
+    metadata["metaData"]["configuration"][key] = json!("interval 30 days");
+    add_commit(table_url.as_str(), store.as_ref(), 2, metadata.to_string()).await?;
+
+    // THEN: latest and refreshed snapshots open the repair while retaining the malformed history
+    for result in [
+        Snapshot::builder_for(table_url.as_str()).build(engine.as_ref()),
+        Snapshot::builder_from(base).build(engine.as_ref()),
+    ] {
+        let snapshot = result?;
+        assert_eq!(snapshot.version(), 2);
+        assert_eq!(snapshot.metadata_configuration()[key], "interval 30 days");
+    }
+    let scan = TableChanges::try_new(table_url.as_str(), engine.as_ref(), 0, Some(2))?
+        .into_scan_builder()
+        .build()?;
+    let range = CommitRange::builder_for(table_url.as_str(), 0)
+        .with_end_version(2)
+        .build(engine.as_ref())?;
+
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    let summary_engine = DelegatingEngine::new(engine.clone())
+        .with_plan_executor(Arc::new(SyncPlanExecutor::new(Some(store.clone()))));
+
+    // WHEN: each historical API consumes v0..v2, including the intermediate metadata
+    let results = [
+        (
+            "CDF",
+            scan.execute(engine.clone())
+                .and_then(|mut batches| batches.try_for_each(|batch| batch.map(|_| ()))),
+        ),
+        (
+            "commit actions",
+            range
+                .commits(engine.clone(), None, &[DeltaAction::Metadata])
+                .and_then(|mut commits| commits.try_for_each(|commit| commit.map(|_| ()))),
+        ),
+        #[cfg(feature = "declarative-cdf-in-dev")]
+        (
+            "commit summaries",
+            range.commit_summaries(&summary_engine, None).map(|_| ()),
+        ),
+    ];
+
+    // THEN: malformed v1 fails history processing. Fully valid histories succeed.
+    for (operation, result) in results {
+        if let Some(expected) = &expected {
+            let error = result.expect_err("history accepted a malformed retention property");
+            let Error::Kernel(kernel_error) = &error else {
+                panic!("unexpected {operation} error: {error}");
+            };
+            let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace()
+            else {
+                panic!("unexpected {operation} error: {error}");
+            };
+            assert_eq!(parse_error, expected, "{operation}");
+        } else {
+            result?;
+        }
     }
     Ok(())
 }

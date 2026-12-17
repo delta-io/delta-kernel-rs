@@ -356,6 +356,30 @@ fn staged_commit_log_paths(versions: &[Version]) -> Vec<ParsedLogPath> {
 }
 
 #[rstest]
+#[case::start_above_max(Some(11), None, &[9, 10], Some("Requested version 11 exceeds"))]
+#[case::empty_tail_start_above_max(Some(11), None, &[], Some("Requested version 11 exceeds"))]
+#[case::tail_below_max(Some(3), None, &[7, 8, 9], Some("does not match max catalog version"))]
+#[case::tail_at_max(Some(3), None, &[9, 10], None)]
+#[case::empty_tail(Some(3), None, &[], None)]
+#[case::time_travel_covered(None, Some(3), &[7, 8, 9], None)]
+#[case::time_travel_uncovered(None, Some(10), &[7, 8, 9], Some("less than requested version"))]
+fn catalog_tail_validates_start_and_target_independently(
+    #[case] start_version: Option<Version>,
+    #[case] requested_version: Option<Version>,
+    #[case] versions: &[Version],
+    #[case] expected_error: Option<&str>,
+) {
+    let tail = staged_commit_log_paths(versions);
+    let result =
+        validate_catalog_managed_log_tail(start_version, requested_version, Some(10), &tail);
+    if let Some(message) = expected_error {
+        assert_result_error_with_message(result, message);
+    } else {
+        result.unwrap();
+    }
+}
+
+#[rstest]
 #[case::empty(vec![], false, Some(0))]
 #[case::version_zero(vec![0], false, Some(0))]
 #[case::different_sizes(vec![7, 13, 29], false, Some(49))]
@@ -6447,15 +6471,9 @@ fn test_commit_phase_processes_commits() -> Result<()> {
         assert!(is_log_batch);
 
         let record_batch = actions.try_into_record_batch()?;
-        let add = record_batch.column_by_name("add").unwrap();
-        let add_struct = add.as_any().downcast_ref::<StructArray>().unwrap();
+        let add_struct = test_utils::get_column!(record_batch, "add", StructArray);
 
-        let path = add_struct
-            .column_by_name("path")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let path = test_utils::get_column!(add_struct, "path", StringArray);
 
         let batch_paths = path.iter().flatten().map(ToString::to_string).collect_vec();
         file_paths.extend(batch_paths);
