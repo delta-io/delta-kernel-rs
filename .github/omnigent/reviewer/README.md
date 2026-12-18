@@ -201,9 +201,8 @@ the job instead of posting a comment. The Actions log records each step.
 ## Kaptain Kernel Classification
 
 The [rubric](../classifier/rubric.py) assesses the whole change separately from the work
-that remains. A settled change can still require two reviewers. The caller provides the
-evidence, a model function, the author's write access and the number of changed lines.
-No workflow invokes the classifier.
+that remains. A settled change can still require two reviewers. The [assessor](../classifier/assess.py) reads the
+PR and saves an assessment when invoked explicitly. No workflow invokes it.
 
 If the change includes golden files, [summarize_tests](../classifier/golden.py) asks for
 a finding per test fragment. Python checks coverage and extracts quotes from the supplied
@@ -247,6 +246,33 @@ A dash means that row never calls for that count under the defaults.
 The size row uses additions plus deletions before test summaries. A replacement counts
 twice. A pure rename adds zero. Unverified access requires at least one reviewer even if
 the configured minimum for authors without write access is zero.
+
+### Read-only assessment
+
+The assessor compares the verified head with the [review base](#pr-change-patch-and-stacked-prs).
+It matches each file to its diff section, checks additions and deletions, and links removed
+or renamed paths to the merge base. Missing patches, binary changes and comparisons at
+GitHub's file limit leave the count unavailable. The model receives applicable guidance
+from the trusted checkout and human discussion, including replies to bots. Command-only
+comments and bot messages stay out of the assessment.
+
+The [artifact reader](../classifier/record.py) accepts history from a matching default-branch
+verdict run and attempt. The report's `run` orders publications. Its `source` identifies the
+artifact to try. Missing or invalid history means a fresh assessment. The revision, scope,
+diff, guidance, discussion, citation sources, model and rubric must match to reuse the answer.
+A human correction can change every judgment. An edit to a comment counts even if its URL
+stays the same.
+
+Every assessment checks the author's permission in the target repository. Only `write`,
+`maintain` and `admin` qualify for zero under the default policy. Reuse avoids model calls
+and still applies the current policy and permissions.
+
+The assessor starts a 13-minute budget at startup. Each model call gets at most 300 seconds
+or the time left, whichever is shorter. The versioned `assessment.json` binds the result
+to the PR, revision, workflow run and attempt. If the answer exceeds the saved record limit,
+the assessor saves a compact failure. An invalid current artifact yields an unavailable
+count. A superseded attempt signals `skip=true`. Unreadable publication order stops the
+assessment with a diagnostic in the Actions summary.
 
 ## Components
 
