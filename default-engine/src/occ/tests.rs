@@ -595,6 +595,31 @@ fn set_isolation_level(url: &Url, level: &str) {
     futures::executor::block_on(add_commit(url.as_str(), &store, latest + 1, body)).unwrap();
 }
 
+/// The `rowIdHighWaterMark` of the row-tracking domain that commit `version` writes.
+fn row_id_high_water_mark(url: &Url, version: Version) -> i64 {
+    let domains = read_actions_from_commit(url, version, "domainMetadata").unwrap();
+    let domain = domains
+        .iter()
+        .find(|domain| domain["domain"] == "delta.rowTracking")
+        .unwrap();
+    let configuration: Value =
+        serde_json::from_str(domain["configuration"].as_str().unwrap()).unwrap();
+    configuration["rowIdHighWaterMark"].as_i64().unwrap()
+}
+
+/// The `baseRowId` of the add action of `path` in commit `version`.
+fn base_row_id(url: &Url, version: Version, path: &str) -> i64 {
+    let adds = read_actions_from_commit(url, version, "add").unwrap();
+    let add = adds.iter().find(|add| add["path"] == path).unwrap();
+    add["baseRowId"].as_i64().unwrap()
+}
+
+/// The `inCommitTimestamp` of commit `version`.
+fn in_commit_timestamp(url: &Url, version: Version) -> i64 {
+    let commit_info = read_actions_from_commit(url, version, "commitInfo").unwrap();
+    commit_info[0]["inCommitTimestamp"].as_i64().unwrap()
+}
+
 // === Winners that the committer cannot list ===
 
 #[test]
