@@ -96,7 +96,9 @@ fn reads_commit_info_keys_outside_kernel_schema() -> KernelResult<(), Box<dyn Er
         nullable "readVersion": LONG,
     };
 
-    let actions = [DeltaAction::CommitInfo(Some(schema))];
+    let actions = [DeltaAction::CommitInfo {
+        read_schema: Some(schema),
+    }];
     let mut commits = range.commits(engine.clone(), None, &actions)?;
     let commit = commits.next().ok_or("no commit")??;
     let mut batches = commit.get_actions(engine.as_ref())?;

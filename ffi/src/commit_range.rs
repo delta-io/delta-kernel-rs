@@ -319,7 +319,7 @@ impl From<DeltaAction> for KernelDeltaAction {
             DeltaAction::RemoveAction => KernelDeltaAction::Remove,
             DeltaAction::MetadataAction => KernelDeltaAction::Metadata,
             DeltaAction::ProtocolAction => KernelDeltaAction::Protocol,
-            DeltaAction::CommitInfoAction => KernelDeltaAction::CommitInfo(None),
+            DeltaAction::CommitInfoAction => KernelDeltaAction::CommitInfo { read_schema: None },
             DeltaAction::CdcAction => KernelDeltaAction::Cdc,
             DeltaAction::DomainMetadataAction => KernelDeltaAction::DomainMetadata,
             DeltaAction::SetTxnAction => KernelDeltaAction::SetTxn,
@@ -1019,7 +1019,7 @@ mod tests {
     #[case(DeltaAction::RemoveAction, KernelDeltaAction::Remove)]
     #[case(DeltaAction::MetadataAction, KernelDeltaAction::Metadata)]
     #[case(DeltaAction::ProtocolAction, KernelDeltaAction::Protocol)]
-    #[case(DeltaAction::CommitInfoAction, KernelDeltaAction::CommitInfo(None))]
+    #[case(DeltaAction::CommitInfoAction, KernelDeltaAction::CommitInfo { read_schema: None })]
     #[case(DeltaAction::CdcAction, KernelDeltaAction::Cdc)]
     #[case(DeltaAction::DomainMetadataAction, KernelDeltaAction::DomainMetadata)]
     #[case(DeltaAction::SetTxnAction, KernelDeltaAction::SetTxn)]

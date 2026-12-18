@@ -355,8 +355,10 @@ fn action_to_field(action: &DeltaAction) -> StructField {
             DeltaAction::Remove => &REMOVE_FIELD,
             DeltaAction::Metadata => &METADATA_FIELD,
             DeltaAction::Protocol => &PROTOCOL_FIELD,
-            DeltaAction::CommitInfo(None) => &COMMIT_INFO_FIELD,
-            DeltaAction::CommitInfo(Some(schema)) => {
+            DeltaAction::CommitInfo { read_schema: None } => &COMMIT_INFO_FIELD,
+            DeltaAction::CommitInfo {
+                read_schema: Some(schema),
+            } => {
                 caller_commit_info = StructField::nullable(COMMIT_INFO_NAME, schema.clone());
                 &caller_commit_info
             }
@@ -429,9 +431,9 @@ mod tests {
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::RowVisitor;
     use crate::object_store::memory::InMemory;
-    use crate::schema::schema_ref;
     #[cfg(feature = "declarative-cdf-in-dev")]
     use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
+    use crate::schema::{DUPLICATE_FIELD_NAME_ERROR_PREFIX, schema_ref};
     use crate::table_properties::ParseIntervalError;
     use crate::unit_test_utils::TestCancellationToken;
     use crate::utils::FoldWithOption as _;
@@ -610,7 +612,11 @@ mod tests {
             .unwrap();
 
         let mut commit_iter = range
-            .commits(engine.clone(), None, &[DeltaAction::CommitInfo(None)])
+            .commits(
+                engine.clone(),
+                None,
+                &[DeltaAction::CommitInfo { read_schema: None }],
+            )
             .unwrap();
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
         let mut batches = commit.get_actions(engine.as_ref()).unwrap();
@@ -656,12 +662,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_commits_read_commit_info_with_caller_schema() {
-        // GIVEN: v=0 records keys that kernel does not read. v=1 lacks `userId` and
-        // `pipeline.runId`, which the caller declares not null.
+        // GIVEN: v=0 records keys that kernel does not read. v=1 lacks them, and the caller
+        // declares `userId` not null.
         let v0 = r#"{"commitInfo":{"inCommitTimestamp":700000,"timestamp":0,"operation":"WRITE","userId":"42","pipeline":{"runId":17}}}"#;
         let v0 = format!("{v0}\n{ICT_PROTOCOL_LINE}\n{ICT_METADATA_ENABLED}");
-        let v1 = r#"{"commitInfo":{"inCommitTimestamp":700001,"timestamp":0,"pipeline":{}}}"#;
-        let (engine, table_root) = engine_with_commits(&[(0, v0.as_str()), (1, v1)]).await;
+        let v1 = commit_info_with_ict(700_001);
+        let (engine, table_root) = engine_with_commits(&[(0, v0.as_str()), (1, v1.as_str())]).await;
         let range = CommitRange::builder_for(table_root, 0)
             .with_end_version(1)
             .build(engine.as_ref())
@@ -673,7 +679,9 @@ mod tests {
         };
 
         // WHEN: the caller reads commitInfo with its own schema.
-        let actions = [DeltaAction::CommitInfo(Some(schema))];
+        let actions = [DeltaAction::CommitInfo {
+            read_schema: Some(schema),
+        }];
         let commits = range
             .commits(engine.clone(), None, &actions)
             .unwrap()
@@ -688,12 +696,44 @@ mod tests {
         assert_eq!(first.column_names(), ["operation", "userId", "pipeline"]);
         assert_eq!(first.column(0).as_string::<i32>().value(0), "WRITE");
         assert_eq!(first.column(1).as_string::<i32>().value(0), "42");
-        let run_id = first.column(2).as_struct().column(0).clone();
+        let run_id = first.column(2).as_struct().column(0);
         assert_eq!(run_id.as_primitive::<Int64Type>().value(0), 17);
         let second = single_commit_info_batch(&commits[1], engine.as_ref());
-        assert!(second.column(0).is_null(0));
+        assert_eq!(second.column(0).as_string::<i32>().value(0), "WRITE");
         assert!(second.column(1).is_null(0));
-        assert!(second.column(2).as_struct().column(0).is_null(0));
+        assert!(second.column(2).is_null(0));
+    }
+
+    #[tokio::test]
+    async fn test_commits_caller_schema_unconvertible_value_fails_commit_batches() {
+        // GIVEN: a commit whose `operation` is a string that is not a number.
+        let commit = commit_info_with_ict(700_000);
+        let commit = format!("{commit}\n{ICT_PROTOCOL_LINE}\n{ICT_METADATA_ENABLED}");
+        let (engine, table_root) = engine_with_commits(&[(0, commit.as_str())]).await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(0)
+            .build(engine.as_ref())
+            .unwrap();
+        let schema = schema_ref! { nullable "operation": LONG };
+
+        // WHEN: the caller reads `operation` as a number, and the protocol with it.
+        let actions = [
+            DeltaAction::CommitInfo {
+                read_schema: Some(schema),
+            },
+            DeltaAction::Protocol,
+        ];
+        let commits = range
+            .commits(engine.clone(), None, &actions)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        // THEN: the commit keeps its timestamp, and its batch fails with the protocol in it.
+        assert_eq!(commits[0].timestamp(), 700_000);
+        let mut batches = commits[0].get_actions(engine.as_ref()).unwrap();
+        let batch = batches.next().expect("commit action batch");
+        assert_result_error_with_message(batch.map(|_| ()), "whilst decoding field 'operation'");
     }
 
     #[test]
@@ -701,11 +741,16 @@ mod tests {
         let (range, engine, anchor_snapshot) = open_test_range_at(0);
         let schema = schema_ref! { nullable "operation": STRING };
         let actions = [
-            DeltaAction::CommitInfo(None),
-            DeltaAction::CommitInfo(Some(schema)),
+            DeltaAction::CommitInfo { read_schema: None },
+            DeltaAction::CommitInfo {
+                read_schema: Some(schema),
+            },
         ];
         let result = range.commits(engine, Some(anchor_snapshot), &actions);
-        assert_result_error_with_message(result.map(|_| ()), "'commitInfo'");
+        assert_result_error_with_message(
+            result.map(|_| ()),
+            &format!("{DUPLICATE_FIELD_NAME_ERROR_PREFIX}: 'commitInfo'"),
+        );
     }
 
     #[tokio::test]
@@ -736,7 +781,11 @@ mod tests {
             .unwrap();
 
         let mut commit_iter = range
-            .commits(engine.clone(), None, &[DeltaAction::CommitInfo(None)])
+            .commits(
+                engine.clone(),
+                None,
+                &[DeltaAction::CommitInfo { read_schema: None }],
+            )
             .unwrap();
 
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
@@ -815,7 +864,10 @@ mod tests {
             .commits(
                 engine.clone(),
                 None,
-                &[DeltaAction::CommitInfo(None), DeltaAction::Add],
+                &[
+                    DeltaAction::CommitInfo { read_schema: None },
+                    DeltaAction::Add,
+                ],
             )
             .unwrap();
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
@@ -1212,7 +1264,7 @@ mod tests {
     )]
     #[case::skip_when_neither_pm(
         vec![(0u64, r#"{"commitInfo":{"timestamp":1000,"operation":"WRITE"}}"#.to_string())],
-        &[DeltaAction::CommitInfo(None)],
+        &[DeltaAction::CommitInfo { read_schema: None }],
         false,
     )]
     #[tokio::test]

@@ -23,12 +23,16 @@ pub enum DeltaAction {
     Remove,
     Metadata,
     Protocol,
-    /// `None` reads the `commitInfo` keys that kernel writes, such as `operation`. `Some(schema)`
-    /// reads the fields of `schema` instead. Every field is read as nullable, so a key that the
-    /// commit lacks reads as null. A value whose JSON type differs from its field fails
-    /// [`CommitAction::get_actions`] for that commit, other requested actions included. `schema`
-    /// does not affect [`CommitAction::timestamp`].
-    CommitInfo(Option<SchemaRef>),
+    CommitInfo {
+        /// `None` reads the `commitInfo` keys that kernel writes, such as `operation`.
+        /// `Some(schema)` reads the fields of `schema` instead. Every field is read as nullable,
+        /// so a key that the commit lacks reads as null. The engine's JSON reader decodes the
+        /// values and may coerce a primitive to `STRING`. A value that it cannot convert to the
+        /// type of its field makes the batches of [`CommitAction::get_actions`] yield an error
+        /// for that commit, other requested actions included. `read_schema` does not affect
+        /// [`CommitAction::timestamp`].
+        read_schema: Option<SchemaRef>,
+    },
     Cdc,
     DomainMetadata,
     SetTxn,
