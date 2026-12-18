@@ -82,3 +82,118 @@ fn reads_all_commits_in_requested_order(
 
     Ok(())
 }
+
+// === CommitAction::protocol / CommitAction::metadata ===
+
+const CARRIED_PROTOCOL: &str = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#;
+
+fn carried_metadata_line(retention: Option<&str>) -> String {
+    let configuration = match retention {
+        Some(value) => format!(r#"{{"delta.logRetentionDuration":"{value}"}}"#),
+        None => "{}".to_string(),
+    };
+    format!(
+        r#"{{"metaData":{{"id":"carried","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{{\"type\":\"struct\",\"fields\":[{{\"name\":\"value\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{{}}}}]}}","partitionColumns":[],"configuration":{configuration},"createdTime":1}}}}"#
+    )
+}
+
+/// A table whose log is: v0 protocol + metadata; v1 a commit with neither; v2 a metadata that
+/// lowers the log retention; v3 a metadata that restores v0's.
+fn write_carried_table(dir: &std::path::Path) -> std::io::Result<()> {
+    let log = dir.join("_delta_log");
+    std::fs::create_dir_all(&log)?;
+    let commit_info = |v: u64| {
+        format!(
+            r#"{{"commitInfo":{{"timestamp":{},"operation":"WRITE"}}}}"#,
+            1000 + v
+        )
+    };
+    let write = |v: u64, lines: Vec<String>| {
+        std::fs::write(log.join(format!("{v:020}.json")), lines.join("\n") + "\n")
+    };
+    write(
+        0,
+        vec![
+            commit_info(0),
+            CARRIED_PROTOCOL.to_string(),
+            carried_metadata_line(None),
+        ],
+    )?;
+    write(1, vec![commit_info(1)])?;
+    write(
+        2,
+        vec![
+            commit_info(2),
+            carried_metadata_line(Some("interval 2 hours")),
+        ],
+    )?;
+    write(3, vec![commit_info(3), carried_metadata_line(None)])?;
+    Ok(())
+}
+
+/// An unseeded ascending range carries a protocol or metadata only from the first commit of the
+/// range that holds one, so a connector can tell that a commit changed the table's metadata, and
+/// that a later commit reverted it, without reading any action itself.
+#[test]
+fn unseeded_range_exposes_carried_protocol_and_metadata() -> KernelResult<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    write_carried_table(dir.path())?;
+    let url = Url::from_directory_path(dir.path()).map_err(|()| "url")?;
+    let engine = create_default_engine(&url)?;
+    let planned = Snapshot::builder_for(url.as_str())
+        .at_version(0)
+        .build(engine.as_ref())?;
+    let planned_metadata = planned.metadata().clone();
+
+    let range = CommitRange::builder_for(url.as_str(), 1)
+        .with_end_version(3)
+        .build(engine.as_ref())?;
+    let actions = [DeltaAction::Metadata, DeltaAction::Protocol];
+    let commits = range
+        .commits(engine.clone(), None, &actions)?
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        commits
+            .iter()
+            .map(CommitAction::version)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    // v1 holds neither action, and no earlier commit of the range does.
+    assert!(commits[0].protocol().is_none());
+    assert!(commits[0].metadata().is_none());
+    // v2 changes the metadata: it is carried, and differs from the planned snapshot's.
+    assert!(commits[1].protocol().is_none());
+    assert!(commits[1].metadata().is_some());
+    assert_ne!(commits[1].metadata(), Some(&planned_metadata));
+    // v3 restores it: the end state equals the planned one, the intermediate state did not.
+    assert_eq!(commits[2].metadata(), Some(&planned_metadata));
+    Ok(())
+}
+
+/// A seeded range carries the seed snapshot's protocol and metadata until a commit replaces them.
+#[test]
+fn seeded_range_carries_the_seed_snapshot_state() -> KernelResult<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    write_carried_table(dir.path())?;
+    let url = Url::from_directory_path(dir.path()).map_err(|()| "url")?;
+    let engine = create_default_engine(&url)?;
+    let seed = Snapshot::builder_for(url.as_str())
+        .at_version(1)
+        .build(engine.as_ref())?;
+    let seed_protocol = seed.protocol().clone();
+    let seed_metadata = seed.metadata().clone();
+
+    let range = CommitRange::builder_for(url.as_str(), 1)
+        .with_end_version(2)
+        .build(engine.as_ref())?;
+    let commits = range
+        .commits(engine.clone(), Some(seed), &[DeltaAction::Metadata])?
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(commits[0].protocol(), Some(&seed_protocol));
+    assert_eq!(commits[0].metadata(), Some(&seed_metadata));
+    assert_eq!(commits[1].protocol(), Some(&seed_protocol));
+    assert_ne!(commits[1].metadata(), Some(&seed_metadata));
+    Ok(())
+}

@@ -11,13 +11,14 @@ use bytes::Bytes;
 use derive_more::Constructor;
 use url::Url;
 
-use crate::cancellation::check_cancelled;
+use crate::cancellation::{CancellableIterator, check_cancelled};
 #[cfg(feature = "declarative-plans")]
 use crate::plans::PlanExecutor;
 use crate::{
     CancellationTokenRef, Engine, EngineData, EvaluationHandler, FileDataReadResultIterator,
     FileMeta, FileSize, FileSlice, FilteredEngineData, JsonHandler, KernelResult,
-    KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef, SchemaRef, StorageHandler,
+    KernelResultIterator, LogFile, ParquetFooter, ParquetHandler, PredicateRef, ReferenceKind,
+    SchemaRef, StorageHandler,
 };
 
 /// An engine adapter that supplies a default cancellation token to storage, JSON, and
@@ -168,6 +169,11 @@ impl StorageHandler for ReadHandler<dyn StorageHandler> {
             -> KernelResult<Bytes>;
     }
 
+    /// Checks a reference without applying read cancellation.
+    fn check_reference(&self, kind: ReferenceKind, raw: &str, resolved: &Url) -> KernelResult<()> {
+        self.inner.check_reference(kind, raw, resolved)
+    }
+
     /// Returns file metadata after checking the default token for cancellation.
     ///
     /// `StorageHandler::head` accepts no cancellation token, so this wrapper cannot
@@ -195,6 +201,21 @@ impl JsonHandler for ReadHandler<dyn JsonHandler> {
         fn read_json_files, read_json_files_with_cancellation(
             files: &[FileMeta], schema: SchemaRef, predicate: Option<PredicateRef>,
         ) -> KernelResult<FileDataReadResultIterator>;
+    }
+
+    /// Reads log JSON through the original handler, applying the default read token.
+    fn read_json_log_files(
+        &self,
+        files: &[LogFile],
+        schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        check_cancelled(Some(&self.cancellation_token))?;
+        let iter = self.inner.read_json_log_files(files, schema, predicate)?;
+        Ok(Box::new(CancellableIterator::new(
+            iter,
+            Some(self.cancellation_token.clone()),
+        )))
     }
 
     forward_methods! {

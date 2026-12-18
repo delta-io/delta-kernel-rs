@@ -1663,11 +1663,70 @@ pub(crate) fn to_json_bytes(
     let builder = WriterBuilder::new().with_encoder_factory(Arc::new(NullValueMapEncoderFactory));
     let mut writer = builder.build::<_, LineDelimited>(Vec::new());
     for chunk in data {
-        let batch = filter_to_record_batch(chunk?)?;
+        let batch = without_dictionaries(filter_to_record_batch(chunk?)?)?;
         writer.write(&batch)?;
     }
     writer.finish()?;
     Ok(writer.into_inner())
+}
+
+/// Casts dictionary-encoded columns, at any nesting depth, to their value types.
+///
+/// The JSON writer writes a value, not its dictionary encoding, and does not accept dictionary map
+/// keys, so dictionary columns read from a checkpoint are decoded before writing.
+fn without_dictionaries(batch: RecordBatch) -> KernelResult<RecordBatch> {
+    fn has_dictionary(data_type: &ArrowDataType) -> bool {
+        match data_type {
+            ArrowDataType::Dictionary(..) => true,
+            ArrowDataType::Struct(fields) => fields.iter().any(|f| has_dictionary(f.data_type())),
+            ArrowDataType::List(field)
+            | ArrowDataType::LargeList(field)
+            | ArrowDataType::ListView(field)
+            | ArrowDataType::LargeListView(field)
+            | ArrowDataType::Map(field, _) => has_dictionary(field.data_type()),
+            _ => false,
+        }
+    }
+    fn decoded(data_type: &ArrowDataType) -> ArrowDataType {
+        let field = |f: &ArrowField| f.clone().with_data_type(decoded(f.data_type()));
+        match data_type {
+            ArrowDataType::Dictionary(_, values) => decoded(values),
+            ArrowDataType::Struct(fields) => {
+                ArrowDataType::Struct(fields.iter().map(|f| field(f)).collect())
+            }
+            ArrowDataType::List(f) => ArrowDataType::List(Arc::new(field(f))),
+            ArrowDataType::LargeList(f) => ArrowDataType::LargeList(Arc::new(field(f))),
+            ArrowDataType::ListView(f) => ArrowDataType::ListView(Arc::new(field(f))),
+            ArrowDataType::LargeListView(f) => ArrowDataType::LargeListView(Arc::new(field(f))),
+            ArrowDataType::Map(f, sorted) => ArrowDataType::Map(Arc::new(field(f)), *sorted),
+            other => other.clone(),
+        }
+    }
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| has_dictionary(f.data_type()))
+    {
+        return Ok(batch);
+    }
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+        if has_dictionary(field.data_type()) {
+            let target = decoded(field.data_type());
+            columns.push(crate::arrow::compute::cast(column, &target)?);
+            fields.push(field.as_ref().clone().with_data_type(target));
+        } else {
+            columns.push(column.clone());
+            fields.push(field.as_ref().clone());
+        }
+    }
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ));
+    Ok(RecordBatch::try_new(schema, columns)?)
 }
 
 /// Applies post-processing to data read from a JSON file. Inserts synthesized metadata columns
