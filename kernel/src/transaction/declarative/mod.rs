@@ -42,11 +42,11 @@ impl<S> Transaction<S, Declarative> {
     /// for the duration of the transaction (see [`Declarative`]). The engine also reads the table
     /// metadata needed to prepare the commit.
     ///
-    /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
-    /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
-    /// and connector-supplied `EngineData` commit info are unsupported.
-    // TODO: Make this public once all required pre-commit validations are implemented.
-    #[cfg_attr(not(test), allow(dead_code))] // No production callers until validation is complete.
+    /// When available, the post-commit snapshot retains the committed log without updating CRC
+    /// statistics.
+    /// Metadata reads may replay the log when the snapshot cannot answer from cached state.
+    /// Deletion-vector updates, adaptive metadata, and connector-supplied `EngineData` commit info
+    /// are unsupported.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -70,7 +70,7 @@ impl<S> Transaction<S, Declarative> {
         ),
         err
     )]
-    pub(crate) fn commit_declarative(
+    pub fn commit_declarative(
         self,
         engine: &dyn Engine,
         committer: &dyn Committer,
@@ -176,7 +176,7 @@ impl<S> Transaction<S, Declarative> {
         _executor: &dyn PlanExecutor,
     ) -> KernelResult<Option<FileStatsDelta>> {
         // TODO: Compute declarative file statistics for CRC updates and enable the report field
-        // on the commit span. A post-commit snapshot requires these statistics.
+        // on the commit span.
         Ok(None)
     }
 
@@ -1003,56 +1003,109 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn successful_commits_return_maintenance_counts_without_a_snapshot() -> Result<()> {
-        // GIVEN: A declarative create-table transaction with no staged data files.
+    #[rstest]
+    fn successful_commits_return_maintenance_counts_and_snapshots(
+        #[values(false, true)] with_base_crc: bool,
+    ) -> Result<()> {
+        // GIVEN: An empty create-table transaction in a mode that does or does not produce a CRC.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let engine = SyncEngine::new();
-        let txn = create_table(
+        let executor = Arc::new(SyncPlanExecutor::default());
+        let engine =
+            DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
+        let builder = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
             "test-engine",
             true,
         )
-        .with_execution_mode::<Declarative>()
-        .build(&engine)?;
+        .with_transaction_id("app", 0);
 
         // WHEN: The create-table transaction commits.
-        let committed = txn
-            .commit_declarative(&engine, &FileSystemCommitter)?
-            .unwrap_committed();
+        let committed = if with_base_crc {
+            builder
+                .build(&engine)?
+                .commit(&engine, &FileSystemCommitter)?
+                .unwrap_committed()
+        } else {
+            builder
+                .with_execution_mode::<Declarative>()
+                .build(&engine)?
+                .commit_declarative(&engine, &FileSystemCommitter)?
+                .unwrap_committed()
+        };
 
-        // THEN: The result has initial maintenance counts and no post-commit snapshot.
+        // THEN: The result has initial maintenance counts and a readable post-commit snapshot.
         assert_eq!(committed.commit_version(), 0);
-        assert!(committed.post_commit_snapshot().is_none());
+        let snapshot = committed.post_commit_snapshot().unwrap().clone();
+        assert_eq!(snapshot.version(), 0);
+        assert!(snapshot.is_built_as_latest());
+        assert_eq!(snapshot.crc_at_version().is_some(), with_base_crc);
+        let base_crc = snapshot.base_crc().cloned();
+        assert_eq!(
+            snapshot.reader().get_app_id_version("app", &engine)?,
+            Some(0)
+        );
         assert_eq!(committed.post_commit_stats().commits_since_checkpoint, 1);
         assert_eq!(
             committed.post_commit_stats().commits_since_log_compaction,
             1
         );
 
-        // GIVEN: A declarative update built from the persisted table's snapshot.
-        let snapshot =
-            crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
+        // GIVEN: A declarative append built directly from the returned snapshot.
         let expected_checkpoint_count = snapshot.log_segment().commits_since_checkpoint() + 1;
         let expected_compaction_count = snapshot
             .log_segment()
             .commits_since_log_compaction_or_checkpoint()
             + 1;
         let expected_version = snapshot.version() + 1;
-        let txn = snapshot
+        let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_transaction_id("app", 1)
             .with_execution_mode::<Declarative>()
             .build(&engine)?;
+        let schema = schema_ref! {
+            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+            nullable "stats": (txn.stats_schema()?),
+        };
+        txn.stage_file_additions_ref(stage_rows(
+            &executor,
+            schema,
+            [json!({
+                "path": "a.parquet", "partitionValues": {}, "size": 10,
+                "modificationTime": 100, "stats": {"numRecords": 1},
+            })],
+        )?)?;
 
         // WHEN: The existing-table transaction commits.
         let committed = txn
             .commit_declarative(&engine, &FileSystemCommitter)?
             .unwrap_committed();
 
-        // THEN: Both maintenance counts advance from the read snapshot, without returning one.
+        // THEN: The snapshot sees the new file and transaction without serving stale CRC stats.
         assert_eq!(committed.commit_version(), expected_version);
-        assert!(committed.post_commit_snapshot().is_none());
+        let snapshot = committed.post_commit_snapshot().unwrap();
+        assert_eq!(snapshot.version(), expected_version);
+        assert!(snapshot.is_built_as_latest());
+        assert_eq!(
+            snapshot.reader().get_app_id_version("app", &engine)?,
+            Some(1)
+        );
+        assert!(snapshot.get_file_stats_if_present().is_none());
+        match (snapshot.base_crc(), base_crc.as_ref()) {
+            (Some(actual), Some(expected)) => assert!(Arc::ptr_eq(actual, expected)),
+            (None, None) => (),
+            _ => panic!("post-commit snapshot must retain the base CRC"),
+        }
+        let mut num_files = 0;
+        for metadata in snapshot
+            .clone()
+            .scan_builder()
+            .build()?
+            .scan_metadata(&engine)?
+        {
+            num_files += metadata?.scan_files.apply_selection_vector()?.len();
+        }
+        assert_eq!(num_files, 1);
         assert_eq!(
             committed.post_commit_stats().commits_since_checkpoint,
             expected_checkpoint_count,
