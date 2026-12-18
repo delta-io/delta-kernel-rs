@@ -39,7 +39,8 @@ const CHECKPOINT_ACTION_KINDS: &[&str] = &[
 /// checkpoint holds reconciled state, so `remove` rows are never produced.
 ///
 /// `stats_request` asks for the Delta stats to read from the content tree's `content_stats` as
-/// `add.stats_parsed` and the leaf manifests to skip, or is `None` to read no stats.
+/// `add.stats_parsed` or JSON `add.stats` and the leaf manifests to skip, or is `None` to read no
+/// stats.
 pub(crate) fn read_checkpoint_action(
     engine: &dyn Engine,
     checkpoint: &CheckpointAction,
@@ -140,7 +141,13 @@ fn read_tree_adds(
         // TODO(#4049): pass the table's file metadata field IDs.
         file_metadata: FileMetadataRead::try_new(FileMetadataFieldIds::default())?,
     };
-    let projector = ActionProjector::try_new(engine, ADD_NAME, ctx.add_schema(), read_schema)?;
+    let projector = ActionProjector::try_new_with_json_stats(
+        engine,
+        ADD_NAME,
+        ctx.add_schema(),
+        read_schema,
+        stats_request.is_some_and(AmtStatsRequest::outputs_json),
+    )?;
     // The engine's handlers carry any cancellation token bound to this read.
     let adds = read_add_actions_from_amt(engine, checkpoint, &ctx, None)?;
     Ok(Box::new(adds.map(move |batch| {

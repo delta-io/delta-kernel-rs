@@ -388,7 +388,7 @@ impl StatsOptions {
     }
 
     /// JSON synthesis must preserve native stats outside the requested structured output.
-    #[cfg(feature = "declarative-plans")]
+    #[cfg(any(feature = "declarative-plans", feature = "adaptive-metadata-in-dev"))]
     pub(crate) fn json_synthesis_schema(
         &self,
         config: &TableConfiguration,
@@ -1654,13 +1654,60 @@ impl Scan {
                 PhysicalPredicate::Some(predicate, _) => Some(predicate.clone()),
                 PhysicalPredicate::StaticSkipAll | PhysicalPredicate::None => None,
             };
-            let amt_stats_request = checkpoint_options.stats_schema.map(|schema| {
-                AmtStatsRequest::new(
-                    schema,
-                    predicate,
-                    &self.state_info.eligible_physical_stats_columns,
+            // JSON must describe the checkpoint's whole tree, not just the columns needed for
+            // data skipping or structured output. Use the checkpoint's schema so later schema
+            // changes cannot make an older manifest's field IDs ambiguous.
+            let mut amt_stats_columns =
+                Cow::Borrowed(&self.state_info.eligible_physical_stats_columns);
+            let json_stats_schema = if self.stats.synthesize_json {
+                let version = Version::try_from(checkpoint.version()).map_err(|_| {
+                    KernelError::invalid_checkpoint("negative checkpoint action version")
+                })?;
+                let config = TableConfiguration::try_new(
+                    checkpoint.metadata().clone(),
+                    checkpoint.protocol().clone(),
+                    self.snapshot.table_root().clone(),
+                    version,
                 )
-            });
+                .map_err(KernelError::generic_err)?;
+                // A predicate may reference a column added or changed since the checkpoint. Its
+                // tree stats are unknown and must not be used to skip a leaf manifest.
+                let checkpoint_data = config.physical_data_schema_without_partition_columns();
+                let current_data = self
+                    .snapshot
+                    .table_configuration()
+                    .physical_data_schema_without_partition_columns();
+                amt_stats_columns = Cow::Owned(
+                    self.state_info
+                        .eligible_physical_stats_columns
+                        .iter()
+                        .filter(|column| {
+                            match (
+                                checkpoint_data.field_at(column),
+                                current_data.field_at(column),
+                            ) {
+                                (Ok(old), Ok(current)) => old == current,
+                                _ => false,
+                            }
+                        })
+                        .cloned()
+                        .collect(),
+                );
+                self.stats.json_synthesis_schema(&config)?
+            } else {
+                None
+            };
+            let amt_stats_request = json_stats_schema
+                .as_deref()
+                .or(checkpoint_options.stats_schema)
+                .map(|schema| {
+                    let request = AmtStatsRequest::new(schema, predicate, &amt_stats_columns);
+                    if json_stats_schema.is_some() {
+                        request.with_json_stats()
+                    } else {
+                        request
+                    }
+                });
             return self
                 .snapshot
                 .log_segment()

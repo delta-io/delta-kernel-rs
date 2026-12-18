@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::struct_expr_from_schema;
-use crate::expressions::{Expression, expr, null_lit};
+use crate::expressions::{Expression, UnaryExpressionOp, col, expr, null_lit};
 use crate::schema::{DataType, SchemaRef, StructField, StructType};
 use crate::{Engine, EngineData, ExpressionEvaluator, KernelError, KernelResult};
 
@@ -35,11 +35,31 @@ impl ActionProjector {
         source: SchemaRef,
         read_schema: SchemaRef,
     ) -> KernelResult<Self> {
+        Self::try_new_with_json_stats(engine, action, source, read_schema, false)
+    }
+
+    /// Projects tree stats as JSON when requested by a scan.
+    pub(super) fn try_new_with_json_stats(
+        engine: &dyn Engine,
+        action: &str,
+        source: SchemaRef,
+        read_schema: SchemaRef,
+        json_stats: bool,
+    ) -> KernelResult<Self> {
         let source_fields = action_struct(&source, action)?;
         let fields = action_struct(&read_schema, action)?
             .fields()
             .map(|field| {
                 let name = field.name();
+                if json_stats && name == "stats" {
+                    // AMT timestamp bounds have microsecond precision and must not be truncated.
+                    return Ok(Expression::unary(
+                        UnaryExpressionOp::ToJson {
+                            full_precision_timestamps: true,
+                        },
+                        col!("add.stats_parsed"),
+                    ));
+                }
                 match source_fields.field(name).map(StructField::data_type) {
                     Some(source_type) if source_type == field.data_type() => {
                         Ok(Expression::column([action, name]))
@@ -174,6 +194,54 @@ mod tests {
         );
         assert!(batch.column_by_name(ADD_NAME).unwrap().is_null(1));
         assert_eq!(batch.column_by_name(REMOVE_NAME).unwrap().null_count(), 3);
+    }
+
+    #[test]
+    fn json_stats_projection_preserves_timestamp_microseconds() {
+        // GIVEN: parsed stats with timestamp bounds more precise than a millisecond.
+        let engine = SyncEngine::in_memory();
+        let source = schema_ref! {
+            nullable "add": { nullable "stats_parsed": {
+                nullable "maxValues": { nullable "ts": TIMESTAMP, nullable "ntz": TIMESTAMP_NTZ },
+            } },
+        };
+        let read_schema = schema_ref! { nullable "add": { nullable "stats": STRING } };
+        let lines: StringArray = vec![
+            serde_json::json!({
+                "add": { "stats_parsed": { "maxValues": {
+                    "ts": "1970-01-01T00:00:00.001234Z",
+                    "ntz": "1969-12-31T23:59:59.999876",
+                } } },
+            })
+            .to_string(),
+        ]
+        .into();
+        let data = engine
+            .json_handler()
+            .parse_json(string_array_to_engine_data(lines), source.clone())
+            .unwrap();
+
+        // WHEN: converting the parsed stats to JSON for an AMT scan.
+        let projector =
+            ActionProjector::try_new_with_json_stats(&engine, ADD_NAME, source, read_schema, true)
+                .unwrap();
+        let batch = projector
+            .project(data.as_ref())
+            .unwrap()
+            .try_into_record_batch()
+            .unwrap();
+        let stats = batch
+            .column_by_name("add")
+            .unwrap()
+            .as_struct()
+            .column_by_name("stats")
+            .unwrap()
+            .as_string::<i32>();
+        let json: serde_json::Value = serde_json::from_str(stats.value(0)).unwrap();
+
+        // THEN: both positive and pre-epoch bounds keep all microsecond digits.
+        assert_eq!(json["maxValues"]["ts"], "1970-01-01T00:00:00.001234Z");
+        assert_eq!(json["maxValues"]["ntz"], "1969-12-31T23:59:59.999876");
     }
 
     #[rstest]

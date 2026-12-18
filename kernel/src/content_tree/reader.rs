@@ -5,8 +5,8 @@
 //! entries become `Add` actions, its live `DataManifest` entries are expanded into the `Add`
 //! actions of the leaf manifests they reference (minus the leaf entries removed by the root entry's
 //! manifest deletion vector), and every other root entry is dropped. A leaf manifest may contain
-//! only `Data` entries and errors otherwise. JSON statistics and partition values are not yet
-//! carried across (see the per-field TODOs); the entry data that flows into the action is the file
+//! only `Data` entries and errors otherwise. Partition values are not yet carried across
+//! (see the per-field TODOs); the entry data that flows into the action is the file
 //! location, size, row-tracking numbers, deletion vector, tags, and, when the caller requests
 //! them, the Delta stats as `Add.stats_parsed` (see [`StatsRead`]) and the mapped file metadata
 //! fields such as `clusteringProvider` (see [`FileMetadataRead`]).
@@ -235,9 +235,11 @@ pub(crate) struct StatsRead {
     skipping: Option<SkippingPredicate>,
 }
 
-/// The Delta stats to read from an AMT checkpoint's content tree as `Add.stats_parsed`, and the
-/// scan predicate to skip the tree's leaf manifests by.
+/// The Delta stats to read from an AMT checkpoint's content tree and the scan predicate used to
+/// skip leaf manifests. Stats are returned as JSON or `Add.stats_parsed`.
 pub(crate) struct AmtStatsRequest<'a> {
+    /// Emit JSON stats instead of the parsed stats struct.
+    json: bool,
     /// The physical Delta stats schema: the type of `Add.stats_parsed`.
     schema: &'a StructType,
     skipping: Option<SkippingPredicate>,
@@ -256,7 +258,22 @@ impl<'a> AmtStatsRequest<'a> {
             predicate,
             stats_columns: stats_columns.clone(),
         });
-        Self { schema, skipping }
+        Self {
+            schema,
+            skipping,
+            json: false,
+        }
+    }
+
+    /// Requests JSON instead of structured stats.
+    pub(crate) fn with_json_stats(mut self) -> Self {
+        self.json = true;
+        self
+    }
+
+    /// Whether this request produces JSON rather than structured stats.
+    pub(crate) fn outputs_json(&self) -> bool {
+        self.json
     }
 
     /// The physical Delta stats schema: the type of `Add.stats_parsed`.

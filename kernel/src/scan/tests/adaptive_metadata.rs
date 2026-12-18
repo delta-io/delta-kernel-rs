@@ -10,7 +10,7 @@ use serde_json::json;
 use url::Url;
 
 use super::get_files_for_scan;
-use crate::arrow::array::{AsArray as _, StringArray};
+use crate::arrow::array::{Array as _, AsArray as _, StringArray};
 use crate::arrow::datatypes::Int64Type;
 use crate::content_tree::test_utils::{
     added_data_entry, data_manifest_entry, write_manifest, write_manifest_with_stats, x_full_stats,
@@ -27,7 +27,7 @@ use crate::transaction::BASE_ADD_FILES_SCHEMA;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
     checkpoint_action_with_root, commit_file_changes, commit_files, commit_root_manifest,
     commit_root_manifest_file, create_adaptive_metadata_table, protocol_and_metadata_lines,
-    setup_adaptive_metadata_table, write_commit_after_manifest_commit,
+    setup_adaptive_metadata_table, write_commit_after_manifest_commit, write_ict_commit,
     write_manifest_commit_keeping_pm,
 };
 use crate::unit_test_utils::{
@@ -217,6 +217,304 @@ fn declarative_scan_without_checkpoint_action_does_not_require_checkpoint_info_s
     assert_result_error_with_message(
         snapshot.reader().get_checkpoint_info(&engine),
         "Checkpoint info does not support adaptive metadata",
+    );
+}
+
+#[rstest]
+#[case::default_root(false, StatsOptions::default(), false, true, false)]
+#[case::default_leaf(true, StatsOptions::default(), false, true, false)]
+#[case::predicate(true, StatsOptions::default(), true, true, false)]
+#[case::all(true, StatsOptions::all(), true, true, true)]
+#[case::selected(true, StatsOptions::struct_columns(vec![column_name!("id")]), false, false, true)]
+#[case::struct_only(true, StatsOptions::all_struct(), false, false, true)]
+#[case::none(true, StatsOptions::none(), true, false, false)]
+fn scan_tree_stats_follow_options(
+    #[case] in_leaf: bool,
+    #[case] options: StatsOptions,
+    #[case] predicate: bool,
+    #[case] json_expected: bool,
+    #[case] struct_expected: bool,
+) {
+    // GIVEN: a root or leaf entry with seven records and id stats over [1, 9].
+    let (engine, _) = setup_adaptive_metadata_table();
+    let entry = added_data_entry("data.parquet", 10, 7, 0, 0);
+    let stats = vec![x_stats(&x_full_stats(), &[1, 9, 7, 0])];
+    let root = if in_leaf {
+        let leaf_path = "metadata/leaf.parquet";
+        let leaf = write_manifest_with_stats(
+            &engine,
+            table_root().join(leaf_path).unwrap(),
+            &[entry],
+            &x_full_stats(),
+            stats,
+        );
+        let parent = data_manifest_entry(leaf_path, leaf.size as i64, TrackingStatus::Added);
+        write_manifest(
+            &engine,
+            table_root().join("metadata/root.parquet").unwrap(),
+            &[parent],
+        )
+    } else {
+        write_manifest_with_stats(
+            &engine,
+            table_root().join("metadata/root.parquet").unwrap(),
+            &[entry],
+            &x_full_stats(),
+            stats,
+        )
+    };
+    let version = commit_root_manifest_file(&engine, &table_root(), root);
+
+    // WHEN: scanning with optional stats and a predicate on a different column.
+    let snapshot = snapshot_at(&engine, version);
+    let selected = matches!(
+        options.struct_stats(),
+        crate::scan::StructStats::Columns { .. }
+    );
+    let mut builder = snapshot.scan_builder();
+    if options != StatsOptions::default() {
+        builder = builder.with_stats(options);
+    }
+    if predicate {
+        builder = builder.with_predicate(Arc::new(Pred::eq(col!("name"), lit("x"))));
+    }
+    let scan = builder.build().unwrap();
+    let metadata = scan.scan_metadata(&engine).unwrap();
+
+    // THEN: each live file has the requested representations and complete available JSON stats.
+    let mut count = 0;
+    for metadata in metadata {
+        let batch = metadata
+            .unwrap()
+            .scan_files
+            .apply_selection_vector()
+            .unwrap()
+            .try_into_record_batch()
+            .unwrap();
+        let stats = batch.column_by_name("stats").unwrap().as_string::<i32>();
+        assert_eq!(
+            batch.column_by_name("stats_parsed").is_some(),
+            struct_expected
+        );
+        for row in 0..batch.num_rows() {
+            count += 1;
+            if struct_expected {
+                let parsed = batch.column_by_name("stats_parsed").unwrap().as_struct();
+                let records = parsed
+                    .column_by_name("numRecords")
+                    .unwrap()
+                    .as_primitive::<Int64Type>();
+                assert_eq!(records.value(row), 7);
+                let min = parsed.column_by_name("minValues").unwrap().as_struct();
+                if selected {
+                    assert!(min.column_by_name("phys_name").is_none());
+                }
+                assert_eq!(
+                    min.column_by_name("phys_id")
+                        .unwrap()
+                        .as_primitive::<Int64Type>()
+                        .value(row),
+                    1
+                );
+            }
+            assert_eq!(!stats.is_null(row), json_expected);
+            if json_expected {
+                let json: serde_json::Value = serde_json::from_str(stats.value(row)).unwrap();
+                assert_eq!(json["numRecords"], 7);
+                assert_eq!(json["minValues"]["phys_id"], 1);
+                assert_eq!(json["maxValues"]["phys_id"], 9);
+                assert_eq!(json["nullCount"]["phys_id"], 0);
+            }
+        }
+    }
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn scan_tree_without_column_stats_still_returns_num_records() {
+    let (engine, _) = setup_adaptive_metadata_table();
+    let entries = [added_data_entry("data.parquet", 10, 7, 0, 0)];
+    let version = commit_root_manifest(&engine, &table_root(), "metadata/root.parquet", &entries);
+    let scan = snapshot_at(&engine, version)
+        .scan_builder()
+        .build()
+        .unwrap();
+    let files = scan
+        .scan_metadata(&engine)
+        .unwrap()
+        .fold(Vec::new(), |files, batch| {
+            batch
+                .unwrap()
+                .visit_scan_files(files, |files, file| files.push(file))
+                .unwrap()
+        });
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].stats.as_ref().unwrap().num_records, 7);
+}
+
+#[rstest]
+#[case::full_scan(false)]
+#[case::predicate_on_new_column(true)]
+fn scan_tree_json_uses_checkpoint_schema_after_new_column(
+    #[case] predicate: bool,
+    #[values(false, true)] in_leaf: bool,
+) {
+    // GIVEN: a tree written before a new column was added to the table.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let entries = [added_data_entry("data.parquet", 10, 7, 0, 0)];
+    let path = if in_leaf {
+        "metadata/leaf.parquet"
+    } else {
+        "metadata/root.parquet"
+    };
+    let manifest = write_manifest_with_stats(
+        &engine,
+        table_root().join(path).unwrap(),
+        &entries,
+        &x_full_stats(),
+        vec![x_stats(&x_full_stats(), &[1, 9, 7, 0])],
+    );
+    let root = if in_leaf {
+        let entry = data_manifest_entry(path, manifest.size as i64, TrackingStatus::Added);
+        write_manifest(
+            &engine,
+            table_root().join("metadata/root.parquet").unwrap(),
+            &[entry],
+        )
+    } else {
+        manifest
+    };
+    let version = commit_root_manifest_file(&engine, &table_root(), root);
+    let schema = test_schema_flat_with_column_mapping();
+    let new_field = crate::schema::StructField::nullable("new_col", crate::schema::DataType::LONG)
+        .with_metadata([
+            (
+                "delta.columnMapping.id",
+                crate::schema::MetadataValue::Number(3),
+            ),
+            (
+                "delta.columnMapping.physicalName",
+                crate::schema::MetadataValue::String("phys_new".into()),
+            ),
+        ]);
+    let schema = Arc::new(StructType::new_unchecked(
+        schema.fields().cloned().chain([new_field]),
+    ));
+    let lines = protocol_and_metadata_lines(schema, &[]);
+    let data = parse_json_batch(lines.lines().collect::<Vec<_>>().into());
+    write_commit_after_manifest_commit(&engine, &table_root(), version + 1, version, data).unwrap();
+
+    // WHEN: requesting JSON stats from the newer snapshot.
+    let snapshot = snapshot_at(&engine, version + 1);
+    let mut builder = snapshot.scan_builder();
+    if predicate {
+        builder = builder.with_predicate(Arc::new(Pred::eq(col!("new_col"), lit(5i64))));
+    }
+    let scan = builder.build().unwrap();
+    let mut files = Vec::new();
+    for metadata in scan.scan_metadata(&engine).unwrap() {
+        let batch = metadata
+            .unwrap()
+            .scan_files
+            .apply_selection_vector()
+            .unwrap()
+            .try_into_record_batch()
+            .unwrap();
+        let stats = batch.column_by_name("stats").unwrap().as_string::<i32>();
+        files.extend(
+            stats
+                .iter()
+                .flatten()
+                .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()),
+        );
+    }
+    // THEN: checkpoint columns retain their stats and the later column does not break the read.
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["numRecords"], 7);
+    assert_eq!(files[0]["minValues"]["phys_id"], 1);
+}
+
+#[rstest]
+fn scan_tree_json_includes_stats_outside_the_indexed_set(#[values(false, true)] predicate: bool) {
+    // GIVEN: file stats for id, even though the table indexes no columns.
+    let engine = SyncEngine::in_memory();
+    let lines = protocol_and_metadata_lines(test_schema_flat_with_column_mapping(), &[]);
+    let mut actions: Vec<serde_json::Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    actions[1]["metaData"]["configuration"]["delta.dataSkippingNumIndexedCols"] = json!("0");
+    let lines = actions.iter().map(serde_json::Value::to_string).join("\n");
+    write_ict_commit(&engine, &table_root(), 0, None, &lines);
+    let entries = [added_data_entry("data.parquet", 10, 7, 0, 0)];
+    let root = write_manifest_with_stats(
+        &engine,
+        table_root().join("metadata/root.parquet").unwrap(),
+        &entries,
+        &x_full_stats(),
+        vec![x_stats(&x_full_stats(), &[1, 9, 7, 0])],
+    );
+    let version = commit_root_manifest_file(&engine, &table_root(), root);
+
+    // WHEN: reading default JSON stats, optionally with a predicate on an unindexed column.
+    let snapshot = snapshot_at(&engine, version);
+    let mut builder = snapshot.scan_builder();
+    if predicate {
+        builder = builder.with_predicate(Arc::new(Pred::eq(col!("id"), lit(5i64))));
+    }
+    let scan = builder.build().unwrap();
+    assert!(scan.state_info.physical_stats_read_schema().is_none());
+    let mut values = Vec::new();
+    for metadata in scan.scan_metadata(&engine).unwrap() {
+        let batch = metadata
+            .unwrap()
+            .scan_files
+            .apply_selection_vector()
+            .unwrap()
+            .try_into_record_batch()
+            .unwrap();
+        let stats = batch.column_by_name("stats").unwrap().as_string::<i32>();
+        values.extend(
+            stats
+                .iter()
+                .flatten()
+                .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()),
+        );
+    }
+    // THEN: available column stats are preserved despite the indexing configuration.
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0]["numRecords"], 7);
+    assert_eq!(values[0]["minValues"]["phys_id"], 1);
+    assert_eq!(values[0]["maxValues"]["phys_id"], 9);
+    assert_eq!(values[0]["nullCount"]["phys_id"], 0);
+}
+
+#[test]
+fn scan_json_stats_cover_tree_and_later_commit_files() {
+    let (engine, _) = setup_adaptive_metadata_table();
+    let entries = [added_data_entry("tree.parquet", 10, 7, 0, 0)];
+    commit_root_manifest(&engine, &table_root(), "metadata/root.parquet", &entries);
+    let version = commit_files(&engine, &table_root(), &["commit.parquet"], &[]);
+    let scan = snapshot_at(&engine, version)
+        .scan_builder()
+        .build()
+        .unwrap();
+    let mut files = scan
+        .scan_metadata(&engine)
+        .unwrap()
+        .fold(Vec::new(), |files, batch| {
+            batch
+                .unwrap()
+                .visit_scan_files(files, |files, file| files.push(file))
+                .unwrap()
+        })
+        .into_iter()
+        .map(|file| (file.path, file.stats.unwrap().num_records))
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(
+        files,
+        vec![("commit.parquet".into(), 1), ("tree.parquet".into(), 7)]
     );
 }
 

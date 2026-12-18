@@ -1176,12 +1176,16 @@ impl LogSegment {
                 .collect::<Vec<_>>(),
             commit_read_schema,
         )?;
-        let has_stats_parsed = amt_stats_request.is_some();
+        let has_stats_parsed = amt_stats_request
+            .as_ref()
+            .is_some_and(|request| !request.outputs_json());
         let mut add_fields = Vec::new();
         if needs_json_stats_fallback(&checkpoint_read_schema, stats_schema, has_stats_parsed) {
             add_fields.push(StructField::nullable("stats", DataType::STRING));
         }
-        if let Some(amt_stats_request) = &amt_stats_request {
+        if let Some(amt_stats_request) = &amt_stats_request
+            && has_stats_parsed
+        {
             add_fields.push(StructField::nullable(
                 "stats_parsed",
                 amt_stats_request.schema().clone(),
