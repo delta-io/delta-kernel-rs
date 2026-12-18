@@ -389,18 +389,19 @@ async fn test_commit_info_records_data_change_and_last_manifest_commit(
     Ok(())
 }
 
-/// A manifest commit records its files in the manifest rather than as add/remove actions, so
-/// kernel cannot count them: file stats are unknown from the manifest commit onward and no
-/// checksum can be written. This holds whether the post-commit CRC comes from the commit itself
-/// (a checksum exists before the manifest commit) or from replaying the log.
+/// A manifest commit records its files in its manifest tree rather than as add/remove actions, so
+/// the checksum after it reads the commit's root manifest to count them. This holds whether the
+/// post-commit CRC comes from the commit itself (a checksum exists before the manifest commit) or
+/// from replaying the log. The root manifest here is never written, so the read fails and no
+/// checksum is written.
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_no_checksum_after_manifest_commit(
+async fn test_checksum_after_manifest_commit_reads_its_root_manifest(
     #[values(true, false)] checksum_before_manifest_commit: bool,
     #[values(true, false)] reload_snapshot: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
-        setup_adaptive_metadata_table("no_checksum_after_manifest_commit").await?;
+        setup_adaptive_metadata_table("checksum_after_manifest_commit").await?;
     let snapshot = if checksum_before_manifest_commit {
         let (_, snapshot) = snapshot.write_checksum(&engine)?;
         assert!(snapshot.get_file_stats_if_present().is_some());
@@ -424,11 +425,8 @@ async fn test_no_checksum_after_manifest_commit(
     };
     assert!(snapshot.get_file_stats_if_present().is_none());
     let error = snapshot.write_checksum(&engine).unwrap_err();
-    assert!(
-        matches!(&error, delta_kernel::Error::Kernel(KernelError::ChecksumWriteUnsupported(message))
-        if message.contains("Indeterminate file stats")),
-        "unexpected error: {error}"
-    );
+    assert!(error.to_string().contains("root-v1.parquet"), "{error}");
+    assert!(!crc_path(&table_url, 1).exists());
     Ok(())
 }
 

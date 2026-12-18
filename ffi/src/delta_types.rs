@@ -888,14 +888,6 @@ impl<'a> CrcBacking<'a> {
     /// while using the view, which may point to its inline histogram records.
     pub(crate) fn as_ffi(&self) -> FfiCrc {
         let file_stats_state = match self.source.file_stats_state() {
-            FileStatsState::Indeterminate { .. } => FfiFileStatsState {
-                kind: FfiFileStatsStateKind::Indeterminate,
-                file_stats: FfiFileStats {
-                    num_files: 0,
-                    table_size_bytes: 0,
-                },
-                file_size_histogram: std::ptr::null(),
-            },
             FileStatsState::Complete(stats) => FfiFileStatsState {
                 kind: FfiFileStatsStateKind::Complete,
                 file_stats: FfiFileStats {
@@ -903,6 +895,15 @@ impl<'a> CrcBacking<'a> {
                     table_size_bytes: stats.table_size_bytes(),
                 },
                 file_size_histogram: optional_pointer(self.histogram.as_ref()),
+            },
+            // Stats still pending on adaptiveMetadata manifest trees are not known here either.
+            _ => FfiFileStatsState {
+                kind: FfiFileStatsStateKind::Indeterminate,
+                file_stats: FfiFileStats {
+                    num_files: 0,
+                    table_size_bytes: 0,
+                },
+                file_size_histogram: std::ptr::null(),
             },
         };
         let transaction_kind = match &self.source.set_transaction_state {

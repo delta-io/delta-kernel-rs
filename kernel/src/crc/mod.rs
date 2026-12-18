@@ -26,7 +26,7 @@ mod state;
 mod writer;
 
 #[allow(unused)]
-pub(crate) use delta::{CrcDelta, merge_domain_metadata};
+pub(crate) use delta::{CrcDelta, apply_file_stats, merge_domain_metadata};
 use delta_kernel_derive::internal_api;
 pub use file_size_histogram::FileSizeHistogram;
 pub use file_stats::FileStats;

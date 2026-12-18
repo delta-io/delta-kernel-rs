@@ -46,6 +46,15 @@ pub(crate) struct CrcDelta {
     pub(crate) is_incremental_safe: bool,
     /// Unsupported operation, when known, if `is_incremental_safe` is false.
     pub(crate) unsupported_operation: Option<String>,
+    /// adaptiveMetadata manifest commits over `(X, Y]`, oldest first. They record their file
+    /// changes only in their manifest trees, so `file_stats` does not count them, and applying
+    /// this delta leaves the file stats [pending](FileStatsState::PendingManifestTrees).
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) manifest_commits: Vec<Version>,
+    /// Whether any commit over `(X, Y]` has add or remove actions, whether or not `file_stats`
+    /// counts them.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) has_file_actions: bool,
 }
 
 impl CrcDelta {
@@ -70,7 +79,8 @@ impl CrcDelta {
                 .collect(),
         );
         let set_transaction_state = SetTransactionState::Complete(self.set_transactions);
-        let file_stats_state = if self.is_incremental_safe {
+        #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_mut))]
+        let mut file_stats_state = if self.is_incremental_safe {
             FileStatsState::Complete(FileStats {
                 num_files: self.file_stats.net_files(),
                 table_size_bytes: self.file_stats.net_bytes(),
@@ -91,6 +101,14 @@ impl CrcDelta {
                 unsupported_operation: self.unsupported_operation,
             }
         };
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        {
+            file_stats_state = defer_to_manifest_trees(
+                file_stats_state,
+                self.manifest_commits,
+                self.has_file_actions,
+            );
+        }
         Some(Crc {
             version,
             file_stats_state,
@@ -162,6 +180,14 @@ impl Crc {
             delta.is_incremental_safe,
             delta.unsupported_operation,
         );
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        {
+            self.file_stats_state = defer_to_manifest_trees(
+                std::mem::take(&mut self.file_stats_state),
+                delta.manifest_commits,
+                delta.has_file_actions,
+            );
+        }
 
         // These fields describe one exact table version and are not maintained by incremental
         // replay. Keeping them would make the advanced CRC expose stale state.
@@ -209,16 +235,66 @@ fn transition_file_stats(
         _ if !is_incremental_safe => FileStatsState::Indeterminate {
             unsupported_operation,
         },
-        FileStatsState::Complete(stats) => FileStatsState::Complete(FileStats {
-            // Counts and bytes have no non-negative check.
-            num_files: stats.num_files + delta.net_files(),
-            table_size_bytes: stats.table_size_bytes + delta.net_bytes(),
-            // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
-            file_size_histogram: merge_histogram(
-                stats.file_size_histogram.as_ref(),
-                delta.net_histogram.as_ref(),
-            ),
-        }),
+        FileStatsState::Complete(stats) => FileStatsState::Complete(apply_file_stats(stats, delta)),
+        // The pending manifest trees hold any file changes, so `delta` has none to apply.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        FileStatsState::PendingManifestTrees { .. } => current.clone(),
+    }
+}
+
+/// Returns `stats` advanced by `delta`.
+pub(crate) fn apply_file_stats(stats: &FileStats, delta: &FileStatsDelta) -> FileStats {
+    FileStats {
+        // Counts and bytes have no non-negative check.
+        num_files: stats.num_files + delta.net_files(),
+        table_size_bytes: stats.table_size_bytes + delta.net_bytes(),
+        // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
+        file_size_histogram: merge_histogram(
+            stats.file_size_histogram.as_ref(),
+            delta.net_histogram.as_ref(),
+        ),
+    }
+}
+
+/// Leaves `state` pending on `manifest_commits`, the delta's manifest commits, whose file changes
+/// only their trees record. `has_file_actions` is whether the delta's commits log add or remove
+/// actions.
+///
+/// A manifest commit's tree also folds in the log commits before it, so counting those commits'
+/// file actions as well would count them twice. A tree records no changes of later commits, so
+/// file actions after it cannot be counted from the trees alone. Either way, file actions together
+/// with a pending manifest commit make the stats `Indeterminate`.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn defer_to_manifest_trees(
+    state: FileStatsState,
+    manifest_commits: Vec<Version>,
+    has_file_actions: bool,
+) -> FileStatsState {
+    let indeterminate = || FileStatsState::Indeterminate {
+        unsupported_operation: None,
+    };
+    match state {
+        FileStatsState::Indeterminate { .. } => state,
+        FileStatsState::Complete(_) if manifest_commits.is_empty() => state,
+        FileStatsState::Complete(_) | FileStatsState::PendingManifestTrees { .. }
+            if has_file_actions =>
+        {
+            indeterminate()
+        }
+        FileStatsState::Complete(base) => FileStatsState::PendingManifestTrees {
+            base,
+            manifest_commits,
+        },
+        FileStatsState::PendingManifestTrees {
+            base,
+            manifest_commits: mut pending,
+        } => {
+            pending.extend(manifest_commits);
+            FileStatsState::PendingManifestTrees {
+                base,
+                manifest_commits: pending,
+            }
+        }
     }
 }
 

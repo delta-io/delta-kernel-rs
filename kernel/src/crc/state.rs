@@ -5,7 +5,8 @@
 //! invalid reads unrepresentable: the compiler prevents reading an absolute count from a
 //! degraded state because the field does not exist there.
 //!
-//! - [`FileStatsState`] tracks file-stat validity (Complete / Indeterminate).
+//! - [`FileStatsState`] tracks file-stat validity (Complete / Indeterminate, and under
+//!   adaptiveMetadata, PendingManifestTrees).
 //! - [`DomainMetadataState`] tracks domain-metadata completeness (Complete / Partial).
 //! - [`SetTransactionState`] tracks set-transaction completeness (Complete / Partial).
 
@@ -15,6 +16,8 @@ use std::collections::hash_map::Entry;
 use delta_kernel_derive::internal_api;
 
 use super::file_stats::FileStats;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::Version;
 use crate::actions::{DomainMetadata, SetTransaction};
 use crate::{KernelError, KernelResult};
 
@@ -26,6 +29,11 @@ use crate::{KernelError, KernelResult};
 /// |---------------|---------------|------------------------------------|
 /// | Complete      | Complete      | Indeterminate                      |
 /// | Indeterminate | Indeterminate | Indeterminate                      |
+///
+/// Under adaptiveMetadata, a manifest commit records its file changes only in its manifest tree,
+/// so applying one turns `Complete` into `PendingManifestTrees`. Pending stats stay pending across
+/// later manifest commits and commits without add or remove actions. Add or remove actions in the
+/// same delta as a manifest commit, or after one, make the stats `Indeterminate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileStatsState {
     /// File stats are known-correct absolute totals. The carried [`FileStats`]'s
@@ -40,6 +48,18 @@ pub enum FileStatsState {
     Indeterminate {
         /// Operation that prevented incremental statistics, when known.
         unsupported_operation: Option<String>,
+    },
+    /// File stats are `base` plus the file changes of adaptiveMetadata manifest commits, which
+    /// record them only in their manifest trees. No commit after `base` logs add or remove
+    /// actions, so reading the trees completes the stats (see
+    /// [`Snapshot::write_checksum`](crate::snapshot::Snapshot::write_checksum)).
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    PendingManifestTrees {
+        /// The file stats before the manifest commits.
+        base: FileStats,
+        /// The versions of the manifest commits, oldest first. Each commit's content root is at
+        /// its own version.
+        manifest_commits: Vec<Version>,
     },
 }
 
