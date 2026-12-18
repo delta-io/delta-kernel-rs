@@ -58,7 +58,11 @@ Beyond just existence, evaluate test quality:
 - Are tests **independent**? (no ordering dependencies between tests)
 - Is **rstest** used for parameterized cases instead of copy-pasted tests?
 - Do integration tests use **realistic table fixtures** or synthetic minimal ones?
-- Do negative tests identify the **specific error** (code, variant, or stable message substring), not just that some error occurred?
+- Do negative tests identify the **specific error** (code, variant, or stable message substring that cannot match unrelated sibling errors), not just that some error occurred?
+- **Boundary-contract pinning** (apply `rule_18`):
+  - **FFI C entry points**: when a PR adds or modifies an FFI export under `ffi/src/`, verify a test invokes the actual C entry point (not only the underlying Rust helper) and asserts distinct field values/callbacks rather than merely checking `Ok` or non-null.
+  - **Wire and serialization formats**: when a PR introduces or changes a cross-boundary JSON, protobuf, or checkpoint-hint wire format, verify tests assert the wire-level properties external readers depend on (for example, omitting absent optional fields rather than emitting explicit `null`), without flagging equivalent encodings permitted by the contract.
+  - **Non-vacuous integration tests**: when the changed behavior affects data files, stats, or reads, verify integration tests write and read real data rather than committing transactions that only emit metadata.
 - Are there **flaky patterns**? Anything depending on timing we don't fully control is a red flag:
   - Timestamp comparisons that assume ordering
   - `sleep` calls of various forms
@@ -85,6 +89,10 @@ Tests should exercise the **contract**, not merely follow the shape of the code.
 - **Distinguish unit vs integration** — some things are best tested at the unit level (pure logic, error handling), others need integration tests (end-to-end table operations). Be clear about which level is appropriate.
 - **Don't demand 100%** — focus on paths where missing coverage creates real risk. Trivial getters, Display impls, and Debug formatting don't need dedicated tests. Many helpers receive adequate coverage from the code that uses them, assuming that code is well-tested.
 - **Check both positive and negative paths** — happy path coverage is necessary but not sufficient. Error paths and edge cases are where bugs hide.
+
+${applying_rules}
+
+${rule_18}
 
 ${ci_environment}
 
