@@ -13,6 +13,7 @@ try:
     from classifier.rubric import (
         ConflictingJudgments, UnclearReadiness, judge, policy_inputs, validate,
     )
+    from classifier.schema import EvidenceError, InvalidJudgment
 finally:
     sys.path.pop(0)
 
@@ -31,7 +32,9 @@ class RubricTest(unittest.TestCase):
         for rating in (None, 5, 4, 3, 2, 1):
             value = answer(complexity=5)
             value["kaizen"]["rating"] = rating
-            if rating != 1:
+            if rating is None:
+                value["kaizen"].update(evidence=[], limitations=["Missing verification results"])
+            elif rating != 1:
                 value["kaizen"].update(blockers=["Verify the return code"],
                                        path_to_automerge=["Assert EINVAL for invalid paths"])
             with self.subTest(rating=rating):
@@ -45,6 +48,8 @@ class RubricTest(unittest.TestCase):
                     reply = answer(security=status)
                     action = "Check the input validation."
                     reply["kaizen"].update(rating=rating, path_to_automerge=[action])
+                    if rating is None:
+                        reply["kaizen"]["limitations"] = ["Missing verification results"]
                     reason = reply["kaizen"]["security"]["reason"]
                     review = "Human security review is required. " + reason
 
@@ -56,6 +61,10 @@ class RubricTest(unittest.TestCase):
                     work = result["kaizen"]
                     self.assertEqual(count(result), 1)
                     self.assertEqual(work["rating"], 3 if rating in (1, 2) else rating)
+                    rationale = reply["kaizen"]["rationale"]
+                    if rating in (1, 2):
+                        rationale += " " + review
+                    self.assertEqual(work["rationale"], rationale)
                     self.assertEqual(work["discussion"], "needed")
                     self.assertEqual(work["blockers"], [review])
                     if status == "uncertain":
@@ -75,19 +84,56 @@ class RubricTest(unittest.TestCase):
             self.assertEqual(result["kaizen"]["limitations"], packet["gaps"])
             self.assertEqual(reply, answer(security="uncertain"))
 
+    def test_invalid_gaps_rejected_before_the_model_call(self):
+        for packet in ({}, None, {"gaps": None}, {"gaps": "a b"}, {"gaps": [" "]}, {"gaps": [1]}):
+            call = Mock()
+            with self.subTest(packet=packet), self.assertRaisesRegex(EvidenceError, "gaps"):
+                judge(packet, SOURCES, call)
+            call.assert_not_called()
+
+    def test_invalid_citation_sources_rejected_before_the_model_call_and_on_replay(self):
+        for sources in (None, {}, dict(SOURCES, areas=None), dict(SOURCES, projects=[[]]),
+                        dict(SOURCES, files=[]), dict(SOURCES, files={PATH: None}),
+                        dict(SOURCES, discussion="https://example.org/pr")):
+            with self.subTest(sources=sources):
+                call = Mock()
+                with self.assertRaises(EvidenceError):
+                    judge(PACKET, sources, call)
+                call.assert_not_called()
+                with self.assertRaises(EvidenceError):
+                    validate(answer(), sources)
+
+    def test_code_url_without_a_path_is_valid_for_every_citation(self):
+        reply = answer()
+        work = reply["kaizen"]
+        for citation in [*reply["evidence"].values(), *work["evidence"],
+                         *work["security"]["evidence"]]:
+            citation.update(path="", url=SOURCES["files"][PATH])
+        self.assertEqual(judge(PACKET, SOURCES, Mock(return_value=reply)), reply)
+
+    def test_invalid_nested_field_identifies_the_path_and_type_without_echoing_output(self):
+        reply = answer()
+        reply["kaizen"]["security"]["evidence"][0]["url"] = ["untrusted"]
+        with self.assertRaises(InvalidJudgment) as error:
+            judge(PACKET, SOURCES, Mock(return_value=reply))
+        self.assertEqual(str(error.exception),
+                         "Invalid field at $.kaizen.security.evidence[0].url: expected string")
+
     def test_invalid_fields_and_citations_fail_without_retry(self):
         discussion = dict(path="", url=SOURCES["discussion"][0], reason="The author explains.")
         for message, edit in (
-            ("Invalid assessment field", lambda a: a["change"].pop("uncertainty")),
-            ("Invalid assessment field", lambda a: a["change"].update(risk=True)),
-            ("Invalid assessment field", lambda a: a["change"].update(complexity=6)),
-            ("Invalid assessment field", lambda a: a["change"].update(persisted_data=1)),
-            ("Invalid assessment field", lambda a: a["change"].update(public_api="maybe")),
-            ("Invalid assessment field", lambda a: a["kaizen"].update(rating=True)),
-            ("Invalid assessment field", lambda a: a["kaizen"]["security"].update(status="bad")),
+            ("Invalid field at", lambda a: a["change"].pop("uncertainty")),
+            ("Invalid field at", lambda a: a["change"].update(risk=True)),
+            ("Invalid field at", lambda a: a["change"].update(complexity=6)),
+            ("Invalid field at", lambda a: a["change"].update(persisted_data=1)),
+            ("Invalid field at", lambda a: a["change"].update(public_api="maybe")),
+            ("Invalid field at", lambda a: a["kaizen"].update(rating=True)),
+            ("Invalid field at", lambda a: a["kaizen"]["security"].update(status="bad")),
             ("Unsupported citation", lambda a: a["evidence"]["risk"].update(reason="...")),
             ("Unsupported citation", lambda a: a["evidence"]["risk"].update(path="old.rs")),
             ("Unsupported citation", lambda a: a["evidence"]["risk"].update(url="bad")),
+            ("Unsupported citation",
+             lambda a: a["evidence"]["risk"].update(url=discussion["url"])),
             ("Change scores need code evidence", lambda a: a["evidence"].update(risk=discussion)),
             ("Security status needs code evidence",
              lambda a: a["kaizen"]["security"].update(evidence=[discussion])),
@@ -99,14 +145,15 @@ class RubricTest(unittest.TestCase):
             value = answer()
             edit(value)
             call = Mock(return_value=value)
-            with self.subTest(answer=value), self.assertRaisesRegex(ValueError, message):
+            with self.subTest(answer=value), self.assertRaisesRegex(InvalidJudgment, message):
                 judge(PACKET, SOURCES, call)
             call.assert_called_once()
 
     def test_incomplete_assessments_fail_without_retry(self):
         for fields in (dict(areas=["other"]), dict(projects=["other"]), dict(questions=["?"] * 5),
                        dict(participants=[" "]), dict(summary=" "), dict(rationale=""),
-                       dict(evidence=[]), dict(security={"reason": ""}),
+                       dict(evidence=[]), dict(rating=None), dict(rating=None, evidence=[]),
+                       dict(security={"reason": ""}),
                        dict(security={"evidence": []})):
             value = answer()
             if "security" in fields:
@@ -115,7 +162,7 @@ class RubricTest(unittest.TestCase):
                 value["kaizen"].update(fields)
             call = Mock(return_value=value)
             with self.subTest(fields=fields), self.assertRaisesRegex(
-                    ValueError, "Incomplete assessment"):
+                    InvalidJudgment, "Incomplete assessment"):
                 judge(PACKET, SOURCES, call)
             call.assert_called_once()
 
@@ -132,13 +179,15 @@ class RubricTest(unittest.TestCase):
         first["kaizen"]["confidence"] = "low"
         for changes in (dict(persisted_data=False), dict(risk=4), dict(complexity=2),
                         dict(uncertainty=3), dict(public_api="additive"),
-                        dict(security="sensitive")):
+                        dict(security="sensitive"), dict(risk=4, complexity=3)):
             # WHEN: The second answer changes a score or flag, even one tied with a higher floor.
             second = answer(**({"persisted_data": True} | changes))
             call = Mock(side_effect=[first, second])
 
             # THEN: No count can be derived from the conflicting answers.
-            with self.subTest(changes=changes), self.assertRaises(ConflictingJudgments):
+            message = "Retry changed " + ", ".join(sorted(changes))
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                    ConflictingJudgments, message):
                 judge(PACKET, SOURCES, call)
 
     def test_retry_keeps_the_complete_second_answer_when_only_readiness_changes(self):
@@ -191,8 +240,13 @@ class RubricTest(unittest.TestCase):
                                path_to_automerge=["Check readiness"])
         invalid = answer()
         invalid["kaizen"]["evidence"][0]["path"] = "another.rs"
-        for retry, error, message in ((first, UnclearReadiness, ""),
-                                      (invalid, ValueError, "Unsupported citation")):
+        settled = answer()
+        settled["kaizen"]["confidence"] = "low"
+        for retry, error, message in (
+            (first, UnclearReadiness, "Generic readiness request"),
+            (settled, UnclearReadiness, "Settled rating without high confidence"),
+            (invalid, InvalidJudgment, "Unsupported citation"),
+        ):
             call = Mock(side_effect=[first, retry])
             with self.subTest(retry=retry), self.assertRaisesRegex(error, message):
                 judge(PACKET, SOURCES, call)

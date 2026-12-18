@@ -1,5 +1,6 @@
 """Feed fixed replies to the test-only pass and verify patch routing, coverage and citations."""
 
+import hashlib
 from io import StringIO
 import json
 from pathlib import Path
@@ -9,7 +10,8 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
-    from classifier.golden import EvidenceError, summarize_tests
+    from classifier.golden import summarize_tests
+    from classifier.schema import EvidenceError, InvalidJudgment
 finally:
     sys.path.pop(0)
 
@@ -27,6 +29,10 @@ def finding(identity="0", **overrides):
     return {"id": identity, "change": "semantic", "summary": "Renames the expected error.",
             "test_cases": [], "limitations": ["No caller is shown."],
             "before_lines": [2, 2], "after_lines": [3, 3], **overrides}
+
+
+def summarize_batch(prompt, packet, schema):
+    return {"findings": [finding(f["id"]) for f in packet["fragments"]]}
 
 
 class GoldenTest(unittest.TestCase):
@@ -76,6 +82,13 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(patch, f"1|@@ -1 +1 @@\n2|{old}\n3|{new}")
         self.assertEqual((findings[0]["before"], findings[0]["after"]), (old, new))
 
+    def test_small_fragments_keep_their_ids_across_the_ten_fragment_batch_limit(self):
+        files = [changed(f"tests/{n}.snap") for n in range(12)]
+        call = Mock(side_effect=summarize_batch)
+        _, findings = summarize_tests(files, call)
+        self.assertEqual([len(c.args[1]["fragments"]) for c in call.call_args_list], [10, 2])
+        self.assertEqual([row["id"] for row in findings], [str(n) for n in range(12)])
+
     def test_batches_preserve_the_whole_patch_and_rename_metadata(self):
         # GIVEN: A large snapshot exceeds one batch. An unchanged file moves out of golden/.
         patch = "@@ -0,0 +1,10000 @@\n" + "+assertion\n" * 10_000
@@ -99,9 +112,16 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(remaining, [])
         self.assertEqual(len(findings), len(fragments))
         self.assertEqual(findings[-1]["previous_filename"], GOLDEN)
-        recovered = "".join(line.partition("|")[2] for fragment in fragments
-                            for line in StringIO(fragment["patch"]))
-        self.assertEqual(recovered, patch)
+        offset = 0
+        digest = hashlib.sha256(patch.encode()).hexdigest()
+        for fragment in fragments[:-1]:
+            self.assertTrue(fragment["patch"].startswith("1|"))
+            self.assertEqual(fragment["patch_sha256"], digest)
+            self.assertEqual(fragment["patch_start"], offset)
+            recovered = "".join(line.partition("|")[2] for line in StringIO(fragment["patch"]))
+            self.assertEqual(recovered, patch[offset:fragment["patch_end"]])
+            offset = fragment["patch_end"]
+        self.assertEqual(offset, len(patch))
 
     def test_incomplete_or_misleading_summaries_fail_closed(self):
         # GIVEN: Two complete findings cover both fragments of the same batch.
@@ -112,15 +132,17 @@ class GoldenTest(unittest.TestCase):
 
         # WHEN: The model omits a finding or returns an invalid field or quote.
         invalid = "Invalid or duplicate test finding"
-        malformed = "Invalid assessment field"
+        malformed = "Invalid field at .*findings.*: expected"
         for rows, expected in (
             ([], "Expected one finding per test fragment"),
+            ([finding(), finding("1", summary="x" * 24_000)],
+             "Test reply exceeds the output limit"),
             ([finding(), finding()], invalid),
             ([finding("2"), finding("1")], invalid),
             ([finding(), finding("1", path="unexpected.rs")], malformed),
             ([finding(), finding("1", limitations="none")], malformed),
             ([finding(), finding("1", change="unknown")], malformed),
-            ([finding(), finding("1", limitations=[""])], "Invalid test limitations"),
+            ([finding(), finding("1", limitations=[""])], "Invalid finding field limitations"),
             ([finding(), finding("1", summary=" ")], invalid),
             ([finding(), finding("1", before_lines=[2, 3])], "Invalid test quote side"),
             ([finding(), finding("1", after_lines=[1, 1])], "Invalid test quote side"),
@@ -128,14 +150,41 @@ class GoldenTest(unittest.TestCase):
             ([finding(), finding("1", before_lines=[True, 2])], malformed),
         ):
             # THEN: Each case fails at the corresponding validation rule.
-            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, expected):
+            with self.subTest(expected=expected), self.assertRaisesRegex(InvalidJudgment, expected):
                 summarize_tests(files, Mock(return_value={"findings": rows}))
+
+    def test_finding_limits_are_inclusive(self):
+        # GIVEN: A finding fills each field budget and the combined budget including empty quotes.
+        row = finding(summary="s" * 800, test_cases=["t" * 160] + ["t"] * 5,
+                      limitations=["l" * 240, "a", "b", ""], before_lines=None, after_lines=None)
+        padding = 1_600 - len(json.dumps(dict(row, before="", after="")))
+        row["limitations"][-1] = "c" * padding
+        files = [changed(GOLDEN)]
+        _, findings = summarize_tests(files, Mock(return_value={"findings": [row]}))
+        self.assertEqual(findings[0]["limitations"], row["limitations"])
+
+        # WHEN: One field or the combined finding exceeds its budget by one.
+        for invalid, message in (
+            (finding(summary="s" * 801), "Invalid or duplicate test finding"),
+            (finding(test_cases=["t"] * 7), "Invalid finding field test_cases"),
+            (finding(test_cases=["t" * 161]), "Invalid finding field test_cases"),
+            (finding(limitations=["l"] * 5), "Invalid finding field limitations"),
+            (finding(limitations=["l" * 241]), "Invalid finding field limitations"),
+            (dict(row, limitations=[*row["limitations"][:-1], "c" * (padding + 1)]),
+             "Test finding and quotes exceed the output limit"),
+        ):
+            # THEN: The failing limit determines the diagnostic.
+            with self.subTest(message=message), self.assertRaisesRegex(InvalidJudgment, message):
+                summarize_tests(files, Mock(return_value={"findings": [invalid]}))
 
     def test_invalid_evidence_stops_before_the_first_batch(self):
         # GIVEN: Valid fragments already fill a batch before the malformed file.
         files = [changed(f"tests/{n}.snap") for n in range(11)]
         for file, message in (
             (changed(""), "Missing file path"),
+            (dict(changed(GOLDEN), previous_filename=1), "Invalid previous filename"),
+            (dict(changed(GOLDEN), previous_filename=None), "Invalid previous filename"),
+            (dict(changed(GOLDEN), previous_filename=" "), "Invalid previous filename"),
             (dict(changed(GOLDEN), url=" "), "Missing test URL"),
             (changed(GOLDEN, ""), "Missing test patch"),
             (dict(changed(GOLDEN, ""), metadata_only=True, deletions=0), "Missing test patch"),
@@ -167,11 +216,8 @@ class GoldenTest(unittest.TestCase):
         # GIVEN: Each file fits in a separate batch, but together they exceed 1.5 MB.
         files = [dict(changed(f"tests/{n}.snap"), headers="a" * 95_000) for n in range(16)]
 
-        def summarize(prompt, packet, schema):
-            return {"findings": [finding(f["id"]) for f in packet["fragments"]]}
-
         # WHEN: The classifier collects all the individually valid findings.
-        call = Mock(side_effect=summarize)
+        call = Mock(side_effect=summarize_batch)
         message = "Summarized test evidence exceeds the input limit"
         with self.assertRaisesRegex(EvidenceError, message):
             summarize_tests(files, call)

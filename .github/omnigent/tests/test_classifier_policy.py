@@ -15,7 +15,7 @@ finally:
 
 
 class PolicyTest(unittest.TestCase):
-    def test_error_message_condition_and_documented_contract(self):
+    def test_default_reviewer_counts_for_change_criteria(self):
         for changes, expected in [
             ({}, 0), (dict(complexity=2, risk=3), 1),
             (dict(complexity=2, risk=3, public_api="breaking"), 2),
@@ -93,9 +93,10 @@ class PolicyTest(unittest.TestCase):
             if not key.startswith("max_lines_"):
                 invalids.append(3 if key.endswith("minimum") else 6)
             for invalid in invalids:
-                with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
-                    replace(Policy(), **{key: invalid})
-        with self.assertRaises(ValueError):
+                with self.subTest(key=key, invalid=invalid), self.assertRaisesRegex(
+                        ValueError, f"Invalid policy setting {key}"):
+                    replace(Policy(max_lines_for_zero=0), **{key: invalid})
+        with self.assertRaisesRegex(ValueError, "Invalid policy setting security_minimum"):
             Policy(security_minimum=0)
         with self.assertRaisesRegex(ValueError, "ascending"):
             Policy(max_lines_for_zero=601)

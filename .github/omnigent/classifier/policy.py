@@ -4,8 +4,6 @@
     scoped additions + deletions ------------------+
     code + feedback -> scores and API/data flags --+--> row minimums --> max --> count
     security --------------------------------------+
-           |
-           +--> floor for remaining work <-- discussion
 
 The work rating can change after a reply without changing the scope of human review.
 """
@@ -48,6 +46,18 @@ class Policy:
             raise ValueError("Line limits must be in ascending order")
 
 
+def recommendation(change, policy, *, author_write_access: bool | None, lines_changed: int):
+    """Return each rule's minimum and the highest minimum as the suggested reviewer count.
+
+    The size flag indicates whether removing the size rule would lower the count.
+    """
+    rows = _reviewer_minimums(change, policy, author_write_access=author_write_access,
+                              lines_changed=lines_changed)
+    without_size = max(n for key, n in rows.items() if key != "size")
+    return {"minimums": rows, "reviewer_count": max(rows.values()),
+            "size_raised_count": rows["size"] > without_size}
+
+
 def _reviewer_minimums(change, policy, *, author_write_access: bool | None, lines_changed: int):
     """Return every row, including ties, so the explanation uses the same rules as the label."""
     def minimum(score, zero_through, two_at):
@@ -78,12 +88,3 @@ def _reviewer_minimums(change, policy, *, author_write_access: bool | None, line
         "author": author_minimum,
         "size": minimum(lines_changed, policy.max_lines_for_zero, policy.max_lines_for_one + 1),
     }
-
-
-def recommendation(change, policy, *, author_write_access: bool | None, lines_changed: int):
-    """Report whether removing the size rule would actually change the recommendation."""
-    rows = _reviewer_minimums(change, policy, author_write_access=author_write_access,
-                              lines_changed=lines_changed)
-    without_size = max(n for key, n in rows.items() if key != "size")
-    return {"minimums": rows, "reviewer_count": max(rows.values()),
-            "size_raised_count": rows["size"] > without_size}
