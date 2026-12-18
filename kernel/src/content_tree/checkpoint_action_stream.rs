@@ -954,7 +954,67 @@ mod tests {
             ..checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
         };
 
-        // WHEN: reading the checkpoint's live Add actions.
+        // WHEN: reading the checkpoint's Add actions.
+        let result = read_checkpoint_action(
+            &engine,
+            &checkpoint,
+            &log_root(),
+            CHECKPOINT_READ_SCHEMA.clone(),
+            None,
+        )
+        .and_then(|stream| {
+            stream
+                .map(|batch| batch.map(|batch| batch.actions.try_into_record_batch().unwrap()))
+                .collect::<KernelResult<Vec<_>>>()
+                .map_err(Error::from)
+        });
+
+        // THEN: invalid live entries fail, while deleted entries emit no Add rows.
+        if deleted {
+            let paths: Vec<String> = result
+                .unwrap()
+                .iter()
+                .flat_map(|batch| action_paths(batch, ADD_NAME))
+                .collect();
+            assert!(
+                paths.is_empty(),
+                "deleted entry emitted Add paths: {paths:?}"
+            );
+        } else {
+            assert_result_error_with_message(
+                result,
+                "missing or invalid partition stats for column 'id'",
+            );
+        }
+    }
+
+    #[test]
+    fn partitioned_checkpoint_action_names_second_partition_column_missing_stats() {
+        // GIVEN: partition columns `id` and `name`, where `id` has valid stats and `name` has no
+        // content_stats field for its live entry.
+        let engine = SyncEngine::in_memory();
+        let (_, metadata) =
+            adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id", "name"]);
+        let stats_schema = stats_schema(&StructType::new_unchecked([
+            field_with_id("phys_id", DataType::LONG, true, 1),
+            field_with_id("phys_name", DataType::STRING, true, 2),
+        ]))
+        .unwrap();
+        let entry = added_data_entry("a.parquet", 1, 1, 0, 0);
+        let stats = partition_stats(&stats_schema, &[Some((Scalar::Long(1), Some(0))), None]);
+        let root = write_manifest_with_stats(
+            &engine,
+            table_root().join(ROOT_PATH).unwrap(),
+            &[entry],
+            &stats_schema,
+            vec![stats],
+        );
+        let checkpoint = CheckpointAction {
+            metadata,
+            ..checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
+        };
+
+        // WHEN: reading the checkpoint's Add actions.
         let result = read_checkpoint_action(
             &engine,
             &checkpoint,
@@ -969,15 +1029,11 @@ mod tests {
                 .map_err(Error::from)
         });
 
-        // THEN: invalid live entries fail, while deleted entries are ignored.
-        if deleted {
-            assert!(result.is_ok());
-        } else {
-            assert_result_error_with_message(
-                result,
-                "missing or invalid partition stats for column 'id'",
-            );
-        }
+        // THEN: the error names `name`, the first partition column without valid stats.
+        assert_result_error_with_message(
+            result,
+            "missing or invalid partition stats for column 'name'",
+        );
     }
 
     #[rstest]

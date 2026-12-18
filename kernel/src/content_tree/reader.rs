@@ -59,8 +59,8 @@ use crate::table_features::{ColumnMappingMode, column_mapping_mode};
 use crate::table_properties::COLUMN_MAPPING_MODE;
 use crate::utils::require;
 use crate::{
-    Engine, ExpressionEvaluator, FileDataReadResultIterator, FileMeta, KernelError, KernelResult,
-    KernelResultIterator, Result,
+    DeltaError, Engine, Error, ExpressionEvaluator, FileDataReadResultIterator, FileMeta,
+    KernelError, KernelResult, KernelResultIterator, Result,
 };
 
 /// Reads the `Add` actions for every live data file in an AMT checkpoint's content tree.
@@ -213,6 +213,10 @@ impl CheckpointSchema {
 }
 
 /// Partition-column stats and their conversion to Delta's string-valued map.
+///
+/// Partition values come from the partition columns' `content_stats` `lower_bound`, following the
+/// adaptiveMetadata RFC update in delta-io/delta#8558. The field 102 `partition` tuple is
+/// intentionally ignored.
 pub(crate) struct PartitionRead {
     /// The partition columns' `content_stats` fields; empty for an unpartitioned table.
     content_stats: StructType,
@@ -243,7 +247,15 @@ impl PartitionRead {
         let mut stats_fields = Vec::with_capacity(partition_columns.len());
         for name in partition_columns {
             let field = schema.logical.field(name).ok_or_else(|| {
-                KernelError::invalid_checkpoint(format!("Partition column '{name}' not in schema"))
+                // TODO(3421): Remove the KernelError generic source following the error migration
+                let source = KernelError::invalid_checkpoint(format!(
+                    "Partition column '{name}' not in schema"
+                ));
+                Error::from(DeltaError::partition_column_not_found(
+                    name,
+                    &schema.logical,
+                    Some(Box::new(source)),
+                ))
             })?;
             let data_type = field.data_type();
             // TODO(#3320): support interval partition columns.
@@ -271,7 +283,9 @@ impl PartitionRead {
             let null_count =
                 Expression::column([CONTENT_STATS_FIELD_NAME, stats_name, NULL_VALUE_COUNT]);
             let record_count = col!(RECORD_COUNT);
-            // The adaptiveMetadata RFC requires partition stats and counts proving null bounds.
+            // The adaptiveMetadata RFC requires partition stats and counts proving null bounds. A
+            // non-null `lower_bound` is trusted without comparing `upper_bound`: each file holds a
+            // single partition value, so its partition stats are exact.
             let bad_null = Predicate::and_from([
                 lower.clone().is_null(),
                 Predicate::or_from([
@@ -657,7 +671,7 @@ const INVALID_PARTITION_COLUMN: &str = "_invalidPartition";
 /// across a read; the marker is specific to each manifest.
 #[derive(Clone)]
 struct EntryConverter {
-    /// Appends [`SELECTED_COLUMN`] to an entry batch.
+    /// Appends [`SELECTED_COLUMN`] and [`INVALID_PARTITION_COLUMN`] to an entry batch.
     marker: Arc<dyn ExpressionEvaluator>,
     /// The kind's [`ManifestKind::helpers`] followed by the [`ADD_HELPER_SCHEMA`] columns.
     helper_schema: SchemaRef,
@@ -1141,8 +1155,8 @@ fn partition_values_map_type() -> KernelResult<MapType> {
     }
 }
 
-/// Validates the entries of a batch with [`SELECTED_COLUMN`] appended, and builds the
-/// `Add.deletionVector` helper columns of the selected entries.
+/// Validates the entries of a batch with [`SELECTED_COLUMN`] and [`INVALID_PARTITION_COLUMN`]
+/// appended, and builds the `Add.deletionVector` helper columns of the selected entries.
 ///
 /// Fails closed on the entries the read path cannot yet represent as an `Add`, rather than silently
 /// dropping or mis-translating them:
@@ -1150,6 +1164,8 @@ fn partition_values_map_type() -> KernelResult<MapType> {
 /// - a live delete manifest entry, since dropping it would read the rows it deletes back as live;
 /// - a selected entry that is not Parquet or has a non-zero partition spec id;
 /// - a selected entry that carries column files, whose updated values a plain `Add` would drop;
+/// - a selected entry whose partition stats are missing or cannot prove a null value (see
+///   [`PartitionRead`]);
 /// - a selected entry whose deletion vector has no
 ///   [`DeletionVectorDescriptor`](crate::actions::deletion_vector::DeletionVectorDescriptor)
 ///   equivalent.
@@ -1497,7 +1513,6 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::Error;
     use crate::actions::deletion_vector::{
         DeletionVectorDescriptor, DeletionVectorPath, DeletionVectorStorageType,
     };
@@ -1515,7 +1530,8 @@ mod tests {
     use crate::content_tree::stats::{MAX_DATA_FIELD_ID, field_with_id};
     use crate::content_tree::test_utils::{
         CLUSTERING_FIELD_ID, action_paths, added_data_entry, content_stats_value_with_clustering,
-        content_stats_with_clustering, data_manifest_entry, entry_batch, entry_batch_with_stats,
+        content_stats_value_with_partition, content_stats_with_clustering,
+        content_stats_with_partition, data_manifest_entry, entry_batch, entry_batch_with_stats,
         mumbling_bitmap, struct_batch, test_dv_info, with_clustering_stats, with_field,
         write_manifest, write_manifest_with_stats, write_manifest_without_tags, x_full_stats,
         x_full_stats_value, x_stats, x_upper_bound_stats,
@@ -1532,9 +1548,15 @@ mod tests {
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
     use crate::table_properties::LOG_RETENTION_DURATION;
-    use crate::unit_test_utils::adaptive_metadata_fixtures::checkpoint_action_with_root;
+    use crate::unit_test_utils::adaptive_metadata_fixtures::{
+        adaptive_metadata_pm, checkpoint_action_with_root,
+    };
     use crate::unit_test_utils::shaped_parquet::{self, ReadShape};
-    use crate::unit_test_utils::{TestCancellationToken, assert_result_error_with_message};
+    use crate::unit_test_utils::{
+        TestCancellationToken, assert_result_error_with_message,
+        test_schema_flat_with_column_mapping,
+    };
+    use crate::{DeltaErrorCondition, Error};
 
     /// The [`ReadContext`] the tests read against; [`expected_add_row`] reads its values back.
     /// Non-default values so a hard-coded `modificationTime` / `dataChange` would fail.
@@ -2000,24 +2022,33 @@ mod tests {
 
     /// Requested Delta stats are read from the root and leaf manifests' `content_stats`, keyed by
     /// the field IDs of the checkpoint's own schema, and emitted as `Add.stats_parsed`. A mapped
-    /// `clusteringProvider` is restored from its `content_stats` entry.
+    /// `clusteringProvider` is restored from its `content_stats` entry. With `partitioned`, the
+    /// STRING partition column `name` is restored into `partitionValues` alongside them.
     #[rstest]
     fn read_add_actions_from_amt_emits_requested_stats_and_clustering_provider(
         #[values(false, true)] with_stats: bool,
         #[values(false, true)] with_clustering: bool,
+        #[values(false, true)] partitioned: bool,
     ) {
         // GIVEN: a root and a leaf manifest whose entries record full stats for a LONG column with
         // field ID 1, which the checkpoint's schema (see `checkpoint_action_with_root`) maps to
-        // `id`, physically `phys_id`. With `with_clustering` set, they also record the
+        // `id`, physically `phys_id`. With `partitioned`, they also record the partition stats of
+        // `name` (field ID 2, value "a"). With `with_clustering` set, they also record the
         // `clusteringProvider` stats struct.
         let engine = SyncEngine::in_memory();
-        let (stats_type, stats_value) = if with_clustering {
-            (
+        let (stats_type, stats_value) = match (partitioned, with_clustering) {
+            (false, false) => (x_full_stats(), x_full_stats_value()),
+            (false, true) => (
                 content_stats_with_clustering(),
                 content_stats_value_with_clustering(Scalar::from(LIQUID)),
-            )
-        } else {
-            (x_full_stats(), x_full_stats_value())
+            ),
+            (true, clustering) => (
+                content_stats_with_partition(clustering),
+                content_stats_value_with_partition(
+                    Scalar::from("a"),
+                    clustering.then(|| Scalar::from(LIQUID)),
+                ),
+            ),
         };
         let write = |path: &str, entries: &[ContentTreeNodeEntry]| {
             let location = table_root().join(path).unwrap();
@@ -2035,7 +2066,13 @@ mod tests {
             ROOT_PATH,
             &[added_data_entry("root.parquet", 50, 1, 600, 4), leaf],
         );
-        let checkpoint = checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap();
+        let partition_columns: &[&str] = if partitioned { &["name"] } else { &[] };
+        let (_, metadata) =
+            adaptive_metadata_pm(test_schema_flat_with_column_mapping(), partition_columns);
+        let checkpoint = CheckpointAction {
+            metadata,
+            ..checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
+        };
         let phys_id = StructType::new_unchecked([StructField::nullable("phys_id", DataType::LONG)]);
         let stats_schema = StructType::new_unchecked([
             StructField::nullable(NUM_RECORDS, DataType::LONG),
@@ -2047,11 +2084,11 @@ mod tests {
         let request = AmtStatsRequest::new(&stats_schema, None, &HashSet::new());
 
         // WHEN: reading the tree.
+        let schema = CheckpointSchema::try_new(&checkpoint).unwrap();
         let ctx = ReadContext {
-            stats: with_stats.then(|| {
-                let schema = CheckpointSchema::try_new(&checkpoint).unwrap();
-                StatsRead::try_new(&schema, &request).unwrap()
-            }),
+            stats: with_stats.then(|| StatsRead::try_new(&schema, &request).unwrap()),
+            partition: PartitionRead::try_new(&schema, checkpoint.metadata().partition_columns())
+                .unwrap(),
             file_metadata: if with_clustering {
                 clustering_mapping()
             } else {
@@ -2063,9 +2100,24 @@ mod tests {
 
         // THEN: each Add has `stats_parsed` only when `with_stats` is set, with `id` over `[1, 9]`
         // and no nulls in every file. `clusteringProvider` is `liquid` when `with_clustering` is
-        // set, else null.
+        // set, else null. `partitionValues` maps the physical name `phys_name` to "a" when
+        // `partitioned` is set, else is empty.
         let expected_adds = |(path, size, base_row_id, version, num_records)| {
             let add = expected_add(path, size, base_row_id, version);
+            let add = if partitioned {
+                let partition_values = MapData::try_new(
+                    partition_values_map_type().unwrap(),
+                    [(Scalar::from("phys_name"), Scalar::from("a"))],
+                )
+                .unwrap();
+                with_field(
+                    &add,
+                    &[PARTITION_VALUES_NAME],
+                    Scalar::Map(partition_values),
+                )
+            } else {
+                add
+            };
             let add = if with_clustering {
                 with_field(&add, &[CLUSTERING_PROVIDER_NAME], Scalar::from(LIQUID))
             } else {
@@ -2111,6 +2163,39 @@ mod tests {
             expected_adds(("a.parquet", 100, 1000, 5, 10)),
         ];
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn partition_read_rejects_partition_column_missing_from_schema() {
+        // GIVEN: a checkpoint whose partition columns name `missing`, which its schema lacks.
+        let (_, metadata) =
+            adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["missing"]);
+        let checkpoint = CheckpointAction {
+            metadata,
+            ..checkpoint_action_with_root(ROOT_PATH, 1, 1).unwrap()
+        };
+        let schema = CheckpointSchema::try_new(&checkpoint).unwrap();
+
+        // WHEN: planning the partition read from the checkpoint's partition columns.
+        let result = PartitionRead::try_new(&schema, checkpoint.metadata().partition_columns());
+
+        // THEN: the error is the Delta partition-column-not-found condition naming `missing`, and
+        // its source explains that the column is absent from the schema.
+        let Err(Error::Delta(error)) = result else {
+            panic!("expected a Delta error")
+        };
+        assert_eq!(
+            error.condition(),
+            DeltaErrorCondition::DeltaPartitionColumnNotFound
+        );
+        assert_eq!(error.sql_state(), Some("42703"));
+        assert_eq!(error.parameters()[0].value(), "missing");
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(
+            source
+                .to_string()
+                .contains("Partition column 'missing' not in schema")
+        );
     }
 
     const LIQUID: &str = "liquid";
@@ -4006,7 +4091,8 @@ mod tests {
         let request = AmtStatsRequest::new(&schema, None, &HashSet::new());
 
         // WHEN: stats planning resolves the physical column names and field IDs.
-        let stats = StatsRead::try_new(&checkpoint, &request).unwrap();
+        let checkpoint_schema = CheckpointSchema::try_new(&checkpoint).unwrap();
+        let stats = StatsRead::try_new(&checkpoint_schema, &request).unwrap();
 
         // THEN: the mapped stats schema is built without validating unrelated properties.
         assert_eq!(stats.schema.as_ref(), &schema);
