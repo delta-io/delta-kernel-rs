@@ -210,7 +210,7 @@ fn checkpoint_schema_respects_length_limit(
     // WHEN: the result becomes a hint at this schema-size boundary.
     let hint = checkpoint_result(result_rows(&writer)?)?
         .validate(writer.snapshot.version(), &writer.checkpoint_path()?)?
-        .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
+        .to_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
     Ok(())
